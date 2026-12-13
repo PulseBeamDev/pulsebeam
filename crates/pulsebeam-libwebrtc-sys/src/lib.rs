@@ -127,7 +127,7 @@ pub use audio::AudioDevice;
 pub use audio::{
     AudioFrameError, AudioPcmFrame, AudioSink, AudioSource, AudioTrack, DecodedAudioFrame,
     EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, OpusAudioLevel, OpusInputError,
-    OpusInputFrame, ReceivedAudioFrame,
+    OpusInputFrame,
 };
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
@@ -182,7 +182,7 @@ pub use video::{
 };
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, EncodedVideoSink, MediaType,
-    ReceivedVideoFrame, RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpReceiver,
+    RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpReceiver,
     RtpReceiverOperationError, RtpSender, RtpSenderOperationError, RtpTransceiver,
     RtpTransceiverDirection, VideoSink, VideoSource, VideoSourceState, VideoTrack, VideoTrackState,
 };

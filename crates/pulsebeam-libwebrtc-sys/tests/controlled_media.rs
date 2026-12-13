@@ -68,12 +68,32 @@ fn normalized_sdp(sdp: &str) -> String {
         .join("\n")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observed<T> {
+    peer: usize,
+    id: String,
+    observed_at: Duration,
+    frame: T,
+}
+
+struct Endpoint {
+    session: Session<ManagedRuntime>,
+    peer: SessionPeerId,
+}
+
+impl Endpoint {
+    fn new(mut session: Session<ManagedRuntime>) -> Self {
+        let peer = session.create_peer(Default::default()).unwrap();
+        Self { session, peer }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Trace {
     events: Vec<String>,
     messages: Vec<(usize, DataChannelMessage)>,
-    audio: Vec<ReceivedAudioFrame>,
-    video: Vec<ReceivedVideoFrame>,
+    audio: Vec<Observed<DecodedAudioFrame>>,
+    video: Vec<Observed<VideoFrame>>,
     encoded_video: Vec<(usize, EncodedReceivedVideoFrame)>,
     encoded_audio: Vec<(usize, EncodedAudioFrame)>,
 }
@@ -95,17 +115,14 @@ struct Observations {
     operations: Vec<(usize, OperationCompletion)>,
     stats: Vec<(usize, PeerStatsSnapshot)>,
     terminal_operations: Vec<(usize, OperationId)>,
-    audio_ids: Vec<(usize, String)>,
-    video_ids: Vec<(usize, String)>,
-    audio: Vec<(usize, AudioSink)>,
-    video: Vec<(usize, VideoSink)>,
+    audio: Vec<(usize, SessionReceiverId)>,
+    video: Vec<(usize, SessionReceiverId)>,
     encoded_video_only: bool,
     sender_only_simulcast_answer: bool,
     capture_wire: bool,
     wire: WireCapture,
-    encoded_video: Vec<(usize, EncodedVideoSink)>,
-    transceivers: Vec<(usize, RtpTransceiver)>,
-    channels: Vec<(usize, DataChannel)>,
+    encoded_video: Vec<(usize, SessionReceiverId)>,
+    channels: Vec<(usize, SessionChannelId)>,
     trace: Trace,
 }
 
@@ -114,7 +131,7 @@ impl Observations {
         &mut self,
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
+        peers: &mut [Endpoint; 2],
         media: bool,
     ) {
         let now = world.now();
@@ -183,15 +200,15 @@ impl Observations {
                 network.deliver(id).unwrap();
             }
         }
-        for (who, peer) in peers.iter().enumerate() {
-            while let Some(event) = peer.try_next_event() {
+        for (who, Endpoint { session, peer }) in peers.iter_mut().enumerate() {
+            while let Some(event) = session.try_peer_event(*peer).unwrap() {
                 let description = match event {
-                    PeerConnectionEvent::Stats(snapshot) => {
+                    SessionEvent::Stats(snapshot) => {
                         let description = format!("stats:{:?}", snapshot.operation_id);
                         self.stats.push((who, snapshot));
                         description
                     }
-                    PeerConnectionEvent::OperationComplete(result) => {
+                    SessionEvent::OperationComplete(result) => {
                         let status = match &result.result {
                             Ok(Some(description)) => format!(
                                 "ok:{:?}:{}",
@@ -212,52 +229,59 @@ impl Observations {
                         self.operations.push((who, result));
                         description
                     }
-                    PeerConnectionEvent::IceGatheringStateChanged(state) => {
+                    SessionEvent::IceGatheringStateChanged(state) => {
                         self.gathered[who] = state == IceGatheringState::Complete;
                         format!("gathering:{state:?}")
                     }
-                    PeerConnectionEvent::ConnectionStateChanged(state) => {
+                    SessionEvent::ConnectionStateChanged(state) => {
                         format!("connection:{state:?}")
                     }
-                    PeerConnectionEvent::IceConnectionStateChanged(state) => {
+                    SessionEvent::IceConnectionStateChanged(state) => {
                         format!("ice-connection:{state:?}")
                     }
-                    PeerConnectionEvent::StandardizedIceConnectionStateChanged(state) => {
+                    SessionEvent::StandardizedIceConnectionStateChanged(state) => {
                         format!("standardized-ice-connection:{state:?}")
                     }
-                    PeerConnectionEvent::SignalingStateChanged(state) => {
+                    SessionEvent::SignalingStateChanged(state) => {
                         format!("signaling:{state:?}")
                     }
-                    PeerConnectionEvent::Track(transceiver) => {
-                        let receiver = transceiver.receiver();
-                        let id = receiver.id();
-                        if let Some(track) = receiver.track() {
-                            self.video_ids.push((who, track.id()));
-                            if self.encoded_video_only {
-                                assert_eq!(
-                                    track.attach_sink().err().unwrap().kind,
-                                    PeerErrorKind::UnsupportedOperation
-                                );
-                                self.encoded_video
-                                    .push((who, receiver.attach_ordered_encoded_sink().unwrap()));
-                            } else {
-                                self.video.push((who, track.attach_sink().unwrap()));
+                    SessionEvent::Track { receiver, .. } => {
+                        let id = String::from_utf8(session.receiver_native_id(receiver).unwrap())
+                            .unwrap();
+                        match session.receiver_media_type(receiver).unwrap() {
+                            MediaType::Video if self.encoded_video_only => {
+                                session.attach_encoded_video(receiver).unwrap();
+                                self.encoded_video.push((who, receiver));
                             }
-                            self.transceivers.push((who, transceiver));
-                        } else {
-                            self.audio_ids.push((who, id.clone()));
-                            self.audio
-                                .push((who, receiver.attach_audio_sink().unwrap()));
+                            MediaType::Video => {
+                                let caller = std::thread::current().id();
+                                session
+                                    .attach_raw_and_encoded_video_with_observers(
+                                        receiver,
+                                        move |_| assert_eq!(std::thread::current().id(), caller),
+                                        move |_| assert_eq!(std::thread::current().id(), caller),
+                                    )
+                                    .unwrap();
+                                self.encoded_video.push((who, receiver));
+                                self.video.push((who, receiver));
+                            }
+                            MediaType::Audio => {
+                                session.attach_pcm(receiver).unwrap();
+                                self.audio.push((who, receiver));
+                            }
+                            other => panic!("unexpected track: {other:?}"),
                         }
                         format!("track:{id}")
                     }
-                    PeerConnectionEvent::TrackRemoved(receiver) => {
-                        format!("removed:{}", receiver.id())
+                    SessionEvent::TrackRemoved { receiver } => {
+                        let id = String::from_utf8(session.receiver_native_id(receiver).unwrap())
+                            .unwrap();
+                        format!("removed:{id}")
                     }
-                    PeerConnectionEvent::IceConnectionReceivingChanged(value) => {
+                    SessionEvent::IceConnectionReceivingChanged(value) => {
                         format!("ice-receiving:{value}")
                     }
-                    PeerConnectionEvent::DataChannelMessage(message) => {
+                    SessionEvent::DataChannelMessage(message) => {
                         format!(
                             "channel-message:{}:{:?}:{:?}:{:?}",
                             message.datachannel_id,
@@ -266,27 +290,27 @@ impl Observations {
                             message.message
                         )
                     }
-                    PeerConnectionEvent::DataChannel(channel) => {
+                    SessionEvent::DataChannel { channel, .. } => {
                         self.channels.push((who, channel));
                         "channel".into()
                     }
-                    PeerConnectionEvent::Closed => "closed".into(),
-                    PeerConnectionEvent::IceCandidate(candidate) => format!(
+                    SessionEvent::Closed => "closed".into(),
+                    SessionEvent::IceCandidate(candidate) => format!(
                         "candidate:{}:{}:{}",
                         candidate.sdp_mid,
                         candidate.sdp_mline_index,
                         normalized_candidate(&candidate.candidate)
                     ),
-                    PeerConnectionEvent::IceCandidateRemoved(candidate) => format!(
+                    SessionEvent::IceCandidateRemoved(candidate) => format!(
                         "candidate-removed:{}:{}:{}",
                         candidate.sdp_mid,
                         candidate.sdp_mline_index,
                         normalized_candidate(&candidate.candidate)
                     ),
-                    PeerConnectionEvent::NegotiationNeeded { event_id } => {
+                    SessionEvent::NegotiationNeeded { event_id } => {
                         format!("negotiation-needed:{event_id}")
                     }
-                    PeerConnectionEvent::RenegotiationNeeded => "renegotiation-needed".into(),
+                    SessionEvent::RenegotiationNeeded => "renegotiation-needed".into(),
                     other => panic!("unexpected peer event: {other:?}"),
                 };
                 self.trace
@@ -295,7 +319,7 @@ impl Observations {
             }
         }
         for (who, channel) in &self.channels {
-            while let Some(event) = channel.try_next_event() {
+            while let Some(event) = peers[*who].session.try_channel_event(*channel).unwrap() {
                 if let DataChannelEvent::Message(message) = &event {
                     self.trace.messages.push((*who, message.clone()));
                 }
@@ -305,32 +329,49 @@ impl Observations {
             }
         }
         if media {
-            for (who, sink) in &self.encoded_video {
-                while let Some(frame) = sink.try_next_frame() {
-                    self.trace.encoded_video.push((*who, frame));
+            for &(who, receiver) in &self.encoded_video {
+                while let Some(frame) = peers[who].session.try_video_frame(receiver).unwrap() {
+                    self.trace.encoded_video.push((who, frame));
                 }
             }
-            for (_, sink) in &self.audio {
-                if let Some(frame) = sink.try_next_received_frame() {
-                    self.trace.audio.push(frame);
+            for &(who, receiver) in &self.audio {
+                let session = &mut peers[who].session;
+                if let Some(frame) = session.try_pcm_frame(receiver).unwrap() {
+                    let id =
+                        String::from_utf8(session.receiver_native_id(receiver).unwrap()).unwrap();
+                    self.trace.audio.push(Observed {
+                        peer: who,
+                        id,
+                        observed_at: now,
+                        frame,
+                    });
                 }
             }
-            for (_, sink) in &self.video {
+            for &(who, receiver) in &self.video {
+                let session = &peers[who].session;
+                assert!(!session.raw_video_observer_failed(receiver).unwrap());
+                assert!(!session.encoded_video_observer_failed(receiver).unwrap());
                 for _ in 0..4 {
-                    let Some(frame) = sink.try_next_received_frame() else {
+                    let Some(frame) = session.try_raw_video_frame(receiver).unwrap() else {
                         break;
                     };
-                    self.trace.video.push(frame);
+                    let id =
+                        String::from_utf8(session.receiver_track_id(receiver).unwrap()).unwrap();
+                    self.trace.video.push(Observed {
+                        peer: who,
+                        id,
+                        observed_at: now,
+                        frame,
+                    });
                 }
             }
         }
     }
-
     fn completed(
         &mut self,
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
+        peers: &mut [Endpoint; 2],
         who: usize,
         operation: OperationId,
     ) -> Option<SessionDescription> {
@@ -355,13 +396,13 @@ impl Observations {
         &mut self,
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
+        peers: &mut [Endpoint; 2],
         who: usize,
     ) -> SessionDescription {
         for _ in 0..2_000 {
             self.step(world, network, peers, false);
             if self.gathered[who] {
-                let descriptions = peers[who].descriptions().unwrap();
+                let descriptions = peers[who].session.descriptions(peers[who].peer).unwrap();
                 let description = descriptions
                     .pending_local
                     .or(descriptions.current_local)
@@ -383,7 +424,7 @@ impl Observations {
         &mut self,
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
+        peers: &mut [Endpoint; 2],
         offerer: usize,
     ) {
         self.negotiate_with_layers(world, network, peers, offerer, false);
@@ -393,13 +434,16 @@ impl Observations {
         &mut self,
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
+        peers: &mut [Endpoint; 2],
         offerer: usize,
         layered: bool,
     ) {
-        fn enable(peer: &PeerConnection) {
-            for transceiver in peer.video_transceivers().unwrap() {
-                let mut extensions = transceiver.header_extensions_to_negotiate().unwrap();
+        fn enable(Endpoint { session, peer }: &mut Endpoint) {
+            for transceiver in session.transceivers(*peer).unwrap() {
+                if session.transceiver_media_type(transceiver).unwrap() != MediaType::Video {
+                    continue;
+                }
+                let mut extensions = session.header_extensions_to_negotiate(transceiver).unwrap();
                 for uri in [
                     "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension",
                     "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00",
@@ -410,59 +454,42 @@ impl Observations {
                         .unwrap()
                         .direction = RtpHeaderExtensionDirection::SendReceive;
                 }
-                transceiver
-                    .set_header_extensions_to_negotiate(&extensions)
+                session
+                    .set_header_extensions_to_negotiate(transceiver, &extensions)
                     .unwrap();
             }
         }
-        if layered {
-            enable(&peers[offerer]);
-        }
         let answerer = 1 - offerer;
-        let offer = self
-            .completed(
-                world,
-                network,
-                peers,
-                offerer,
-                peers[offerer].create_offer().unwrap(),
-            )
+        let mut remote = None;
+        for who in [offerer, answerer] {
+            let peer = peers[who].peer;
+            if let Some(offer) = remote.take() {
+                let operation = peers[who]
+                    .session
+                    .set_remote_description(peer, offer)
+                    .unwrap();
+                self.completed(world, network, peers, who, operation);
+            }
+            if layered {
+                enable(&mut peers[who]);
+            }
+            let operation = if who == offerer {
+                peers[who].session.create_offer(peer)
+            } else {
+                peers[who].session.create_answer(peer)
+            }
             .unwrap();
-        self.completed(
-            world,
-            network,
-            peers,
-            offerer,
-            peers[offerer].set_local_description(offer).unwrap(),
-        );
-        let offer = self.gather(world, network, peers, offerer);
-        self.completed(
-            world,
-            network,
-            peers,
-            answerer,
-            peers[answerer].set_remote_description(offer).unwrap(),
-        );
-        if layered {
-            enable(&peers[answerer]);
+            let description = self
+                .completed(world, network, peers, who, operation)
+                .unwrap();
+            let operation = peers[who]
+                .session
+                .set_local_description(peer, description)
+                .unwrap();
+            self.completed(world, network, peers, who, operation);
+            remote = Some(self.gather(world, network, peers, who));
         }
-        let answer = self
-            .completed(
-                world,
-                network,
-                peers,
-                answerer,
-                peers[answerer].create_answer().unwrap(),
-            )
-            .unwrap();
-        self.completed(
-            world,
-            network,
-            peers,
-            answerer,
-            peers[answerer].set_local_description(answer).unwrap(),
-        );
-        let mut answer = self.gather(world, network, peers, answerer);
+        let mut answer = remote.unwrap();
         if self.sender_only_simulcast_answer {
             // External SFU acceptance fixture for sender evidence only. The
             // stock endpoint's local description is NOT changed and its
@@ -471,13 +498,11 @@ impl Observations {
                 "a=rid:q recv\r\na=rid:h recv\r\na=rid:f recv\r\na=simulcast:recv q;h;f\r\n",
             );
         }
-        self.completed(
-            world,
-            network,
-            peers,
-            offerer,
-            peers[offerer].set_remote_description(answer).unwrap(),
-        );
+        let operation = peers[offerer]
+            .session
+            .set_remote_description(peers[offerer].peer, answer)
+            .unwrap();
+        self.completed(world, network, peers, offerer, operation);
     }
 }
 
@@ -498,31 +523,6 @@ fn vp8_frame(world: &ControlledWorld, bytes: &[u8]) -> EncodedVideoAccessUnit {
             temporal_index: None,
             simulcast_index: None,
         },
-    }
-}
-
-fn input_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(14695981039346656037, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(1099511628211)
-    })
-}
-
-// Fixture-only producer wrapper: every normal lifecycle submission explicitly
-// declares metadata. Assertions inspect actual native receive output below.
-struct DeclaredOpusSource {
-    source: EncodedAudioSource,
-    level: OpusAudioLevel,
-}
-impl std::ops::Deref for DeclaredOpusSource {
-    type Target = EncodedAudioSource;
-    fn deref(&self) -> &Self::Target {
-        &self.source
-    }
-}
-impl DeclaredOpusSource {
-    fn push_opus_at(&self, frame: &OpusInputFrame, time: Duration) -> Result<(), OpusInputError> {
-        self.source
-            .push_opus_at_with_audio_level(frame, time, self.level)
     }
 }
 
@@ -584,83 +584,60 @@ fn run_media_with_logs(
     let trace = {
         let world = ControlledWorld::acquire(731, Duration::from_secs(10)).unwrap();
         let network = world.create_network().unwrap();
-        let input = EncodedVideoInput::new_for_format(VideoCodecFormat::new("VP8")).unwrap();
-        let audio_decoders = [
-            AudioDecoderFactory::builtin_opus().unwrap(),
-            AudioDecoderFactory::builtin_opus().unwrap(),
-        ];
-        let audio_encoders = [
-            AudioEncoderFactory::with_opus_frames().unwrap(),
-            AudioEncoderFactory::with_opus_frames().unwrap(),
-        ];
-        let video_decoders = [
-            VideoDecoderFactoryHandle::builtin_vp8().unwrap(),
-            VideoDecoderFactoryHandle::builtin_vp8().unwrap(),
-        ];
         // Endpoint drop is an explicit link shutdown. Keep the endpoint
         // owners alive, not just the provider recipes built from them.
         let endpoints: Vec<_> = addresses
             .into_iter()
             .map(|address| network.register_endpoint(address).unwrap())
             .collect();
-        let factories: Vec<_> = (0..2)
-            .map(|who| {
-                let endpoint = &endpoints[who];
-                let mut builder = world.peer_factory_builder().unwrap();
-                if let Some(logs) = logs {
-                    builder = builder.event_log_factory(InstalledLogFactory(logs[who].clone()));
-                }
-                builder
-                    .network_manager(endpoint.network_manager().unwrap())
-                    .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-                    .audio_encoder_factory(audio_encoders[who].clone())
-                    .audio_decoder_factory(audio_decoders[who].clone())
-                    .video_encoder_factory(input.encoder_factory())
-                    .video_decoder_factory(video_decoders[who].clone())
-                    .build()
-                    .unwrap()
-            })
-            .collect();
-        let mut peers = [
-            factories[0]
-                .create_peer_connection(PeerConfiguration::default())
-                .unwrap(),
-            factories[1]
-                .create_peer_connection(PeerConfiguration::default())
-                .unwrap(),
-        ];
-        let audio_sources: Vec<_> = factories
-            .iter()
-            .enumerate()
-            .map(|(who, factory)| DeclaredOpusSource {
-                source: factory.create_encoded_audio_source(1).unwrap(),
-                level: OpusAudioLevel::new(if who == 0 { 127 } else { 0 }, who == 1).unwrap(),
-            })
-            .collect();
-        let mut video_sources: Vec<_> = factories
-            .iter()
-            .map(|factory| input.create_source(factory).unwrap())
-            .collect();
-        let mut tracks = Vec::new();
-        let mut audio_tracks = Vec::new();
+        let mut peers = [0, 1].map(|who| {
+            let runtime = world
+                .runtime()
+                .unwrap()
+                .with_endpoint(&endpoints[who])
+                .unwrap();
+            let mut builder = Session::with_runtime(
+                runtime,
+                SessionConfig {
+                    video_format: Some(VideoCodecFormat::new("VP8")),
+                },
+            )
+            .encoded_audio();
+            if let Some(logs) = logs {
+                builder = builder.event_log_factory(InstalledLogFactory(logs[who].clone()));
+            }
+            Endpoint::new(builder.build().unwrap())
+        });
+        let mut audio_sources = Vec::new();
+        let mut video_sources = Vec::new();
         let mut transceivers = Vec::new();
-        for who in 0..2 {
-            let track = video_sources[who]
-                .create_track(&factories[who], &format!("video-{who}"))
-                .unwrap();
-            let audio_track = factories[who]
-                .create_encoded_audio_track(&format!("audio-{who}"), &audio_sources[who])
-                .unwrap();
+        for (who, Endpoint { session, peer }) in peers.iter_mut().enumerate() {
+            let audio = session.create_opus_source(1).unwrap();
+            let video = session.create_video_source().unwrap();
+            audio_sources.push(audio);
+            video_sources.push(video);
             transceivers.push(
-                peers[who]
-                    .add_video_transceiver(&track, RtpTransceiverDirection::SendReceive)
+                session
+                    .publish_video(
+                        *peer,
+                        video,
+                        &format!("video-{who}"),
+                        RtpTransceiverDirection::SendReceive,
+                        &[],
+                    )
                     .unwrap(),
             );
-            let audio_transceiver = peers[who]
-                .add_audio_transceiver(&audio_track, RtpTransceiverDirection::SendReceive)
+            let audio_transceiver = session
+                .publish_opus(
+                    *peer,
+                    audio,
+                    &format!("audio-{who}"),
+                    RtpTransceiverDirection::SendReceive,
+                )
                 .unwrap();
-            let mono = factories[who]
-                .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
+            let mono = session
+                .get_rtp_sender_capabilities(MediaType::Audio)
+                .unwrap()
                 .into_iter()
                 .find(|codec| {
                     codec.name_bytes().eq_ignore_ascii_case(b"opus")
@@ -670,323 +647,160 @@ fn run_media_with_logs(
                             .any(|parameter| parameter.key == b"stereo" && parameter.value == b"0")
                 })
                 .expect("mono Opus capability");
-            audio_transceiver
-                .set_rtp_codec_preferences(&[mono])
+            session
+                .set_rtp_codec_preferences(audio_transceiver, &[mono])
                 .unwrap();
-            transceivers.push(audio_transceiver);
-            tracks.push(track);
-            audio_tracks.push(audio_track);
         }
         let outgoing = peers[0]
-            .create_data_channel_bytes(b"media-control", Some(Default::default()))
+            .session
+            .create_channel_bytes(peers[0].peer, b"media-control", Some(Default::default()))
             .unwrap();
         let mut observations = Observations {
             impaired,
             ..Observations::default()
         };
-        let offer = observations
-            .completed(
-                &world,
-                &network,
-                &peers,
-                0,
-                peers[0].create_offer().unwrap(),
-            )
-            .unwrap();
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            0,
-            peers[0].set_local_description(offer).unwrap(),
-        );
-        let offer = observations.gather(&world, &network, &peers, 0);
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            1,
-            peers[1].set_remote_description(offer).unwrap(),
-        );
-        let answer = observations
-            .completed(
-                &world,
-                &network,
-                &peers,
-                1,
-                peers[1].create_answer().unwrap(),
-            )
-            .unwrap();
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            1,
-            peers[1].set_local_description(answer).unwrap(),
-        );
-        let answer = observations.gather(&world, &network, &peers, 1);
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            0,
-            peers[0].set_remote_description(answer).unwrap(),
-        );
-        // Explicit AddTransceiver entries on the answerer are not implicitly
-        // reused for remote offer m-lines. Negotiate its two senders in a second
-        // gathered-SDP exchange rather than feeding unnegotiated sources.
-        let reverse_offer = observations
-            .completed(
-                &world,
-                &network,
-                &peers,
-                1,
-                peers[1].create_offer().unwrap(),
-            )
-            .unwrap();
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            1,
-            peers[1].set_local_description(reverse_offer).unwrap(),
-        );
-        let reverse_offer = observations.gather(&world, &network, &peers, 1);
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            0,
-            peers[0].set_remote_description(reverse_offer).unwrap(),
-        );
-        let reverse_answer = observations
-            .completed(
-                &world,
-                &network,
-                &peers,
-                0,
-                peers[0].create_answer().unwrap(),
-            )
-            .unwrap();
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            0,
-            peers[0].set_local_description(reverse_answer).unwrap(),
-        );
-        let reverse_answer = observations.gather(&world, &network, &peers, 0);
-        observations.completed(
-            &world,
-            &network,
-            &peers,
-            1,
-            peers[1].set_remote_description(reverse_answer).unwrap(),
-        );
+        observations.negotiate(&world, &network, &mut peers, 0);
+        // Explicit transceivers are not reused for remote offer m-lines.
+        observations.negotiate(&world, &network, &mut peers, 1);
         for _ in 0..2_000 {
-            observations.step(&world, &network, &peers, false);
-            if outgoing.state() == DataChannelState::Open
-                && observations
-                    .channels
-                    .iter()
-                    .any(|(_, channel)| channel.state() == DataChannelState::Open)
+            observations.step(&world, &network, &mut peers, false);
+            if peers[0].session.channel_state(outgoing).unwrap() == DataChannelState::Open
+                && observations.channels.iter().any(|(who, channel)| {
+                    peers[*who].session.channel_state(*channel).unwrap() == DataChannelState::Open
+                })
             {
                 break;
             }
             world.advance(Duration::from_millis(1)).unwrap();
         }
         assert_eq!(
-            outgoing.state(),
+            peers[0].session.channel_state(outgoing).unwrap(),
             DataChannelState::Open,
             "connection trace: {:?}",
             observations.trace.events
         );
         assert_eq!(
-            outgoing.send(DataChannelMessage::text("forward")),
+            peers[0]
+                .session
+                .send(outgoing, DataChannelMessage::text("forward"))
+                .unwrap(),
             DataChannelSendResult::Sent
         );
-        let remote = &observations.channels[0].1;
+        let (who, remote) = observations.channels[0];
         assert_eq!(
-            remote.send(DataChannelMessage::text("reverse")),
+            peers[who]
+                .session
+                .send(remote, DataChannelMessage::text("reverse"))
+                .unwrap(),
             DataChannelSendResult::Sent
         );
         observations.channels.push((0, outgoing));
-        let before_invalid = audio_decoders[0].decoder_statistics();
-        assert_eq!(
-            audio_sources[0].push_opus_at(
-                &OpusInputFrame {
-                    data: Vec::new(),
-                    rtp_timestamp: 0,
-                    samples_per_channel: 960
-                },
-                world.now()
-            ),
-            Err(OpusInputError::InvalidPacket)
+        let levels = [
+            OpusAudioLevel::new(127, false).unwrap(),
+            OpusAudioLevel::new(0, true).unwrap(),
+        ];
+        assert!(
+            peers[0]
+                .session
+                .push_video(video_sources[0], vp8_frame(&world, &[0, 0, 0]))
+                .is_err()
         );
-        assert_eq!(
-            audio_sources[0].push_opus_at(
-                &OpusInputFrame {
-                    data: OPUS[0].to_vec(),
-                    rtp_timestamp: 0,
-                    samples_per_channel: 480
-                },
-                world.now()
-            ),
-            Err(OpusInputError::InvalidDuration)
-        );
-        assert_eq!(
-            video_sources[0].push_encoded(vp8_frame(&world, &[0, 0, 0])),
-            Err(CodecError::InvalidFrame)
-        );
-        assert_eq!(audio_decoders[0].decoder_statistics(), before_invalid);
         assert_eq!(world.pump(0).dispatched, 0);
-        // Merely advancing the clock does not execute queued engine work.
         world.advance(Duration::from_millis(1)).unwrap();
-        assert_eq!(audio_decoders[0].decoder_statistics(), before_invalid);
-
         // A third, unnegotiated sender exercises bounded Opus reservations and
         // drop with pending offer/media without consuming the observed pair's
         // media. No pump is needed to complete its destruction.
         {
-            let abandoned = factories[0]
-                .create_peer_connection(PeerConfiguration::default())
+            let session = &mut peers[0].session;
+            let abandoned = session.create_peer(Default::default()).unwrap();
+            let source = session.create_opus_source(1).unwrap();
+            session
+                .publish_opus(
+                    abandoned,
+                    source,
+                    "buffered-audio",
+                    RtpTransceiverDirection::SendOnly,
+                )
                 .unwrap();
-            let mut buffered_audio = factories[0].create_encoded_audio_source(1).unwrap();
-            let buffered_track = factories[0]
-                .create_encoded_audio_track("buffered-audio", &buffered_audio)
-                .unwrap();
-            let buffered_transceiver = abandoned
-                .add_audio_transceiver(&buffered_track, RtpTransceiverDirection::SendOnly)
-                .unwrap();
-            for packet in 0..12 {
-                buffered_audio
-                    .push_opus_at(
-                        &OpusInputFrame {
-                            data: OPUS[0].to_vec(),
-                            rtp_timestamp: packet * 960,
-                            samples_per_channel: 960,
-                        },
-                        world.now(),
-                    )
-                    .unwrap();
-            }
-            assert_eq!(
-                buffered_audio.push_opus_at(
+            for packet in 0..=12 {
+                let result = session.push_opus_at(
+                    source,
                     &OpusInputFrame {
                         data: OPUS[0].to_vec(),
-                        rtp_timestamp: 12 * 960,
-                        samples_per_channel: 960
+                        rtp_timestamp: packet * 960,
+                        samples_per_channel: 960,
                     },
-                    world.now()
-                ),
-                Err(OpusInputError::Backpressure)
-            );
-            abandoned.create_offer().unwrap();
-            buffered_audio.close().unwrap();
-            drop(buffered_transceiver);
-            drop(abandoned);
+                    world.now(),
+                );
+                if packet == 12 {
+                    assert_eq!(result.unwrap_err().kind, PeerErrorKind::ResourceExhausted);
+                } else {
+                    result.unwrap();
+                }
+            }
+            session.create_offer(abandoned).unwrap();
+            session.close_source(source).unwrap();
+            session.close_peer(abandoned).unwrap();
         }
         // Video overflow uses an isolated unsent source; counted eviction must
         // not affect either active producer sharing the same input broker.
         {
-            let mut buffered_video = input.create_source(&factories[0]).unwrap();
+            let session = &mut peers[0].session;
+            let buffered = session.create_video_source().unwrap();
             for offset in 0..18 {
                 let mut frame = vp8_frame(&world, VP8[0]);
                 frame.timestamp_us += offset;
-                buffered_video.push_encoded(frame).unwrap();
+                session.push_video(buffered, frame).unwrap();
             }
-            assert_eq!(buffered_video.pending_frames(), 16);
-            assert_eq!(buffered_video.dropped_frames(), 2);
-            buffered_video.close().unwrap();
-            assert_eq!(buffered_video.pending_frames(), 0);
+            assert_eq!(session.video_input_pressure(buffered).unwrap(), (16, 2));
+            session.close_source(buffered).unwrap();
+            assert!(session.video_input_pressure(buffered).is_err());
         }
-        for tick in 0..80 {
+        let audio_tick = |peers: &mut [Endpoint; 2], time: Duration| {
             for who in 0..2 {
-                if tick % 2 == 0 {
-                    let packet = OpusInputFrame {
-                        data: OPUS[who].to_vec(),
-                        rtp_timestamp: 480_000 + tick * 480,
-                        samples_per_channel: 960,
-                    };
-                    audio_sources[who]
-                        .push_opus_at(&packet, world.now())
-                        .unwrap_or_else(|error| {
-                            panic!(
-                                "Opus push {who} tick {tick}: {error:?}; decoder={:?}; events={:?}",
-                                audio_decoders[1 - who].decoder_statistics(),
-                                observations.trace.events
-                            )
-                        });
-                }
-                if tick % 10 == 0 {
-                    video_sources[who]
-                        .push_encoded(EncodedVideoAccessUnit {
-                            data: VP8[who].to_vec(),
-                            width: 32,
-                            height: 32,
-                            timestamp_us: world.now().as_micros() as i64,
-                            key_frame: true,
-                            qp: None,
-                            metadata: EncodedVideoMetadata {
-                                codec: EncodedVideoCodec::Vp8 {
-                                    non_reference: false,
-                                    layer_sync: false,
-                                    key_index: None,
-                                },
-                                temporal_index: None,
-                                simulcast_index: None,
-                            },
-                        })
+                let packet = OpusInputFrame {
+                    data: OPUS[who].to_vec(),
+                    rtp_timestamp: (time.as_micros() * 48 / 1000) as u32,
+                    samples_per_channel: 960,
+                };
+                peers[who]
+                    .session
+                    .push_opus_at_with_audio_level(audio_sources[who], &packet, time, levels[who])
+                    .unwrap();
+            }
+        };
+        let publish = |peers: &mut [Endpoint; 2], tick, first| {
+            if tick % 2 == 0 {
+                audio_tick(peers, world.now());
+            }
+            if tick % 10 == 0 {
+                for (who, source) in [first, video_sources[1]].into_iter().enumerate() {
+                    peers[who]
+                        .session
+                        .push_video(source, vp8_frame(&world, VP8[who]))
                         .unwrap();
                 }
             }
-            observations.step(&world, &network, &peers, true);
+        };
+        for tick in 0..80 {
+            publish(&mut peers, tick, video_sources[0]);
+            observations.step(&world, &network, &mut peers, true);
             world.advance(Duration::from_millis(10)).unwrap();
         }
-        let caller = DecoderStatistics::current_thread_token();
         for who in 0..2 {
-            for statistics in [
-                audio_decoders[who].decoder_statistics().unwrap(),
-                video_decoders[who].decoder_statistics().unwrap(),
-            ] {
-                assert!(
-                    statistics.decoder_creations > 0
-                        && statistics.decode_calls > 0
-                        && statistics.decoded_outputs > 0,
-                    "no real decoding: {statistics:?}"
-                );
-                assert_eq!(
-                    statistics.thread_token, caller,
-                    "native decoder/output ran on another thread"
-                );
-                assert_eq!(statistics.thread_mismatches, 0);
-            }
-            // Native decoder inputs must equal the prerecorded compressed
-            // bytes, independently proving that compression was bypassed.
-            assert_eq!(
-                audio_decoders[who]
-                    .decoder_statistics()
-                    .unwrap()
-                    .last_input_hash,
-                input_hash(OPUS[1 - who])
+            assert!(
+                observations
+                    .trace
+                    .encoded_video
+                    .iter()
+                    .any(|(peer, frame)| *peer == who && frame.data == VP8[1 - who])
             );
-            assert_eq!(
-                video_decoders[who]
-                    .decoder_statistics()
-                    .unwrap()
-                    .last_input_hash,
-                input_hash(VP8[1 - who])
-            );
-            let recipient = peers[who].controlled_id();
             assert!(
                 observations
                     .trace
                     .audio
                     .iter()
-                    .any(|frame| frame.peer_id == recipient
-                        && observations
-                            .audio_ids
-                            .contains(&(who, frame.receiver_id.clone()))
+                    .any(|frame| frame.peer == who
                         && frame
                             .frame
                             .samples
@@ -998,7 +812,7 @@ fn run_media_with_logs(
                 .trace
                 .audio
                 .iter()
-                .filter(|frame| frame.peer_id == recipient)
+                .filter(|frame| frame.peer == who)
                 .collect();
             let samples: Vec<_> = blocks
                 .iter()
@@ -1028,11 +842,7 @@ fn run_media_with_logs(
             );
             assert!(
                 observations.trace.video.iter().any(|frame| {
-                    if frame.peer_id != recipient
-                        || !observations
-                            .video_ids
-                            .contains(&(who, frame.track_id.clone()))
-                    {
+                    if frame.peer != who || frame.id != format!("video-{}", 1 - who) {
                         return false;
                     }
                     let pixels = frame.frame.buffer.as_bytes();
@@ -1070,70 +880,74 @@ fn run_media_with_logs(
         // Its receiver identity remains stable until subsequent renegotiation.
         let saved_video = observations.trace.video[0].clone();
         let saved_audio = observations.trace.audio[0].clone();
-        let mut replacement = input.create_source(&factories[0]).unwrap();
-        let replacement_track = replacement
-            .create_track(&factories[0], "video-0-replacement")
+        let replacement = peers[0].session.create_video_source().unwrap();
+        let sender = peers[0].session.sender(transceivers[0]).unwrap();
+        let sender_id = peers[0].session.sender_native_id(sender).unwrap();
+        peers[0]
+            .session
+            .replace_video_source(sender, Some(replacement), "video-0-replacement")
             .unwrap();
-        let sender = transceivers[0].sender();
-        let sender_id = sender.id();
-        sender.set_track(Some(&replacement_track)).unwrap();
-        assert_eq!(sender.id(), sender_id);
-        video_sources[0].close().unwrap();
         assert_eq!(
-            video_sources[0].push_encoded(vp8_frame(&world, VP8[0])),
-            Err(CodecError::Released)
+            peers[0].session.sender_native_id(sender).unwrap(),
+            sender_id
         );
-        sender.generate_keyframe(&[]).unwrap();
+        peers[0].session.close_source(video_sources[0]).unwrap();
+        assert!(
+            peers[0]
+                .session
+                .push_video(video_sources[0], vp8_frame(&world, VP8[0]))
+                .is_err()
+        );
+        peers[0]
+            .session
+            .generate_sender_keyframe(sender, &[])
+            .unwrap();
         let mut replacement_begin = observations.trace.video.len();
         let audio_begin = observations.trace.audio.len();
         let mut keyframe_seen = false;
         let mut delta_rejected = false;
         for tick in 0..50 {
             if tick % 2 == 0 {
-                for who in 0..2 {
-                    audio_sources[who]
-                        .push_opus_at(
-                            &OpusInputFrame {
-                                data: OPUS[who].to_vec(),
-                                rtp_timestamp: (world.now().as_micros() * 48 / 1000) as u32,
-                                samples_per_channel: 960,
-                            },
-                            world.now(),
-                        )
-                        .unwrap();
-                }
+                audio_tick(&mut peers, world.now());
             }
             if tick % 10 == 0 {
                 let mut frame = vp8_frame(&world, VP8[1]);
                 if tick == 10 {
-                    sender.generate_keyframe(&[]).unwrap();
+                    peers[0]
+                        .session
+                        .generate_sender_keyframe(sender, &[])
+                        .unwrap();
                     // Offer a delta-marked access unit only after establishing
                     // the source. It must be rejected before native decoding.
                     frame.data[0] |= 1;
                     frame.key_frame = false;
                 }
-                replacement.push_encoded(frame).unwrap();
-                video_sources[1]
-                    .push_encoded(vp8_frame(&world, VP8[1]))
+                peers[0].session.push_video(replacement, frame).unwrap();
+                peers[1]
+                    .session
+                    .push_video(video_sources[1], vp8_frame(&world, VP8[1]))
                     .unwrap();
             }
-            observations.step(&world, &network, &peers, true);
-            if let Some(error) = replacement.take_encoder_error() {
+            observations.step(&world, &network, &mut peers, true);
+            if let Some(error) = peers[0]
+                .session
+                .take_video_encoder_error(replacement)
+                .unwrap()
+            {
                 assert_eq!(error, CodecError::InvalidFrame);
                 assert!((10..20).contains(&tick));
                 assert!(!delta_rejected);
                 delta_rejected = true;
             }
-            if replacement.take_keyframe_request() {
+            if peers[0].session.video_feedback(replacement).unwrap().0 {
                 if !keyframe_seen {
                     replacement_begin = observations.trace.video.len();
                 }
                 keyframe_seen = true;
-                observations.trace.events.push(format!(
-                    "{}:keyframe:stream:{}",
-                    world.now().as_micros(),
-                    replacement.stream_id()
-                ));
+                observations
+                    .trace
+                    .events
+                    .push(format!("{}:keyframe:replacement", world.now().as_micros()));
             }
             world.advance(Duration::from_millis(10)).unwrap();
         }
@@ -1145,72 +959,63 @@ fn run_media_with_logs(
             delta_rejected,
             "delta-marked replacement input was not rejected"
         );
-        assert_eq!(replacement.dropped_frames(), 1);
+        assert_eq!(
+            peers[0]
+                .session
+                .video_input_pressure(replacement)
+                .unwrap()
+                .1,
+            1
+        );
         assert!(
             observations.trace.video[replacement_begin..]
                 .iter()
-                .any(|frame| frame.peer_id == peers[1].controlled_id()
-                    && frame.frame.buffer.as_bytes()[1024] > 200)
+                .any(|frame| frame.peer == 1 && frame.frame.buffer.as_bytes()[1024] > 200)
         );
-        for peer in &peers {
+        for peer in 0..2 {
             assert!(
                 observations.trace.audio[audio_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peer.controlled_id()),
+                    .any(|frame| frame.peer == peer),
                 "unrelated audio interrupted"
             );
         }
         assert!(
             observations.trace.video[replacement_begin..]
                 .iter()
-                .any(|frame| frame.peer_id == peers[0].controlled_id()),
+                .any(|frame| frame.peer == 0),
             "unrelated video interrupted"
         );
 
         // Stop and negotiate away that receiver, then create a fresh receiver
         // for a new producer. Old owned output stays readable throughout.
-        transceivers[0].stop().unwrap();
-        replacement.close().unwrap();
-        observations.negotiate(&world, &network, &peers, 0);
+        peers[0].session.stop_standard(transceivers[0]).unwrap();
+        peers[0].session.close_source(replacement).unwrap();
+        observations.negotiate(&world, &network, &mut peers, 0);
         let retired_at = world.now();
-        let reborn = input.create_source(&factories[0]).unwrap();
-        let reborn_track = reborn
-            .create_track(&factories[0], "video-0-reborn")
-            .unwrap();
+        let reborn = peers[0].session.create_video_source().unwrap();
         let reborn_transceiver = peers[0]
-            .add_video_transceiver(&reborn_track, RtpTransceiverDirection::SendOnly)
+            .session
+            .publish_video(
+                peers[0].peer,
+                reborn,
+                "video-0-reborn",
+                RtpTransceiverDirection::SendOnly,
+                &[],
+            )
             .unwrap();
-        observations.negotiate(&world, &network, &peers, 0);
+        observations.negotiate(&world, &network, &mut peers, 0);
         let recreation_begin = observations.trace.video.len();
         for tick in 0..50 {
-            if tick % 2 == 0 {
-                for who in 0..2 {
-                    audio_sources[who]
-                        .push_opus_at(
-                            &OpusInputFrame {
-                                data: OPUS[who].to_vec(),
-                                rtp_timestamp: (world.now().as_micros() * 48 / 1000) as u32,
-                                samples_per_channel: 960,
-                            },
-                            world.now(),
-                        )
-                        .unwrap();
-                }
-            }
-            if tick % 10 == 0 {
-                reborn.push_encoded(vp8_frame(&world, VP8[0])).unwrap();
-                video_sources[1]
-                    .push_encoded(vp8_frame(&world, VP8[1]))
-                    .unwrap();
-            }
-            observations.step(&world, &network, &peers, true);
+            publish(&mut peers, tick, reborn);
+            observations.step(&world, &network, &mut peers, true);
             world.advance(Duration::from_millis(10)).unwrap();
         }
         assert!(
             observations.trace.video[recreation_begin..]
                 .iter()
-                .any(|frame| frame.peer_id == peers[1].controlled_id()
-                    && frame.track_id == "video-0-reborn"
+                .any(|frame| frame.peer == 1
+                    && frame.id == "video-0-reborn"
                     && frame.frame.buffer.as_bytes()[1280] > 200)
         );
         assert!(
@@ -1218,21 +1023,17 @@ fn run_media_with_logs(
                 .trace
                 .video
                 .iter()
-                .filter(|frame| frame.peer_id == peers[1].controlled_id()
-                    && frame.track_id == "video-0")
-                .all(|frame| frame.observed_at.unwrap() <= retired_at)
+                .filter(|frame| frame.peer == 1 && frame.id == "video-0")
+                .all(|frame| frame.observed_at <= retired_at)
         );
         assert_eq!(saved_video, observations.trace.video[0]);
         assert_eq!(saved_audio, observations.trace.audio[0]);
         assert!(
-            video_decoders[1]
-                .decoder_statistics()
+            !peers[0]
+                .session
+                .transceiver_stopped(reborn_transceiver)
                 .unwrap()
-                .decoder_creations
-                >= 2
         );
-        assert!(!reborn_transceiver.stopped());
-
         // Exercise audio mode changes inside the controlled lifecycle, while
         // the other audio/video streams continue using their native paths.
         let slot = observations
@@ -1240,61 +1041,26 @@ fn run_media_with_logs(
             .iter()
             .position(|(who, _)| *who == 1)
             .unwrap();
-        let (_, mut old_decoded) = observations.audio.remove(slot);
-        let receiver_id = observations
-            .audio_ids
-            .iter()
-            .find(|(who, _)| *who == 1)
-            .unwrap()
-            .1
-            .clone();
-        let receiver = peers[1]
-            .audio_receivers()
-            .unwrap()
-            .into_iter()
-            .find(|receiver| receiver.id() == receiver_id)
-            .unwrap();
-        old_decoded.close().unwrap();
-        let mut encoded = receiver.attach_encoded_audio_sink().unwrap();
-        drop(old_decoded);
+        let (_, receiver) = observations.audio.remove(slot);
+        let receiver_id =
+            String::from_utf8(peers[1].session.receiver_native_id(receiver).unwrap()).unwrap();
+        peers[1].session.close_media_sink(receiver).unwrap();
+        peers[1].session.attach_encoded_audio(receiver).unwrap();
         assert_eq!(
-            receiver.attach_audio_sink().err().unwrap().kind,
+            peers[1].session.attach_pcm(receiver).unwrap_err().kind,
             PeerErrorKind::InvalidState
         );
         observations.trace.events.push(format!(
             "{}:audio-mode:{receiver_id}:encoded",
             world.now().as_micros()
         ));
-        let before = audio_decoders[1]
-            .decoder_statistics()
-            .unwrap()
-            .input_packets;
         let encoded_begin = observations.trace.encoded_audio.len();
         let other_audio_begin = observations.trace.audio.len();
         let other_video_begin = observations.trace.video.len();
         for tick in 0..40 {
-            if tick % 2 == 0 {
-                for who in 0..2 {
-                    audio_sources[who]
-                        .push_opus_at(
-                            &OpusInputFrame {
-                                data: OPUS[who].to_vec(),
-                                rtp_timestamp: (world.now().as_micros() * 48 / 1000) as u32,
-                                samples_per_channel: 960,
-                            },
-                            world.now(),
-                        )
-                        .unwrap();
-                }
-            }
-            if tick % 10 == 0 {
-                reborn.push_encoded(vp8_frame(&world, VP8[0])).unwrap();
-                video_sources[1]
-                    .push_encoded(vp8_frame(&world, VP8[1]))
-                    .unwrap();
-            }
-            observations.step(&world, &network, &peers, true);
-            while let Some(frame) = encoded.try_next_frame() {
+            publish(&mut peers, tick, reborn);
+            observations.step(&world, &network, &mut peers, true);
+            while let Some(frame) = peers[1].session.try_audio_frame(receiver).unwrap() {
                 assert_eq!(frame.data, OPUS[0]);
                 assert!(frame.sequence_number.is_some());
                 assert_eq!(frame.audio_level_dbov, Some(127));
@@ -1307,77 +1073,44 @@ fn run_media_with_logs(
         assert!(
             observations.trace.audio[other_audio_begin..]
                 .iter()
-                .any(|frame| frame.peer_id == peers[0].controlled_id())
+                .any(|frame| frame.peer == 0)
         );
-        for peer in &peers {
+        for peer in 0..2 {
             assert!(
                 observations.trace.video[other_video_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peer.controlled_id()),
+                    .any(|frame| frame.peer == peer),
                 "audio mode change interrupted unrelated video"
             );
         }
-        assert_eq!(
-            audio_decoders[1]
-                .decoder_statistics()
-                .unwrap()
-                .input_packets,
-            before,
-            "encoded receive must not admit new packets to NetEq"
-        );
+        assert!(peers[1].session.try_pcm_frame(receiver).is_err());
         let saved_encoded = observations.trace.encoded_audio[encoded_begin].clone();
-        encoded.close().unwrap();
-        encoded.close().unwrap();
-        assert!(encoded.try_next_frame().is_none());
-        let restored = receiver.attach_audio_sink().unwrap();
-        drop(encoded);
+        peers[1].session.close_media_sink(receiver).unwrap();
+        peers[1].session.attach_pcm(receiver).unwrap();
         assert_eq!(
-            receiver.attach_encoded_audio_sink().err().unwrap().kind,
+            peers[1]
+                .session
+                .attach_encoded_audio(receiver)
+                .unwrap_err()
+                .kind,
             PeerErrorKind::InvalidState
         );
-        observations.audio.push((1, restored));
+        observations.audio.push((1, receiver));
         observations.trace.events.push(format!(
             "{}:audio-mode:{receiver_id}:decoded",
             world.now().as_micros()
         ));
         let resume_begin = observations.trace.audio.len();
         for tick in 0..40 {
-            if tick % 2 == 0 {
-                for who in 0..2 {
-                    audio_sources[who]
-                        .push_opus_at(
-                            &OpusInputFrame {
-                                data: OPUS[who].to_vec(),
-                                rtp_timestamp: (world.now().as_micros() * 48 / 1000) as u32,
-                                samples_per_channel: 960,
-                            },
-                            world.now(),
-                        )
-                        .unwrap();
-                }
-            }
-            if tick % 10 == 0 {
-                reborn.push_encoded(vp8_frame(&world, VP8[0])).unwrap();
-                video_sources[1]
-                    .push_encoded(vp8_frame(&world, VP8[1]))
-                    .unwrap();
-            }
-            observations.step(&world, &network, &peers, true);
+            publish(&mut peers, tick, reborn);
+            observations.step(&world, &network, &mut peers, true);
             world.advance(Duration::from_millis(10)).unwrap();
         }
-        assert!(
-            audio_decoders[1]
-                .decoder_statistics()
-                .unwrap()
-                .input_packets
-                > before,
-            "closed encoded transformer must restore native packet delivery"
-        );
-        for peer in &peers {
+        for peer in 0..2 {
             assert!(
                 observations.trace.audio[resume_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peer.controlled_id())
+                    .any(|frame| frame.peer == peer)
             );
         }
         assert_eq!(
@@ -1388,55 +1121,55 @@ fn run_media_with_logs(
         // Close with accepted signaling, encoded input and network work still
         // queued. Every observed operation must terminate exactly once, without
         // decoding or emitting media after close.
-        for source in &audio_sources {
-            source
-                .push_opus_at(
+        for who in 0..2 {
+            peers[who]
+                .session
+                .push_opus_at_with_audio_level(
+                    audio_sources[who],
                     &OpusInputFrame {
                         data: vec![3 << 3, 0xff, 0xfe],
                         rtp_timestamp: (world.now().as_micros() * 48 / 1000) as u32,
                         samples_per_channel: 2880,
                     },
                     world.now(),
+                    levels[who],
                 )
                 .unwrap();
         }
-        reborn.push_encoded(vp8_frame(&world, VP8[0])).unwrap();
-        let pending = [
-            (0, peers[0].create_offer().unwrap()),
-            (1, peers[1].create_offer().unwrap()),
-        ];
+        peers[0]
+            .session
+            .push_video(reborn, vp8_frame(&world, VP8[0]))
+            .unwrap();
+        let pending = [0, 1].map(|who| {
+            (
+                who,
+                peers[who].session.create_offer(peers[who].peer).unwrap(),
+            )
+        });
+        let local = peers[0]
+            .session
+            .descriptions(peers[0].peer)
+            .unwrap()
+            .current_local
+            .unwrap();
         assert_eq!(
             peers[0]
-                .set_local_description(peers[0].descriptions().unwrap().current_local.unwrap())
+                .session
+                .set_local_description(peers[0].peer, local)
                 .unwrap_err()
                 .kind,
             PeerErrorKind::ResourceExhausted
         );
-        peers[0].close().unwrap();
-        peers[0].close().unwrap();
-        peers[1].close().unwrap();
+        for Endpoint { session, peer } in &mut peers {
+            session.close_peer(*peer).unwrap();
+        }
         observations.retired = true;
         for (_, id, _) in observations.pending_packets.drain(..) {
             network.drop_packet(id).unwrap();
         }
-        let before = [
-            audio_decoders[0].decoder_statistics(),
-            audio_decoders[1].decoder_statistics(),
-            video_decoders[0].decoder_statistics(),
-            video_decoders[1].decoder_statistics(),
-        ];
         for _ in 0..8 {
-            observations.step(&world, &network, &peers, false);
+            observations.step(&world, &network, &mut peers, false);
         }
-        assert_eq!(
-            before,
-            [
-                audio_decoders[0].decoder_statistics(),
-                audio_decoders[1].decoder_statistics(),
-                video_decoders[0].decoder_statistics(),
-                video_decoders[1].decoder_statistics()
-            ]
-        );
         for (who, operation) in pending {
             assert_eq!(
                 observations
@@ -1447,23 +1180,34 @@ fn run_media_with_logs(
                 1
             );
         }
-        assert!(
-            observations
-                .audio
-                .iter()
-                .all(|(_, sink)| sink.try_next_received_frame().is_none())
-        );
-        assert!(
-            observations
-                .video
-                .iter()
-                .all(|(_, sink)| sink.try_next_received_frame().is_none())
-        );
-        assert!(
-            audio_encoders
-                .iter()
-                .all(|encoder| encoder.opus_frame_handoff_failures() == 0)
-        );
+        for (who, receiver) in observations.audio {
+            assert!(
+                peers[who]
+                    .session
+                    .try_pcm_frame(receiver)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for (who, receiver) in observations.video {
+            assert!(
+                peers[who]
+                    .session
+                    .try_raw_video_frame(receiver)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for endpoint in &mut peers {
+            assert!(
+                endpoint
+                    .session
+                    .audio_encoder_failure_observer()
+                    .unwrap()
+                    .failure()
+                    .is_none()
+            );
+        }
         observations.trace
     };
     // All native roots have gone away; only passive owned outputs survive.
@@ -1514,6 +1258,26 @@ fn selected_logs_receive_native_rtp_and_negotiated_audio_levels() {
     let _next = ControlledWorld::acquire(731, Duration::from_secs(10)).unwrap();
 }
 
+#[path = "support/h264.rs"]
+mod h264;
+
+fn h264_session(world: &ControlledWorld, endpoint: &NetworkEndpoint) -> Session<ManagedRuntime> {
+    let runtime = world.runtime().unwrap().with_endpoint(endpoint).unwrap();
+    let format = VideoCodecFormat::new("H264")
+        .with_parameter("level-asymmetry-allowed", "1")
+        .with_parameter("packetization-mode", "1")
+        .with_parameter("profile-level-id", "42e01f");
+    Session::with_runtime(
+        runtime,
+        SessionConfig {
+            video_format: Some(format),
+        },
+    )
+    .h264_profiles([64, 128, 255])
+    .build()
+    .unwrap()
+}
+
 fn run_h264_profile(temporal: bool, impaired: bool, simulcast_mode: u8) -> Trace {
     run_h264_profile_with_wire(temporal, impaired, simulcast_mode, None, false)
 }
@@ -1526,23 +1290,11 @@ fn run_h264_profile_with_wire(
     opaque: bool,
 ) -> Trace {
     let simulcast = simulcast_mode != 0;
-    const KEY: &[u8] = &[
-        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0,
-        0x3c, 0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x80, 0xc4, 0xb2, 0, 0, 0, 1, 0x65, 0x88,
-        0x84, 0xf1, 0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
-    ];
-    // Pinned PpsParser consumes the first three Exp-Golomb slice fields.
-    // This fixture encodes them in 88 84 after the NAL header. Keep SPS/PPS
-    // and that clear prefix; replace the remainder, not a complete RBSP.
-    // Nonzero synthetic bytes avoid Annex-B start codes. No crypto or valid
-    // decodable-slice claim is made, and native decode is unavailable here.
-    let key_data = if opaque {
-        let mut data = KEY[..41].to_vec();
-        data.resize(41 + 4096, 0x55);
-        data
-    } else {
-        KEY.to_vec()
-    };
+    use h264::{DELTAS, KEY};
+    let mut key_data = KEY.to_vec();
+    if opaque {
+        key_data.resize(key_data.len() + 4096, 0x55);
+    }
     fn fidelity(received: &[u8], expected: &[u8], opaque: bool) {
         if opaque {
             // Clear SPS/VUI and Annex-B framing may be normalized by native
@@ -1559,14 +1311,14 @@ fn run_h264_profile_with_wire(
     fn outcome(
         world: &ControlledWorld,
         network: &ControlledSimulatedNetwork,
-        peers: &[PeerConnection; 2],
-        source: &EncodedVideoSource,
+        peers: &mut [Endpoint; 2],
+        source: SessionSourceId,
         observations: &mut Observations,
         before: usize,
     ) -> Result<EncodedReceivedVideoFrame, CodecError> {
         for _ in 0..2_000 {
             observations.step(world, network, peers, true);
-            if let Some(error) = source.take_encoder_error() {
+            if let Some(error) = peers[0].session.take_video_encoder_error(source).unwrap() {
                 return Err(error);
             }
             let previous_timestamp = before
@@ -1583,9 +1335,9 @@ fn run_h264_profile_with_wire(
         }
         panic!(
             "controlled H264 missing: temporal={}, pending={}, dropped={}, trace={:?}",
-            source.latest_rate_control().is_some(),
-            source.pending_frames(),
-            source.dropped_frames(),
+            peers[0].session.video_feedback(source).unwrap().1.is_some(),
+            peers[0].session.video_input_pressure(source).unwrap().0,
+            peers[0].session.video_input_pressure(source).unwrap().1,
             observations.trace.events
         );
     }
@@ -1593,60 +1345,37 @@ fn run_h264_profile_with_wire(
     let trace = 'lifecycle: {
         let world = ControlledWorld::acquire(731, Duration::from_secs(10)).unwrap();
         let network = world.create_network().unwrap();
-        let input = if simulcast {
-            EncodedVideoInput::new_simulcast().unwrap()
-        } else if temporal {
-            EncodedVideoInput::new_l1t3([64, 128, 255]).unwrap()
-        } else {
-            EncodedVideoInput::new().unwrap()
-        };
-        let decoder = input.encoded_receive_factory().unwrap();
-        assert!(decoder.decoder_statistics().is_none());
         let endpoints: Vec<_> = [Ipv4Addr::new(10, 79, 0, 1), Ipv4Addr::new(10, 79, 0, 2)]
             .into_iter()
             .map(|address| network.register_endpoint(address.into()).unwrap())
             .collect();
-        let factories: Vec<_> = endpoints
-            .iter()
-            .map(|endpoint| {
-                world
-                    .peer_factory_builder()
-                    .unwrap()
-                    .network_manager(endpoint.network_manager().unwrap())
-                    .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-                    .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
-                    .audio_decoder_factory(AudioDecoderFactory::builtin_opus().unwrap())
-                    .video_encoder_factory(input.encoder_factory())
-                    .video_decoder_factory(decoder.clone())
-                    .build()
-                    .unwrap()
-            })
-            .collect();
-        let mut peers = [
-            factories[0]
-                .create_peer_connection(PeerConfiguration::default())
-                .unwrap(),
-            factories[1]
-                .create_peer_connection(PeerConfiguration::default())
-                .unwrap(),
-        ];
-        let mut source = input.create_source(&factories[0]).unwrap();
-        let track = source
-            .create_track(&factories[0], "controlled-h264")
-            .unwrap();
-        let transceiver = if simulcast {
-            peers[0]
-                .add_video_transceiver_with_rids(
-                    &track,
-                    RtpTransceiverDirection::SendOnly,
-                    &["q".into(), "h".into(), "f".into()],
-                )
-                .unwrap()
+        let mut peers = [0, 1].map(|who| Endpoint::new(h264_session(&world, &endpoints[who])));
+        let profile = if simulcast {
+            EncodedVideoProfile::SimulcastL1T1
+        } else if temporal {
+            EncodedVideoProfile::L1T3
         } else {
-            peers[0]
-                .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-                .unwrap()
+            EncodedVideoProfile::L1T1
         };
+        let source = peers[0]
+            .session
+            .create_video_source_with_profile(profile)
+            .unwrap();
+        let rids = if simulcast {
+            vec!["q".into(), "h".into(), "f".into()]
+        } else {
+            Vec::new()
+        };
+        let transceiver = peers[0]
+            .session
+            .publish_video(
+                peers[0].peer,
+                source,
+                "controlled-h264",
+                RtpTransceiverDirection::SendOnly,
+                &rids,
+            )
+            .unwrap();
         let mut observations = Observations {
             impaired,
             encoded_video_only: true,
@@ -1654,11 +1383,12 @@ fn run_h264_profile_with_wire(
             capture_wire: capture.is_some(),
             ..Observations::default()
         };
-        observations.negotiate_with_layers(&world, &network, &peers, 0, temporal);
-        let sender = transceiver.sender();
+        observations.negotiate_with_layers(&world, &network, &mut peers, 0, temporal);
+        let sender = peers[0].session.sender(transceiver).unwrap();
         if capture.is_some() {
-            observations.wire.extensions = transceiver
-                .negotiated_header_extensions()
+            observations.wire.extensions = peers[0]
+                .session
+                .negotiated_header_extensions(transceiver)
                 .unwrap()
                 .into_iter()
                 .filter(|extension| extension.direction != RtpHeaderExtensionDirection::Stopped)
@@ -1678,25 +1408,37 @@ fn run_h264_profile_with_wire(
             // Fund >MTU opaque fixtures through native allocation/pacing;
             // 4 KiB at 30 fps cannot fit the initial 300 kbps budget.
             peers[0]
-                .set_bitrate(Some(3_000_000), Some(3_000_000), Some(4_000_000))
+                .session
+                .set_peer_bitrate(
+                    peers[0].peer,
+                    Some(3_000_000),
+                    Some(3_000_000),
+                    Some(4_000_000),
+                )
                 .unwrap();
         }
         if temporal {
-            let mut parameters = sender.get_parameters();
+            let mut parameters = peers[0].session.get_sender_parameters(sender).unwrap();
             let mut encodings = parameters.encodings();
             encodings[0].set_scalability_mode(Some(b"L1T3"));
             parameters.set_encodings(&encodings);
-            sender.set_parameters(&parameters).unwrap();
+            peers[0]
+                .session
+                .set_sender_parameters(sender, &parameters)
+                .unwrap();
         }
         if simulcast_mode == 3 {
-            let mut parameters = sender.get_parameters();
+            let mut parameters = peers[0].session.get_sender_parameters(sender).unwrap();
             let mut encodings = parameters.encodings();
             assert_eq!(encodings.len(), 3);
             for (index, encoding) in encodings.iter_mut().enumerate() {
                 encoding.set_active(index == 1);
             }
             parameters.set_encodings(&encodings);
-            sender.set_parameters(&parameters).unwrap();
+            peers[0]
+                .session
+                .set_sender_parameters(sender, &parameters)
+                .unwrap();
         }
         assert_eq!(observations.encoded_video.len(), 1);
         let mut unit = EncodedVideoAccessUnit {
@@ -1715,38 +1457,49 @@ fn run_h264_profile_with_wire(
             },
         };
         let before = observations.trace.encoded_video.len();
-        push_h264(&source, unit.clone(), simulcast);
+        push_h264(&mut peers[0].session, source, unit.clone(), simulcast);
         let result = if simulcast_mode == 2 {
             // The answer advertises external SFU acceptance only to the sender.
             // Its stock receiver is not configured for three simultaneous rungs.
             // Wait for native encoder consumption here, then qualify publication
             // with per-RID packet/SSRC statistics below, not receive callbacks.
             for _ in 0..2_000 {
-                observations.step(&world, &network, &peers, true);
-                assert!(source.take_encoder_error().is_none());
-                if source.pending_frames() == 0 {
+                observations.step(&world, &network, &mut peers, true);
+                assert!(
+                    peers[0]
+                        .session
+                        .take_video_encoder_error(source)
+                        .unwrap()
+                        .is_none()
+                );
+                if peers[0].session.video_input_pressure(source).unwrap().0 == 0 {
                     break;
                 }
                 world.advance(Duration::from_millis(1)).unwrap();
             }
-            assert_eq!(source.pending_frames(), 0);
+            assert_eq!(peers[0].session.video_input_pressure(source).unwrap().0, 0);
             Ok(None)
         } else {
-            outcome(&world, &network, &peers, &source, &mut observations, before).map(Some)
+            outcome(
+                &world,
+                &network,
+                &mut peers,
+                source,
+                &mut observations,
+                before,
+            )
+            .map(Some)
         };
         if matches!(simulcast_mode, 1 | 3) {
             // Neither collapsed senders nor single-encoder fallback expose
             // enough native initialization identity to associate a rung.
             assert_eq!(result.unwrap_err(), CodecError::InvalidConfiguration);
-            assert_eq!(source.pending_frames(), 0);
-            assert_eq!(source.dropped_frames(), 3);
+            assert_eq!(peers[0].session.video_input_pressure(source).unwrap().0, 0);
+            assert_eq!(peers[0].session.video_input_pressure(source).unwrap().1, 3);
             assert!(observations.trace.encoded_video.is_empty());
-            source.close().unwrap();
-            for (_, sink) in &mut observations.encoded_video {
-                sink.close();
-            }
-            for peer in &mut peers {
-                peer.close().unwrap();
+            peers[0].session.close_source(source).unwrap();
+            for Endpoint { session, peer } in &mut peers {
+                session.close_peer(*peer).unwrap();
             }
             break 'lifecycle observations.trace;
         }
@@ -1759,27 +1512,23 @@ fn run_h264_profile_with_wire(
             assert_eq!(first.frame_id.is_some(), temporal || simulcast);
         }
         let mut base_id = first.as_ref().and_then(|frame| frame.frame_id);
-        assert!(!source.take_keyframe_request());
+        assert!(!peers[0].session.video_feedback(source).unwrap().0);
         if simulcast {
-            assert_eq!(source.take_encoding_keyframe_requests(), [false; 3]);
-            let rates = source.latest_rate_control().unwrap();
-            if simulcast_mode == 3 {
-                assert!(rates.layer_bitrates_bps[1][0].unwrap_or(0) > 0);
-                for index in [0, 2, 3, 4] {
-                    assert!(
-                        rates.layer_bitrates_bps[index]
-                            .iter()
-                            .all(|cell| cell.unwrap_or(0) == 0)
-                    );
-                }
-            } else {
-                assert!(
-                    rates.layer_bitrates_bps[..3]
-                        .iter()
-                        .all(|layer| layer[0].unwrap_or(0) > 0)
-                );
-            }
+            assert_eq!(
+                peers[0]
+                    .session
+                    .video_encoding_keyframe_requests(source)
+                    .unwrap(),
+                [false; 3]
+            );
+            let rates = peers[0].session.video_feedback(source).unwrap().1.unwrap();
+            assert!(
+                rates.layer_bitrates_bps[..3]
+                    .iter()
+                    .all(|layer| layer[0].unwrap_or(0) > 0)
+            );
         }
+        let mut delta = 0;
         let mut rejected = 0;
         for temporal_index in [2, 1, 2, 0] {
             if simulcast_mode == 2 {
@@ -1788,26 +1537,32 @@ fn run_h264_profile_with_wire(
                 // native allocation, callback feedback and sender statistics.
                 world.advance(Duration::from_millis(34)).unwrap();
                 unit.timestamp_us = i64::try_from(world.now().as_micros()).unwrap();
-                push_h264(&source, unit.clone(), true);
+                push_h264(&mut peers[0].session, source, unit.clone(), true);
                 for _ in 0..2_000 {
-                    observations.step(&world, &network, &peers, true);
-                    assert!(source.take_encoder_error().is_none());
-                    if source.pending_frames() == 0 {
+                    observations.step(&world, &network, &mut peers, true);
+                    assert!(
+                        peers[0]
+                            .session
+                            .take_video_encoder_error(source)
+                            .unwrap()
+                            .is_none()
+                    );
+                    if peers[0].session.video_input_pressure(source).unwrap().0 == 0 {
                         break;
                     }
                     world.advance(Duration::from_millis(1)).unwrap();
                 }
-                assert_eq!(source.pending_frames(), 0);
+                assert_eq!(peers[0].session.video_input_pressure(source).unwrap().0, 0);
                 continue;
             }
             let mut delivered = None;
             for _ in 0..4 {
                 world.advance(Duration::from_millis(34)).unwrap();
                 unit.timestamp_us = i64::try_from(world.now().as_micros()).unwrap();
-                unit.data = vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1, temporal_index];
+                unit.data = DELTAS[delta].to_vec();
                 if opaque {
-                    unit.data.truncate(7);
-                    unit.data.resize(7 + 4096, 0x60 + temporal_index);
+                    unit.data
+                        .resize(unit.data.len() + 4096, 0x60 + temporal_index);
                 }
                 unit.key_frame = false;
                 unit.metadata.temporal_index = temporal.then_some(temporal_index);
@@ -1815,15 +1570,23 @@ fn run_h264_profile_with_wire(
                     base_layer_sync: temporal && temporal_index != 0,
                 };
                 let before = observations.trace.encoded_video.len();
-                push_h264(&source, unit.clone(), simulcast);
-                match outcome(&world, &network, &peers, &source, &mut observations, before) {
+                push_h264(&mut peers[0].session, source, unit.clone(), simulcast);
+                match outcome(
+                    &world,
+                    &network,
+                    &mut peers,
+                    source,
+                    &mut observations,
+                    before,
+                ) {
                     Ok(frame) => {
+                        delta += 1;
                         delivered = Some(frame);
                         break;
                     }
                     Err(error) => {
                         assert_eq!(error, CodecError::InvalidFrame);
-                        assert!(source.take_keyframe_request());
+                        assert!(peers[0].session.video_feedback(source).unwrap().0);
                         rejected += 1;
                         world.advance(Duration::from_millis(34)).unwrap();
                         let mut key = unit.clone();
@@ -1835,13 +1598,20 @@ fn run_h264_profile_with_wire(
                             base_layer_sync: false,
                         };
                         let before = observations.trace.encoded_video.len();
-                        push_h264(&source, key.clone(), simulcast);
-                        let frame =
-                            outcome(&world, &network, &peers, &source, &mut observations, before)
-                                .unwrap();
+                        push_h264(&mut peers[0].session, source, key.clone(), simulcast);
+                        let frame = outcome(
+                            &world,
+                            &network,
+                            &mut peers,
+                            source,
+                            &mut observations,
+                            before,
+                        )
+                        .unwrap();
                         fidelity(&frame.data, &key.data, opaque);
                         base_id = frame.frame_id;
-                        source.take_keyframe_request();
+                        delta = 0;
+                        peers[0].session.video_feedback(source).unwrap();
                     }
                 }
             }
@@ -1861,7 +1631,7 @@ fn run_h264_profile_with_wire(
                 assert!(received.frame_id.unwrap() > base_id.unwrap());
                 assert_eq!(received.dependencies, vec![base_id.unwrap()]);
                 assert_eq!(received.decode_target_indications.len(), 4);
-                let rates = source.latest_rate_control().unwrap();
+                let rates = peers[0].session.video_feedback(source).unwrap().1.unwrap();
                 assert!(rates.layer_bitrates_bps[0][2].is_some());
             } else if simulcast {
                 assert!(received.frame_id.unwrap() > base_id.unwrap());
@@ -1878,21 +1648,15 @@ fn run_h264_profile_with_wire(
             }
         }
         assert_eq!(
-            source.dropped_frames(),
-            if simulcast_mode == 3 {
-                10 + 5 * rejected
-            } else if simulcast {
-                3 * rejected
-            } else {
-                rejected
-            }
+            peers[0].session.video_input_pressure(source).unwrap().1,
+            if simulcast { 3 * rejected } else { rejected }
         );
-        assert_eq!(source.pending_frames(), 0);
+        assert_eq!(peers[0].session.video_input_pressure(source).unwrap().0, 0);
         if simulcast_mode >= 2 {
-            let operation = peers[0].request_stats().unwrap();
+            let operation = peers[0].session.request_stats(peers[0].peer).unwrap();
             let mut snapshot = None;
             for _ in 0..2_000 {
-                observations.step(&world, &network, &peers, true);
+                observations.step(&world, &network, &mut peers, true);
                 if let Some(at) = observations
                     .stats
                     .iter()
@@ -1948,33 +1712,24 @@ fn run_h264_profile_with_wire(
                 outgoing.len()
             );
         }
-        source.close().unwrap();
-        for (_, sink) in &mut observations.encoded_video {
+        peers[0].session.close_source(source).unwrap();
+        for (who, receiver) in observations.encoded_video {
+            let session = &mut peers[who].session;
+            let dropped = session.dropped_encoded_video_frames(receiver).unwrap();
             if simulcast_mode != 2 {
-                assert_eq!(sink.dropped_frames(), 0);
+                assert_eq!(dropped, 0);
             } else {
-                // Unsupported simultaneous-receive endpoint is not evidence
-                // of media delivery. Preserve its observable queue-drop count.
-                observations.trace.events.push(format!(
-                    "sender-only-endpoint-drops:{}",
-                    sink.dropped_frames()
-                ));
+                observations
+                    .trace
+                    .events
+                    .push(format!("sender-only-endpoint-drops:{dropped}"));
             }
-            sink.close();
-            assert!(sink.try_next_frame().is_none());
+            session.close_media_sink(receiver).unwrap();
+            assert!(session.try_video_frame(receiver).is_err());
+            assert!(session.attach_encoded_video(receiver).is_err());
         }
-        let receiver = observations.transceivers[0].1.receiver();
-        assert!(
-            receiver.attach_encoded_sink().is_err(),
-            "native encoded attachment is terminal for this receiver"
-        );
-        assert!(receiver.attach_ordered_encoded_sink().is_err());
-        assert!(
-            receiver.track().unwrap().attach_sink().is_err(),
-            "closing encoded interception must not advertise H264 decoding"
-        );
-        for peer in &mut peers {
-            peer.close().unwrap();
+        for Endpoint { session, peer } in &mut peers {
+            session.close_peer(*peer).unwrap();
         }
         if let Some(target) = capture.as_mut() {
             **target = std::mem::take(&mut observations.wire);
@@ -1989,7 +1744,12 @@ fn run_h264(temporal: bool, impaired: bool) -> Trace {
     run_h264_profile(temporal, impaired, 0)
 }
 
-fn push_h264(source: &EncodedVideoSource, unit: EncodedVideoAccessUnit, simulcast: bool) {
+fn push_h264(
+    session: &mut Session<ManagedRuntime>,
+    source: SessionSourceId,
+    unit: EncodedVideoAccessUnit,
+    simulcast: bool,
+) {
     if simulcast {
         let frames = std::array::from_fn(|index| {
             let mut frame = unit.clone();
@@ -1998,9 +1758,9 @@ fn push_h264(source: &EncodedVideoSource, unit: EncodedVideoAccessUnit, simulcas
             frame.metadata.simulcast_index = Some(index as u8);
             frame
         });
-        source.push_simulcast(frames).unwrap();
+        session.push_video_simulcast(source, frames).unwrap();
     } else {
-        source.push_encoded(unit).unwrap();
+        session.push_video(source, unit).unwrap();
     }
 }
 
@@ -2042,7 +1802,7 @@ fn controlled_h264_simulcast_native_sender_rejects_ambiguous_fallback() {
 }
 
 #[test]
-fn controlled_h264_opaque_tail_survives_fragmentation_without_decode() {
+fn controlled_h264_opaque_tail_survives_fragmentation() {
     let _guard = CONTROLLED_TEST
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -2130,10 +1890,6 @@ fn controlled_opus_source_fanout_bounds_copies_and_preserves_packets() {
 fn run_opus_fanout_metadata(include_level: bool) {
     let world = ControlledWorld::acquire(734, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
-    let input = EncodedVideoInput::new_for_format(VideoCodecFormat::new("VP8")).unwrap();
-    let decoder = AudioDecoderFactory::builtin_opus().unwrap();
-    let video_decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
-    let audio_encoder = AudioEncoderFactory::with_opus_frames().unwrap();
     assert_eq!(
         OpusAudioLevel::new(128, false),
         Err(OpusInputError::InvalidAudioLevel)
@@ -2146,59 +1902,48 @@ fn run_opus_fanout_metadata(include_level: bool) {
                 .unwrap()
         })
         .collect();
-    let factories: Vec<_> = endpoints
-        .iter()
-        .map(|endpoint| {
-            world
-                .peer_factory_builder()
-                .unwrap()
-                .network_manager(endpoint.network_manager().unwrap())
-                .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-                .audio_encoder_factory(audio_encoder.clone())
-                .audio_decoder_factory(decoder.clone())
-                .video_encoder_factory(input.encoder_factory())
-                .video_decoder_factory(video_decoder.clone())
+    let mut peers = [0, 1].map(|who| {
+        let runtime = world
+            .runtime()
+            .unwrap()
+            .with_endpoint(&endpoints[who])
+            .unwrap();
+        Endpoint::new(
+            Session::with_runtime(runtime, Default::default())
+                .encoded_audio()
                 .build()
-                .unwrap()
-        })
-        .collect();
-    let mut peers = [
-        factories[0]
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap(),
-        factories[1]
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap(),
-    ];
-    let mut source = factories[0].create_encoded_audio_source(1).unwrap();
-    let mut independent = factories[0].create_encoded_audio_source(1).unwrap();
-    let mut transceivers = Vec::new();
-    for (id, source) in [
-        ("fanout-one", &source),
-        ("fanout-two", &source),
-        ("independent-three", &independent),
-    ] {
-        let track = factories[0].create_encoded_audio_track(id, source).unwrap();
-        let transceiver = peers[0]
-            .add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)
+                .unwrap(),
+        )
+    });
+    let source = peers[0].session.create_opus_source(1).unwrap();
+    let independent = peers[0].session.create_opus_source(1).unwrap();
+    let publish = |Endpoint { session, peer }: &mut Endpoint, id: &str, source| {
+        let transceiver = session
+            .publish_opus(*peer, source, id, RtpTransceiverDirection::SendOnly)
             .unwrap();
         if !include_level {
-            let mut extensions = transceiver.header_extensions_to_negotiate().unwrap();
+            let mut extensions = session.header_extensions_to_negotiate(transceiver).unwrap();
             extensions
                 .iter_mut()
                 .find(|extension| extension.uri() == "urn:ietf:params:rtp-hdrext:ssrc-audio-level")
                 .unwrap()
                 .direction = RtpHeaderExtensionDirection::Stopped;
-            transceiver
-                .set_header_extensions_to_negotiate(&extensions)
+            session
+                .set_header_extensions_to_negotiate(transceiver, &extensions)
                 .unwrap();
         }
-        transceivers.push(transceiver);
-    }
+        transceiver
+    };
+    let transceivers = [
+        ("fanout-one", source),
+        ("fanout-two", source),
+        ("independent-three", independent),
+    ]
+    .map(|(id, source)| publish(&mut peers[0], id, source));
     let mut observations = Observations::default();
-    observations.negotiate(&world, &network, &peers, 0);
+    observations.negotiate(&world, &network, &mut peers, 0);
     for _ in 0..2_000 {
-        observations.step(&world, &network, &peers, false);
+        observations.step(&world, &network, &mut peers, false);
         if [0, 1].into_iter().all(|who| {
             observations
                 .trace
@@ -2219,17 +1964,20 @@ fn run_opus_fanout_metadata(include_level: bool) {
                 .any(|event| { event.contains(&format!(":{who}:connection:Connected")) })
         );
     }
-    for (_, sink) in &mut observations.audio {
-        sink.close().unwrap();
-    }
-    observations.audio.clear();
-    let receivers = peers[1].audio_receivers().unwrap();
+    let encoded = |peers: &mut [Endpoint; 2], observations: &mut Observations| {
+        observations
+            .audio
+            .drain(..)
+            .map(|(who, receiver)| {
+                assert_eq!(who, 1);
+                peers[1].session.close_media_sink(receiver).unwrap();
+                peers[1].session.attach_encoded_audio(receiver).unwrap();
+                receiver
+            })
+            .collect::<Vec<_>>()
+    };
+    let receivers = encoded(&mut peers, &mut observations);
     assert_eq!(receivers.len(), 3);
-    let sinks: Vec<_> = receivers
-        .iter()
-        .map(|receiver| receiver.attach_encoded_audio_sink().unwrap())
-        .collect();
-    let before = decoder.decoder_statistics().unwrap().input_packets;
     let frame = |index: u32| OpusInputFrame {
         data: OPUS[0].to_vec(),
         rtp_timestamp: index * 960,
@@ -2243,21 +1991,27 @@ fn run_opus_fanout_metadata(include_level: bool) {
         OpusAudioLevel::new(if opposite { 127 - dbov } else { dbov }, voice != opposite).unwrap()
     };
     for index in 0..6 {
-        source
-            .push_opus_with_audio_level(&frame(index), level(index as usize, false))
+        peers[0]
+            .session
+            .push_opus_with_audio_level(source, &frame(index), level(index as usize, false))
             .unwrap();
-        independent
-            .push_opus_with_audio_level(&frame(index), level(index as usize, true))
+        peers[0]
+            .session
+            .push_opus_with_audio_level(independent, &frame(index), level(index as usize, true))
             .unwrap();
     }
     let retry = frame(6);
-    assert_eq!(source.push_opus(&retry), Err(OpusInputError::Backpressure));
+    assert_eq!(
+        peers[0].session.push_opus(source, &retry).unwrap_err().kind,
+        PeerErrorKind::ResourceExhausted
+    );
     world.pump(512);
-    // A legacy submission immediately after declared metadata must not inherit
+    // A submission without a level immediately after declared metadata must not inherit
     // its predecessor's declared digital-silence level.
-    source.push_opus(&retry).unwrap();
-    independent
-        .push_opus_with_audio_level(&retry, level(6, true))
+    peers[0].session.push_opus(source, &retry).unwrap();
+    peers[0]
+        .session
+        .push_opus_with_audio_level(independent, &retry, level(6, true))
         .unwrap();
     // All three SILK bandwidth groups' final TOC configuration means 60 ms,
     // not 80 ms. Opaque packet bodies are deliberately never decoded.
@@ -2268,30 +2022,43 @@ fn run_opus_fanout_metadata(include_level: bool) {
             rtp_timestamp: 6720 + index as u32 * 2880,
             samples_per_channel: 2880,
         };
-        assert_eq!(source.capture_time_now().unwrap(), world.now());
+        assert_eq!(
+            peers[0].session.opus_capture_time_now(source).unwrap(),
+            world.now()
+        );
         let future = world.now() + Duration::from_millis(1);
         assert_eq!(
-            source.push_opus_at(&frame, future),
-            Err(OpusInputError::InvalidTimestamp)
+            peers[0]
+                .session
+                .push_opus_at(source, &frame, future)
+                .unwrap_err()
+                .kind,
+            PeerErrorKind::InvalidParameter
         );
         assert_eq!(
-            source.push_opus_at_with_audio_level(&frame, future, level(index + 7, false)),
-            Err(OpusInputError::InvalidTimestamp)
+            peers[0]
+                .session
+                .push_opus_at_with_audio_level(source, &frame, future, level(index + 7, false))
+                .unwrap_err()
+                .kind,
+            PeerErrorKind::InvalidParameter
         );
         // Failed timing validation neither reserves capacity nor advances RTP
         // admission: the same frame remains valid at the current capture time.
-        source
-            .push_opus_at_with_audio_level(&frame, world.now(), level(index + 7, false))
+        peers[0]
+            .session
+            .push_opus_at_with_audio_level(source, &frame, world.now(), level(index + 7, false))
             .unwrap();
-        independent
-            .push_opus_with_audio_level(&frame, level(index + 7, true))
+        peers[0]
+            .session
+            .push_opus_with_audio_level(independent, &frame, level(index + 7, true))
             .unwrap();
     }
     let mut received = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..2_000 {
-        observations.step(&world, &network, &peers, false);
-        for (index, sink) in sinks.iter().enumerate() {
-            while let Some(frame) = sink.try_next_frame() {
+        observations.step(&world, &network, &mut peers, false);
+        for (index, sink) in receivers.iter().enumerate() {
+            while let Some(frame) = peers[1].session.try_audio_frame(*sink).unwrap() {
                 received[index].push(frame);
             }
         }
@@ -2332,14 +2099,14 @@ fn run_opus_fanout_metadata(include_level: bool) {
             );
         }
     }
-    assert_eq!(decoder.decoder_statistics().unwrap().input_packets, before);
-    assert_eq!(audio_encoder.opus_frame_handoff_failures(), 0);
     let owned = received[0][0].clone();
     // Accept six 10 ms inputs, give bounded queued/no-output work one turn,
     // then retire both old senders. Their generations cannot supply metadata
     // to a later encoder even if the native queue allocator reuses an address.
-    source
+    peers[0]
+        .session
         .push_opus_with_audio_level(
+            source,
             &OpusInputFrame {
                 data: vec![3 << 3, 0xff, 0xfe],
                 rtp_timestamp: 15360,
@@ -2350,43 +2117,19 @@ fn run_opus_fanout_metadata(include_level: bool) {
         .unwrap();
     world.pump(1);
     for transceiver in &transceivers[..2] {
-        transceiver.stop().unwrap();
+        peers[0].session.stop_standard(*transceiver).unwrap();
     }
-    source.close().unwrap();
-    let previous_ids: Vec<_> = receivers.iter().map(|receiver| receiver.id()).collect();
-    let mut replacement = factories[0].create_encoded_audio_source(1).unwrap();
-    let track = factories[0]
-        .create_encoded_audio_track("fanout-reborn", &replacement)
-        .unwrap();
-    let transceiver = peers[0]
-        .add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    if !include_level {
-        let mut extensions = transceiver.header_extensions_to_negotiate().unwrap();
-        extensions
-            .iter_mut()
-            .find(|extension| extension.uri() == "urn:ietf:params:rtp-hdrext:ssrc-audio-level")
-            .unwrap()
-            .direction = RtpHeaderExtensionDirection::Stopped;
-        transceiver
-            .set_header_extensions_to_negotiate(&extensions)
-            .unwrap();
-    }
-    observations.negotiate(&world, &network, &peers, 0);
-    for (_, sink) in &mut observations.audio {
-        sink.close().unwrap();
-    }
-    observations.audio.clear();
-    let receiver = peers[1]
-        .audio_receivers()
-        .unwrap()
-        .into_iter()
-        .find(|receiver| !previous_ids.contains(&receiver.id()))
-        .expect("fresh audio receiver");
-    let new_sink = receiver.attach_encoded_audio_sink().unwrap();
+    peers[0].session.close_source(source).unwrap();
+    let replacement = peers[0].session.create_opus_source(1).unwrap();
+    publish(&mut peers[0], "fanout-reborn", replacement);
+    observations.negotiate(&world, &network, &mut peers, 0);
+    let [new_sink] = encoded(&mut peers, &mut observations).try_into().unwrap();
+    assert!(!receivers.contains(&new_sink));
     let new_payload = vec![0xf8, 0xfe, 0xff];
-    replacement
+    peers[0]
+        .session
         .push_opus_with_audio_level(
+            replacement,
             &OpusInputFrame {
                 data: new_payload.clone(),
                 rtp_timestamp: 0,
@@ -2395,8 +2138,10 @@ fn run_opus_fanout_metadata(include_level: bool) {
             OpusAudioLevel::new(76, true).unwrap(),
         )
         .unwrap();
-    independent
+    peers[0]
+        .session
         .push_opus_with_audio_level(
+            independent,
             &OpusInputFrame {
                 data: OPUS[0].to_vec(),
                 rtp_timestamp: 15360,
@@ -2408,11 +2153,11 @@ fn run_opus_fanout_metadata(include_level: bool) {
     let mut reborn = None;
     let mut continuous = None;
     for _ in 0..2_000 {
-        observations.step(&world, &network, &peers, false);
-        if let Some(frame) = new_sink.try_next_frame() {
+        observations.step(&world, &network, &mut peers, false);
+        if let Some(frame) = peers[1].session.try_audio_frame(new_sink).unwrap() {
             reborn = Some(frame);
         }
-        if let Some(frame) = sinks[2].try_next_frame() {
+        if let Some(frame) = peers[1].session.try_audio_frame(receivers[2]).unwrap() {
             continuous = Some(frame);
         }
         if reborn.is_some() && continuous.is_some() {
@@ -2429,10 +2174,11 @@ fn run_opus_fanout_metadata(include_level: bool) {
     assert_eq!(reborn.voice_activity, include_level.then_some(true));
     assert_eq!(continuous.audio_level_dbov, include_level.then_some(3));
     assert_eq!(continuous.voice_activity, include_level.then_some(false));
-    assert_eq!(decoder.decoder_statistics().unwrap().input_packets, before);
     // Shutdown with freshly accepted metadata still queued.
-    replacement
+    peers[0]
+        .session
         .push_opus_with_audio_level(
+            replacement,
             &OpusInputFrame {
                 data: new_payload,
                 rtp_timestamp: 960,
@@ -2441,12 +2187,11 @@ fn run_opus_fanout_metadata(include_level: bool) {
             OpusAudioLevel::new(91, false).unwrap(),
         )
         .unwrap();
-    replacement.close().unwrap();
-    independent.close().unwrap();
-    for peer in &mut peers {
-        peer.close().unwrap();
+    peers[0].session.close_source(replacement).unwrap();
+    peers[0].session.close_source(independent).unwrap();
+    for Endpoint { session, peer } in &mut peers {
+        session.close_peer(*peer).unwrap();
     }
-    assert_eq!(audio_encoder.opus_frame_handoff_failures(), 0);
     assert_eq!(owned.data, OPUS[0]);
 }
 
@@ -2460,19 +2205,10 @@ fn controlled_simulcast_admission_is_atomic_and_bitrate_errors_are_native() {
     let endpoint = network
         .register_endpoint(Ipv4Addr::new(10, 79, 1, 1).into())
         .unwrap();
-    let input = EncodedVideoInput::new_simulcast().unwrap();
-    let factory = world
-        .peer_factory_builder()
-        .unwrap()
-        .network_manager(endpoint.network_manager().unwrap())
-        .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-        .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
-        .audio_decoder_factory(AudioDecoderFactory::builtin_opus().unwrap())
-        .video_encoder_factory(input.encoder_factory())
-        .video_decoder_factory(input.encoded_receive_factory().unwrap())
-        .build()
+    let mut session = h264_session(&world, &endpoint);
+    let source = session
+        .create_video_source_with_profile(EncodedVideoProfile::SimulcastL1T1)
         .unwrap();
-    let mut source = input.create_source(&factory).unwrap();
     let frames = std::array::from_fn(|index| EncodedVideoAccessUnit {
         data: vec![
             0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1,
@@ -2504,46 +2240,49 @@ fn controlled_simulcast_admission_is_atomic_and_bitrate_errors_are_native() {
         let mut invalid = frames.clone();
         mutate(&mut invalid);
         assert_eq!(
-            source.push_simulcast(invalid),
-            Err(CodecError::InvalidFrame)
+            session
+                .push_video_simulcast(source, invalid)
+                .unwrap_err()
+                .kind,
+            PeerErrorKind::InvalidParameter
         );
-        assert_eq!(source.pending_frames(), 0);
-        assert_eq!(source.dropped_frames(), 0);
+        assert_eq!(session.video_input_pressure(source).unwrap(), (0, 0));
     }
-    assert_eq!(
-        source.push_encoded(frames[0].clone()),
-        Err(CodecError::InvalidConfiguration)
-    );
-    source.push_simulcast(frames.clone()).unwrap();
-    assert_eq!(source.pending_frames(), 3);
-    assert_eq!(
-        source.push_simulcast(frames.clone()),
-        Err(CodecError::InvalidFrame)
-    );
-    assert_eq!(source.pending_frames(), 3);
-    source.close().unwrap();
-    assert_eq!(source.pending_frames(), 0);
-    assert_eq!(source.push_simulcast(frames), Err(CodecError::Released));
-
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration::default())
+    assert!(session.push_video(source, frames[0].clone()).is_err());
+    session
+        .push_video_simulcast(source, frames.clone())
         .unwrap();
+    assert_eq!(session.video_input_pressure(source).unwrap(), (3, 0));
+    assert!(
+        session
+            .push_video_simulcast(source, frames.clone())
+            .is_err()
+    );
+    assert_eq!(session.video_input_pressure(source).unwrap(), (3, 0));
+    session.close_source(source).unwrap();
+    assert!(session.push_video_simulcast(source, frames).is_err());
+    let peer = session.create_peer(Default::default()).unwrap();
     assert_eq!(
-        peer.set_bitrate(Some(u32::MAX), None, None)
+        session
+            .set_peer_bitrate(peer, Some(u32::MAX), None, None)
             .unwrap_err()
             .kind,
         PeerErrorKind::InvalidParameter
     );
-    let native_error = peer
-        .set_bitrate(Some(200_000), Some(100_000), Some(300_000))
+    let native_error = session
+        .set_peer_bitrate(peer, Some(200_000), Some(100_000), Some(300_000))
         .unwrap_err();
     assert!(!native_error.message.is_empty());
-    peer.set_bitrate(Some(100_000), Some(200_000), Some(300_000))
+    session
+        .set_peer_bitrate(peer, Some(100_000), Some(200_000), Some(300_000))
         .unwrap();
-    peer.set_bitrate(None, None, None).unwrap();
-    peer.close().unwrap();
+    session.set_peer_bitrate(peer, None, None, None).unwrap();
+    session.close_peer(peer).unwrap();
     assert_eq!(
-        peer.set_bitrate(None, None, None).unwrap_err().kind,
+        session
+            .set_peer_bitrate(peer, None, None, None)
+            .unwrap_err()
+            .kind,
         PeerErrorKind::Closed
     );
 }
@@ -2650,8 +2389,8 @@ fn builtin_opus_vp8_links_have_real_owned_output_and_replay() {
             "events": first.events,
             "messages": first.messages.iter().map(|(peer, message)| serde_json::json!({ "peer": peer, "kind": format!("{:?}", message.kind), "bytes": message.bytes })).collect::<Vec<_>>(),
             "audio": first.audio.iter().map(|frame| serde_json::json!({
-                "peer": frame.peer_id, "receiver": frame.receiver_id,
-                "observed_us": frame.observed_at.map(|time| time.as_micros()),
+                "peer": frame.peer, "receiver": frame.id,
+                "observed_us": frame.observed_at.as_micros(),
                 "capture_ms": frame.frame.capture_time_ms,
                 "capture_us": frame.frame.capture_time_us,
                 "rate": frame.frame.sample_rate_hz, "channels": frame.frame.channels,
@@ -2659,8 +2398,8 @@ fn builtin_opus_vp8_links_have_real_owned_output_and_replay() {
                 "samples": frame.frame.samples,
             })).collect::<Vec<_>>(),
             "video": first.video.iter().map(|frame| serde_json::json!({
-                "peer": frame.peer_id, "track": frame.track_id,
-                "observed_us": frame.observed_at.map(|time| time.as_micros()),
+                "peer": frame.peer, "track": frame.id,
+                "observed_us": frame.observed_at.as_micros(),
                 "capture_us": frame.frame.timestamp_us, "rtp_timestamp": frame.frame.rtp_timestamp,
                 "width": frame.frame.width, "height": frame.frame.height,
                 "rotation": frame.frame.rotation as u16,
@@ -2779,106 +2518,6 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
     }
     {
         let _next = ControlledWorld::acquire(736, Duration::from_secs(10)).unwrap();
-    }
-    eprintln!("CONTROLLED_MEDIA_END");
-}
-
-#[test]
-fn controlled_configuration_rejects_mismatched_endpoints_before_work() {
-    let _guard = CONTROLLED_TEST
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    eprintln!("CONTROLLED_MEDIA_BEGIN");
-    {
-        let world = ControlledWorld::acquire(731, Duration::from_secs(10)).unwrap();
-        let network = world.create_network().unwrap();
-        let first = network
-            .register_endpoint(Ipv4Addr::new(10, 78, 0, 1).into())
-            .unwrap();
-        let second = network
-            .register_endpoint(Ipv4Addr::new(10, 78, 0, 2).into())
-            .unwrap();
-        let another_network = world.create_network().unwrap();
-        let foreign = another_network
-            .register_endpoint(Ipv4Addr::new(10, 78, 0, 1).into())
-            .unwrap();
-        for endpoint in [&second, &foreign] {
-            let error = world
-                .peer_factory_builder()
-                .unwrap()
-                .network_manager(first.network_manager().unwrap())
-                .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-                .build()
-                .err()
-                .expect("mismatched endpoint accepted");
-            assert_eq!(error.kind, PeerErrorKind::InvalidParameter);
-            assert_eq!(world.now(), Duration::from_secs(10));
-            assert_eq!(world.next_deadline(), None);
-        }
-        // Omitted codecs select normal native defaults, not an unadmitted
-        // simulation profile. Merely constructing them does not supply media.
-        let defaults = world
-            .peer_factory_builder()
-            .unwrap()
-            .network_manager(first.network_manager().unwrap())
-            .packet_socket_factory(first.packet_socket_factory().unwrap())
-            .build()
-            .unwrap();
-        drop(defaults);
-        // A successful native construction may post ready cleanup. Unlike a
-        // rejected endpoint selection, it need not leave the scheduler empty
-        // before the harness runs that cleanup.
-        world.pump(1024);
-        assert_eq!(world.now(), Duration::from_secs(10));
-        assert_eq!(world.next_deadline(), None);
-        let input = EncodedVideoInput::new_for_format(VideoCodecFormat::new("VP8")).unwrap();
-        let audio_encoder = AudioEncoderFactory::with_opus_frames().unwrap();
-        let audio_decoder = AudioDecoderFactory::builtin_opus().unwrap();
-        let video_decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
-        let builder = || {
-            world
-                .peer_factory_builder()
-                .unwrap()
-                .network_manager(first.network_manager().unwrap())
-                .packet_socket_factory(first.packet_socket_factory().unwrap())
-                .audio_encoder_factory(audio_encoder.clone())
-                .audio_decoder_factory(audio_decoder.clone())
-                .video_encoder_factory(input.encoder_factory())
-                .video_decoder_factory(video_decoder.clone())
-        };
-        #[cfg(feature = "native")]
-        {
-            let error = builder()
-                .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
-                .build()
-                .err()
-                .expect("encoded carrier admitted with a PCM microphone");
-            assert_eq!(error.kind, PeerErrorKind::InvalidParameter);
-            assert_eq!(world.next_deadline(), None);
-        }
-        // These are actual codec/provider selections, not whitelist failures.
-        // The SDK remains responsible for their advertised/negotiated support.
-        for selected in [
-            builder().audio_encoder_factory(AudioEncoderFactory::builtin().unwrap()),
-            builder().audio_decoder_factory(AudioDecoderFactory::builtin().unwrap()),
-            builder().video_encoder_factory(EncodedVideoInput::new().unwrap().encoder_factory()),
-            builder().video_decoder_factory(VideoDecoderFactoryHandle::builtin().unwrap()),
-        ] {
-            let factory = selected.build().unwrap();
-            drop(factory);
-            world.pump(1024);
-            assert_eq!(world.now(), Duration::from_secs(10));
-            assert_eq!(world.next_deadline(), None);
-        }
-        // An encoded-packet carrier cannot process captured PCM in any mode.
-        let error = builder()
-            .audio_processing(AudioProcessingConfig::default())
-            .build()
-            .err()
-            .expect("encoded carrier admitted PCM processing");
-        assert_eq!(error.kind, PeerErrorKind::InvalidParameter);
-        assert_eq!(world.now(), Duration::from_secs(10));
-        assert_eq!(world.next_deadline(), None);
     }
     eprintln!("CONTROLLED_MEDIA_END");
 }

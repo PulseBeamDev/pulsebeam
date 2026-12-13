@@ -135,17 +135,6 @@ impl DecodedAudioFrame {
     }
 }
 
-/// Owned decoded PCM with its recipient and receiver identity. `observed_at`
-/// is the controlled timeline at the explicit playout/poll invocation, not a
-/// wall-clock profiling value. Capture timing remains in `frame` when supplied.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReceivedAudioFrame {
-    pub peer_id: Option<u64>,
-    pub receiver_id: String,
-    pub observed_at: Option<std::time::Duration>,
-    pub frame: DecodedAudioFrame,
-}
-
 /// A bounded decoded PCM receiver queue. Closing removes the native sink on
 /// the signaling thread before releasing callback memory. Dropped frames are
 /// accounted for; at most eight blocks are retained. On headless peers,
@@ -154,29 +143,17 @@ pub struct ReceivedAudioFrame {
 pub struct AudioSink {
     native: cxx::UniquePtr<ffi::NativeAudioSink>,
     _peer: Rc<PeerInner>,
-    receiver_id: String,
 }
 
 impl AudioSink {
     pub(crate) fn from_native(
         native: cxx::UniquePtr<ffi::NativeAudioSink>,
         peer: Rc<PeerInner>,
-        receiver_id: String,
     ) -> Self {
         Self {
             native,
             _peer: peer,
-            receiver_id,
         }
-    }
-
-    pub fn try_next_received_frame(&self) -> Option<ReceivedAudioFrame> {
-        self.try_next_frame().map(|frame| ReceivedAudioFrame {
-            peer_id: self._peer.controlled_id,
-            receiver_id: self.receiver_id.clone(),
-            observed_at: self._peer.controlled_time(),
-            frame,
-        })
     }
 
     pub fn try_next_frame(&self) -> Option<DecodedAudioFrame> {

@@ -494,6 +494,14 @@ pub(crate) fn audio_packet_observed(
 }
 
 impl Session<ManagedRuntime> {
+    /// Pending and discarded access units on this producer, not network loss.
+    pub fn video_input_pressure(&self, source: SessionSourceId) -> Result<(usize, u64), PeerError> {
+        let Some(Source::Video(source)) = self.sources.get(&source) else {
+            return Err(missing());
+        };
+        Ok((source.pending_frames(), source.dropped_frames()))
+    }
+
     /// Observe stock encoder output synchronously before packetization.
     /// The original packet always continues to the native sender.
     pub fn observe_pcm_encoder(

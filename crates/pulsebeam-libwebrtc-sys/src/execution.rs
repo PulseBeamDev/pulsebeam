@@ -1004,7 +1004,6 @@ struct DriverInner {
     owners: std::cell::RefCell<DriverOwners>,
     native: cxx::UniquePtr<ffi::NativeDriverThread>,
     clock: ManualClock,
-    next_peer_id: std::cell::Cell<u64>,
     _creator_sequence: PhantomData<Rc<()>>,
 }
 
@@ -1063,7 +1062,6 @@ impl ControlledPeerDriver {
                 owners: std::cell::RefCell::new(DriverOwners::default()),
                 native,
                 clock: clock.clone(),
-                next_peer_id: std::cell::Cell::new(1),
                 _creator_sequence: PhantomData,
             }))
         }
@@ -1114,12 +1112,6 @@ impl ControlledPeerDriver {
 
     pub(crate) fn is_current(&self) -> bool {
         ffi::driver_is_current(self.native())
-    }
-
-    pub(crate) fn allocate_peer_id(&self) -> Option<u64> {
-        let id = self.0.next_peer_id.get();
-        self.0.next_peer_id.set(id.checked_add(1)?);
-        Some(id)
     }
 
     pub(crate) fn clock(&self) -> &ManualClock {
@@ -1181,7 +1173,6 @@ impl ControlledWorld {
             owners: std::cell::RefCell::new(DriverOwners::default()),
             native,
             clock: clock.clone(),
-            next_peer_id: std::cell::Cell::new(1),
             _creator_sequence: PhantomData,
         });
         Ok(Self {

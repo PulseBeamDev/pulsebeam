@@ -1113,17 +1113,6 @@ impl PeerConnectionFactory {
             ice_transport_policy: configuration.ice_transport_policy as u8,
             turn_tls_ca_pem: configuration.turn_tls_ca_pem.unwrap_or_default(),
         };
-        let controlled_id = self
-            .0
-            ._controlled_driver
-            .as_ref()
-            .map(|driver| {
-                driver.allocate_peer_id().ok_or_else(|| PeerError {
-                    kind: PeerErrorKind::InvalidState,
-                    message: "controlled peer identifier exhausted".into(),
-                })
-            })
-            .transpose()?;
         let mut message = String::new();
         let mut native_error_kind = 10;
         let native = ffi::create_peer_connection(
@@ -1142,7 +1131,6 @@ impl PeerConnectionFactory {
             let inner = Rc::new(PeerInner {
                 native,
                 _factory: self.0.clone(),
-                controlled_id,
                 closed: Cell::new(false),
                 sender_tracks: RefCell::new(HashMap::new()),
                 audio_sender_tracks: RefCell::new(HashMap::new()),
@@ -1335,7 +1323,6 @@ impl<T> SenderTrackLease<T> {
 pub(crate) struct PeerInner {
     native: cxx::UniquePtr<ffi::NativePeerConnection>,
     pub(crate) _factory: Rc<FactoryInner>,
-    pub(crate) controlled_id: Option<u64>,
     pub(crate) closed: Cell<bool>,
     pub(crate) sender_tracks: RefCell<HashMap<usize, SenderTrackLease<VideoTrack>>>,
     pub(crate) audio_sender_tracks: RefCell<HashMap<usize, SenderTrackLease<AudioTrack>>>,
@@ -1373,13 +1360,6 @@ impl PeerConnection {
             _ => unreachable!("native channel observer admission"),
         }
     }
-    /// Stable identifier within the controlled world, allocated in peer
-    /// creation order. Owned media outputs carry this recipient identity.
-    /// Ordinary production peers have no controlled identity.
-    pub fn controlled_id(&self) -> Option<u64> {
-        self.inner.controlled_id
-    }
-
     /// Returns a stable snapshot of this peer's video transceivers.
     pub fn video_transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
         Ok(self
@@ -2057,13 +2037,6 @@ impl PeerConnection {
 }
 
 impl PeerInner {
-    pub(crate) fn controlled_time(&self) -> Option<std::time::Duration> {
-        self._factory
-            ._controlled_driver
-            .as_ref()
-            .map(|driver| driver.clock().now())
-    }
-
     pub(crate) fn native(&self) -> &ffi::NativePeerConnection {
         self.native.as_ref().expect("validated peer connection")
     }

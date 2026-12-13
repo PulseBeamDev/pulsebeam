@@ -479,16 +479,6 @@ impl VideoTrack {
     }
 }
 
-/// Owned CPU frame with its recipient and wire track identity. Diagnostic
-/// observation timing follows the controlled world, without advancing it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReceivedVideoFrame {
-    pub peer_id: Option<u64>,
-    pub track_id: String,
-    pub observed_at: Option<std::time::Duration>,
-    pub frame: VideoFrame,
-}
-
 fn poll_raw_video_frame(native: &ffi::NativeVideoSink) -> Option<VideoFrame> {
     VideoFrame::from_native(ffi::video_sink_take_frame(native).as_ref()?).ok()
 }
@@ -532,24 +522,6 @@ impl VideoSink {
         ffi::close_video_sink(self.native())
             .then_some(())
             .ok_or_else(|| native_error("failed to detach video sink"))
-    }
-    pub fn try_next_received_frame(&self) -> Option<ReceivedVideoFrame> {
-        self.try_next_frame().map(|frame| ReceivedVideoFrame {
-            peer_id: self
-                ._track
-                ._peer
-                .as_ref()
-                .and_then(|peer| peer.controlled_id),
-            track_id: ffi::video_track_id(
-                self._track.native.as_ref().expect("validated video track"),
-            ),
-            observed_at: self
-                ._track
-                ._peer
-                .as_ref()
-                .and_then(|peer| peer.controlled_time()),
-            frame,
-        })
     }
     pub fn try_next_frame(&self) -> Option<VideoFrame> {
         if self
@@ -1012,11 +984,7 @@ impl RtpReceiver {
                     .into(),
             });
         }
-        Ok(crate::AudioSink::from_native(
-            native,
-            self.peer.clone(),
-            self.id(),
-        ))
+        Ok(crate::AudioSink::from_native(native, self.peer.clone()))
     }
 
     /// Receive encoded Opus without decoding. Select this instead of a decoded

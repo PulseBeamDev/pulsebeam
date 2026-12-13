@@ -1,10 +1,5 @@
 use super::*;
-
-const KEY: &[u8] = &[
-    0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c,
-    0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x80, 0xc4, 0xb2, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0xf1,
-    0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
-];
+use h264::KEY;
 fn unit(world: &ControlledWorld, profile: EncodedVideoProfile, tag: u8) -> EncodedVideoAccessUnit {
     let mut data = KEY.to_vec();
     // An unregistered-user-data SEI, not a fabricated decoded-pixel witness.
@@ -47,77 +42,51 @@ fn run_pair(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
 fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
     let world = ControlledWorld::acquire(1209, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
-    let input = EncodedVideoInput::new_h264_profiles([64, 128, 255]).unwrap();
     let endpoints: Vec<_> = [Ipv4Addr::new(10, 83, 0, 1), Ipv4Addr::new(10, 83, 0, 2)]
         .into_iter()
         .map(|ip| network.register_endpoint(ip.into()).unwrap())
         .collect();
-    let factories: Vec<_> = endpoints
-        .iter()
-        .map(|endpoint| {
-            world
-                .peer_factory_builder()
-                .unwrap()
-                .network_manager(endpoint.network_manager().unwrap())
-                .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-                .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
-                .audio_decoder_factory(AudioDecoderFactory::builtin_opus().unwrap())
-                .video_encoder_factory(input.encoder_factory())
-                .video_decoder_factory(input.encoded_receive_factory().unwrap())
-                .build()
-                .unwrap()
-        })
-        .collect();
-    let mut peers = [
-        factories[0]
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap(),
-        factories[1]
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap(),
-    ];
-    let mut sources: Vec<_> = profiles
-        .iter()
-        .map(|&p| input.create_source_with_profile(&factories[0], p).unwrap())
-        .collect();
-    assert_ne!(sources[0].stream_id(), sources[1].stream_id());
-    let senders: Vec<_> = sources
-        .iter()
-        .enumerate()
-        .map(|(i, source)| {
-            let track = source
-                .create_track(&factories[0], &format!("mixed-{i}"))
-                .unwrap();
-            if profiles[i] == EncodedVideoProfile::SimulcastL1T1 {
-                peers[0]
-                    .add_video_transceiver_with_rids(
-                        &track,
-                        RtpTransceiverDirection::SendOnly,
-                        &["q".into(), "h".into(), "f".into()],
-                    )
-                    .unwrap()
-                    .sender()
-            } else {
-                peers[0]
-                    .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-                    .unwrap()
-                    .sender()
-            }
-        })
-        .collect();
+    let mut peers = [0, 1].map(|who| Endpoint::new(h264_session(&world, &endpoints[who])));
+    let sources = profiles.map(|profile| {
+        peers[0]
+            .session
+            .create_video_source_with_profile(profile)
+            .unwrap()
+    });
+    let senders = [0, 1].map(|i| {
+        let rids = if profiles[i] == EncodedVideoProfile::SimulcastL1T1 {
+            vec!["q".into(), "h".into(), "f".into()]
+        } else {
+            Vec::new()
+        };
+        let transceiver = peers[0]
+            .session
+            .publish_video(
+                peers[0].peer,
+                sources[i],
+                &format!("mixed-{i}"),
+                RtpTransceiverDirection::SendOnly,
+                &rids,
+            )
+            .unwrap();
+        peers[0].session.sender(transceiver).unwrap()
+    });
     let mut observations = Observations {
         impaired,
         encoded_video_only: true,
         ..Observations::default()
     };
-    observations.negotiate_with_layers(&world, &network, &peers, 0, true);
+    observations.negotiate_with_layers(&world, &network, &mut peers, 0, true);
     for (i, sender) in senders.iter().enumerate() {
         if profiles[i] == EncodedVideoProfile::L1T3 {
-            let mut parameters = sender.get_parameters();
+            let mut parameters = peers[0].session.get_sender_parameters(*sender).unwrap();
             let mut encodings = parameters.encodings();
             encodings[0].set_scalability_mode(Some(b"L1T3"));
             parameters.set_encodings(&encodings);
-            sender.set_parameters(&parameters).unwrap();
+            peers[0]
+                .session
+                .set_sender_parameters(*sender, &parameters)
+                .unwrap();
         }
     }
     for round in 0..3 {
@@ -130,7 +99,8 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
                 continue;
             }
             push_h264(
-                &sources[i],
+                &mut peers[0].session,
+                sources[i],
                 unit(&world, profiles[i], 0x51 + i as u8),
                 profiles[i] == EncodedVideoProfile::SimulcastL1T1,
             );
@@ -144,16 +114,21 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
                 for i in 0..2 {
                     if profiles[i] != EncodedVideoProfile::SimulcastL1T1 {
                         push_h264(
-                            &sources[i],
+                            &mut peers[0].session,
+                            sources[i],
                             unit(&world, profiles[i], 0x51 + i as u8),
                             false,
                         );
                     }
                 }
             }
-            observations.step(&world, &network, &peers, true);
+            observations.step(&world, &network, &mut peers, true);
             for i in 0..2 {
-                if let Some(error) = sources[i].take_encoder_error() {
+                if let Some(error) = peers[0]
+                    .session
+                    .take_video_encoder_error(sources[i])
+                    .unwrap()
+                {
                     assert_eq!(profiles[i], EncodedVideoProfile::SimulcastL1T1);
                     assert_eq!(error, CodecError::InvalidConfiguration);
                     declined[i] = true;
@@ -189,12 +164,22 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
                     .find(|(_, frame)| contains_tag(frame, 0x51 + i as u8))
                     .unwrap()
                     .1;
-                assert_eq!(frame.ssrc, senders[i].ssrc());
+                assert_eq!(
+                    frame.ssrc,
+                    peers[0].session.sender_ssrc(senders[i]).unwrap()
+                );
                 assert_eq!(frame.data, unit(&world, profiles[i], 0x51 + i as u8).data);
                 // Negotiated DD describes even L1T1's base temporal layer.
                 // Its native inference is not an input metadata echo.
                 assert_eq!(frame.temporal_index, Some(0));
-                assert!(sources[i].latest_rate_control().is_some());
+                assert!(
+                    peers[0]
+                        .session
+                        .video_feedback(sources[i])
+                        .unwrap()
+                        .1
+                        .is_some()
+                );
             }
         }
     }
@@ -204,26 +189,30 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
     } else {
         EncodedVideoProfile::L1T3
     };
-    let mut replacement = input
-        .create_source_with_profile(&factories[0], replacement_profile)
+    let replacement = peers[0]
+        .session
+        .create_video_source_with_profile(replacement_profile)
         .unwrap();
-    let track = replacement
-        .create_track(&factories[0], "mixed-replacement")
+    peers[0]
+        .session
+        .replace_video_source(senders[0], Some(replacement), "mixed-replacement")
         .unwrap();
-    senders[0].set_track(Some(&track)).unwrap();
-    let mut parameters = senders[0].get_parameters();
+    let mut parameters = peers[0].session.get_sender_parameters(senders[0]).unwrap();
     let mut encodings = parameters.encodings();
     encodings[0].set_scalability_mode(
         (replacement_profile == EncodedVideoProfile::L1T3).then_some(b"L1T3"),
     );
     parameters.set_encodings(&encodings);
-    senders[0].set_parameters(&parameters).unwrap();
+    peers[0]
+        .session
+        .set_sender_parameters(senders[0], &parameters)
+        .unwrap();
     // Caller-driven reconfiguration progress, not an implicit SetTrack ack.
     for _ in 0..20 {
-        observations.step(&world, &network, &peers, true);
+        observations.step(&world, &network, &mut peers, true);
         world.advance(Duration::from_millis(1)).unwrap();
     }
-    sources[0].close().unwrap();
+    peers[0].session.close_source(sources[0]).unwrap();
     world.advance(Duration::from_millis(40)).unwrap();
     let sibling = profiles[1] != EncodedVideoProfile::SimulcastL1T1;
     let before = observations.trace.encoded_video.len();
@@ -232,17 +221,25 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
         // Native source/mode reconfiguration may drop its first frame. Keep
         // publishing within the caller's explicit capture/progress budget.
         if step % 40 == 0 {
-            replacement
-                .push_encoded(unit(&world, replacement_profile, 0x71))
+            peers[0]
+                .session
+                .push_video(replacement, unit(&world, replacement_profile, 0x71))
                 .unwrap();
             if sibling {
-                sources[1]
-                    .push_encoded(unit(&world, profiles[1], 0x72))
+                peers[0]
+                    .session
+                    .push_video(sources[1], unit(&world, profiles[1], 0x72))
                     .unwrap();
             }
         }
-        observations.step(&world, &network, &peers, true);
-        assert!(replacement.take_encoder_error().is_none());
+        observations.step(&world, &network, &mut peers, true);
+        assert!(
+            peers[0]
+                .session
+                .take_video_encoder_error(replacement)
+                .unwrap()
+                .is_none()
+        );
         let fresh = &observations.trace.encoded_video[before..];
         delivered = [(0, replacement_profile, 0x71), (1, profiles[1], 0x72)]
             .into_iter()
@@ -252,7 +249,10 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
                 else {
                     return false;
                 };
-                assert_eq!(frame.ssrc, senders[index].ssrc());
+                assert_eq!(
+                    frame.ssrc,
+                    peers[0].session.sender_ssrc(senders[index]).unwrap()
+                );
                 assert_eq!(frame.data, unit(&world, profile, tag).data);
                 true
             });
@@ -264,23 +264,26 @@ fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
     assert!(
         delivered,
         "cross-profile replacement {profiles:?} -> {replacement_profile:?} did not deliver; drops={}, rates={:?}, encoder_error={:?}",
-        replacement.dropped_frames(),
-        replacement.latest_rate_control(),
-        replacement.take_encoder_error()
+        peers[0]
+            .session
+            .video_input_pressure(replacement)
+            .unwrap()
+            .1,
+        peers[0].session.video_feedback(replacement).unwrap().1,
+        peers[0]
+            .session
+            .take_video_encoder_error(replacement)
+            .unwrap()
     );
-    replacement.close().unwrap();
-    for source in &mut sources {
-        source.close().unwrap();
-    }
-    for (_, sink) in &mut observations.encoded_video {
-        sink.close();
+    for source in [replacement, sources[0], sources[1]] {
+        peers[0].session.close_source(source).unwrap();
     }
     observations.retired = true;
-    for peer in &mut peers {
-        peer.close().unwrap();
+    for Endpoint { session, peer } in &mut peers {
+        session.close_peer(*peer).unwrap();
     }
     for _ in 0..20 {
-        observations.step(&world, &network, &peers, false);
+        observations.step(&world, &network, &mut peers, false);
         world.advance(Duration::from_millis(1)).unwrap();
     }
     observations.trace
