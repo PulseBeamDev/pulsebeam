@@ -197,6 +197,63 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     assert_eq!(delivery.packet.position, 2);
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
+    let source = publisher.source();
+    let install = |sink: &Sink| {
+        control
+            .try_install(&source, sink, grant(&source, sink))
+            .unwrap()
+    };
+    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None);
+    let (other, mut replaced) = control.subscriber(ConnectionId::new(), None);
+    let _live = install(&sink);
+    let old = install(&other);
+
+    let mut service = ManagedService::without_socket(driver);
+    publisher.publish(packet(65_534, Some(&[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
+    publisher.publish(packet(65_536, Some(&[0xc0, 0, 12])));
+    turn(&mut service);
+    assert!(stable.try_receive().unwrap().dd.is_some());
+    assert!(replaced.try_receive().unwrap().dd.is_some());
+    assert!(stable.try_receive().is_none());
+
+    old.revoke();
+    let successor = install(&other);
+    publisher.publish(packet(65_535, Some(&[0xc0, 0, 11])));
+    publisher.publish(packet(65_535, Some(&[0xc0, 0, 11])));
+    publisher.publish(packet(65_537, Some(&[0xc0, 0, 13])));
+    turn(&mut service);
+    assert!(successor.is_live());
+    for frame in 11..=13 {
+        let delivery = stable.try_receive().unwrap();
+        assert_eq!(delivery.dd.unwrap().frame, frame);
+    }
+    assert!(stable.try_receive().is_none());
+    assert_eq!(replaced.try_receive().unwrap().packet.position, 65_537);
+    assert!(replaced.try_receive().is_none());
+
+    // With no more input, settle the missing position on the actor deadline.
+    let start = Instant::now();
+    publisher.publish(packet(65_539, Some(&[0xc0, 0, 15])));
+    pulsebeam_runtime::select! {
+        result = &mut service => panic!("publication stopped: {result:?}"),
+        ready = pulsebeam_runtime::time::timeout(MAX_AGE, stable.readable()) => assert!(ready.unwrap()),
+    }
+    assert_eq!(
+        Instant::now().saturating_duration_since(start),
+        DD_REORDER_WAIT
+    );
+    let released = stable.try_receive().unwrap();
+    assert_eq!(released.packet.position, 65_539);
+    assert!(released.dd.is_none());
+    publisher.publish(packet(65_538, Some(&[0xc0, 0, 14])));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+}
+
 #[test]
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, actor, driver) = Control::fixture(publication());

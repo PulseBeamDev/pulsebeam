@@ -18,6 +18,11 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn has_gap_before(&self, position: u64) -> bool {
+        self.high
+            .is_some_and(|high| position.saturating_sub(high) > 1)
+    }
+
     /// Err means no forwarding, including evidence-only late observations.
     pub(super) fn observe(
         &mut self,

@@ -32,7 +32,7 @@ use pulsebeam_runtime::{
 use crate::{
     entity::{ConnectionId, PublicationKey},
     route::fabric::{
-        local::{MAX_AGE, MAX_BRANCHES, SharedImage},
+        local::{DD_REORDER_WAIT, MAX_AGE, MAX_BRANCHES, SharedImage},
         subscriber::Subscriber as Grant,
     },
 };
@@ -40,7 +40,9 @@ use crate::{
 mod history;
 use history::History;
 
-const PUBLICATION_RING: NonZeroUsize = ring_for(32, 2);
+// Reserve space inside the publication budget for descriptor reordering.
+const REORDER_PACKETS: usize = 8;
+const PUBLICATION_RING: NonZeroUsize = ring_for(32, 2 + REORDER_PACKETS);
 // Preserve the legacy burst budget until both byte senders pace fragments.
 const LEGACY_RECORD_INGRESS_RING: NonZeroUsize = ring_for(256, 2);
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
@@ -188,6 +190,7 @@ impl Control {
             packets,
             changes,
             sources: BTreeMap::new(),
+            held: BTreeMap::new(),
             sweep: None,
             fanout: None,
             scope,
@@ -791,8 +794,15 @@ impl Publication {
     }
 }
 
+struct Held {
+    ingress: Ingress,
+    frontier: u64,
+    deadline: Instant,
+}
+
 pub(crate) struct Driver {
     packets: Receiver<Ingress>,
+    held: BTreeMap<(SourceKey, u64), Held>,
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
     sweep: Option<(Option<SourceKey>, SourceKey)>,
@@ -907,11 +917,39 @@ impl Driver {
         }
     }
 
+    fn next_held(&self, now: Instant) -> Option<(Instant, SourceKey)> {
+        self.held
+            .iter()
+            .map(|(&(key, position), held)| {
+                let blocked = held.ingress.source.is_live()
+                    && self
+                        .sources
+                        .get(&key)
+                        .is_some_and(|publication| publication.history.has_gap_before(position));
+                (if blocked { held.deadline } else { now }, key)
+            })
+            .min()
+    }
+
+    fn release(&mut self, now: Instant) -> Option<Held> {
+        let (due, key) = self.next_held(now)?;
+        if due > now {
+            return None;
+        }
+        let (&first, _) = self.held.range((key, 0)..=(key, u64::MAX)).next()?;
+        self.held.remove(&first)
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "each fanout shares one immutable image and DD snapshot"
     )]
-    fn forward(&mut self, Ingress { source, packet }: Ingress, now: Instant) {
+    fn forward(
+        &mut self,
+        Ingress { source, packet }: Ingress,
+        now: Instant,
+        released: Option<u64>,
+    ) {
         let header = packet.image.header();
         #[allow(
             clippy::cast_possible_truncation,
@@ -927,10 +965,45 @@ impl Driver {
         {
             return;
         }
+        let key = source.0.key;
         let publication = self
             .sources
-            .entry(source.0.key)
-            .or_insert_with(|| Publication::new(source));
+            .entry(key)
+            .or_insert_with(|| Publication::new(source.clone()));
+        let frontier = if let Some(frontier) = released {
+            frontier
+        } else {
+            // An arrival that fills a hole inherits the frontier of the packet
+            // which exposed it, even if another installation has since won.
+            let coordinate = (key, packet.position);
+            let next = self.held.range(coordinate..=(key, u64::MAX)).next();
+            if next.is_some_and(|(pending, _)| *pending == coordinate) {
+                return;
+            }
+            let frontier = next.map_or(publication.frontier, |(_, held)| held.frontier);
+            // Qualifying a descriptor across an unproved gap loses its template.
+            if publication.history.has_gap_before(packet.position)
+                && (packet.image.extensions().any(|ext| {
+                    ext.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor
+                }) || self.held.range((key, 0)..=(key, u64::MAX)).next().is_some())
+            {
+                if self.held.len() < REORDER_PACKETS {
+                    let Some(deadline) = packet.arrival.checked_add(DD_REORDER_WAIT) else {
+                        return;
+                    };
+                    self.held.insert(
+                        coordinate,
+                        Held {
+                            ingress: Ingress { source, packet },
+                            frontier,
+                            deadline,
+                        },
+                    );
+                }
+                return;
+            }
+            frontier
+        };
         publication.retain_live_matches();
         let Ok(dd) = publication
             .history
@@ -945,7 +1018,7 @@ impl Driver {
             source: publication.source.0.key,
             packet: Arc::new(packet),
             dd: dd.map(Arc::new),
-            frontier: publication.frontier,
+            frontier,
             through: None,
         });
     }
@@ -981,16 +1054,22 @@ impl Service for Driver {
             if !self.drain_fanout(&mut fanout_budget) || fanout_budget == 0 {
                 break;
             }
-            let Ok(ingress) = self.packets.try_recv() else {
+            let now = Instant::now();
+            if let Some(held) = self.release(now) {
+                self.forward(held.ingress, now, Some(held.frontier));
+            } else if let Ok(ingress) = self.packets.try_recv() {
+                // Another worker may have enqueued this packet during this turn.
+                self.forward(ingress, Instant::now(), None);
+            } else {
                 break;
-            };
-            // Another worker may have enqueued this packet during this turn.
-            self.forward(ingress, Instant::now());
+            }
         }
         self.drain_fanout(&mut fanout_budget);
         let lifecycle = pin!(self.changes.readable()).poll(cx);
         let ingress = pin!(self.packets.readable()).poll(cx);
-        if self.fanout.is_some()
+        let deadline = self.next_held(Instant::now()).map(|(due, _)| due);
+        if io.poll_deadline(cx, deadline).is_ready()
+            || self.fanout.is_some()
             || self.sweep.is_some()
             || self.dirty.load(Ordering::Acquire)
             || lifecycle == Poll::Ready(true)

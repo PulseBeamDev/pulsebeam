@@ -107,7 +107,7 @@ struct FrameReservation {
 pub(crate) const MAX_BRANCHES: usize = 64;
 const QUEUE_PACKETS: usize = 32;
 pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
-const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
+pub(crate) const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
 const DD_REORDER_POSITIONS: u64 = 16;
 
 /// Fixed at source installation. `extensions` describes the full possible
