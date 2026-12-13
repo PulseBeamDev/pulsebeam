@@ -20,7 +20,7 @@ pub(crate) fn connected() -> (Agent, Control) {
     (agent, control)
 }
 
-pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
+pub(super) fn response() -> HttpResponse {
     let mut response = create_response("p1", "unused", PARTICIPANT_URI);
     let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     body["resources"] = serde_json::to_value(WebResourceBootstrap {
@@ -33,7 +33,11 @@ pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
     })
     .unwrap();
     response.body = serde_json::to_vec(&body).unwrap();
-    let (agent, generation, channel) = native_connection::joining_with_response(topics, response);
+    response
+}
+
+pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
+    let (agent, generation, channel) = native_connection::joining_with_response(topics, response());
     (
         agent,
         Control {
@@ -90,16 +94,29 @@ impl Control {
         let Request::Ownership(query) = self.next(agent) else {
             panic!("missing ownership request")
         };
+        self.ownership(agent, query.request, revision, None);
+    }
+    pub(super) fn ownership(
+        &self,
+        agent: &mut Agent,
+        request: u64,
+        revision: u64,
+        closed: Option<state::CloseReason>,
+    ) {
         self.reply(
             agent,
             datagram::encode_ownership_result(
                 &state::ControlOwnershipResult {
-                    request: query.request,
+                    request,
+                    closed: closed.map(i32::from),
                     authorization: Some(state::Authorization {
                         revision,
-                        expires_at_unix_seconds: 10_001,
+                        expires_at_unix_seconds: 10_000 + i64::try_from(revision).unwrap(),
                     }),
-                    ..Default::default()
+                    successor: closed.is_none().then(|| state::SuccessorReceipt {
+                        proof: vec![17, 29],
+                        expires_at_unix_seconds: 10_000 + revision,
+                    }),
                 },
                 MAX_CONTROL_BYTES,
             )
@@ -271,6 +288,13 @@ impl Control {
 
     #[track_caller]
     pub(crate) fn next(&self, agent: &mut Agent) -> Request {
+        let (operation, request) = self.pending(agent);
+        acknowledge_send(agent, self.generation, self.channel, operation);
+        request
+    }
+
+    #[track_caller]
+    pub(super) fn pending(&self, agent: &mut Agent) -> (OperationId, Request) {
         loop {
             match next_effect(agent) {
                 Effect::Timer(_) => continue,
@@ -286,8 +310,7 @@ impl Control {
                         SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES).unwrap();
                     let request =
                         Request::decode(rtp.payload(&payload).unwrap(), MAX_CONTROL_BYTES).unwrap();
-                    acknowledge_send(agent, generation, channel, operation);
-                    return request;
+                    return (operation, request);
                 }
                 effect => panic!("expected resource request, got {effect:?}"),
             }

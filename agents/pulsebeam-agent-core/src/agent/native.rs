@@ -2307,7 +2307,9 @@ impl Agent {
     }
 
     pub(super) fn apply_native_changes(&mut self, changes: Vec<Change>) -> Result<(), AgentError> {
-        let progress = !changes.is_empty();
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut discovery_changed = false;
         for change in changes {
             match change {
@@ -2738,9 +2740,7 @@ impl Agent {
         if discovery_changed {
             self.refresh_resources()?;
         }
-        if progress {
-            self.request_reconciliation();
-        }
+        self.request_reconciliation();
         Ok(())
     }
 

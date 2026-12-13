@@ -233,16 +233,24 @@ fn desired_video_intent_logs_do_not_follow_signaling_resends_or_reconnects() {
     let _ = take_video_intent_logs();
     let cid = channel(12);
     let (generation, operation) = begin_connect(&mut agent, initial, cid);
-    activate_connection(&mut agent, generation, operation, cid);
-    native_connection::observe(
-        &mut agent,
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response: control::response(),
+        }))
+        .unwrap();
+    assert!(matches!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::ApplyAnswer { .. })
+    ));
+    let control = control::Control {
         generation,
-        cid,
-        vec![native_connection::grant(1)],
-    );
+        channel: cid,
+    };
+    native_connection::activate(&mut agent, generation, cid);
     let Effect::Rtc(RtcEffect::RetireMedia {
         operation, mids, ..
-    }) = next_effect(&mut agent)
+    }) = next_without_data_timer(&mut agent)
     else {
         panic!("unprepared local publication retirement")
     };
@@ -256,7 +264,9 @@ fn desired_video_intent_logs_do_not_follow_signaling_resends_or_reconnects() {
             preparation: Err(crate::client_sdp::Error::Observation),
         }))
         .unwrap();
-    let (_, send, payload) = native_connection::prepare_data_pending(&mut agent, generation, cid);
+    control.authorize(&mut agent, 1);
+    let _ = control.prepare_channel(&mut agent);
+    let (send, request) = control.pending(&mut agent);
     assert_eq!(take_video_intent_logs().len(), 1);
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
@@ -266,27 +276,26 @@ fn desired_video_intent_logs_do_not_follow_signaling_resends_or_reconnects() {
             message: "full".to_string(),
         }))
         .unwrap();
-    let Effect::Timer(TimerEffect::Schedule { timer, .. }) = next_effect(&mut agent) else {
-        panic!("retry")
-    };
+    let (timer, after) = next_data_wake(&mut agent);
     agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
         .unwrap();
-    let Effect::DataChannel(DataChannelEffect::Send {
-        payload: retried, ..
-    }) = next_effect(&mut agent)
+    use pulsebeam_proto::state::datagram::Request;
+    let (Request::Resource(original), Request::Resource(retry)) =
+        (request, control.next(&mut agent))
     else {
-        panic!("serialized retry")
+        panic!("expected resource retry")
     };
-    assert_eq!(retried, payload);
+    assert_eq!(original, retry);
     assert!(take_video_intent_logs().is_empty());
     agent
         .handle(HostEvent::Rtc(RtcEvent::Disconnected { generation }))
         .unwrap();
-    assert!(matches!(
-        next_effect(&mut agent),
-        Effect::Rtc(RtcEffect::CreateOffer { .. })
-    ));
+    let reconnect = next_without_data_timer(&mut agent);
+    assert!(
+        matches!(&reconnect, Effect::Rtc(RtcEffect::CreateOffer { .. })),
+        "{reconnect:?}"
+    );
     assert!(take_video_intent_logs().is_empty());
 }
 
@@ -483,6 +492,22 @@ fn assert_data_read(
             }),
         }
     );
+}
+
+fn next_data_wake(agent: &mut Agent) -> (TimerId, Duration) {
+    let mut wake = None;
+    while let Some(effect) = agent.next_effect_after_turn() {
+        match effect {
+            Effect::Timer(TimerEffect::Schedule { timer, after }) => wake = Some((timer, after)),
+            Effect::Timer(TimerEffect::Cancel { timer }) => {
+                if wake.is_some_and(|(id, _)| id == timer) {
+                    wake = None;
+                }
+            }
+            other => panic!("unexpected work before expiry: {other:?}"),
+        }
+    }
+    wake.expect("missing data wake")
 }
 
 fn data_timer(effect: &Effect) -> bool {
@@ -789,103 +814,114 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
 
 #[test]
 fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
-    use pulsebeam_proto::state::{self, codec};
-
-    for valid in [true, false] {
-        let (mut agent, generation, channel, accepted) =
-            native_connection::connected_publisher(DataDelivery::Latest);
-        let before = agent.snapshot().clone();
-        let desired = DesiredState {
-            revision: 2,
-            connected: true,
-            topics: TopicRegistrations {
-                publishers: vec![
-                    publisher("state", DataDelivery::Latest),
-                    publisher("unsupported", DataDelivery::Latest),
-                ],
-                subscribers: Vec::new(),
-            },
-            ..Default::default()
-        };
-        agent
-            .command(AgentCommand::ReplaceDesired(desired.clone()))
-            .unwrap();
-        let rejected = native_connection::prepare_data(&mut agent, generation, channel);
-        let mut record = native_connection::confirmed(
-            state::resource_key::Key::Owned(rejected.reference),
-            rejected.revision + u64::from(!valid),
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::CreateRejected as i32,
+    use pulsebeam_proto::state;
+    let (mut agent, control, accepted) = control::publisher(DataDelivery::Latest);
+    let generation = control.generation;
+    let before = agent.snapshot().clone();
+    let desired = DesiredState {
+        revision: 2,
+        connected: true,
+        topics: TopicRegistrations {
+            publishers: vec![
+                publisher("state", DataDelivery::Latest),
+                publisher("unsupported", DataDelivery::Latest),
+            ],
+            subscribers: Vec::new(),
+        },
+        ..Default::default()
+    };
+    agent
+        .command(AgentCommand::ReplaceDesired(desired.clone()))
+        .unwrap();
+    let rejected = control.prepare_data(&mut agent);
+    let refuse = |agent: &mut Agent, request: &state::ResourceRequest| {
+        control.observe(
+            agent,
+            request,
+            1,
+            state::control_result::Outcome::Failure(state::Failure {
+                code: state::FailureCode::Unsupported.into(),
+                diagnostic: "unsupported resource settings".into(),
             }),
         );
-        let Some(confirmation) = &mut record.confirmed else {
-            panic!("confirmation")
-        };
-        confirmation.rejection = Some(state::Failure {
-            code: state::FailureCode::Unsupported as i32,
-            diagnostic: "unsupported resource settings".into(),
-        });
-        let event = HostEvent::DataChannel(DataChannelEvent::Message {
+    };
+    let mut unrelated = rejected.clone();
+    unrelated.intent.as_mut().unwrap().revision += 1;
+    let awaiting = agent.snapshot().clone();
+    refuse(&mut agent, &unrelated);
+    assert_eq!(*agent.snapshot(), awaiting);
+    assert_only_data_timers(&mut agent);
+    refuse(&mut agent, &rejected);
+    assert_eq!(
+        agent.snapshot().accepted_intent_revision,
+        before.accepted_intent_revision
+    );
+    assert_eq!(agent.snapshot().connection, before.connection);
+    assert_eq!(agent.snapshot().generation, before.generation);
+    assert!(agent.snapshot().terminal_failure.is_none());
+    assert!(
+        drain_notifications(&mut agent).contains(&Notification::ServerError(
+            "unsupported resource settings".into()
+        ))
+    );
+    // A refusal can be superseded. Only a retirement can release this channel.
+    assert_only_data_timers(&mut agent);
+    let refused = agent
+        .snapshot()
+        .topics
+        .publishers
+        .iter()
+        .find(|publisher| publisher.registration.topic == "unsupported")
+        .unwrap();
+    assert_eq!(refused.publication_id, None);
+    assert_eq!(refused.channel, None);
+    refuse(&mut agent, &rejected);
+    assert!(
+        drain_notifications(&mut agent)
+            .iter()
+            .all(|notification| !matches!(notification, Notification::ServerError(_)))
+    );
+    agent
+        .command(AgentCommand::ReplaceDesired(desired))
+        .unwrap();
+    assert_only_data_timers(&mut agent);
+    agent
+        .send_data(
+            TrackSpec::Data {
+                track_id: "state".into(),
+                delivery: DataDelivery::Latest,
+            },
+            b"still accepted".to_vec(),
+        )
+        .unwrap();
+    let (operation, output, payload) = next_data_record(&mut agent);
+    assert_eq!(output, control::data_channel(&accepted));
+    assert_eq!(decode_data_payload(&payload).3, b"still accepted");
+    acknowledge_send(&mut agent, generation, output, operation);
+    agent
+        .command(AgentCommand::ReplaceDesired(DesiredState {
+            revision: 3,
+            connected: true,
+            topics: TopicRegistrations {
+                publishers: vec![publisher("state", DataDelivery::Latest)],
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    let retirement = control.retirement(&mut agent);
+    assert_eq!(
+        retirement.intent.as_ref().unwrap().resource,
+        rejected.intent.as_ref().unwrap().resource
+    );
+    control.retire(&mut agent, &retirement);
+    assert_eq!(
+        next_without_data_timer(&mut agent),
+        Effect::Rtc(RtcEffect::CloseDataChannel {
             generation,
-            channel,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                records: vec![record],
-                initial_complete: false,
-            })
-            .unwrap(),
-        });
-        let result = agent.handle(event.clone());
-        assert_eq!(result.is_ok(), valid);
-        if !valid {
-            assert_eq!(
-                agent.snapshot().connection,
-                ConnectionState::TerminalFailure
-            );
-            continue;
-        }
-        assert_eq!(
-            agent.snapshot().accepted_intent_revision,
-            before.accepted_intent_revision
-        );
-        assert_eq!(agent.snapshot().connection, before.connection);
-        assert_eq!(agent.snapshot().generation, before.generation);
-        assert!(agent.snapshot().terminal_failure.is_none());
-        assert!(
-            drain_notifications(&mut agent).contains(&Notification::ServerError(
-                "unsupported resource settings".into()
-            ))
-        );
-        assert_eq!(
-            next_effect(&mut agent),
-            Effect::Rtc(RtcEffect::CloseDataChannel {
-                generation,
-                channel: rejected.channel,
-            })
-        );
-        agent.handle(event).unwrap();
-        assert!(
-            drain_notifications(&mut agent)
-                .iter()
-                .all(|notification| !matches!(notification, Notification::ServerError(_)))
-        );
-        agent
-            .command(AgentCommand::ReplaceDesired(desired))
-            .unwrap();
-        assert!(agent.next_effect_after_turn().is_none());
-        agent
-            .send_data(
-                TrackSpec::Data {
-                    track_id: "state".into(),
-                    delivery: DataDelivery::Latest,
-                },
-                b"still accepted".to_vec(),
-            )
-            .unwrap();
-        let (_, output, payload) = next_data_record(&mut agent);
-        assert_eq!(output, accepted.channel);
-        assert_eq!(decode_data_payload(&payload).3, b"still accepted");
-    }
+            channel: control::data_channel(&rejected)
+        })
+    );
 }
 
 #[test]
@@ -4257,14 +4293,13 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
 
 #[test]
 fn pending_control_fences_completion_before_a_replacement_lifetime() {
-    use pulsebeam_proto::state::{self, codec};
     let registrations = TopicRegistrations {
         publishers: vec![publisher("state", DataDelivery::Latest)],
         subscribers: vec![],
     };
-    let (mut agent, generation, control) = native_connection::connected(registrations.clone());
-    let (first, first_send, _) =
-        native_connection::prepare_data_pending(&mut agent, generation, control);
+    let (mut agent, control) = control::joining(registrations.clone());
+    control.activate(&mut agent);
+    let first = control.prepare_data(&mut agent);
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 2,
@@ -4272,30 +4307,10 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
             ..Default::default()
         }))
         .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
-    acknowledge_send(&mut agent, generation, control, first_send);
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation: second_send,
-        payload,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("queued retirement")
-    };
-    let batch = codec::decode_client(&payload).unwrap();
-    let [record] = batch.records.as_slice() else {
-        panic!("one retirement")
-    };
-    assert_eq!(record.owned, first.reference);
-    let Some(desired) = &record.desired else {
-        panic!("desired")
-    };
-    assert!(matches!(
-        desired.value,
-        Some(state::desired_state::Value::Absent(true))
-    ));
-    let retirement_revision = desired.revision;
-    assert!(retirement_revision > first.revision);
+    let retirement = control.retirement(&mut agent);
+    let retired = retirement.intent.as_ref().unwrap();
+    assert_eq!(retired.resource, first.intent.as_ref().unwrap().resource);
+    assert!(retired.revision > first.intent.as_ref().unwrap().revision);
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 3,
@@ -4304,47 +4319,35 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
             ..Default::default()
         }))
         .unwrap();
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
-            operation: second_send,
-            generation,
-            channel: control,
-            message: "full".into(),
-        }))
-        .unwrap();
-    let Effect::Timer(TimerEffect::Schedule { timer, .. }) = next_effect(&mut agent) else {
-        panic!("retry")
-    };
-    agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-        .unwrap();
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation: retry,
-        payload: retried,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("serialized retry")
-    };
-    assert_eq!(retried, payload);
-    // A late success for the very same bytes is not a success for the retry.
-    acknowledge_send(&mut agent, generation, control, second_send);
-    acknowledge_send(&mut agent, generation, first.channel, retry);
-    assert!(agent.next_effect_after_turn().is_none());
-    acknowledge_send(&mut agent, generation, control, retry);
-    assert_ne!(retirement_revision, agent.snapshot().desired_revision);
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "fresh lifetime waits for cutoff"
+    // An old positive observation cannot resurrect the superseded binding.
+    control.install_publication(&mut agent, &first, "late");
+    assert_only_data_timers(&mut agent);
+    control.retire(&mut agent, &retirement);
+    assert_eq!(
+        next_without_data_timer(&mut agent),
+        Effect::Rtc(RtcEffect::CloseDataChannel {
+            generation: control.generation,
+            channel: control::data_channel(&first)
+        })
     );
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 4,
-            ..Default::default()
+        .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
+            generation: control.generation,
+            channel: control::data_channel(&first),
+            reset_complete: true,
         }))
         .unwrap();
-    acknowledge_send(&mut agent, generation, control, retry);
-    assert_eq!(agent.snapshot().desired_revision, 4);
+    let fresh = control.prepare_data(&mut agent);
+    assert_ne!(control::data_channel(&first), control::data_channel(&fresh));
+    assert_ne!(fresh.intent.as_ref().unwrap().resource, retired.resource);
+    control.install_publication(&mut agent, &fresh, "current");
+    control.install_publication(&mut agent, &first, "late");
+    assert_eq!(
+        agent.snapshot().topics.publishers[0]
+            .publication_id
+            .as_deref(),
+        Some("current")
+    );
 }
 
 #[test]
@@ -4356,12 +4359,17 @@ fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
         Some(AgentCommand::LeaveRoom),
         None,
     ] {
-        let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
+        let (mut agent, control) = control::joining(TopicRegistrations {
             publishers: vec![publisher("state", DataDelivery::Latest)],
             subscribers: vec![],
         });
-        let (_, operation, _) =
-            native_connection::prepare_data_pending(&mut agent, generation, control);
+        control.activate(&mut agent);
+        let generation = control.generation;
+        let _ = control.prepare_channel(&mut agent);
+        let (operation, state::datagram::Request::Resource(request)) = control.pending(&mut agent)
+        else {
+            panic!("pending publication")
+        };
         if let Some(command) = cutoff {
             let leave = matches!(command, AgentCommand::LeaveRoom);
             agent.command(command).unwrap();
@@ -4371,14 +4379,11 @@ fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
                 assert!(agent.snapshot().room_id.is_none());
             }
         } else {
-            native_connection::observe(
+            control.ownership(
                 &mut agent,
-                generation,
-                control,
-                vec![native_connection::session(
-                    1,
-                    Some(state::CloseReason::AuthorizationRevoked),
-                )],
+                0,
+                1,
+                Some(state::CloseReason::AuthorizationRevoked),
             );
             assert_eq!(
                 agent.snapshot().connection,
@@ -4391,147 +4396,85 @@ fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
         }
         while agent.next_effect_after_turn().is_some() {}
         let before = agent.snapshot().clone();
-        acknowledge_send(&mut agent, generation, control, operation);
+        acknowledge_send(&mut agent, generation, control.channel, operation);
         agent
             .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
                 operation,
                 generation,
-                channel: control,
+                channel: control.channel,
                 message: "late completion".into(),
             }))
             .unwrap();
-        native_connection::observe(
-            &mut agent,
-            generation,
-            control,
-            vec![native_connection::grant(99)],
-        );
+        control.install_publication(&mut agent, &request, "late");
         assert_eq!(agent.snapshot(), &before);
         assert!(agent.next_effect_after_turn().is_none());
     }
 }
 
 #[test]
-fn failed_control_send_retries_its_frame_before_coalesced_successors() {
-    use pulsebeam_proto::state::{self, codec};
+fn failed_control_send_retries_independently_of_other_publications() {
+    use pulsebeam_proto::state::datagram::Request;
     let initial = publisher("state", DataDelivery::Latest);
-    let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
+    let (mut agent, control) = control::joining(TopicRegistrations {
         publishers: vec![initial.clone()],
         subscribers: vec![],
     });
-    let (first, operation, payload) =
-        native_connection::prepare_data_pending(&mut agent, generation, control);
+    control.activate(&mut agent);
+    let generation = control.generation;
+    let _ = control.prepare_channel(&mut agent);
+    let (operation, Request::Resource(first)) = control.pending(&mut agent) else {
+        panic!("publication")
+    };
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
             operation,
             generation,
-            channel: control,
+            channel: control.channel,
             message: "full".into(),
         }))
         .unwrap();
-    let timer = match next_effect(&mut agent) {
-        Effect::Timer(TimerEffect::Schedule { timer, after }) => {
-            assert_eq!(after, Duration::from_millis(100));
-            timer
-        }
-        effect => panic!("expected retry, got {effect:?}"),
-    };
+    let (timer, after) = next_data_wake(&mut agent);
+    assert_eq!(after, crate::resource_control::FAST_RETRY[0]);
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
-                publishers: vec![
-                    initial.clone(),
-                    publisher("superseded", DataDelivery::Latest),
-                ],
-                subscribers: vec![],
+                publishers: vec![initial, publisher("sibling", DataDelivery::Latest)],
+                ..Default::default()
             },
             ..Default::default()
         }))
         .unwrap();
-    let (superseded, _) = native_connection::prepare_channel(&mut agent, generation, control);
-    assert!(agent.next_effect_after_turn().is_none());
-    agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 3,
-            connected: true,
-            topics: TopicRegistrations {
-                publishers: vec![initial, publisher("final", DataDelivery::Latest)],
-                subscribers: vec![],
-            },
-            ..Default::default()
-        }))
-        .unwrap();
-    assert_eq!(
-        next_effect(&mut agent),
-        Effect::Rtc(RtcEffect::CloseDataChannel {
-            generation,
-            channel: superseded
-        })
+    let sibling = control.prepare_data(&mut agent);
+    control.install_publication(&mut agent, &sibling, "ready");
+    assert!(
+        agent
+            .snapshot()
+            .topics
+            .publishers
+            .iter()
+            .any(|p| p.registration.topic == "sibling"
+                && p.publication_id.as_deref() == Some("ready"))
     );
-    let (final_channel, _) = native_connection::prepare_channel(&mut agent, generation, control);
+    acknowledge_send(&mut agent, generation, control.channel, operation);
     agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
-            generation,
-            channel: superseded,
-            reset_complete: true,
-        }))
+        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
         .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
-    agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-        .unwrap();
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation: retry,
-        channel,
-        payload: retried,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("retry")
+    let (retry, Request::Resource(retried)) = control.pending(&mut agent) else {
+        panic!("missing retry")
     };
-    assert_eq!(channel, control);
     assert_ne!(retry, operation);
-    assert_eq!(retried, payload);
-    acknowledge_send(&mut agent, generation, control, operation);
-    assert!(agent.next_effect_after_turn().is_none());
-    acknowledge_send(&mut agent, generation, control, retry);
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation: successor,
-        channel,
-        payload,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("coalesced successor")
-    };
-    assert_eq!(channel, control);
-    let batch = codec::decode_client(&payload).unwrap();
-    let [record] = batch.records.as_slice() else {
-        panic!("only final target is serialized")
-    };
-    let reference = &record.owned;
-    let Some(desired) = &record.desired else {
-        panic!("desired")
-    };
-    assert_eq!(*reference, first.reference + 1);
-    assert_eq!(desired.revision, first.revision + 1);
-    let Some(state::desired_state::Value::Present(spec)) = &desired.value else {
-        panic!("present")
-    };
-    let Some(state::resource_spec::Declaration::Publication(publication)) = &spec.declaration
-    else {
-        panic!("publication")
-    };
-    assert_eq!(publication.track_id, "final");
-    let Some(state::publication_spec::Kind::Data(data)) = &publication.kind else {
-        panic!("data")
-    };
-    assert_eq!(data.delivery, state::DataDelivery::Latest as i32);
-    assert_ne!(final_channel, superseded);
-    acknowledge_send(&mut agent, generation, control, successor);
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_eq!(retried, first);
+    control.install_publication(&mut agent, &retried, "recovered");
+    assert!(
+        agent
+            .snapshot()
+            .topics
+            .publishers
+            .iter()
+            .all(|p| p.publication_id.is_some())
+    );
 }
 
 #[test]
