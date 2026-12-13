@@ -1,19 +1,17 @@
 use std::{net::SocketAddr, time::Duration};
 
+use crate::tests::lite;
 use anyhow::{Context, Result, ensure};
+use lite_fixture::Client;
 use pulsebeam_agent_core::media::{
     jitter::GapReason,
     units::{Access, Cause, Codec, Dependency, Event, Framing},
     vp9::Descriptor,
 };
-use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-use pulsebeam_agent_quic::{
-    executor::{
-        host::Agent,
-        rtp::{Binding, Publication, Receive, SendPacket, SendPacketError},
-        timed::{Policy, Receive as TimedReceive},
-    },
-    fabric::{Extension, ExtensionKind},
+use pulsebeam_agent_core::{DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent};
+use pulsebeam_agent_lite::{
+    bindings::{Forwarding, MediaScope, RtpExtension, RtpPayload},
+    media::descriptor::WEBRTC_URI,
 };
 use pulsebeam_core::dd::DependencyDescriptorReader;
 use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
@@ -21,10 +19,7 @@ use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
 use crate::tests::common::provenance::{SourceEvent, stamp_event};
 
-use super::{
-    DatagramAdmission, pinned_video, sim_placement, sim_quic_agent, sim_quic_agent_with_placement,
-    stage_rtp_source,
-};
+use super::{pinned_video, stage_rtp_source, whole_video::Endpoint};
 
 pub(in crate::tests) const TRACK: &str = "spatial-camera";
 const CAPTURE_PICTURES: u32 = 36;
@@ -117,31 +112,53 @@ pub(super) async fn exchange(
 ) -> Result<()> {
     let (mut publisher, source) =
         connect_publisher(address, edge.ip(), edge, publisher_token).await?;
-    let id = source.publication_id();
-    let mut receiver = sim_quic_agent(address, edge, receiver_token)?.with_raw_rtp();
-    let mut video = pinned_video(id.to_owned());
-    video.decode_target = Some(target);
-    receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        video: vec![video],
-        rtp_sources: vec![stage_rtp_source(id, "video/vp9")],
-        ..Default::default()
-    }))?;
-    receiver.command(AgentCommand::Join("stage".into()))?;
-    let binding = timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(binding) = receiver.rtp_subscription(MediaKind::Video, id) {
-                return anyhow::Ok(binding);
-            }
-            receiver
-                .turn()
-                .await
-                .map_err(|e| anyhow::anyhow!("VP9 receiver: {e:?}"))?;
-        }
-    })
-    .await
-    .context("VP9 receiver not installed")??;
+    let (mut receiver, binding, _) = subscribe(
+        Endpoint {
+            placement: address,
+            edge,
+        },
+        edge.ip(),
+        receiver_token,
+        &source.id,
+        "video/vp9",
+        Some(target),
+        Duration::from_secs(2),
+    )
+    .await?;
     exchange_packets(&mut publisher, &source, &mut receiver, binding, target).await
+}
+
+async fn subscribe(
+    endpoint: Endpoint,
+    local: std::net::IpAddr,
+    token: &str,
+    id: &str,
+    mime: &str,
+    target: Option<u32>,
+    budget: Duration,
+) -> Result<(Box<Client>, MediaScope, DesiredState)> {
+    let mut video = pinned_video(id.to_owned());
+    video.decode_target = target;
+    let desired = DesiredState {
+        revision: 2,
+        connected: true,
+        video: vec![video],
+        rtp_sources: vec![stage_rtp_source(id, mime)],
+        ..Default::default()
+    };
+    let mut receiver = lite::join_at(
+        endpoint.placement,
+        local,
+        token,
+        mime,
+        Forwarding::Whole,
+        desired.clone(),
+    )
+    .await?;
+    let (binding, observed, _) =
+        lite::installed_within(&mut receiver, &LiteResource::VideoSubscription(0), budget).await?;
+    ensure!(observed == id && receiver.bootstrap_peer == Some(endpoint.edge));
+    Ok((receiver, binding, desired))
 }
 
 pub(in crate::tests) async fn prove_projected_video(
@@ -159,27 +176,26 @@ pub(in crate::tests) async fn prove_projected_video(
         graph.codec(),
     )
     .await?;
-    ensure!(
-        publisher.quic_peer() == Some(source_edge.edge),
-        "DD publisher used an unexpected edge"
-    );
-    let mut receiver =
-        sim_quic_agent_with_placement(viewer_edge.placement, local, viewer_token, sim_placement)?;
-    let send = replay_graph(&mut publisher, &source, graph);
-    let receive = async {
-        prove_dd_cadence(
-            &mut receiver,
-            source.publication_id(),
-            Cadence::Capture(graph),
-            (source_edge.edge != viewer_edge.edge).then_some(Duration::from_secs(8)),
-        )
-        .await?;
-        ensure!(
-            receiver.quic_peer() == Some(viewer_edge.edge),
-            "DD receiver used an unexpected edge"
-        );
-        Ok(())
+    let send = async {
+        if source_edge.edge == viewer_edge.edge {
+            replay(
+                &mut publisher,
+                &source,
+                Replay::Periodic(graph, Instant::now()),
+            )
+            .await
+        } else {
+            replay(&mut publisher, &source, Replay::OnDemand(graph)).await
+        }
     };
+    let receive = prove_dd_cadence(
+        viewer_edge,
+        local,
+        viewer_token,
+        &source.id,
+        Cadence::Capture(graph),
+        (source_edge.edge != viewer_edge.edge).then_some(Duration::from_secs(8)),
+    );
     pulsebeam_runtime::select! { result = receive => result, result = send => result }
 }
 
@@ -215,7 +231,9 @@ impl SpatialPicture {
 }
 
 pub(in crate::tests) async fn prove_dd_cadence(
-    receiver: &mut Agent,
+    endpoint: Endpoint,
+    local: std::net::IpAddr,
+    token: &str,
     id: &str,
     cadence: Cadence,
     initial_binding_budget: Option<Duration>,
@@ -236,13 +254,7 @@ pub(in crate::tests) async fn prove_dd_cadence(
         Codec::Av1 => ("video/av1", "AV1"),
         _ => ("video/vp9", "VP9"),
     };
-    let mut video = pinned_video(id.to_owned());
-    let mut desired = DesiredState {
-        rtp_sources: vec![stage_rtp_source(id, mime)],
-        ..Default::default()
-    };
     let mut decoder = super::whole_video::NativeDecoder::new(name)?;
-    let mut binding = None;
     // The three targets keep every fourth, every second, or every picture.
     let whole = matches!(cadence, Cadence::Av1StockWhole);
     let phases: &[_] = if whole {
@@ -264,36 +276,29 @@ pub(in crate::tests) async fn prove_dd_cadence(
             (0, frame_ticks * 4, None),
         ]
     };
+    let initial_target = (!whole).then_some(phases[0].0);
+    let (mut receiver, current, mut desired) = subscribe(
+        endpoint,
+        local,
+        token,
+        id,
+        mime,
+        initial_target,
+        initial_binding_budget.unwrap_or(Duration::from_secs(2)),
+    )
+    .await?;
+    let mut reader = packet_client::Encoded::new(current, codec);
     let mut last_decoded = None::<u32>;
-    for &(target, ticks, expected_structure) in phases {
-        let initial_phase = binding.is_none();
-        if initial_phase || !replace_structure {
-            video.decode_target = (!whole).then_some(target);
-            desired.revision = receiver.snapshot().desired_revision + 1;
-            desired.video = vec![video.clone()];
-            receiver.command(AgentCommand::ReplaceDesired(desired.clone()))?;
-        }
-        if initial_phase {
-            receiver.command(AgentCommand::Join("stage".into()))?;
-            desired.connected = true;
-            if let Some(budget) = initial_binding_budget {
-                timeout(budget, async {
-                    while receiver.rtp_subscription(MediaKind::Video, id).is_none() {
-                        receiver
-                            .turn()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{name} cadence receiver setup: {e:?}"))?;
-                    }
-                    anyhow::Ok(())
-                })
-                .await
-                .with_context(|| {
-                    format!(
-                        "{name} initial subscription not installed; state: {:?}",
-                        receiver.snapshot()
-                    )
-                })??;
-            }
+    for (index, &(target, ticks, expected_structure)) in phases.iter().enumerate() {
+        let initial_phase = index == 0;
+        if !initial_phase && !replace_structure {
+            lite::select_video(
+                &mut receiver,
+                &mut desired,
+                target,
+                u64::try_from(index)? + 1,
+            )
+            .await?;
         }
         let dimensions = if spatial {
             [(288, 180), (576, 360), (1152, 720)][target as usize]
@@ -309,128 +314,159 @@ pub(in crate::tests) async fn prove_dd_cadence(
             let mut may_reset = !initial_phase;
             let mut picture: Option<SpatialPicture> = None;
             loop {
-                if let Some(current) = receiver.rtp_subscription(MediaKind::Video, id) {
-                    if let Some(initial) = binding {
-                        ensure!(initial == current, "{name} target change replaced the subscription binding");
-                    } else {
-                        receiver.attach_encoded(current, Policy::Freshness {
-                            reorder: Duration::from_millis(40),
-                            max_age: Duration::from_millis(250),
-                        }).map_err(|e| anyhow::anyhow!("{name} cadence receive setup: {e:?}"))?;
-                        binding = Some(current);
+                let event = lite::encoded(&mut receiver, &mut reader).await?;
+                let unit = match event {
+                    Event::Unit(unit) => unit,
+                    // A policy change retires the forwarding branch and may
+                    // discard its queued RTP. Resume at a fresh keyframe.
+                    Event::Discontinuity(gap)
+                        if may_reset
+                            && gap.source == current
+                            && matches!(gap.cause, Cause::Gap(GapReason::Deadline)) =>
+                    {
+                        may_reset = false;
+                        awaiting_entry = true;
+                        picture = None;
+                        previous = None;
+                        consecutive = 0;
+                        continue;
                     }
-                    while let Some(event) = receiver.next_encoded(current) {
-                        let unit = match event {
-                            TimedReceive::Media(Event::Unit(unit)) => unit,
-                            // A policy change retires the forwarding branch and may
-                            // discard its queued RTP. Resume at a fresh keyframe.
-                            TimedReceive::Media(Event::Discontinuity(gap))
-                                if may_reset && gap.source == current
-                                    && matches!(gap.cause, Cause::Gap(GapReason::Deadline)) =>
-                            {
-                                may_reset = false;
-                                awaiting_entry = true;
-                                picture = None;
-                                previous = None;
-                                consecutive = 0;
-                                continue;
-                            }
-                            event => anyhow::bail!("{name} cadence receive at target {target}: {event:?}"),
-                        };
-                        ensure!(unit.codec == codec && unit.source == current);
-                        let Dependency::Parsed(dd) = &unit.dependency else {
-                            anyhow::bail!("{name} cadence unit lacks parsed DD: {:?}", unit.dependency);
-                        };
-                        let temporal_id = dd.temporal_id();
-                        if let Framing::Vp9 { descriptor, .. } = &unit.framing {
-                            ensure!(descriptor.layer.context("missing VP9 layer")?.temporal_id == temporal_id);
+                    event => anyhow::bail!("{name} cadence receive at target {target}: {event:?}"),
+                };
+                ensure!(unit.codec == codec && unit.source == current);
+                let Dependency::Parsed(dd) = &unit.dependency else {
+                    anyhow::bail!("{name} cadence unit lacks parsed DD: {:?}", unit.dependency);
+                };
+                let temporal_id = dd.temporal_id();
+                if let Framing::Vp9 { descriptor, .. } = &unit.framing {
+                    ensure!(
+                        descriptor.layer.context("missing VP9 layer")?.temporal_id == temporal_id
+                    );
+                }
+                let [a, b, c, d, ..] = unit
+                    .rtp_time
+                    .context("missing media RTP time")?
+                    .to_le_bytes();
+                let timestamp = u32::from_le_bytes([a, b, c, d]);
+                let (access, data) = if spatial {
+                    let (spatial_id, end_of_picture) = match &unit.framing {
+                        Framing::Av1 {
+                            layer,
+                            end_of_picture,
+                            ..
+                        } => (layer.spatial_id, *end_of_picture),
+                        Framing::Vp9 {
+                            descriptor,
+                            end_of_picture,
+                        } => (
+                            descriptor
+                                .layer
+                                .context("missing VP9 spatial framing")?
+                                .spatial_id,
+                            *end_of_picture,
+                        ),
+                        _ => anyhow::bail!("missing {name} spatial framing"),
+                    };
+                    ensure!(temporal_id == 0 && spatial_id == dd.spatial_id());
+                    if picture.is_none() {
+                        if awaiting_entry && unit.access != Access::IndependentVideo {
+                            continue;
                         }
-                        let [a, b, c, d, ..] = unit.rtp_time.context("missing media RTP time")?.to_le_bytes();
-                        let timestamp = u32::from_le_bytes([a, b, c, d]);
-                        let (access, data) = if spatial {
-                            let (spatial_id, end_of_picture) = match &unit.framing {
-                                Framing::Av1 { layer, end_of_picture, .. } => (layer.spatial_id, *end_of_picture),
-                                Framing::Vp9 { descriptor, end_of_picture } => (
-                                    descriptor.layer.context("missing VP9 spatial framing")?.spatial_id,
-                                    *end_of_picture,
-                                ),
-                                _ => anyhow::bail!("missing {name} spatial framing"),
-                            };
-                            ensure!(temporal_id == 0 && spatial_id == dd.spatial_id());
-                            if picture.is_none() {
-                                if awaiting_entry && unit.access != Access::IndependentVideo {
-                                    continue;
-                                }
-                                // L3T1_KEY only depends on lower spatial layers in key pictures.
-                                let starts_at = if key_picture && unit.access == Access::DependentVideo {
-                                    u8::try_from(target)?
-                                } else {
-                                    0
-                                };
-                                ensure!(spatial_id == starts_at, "wrong first layer for {name} target {target}");
-                                picture = Some(SpatialPicture {
-                                    timestamp,
-                                    access: unit.access,
-                                    next_layer: starts_at,
-                                    data: Vec::new(),
-                                    vp9_sizes: Vec::new(),
-                                });
-                            }
-                            let current = picture.as_mut().context("spatial picture assembly")?;
-                            ensure!(current.timestamp == timestamp && current.next_layer == spatial_id,
-                                "{name} spatial units are not contiguous");
-                            if codec == Codec::Vp9 {
-                                current.vp9_sizes.push(u32::try_from(unit.data.len())?);
-                            }
-                            current.data.extend_from_slice(&unit.data);
-                            current.next_layer += 1;
-                            if !end_of_picture {
-                                continue;
-                            }
-                            let complete = picture.take().context("spatial picture completion")?;
-                            if awaiting_entry && u32::from(complete.next_layer) != target + 1 {
-                                continue;
-                            }
-                            ensure!(u32::from(complete.next_layer) == target + 1, "wrong top layer for {name} target {target}");
-                            complete.finish()?
-                        } else {
-                            (unit.access, unit.data)
-                        };
-                        if awaiting_entry {
-                            let attached_temporal_id = dd.attached_structure.as_ref().and_then(|structure| {
-                                structure.templates.iter().map(|template| template.temporal_id).max()
-                            });
-                            if access != Access::IndependentVideo
-                                || expected_structure.is_some_and(|expected| attached_temporal_id != Some(expected))
-                            {
-                                continue;
-                            }
-                            awaiting_entry = false;
-                        }
-                        ensure!(last_decoded.is_none_or(|last| {
-                            let delta = timestamp.wrapping_sub(last);
-                            delta != 0 && delta < (1 << 31)
-                        }), "{name} decoder clock regressed");
-                        ensure!(decoder.decode(timestamp, access, &data)? == dimensions);
-                        last_decoded = Some(timestamp);
-                        consecutive = if u32::from(temporal_id) <= target
-                            && previous.is_some_and(|last| timestamp.wrapping_sub(last) == ticks)
-                        {
-                            consecutive + 1
+                        // L3T1_KEY only depends on lower spatial layers in key pictures.
+                        let starts_at = if key_picture && unit.access == Access::DependentVideo {
+                            u8::try_from(target)?
                         } else {
                             0
                         };
-                        previous = Some(timestamp);
-                        if consecutive >= 5 {
-                            return Ok(());
-                        }
+                        ensure!(
+                            spatial_id == starts_at,
+                            "wrong first layer for {name} target {target}"
+                        );
+                        picture = Some(SpatialPicture {
+                            timestamp,
+                            access: unit.access,
+                            next_layer: starts_at,
+                            data: Vec::new(),
+                            vp9_sizes: Vec::new(),
+                        });
                     }
+                    let current = picture.as_mut().context("spatial picture assembly")?;
+                    ensure!(
+                        current.timestamp == timestamp && current.next_layer == spatial_id,
+                        "{name} spatial units are not contiguous"
+                    );
+                    if codec == Codec::Vp9 {
+                        current.vp9_sizes.push(u32::try_from(unit.data.len())?);
+                    }
+                    current.data.extend_from_slice(&unit.data);
+                    current.next_layer += 1;
+                    if !end_of_picture {
+                        continue;
+                    }
+                    let complete = picture.take().context("spatial picture completion")?;
+                    if awaiting_entry && u32::from(complete.next_layer) != target + 1 {
+                        continue;
+                    }
+                    ensure!(
+                        u32::from(complete.next_layer) == target + 1,
+                        "wrong top layer for {name} target {target}"
+                    );
+                    complete.finish()?
+                } else {
+                    (unit.access, unit.data)
+                };
+                if awaiting_entry {
+                    let attached_temporal_id =
+                        dd.attached_structure.as_ref().and_then(|structure| {
+                            structure
+                                .templates
+                                .iter()
+                                .map(|template| template.temporal_id)
+                                .max()
+                        });
+                    if access != Access::IndependentVideo
+                        || expected_structure
+                            .is_some_and(|expected| attached_temporal_id != Some(expected))
+                    {
+                        continue;
+                    }
+                    awaiting_entry = false;
                 }
-                receiver.turn().await.map_err(|e| anyhow::anyhow!("{name} cadence receiver: {e:?}"))?;
+                ensure!(
+                    last_decoded.is_none_or(|last| {
+                        let delta = timestamp.wrapping_sub(last);
+                        delta != 0 && delta < (1 << 31)
+                    }),
+                    "{name} decoder clock regressed"
+                );
+                ensure!(decoder.decode(timestamp, access, &data)? == dimensions);
+                last_decoded = Some(timestamp);
+                consecutive = if u32::from(temporal_id) <= target
+                    && previous.is_some_and(|last| timestamp.wrapping_sub(last) == ticks)
+                {
+                    consecutive + 1
+                } else {
+                    0
+                };
+                previous = Some(timestamp);
+                if consecutive >= 5 {
+                    return Ok(());
+                }
             }
-        }).await.with_context(|| format!("no six consecutive decoded pictures at {ticks} ticks for {name} (target {:?}); state: {:?}", video.decode_target, receiver.snapshot()))??;
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "no six consecutive decoded pictures at {ticks} ticks for {name} (target {target})"
+            )
+        })??;
     }
     Ok(())
+}
+
+pub(in crate::tests) struct Source {
+    pub id: String,
+    pub scope: MediaScope,
 }
 
 pub(in crate::tests) async fn connect_publisher(
@@ -438,7 +474,7 @@ pub(in crate::tests) async fn connect_publisher(
     local: std::net::IpAddr,
     edge: SocketAddr,
     publisher_token: &str,
-) -> Result<(Agent, Publication)> {
+) -> Result<(Box<Client>, Source)> {
     connect_dd_publisher(address, local, edge, publisher_token, Codec::Vp9).await
 }
 
@@ -448,80 +484,57 @@ pub(in crate::tests) async fn connect_dd_publisher(
     edge: SocketAddr,
     publisher_token: &str,
     codec: Codec,
-) -> Result<(Agent, Publication)> {
-    let mut publisher =
-        sim_quic_agent_with_placement(address, local, publisher_token, sim_placement)?;
-    match codec {
-        Codec::H264 => publisher.enable_h264_dependency_descriptors(TRACK)?,
-        Codec::Vp8 => publisher.enable_vp8_dependency_descriptors(TRACK)?,
-        Codec::Av1 => publisher.enable_av1_dependency_descriptors(TRACK)?,
-        Codec::Vp9 => publisher.enable_vp9_dependency_descriptors(TRACK)?,
+) -> Result<(Box<Client>, Source)> {
+    let mime = match codec {
+        Codec::H264 => "video/h264",
+        Codec::Vp8 => "video/vp8",
+        Codec::Av1 => "video/av1",
+        Codec::Vp9 => "video/vp9",
         _ => anyhow::bail!("no descriptor replay publisher for {codec:?}"),
-    }
-    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
+    };
+    publish(
+        Endpoint {
+            placement: address,
+            edge,
+        },
+        local,
+        publisher_token,
+        TRACK,
+        mime,
+        Forwarding::DescriptorRequired,
+    )
+    .await
+}
+
+pub(super) async fn publish(
+    endpoint: Endpoint,
+    local: std::net::IpAddr,
+    token: &str,
+    track: &str,
+    mime: &str,
+    forwarding: Forwarding,
+) -> Result<(Box<Client>, Source)> {
+    let intent = DesiredState {
+        revision: 2,
+        connected: true,
         publications: vec![PublicationIntent {
-            slot: TRACK.into(),
-            track_id: TRACK.into(),
+            slot: track.into(),
+            track_id: track.into(),
             kind: MediaKind::Video,
             active: true,
         }],
         ..Default::default()
-    }))?;
-    publisher.command(AgentCommand::Join("stage".into()))?;
-    let source = timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(source) = publisher.rtp_publication(MediaKind::Video, TRACK) {
-                return anyhow::Ok(source);
-            }
-            publisher
-                .turn()
-                .await
-                .map_err(|e| anyhow::anyhow!("{codec:?} DD publisher: {e:?}"))?;
-        }
-    })
-    .await
-    .with_context(|| format!("{codec:?} DD publication not installed"))??;
-    ensure!(
-        publisher.quic_peer() == Some(edge),
-        "DD publisher used an unexpected edge"
-    );
-    Ok((publisher, source))
-}
-
-pub(in crate::tests) async fn replay(
-    publisher: &mut Agent,
-    source: &Publication,
-    start: Instant,
-    repeat: bool,
-) -> Result<()> {
-    replay_capture(
-        publisher,
-        source,
-        start,
-        repeat,
-        Refresh::Periodic,
-        Graph::InterLayer,
-        None,
+    };
+    let mut publisher =
+        lite::join_at(endpoint.placement, local, token, mime, forwarding, intent).await?;
+    let (scope, id, _) = lite::installed_within(
+        &mut publisher,
+        &LiteResource::MediaPublication(MediaSlot::LocalVideo(track.into())),
+        Duration::from_secs(5),
     )
-    .await
-}
-
-pub(in crate::tests) async fn replay_graph(
-    publisher: &mut Agent,
-    source: &Publication,
-    graph: Graph,
-) -> Result<()> {
-    replay_capture(
-        publisher,
-        source,
-        Instant::now(),
-        true,
-        Refresh::Periodic,
-        graph,
-        None,
-    )
-    .await
+    .await?;
+    ensure!(publisher.bootstrap_peer == Some(endpoint.edge));
+    Ok((publisher, Source { id, scope }))
 }
 
 pub(in crate::tests) const PROTECTED_H264_MARKER: &str = "protected-h264-base";
@@ -533,96 +546,46 @@ pub(in crate::tests) struct H264BasePicture {
     pub generated: Duration,
 }
 
-/// Observe temporal-base generation on the capture timeline, independently of
-/// transport and decoder progress. The observer may hold a generated picture.
-pub(in crate::tests) async fn replay_observed_h264(
-    publisher: &mut Agent,
-    source: &Publication,
-    observe: &mut dyn FnMut(H264BasePicture) -> Duration,
-) -> Result<()> {
-    let start = Instant::now();
-    let elapsed = pulsebeam_sim_net::elapsed();
-    replay_capture(
-        publisher,
-        source,
-        start,
-        true,
-        Refresh::Periodic,
-        Graph::H264Temporal,
-        Some((elapsed, observe)),
-    )
-    .await
+pub(in crate::tests) enum Replay<'a> {
+    Periodic(Graph, Instant),
+    Responsive(Graph),
+    OnDemand(Graph),
+    OnRefresh(Graph),
+    /// Record generation independently of delivery. The observer may hold a base picture.
+    ObserveH264(&'a mut dyn FnMut(H264BasePicture) -> Duration),
 }
 
-pub(in crate::tests) async fn replay_on_feedback(
-    publisher: &mut Agent,
-    source: &Publication,
+pub(in crate::tests) async fn replay(
+    publisher: &mut Client,
+    source: &Source,
+    mode: Replay<'_>,
 ) -> Result<()> {
-    replay_graph_on_feedback(publisher, source, Graph::InterLayer).await
-}
-
-pub(in crate::tests) async fn replay_graph_on_feedback(
-    publisher: &mut Agent,
-    source: &Publication,
-    graph: Graph,
-) -> Result<()> {
-    replay_capture(
-        publisher,
-        source,
-        Instant::now(),
-        true,
-        Refresh::Wait,
-        graph,
-        None,
-    )
-    .await
-}
-
-pub(in crate::tests) async fn replay_with_refresh(
-    publisher: &mut Agent,
-    source: &Publication,
-) -> Result<()> {
-    replay_capture(
-        publisher,
-        source,
-        Instant::now(),
-        true,
-        Refresh::Interrupt,
-        Graph::InterLayer,
-        None,
-    )
-    .await
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Refresh {
-    Periodic,
-    Wait,
-    Interrupt,
-}
-
-type CaptureObserver<'a> = (Duration, &'a mut dyn FnMut(H264BasePicture) -> Duration);
-
-async fn replay_capture(
-    publisher: &mut Agent,
-    source: &Publication,
-    start: Instant,
-    repeat: bool,
-    refresh: Refresh,
-    graph: Graph,
-    mut observation: Option<CaptureObserver<'_>>,
-) -> Result<()> {
-    let mut next = None;
+    // Start on actual demand, not at publication. Otherwise the first
+    // picture has to catch up for the entire regional installation delay.
+    if matches!(mode, Replay::OnDemand(_) | Replay::ObserveH264(_)) {
+        lite::refresh(publisher, source.scope).await?;
+    }
+    let wait_for_refresh = matches!(mode, Replay::OnRefresh(_));
+    let interrupt = matches!(mode, Replay::OnDemand(_) | Replay::Responsive(_));
+    let mut observation = None;
+    let (graph, start) = match mode {
+        Replay::Periodic(graph, at) => (graph, at),
+        Replay::Responsive(graph) | Replay::OnDemand(graph) | Replay::OnRefresh(graph) => {
+            (graph, Instant::now())
+        }
+        Replay::ObserveH264(observe) => {
+            observation = Some((pulsebeam_sim_net::elapsed(), observe));
+            (Graph::H264Temporal, Instant::now())
+        }
+    };
+    let mut refresh_pending = false;
     let mut next_packet_at = start;
     let mut next_cycle = start;
     let mut picture_offset = 0_u32;
     'stream: loop {
-        let cycle_start = if refresh == Refresh::Wait {
-            while !publisher.take_h264_keyframe_request(TRACK) {
-                publisher
-                    .turn()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("VP9 publisher feedback: {e:?}"))?;
+        let cycle_start = if wait_for_refresh {
+            if !std::mem::take(&mut refresh_pending) {
+                lite::refresh(publisher, source.scope).await?;
             }
             Instant::now()
         } else {
@@ -640,10 +603,10 @@ async fn replay_capture(
                 continue;
             }
             // Capture timestamps group whole packet bursts. Pace packets within
-            // each burst so the relay proof does not start with a QUIC queue test.
+            // each burst so the replay respects the packet admission budget.
             let generated = cycle_start + record.send_after;
             let at = generated.max(next_packet_at);
-            pace_until(publisher, at).await?;
+            refresh_pending |= pace_until(publisher, source.scope, at).await?;
             let rtp = descriptor_rtp(record.bytes).context("capture RTP/DD")?;
             let timestamp = rtp
                 .timestamp
@@ -652,10 +615,7 @@ async fn replay_capture(
             if last_picture != Some(rtp.timestamp) {
                 // Finish the current picture before answering a real refresh.
                 // Start the next capture at its keyframe without resetting RTP.
-                if refresh == Refresh::Interrupt
-                    && pictures_sent != 0
-                    && publisher.take_h264_keyframe_request(TRACK)
-                {
+                if interrupt && pictures_sent != 0 && std::mem::take(&mut refresh_pending) {
                     picture_offset += pictures_sent;
                     next_cycle = at;
                     continue 'stream;
@@ -674,12 +634,12 @@ async fn replay_capture(
                             timestamp,
                             generated: *origin + (generated - start),
                         });
-                        pace_until(publisher, generated + hold).await?;
+                        refresh_pending |=
+                            pace_until(publisher, source.scope, generated + hold).await?;
                         mark_base = true;
                     }
                 }
             }
-            let mut sequence = next.unwrap_or_else(|| u32::from(rtp.sequence));
             ensure!(
                 captured_next.is_none_or(|expected| expected == rtp.sequence),
                 "capture sequence discontinuity"
@@ -713,29 +673,27 @@ async fn replay_capture(
                 );
                 let mut first_dd = dd.clone();
                 first_dd[0] &= !0x40; // The original last packet still owns frame end.
-                send_capture_packet(
+                refresh_pending |= send_capture_packet(
                     publisher,
-                    source,
-                    sequence,
+                    source.scope,
                     timestamp,
                     false,
-                    &first_dd,
-                    &marker[4..],
+                    first_dd,
+                    marker[4..].to_vec(),
                 )
                 .await?;
-                sequence = sequence.wrapping_add(1);
                 dd[0] &= !0x80;
-                pace_until(publisher, Instant::now() + Duration::from_millis(1)).await?;
+                refresh_pending |= pace_until(
+                    publisher,
+                    source.scope,
+                    Instant::now() + Duration::from_millis(1),
+                )
+                .await?;
             }
-            send_capture_packet(
-                publisher, source, sequence, timestamp, rtp.marker, &dd, &payload,
-            )
-            .await?;
-            next = Some(sequence.wrapping_add(1));
+            refresh_pending |=
+                send_capture_packet(publisher, source.scope, timestamp, rtp.marker, dd, payload)
+                    .await?;
             next_packet_at = Instant::now() + Duration::from_millis(1);
-        }
-        if !repeat {
-            break;
         }
         ensure!(
             pictures_sent == CAPTURE_PICTURES,
@@ -744,12 +702,6 @@ async fn replay_capture(
         picture_offset += CAPTURE_PICTURES;
         next_cycle = cycle_start + Duration::from_millis(1200);
     }
-    loop {
-        publisher
-            .turn()
-            .await
-            .map_err(|e| anyhow::anyhow!("VP9 publisher flush: {e:?}"))?;
-    }
 }
 
 fn low16(value: u32) -> u16 {
@@ -757,51 +709,39 @@ fn low16(value: u32) -> u16 {
     u16::from_le_bytes([low, high])
 }
 
-async fn pace_until(publisher: &mut Agent, at: Instant) -> Result<()> {
+async fn pace_until(publisher: &mut Client, scope: MediaScope, at: Instant) -> Result<bool> {
+    let mut requested = false;
     while Instant::now() < at {
         pulsebeam_runtime::select! {
             () = sleep_until(at) => break,
-            result = publisher.turn() => result.map_err(|e| anyhow::anyhow!("capture pacing: {e:?}"))?,
+            result = lite::refresh(publisher,scope) => { result?; requested=true; },
         }
     }
-    Ok(())
+    Ok(requested)
 }
 
 async fn send_capture_packet(
-    publisher: &mut Agent,
-    source: &Publication,
-    sequence: u32,
+    publisher: &mut Client,
+    scope: MediaScope,
     timestamp: u32,
     marker: bool,
-    dd: &[u8],
-    payload: &[u8],
-) -> Result<()> {
-    let extensions = [Extension {
-        kind: ExtensionKind::DependencyDescriptor,
-        value: dd,
-    }];
-    loop {
-        match publisher.send_rtp(
-            source,
-            SendPacket {
-                sequence,
-                timestamp,
-                marker,
-                extensions: &extensions,
-                payload,
-            },
-        ) {
-            Ok(()) => return Ok(()),
-            Err(SendPacketError::Datagram(
-                DatagramAdmission::ControlTurn | DatagramAdmission::Full,
-            )) => {}
-            Err(e) => anyhow::bail!("captured packet send: {e:?}"),
-        }
-        publisher
-            .turn()
-            .await
-            .map_err(|e| anyhow::anyhow!("capture send progress: {e:?}"))?;
-    }
+    dd: Vec<u8>,
+    payload: Vec<u8>,
+) -> Result<bool> {
+    lite::submit(
+        publisher,
+        scope,
+        RtpPayload {
+            timestamp,
+            marker,
+            extensions: vec![RtpExtension {
+                uri: WEBRTC_URI.into(),
+                value: dd.into(),
+            }],
+            payload: payload.into(),
+        },
+    )
+    .await
 }
 
 fn shift_picture_id(payload: &mut [u8], shift: u16) -> Result<()> {
@@ -830,48 +770,71 @@ fn shift_picture_id(payload: &mut [u8], shift: u16) -> Result<()> {
 }
 
 async fn exchange_packets(
-    publisher: &mut Agent,
-    source: &Publication,
-    receiver: &mut Agent,
-    binding: Binding,
+    publisher: &mut Client,
+    source: &Source,
+    receiver: &mut Client,
+    binding: MediaScope,
     target: u32,
 ) -> Result<()> {
     let start = Instant::now();
-    let id = source.publication_id();
-    let send = replay(publisher, source, start, false);
+    let send = replay(publisher, source, Replay::Responsive(Graph::InterLayer));
     let receive = async {
         let mut dd = DependencyDescriptorReader::new();
         let mut frames = [0_u32; 3];
-        let deadline = start + Duration::from_secs(2);
+        let mut ordered = packet_client::Ordered::new(binding);
+        // The allocator first measures a live ladder, then admits an independent
+        // picture at the requested target. Measure one second of selected output.
+        let mut deadline = start + Duration::from_secs(3);
         loop {
-            while let Some(event) = receiver.next_rtp() {
-                let Receive::Packet(packet) = event else {
-                    anyhow::bail!("VP9 raw receive: {event:?}");
+            while let Some(released) = ordered
+                .poll(Instant::now().into())
+                .map_err(|_| anyhow::anyhow!("clock regressed"))?
+            {
+                let packet_client::Released::Packet { input, .. } = released else {
+                    anyhow::bail!("VP9 delivery gap")
                 };
-                ensure!(packet.binding == binding && packet.publication_id == id);
+                let packet = input.packet;
                 let extension = packet
-                    .extensions()
-                    .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
+                    .extensions
+                    .iter()
+                    .find(|ext| ext.uri.as_ref() == WEBRTC_URI)
                     .context("missing forwarded DD")?;
                 let facts = dd
-                    .read(extension.value)
+                    .read(&extension.value)
                     .map_err(|e| anyhow::anyhow!("VP9 forwarded DD: {e:?}"))?;
                 let (vp9, _) =
-                    Descriptor::parse(packet.payload()).context("forwarded VP9 payload")?;
+                    Descriptor::parse(&packet.payload).context("forwarded VP9 payload")?;
                 let spatial = vp9.layer.context("VP9 spatial layer")?.spatial_id;
                 ensure!(
                     u32::from(spatial) <= target,
                     "VP9 layer {spatial} leaked above target {target}"
                 );
                 if facts.end_of_frame && vp9.frame_end {
+                    if u32::from(spatial) == target && frames[usize::from(spatial)] == 0 {
+                        deadline = Instant::now() + Duration::from_secs(1);
+                    }
                     *frames
                         .get_mut(usize::from(spatial))
                         .context("unexpected VP9 layer")? += 1;
                 }
             }
-            pulsebeam_runtime::select! {
-                () = sleep_until(deadline) => break,
-                result = receiver.turn() => result.map_err(|e| anyhow::anyhow!("VP9 receiver progress: {e:?}"))?,
+            let wake = ordered
+                .deadline()
+                .map_or(deadline, |at| deadline.min(at.into()));
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(result) =
+                pulsebeam_runtime::time::timeout_at(wake, lite::next(receiver)).await
+            {
+                let event = result?;
+                if let Some(primary) = receiver.bindings()?.primary(&event) {
+                    ensure!(primary.scope == binding);
+                    ensure!(matches!(
+                        ordered.push(Instant::now().into(), &primary),
+                        pulsebeam_agent_lite::jitter::Push::Queued
+                    ));
+                }
             }
         }
         ensure!(

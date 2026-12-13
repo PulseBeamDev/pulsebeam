@@ -394,10 +394,11 @@ fn push_stock(source: &VideoSource, frame: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(in crate::tests) async fn prove_stock_av1_dd_to_quic(
+pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
     host: NativeHost,
     address: SocketAddr,
-    receiver: &mut pulsebeam_agent_quic::executor::host::Agent,
+    edge: SocketAddr,
+    token: &str,
 ) -> anyhow::Result<()> {
     use crate::tests::quic_data::dd_video::{Cadence, prove_dd_cadence};
 
@@ -425,7 +426,12 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_quic(
         Ok(())
     };
     let receive = prove_dd_cadence(
-        receiver,
+        crate::tests::quic_data::whole_video::Endpoint {
+            placement: address,
+            edge,
+        },
+        edge.ip(),
+        token,
         &track.publication_id,
         Cadence::Av1StockWhole,
         None,

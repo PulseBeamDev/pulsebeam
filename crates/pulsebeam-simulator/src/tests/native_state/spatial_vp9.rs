@@ -487,7 +487,7 @@ pub(in crate::tests) async fn receive(
                 for startup in ["cold-180p", "cold-180p-promoted-720p"] {
                     media_claims::emit(MediaClaim {
                         predicate: "source-frames-decoded",
-                        source_endpoint: "linux-quic",
+                        source_endpoint: "lite",
                         receiver_endpoint: "rtc-wire",
                         direction: "publish-to-subscribe",
                         path: "regional",

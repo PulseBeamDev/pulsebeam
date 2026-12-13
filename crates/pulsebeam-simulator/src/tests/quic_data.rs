@@ -95,7 +95,7 @@ fn lite_h264_same_shard() {
 
 #[allow(clippy::unwrap_used, reason = "simulated node fixture must complete")]
 #[test]
-fn quic_single_encoding_vp9_spatial_targets_reach_live_receivers() {
+fn lite_single_encoding_vp9_spatial_targets_reach_live_receivers() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     for target in [0, 2] {
         replay_scenario(host, Scenario::SpatialVp9 { target });
@@ -104,53 +104,52 @@ fn quic_single_encoding_vp9_spatial_targets_reach_live_receivers() {
 
 #[test]
 #[allow(clippy::expect_used, reason = "simulated VP9 receiver must complete")]
-fn quic_spatial_vp9_native_receiver_switches_height_on_one_subscription() {
+fn lite_spatial_vp9_native_receiver_switches_height_on_one_subscription() {
     prove_target_switches(dd_video::Graph::InterLayer);
 }
 
 #[test]
-fn quic_independent_vp9_targets_decode_and_switch_on_one_subscription() {
+fn lite_independent_vp9_targets_decode_and_switch_on_one_subscription() {
     prove_target_switches(dd_video::Graph::Independent);
 }
 
 #[test]
-fn quic_temporal_vp9_targets_change_native_decode_cadence() {
+fn lite_temporal_vp9_targets_change_native_decode_cadence() {
     prove_target_switches(dd_video::Graph::Temporal);
 }
 
 #[test]
-fn quic_vp9_replaces_dependency_structure_on_one_binding() {
+fn lite_vp9_replaces_dependency_structure_on_one_binding() {
     prove_target_switches(dd_video::Graph::TemporalReplacement);
 }
 
 #[test]
-fn quic_temporal_h264_targets_change_native_decode_cadence() {
+fn lite_temporal_h264_targets_change_native_decode_cadence() {
     prove_target_switches(dd_video::Graph::H264Temporal);
 }
 
 #[test]
-fn quic_temporal_vp8_targets_change_native_decode_cadence() {
+fn lite_temporal_vp8_targets_change_native_decode_cadence() {
     prove_target_switches(dd_video::Graph::Vp8Temporal);
 }
 
 #[test]
-fn quic_temporal_av1_targets_change_native_decode_cadence() {
+fn lite_temporal_av1_targets_change_native_decode_cadence() {
     prove_target_switches(dd_video::Graph::Av1Temporal);
 }
 
 #[test]
-fn quic_spatial_av1_targets_decode_complete_pictures() {
+fn lite_spatial_av1_targets_decode_complete_pictures() {
     prove_target_switches(dd_video::Graph::Av1Spatial);
 }
 
 #[test]
-fn quic_spatial_av1_targets_decode_complete_pictures_across_shards() {
+fn lite_spatial_av1_targets_decode_complete_pictures_across_shards() {
     prove_cross_shard_target_switches(dd_video::Graph::Av1Spatial);
 }
 
 #[test]
-fn quic_temporal_targets_change_native_decode_cadence_across_shards() {
-    use dd_video::Graph;
+fn lite_temporal_targets_change_native_decode_cadence_across_shards() {
     for graph in [
         Graph::H264Temporal,
         Graph::Vp8Temporal,
@@ -162,27 +161,27 @@ fn quic_temporal_targets_change_native_decode_cadence_across_shards() {
 }
 
 fn prove_cross_shard_target_switches(graph: dd_video::Graph) {
-    let delivered = || pulsebeam::sim_metrics::routing_counter("fabric_quic_rtp_shard_enqueued");
-    let before = delivered();
+    let split = || pulsebeam::sim_metrics::routing_counter("direct_match_split_owners");
+    let before = split();
     run_media_witness(|host| Scenario::DdVideoTargets {
         host,
         graph,
         cross_shard: true,
     });
     assert!(
-        delivered() > before,
-        "{:?} RTP did not cross a shard boundary",
+        split() > before,
+        "{:?} match did not cross a worker boundary",
         graph.codec(),
     );
 }
 
 #[test]
-fn quic_key_picture_av1_targets_decode_complete_pictures() {
+fn lite_key_picture_av1_targets_decode_complete_pictures() {
     prove_target_switches(dd_video::Graph::Av1KeyPicture);
 }
 
 #[test]
-fn quic_key_picture_vp9_targets_decode_complete_pictures() {
+fn lite_key_picture_vp9_targets_decode_complete_pictures() {
     prove_target_switches(dd_video::Graph::Vp9KeyPicture);
 }
 
@@ -192,7 +191,7 @@ fn lite_whole_vp9_preserves_encoded_units() {
 }
 
 #[test]
-fn quic_whole_stock_av1_with_dd_decodes() {
+fn lite_whole_stock_av1_with_dd_decodes() {
     run_media_witness(|host| Scenario::StockAv1Whole { host });
 }
 
@@ -228,7 +227,7 @@ fn run_media_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
 
 #[test]
 #[allow(clippy::expect_used, reason = "simulated VP9 receiver must adapt")]
-fn quic_spatial_vp9_native_receiver_adapts_to_bandwidth_across_shards() {
+fn lite_spatial_vp9_native_receiver_adapts_to_bandwidth_across_shards() {
     run_spatial_vp9_downlink(42, |receiver_ip| {
         super::native_state::spatial_vp9::Check::Bandwidth { receiver_ip }
     });
@@ -242,7 +241,7 @@ pub(super) fn run_spatial_vp9_downlink(
 }
 
 #[test]
-fn quic_spatial_vp9_native_receiver_protects_both_floors() {
+fn lite_spatial_vp9_native_receiver_protects_both_floors() {
     run_spatial_vp9_receivers(75, SpatialCompanion::Layered, |receiver_ip, other| {
         super::native_state::spatial_vp9::Check::Contention {
             receiver_ip,
@@ -318,13 +317,12 @@ fn run_spatial_vp9_receivers(
         Ok(())
     })
     .expect("register simulation host");
-    let cross_shard_packets =
-        || pulsebeam::sim_metrics::routing_counter("fabric_rtp_shard_enqueued");
-    let before = cross_shard_packets();
+    let split = || pulsebeam::sim_metrics::routing_counter("direct_match_split_owners");
+    let before = split();
     super::common::run_sim_or_timeout(&mut sim, budget).expect("VP9 RTC bandwidth adaptation");
     assert!(
-        cross_shard_packets() > before,
-        "VP9 RTP did not cross a shard boundary"
+        split() > before,
+        "VP9 match did not cross a worker boundary"
     );
 }
 
@@ -340,14 +338,6 @@ fn replay_scenario(host: std::net::IpAddr, scenario: Scenario) {
 }
 
 use super::http_client::sim_placement;
-
-fn sim_quic_agent(
-    address: SocketAddr,
-    edge: SocketAddr,
-    token: &str,
-) -> Result<pulsebeam_agent_quic::executor::host::Agent> {
-    sim_quic_agent_with_placement(address, edge.ip(), token, sim_placement)
-}
 
 fn sim_quic_agent_with_placement<F, Fut>(
     address: SocketAddr,
@@ -549,50 +539,22 @@ fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscripti
 }
 
 pub(super) mod dd_video;
+use dd_video::{Graph, Replay};
 pub(super) mod whole_video;
 
 const SCREEN_TRACK: &str = "screen";
 
-async fn connect_screen(
-    address: SocketAddr,
-    edge: SocketAddr,
-    token: &str,
-) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
-    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-    let mut agent = sim_quic_agent(address, edge, token)?;
-    agent.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        publications: vec![PublicationIntent {
-            slot: SCREEN_TRACK.into(),
-            track_id: SCREEN_TRACK.into(),
-            kind: MediaKind::Video,
-            active: true,
-        }],
-        ..Default::default()
-    }))?;
-    agent.command(AgentCommand::Join("stage".into()))?;
-    let id = pulsebeam_runtime::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(id) = agent.h264_publication_id(SCREEN_TRACK) {
-                return anyhow::Ok(id.to_owned());
-            }
-            agent
-                .turn()
-                .await
-                .map_err(|err| anyhow::anyhow!("screen setup: {err:?}"))?;
-        }
-    })
-    .await
-    .context("screen publication setup timed out")??;
-    Ok((agent, id))
-}
-
 async fn replay_screen(
-    agent: &mut pulsebeam_agent_quic::executor::host::Agent,
+    agent: &mut lite_fixture::Client,
+    scope: pulsebeam_agent_lite::bindings::MediaScope,
     start: pulsebeam_runtime::time::Instant,
 ) -> Result<()> {
-    use pulsebeam_agent_quic::executor::host::H264SendError;
-    use pulsebeam_runtime::time::{Instant, sleep_until};
+    use super::lite;
+    use pulsebeam_agent_lite::{
+        bindings::RtpPayload,
+        media::{H264, PacketBudget},
+    };
+    use pulsebeam_runtime::time::{Instant, timeout_at};
     use pulsebeam_testdata::{
         RAW_H264_SCREEN_FULL_TIMING, RAW_H264_SCREEN_FULL_VBR, frame_timestamps_micros,
     };
@@ -606,42 +568,52 @@ async fn replay_screen(
     let mut index = 0;
     let mut epoch = start;
     let mut previous_timestamp = 8999;
+    let mut refresh = false;
+    let mtu = agent
+        .bindings_mut()?
+        .sender(scope)
+        .payload_budget(&[])
+        .context("screen payload budget")?;
+    let packetizer = H264::new(PacketBudget::new(mtu.min(1024)).context("screen budget")?)
+        .context("screen packetizer")?;
     loop {
-        if agent.take_h264_keyframe_request(SCREEN_TRACK) && index != 0 {
-            // Replay the IDR and its own dependent pictures as a new epoch.
+        if std::mem::take(&mut refresh) && index != 0 {
             index = 0;
             epoch = Instant::now();
         }
         let Some(frame) = frames.get(index) else {
-            agent
-                .turn()
-                .await
-                .map_err(|err| anyhow::anyhow!("screen flush: {err:?}"))?;
+            lite::refresh(agent, scope).await?;
+            refresh = true;
             continue;
         };
         let at = epoch + Duration::from_micros(times[index] - times[0]);
-        if Instant::now() < at {
-            pulsebeam_runtime::select! {
-                () = sleep_until(at) => {},
-                result = agent.turn() => result.map_err(|err| anyhow::anyhow!("screen drive: {err:?}"))?,
-            }
+        if Instant::now() < at
+            && let Ok(result) = timeout_at(at, lite::refresh(agent, scope)).await
+        {
+            result?;
+            refresh = true;
             continue;
         }
         let ticks = at.saturating_duration_since(start).as_micros() * 90 / 1000;
         let timestamp = (9000 + u32::try_from(ticks)?).max(previous_timestamp + 1);
-        match agent.send_h264(SCREEN_TRACK, timestamp, frame.to_vec()) {
-            Ok(()) => {
-                previous_timestamp = timestamp;
-                index += 1;
-            }
-            Err(H264SendError::Busy) => {
-                agent
-                    .turn()
-                    .await
-                    .map_err(|err| anyhow::anyhow!("screen send progress: {err:?}"))?;
-            }
-            Err(err) => anyhow::bail!("screen replay: {err:?}"),
+        for packet in packetizer
+            .packetize(0, timestamp, frame.to_vec())
+            .map_err(|error| anyhow::anyhow!("screen packetize {error:?}"))?
+        {
+            refresh |= lite::submit(
+                agent,
+                scope,
+                RtpPayload {
+                    timestamp,
+                    marker: packet.marker,
+                    extensions: vec![],
+                    payload: packet.payload.into(),
+                },
+            )
+            .await?;
         }
+        previous_timestamp = timestamp;
+        index += 1;
     }
 }
 
@@ -996,8 +968,8 @@ async fn witness(scenario: Scenario) -> Result<()> {
             now.saturating_add(lifetime),
         )
     };
-    let credential = sign("alice", 60)?.token;
-    let subscriber_token = sign("bob", 60)?.token;
+    let credential = sign("alice", 120)?.token;
+    let subscriber_token = sign("bob", 120)?.token;
     let (notify, mut ready) = pulsebeam_runtime::sync::mpsc::channel(1);
     let shutdown = CancellationToken::new();
     let builder = NodeBuilder::new()
@@ -1037,18 +1009,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms();
-    let builder = if matches!(
-        scenario,
-        Scenario::Opus
-            | Scenario::MixedOpus { .. }
-            | Scenario::MixedH264 { .. }
-            | Scenario::Topics { .. }
-            | Scenario::DescriptorH264
-            | Scenario::WholeVp9
-    ) {
-        builder
-    } else {
+    let builder = if matches!(scenario, Scenario::FailedPath) {
         builder.with_native_quic()
+    } else {
+        builder
     };
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
@@ -1065,29 +1029,28 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 None
             };
             let screen = if matches!(companion, SpatialCompanion::Screen) {
-                Some(connect_screen(address, edge, &subscriber_token).await?)
+                Some(dd_video::publish(whole_video::Endpoint{placement:address,edge},edge.ip(),&subscriber_token,SCREEN_TRACK,"video/h264",pulsebeam_agent_lite::bindings::Forwarding::Whole).await?)
             } else {
                 None
             };
             let (mut publisher, source) = dd_video::connect_publisher(address, edge.ip(), edge, &credential).await?;
-            let other_id = other.as_ref().map(|(_, source)| source.publication_id().to_owned())
-                .or_else(|| screen.as_ref().map(|(_, id)| id.clone()));
-            publish.send((SocketAddr::new(server, address.port()), source.publication_id().to_owned(), other_id))
+            let other_id = other.as_ref().or(screen.as_ref()).map(|(_,source)|source.id.clone());
+            publish.send((SocketAddr::new(server, address.port()), source.id.clone(), other_id))
                 .map_err(|_| anyhow::anyhow!("VP9 viewer stopped before connecting"))?;
             begun.await.context("VP9 viewer stopped before subscribing")?;
             let start = pulsebeam_runtime::time::Instant::now();
             let compete = async move {
                 if let Some((mut publisher, source)) = other {
-                    dd_video::replay(&mut publisher, &source, start + Duration::from_millis(13), true).await
-                } else if let Some((mut publisher, _)) = screen {
-                    Box::pin(replay_screen(&mut publisher, start)).await
+                    dd_video::replay(&mut publisher, &source, Replay::Periodic(Graph::InterLayer, start + Duration::from_millis(13))).await
+                } else if let Some((mut publisher, source)) = screen {
+                    Box::pin(replay_screen(&mut publisher,source.scope, start)).await
                 } else {
                     std::future::pending().await
                 }
             };
             return pulsebeam_runtime::select! {
                 result = finished => result.context("VP9 viewer stopped before completing"),
-                result = dd_video::replay(&mut publisher, &source, start, true) => result,
+                result = dd_video::replay(&mut publisher, &source, Replay::Periodic(Graph::InterLayer, start)) => result,
                 result = compete => result,
             };
         }
@@ -1099,8 +1062,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         }
         if let Scenario::StockAv1Whole { host } = scenario {
             let host = super::common::native::NativeHost::bind(host)?;
-            let mut receiver = sim_quic_agent(address, edge, &subscriber_token)?;
-            return super::native_state::av1::prove_stock_av1_dd_to_quic(host, address, &mut receiver).await;
+            return super::native_state::av1::prove_stock_av1_dd_to_lite(host, address, edge, &subscriber_token).await;
         }
         if let Scenario::DdVideoTargets { host, graph, .. } = scenario {
             use super::native_state::spatial_vp9::Check;
@@ -1115,10 +1077,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
             let (begin, begun) = tokio::sync::oneshot::channel();
             let send = async {
                 begun.await.context("VP9 receiver stopped before replay")?;
-                dd_video::replay_graph(&mut publisher, &source, graph).await
+                dd_video::replay(&mut publisher, &source, Replay::Periodic(graph, pulsebeam_runtime::time::Instant::now())).await
             };
             let check = Check::HeightChanges { sustained: matches!(graph, dd_video::Graph::InterLayer) };
-            let receive = super::native_state::spatial_vp9::receive(address, host, source.publication_id(), check,
+            let receive = super::native_state::spatial_vp9::receive(address, host, &source.id, check,
                 || begin.send(()).map_err(|()| anyhow::anyhow!("VP9 replay stopped")));
             return pulsebeam_runtime::select! { result = receive => result, result = send => result };
         }
@@ -1150,7 +1112,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         }
         if let Scenario::MixedH264 { host, cross_shard } = scenario {
             let native_receiver = (!cross_shard)
-                .then(|| sign("native-viewer", 60))
+                .then(|| sign("native-viewer", 120))
                 .transpose()?;
             return super::lite::h264_exchange(
                 address,

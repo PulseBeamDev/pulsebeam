@@ -17,7 +17,7 @@ fn sparse_regional_rooms_isolate_catalog_and_delivery_under_churn() -> anyhow::R
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
     let (mut sim, [origin, _, _, edge, client], mut fixture) =
-        Fixture::cold_path_configured(seed, root.path(), false, None, duration)?;
+        Fixture::cold_path_configured(seed, root.path(), None, duration)?;
     sim.start(client, async move {
         fixture.connect();
         exercise(client, origin, edge, &fixture.streams, rooms)

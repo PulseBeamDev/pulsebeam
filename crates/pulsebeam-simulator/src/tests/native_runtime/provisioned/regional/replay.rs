@@ -145,7 +145,7 @@ fn run_program(program: Program) -> anyhow::Result<Option<Failure>> {
         &REGION_EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, false),
+        RoutingFixture::Regional(&mut fixture),
     )?;
     let failure = Rc::new(RefCell::new(None));
     let observe = Rc::clone(&failure);

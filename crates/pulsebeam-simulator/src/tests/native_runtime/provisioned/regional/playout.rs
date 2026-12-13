@@ -429,7 +429,7 @@ pub(super) async fn prove(
         ))?;
         media_claims::emit(MediaClaim {
             predicate: "source-base-pictures-decoded-on-time",
-            source_endpoint: "linux-quic",
+            source_endpoint: "lite",
             receiver_endpoint: "native-rtc",
             direction: "publish-to-subscribe",
             path: "regional",

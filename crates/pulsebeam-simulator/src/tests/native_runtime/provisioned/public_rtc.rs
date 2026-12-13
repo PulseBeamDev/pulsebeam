@@ -8,7 +8,6 @@ fn public_rtc_regional() -> anyhow::Result<()> {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    // The shared fixture provisions QUIC as well, but these two endpoints use only HTTP/RTC.
 
     let (mut sim, [ingress, egress, client], mut regional) =
         regional::Fixture::cold_path(seed, root.path())?;

@@ -83,11 +83,11 @@ carry, and `candidate` identifies a structure to assess, not a public promise.
 and a dash is not applicable. The codec fixture catalog is separate evidence:
 replay and recorded observations do not qualify a deployed endpoint or route.
 
-Native RTC is the owned SDK surface. The `rtc-wire` tests instead prepare
-explicit per-MID codec/RTX and RTP extension bindings; they do not establish
-public SDK support for those shapes. The browser and Linux QUIC have distinct
-endpoint adapters even when the same witness exercises interoperation. A codec
-in a capability offer is not an applied RTP slot or an admitted publication.
+Lite replays encoded captures through the public packet client. Native RTC
+uses the libwebrtc SDK. The `rtc-wire` tests prepare explicit per-MID codec,
+RTX and extension bindings; they do not establish public SDK support for
+those shapes. A codec in an offer is not an applied slot or an admitted
+publication.
 Use the catalog's effective source format and transport's installed binding,
 then check fresh output from that incarnation. A missing compatible slot or
 unsupported publication returns an explicit non-admission, not a different
@@ -99,14 +99,15 @@ separate link classes even when the forwarding implementation is shared.
 Use a provisioned region tree for discovery and a diamond with two distinct
 relay failure domains for protection. Inter-node RTP requires an authenticated
 Fabric association and an acknowledged route accepting the full source emission
-set. Single-stream VP8 without a dependency descriptor is qualified between
-Linux QUIC endpoints over direct WAN. DD-free VP9 is not eligible on that path.
-DATA uses separate record delivery and repair semantics, and Opus tests do not
-imply video target selection.
+set. The direct WAN tests compare complete VP8 units between Lite endpoints
+without dependency descriptors. DD-free VP9 is not eligible on that path.
+The H.264 temporal test changes the selected target on one Lite receiver and
+checks decoded picture cadence. Whole-stream delivery alone does not prove
+selection.
 
 Keep the complete protected WAN UDP payload at or below 1,232 bytes (IPv6
 minimum MTU, excluding IP and UDP headers), with SRTP or DTLS overhead charged
-inside that limit. Native QUIC uses a separate 1,200-byte UDP payload cap.
+inside that limit.
 For initial deterministic witnesses, retain the existing direct peer cases at
 1 ms and 5 ms link delay, then vary delay, jitter, loss, reordering and capacity
 on the directed inter-node hop independently of the endpoint legs. Use the
@@ -200,8 +201,8 @@ cases too. Native media/topics/reconnect/close runs in this gate and replay. The
 focused controlled proof does not replace shared browser or production evidence.
 
 - `./bazel test //crates/pulsebeam-simulator:fast` runs the complete simulator gate.
-  For media without the separate mixed SCTP/QUIC receipt action on Linux x86_64,
-  use `:media_fast`. Membership has its own `:membership_fast` and
+  Use `:media_fast` for media and `:mixed_topics` for Lite and Native topic
+  lifetimes. Membership has its own `:membership_fast` and
   `:membership_replay` targets without native-media dependencies.
 - `./bazel run //:replay -- --seed <seed> --exact --filter <name>` reproduces one media case.
   Add `--jobs <count>` to select workers or `--show-output` for grouped full traces;

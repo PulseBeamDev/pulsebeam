@@ -209,7 +209,7 @@ impl WirePeer {
         let expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs()
-            + 60;
+            + 120;
         let rooms = if room == DATA_ROOM {
             vec![DATA_ROOM]
         } else {

@@ -136,11 +136,22 @@ async fn send_picture(
     drive(client).await
 }
 
+pub(in crate::tests) async fn refresh(client: &mut Client, scope: MediaScope) -> Result<()> {
+    loop {
+        let event = next(client).await?;
+        if matches!(client.bindings()?.feedback(&event), Some(Feedback::Refresh(value)) if value == scope)
+        {
+            return Ok(());
+        }
+    }
+}
+
 pub(in crate::tests) async fn submit(
     client: &mut Client,
     scope: MediaScope,
     mut packet: RtpPayload,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut requested = false;
     while let Err(rejected) = client
         .bindings_mut()?
         .sender(scope)
@@ -152,11 +163,13 @@ pub(in crate::tests) async fn submit(
             rejected.reason
         );
         packet = rejected.packet;
-        if let Ok(result) = timeout(Duration::from_millis(1), drive(client)).await {
+        let until = Instant::now() + Duration::from_millis(1);
+        while let Ok(result) = timeout_at(until, refresh(client, scope)).await {
             result?;
+            requested = true;
         }
     }
-    Ok(())
+    Ok(requested)
 }
 
 pub(in crate::tests) async fn h264_exchange(
@@ -240,14 +253,9 @@ pub(in crate::tests) async fn h264_exchange(
     .await
     .with_context(|| format!("WebRTC H.264 did not install: {:?}", subscriber.state()))??;
     let encoded = subscriber.observe(ReceiveMode::Encoded).await?;
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let event = next(&mut client).await?;
-            if matches!(client.bindings()?.feedback(&event), Some(Feedback::Refresh(scope)) if scope == camera) {
-                return anyhow::Ok(());
-            }
-        }
-    }).await.context("Lite publisher did not receive keyframe request")??;
+    timeout(Duration::from_secs(2), refresh(&mut client, camera))
+        .await
+        .context("Lite publisher did not receive keyframe request")??;
     ensure!(
         unit.data.len() > usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
         "fixture must require multiple datagrams"

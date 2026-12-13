@@ -76,13 +76,12 @@ impl Fixture {
         root: &std::path::Path,
         enrollment: Option<recovery::Enrollment>,
     ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
-        Self::cold_path_configured(seed, root, true, enrollment, Duration::from_secs(24))
+        Self::cold_path_configured(seed, root, enrollment, Duration::from_secs(24))
     }
 
     fn cold_path_configured(
         seed: u64,
         root: &std::path::Path,
-        quic: bool,
         enrollment: Option<recovery::Enrollment>,
         duration: Duration,
     ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
@@ -121,7 +120,7 @@ impl Fixture {
             &[(0, 1), (1, 2), (2, 3)],
             seed,
             None,
-            RoutingFixture::Regional(&mut fixture, quic),
+            RoutingFixture::Regional(&mut fixture),
         )?;
         Ok((
             sim,
@@ -283,7 +282,7 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         &EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, false),
+        RoutingFixture::Regional(&mut fixture),
     )?;
     sim.start(client, async move {
         fixture.connect();
@@ -353,7 +352,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
         &REGION_EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, false),
+        RoutingFixture::Regional(&mut fixture),
     )?;
     sim.start(client, async move {
         fixture.connect();
@@ -567,10 +566,7 @@ enum ProtectionCase {
 fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     use crate::tests::{
         native_state::spatial_vp9::{expect_height, open_logical_h264},
-        quic_data::dd_video::{
-            Graph, TRACK, connect_dd_publisher, replay_graph, replay_graph_on_feedback,
-            replay_observed_h264,
-        },
+        quic_data::dd_video::{Graph, Replay, TRACK, connect_dd_publisher, replay},
     };
     use SimRegionalRole::{Edge, Router};
     use pulsebeam::entity::{ProjectRoomKey, PublicationKey, RoomId, TrackKind};
@@ -625,7 +621,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         &[(0, 1), (0, 2), (1, 3), (2, 3)],
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, true),
+        RoutingFixture::Regional(&mut fixture),
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -656,27 +652,20 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             Codec::H264,
         )
         .await?;
-        let id = source.publication_id();
+        let id = source.id.as_str();
         let room = ProjectRoomKey {
             project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
             room: RoomId::new("stage")?,
         };
         let publication = PublicationKey::new(TrackKind::Video, id.parse()?);
         let source_log = RefCell::new(playout::SourcePictures::default());
-        let send = async {
-            match scenario {
-                ProtectionCase::Playout(_) => {
-                    replay_observed_h264(&mut publisher, &source, &mut |picture| {
-                        source_log.borrow_mut().record(picture)
-                    })
-                    .await
-                }
-                ProtectionCase::LateViewer => {
-                    replay_graph_on_feedback(&mut publisher, &source, Graph::H264Temporal).await
-                }
-                _ => replay_graph(&mut publisher, &source, Graph::H264Temporal).await,
-            }
+        let mut record = |picture| source_log.borrow_mut().record(picture);
+        let mode = match scenario {
+            ProtectionCase::Playout(_) => Replay::ObserveH264(&mut record),
+            ProtectionCase::LateViewer => Replay::OnRefresh(Graph::H264Temporal),
+            _ => Replay::OnDemand(Graph::H264Temporal),
         };
+        let send = replay(&mut publisher, &source, mode);
         let observe = async {
             anyhow::ensure!(
                 !inspect
@@ -991,7 +980,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         &SIBLING_EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, false),
+        RoutingFixture::Regional(&mut fixture),
     )?;
     sim.start(client, async move {
         fixture.connect();

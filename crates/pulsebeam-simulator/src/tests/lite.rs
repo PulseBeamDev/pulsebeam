@@ -17,7 +17,7 @@ use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 mod topics;
 pub(super) use topics::exchange as topic_exchange;
 mod video;
-pub(super) use video::{encoded, encoded_with, h264_exchange, submit, video_samples};
+pub(super) use video::{encoded, encoded_with, h264_exchange, refresh, submit, video_samples};
 
 fn native(
     address: SocketAddr,
