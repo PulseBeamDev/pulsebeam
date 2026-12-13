@@ -70,18 +70,17 @@ staging, draining, and desired streams, not merely a new controller assignment.
 RTC remains the sole owner of installed transport state, physical identity reuse,
 and cancellable data-channel progression.
 
-Only the designated native signaling channel crosses into control. Application
-media and topic payloads retain their direct dataplane path. Per-connection
-handoff is finite and nonblocking, with native input separated from required
-lifecycle and progress facts. Capacity failure terminates the affected connection
-rather than blocking the shard or silently discarding accepted signaling.
+Resource commands and replies use a protected RTP binding. Lite carries it over
+SRTP. WebRTC carries one RTP packet per binary message on negotiated SCTP
+stream 1, unordered with zero retransmissions. Media and topic payloads do not
+pass through the controller.
 
-The opaque shard writer owns at most one pending output batch. Handoff does not
-advance the native cursor: the controller commits row versions only after actual,
-timestamped RTC send admission. Delayed observation does not restart the original
-progress deadline. Pending materialization and full shard destinations are
-serviced independently so one blocked connection does not stop unrelated control
-work. These are ownership and progress contracts, not a throughput guarantee.
+The per-connection handoff separates lossy control datagrams from execution
+commands and required lifecycle facts. A full datagram lane can lose a request
+or reply. The client retries with the same identity; an identical request
+replays the result without repeating installation. Loss of a required execution
+fact terminates only that connection. On cutoff, the endpoint discards an
+unsent ordinary reply so the terminal notice can use the output slot.
 
 ### Admission replacement model
 

@@ -1128,6 +1128,10 @@ mod tests {
             proof: vec![1; crate::state::MAX_SUCCESSOR_RECEIPT_BYTES],
             expires_at_unix_seconds: u64::MAX,
         });
+        assert_eq!(
+            alloc::format!("{:?}", result.successor.as_ref().unwrap()),
+            "SuccessorReceipt([redacted])"
+        );
         let proof = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
             decode_ownership_result(&proof, proof.len()),

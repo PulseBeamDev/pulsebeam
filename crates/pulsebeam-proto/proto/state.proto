@@ -2,24 +2,10 @@ syntax = "proto3";
 
 package pulsebeam.media.v1;
 
-// Native signaling: complete desired/confirmed values for one resource map.
-//
-// Channel 0 is negotiated, reliable, ordered and scoped by its authenticated
-// PeerConnection. HTTP bootstrap selects pulsebeam.media.v1: each binary message
-// is one raw ClientStateBatch or ServerStateBatch according to its direction.
-// Payload channels start at 1. No encoding prefix, compression, additional
-// connection identity, Start/Ready exchange, server sequence or application
-// retransmission exists. A different encoding requires an explicit HTTP profile.
-//
-// Each message is 1..4096 bytes with at most 16 resource records.
-// The SDK stages desire separately from its authoritative confirmed mirror.
-// Read-only observations are never writable drift-correction targets.
-//
-// uint64 values remain exact (JavaScript bigint). optional preserves required
-// presence and meaningful zero/false. Required variants/enums must be recognized.
-// Unknown descriptive fields may be skipped within bounds; mandatory behavior
-// cannot be introduced through ignored fields. Application payloads are separate.
-
+// Resource control uses one canonical, directional Protobuf datagram per
+// authenticated RTP payload. HTTP bootstrap selects the binding and profile.
+// Resource identity, intent revision and observation version are independent.
+// Application payloads never share this control binding.
 
 // ============================================================================
 // 0. Exact source addressing and scoped catalog records
@@ -44,165 +30,7 @@ message CatalogParticipantEntry {
   reserved "data_recipient_id";
 }
 
-// ============================================================================
-// 1. Bounded directional resource batches
-// ============================================================================
-
-// Complete values applied individually in reliable stream order, not a map-wide
-// transaction. Send promptly; coalesce unsent updates by key. No batch ACK/cursor.
-message ClientStateBatch {
-  reserved 3 to 6; // Catalog and standalone controls never mix into State.
-  repeated ClientStateRecord records = 1;
-}
-
-message ClientStateRecord {
-  // Nonzero connection-local owned lifetime, shared by publications/subscriptions.
-  // Equal to the first present proposal's revision; never reused. Read-only
-  // discovery and session keys cannot be proposed by a client.
-  uint64 owned = 1;
-
-  // Exactly one of desired or execution. Reports never replace desired state.
-  DesiredState desired = 2;
-  ExecutionReport execution = 3;
-}
-
-// Receiver facts independent of desired settings or declaration.
-message ExecutionReport {
-  // Strictly increases across all serialized client records, like desired.revision.
-  // Does not advance the server's evaluated desired revision.
-  uint64 revision = 1;
-  reserved 2;
-
-  oneof outcome {
-    // Local failure of the immutable exact receiver. Cannot revive the receiver.
-    Failure failure = 3;
-    LogicalReceiverReport logical_receiver = 4;
-  }
-}
-
-message LogicalReceiverReport {
-  // Consume only against the current offer on the enclosing owned reference.
-  uint64 source_revision = 1;
-
-  oneof outcome {
-    // Actual prepared transport, not a request for the server to allocate it.
-    TrackBinding prepared = 2;
-    // Local preparation or execution failed for this offer only.
-    Failure failure = 3;
-  }
-}
-
-message ServerStateBatch {
-  reserved 3 to 6; // Catalog and standalone controls never mix into State.
-  repeated ServerStateRecord records = 1;
-
-  // True exactly once after every initially visible key has been represented
-  // by a current value/absence. Apply records before observing it. Later changes
-  // continue normally; this is enumeration completeness, not an atomic snapshot,
-  // catch-up barrier, acknowledgment or application convergence.
-  bool initial_complete = 2;
-}
-
-// A standalone Native control-channel message for a negotiated Reliable DATA_V1
-// resource. The connection supplies direction and resolves the owned reference.
-// The role and record are not authority to address any other resource.
-message NativeDataControl {
-  oneof endpoint {
-    OwnedDataControl publisher = 4;
-    OwnedDataControl subscriber = 5;
-  }
-}
-
-message OwnedDataControl {
-  uint64 owned = 1;
-  bytes record = 2; // Canonical directional record from data_control.proto.
-}
-
-// Optional standalone clock exchange on an authenticated Native control stream.
-// The client opts in per owned publication and clock epoch. The server sends a
-// fresh challenge (t1) and observes reply arrival (t4) on its own clock.
-message NativeClockControl {
-  NativeClockExchange exchange = 6;
-}
-
-message NativeClockExchange {
-  uint64 owned = 1;
-  uint64 clock_epoch = 2;
-  oneof message {
-    NativeClockEnable enable = 3;
-    NativeClockChallenge challenge = 4;
-    NativeClockReply reply = 5;
-  }
-}
-
-message NativeClockEnable {}
-message NativeClockChallenge {
-  uint64 nonce = 1;
-}
-message NativeClockReply {
-  uint64 nonce = 1;
-  sint64 received_nanos = 2;
-  sint64 sent_nanos = 3;
-}
-
-// Keys are connection-scoped typed identities, never generic writable paths.
-// A record's payload must match its key kind. A key does not grant authority.
-message ResourceKey {
-  reserved 2;
-  oneof key {
-    // Nonzero connection-local ref, shared by publication/subscription.
-    // This is not a canonical PulseBeam entity ID.
-    // Ref equals the client proposal revision of its first present proposal.
-    // Later proposals retain this ref; no second allocation counter or reuse.
-    uint64 owned = 1;
-
-    // Exact participant in a room of the authenticated project.
-    Participant participant = 5;
-
-    // Nonempty opaque canonical string, <=128 UTF-8 bytes; matches publication_id.
-    string publication = 3;
-
-    // Must be true. Selects the single read-only SessionState record.
-    bool session = 4;
-  }
-}
-
-// Complete authoritative replacement for one key, not a whole-map snapshot.
-// Never infer deletion from an omitted key or initial_complete marker.
-message ServerStateRecord {
-  // Required known key.
-  ResourceKey key = 1;
-
-  // Required complete authoritative value matching the key.
-  ConfirmedState confirmed = 2;
-}
-
-// Latest application target for one owned lifetime, not a queued command.
-// Only one sent present proposal per resource may remain unevaluated. Coalesce
-// newer unsent desire until confirmation evaluates the preceding proposal.
-// Another present before evaluation is a protocol error. Absence bypasses this
-// gate to cut off pending work promptly; other resources progress independently.
-message DesiredState {
-  // Nonzero; strictly increases across all serialized client records. Gaps
-  // are valid. Allocate after coalescing; never reuse/wrap. The server echoes
-  // evaluation of this target. It is independent of batch position/size.
-  uint64 revision = 1;
-
-  oneof value {
-    // Complete spec. owned ref == revision declares a new lifetime. An older
-    // live/pending ref updates after immutable equality checks. An absent older
-    // ref rejects RESOURCE_GONE; a ref above revision is a protocol error.
-    ResourceSpec present = 2;
-
-    // Must be true with owned ref < revision. Permanent retirement; an absent
-    // older ref is already satisfied. Never send present after sending absence
-    // for that ref. Unsent staged creation can be canceled entirely locally.
-    bool absent = 3;
-  }
-}
-
-// Complete authoritative current value. No preceding Result/event is needed.
-// Spontaneous observations preserve the last evaluation and its rejection.
+// Local execution and observation values. These are not control envelopes.
 message ConfirmedState {
   // For owned keys: latest evaluated desired revision, not merely received.
   // Retirement may terminate an unevaluated target; never regresses while live.
@@ -218,14 +46,10 @@ message ConfirmedState {
   reserved 8;
   reserved "source_lookup";
 
-  // Exactly one complete value, matching ResourceKey. Absence is idempotent;
-  // after applying terminal owned absence, do not resurrect that owned ref.
   oneof value {
     LiveResource owned = 3;
     AbsentState absent = 4;
     SessionState session = 5;
-    Participant participant = 6;
-    Track track = 7;
     LogicalSubscriptionState logical_subscription = 9;
     SubscriptionSelectorState subscription_selector = 10;
   }
@@ -253,9 +77,7 @@ enum AbsenceReason {
 // 2. Read-only resources — ordinary members of the same mirrored map
 // ============================================================================
 
-// Server-owned singleton. Bootstrap supplies canonical self identity; this
-// record carries the current grant and optional terminal session state. Queue
-// its initial value as ordinary urgent work; do not wait for discovery to finish.
+// Local projection of the current grant and terminal status.
 message SessionState {
   // Required current grant observation, including on terminal records.
   // HTTP owns credential validation/replacement; no token is mirrored here.

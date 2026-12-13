@@ -1,5 +1,4 @@
-//! Stateless wire validity. Authority, cross-record revision order, lifetime
-//! reservations and adapter capability checks belong to their connection owner.
+//! Stateless resource and capability validation. The connection owns authority and lifetime.
 
 use alloc::collections::BTreeSet;
 
@@ -7,15 +6,11 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationError {
-    Batch,
-    Key,
-    Desired,
     Confirmed,
     Identity,
     Settings,
     Binding,
     Format,
-    Failure,
     Capability,
 }
 
@@ -24,148 +19,6 @@ type Result<T = ()> = core::result::Result<T, ValidationError>;
 pub const MAX_SELECTOR_DECLARATIONS: usize = 8;
 pub const MAX_SELECTOR_MATCHES: usize = 100;
 pub const MAX_SELECTOR_SLICE_MATCHES: usize = 16;
-
-pub fn validate_client_batch(batch: &ClientStateBatch) -> Result {
-    if batch.records.len() > codec::MAX_RECORDS || batch.records.is_empty() {
-        return Err(ValidationError::Batch);
-    }
-    let mut previous = 0;
-    for record in &batch.records {
-        if record.owned == 0 {
-            return Err(ValidationError::Key);
-        }
-        let revision = match (&record.desired, &record.execution) {
-            (Some(desired), None) => {
-                if record.owned > desired.revision
-                    || !matches!(&desired.value, Some(desired_state::Value::Present(_)))
-                        && !matches!(&desired.value, Some(desired_state::Value::Absent(true)) if record.owned < desired.revision)
-                {
-                    return Err(ValidationError::Desired);
-                }
-                desired.revision
-            }
-            (None, Some(report)) if record.owned < report.revision => {
-                validate_execution_report(report)?;
-                report.revision
-            }
-            _ => return Err(ValidationError::Desired),
-        };
-        if revision <= previous {
-            return Err(ValidationError::Desired);
-        }
-        previous = revision;
-        // Invalid configuration gets a scoped evaluation rejection, not a
-        // malformed-envelope failure.
-    }
-    Ok(())
-}
-
-pub fn validate_server_batch(batch: &ServerStateBatch) -> Result {
-    if batch.records.len() > codec::MAX_RECORDS
-        || batch.records.is_empty() && !batch.initial_complete
-    {
-        return Err(ValidationError::Batch);
-    }
-    for record in &batch.records {
-        let key = record
-            .key
-            .as_ref()
-            .and_then(|key| key.key.as_ref())
-            .ok_or(ValidationError::Key)?;
-        validate_key(key)?;
-        let confirmed = record
-            .confirmed
-            .as_ref()
-            .ok_or(ValidationError::Confirmed)?;
-        validate_confirmed(key, confirmed)?;
-    }
-    Ok(())
-}
-
-fn validate_key(key: &resource_key::Key) -> Result {
-    match key {
-        resource_key::Key::Owned(v) if *v != 0 => Ok(()),
-        resource_key::Key::Participant(endpoint) => {
-            validate_participant(endpoint).map_err(|_| ValidationError::Key)
-        }
-        resource_key::Key::Publication(id) if text(id, 128) => Ok(()),
-        resource_key::Key::Session(true) => Ok(()),
-        _ => Err(ValidationError::Key),
-    }
-}
-
-fn validate_confirmed(key: &resource_key::Key, confirmed: &ConfirmedState) -> Result {
-    use confirmed_state::Value;
-    use resource_key::Key;
-    let owned = matches!(key, Key::Owned(_));
-    if !owned && (confirmed.evaluated_revision != 0 || confirmed.rejection.is_some()) {
-        return Err(ValidationError::Confirmed);
-    }
-    if let Some(rejection) = &confirmed.rejection {
-        validate_failure(rejection)?;
-    }
-    match (key, &confirmed.value) {
-        (Key::Owned(reference), Some(Value::Owned(live))) => {
-            if confirmed.evaluated_revision < *reference {
-                return Err(ValidationError::Confirmed);
-            }
-            validate_live(live)
-        }
-        (Key::Owned(reference), Some(Value::LogicalSubscription(subscription))) => {
-            if confirmed.evaluated_revision < *reference {
-                return Err(ValidationError::Confirmed);
-            }
-            validate_logical_subscription(subscription)
-        }
-        (Key::Owned(reference), Some(Value::SubscriptionSelector(selector))) => {
-            if confirmed.evaluated_revision < *reference {
-                return Err(ValidationError::Confirmed);
-            }
-            validate_selector_state(selector)
-        }
-        (Key::Owned(_), Some(Value::Absent(absent))) => {
-            if !known::<AbsenceReason>(absent.reason)
-                || absent.reason == AbsenceReason::CreateRejected as i32
-                    && confirmed.rejection.is_none()
-            {
-                return Err(ValidationError::Confirmed);
-            }
-            Ok(())
-        }
-        (Key::Participant(endpoint), Some(Value::Participant(participant)))
-            if endpoint == participant =>
-        {
-            validate_participant(participant)
-        }
-        (Key::Publication(id), Some(Value::Track(track))) if id == &track.publication_id => {
-            validate_track(track)
-        }
-        (Key::Participant(_) | Key::Publication(_), Some(Value::Absent(absent)))
-            if absent.reason == AbsenceReason::Removed as i32
-                || absent.reason == AbsenceReason::Gone as i32 =>
-        {
-            Ok(())
-        }
-        (Key::Session(true), Some(Value::Session(session))) => {
-            let authorization = session
-                .authorization
-                .as_ref()
-                .ok_or(ValidationError::Confirmed)?;
-            if authorization.revision == 0
-                || session.closed.is_some_and(|v| !known::<CloseReason>(v))
-                || session.diagnostic.len() > 256
-                || session.closed.is_none() && !session.diagnostic.is_empty()
-                || session.successor_receipt.as_ref().is_some_and(|receipt| {
-                    session.closed.is_some() || !valid_successor_receipt(receipt)
-                })
-            {
-                return Err(ValidationError::Confirmed);
-            }
-            Ok(())
-        }
-        _ => Err(ValidationError::Confirmed),
-    }
-}
 
 pub(super) fn valid_successor_receipt(receipt: &SuccessorReceipt) -> bool {
     receipt.expires_at_unix_seconds != 0
@@ -304,121 +157,6 @@ fn validate_discovery_format(format: Option<&CodecFormat>, audio: bool) -> Resul
     Ok(())
 }
 
-pub fn validate_live(live: &LiveResource) -> Result {
-    let spec = live.spec.as_ref().ok_or(ValidationError::Confirmed)?;
-    validate_spec(spec)?;
-    if matches!(
-        spec.declaration,
-        Some(
-            resource_spec::Declaration::LogicalSubscription(_)
-                | resource_spec::Declaration::SubscriptionSelector(_)
-        )
-    ) {
-        return Err(ValidationError::Confirmed);
-    }
-    let participant = live.participant.as_ref().ok_or(ValidationError::Identity)?;
-    let track = live.track.as_ref().ok_or(ValidationError::Identity)?;
-    validate_participant(participant)?;
-    validate_track(track)?;
-    if participant.participant_id != track.participant_id || participant.room_id != track.room_id {
-        return Err(ValidationError::Identity);
-    }
-    let media_publication = match spec
-        .declaration
-        .as_ref()
-        .ok_or(ValidationError::Confirmed)?
-    {
-        resource_spec::Declaration::Publication(publication) => {
-            if publication.track_id != track.track_id {
-                return Err(ValidationError::Identity);
-            }
-            match (&publication.kind, &track.kind) {
-                (Some(publication_spec::Kind::Audio(audio)), Some(track::Kind::Audio(source))) => {
-                    validate_source_format(audio.binding.as_ref(), source.format.as_ref())?;
-                    true
-                }
-                (Some(publication_spec::Kind::Video(video)), Some(track::Kind::Video(source))) => {
-                    validate_source_format(video.binding.as_ref(), source.format.as_ref())?;
-                    true
-                }
-                (Some(publication_spec::Kind::Data(data)), Some(track::Kind::Data(source)))
-                    if data.delivery == source.delivery
-                        && data.capture_clock == source.capture_clock
-                        && matches_data_format(data.binding.as_ref(), source) =>
-                {
-                    false
-                }
-                _ => return Err(ValidationError::Identity),
-            }
-        }
-        resource_spec::Declaration::LogicalSubscription(_)
-        | resource_spec::Declaration::SubscriptionSelector(_) => {
-            return Err(ValidationError::Confirmed);
-        }
-        resource_spec::Declaration::Subscription(subscription) => {
-            let kind = match &track.kind {
-                Some(track::Kind::Audio(_)) => TrackKind::Audio,
-                Some(track::Kind::Video(_)) => TrackKind::Video,
-                Some(track::Kind::Data(_)) => TrackKind::Data,
-                None => return Err(ValidationError::Identity),
-            };
-            if subscription.publication_id != track.publication_id
-                || subscription.source_room != track.room_id
-                || subscription.kind != kind as i32
-            {
-                return Err(ValidationError::Identity);
-            }
-            validate_receiver_format(subscription.binding.as_ref(), track)?;
-            false
-        }
-    };
-    if media_publication != live.activity.is_some()
-        || live.activity.is_some_and(|v| !known::<MediaActivity>(v))
-    {
-        return Err(ValidationError::Confirmed);
-    }
-    let enabled = spec
-        .settings
-        .as_ref()
-        .and_then(|s| s.enabled)
-        .ok_or(ValidationError::Settings)?;
-    let execution =
-        ExecutionStatus::try_from(live.execution).map_err(|_| ValidationError::Confirmed)?;
-    let data_v1_publication = matches!(
-        &spec.declaration,
-        Some(resource_spec::Declaration::Publication(publication))
-            if matches!(&publication.kind, Some(publication_spec::Kind::Data(data)) if !is_byte_record_binding(data.binding.as_ref()))
-    );
-    if live.data_v1_source == Some(0)
-        || (live.data_v1_source.is_some() && !data_v1_publication)
-        || (execution == ExecutionStatus::Installed
-            && data_v1_publication
-            && live.data_v1_source.is_none())
-    {
-        return Err(ValidationError::Binding);
-    }
-    match execution {
-        ExecutionStatus::Disabled if !enabled && live.execution_failure.is_none() => Ok(()),
-        ExecutionStatus::Installed if enabled && live.execution_failure.is_none() => Ok(()),
-        ExecutionStatus::WaitingForSource
-            if enabled
-                && live.execution_failure.is_none()
-                && matches!(
-                    spec.declaration,
-                    Some(resource_spec::Declaration::Subscription(_))
-                ) =>
-        {
-            Ok(())
-        }
-        ExecutionStatus::Failed => validate_failure(
-            live.execution_failure
-                .as_ref()
-                .ok_or(ValidationError::Failure)?,
-        ),
-        _ => Err(ValidationError::Confirmed),
-    }
-}
-
 pub(super) fn validate_selector(selector: &SubscriptionSelectorSpec) -> Result {
     if selector
         .project_id
@@ -503,73 +241,6 @@ pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
     Ok(())
 }
 
-pub fn validate_logical_subscription(subscription: &LogicalSubscriptionState) -> Result {
-    let spec = subscription
-        .spec
-        .as_ref()
-        .ok_or(ValidationError::Confirmed)?;
-    validate_spec(spec)?;
-    let Some(resource_spec::Declaration::LogicalSubscription(declaration)) = &spec.declaration
-    else {
-        return Err(ValidationError::Confirmed);
-    };
-    if let Some(track) = &subscription.source {
-        if subscription.source_revision == 0
-            || spec.settings.as_ref().and_then(|settings| settings.enabled) != Some(true)
-        {
-            return Err(ValidationError::Confirmed);
-        }
-        validate_track(track)?;
-        let address = declaration
-            .source
-            .as_ref()
-            .ok_or(ValidationError::Identity)?;
-        if !matches_source_address(track, address) {
-            return Err(ValidationError::Identity);
-        }
-        let data = match &track.kind {
-            Some(track::Kind::Data(data)) => Some(data),
-            _ => None,
-        };
-        match (data, &subscription.data_v1) {
-            (Some(data), Some(offer))
-                if offer.endpoint().is_some() && data.capture_clock == offer.capture_clock => {}
-            (None, None) => {}
-            (Some(_), None) if subscription.execution.is_none() => {}
-            _ => return Err(ValidationError::Binding),
-        }
-        match &subscription.execution {
-            Some(logical_subscription_state::Execution::Installed(binding)) => {
-                if matches!(
-                    binding.transport,
-                    Some(track_binding::Transport::SctpDataV1(_))
-                ) != data.is_some()
-                {
-                    return Err(ValidationError::Binding);
-                }
-                if let Some(data) = data {
-                    validate_data_binding(Some(binding), data.delivery)?;
-                    if data.record_dd {
-                        return Err(ValidationError::Binding);
-                    }
-                } else {
-                    let kind =
-                        TrackKind::try_from(address.kind).map_err(|_| ValidationError::Binding)?;
-                    validate_binding(Some(binding), kind, false)?;
-                    validate_receiver_format(Some(binding), track)?;
-                }
-            }
-            Some(logical_subscription_state::Execution::Failure(failure)) => {
-                validate_failure(failure)?;
-            }
-            None => {}
-        }
-    } else if subscription.execution.is_some() || subscription.data_v1.is_some() {
-        return Err(ValidationError::Confirmed);
-    }
-    Ok(())
-}
-
 pub fn matches_source_address(track: &Track, source: &LogicalSourceAddress) -> bool {
     track.room_id == source.room
         && track.participant_id == source.participant_id
@@ -585,38 +256,6 @@ fn track_kind(kind: &track::Kind) -> i32 {
     }
 }
 
-fn matches_data_format(binding: Option<&TrackBinding>, source: &DataTrack) -> bool {
-    match binding.and_then(|binding| binding.transport.as_ref()) {
-        Some(track_binding::Transport::SctpDataV1(parameters)) => {
-            !source.record_dd && parameters.matches_delivery(source.delivery)
-        }
-        _ => is_byte_record_binding(binding) == source.byte_record,
-    }
-}
-
-fn validate_receiver_format(binding: Option<&TrackBinding>, track: &Track) -> Result {
-    match track.kind.as_ref() {
-        Some(track::Kind::Audio(source)) => validate_source_format(binding, source.format.as_ref()),
-        Some(track::Kind::Video(source)) => validate_source_format(binding, source.format.as_ref()),
-        Some(track::Kind::Data(source)) if !matches_data_format(binding, source) => {
-            Err(ValidationError::Binding)
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_source_format(binding: Option<&TrackBinding>, format: Option<&CodecFormat>) -> Result {
-    let codec = match binding.and_then(|b| b.transport.as_ref()) {
-        Some(track_binding::Transport::Rtp(rtp)) => rtp.codec.as_ref(),
-        _ => return Err(ValidationError::Binding),
-    };
-    match (codec.and_then(|c| c.format.as_ref()), format) {
-        (Some(binding), Some(source)) if formats_equivalent(binding, source) => (),
-        _ => return Err(ValidationError::Format),
-    }
-    Ok(())
-}
-
 fn validate_video(options: &VideoReceiveOptions) -> Result {
     if !range(options.max_height, 1, 16384)
         || !range(options.min_height, 1, 16384)
@@ -628,26 +267,6 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
         return Err(ValidationError::Settings);
     }
     Ok(())
-}
-
-pub fn validate_execution_report(report: &ExecutionReport) -> Result {
-    match report.outcome.as_ref() {
-        Some(execution_report::Outcome::Failure(failure)) => validate_failure(failure),
-        Some(execution_report::Outcome::LogicalReceiver(report)) if report.source_revision != 0 => {
-            match report.outcome.as_ref() {
-                Some(logical_receiver_report::Outcome::Prepared(binding))
-                    if binding.transport.is_some() =>
-                {
-                    Ok(())
-                }
-                Some(logical_receiver_report::Outcome::Failure(failure)) => {
-                    validate_failure(failure)
-                }
-                _ => Err(ValidationError::Binding),
-            }
-        }
-        _ => Err(ValidationError::Failure),
-    }
 }
 
 fn validate_data_binding(binding: Option<&TrackBinding>, delivery: i32) -> Result {
@@ -1021,13 +640,6 @@ fn unique_text(values: &[alloc::string::String], max: usize, bytes: usize) -> bo
         })
 }
 
-fn validate_failure(failure: &Failure) -> Result {
-    if !known::<FailureCode>(failure.code) || failure.diagnostic.len() > 256 {
-        return Err(ValidationError::Failure);
-    }
-    Ok(())
-}
-
 fn video_feedback(feedback: &[alloc::string::String]) -> bool {
     feedback.iter().any(|value| {
         matches!(
@@ -1072,3 +684,6 @@ fn rid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
+
+#[cfg(test)]
+mod tests;

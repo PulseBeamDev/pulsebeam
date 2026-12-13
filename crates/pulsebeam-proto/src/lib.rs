@@ -114,7 +114,6 @@ pub mod state {
         include!(concat!(env!("OUT_DIR"), "/pulsebeam.media.v1.serde.rs"));
     }
 
-    pub mod codec;
     pub mod datagram;
     mod format;
     pub use format::*;

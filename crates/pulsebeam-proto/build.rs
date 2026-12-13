@@ -53,9 +53,7 @@ fn main() {
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
     prost_build::Config::new()
         .file_descriptor_set_path(out_dir.join("state-descriptors.bin"))
-        .boxed(".pulsebeam.media.v1.DesiredState.value.present")
         .boxed(".pulsebeam.media.v1.ConfirmedState.value.owned")
-        .boxed(".pulsebeam.media.v1.ConfirmedState.value.source_lookup")
         .boxed(".pulsebeam.media.v1.ConfirmedState.value.logical_subscription")
         .boxed(".pulsebeam.media.v1.ConfirmedState.value.subscription_selector")
         .skip_debug([".pulsebeam.media.v1.SuccessorReceipt"])

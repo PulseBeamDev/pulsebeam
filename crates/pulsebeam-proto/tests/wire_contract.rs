@@ -6,34 +6,10 @@
 
 use pulsebeam_proto::state::{
     CodecFormat, DataDelivery, OpusParameters, RtcpFeedback, RtcpMode, RtpCapabilities,
-    RtpCodecCapability, RtpHeaderExtensionType, ServerStateBatch, Vp9Parameters,
-    codec::{DecodeError, decode_client, decode_server, encode_server},
-    codec_format, validation,
+    RtpCodecCapability, RtpHeaderExtensionType, Vp9Parameters, codec_format, validation,
     validation::ValidationError,
 };
 use serde_json::{Value, from_str, from_value, json, to_value};
-
-#[test]
-fn literal_server_marker_is_directional_and_must_be_true() {
-    let wire = [0x10, 1];
-    let marker = ServerStateBatch {
-        initial_complete: true,
-        ..Default::default()
-    };
-    assert_eq!(encode_server(&marker), Ok(wire.to_vec()));
-    assert_eq!(decode_server(&wire), Ok(marker));
-    assert_eq!(
-        decode_client(&wire),
-        Err(DecodeError::Validation(ValidationError::Batch))
-    );
-
-    let mut missing_marker = wire;
-    missing_marker[1] = 0;
-    assert_eq!(
-        decode_server(&missing_marker),
-        Err(DecodeError::Validation(ValidationError::Batch))
-    );
-}
 
 fn capabilities() -> (RtpCapabilities, Value) {
     let caps = RtpCapabilities {

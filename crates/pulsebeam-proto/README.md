@@ -38,27 +38,15 @@ values retain presence. Unknown optional JSON fields are skipped; malformed know
 fields and duplicate known fields are still rejected. This feature requires `std`;
 default builds retain the
 `no_std` surface. The Bazel `pulsebeam-proto-json` target selects this feature.
-The owner unit suite runs the default codec tests and the dedicated
-`:wire_contract` test. The latter checks literal State marker direction and the
-JSON bootstrap surface without rerunning the default suite with the JSON feature.
-JSON parsing does not replace capability validation or the HTTP owner's
-body limits and whole-document duplicate-key enforcement. There is no JSON
-state-batch codec.
-
-This pre-release structural cutover retains `pulsebeam.media.v1` and requires
-coordinated endpoint updates. Subsequent additive optional descriptions can evolve
-without another structural cutover. In ordered State batches, unknown protobuf fields,
-including nested fields, are discarded during decoding and are not preserved
-by re-encoding.
-Only safely ignorable descriptions may rely on this behavior. A requirement
-whose omission would be unsafe, such as mandatory encryption, needs explicit
-negotiated support before use; adding an optional field is not negotiation.
-Unsupported profiles are rejected during HTTP bootstrap.
+The owner unit suite checks resource datagrams and configuration. The
+`:wire_contract` test checks JSON bootstrap without rerunning the default suite
+with the JSON feature. JSON parsing does not replace capability validation or
+the HTTP owner's body limits and whole-document duplicate-key enforcement.
 
 ## Catalog reads
 
-`state::datagram` encodes catalog requests and results separately from State
-batches. A result echoes the exact query and request and carries whole records
+Catalog queries and resource intents use distinct datagrams. A result echoes
+the exact query and request and carries whole records
 from one view revision, an opaque continuation or explicit completion, or a
 failure. The server rechecks current Discover authority and owner coverage for
 each page. Only explicit completion establishes absence. A lost response or
@@ -68,7 +56,7 @@ forwarding resources or grant permission to subscribe.
 ## Prepared media reception and failure
 
 `SubscriptionSpec` carries the literal `source_room` admission domain together
-with the opaque canonical source `track_id`, expected kind, and complete RTP or
+with the opaque canonical `publication_id`, expected kind, and complete RTP or
 SCTP binding after successful local platform preparation. The room is immutable
 for that receiver lifetime and is never inferred from the track ID or subscriber
 membership. RTP bindings contain independently allocated receive identities and
@@ -88,26 +76,9 @@ generation/operation/owner correlation. It does not require packet arrival,
 frames, unmuting or exhaustive receiver readback. Application-visible readiness
 also requires authoritative server acceptance and the current receiver lifetime.
 
-A later local receiver failure uses `ClientStateRecord.execution.failure`. A
-record cannot contain both `desired` and `execution`. Failure reports use the
-same connection-wide monotonic input clock, with a revision later than the owned
-reference; they do not advance the desired `evaluated_revision` or replace its
-accepted specification. A rejected settings proposal cannot hide an independent
-execution failure. Failure closes forwarding and demand for that lifetime;
-settings or source availability cannot revive it. Withdrawal and physical
-cleanup retain the existing authorization, source and retirement fences.
-
-## Enumeration and DATA bindings
-
-The server's `initial_complete` marker means every initially visible key has
-been represented. It is not an atomic snapshot, a batch acknowledgment, latest
-desired-state convergence or evidence that an undiscovered source has ended.
-Apply records before observing the marker.
-
-Exchange payloads only after DATA v1 negotiation and confirmation of the exact
-source and payload binding. SCTP carries one binary DATA record per message.
-Reliable control is separate from payload records and reports per-unit outcomes;
-it does not guarantee ordering across units.
+A successful source lookup does not prove receiver installation. Report local
+preparation or execution failure against the affected lifetime. A later source
+incarnation must pass its own lookup, authorization and preparation checks.
 
 ## Unsupported receive settings
 
