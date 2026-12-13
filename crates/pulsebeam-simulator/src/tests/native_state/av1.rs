@@ -74,14 +74,12 @@ async fn connect_in_room(
                 let codec = |name: &[u8]| {
                     capabilities
                         .iter()
-                        .find(|codec| codec.base_codec().name_bytes() == name)
-                        .cloned()
+                        .find(|codec| codec.name_bytes() == name)
                         .with_context(|| {
                             format!("stock capability {}", String::from_utf8_lossy(name))
                         })
                 };
-                session
-                    .set_rtp_codec_preferences(transceiver, &[codec(b"AV1")?, codec(b"rtx")?])?;
+                session.set_rtp_codec_preferences(transceiver, [codec(b"AV1")?, codec(b"rtx")?])?;
             }
             let mut extensions = session.header_extensions_to_negotiate(transceiver)?;
             for extension in &mut extensions {

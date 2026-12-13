@@ -457,7 +457,7 @@ pub(crate) fn directional_codec_preferences<R: rtc::SessionRuntime>(
         session.get_rtp_sender_capabilities(kind)?
     };
     let codecs = capabilities.codecs();
-    let usable = |codec: &rtc::RtpCodec| {
+    let usable = |codec: &rtc::RtpCodecCapability| {
         let name = codec.name_bytes();
         match kind {
             rtc::MediaType::Audio => name.eq_ignore_ascii_case(b"opus"),
@@ -468,10 +468,7 @@ pub(crate) fn directional_codec_preferences<R: rtc::SessionRuntime>(
             _ => false,
         }
     };
-    let mut primaries = codecs
-        .iter()
-        .filter(|codec| usable(&codec.base_codec()))
-        .peekable();
+    let mut primaries = codecs.iter().filter(|codec| usable(codec)).peekable();
     if primaries.peek().is_none() {
         return Ok(Vec::new());
     }
@@ -481,16 +478,16 @@ pub(crate) fn directional_codec_preferences<R: rtc::SessionRuntime>(
     Ok(codecs
         .into_iter()
         .filter(|codec| {
-            let base = codec.base_codec();
-            if usable(&base) {
+            if usable(codec) {
                 return true;
             }
-            if kind != rtc::MediaType::Video || !base.name_bytes().eq_ignore_ascii_case(b"rtx") {
+            if kind != rtc::MediaType::Video || !codec.name_bytes().eq_ignore_ascii_case(b"rtx") {
                 return false;
             }
             // Some SDKs expose a generic repair capability, while others expose
             // an apt tied to a preferred PT. Never carry a dangling apt.
-            base.parameters()
+            codec
+                .parameters()
                 .iter()
                 .find(|p| p.key == b"apt")
                 .is_none_or(|apt| {

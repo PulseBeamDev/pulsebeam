@@ -24,6 +24,7 @@ use std::{
 fn sender_rtcp(session: &mut Native, transceiver: SessionTransceiverId) -> client::RtcpParameters {
     let sender = session.sender(transceiver).unwrap();
     let actual = session.get_sender_parameters(sender).unwrap().rtcp();
+    let reduced_size = actual.reduced_size();
     assert!(actual.mux());
     let cname = actual.cname_bytes();
     let cname = if cname.is_empty() {
@@ -35,7 +36,7 @@ fn sender_rtcp(session: &mut Native, transceiver: SessionTransceiverId) -> clien
     };
     client::RtcpParameters {
         cname: cname.map(|value| String::from_utf8(value).unwrap()),
-        reduced_size: actual.reduced_size(),
+        reduced_size,
     }
 }
 
@@ -1349,9 +1350,8 @@ fn video_codecs(session: &Native, name: &str) -> Vec<pulsebeam_webrtc_sys::RtpCo
         .codecs()
         .into_iter()
         .filter(|codec| {
-            let base = codec.base_codec();
-            let actual = base.name_bytes();
-            let params = base.parameters();
+            let actual = codec.name_bytes();
+            let params = codec.parameters();
             let has =
                 |key: &[u8], value: &[u8]| params.iter().any(|p| p.key == key && p.value == value);
             actual.eq_ignore_ascii_case(b"rtx")

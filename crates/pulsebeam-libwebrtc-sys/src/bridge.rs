@@ -239,44 +239,17 @@ pub(super) mod ffi {
         rid: Vec<u8>,
     }
 
-    struct FfiRtcpFeedbackFields {
-        type_code: i32,
-        has_message: bool,
-        message_code: i32,
-    }
     struct FfiRtpCodecCapabilityFields {
         has_payload_type: bool,
         payload_type: i32,
-    }
-    struct FfiRtpHeaderCapabilityFields {
-        uri_bytes: Vec<u8>,
-        encrypt: bool,
-        direction: i32,
-    }
-    struct FfiRtpParametersFields {
-        transaction_id_bytes: Vec<u8>,
-        mid_bytes: Vec<u8>,
-        has_degradation_preference: bool,
-        degradation_preference: i32,
-    }
-    struct FfiRtpExtensionFields {
-        uri_bytes: Vec<u8>,
-        encrypt: bool,
+        name: Vec<u8>,
+        kind: i32,
+        parameters: Vec<FfiRtpCodecParameter>,
     }
     struct FfiRtcpParametersFields {
-        has_ssrc: bool,
-        ssrc: u32,
         cname_bytes: Vec<u8>,
         reduced_size: bool,
         mux: bool,
-    }
-    struct FfiRtpCodecFields {
-        name_bytes: Vec<u8>,
-        kind: i32,
-        has_clock_rate: bool,
-        clock_rate: i32,
-        has_num_channels: bool,
-        num_channels: i32,
     }
     struct FfiRtpCodecParameter {
         key: Vec<u8>,
@@ -1273,6 +1246,7 @@ pub(super) mod ffi {
         has_max_channels: bool,
         max_channels: i32,
     }
+    #[derive(Clone)]
     struct FfiRtcError {
         kind: i32,
         detail: i32,
@@ -4121,19 +4095,6 @@ pub(super) mod ffi {
         fn video_selector_broken(
             value: &NativeVideoEncoderSelector,
         ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn string_builder_append_sdp_video_format(
-            target: Pin<&mut NativeStringBuilder>,
-            value: &NativeSdpVideoFormat,
-        ) -> bool;
-        fn rtc_error_builder_append_sdp_video_format(
-            target: Pin<&mut NativeRtcError>,
-            value: &NativeSdpVideoFormat,
-        ) -> bool;
-        fn rtc_error_stream_sdp_video_format(
-            target: UniquePtr<NativeRtcError>,
-            value: &NativeSdpVideoFormat,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
         fn sdp_video_format_new(name: &[u8]) -> UniquePtr<NativeSdpVideoFormat>;
         fn sdp_video_format_with_parameters(
             name: &[u8],
@@ -4378,367 +4339,7 @@ pub(super) mod ffi {
         fn holds_upper_bits(self: &NativeFrameInstrumentationData) -> bool;
         fn is_sync_only(self: &NativeFrameInstrumentationData) -> bool;
 
-        fn string_builder_append_codec(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpCodec,
-        ) -> bool;
-        fn rtc_error_builder_append_codec(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpCodec,
-        ) -> bool;
-        fn rtc_error_stream_codec(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpCodec,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_encoding(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpEncoding,
-        ) -> bool;
-        fn rtc_error_builder_append_encoding(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpEncoding,
-        ) -> bool;
-        fn rtc_error_stream_encoding(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpEncoding,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_media_type(
-            output: Pin<&mut NativeStringBuilder>,
-            kind: i32,
-        ) -> bool;
-        fn rtc_error_builder_append_media_type(output: Pin<&mut NativeRtcError>, kind: i32)
-        -> bool;
-        fn rtc_error_stream_media_type(
-            error: UniquePtr<NativeRtcError>,
-            kind: i32,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_feedback_type(
-            output: Pin<&mut NativeStringBuilder>,
-            kind: i32,
-        ) -> bool;
-        fn rtc_error_builder_append_feedback_type(
-            output: Pin<&mut NativeRtcError>,
-            kind: i32,
-        ) -> bool;
-        fn rtc_error_stream_feedback_type(
-            error: UniquePtr<NativeRtcError>,
-            kind: i32,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_optional_feedback_type(
-            output: Pin<&mut NativeStringBuilder>,
-            present: bool,
-            kind: i32,
-        ) -> bool;
-        fn rtc_error_builder_append_optional_feedback_type(
-            output: Pin<&mut NativeRtcError>,
-            present: bool,
-            kind: i32,
-        ) -> bool;
-        fn rtc_error_stream_optional_feedback_type(
-            error: UniquePtr<NativeRtcError>,
-            present: bool,
-            kind: i32,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-
-        type NativeRtpCodecParameters;
-        fn rtp_codec_parameters_default() -> UniquePtr<NativeRtpCodecParameters>;
-        fn rtp_codec_parameters_clone(
-            source: &NativeRtpCodecParameters,
-        ) -> UniquePtr<NativeRtpCodecParameters>;
-        fn rtp_codec_parameters_assign(
-            target: Pin<&mut NativeRtpCodecParameters>,
-            source: &NativeRtpCodecParameters,
-        );
-        fn rtp_codec_parameters_equal(
-            lhs: &NativeRtpCodecParameters,
-            rhs: &NativeRtpCodecParameters,
-        ) -> bool;
-        type NativeRtcpParameters;
-        fn rtcp_parameters_default() -> UniquePtr<NativeRtcpParameters>;
-        fn rtcp_parameters_clone(source: &NativeRtcpParameters) -> UniquePtr<NativeRtcpParameters>;
-        fn rtcp_parameters_assign(
-            target: Pin<&mut NativeRtcpParameters>,
-            source: &NativeRtcpParameters,
-        );
-        fn rtcp_parameters_equal(lhs: &NativeRtcpParameters, rhs: &NativeRtcpParameters) -> bool;
-        fn rtp_codec_parameters_payload_type(value: &NativeRtpCodecParameters) -> i32;
-        fn rtp_codec_parameters_set_payload_type(
-            value: Pin<&mut NativeRtpCodecParameters>,
-            payload: i32,
-        );
-        fn rtp_codec_parameters_base(value: &NativeRtpCodecParameters)
-        -> UniquePtr<NativeRtpCodec>;
-        fn rtp_codec_parameters_set_base(
-            value: Pin<&mut NativeRtpCodecParameters>,
-            codec: &NativeRtpCodec,
-        );
-        fn rtp_codec_parameters_mime_type(
-            value: &NativeRtpCodecParameters,
-            valid: &mut bool,
-        ) -> Vec<u8>;
-        fn rtp_codec_parameters_string(
-            value: &NativeRtpCodecParameters,
-            valid: &mut bool,
-        ) -> Vec<u8>;
-        fn rtp_codec_parameters_is_resiliency(value: &NativeRtpCodecParameters) -> bool;
-        fn rtp_codec_parameters_is_media(value: &NativeRtpCodecParameters) -> bool;
-        fn rtcp_parameters_fields(value: &NativeRtcpParameters) -> FfiRtcpParametersFields;
-        fn rtcp_parameters_set_ssrc(
-            value: Pin<&mut NativeRtcpParameters>,
-            present: bool,
-            ssrc: u32,
-        );
-        fn rtcp_parameters_set_cname(value: Pin<&mut NativeRtcpParameters>, cname: &[u8]);
-        fn rtcp_parameters_set_reduced_size(value: Pin<&mut NativeRtcpParameters>, reduced: bool);
-        fn rtcp_parameters_set_mux(value: Pin<&mut NativeRtcpParameters>, mux: bool);
-        fn rtcp_parameters_string(value: &NativeRtcpParameters) -> Vec<u8>;
-
-        fn string_builder_append_codec_parameters(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpCodecParameters,
-        ) -> bool;
-        fn rtc_error_builder_append_codec_parameters(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpCodecParameters,
-        ) -> bool;
-        fn rtc_error_stream_codec_parameters(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpCodecParameters,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_rtcp_parameters(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtcpParameters,
-        ) -> bool;
-        fn rtc_error_builder_append_rtcp_parameters(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtcpParameters,
-        ) -> bool;
-        fn rtc_error_stream_rtcp_parameters(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtcpParameters,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-
-        type NativeRtpHeaderExtensionId;
-        fn rtp_header_id_default() -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_id_not_set() -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_id_new(value: i32) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_id_constant(index: u32) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_id_clone(
-            source: &NativeRtpHeaderExtensionId,
-        ) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_id_assign(
-            target: Pin<&mut NativeRtpHeaderExtensionId>,
-            source: &NativeRtpHeaderExtensionId,
-        );
-        fn rtp_header_id_to_int(value: &NativeRtpHeaderExtensionId) -> i32;
-        fn rtp_header_id_valid(value: &NativeRtpHeaderExtensionId) -> bool;
-        fn rtp_header_id_is_set(value: &NativeRtpHeaderExtensionId) -> bool;
-        fn rtp_header_id_string(value: &NativeRtpHeaderExtensionId) -> Vec<u8>;
-        fn rtp_header_id_hash(value: &NativeRtpHeaderExtensionId) -> usize;
-        fn rtp_header_id_value(value: &NativeRtpHeaderExtensionId) -> i32;
-        fn rtp_header_id_set_value(value: Pin<&mut NativeRtpHeaderExtensionId>, input: i32)
-        -> bool;
-        fn rtp_header_id_into_value(value: UniquePtr<NativeRtpHeaderExtensionId>) -> i32;
-        fn rtp_header_id_into_const_value(value: UniquePtr<NativeRtpHeaderExtensionId>) -> i32;
-        fn rtp_header_id_equal(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-        fn rtp_header_id_not_equal(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-        fn rtp_header_id_less(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-        fn rtp_header_id_less_equal(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-        fn rtp_header_id_greater(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-        fn rtp_header_id_greater_equal(
-            lhs: &NativeRtpHeaderExtensionId,
-            rhs: &NativeRtpHeaderExtensionId,
-        ) -> bool;
-
-        type NativeRtpExtension;
-        type NativeRtpExtensionList;
-        type NativeRtpExtensionBorrowed;
-        fn rtp_extension_default() -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_new(
-            uri: &[u8],
-            id: &NativeRtpHeaderExtensionId,
-            explicit_encrypt: bool,
-            encrypt: bool,
-        ) -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_new_int(
-            uri: &[u8],
-            id: i32,
-            explicit_encrypt: bool,
-            encrypt: bool,
-        ) -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_clone(value: &NativeRtpExtension) -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_assign(target: Pin<&mut NativeRtpExtension>, source: &NativeRtpExtension);
-        fn rtp_extension_equal(lhs: &NativeRtpExtension, rhs: &NativeRtpExtension) -> bool;
-        fn rtp_extension_fields(value: &NativeRtpExtension) -> FfiRtpExtensionFields;
-        fn rtp_extension_id(value: &NativeRtpExtension) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_extension_set_uri(value: Pin<&mut NativeRtpExtension>, uri: &[u8]);
-        fn rtp_extension_set_id(
-            value: Pin<&mut NativeRtpExtension>,
-            id: &NativeRtpHeaderExtensionId,
-        );
-        fn rtp_extension_set_encrypt(value: Pin<&mut NativeRtpExtension>, encrypt: bool);
-        fn rtp_extension_to_string(value: &NativeRtpExtension) -> Vec<u8>;
-        fn rtp_extension_string(value: &NativeRtpExtension) -> Vec<u8>;
-        fn rtp_extension_supported_audio(uri: &[u8]) -> bool;
-        fn rtp_extension_supported_video(uri: &[u8]) -> bool;
-        fn rtp_extension_encryption_supported(uri: &[u8]) -> bool;
-        fn rtp_extension_list_new() -> UniquePtr<NativeRtpExtensionList>;
-        fn rtp_extension_list_clone(
-            values: &NativeRtpExtensionList,
-        ) -> UniquePtr<NativeRtpExtensionList>;
-        fn rtp_extension_list_assign(
-            target: Pin<&mut NativeRtpExtensionList>,
-            source: &NativeRtpExtensionList,
-        );
-        fn rtp_extension_list_len(values: &NativeRtpExtensionList) -> usize;
-        fn rtp_extension_list_add(
-            values: Pin<&mut NativeRtpExtensionList>,
-            value: &NativeRtpExtension,
-        );
-        fn rtp_extension_list_clear(values: Pin<&mut NativeRtpExtensionList>);
-        fn rtp_extension_list_get(
-            values: &NativeRtpExtensionList,
-            index: usize,
-        ) -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_list_find(
-            values: &NativeRtpExtensionList,
-            uri: &[u8],
-            filter: i32,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtpExtensionBorrowed>;
-        fn rtp_extension_list_find_encryption(
-            values: &NativeRtpExtensionList,
-            uri: &[u8],
-            encrypt: bool,
-        ) -> UniquePtr<NativeRtpExtensionBorrowed>;
-        fn rtp_extension_list_deduplicate(
-            values: &NativeRtpExtensionList,
-            filter: i32,
-        ) -> UniquePtr<NativeRtpExtensionList>;
-        fn rtp_extension_borrowed_clone(
-            value: &NativeRtpExtensionBorrowed,
-        ) -> UniquePtr<NativeRtpExtension>;
-        fn rtp_extension_borrowed_fields(
-            value: &NativeRtpExtensionBorrowed,
-        ) -> FfiRtpExtensionFields;
-        fn rtp_extension_borrowed_id(
-            value: &NativeRtpExtensionBorrowed,
-        ) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_extension_borrowed_to_string(value: &NativeRtpExtensionBorrowed) -> Vec<u8>;
-        fn rtp_extension_borrowed_string(value: &NativeRtpExtensionBorrowed) -> Vec<u8>;
-
-        fn rtp_extension_encrypt_header_extensions_uri() -> Vec<u8>;
-        fn rtp_extension_audio_level_uri() -> Vec<u8>;
-        fn rtp_extension_timestamp_offset_uri() -> Vec<u8>;
-        fn rtp_extension_abs_send_time_uri() -> Vec<u8>;
-        fn rtp_extension_absolute_capture_time_uri() -> Vec<u8>;
-        fn rtp_extension_video_rotation_uri() -> Vec<u8>;
-        fn rtp_extension_video_content_type_uri() -> Vec<u8>;
-        fn rtp_extension_video_timing_uri() -> Vec<u8>;
-        fn rtp_extension_generic_frame_descriptor_uri_00() -> Vec<u8>;
-        fn rtp_extension_dependency_descriptor_uri() -> Vec<u8>;
-        fn rtp_extension_video_layers_allocation_uri() -> Vec<u8>;
-        fn rtp_extension_transport_sequence_number_uri() -> Vec<u8>;
-        fn rtp_extension_transport_sequence_number_v2_uri() -> Vec<u8>;
-        fn rtp_extension_playout_delay_uri() -> Vec<u8>;
-        fn rtp_extension_color_space_uri() -> Vec<u8>;
-        fn rtp_extension_mid_uri() -> Vec<u8>;
-        fn rtp_extension_rid_uri() -> Vec<u8>;
-        fn rtp_extension_repaired_rid_uri() -> Vec<u8>;
-        fn rtp_extension_video_frame_tracking_id_uri() -> Vec<u8>;
-        fn rtp_extension_csrc_audio_levels_uri() -> Vec<u8>;
-        fn rtp_extension_corruption_detection_uri() -> Vec<u8>;
-        fn rtp_extension_min_id() -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_extension_max_id() -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_extension_one_byte_max_id() -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_extension_max_value_size() -> i32;
-        fn rtp_extension_one_byte_max_value_size() -> i32;
-
-        fn string_builder_append_header_extension_id(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpHeaderExtensionId,
-        );
-        fn rtc_error_builder_append_header_extension_id(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpHeaderExtensionId,
-        );
-        fn rtc_error_stream_header_extension_id(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpHeaderExtensionId,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_rtp_extension(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpExtension,
-        );
-        fn rtc_error_builder_append_rtp_extension(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpExtension,
-        );
-        fn rtc_error_stream_rtp_extension(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpExtension,
-        ) -> UniquePtr<NativeRtcError>;
-        fn string_builder_append_rtp_extension_ref(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpExtensionBorrowed,
-        );
-        fn rtc_error_builder_append_rtp_extension_ref(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpExtensionBorrowed,
-        );
-        fn rtc_error_stream_rtp_extension_ref(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpExtensionBorrowed,
-        ) -> UniquePtr<NativeRtcError>;
-
         type NativeRtpCodecCapability;
-        fn rtp_codec_capability_default() -> UniquePtr<NativeRtpCodecCapability>;
-        fn rtp_codec_capability_clone(
-            value: &NativeRtpCodecCapability,
-        ) -> UniquePtr<NativeRtpCodecCapability>;
-        fn rtp_codec_capability_assign(
-            target: Pin<&mut NativeRtpCodecCapability>,
-            source: &NativeRtpCodecCapability,
-        );
-        fn rtp_codec_capability_equal(
-            lhs: &NativeRtpCodecCapability,
-            rhs: &NativeRtpCodecCapability,
-        ) -> bool;
-        type NativeRtpHeaderExtensionCapability;
-        fn rtp_header_capability_default() -> UniquePtr<NativeRtpHeaderExtensionCapability>;
-        fn rtp_header_capability_clone(
-            value: &NativeRtpHeaderExtensionCapability,
-        ) -> UniquePtr<NativeRtpHeaderExtensionCapability>;
-        fn rtp_header_capability_assign(
-            target: Pin<&mut NativeRtpHeaderExtensionCapability>,
-            source: &NativeRtpHeaderExtensionCapability,
-        );
-        fn rtp_header_capability_equal(
-            lhs: &NativeRtpHeaderExtensionCapability,
-            rhs: &NativeRtpHeaderExtensionCapability,
-        ) -> bool;
         type NativeRtpCapabilities;
         fn rtp_capabilities_default() -> UniquePtr<NativeRtpCapabilities>;
         fn rtp_capabilities_clone(
@@ -4753,87 +4354,14 @@ pub(super) mod ffi {
         fn rtp_codec_capability_fields(
             value: &NativeRtpCodecCapability,
         ) -> FfiRtpCodecCapabilityFields;
-        fn rtp_codec_capability_set_payload_type(
-            value: Pin<&mut NativeRtpCodecCapability>,
-            present: bool,
-            input: i32,
-        );
-        fn rtp_codec_capability_base(value: &NativeRtpCodecCapability)
-        -> UniquePtr<NativeRtpCodec>;
-        fn rtp_codec_capability_set_base(
-            value: Pin<&mut NativeRtpCodecCapability>,
-            codec: &NativeRtpCodec,
-        );
-        fn rtp_codec_capability_modes(value: &NativeRtpCodecCapability) -> Vec<u8>;
-        fn rtp_codec_capability_set_modes(value: Pin<&mut NativeRtpCodecCapability>, modes: &[u8]);
-        fn rtp_codec_capability_string(value: &NativeRtpCodecCapability) -> Vec<u8>;
-        fn rtp_codec_capability_mime_type(
-            value: &NativeRtpCodecCapability,
-            valid: &mut bool,
-        ) -> Vec<u8>;
-        fn rtp_codec_capability_is_resiliency(value: &NativeRtpCodecCapability) -> bool;
-        fn rtp_codec_capability_is_media(value: &NativeRtpCodecCapability) -> bool;
-        fn rtp_header_capability_new(
-            uri: &[u8],
-            id: &NativeRtpHeaderExtensionId,
-            encrypt: bool,
-            direction: i32,
-            constructor: u8,
-        ) -> UniquePtr<NativeRtpHeaderExtensionCapability>;
-        fn rtp_header_capability_fields(
-            value: &NativeRtpHeaderExtensionCapability,
-        ) -> FfiRtpHeaderCapabilityFields;
-        fn rtp_header_capability_id(
-            value: &NativeRtpHeaderExtensionCapability,
-        ) -> UniquePtr<NativeRtpHeaderExtensionId>;
-        fn rtp_header_capability_set_id(
-            value: Pin<&mut NativeRtpHeaderExtensionCapability>,
-            id: &NativeRtpHeaderExtensionId,
-        );
-        fn rtp_header_capability_clear_id(value: Pin<&mut NativeRtpHeaderExtensionCapability>);
-        fn rtp_header_capability_set_uri(
-            value: Pin<&mut NativeRtpHeaderExtensionCapability>,
-            uri: &[u8],
-        );
-        fn rtp_header_capability_set_encrypt(
-            value: Pin<&mut NativeRtpHeaderExtensionCapability>,
-            encrypt: bool,
-        );
-        fn rtp_header_capability_set_direction(
-            value: Pin<&mut NativeRtpHeaderExtensionCapability>,
-            direction: i32,
-        );
-        fn rtp_capabilities_fec(value: &NativeRtpCapabilities) -> Vec<i32>;
-        fn rtp_capabilities_set_fec(value: Pin<&mut NativeRtpCapabilities>, fec: &[i32]);
         fn factory_rtp_capabilities_value(
             factory: &NativePeerConnectionFactory,
             kind: i32,
             sender: bool,
         ) -> UniquePtr<NativeRtpCapabilities>;
         fn rtp_direction_string(direction: i32) -> Vec<u8>;
-        fn string_builder_append_rtp_direction(
-            output: Pin<&mut NativeStringBuilder>,
-            direction: i32,
-        );
-        fn rtc_error_builder_append_rtp_direction(output: Pin<&mut NativeRtcError>, direction: i32);
-        fn rtc_error_stream_rtp_direction(
-            error: UniquePtr<NativeRtcError>,
-            direction: i32,
-        ) -> UniquePtr<NativeRtcError>;
         fn rtp_scalability_modes_all() -> Vec<u8>;
         fn rtp_scalability_mode_string(present: bool, mode: u8, valid: &mut bool) -> Vec<u8>;
-        fn string_builder_append_rtp_codec_capability(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpCodecCapability,
-        );
-        fn rtc_error_builder_append_rtp_codec_capability(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpCodecCapability,
-        );
-        fn rtc_error_stream_rtp_codec_capability(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpCodecCapability,
-        ) -> UniquePtr<NativeRtcError>;
         fn rtp_capabilities_codecs_len(value: &NativeRtpCapabilities) -> usize;
         fn rtp_capabilities_codecs_get(
             value: &NativeRtpCapabilities,
@@ -4844,17 +4372,6 @@ pub(super) mod ffi {
             value: Pin<&mut NativeRtpCapabilities>,
             element: &NativeRtpCodecCapability,
         );
-        fn rtp_capabilities_header_extensions_len(value: &NativeRtpCapabilities) -> usize;
-        fn rtp_capabilities_header_extensions_get(
-            value: &NativeRtpCapabilities,
-            index: usize,
-        ) -> UniquePtr<NativeRtpHeaderExtensionCapability>;
-        fn rtp_capabilities_header_extensions_clear(value: Pin<&mut NativeRtpCapabilities>);
-        fn rtp_capabilities_header_extensions_add(
-            value: Pin<&mut NativeRtpCapabilities>,
-            element: &NativeRtpHeaderExtensionCapability,
-        );
-
         type NativeRtpTransceiverInit;
         fn rtp_transceiver_init_default() -> UniquePtr<NativeRtpTransceiverInit>;
         fn rtp_transceiver_init_clone(
@@ -4897,59 +4414,12 @@ pub(super) mod ffi {
             operation: &NativeSetParametersOperation,
         ) -> UniquePtr<NativeRtcError>;
         fn rtp_sender_parameters_value(sender: &NativeRtpSender) -> UniquePtr<NativeRtpParameters>;
-        fn rtp_receiver_parameters_value(
-            receiver: &NativeRtpReceiver,
-        ) -> UniquePtr<NativeRtpParameters>;
-        fn rtp_receiver_set_parameters_value(
-            receiver: &NativeRtpReceiver,
-            parameters: &NativeRtpParameters,
-        ) -> bool;
         fn rtp_receiver_set_jitter_buffer_minimum_delay(
             receiver: &NativeRtpReceiver,
             present: bool,
             seconds: f64,
         ) -> bool;
-        fn rtp_parameters_default() -> UniquePtr<NativeRtpParameters>;
-        fn rtp_parameters_clone(value: &NativeRtpParameters) -> UniquePtr<NativeRtpParameters>;
-        fn rtp_parameters_assign(
-            target: Pin<&mut NativeRtpParameters>,
-            source: &NativeRtpParameters,
-        );
-        fn rtp_parameters_equal(lhs: &NativeRtpParameters, rhs: &NativeRtpParameters) -> bool;
-        fn rtp_parameters_not_equal(lhs: &NativeRtpParameters, rhs: &NativeRtpParameters) -> bool;
-        fn rtp_parameters_fields(value: &NativeRtpParameters) -> FfiRtpParametersFields;
-        fn rtp_parameters_set_transaction_id(value: Pin<&mut NativeRtpParameters>, bytes: &[u8]);
-        fn rtp_parameters_set_mid(value: Pin<&mut NativeRtpParameters>, bytes: &[u8]);
-        fn rtp_parameters_set_degradation_preference(
-            value: Pin<&mut NativeRtpParameters>,
-            present: bool,
-            raw: i32,
-        );
-        fn rtp_parameters_rtcp(value: &NativeRtpParameters) -> UniquePtr<NativeRtcpParameters>;
-        fn rtp_parameters_set_rtcp(
-            value: Pin<&mut NativeRtpParameters>,
-            rtcp: &NativeRtcpParameters,
-        );
-        fn rtp_parameters_header_extensions(
-            value: &NativeRtpParameters,
-        ) -> UniquePtr<NativeRtpExtensionList>;
-        fn rtp_parameters_set_header_extensions(
-            value: Pin<&mut NativeRtpParameters>,
-            extensions: &NativeRtpExtensionList,
-        );
-        fn rtp_parameters_is_mixed_codec(value: &NativeRtpParameters) -> bool;
-        fn rtp_parameters_string(value: &NativeRtpParameters, valid: &mut bool) -> Vec<u8>;
-        fn rtp_degradation_preference_string(raw: i32, valid: &mut bool) -> Vec<u8>;
-        fn rtp_parameters_codecs_len(value: &NativeRtpParameters) -> usize;
-        fn rtp_parameters_codecs_get(
-            value: &NativeRtpParameters,
-            index: usize,
-        ) -> UniquePtr<NativeRtpCodecParameters>;
-        fn rtp_parameters_codecs_clear(value: Pin<&mut NativeRtpParameters>);
-        fn rtp_parameters_codecs_add(
-            value: Pin<&mut NativeRtpParameters>,
-            element: &NativeRtpCodecParameters,
-        );
+        fn rtp_parameters_rtcp(value: &NativeRtpParameters) -> FfiRtcpParametersFields;
         fn rtp_parameters_encodings_len(value: &NativeRtpParameters) -> usize;
         fn rtp_parameters_encodings_get(
             value: &NativeRtpParameters,
@@ -4960,50 +4430,6 @@ pub(super) mod ffi {
             value: Pin<&mut NativeRtpParameters>,
             element: &NativeRtpEncoding,
         );
-        fn string_builder_append_rtp_parameters(
-            output: Pin<&mut NativeStringBuilder>,
-            input: &NativeRtpParameters,
-        ) -> bool;
-        fn rtc_error_builder_append_rtp_parameters(
-            output: Pin<&mut NativeRtcError>,
-            input: &NativeRtpParameters,
-        ) -> bool;
-        fn rtc_error_stream_rtp_parameters(
-            error: UniquePtr<NativeRtcError>,
-            input: &NativeRtpParameters,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-
-        type NativePriorityValue;
-        fn priority_value_new(value: u16) -> UniquePtr<NativePriorityValue>;
-        fn priority_value_from_priority(priority: i32) -> UniquePtr<NativePriorityValue>;
-        fn priority_value_clone(source: &NativePriorityValue) -> UniquePtr<NativePriorityValue>;
-        fn priority_value_assign(
-            target: Pin<&mut NativePriorityValue>,
-            source: &NativePriorityValue,
-        );
-        fn priority_value_ref(value: &NativePriorityValue) -> &u16;
-        fn priority_value_mut(value: Pin<&mut NativePriorityValue>) -> &mut u16;
-        fn priority_value_deref(value: &NativePriorityValue) -> &u16;
-        fn priority_value_deref_mut(value: Pin<&mut NativePriorityValue>) -> &mut u16;
-        fn priority_value_arrow(value: &NativePriorityValue) -> &u16;
-        fn priority_value_arrow_mut(value: Pin<&mut NativePriorityValue>) -> &mut u16;
-        fn priority_value_conversion(value: &NativePriorityValue) -> &u16;
-        fn priority_value_into_value(value: UniquePtr<NativePriorityValue>) -> u16;
-        fn priority_value_into_const_value(value: UniquePtr<NativePriorityValue>) -> u16;
-        fn priority_value_into_deref(value: UniquePtr<NativePriorityValue>) -> u16;
-        fn priority_value_into_const_deref(value: UniquePtr<NativePriorityValue>) -> u16;
-        fn priority_value_equal(lhs: &NativePriorityValue, rhs: &NativePriorityValue) -> bool;
-        fn priority_value_not_equal(lhs: &NativePriorityValue, rhs: &NativePriorityValue) -> bool;
-        fn priority_value_less(lhs: &NativePriorityValue, rhs: &NativePriorityValue) -> bool;
-        fn priority_value_less_equal(lhs: &NativePriorityValue, rhs: &NativePriorityValue) -> bool;
-        fn priority_value_greater(lhs: &NativePriorityValue, rhs: &NativePriorityValue) -> bool;
-        fn priority_value_greater_equal(
-            lhs: &NativePriorityValue,
-            rhs: &NativePriorityValue,
-        ) -> bool;
-        fn priority_value_hash(value: &NativePriorityValue) -> usize;
-
         type NativeRtpEncoding;
         type NativeRtpEncodingList;
         fn rtp_encoding_default() -> UniquePtr<NativeRtpEncoding>;
@@ -5055,10 +4481,6 @@ pub(super) mod ffi {
             resolution: &NativeRtpResolution,
         );
         fn rtp_encoding_clear_scale_to(value: Pin<&mut NativeRtpEncoding>);
-        fn rtp_encoding_codec(value: &NativeRtpEncoding) -> UniquePtr<NativeRtpCodec>;
-        fn rtp_encoding_set_codec(value: Pin<&mut NativeRtpEncoding>, codec: &NativeRtpCodec);
-        fn rtp_encoding_clear_codec(value: Pin<&mut NativeRtpEncoding>);
-        fn rtp_encoding_string(value: &NativeRtpEncoding, valid: &mut bool) -> Vec<u8>;
         fn rtp_encoding_list_len(values: &NativeRtpEncodingList) -> usize;
         fn rtp_encoding_list_get(
             values: &NativeRtpEncodingList,
@@ -5068,58 +4490,7 @@ pub(super) mod ffi {
             sender: &NativeRtpSender,
         ) -> UniquePtr<NativeRtpEncodingList>;
 
-        type NativeRtcpFeedback;
-        type NativeRtpCodec;
-        fn rtcp_feedback_default() -> UniquePtr<NativeRtcpFeedback>;
-        fn rtcp_feedback_for_type(type_code: i32) -> UniquePtr<NativeRtcpFeedback>;
-        fn rtcp_feedback_new(type_code: i32, message: i32) -> UniquePtr<NativeRtcpFeedback>;
-        fn rtcp_feedback_clone(source: &NativeRtcpFeedback) -> UniquePtr<NativeRtcpFeedback>;
-        fn rtcp_feedback_assign(target: Pin<&mut NativeRtcpFeedback>, source: &NativeRtcpFeedback);
-        fn rtcp_feedback_equal(lhs: &NativeRtcpFeedback, rhs: &NativeRtcpFeedback) -> bool;
-        fn rtcp_feedback_fields(value: &NativeRtcpFeedback) -> FfiRtcpFeedbackFields;
-        fn rtcp_feedback_set_type(value: Pin<&mut NativeRtcpFeedback>, type_code: i32);
-        fn rtcp_feedback_set_message(
-            value: Pin<&mut NativeRtcpFeedback>,
-            present: bool,
-            message: i32,
-        );
-        fn rtcp_feedback_type_string(type_code: i32) -> String;
-        fn rtcp_feedback_optional_type_string(present: bool, type_code: i32) -> String;
         fn rtp_media_type_string(type_code: i32, valid: &mut bool) -> String;
-        fn rtp_codec_default() -> UniquePtr<NativeRtpCodec>;
-        fn rtp_codec_clone(source: &NativeRtpCodec) -> UniquePtr<NativeRtpCodec>;
-        fn rtp_codec_assign(target: Pin<&mut NativeRtpCodec>, source: &NativeRtpCodec);
-        fn rtp_codec_equal(lhs: &NativeRtpCodec, rhs: &NativeRtpCodec) -> bool;
-        fn rtp_codec_fields(value: &NativeRtpCodec) -> FfiRtpCodecFields;
-        fn rtp_codec_set_name(value: Pin<&mut NativeRtpCodec>, name: &[u8]);
-        fn rtp_codec_set_kind(value: Pin<&mut NativeRtpCodec>, kind: i32);
-        fn rtp_codec_set_clock_rate(value: Pin<&mut NativeRtpCodec>, present: bool, rate: i32);
-        fn rtp_codec_set_num_channels(value: Pin<&mut NativeRtpCodec>, present: bool, count: i32);
-        fn rtp_codec_feedback_len(value: &NativeRtpCodec) -> usize;
-        fn rtp_codec_feedback_get(
-            value: &NativeRtpCodec,
-            index: usize,
-        ) -> UniquePtr<NativeRtcpFeedback>;
-        fn rtp_codec_feedback_clear(value: Pin<&mut NativeRtpCodec>);
-        fn rtp_codec_feedback_add(value: Pin<&mut NativeRtpCodec>, feedback: &NativeRtcpFeedback);
-        fn rtp_codec_parameters(value: &NativeRtpCodec) -> Vec<FfiRtpCodecParameter>;
-        fn rtp_codec_set_parameters(
-            value: Pin<&mut NativeRtpCodec>,
-            parameters: &[FfiRtpCodecParameter],
-        );
-        fn rtp_codec_mime_type(value: &NativeRtpCodec, valid: &mut bool) -> Vec<u8>;
-        fn rtp_codec_string(value: &NativeRtpCodec, valid: &mut bool) -> Vec<u8>;
-        fn rtp_codec_is_resiliency(value: &NativeRtpCodec) -> bool;
-        fn rtp_codec_is_media(value: &NativeRtpCodec) -> bool;
-        fn rtp_codec_write_fmtp(
-            value: &NativeRtpCodec,
-            output: Pin<&mut NativeStringBuilder>,
-        ) -> bool;
-        fn rtp_codec_parse_fmtp(
-            value: Pin<&mut NativeRtpCodec>,
-            text: &[u8],
-        ) -> UniquePtr<NativeRtcError>;
-
         type NativeRtpResolution;
         fn rtp_resolution_new(width: i32, height: i32) -> UniquePtr<NativeRtpResolution>;
         fn rtp_resolution_clone(source: &NativeRtpResolution) -> UniquePtr<NativeRtpResolution>;
@@ -5135,39 +4506,6 @@ pub(super) mod ffi {
         fn rtp_resolution_pixel_count(value: &NativeRtpResolution, valid: &mut bool) -> i32;
         fn rtp_resolution_to_pair(value: &NativeRtpResolution) -> FfiRtpResolutionPair;
 
-        include!("pulsebeam-webrtc-sys/native/string_builder.h");
-        type NativeStringBuilder;
-        fn string_builder_default() -> UniquePtr<NativeStringBuilder>;
-        fn string_builder_new(text: &[u8]) -> UniquePtr<NativeStringBuilder>;
-        fn string_builder_clone(value: &NativeStringBuilder) -> UniquePtr<NativeStringBuilder>;
-        fn string_builder_assign(
-            target: Pin<&mut NativeStringBuilder>,
-            source: &NativeStringBuilder,
-        );
-        fn string_builder_bytes<'a>(value: &'a NativeStringBuilder) -> &'a [u8];
-        fn string_builder_size(value: &NativeStringBuilder) -> usize;
-        fn string_builder_clear(value: Pin<&mut NativeStringBuilder>);
-        fn string_builder_release(value: Pin<&mut NativeStringBuilder>) -> Vec<u8>;
-        fn string_builder_append_bytes(value: Pin<&mut NativeStringBuilder>, input: &[u8]);
-        fn string_builder_append_byte(value: Pin<&mut NativeStringBuilder>, input: u8);
-        fn string_builder_append_i32(value: Pin<&mut NativeStringBuilder>, input: i32);
-        fn string_builder_append_u32(value: Pin<&mut NativeStringBuilder>, input: u32);
-        fn string_builder_append_i64(value: Pin<&mut NativeStringBuilder>, input: i64);
-        fn string_builder_append_u64(value: Pin<&mut NativeStringBuilder>, input: u64);
-        fn string_builder_append_long(value: Pin<&mut NativeStringBuilder>, input: i64) -> bool;
-        fn string_builder_append_unsigned_long(
-            value: Pin<&mut NativeStringBuilder>,
-            input: u64,
-        ) -> bool;
-        fn string_builder_append_f32(value: Pin<&mut NativeStringBuilder>, input: f32);
-        fn string_builder_append_f64(value: Pin<&mut NativeStringBuilder>, input: f64);
-        fn rtc_error_copy_message_builder(error: &NativeRtcError)
-        -> UniquePtr<NativeStringBuilder>;
-        fn rtc_error_assign_message_builder(
-            error: Pin<&mut NativeRtcError>,
-            source: &NativeStringBuilder,
-        );
-
         include!("pulsebeam-webrtc-sys/native/stats.h");
         type NativeRtcStatsReport;
         fn rtc_stats_report_json(value: &NativeRtcStatsReport, bytes: &mut Vec<u8>) -> bool;
@@ -5175,87 +4513,7 @@ pub(super) mod ffi {
 
         include!("pulsebeam-webrtc-sys/native/rtc_error.h");
         type NativeRtcError;
-        fn rtc_error_default() -> UniquePtr<NativeRtcError>;
-        fn rtc_error_for_type(kind: i32) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_new(kind: i32, message: &[u8]) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_factory(kind: i32, message: &[u8]) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_clone(error: &NativeRtcError) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_assign(target: Pin<&mut NativeRtcError>, source: &NativeRtcError);
-        fn rtc_error_move_assign(
-            target: Pin<&mut NativeRtcError>,
-            source: UniquePtr<NativeRtcError>,
-        );
         fn rtc_error_fields(error: &NativeRtcError) -> FfiRtcError;
-        fn rtc_error_is_ok(error: &NativeRtcError) -> bool;
-        fn rtc_error_set_type(error: Pin<&mut NativeRtcError>, kind: i32);
-        fn rtc_error_set_message(error: Pin<&mut NativeRtcError>, message: &[u8]);
-        fn rtc_error_set_detail(error: Pin<&mut NativeRtcError>, detail: i32);
-        fn rtc_error_set_sctp_cause(error: Pin<&mut NativeRtcError>, cause: u16);
-        fn rtc_error_append_text(error: Pin<&mut NativeRtcError>, text: &str);
-        fn rtc_error_with_appended_bytes(
-            error: UniquePtr<NativeRtcError>,
-            text: &[u8],
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_byte(
-            error: UniquePtr<NativeRtcError>,
-            input: u8,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_i32(
-            error: UniquePtr<NativeRtcError>,
-            input: i32,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_u32(
-            error: UniquePtr<NativeRtcError>,
-            input: u32,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_i64(
-            error: UniquePtr<NativeRtcError>,
-            input: i64,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_u64(
-            error: UniquePtr<NativeRtcError>,
-            input: u64,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_f32(
-            error: UniquePtr<NativeRtcError>,
-            input: f32,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_f64(
-            error: UniquePtr<NativeRtcError>,
-            input: f64,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_bool(
-            error: UniquePtr<NativeRtcError>,
-            input: bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_long(
-            error: UniquePtr<NativeRtcError>,
-            input: i64,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_stream_unsigned_long(
-            error: UniquePtr<NativeRtcError>,
-            input: u64,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtc_error_type_name(kind: i32, valid: &mut bool) -> String;
-        fn rtc_error_detail_name(detail: i32, valid: &mut bool) -> String;
-        fn rtc_error_string(error: &NativeRtcError, valid: &mut bool) -> Vec<u8>;
-        fn rtc_error_builder_bytes<'a>(error: Pin<&'a mut NativeRtcError>) -> &'a [u8];
-        fn rtc_error_builder_size(error: &NativeRtcError) -> usize;
-        fn rtc_error_builder_clear(error: Pin<&mut NativeRtcError>);
-        fn rtc_error_builder_release(error: Pin<&mut NativeRtcError>) -> Vec<u8>;
-        fn rtc_error_append_byte(error: Pin<&mut NativeRtcError>, value: u8);
-        fn rtc_error_append_bytes(error: Pin<&mut NativeRtcError>, value: &[u8]);
-        fn rtc_error_append_i32(error: Pin<&mut NativeRtcError>, value: i32);
-        fn rtc_error_append_u32(error: Pin<&mut NativeRtcError>, value: u32);
-        fn rtc_error_append_i64(error: Pin<&mut NativeRtcError>, value: i64);
-        fn rtc_error_append_u64(error: Pin<&mut NativeRtcError>, value: u64);
-        fn rtc_error_append_long(error: Pin<&mut NativeRtcError>, value: i64) -> bool;
-        fn rtc_error_append_unsigned_long(error: Pin<&mut NativeRtcError>, value: u64) -> bool;
-        fn rtc_error_append_f32(error: Pin<&mut NativeRtcError>, value: f32);
-        fn rtc_error_append_f64(error: Pin<&mut NativeRtcError>, value: f64);
-
         type NativeRtpSender;
 
         type NativeRtpReceiver;
@@ -6468,18 +5726,7 @@ pub(super) mod ffi {
             transceiver: &NativeRtpTransceiver,
             direction: &mut i32,
         ) -> bool;
-        fn rtp_transceiver_codec_preferences_value(
-            transceiver: &NativeRtpTransceiver,
-        ) -> UniquePtr<NativeRtpCapabilities>;
-        fn rtp_transceiver_header_capabilities_value(
-            transceiver: &NativeRtpTransceiver,
-            negotiated: bool,
-        ) -> UniquePtr<NativeRtpCapabilities>;
         fn rtp_transceiver_set_codec_preferences_value(
-            transceiver: &NativeRtpTransceiver,
-            values: &NativeRtpCapabilities,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtp_transceiver_set_header_capabilities_value(
             transceiver: &NativeRtpTransceiver,
             values: &NativeRtpCapabilities,
         ) -> UniquePtr<NativeRtcError>;

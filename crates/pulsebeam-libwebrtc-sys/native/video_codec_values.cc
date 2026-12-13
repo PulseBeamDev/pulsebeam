@@ -1,8 +1,6 @@
 #include "pulsebeam-webrtc-sys/native/video_codec_values.h"
 #include "absl/strings/match.h"
-#include "pulsebeam-webrtc-sys/native/rtc_error.h"
 #include "pulsebeam-webrtc-sys/native/video_metadata.h"
-#include "pulsebeam-webrtc-sys/native/string_builder.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 #include "modules/video_coding/svc/scalability_mode_util.h"
 #include "rtc_base/logging.h"
@@ -418,30 +416,6 @@ bool SdpVideoFormatStringSafe(const webrtc::SdpVideoFormat &value) noexcept {
     if (static_cast<std::uint8_t>(mode) >= webrtc::kScalabilityModeCount)
       return false;
   return true;
-}
-bool string_builder_append_sdp_video_format(
-    NativeStringBuilder &target, const NativeSdpVideoFormat &value) noexcept {
-  if (!SdpVideoFormatStringSafe(value.value()))
-    return false;
-  target.value() << value.value();
-  return true;
-}
-bool rtc_error_builder_append_sdp_video_format(
-    NativeRtcError &target, const NativeSdpVideoFormat &value) noexcept {
-  if (!SdpVideoFormatStringSafe(value.value()))
-    return false;
-  target.value().string_builder() << value.value();
-  return true;
-}
-std::unique_ptr<NativeRtcError>
-rtc_error_stream_sdp_video_format(std::unique_ptr<NativeRtcError> target,
-                                  const NativeSdpVideoFormat &value,
-                                  bool &valid) noexcept {
-  valid = SdpVideoFormatStringSafe(value.value());
-  if (!valid)
-    return target;
-  return std::make_unique<NativeRtcError>(std::move(target->value())
-                                          << value.value());
 }
 std::unique_ptr<NativeSdpVideoFormat>
 sdp_video_format_new(rust::Slice<const std::uint8_t> name) noexcept {

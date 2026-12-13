@@ -55,7 +55,7 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
         capabilities
             .codecs()
             .iter()
-            .all(|codec| codec.base_codec().kind() == pulsebeam_webrtc_sys::MediaType::Audio)
+            .all(|codec| codec.kind() == pulsebeam_webrtc_sys::MediaType::Audio)
     );
     let receiver_capabilities =
         factory.get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Audio);
@@ -75,11 +75,6 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
             pulsebeam_webrtc_sys::RtpCapabilities::default()
         );
     }
-    let retained_capabilities =
-        factory.get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio);
-    let mut changed_capabilities = capabilities.clone();
-    changed_capabilities.set_codecs(&[]);
-    assert_eq!(retained_capabilities, capabilities);
     let mut source = factory.create_audio_source().unwrap();
     assert_eq!(
         other
@@ -152,18 +147,7 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
     );
     initial[0].set_min_bitrate_bps(Some(-7));
     assert_eq!(sender.init_send_encodings()[0].min_bitrate_bps(), None);
-    let mut parameters = sender.get_parameters();
-    assert!(!parameters.transaction_id_bytes().is_empty());
-    assert_eq!(parameters.encodings().len(), 1);
-    assert_eq!(parameters.encodings()[0].min_bitrate_bps(), None);
-    let first_transaction = parameters.transaction_id_bytes();
-    let next = sender.get_parameters();
-    assert_ne!(first_transaction, next.transaction_id_bytes());
-    assert_eq!(parameters, next); // SDK value equality excludes transaction ID.
-    let snapshot_encodings = parameters.encodings();
-    parameters.set_encodings(&[]);
-    assert_eq!(snapshot_encodings.len(), 1);
-    assert_eq!(next.encodings().len(), 1);
+    assert_eq!(sender.get_parameters().encodings().len(), 1);
     source.push_frame(&frame).unwrap();
     source.close().unwrap();
     assert_eq!(source.push_frame(&frame), Err(AudioFrameError::Released));
@@ -278,21 +262,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
             .message
             .contains("dependency cycle")
     );
-    let receiver_snapshot = receivers[0].get_parameters();
-    assert!(!receiver_snapshot.codecs().is_empty());
-    assert!(!receivers[0].set_parameters(&receiver_snapshot));
-    let mut unsupported = receiver_snapshot.clone();
-    unsupported.set_transaction_id(b"receiver-tx\xff\0");
-    unsupported.set_degradation_preference(Some(
-        pulsebeam_webrtc_sys::DegradationPreference::Other(i32::MIN),
-    ));
-    let mut encodings = unsupported.encodings();
-    for encoding in &mut encodings {
-        encoding.set_bitrate_priority(f64::NAN);
-    }
-    unsupported.set_encodings(&encodings);
-    assert!(!receivers[0].set_parameters(&unsupported));
-    assert_eq!(receivers[0].get_parameters(), receiver_snapshot);
     for delay in [
         Some(0.0),
         Some(-1.0),
@@ -383,5 +352,4 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
     assert!(sink.try_next_frame().is_none());
     alice.close().unwrap();
     bob.close().unwrap();
-    assert!(!receiver_snapshot.codecs().is_empty());
 }

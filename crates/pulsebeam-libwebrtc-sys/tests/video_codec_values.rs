@@ -102,39 +102,6 @@ fn native_codec_identity_and_fuzzy_matching_are_not_exact_equality() {
 }
 
 #[test]
-fn native_typed_insertion_preserves_output_on_guard_rejection() {
-    // Native RtcError stream formatting is C-string based. Keep this success
-    // path non-NUL while still exercising byte-preserving non-UTF-8 storage.
-    let good = SdpVideoFormat::new([0xff]);
-    let bad = good.with_scalability_modes(&[ScalabilityMode::from_raw(255)]);
-    let mut builder = StringBuilder::new(b"prefix:");
-    assert!(!builder.append_sdp_video_format(&bad));
-    assert_eq!(builder.as_bytes(), b"prefix:");
-    assert!(builder.append_sdp_video_format(&good));
-    assert_eq!(
-        &builder.as_bytes()[7..],
-        good.native_string_bytes().unwrap()
-    );
-    let mut error = RtcError::invalid_parameter(b"before:");
-    assert!(!error.string_builder().append_sdp_video_format(&bad));
-    assert_eq!(error.message_bytes(), b"before:");
-    let error = error.with_appended_sdp_video_format(&bad).unwrap_err();
-    assert_eq!(error.kind(), RtcErrorType::InvalidParameter);
-    assert_eq!(error.message_bytes(), b"before:");
-    let mut error = error.with_appended_sdp_video_format(&good).unwrap();
-    // RTCError::message is a const-char* getter, unlike the owning builder.
-    // Verify both native contracts, including the bytes retained after NUL.
-    assert_eq!(
-        error.message_bytes(),
-        b"before:Codec name: \xff, parameters: { }"
-    );
-    assert_eq!(
-        &error.string_builder().as_bytes()[7..],
-        good.native_string_bytes().unwrap()
-    );
-}
-
-#[test]
 fn actual_selected_factory_discovery_returns_independent_complete_values() {
     let encoder = VideoEncoderFactoryHandle::builtin().unwrap();
     let decoder = VideoDecoderFactoryHandle::builtin().unwrap();

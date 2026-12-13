@@ -33,12 +33,7 @@ impl NativeAudioReceiver {
             .get_rtp_receiver_capabilities(pulsebeam_rtc_simulation::MediaType::Audio)?
             .codecs()
             .into_iter()
-            .find(|codec| {
-                codec
-                    .base_codec()
-                    .name_bytes()
-                    .eq_ignore_ascii_case(b"opus")
-            })
+            .find(|codec| codec.name_bytes().eq_ignore_ascii_case(b"opus"))
             .context("native Opus decoder capability")?;
         peer.session
             .set_rtp_codec_preferences(transceiver, &[opus])?;

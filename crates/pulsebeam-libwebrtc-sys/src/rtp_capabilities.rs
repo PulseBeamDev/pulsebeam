@@ -1,5 +1,5 @@
-//! Complete native SDK capability metadata, independent of a live peer.
-use crate::{RtpCodec, RtpHeaderExtensionId, ffi};
+//! Select codecs without reconstructing native capabilities.
+use crate::ffi;
 
 /// Transceiver operation failure with the full owning native SDK error.
 /// Binding and safety failures happen before SDK dispatch and are not
@@ -102,44 +102,6 @@ impl ScalabilityMode {
     pub const S3T3H: Self = Self(33);
 }
 
-/// Complete SDK FEC enum metadata; no artificial closed-enum range restriction.
-#[derive(Clone, Copy, Debug)]
-pub enum FecMechanism {
-    Red,
-    RedAndUlpfec,
-    Flexfec,
-    Other(i32),
-}
-impl PartialEq for FecMechanism {
-    fn eq(&self, other: &Self) -> bool {
-        self.raw() == other.raw()
-    }
-}
-impl Eq for FecMechanism {}
-impl std::hash::Hash for FecMechanism {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&self.raw(), state);
-    }
-}
-impl FecMechanism {
-    pub const fn from_raw(raw: i32) -> Self {
-        match raw {
-            0 => Self::Red,
-            1 => Self::RedAndUlpfec,
-            2 => Self::Flexfec,
-            value => Self::Other(value),
-        }
-    }
-    pub const fn raw(self) -> i32 {
-        match self {
-            Self::Red => 0,
-            Self::RedAndUlpfec => 1,
-            Self::Flexfec => 2,
-            Self::Other(value) => value,
-        }
-    }
-}
-
 /// Complete SDK direction metadata, distinct from the legacy four-state actor
 /// convenience enum. Unknown fixed-underlying signed values remain storable.
 #[derive(Clone, Copy, Debug)]
@@ -189,78 +151,22 @@ impl std::hash::Hash for RtpTransceiverDirectionValue {
     }
 }
 
-/// Entire owned SDK RtpCodecCapability. Child snapshots are independent copies.
+/// The SDK capability remains intact for installation.
 pub struct RtpCodecCapability {
     native: cxx::UniquePtr<ffi::NativeRtpCodecCapability>,
+    fields: ffi::FfiRtpCodecCapabilityFields,
 }
 // SAFETY: owned primitive/string/vector/map metadata only. Shared access reads;
 // all writes are exclusively borrowed and destruction has no engine affinity.
 unsafe impl Send for RtpCodecCapability {}
 unsafe impl Sync for RtpCodecCapability {}
-impl Default for RtpCodecCapability {
-    fn default() -> Self {
-        Self::from_native(ffi::rtp_codec_capability_default())
-    }
-}
-impl Clone for RtpCodecCapability {
-    fn clone(&self) -> Self {
-        Self::from_native(ffi::rtp_codec_capability_clone(self.native()))
-    }
-    fn clone_from(&mut self, source: &Self) {
-        ffi::rtp_codec_capability_assign(self.native.pin_mut(), source.native());
-    }
-}
-impl PartialEq for RtpCodecCapability {
-    fn eq(&self, other: &Self) -> bool {
-        ffi::rtp_codec_capability_equal(self.native(), other.native())
-    }
-}
-impl Eq for RtpCodecCapability {}
 impl RtpCodecCapability {
     pub(crate) fn from_native(native: cxx::UniquePtr<ffi::NativeRtpCodecCapability>) -> Self {
-        assert!(!native.is_null());
-        Self { native }
+        let fields =
+            ffi::rtp_codec_capability_fields(native.as_ref().expect("native codec capability"));
+        Self { native, fields }
     }
     pub(crate) fn native(&self) -> &ffi::NativeRtpCodecCapability {
-        self.native.as_ref().unwrap()
-    }
-}
-
-/// Entire owned SDK RtpHeaderExtensionCapability. Child snapshots are independent copies.
-pub struct RtpHeaderExtensionCapabilityValue {
-    native: cxx::UniquePtr<ffi::NativeRtpHeaderExtensionCapability>,
-}
-// SAFETY: owned primitive/string/vector/map metadata only. Shared access reads;
-// all writes are exclusively borrowed and destruction has no engine affinity.
-unsafe impl Send for RtpHeaderExtensionCapabilityValue {}
-unsafe impl Sync for RtpHeaderExtensionCapabilityValue {}
-impl Default for RtpHeaderExtensionCapabilityValue {
-    fn default() -> Self {
-        Self::from_native(ffi::rtp_header_capability_default())
-    }
-}
-impl Clone for RtpHeaderExtensionCapabilityValue {
-    fn clone(&self) -> Self {
-        Self::from_native(ffi::rtp_header_capability_clone(self.native()))
-    }
-    fn clone_from(&mut self, source: &Self) {
-        ffi::rtp_header_capability_assign(self.native.pin_mut(), source.native());
-    }
-}
-impl PartialEq for RtpHeaderExtensionCapabilityValue {
-    fn eq(&self, other: &Self) -> bool {
-        ffi::rtp_header_capability_equal(self.native(), other.native())
-    }
-}
-impl Eq for RtpHeaderExtensionCapabilityValue {}
-impl RtpHeaderExtensionCapabilityValue {
-    pub(crate) fn from_native(
-        native: cxx::UniquePtr<ffi::NativeRtpHeaderExtensionCapability>,
-    ) -> Self {
-        assert!(!native.is_null());
-        Self { native }
-    }
-    pub(crate) fn native(&self) -> &ffi::NativeRtpHeaderExtensionCapability {
         self.native.as_ref().unwrap()
     }
 }
@@ -303,159 +209,26 @@ impl RtpCapabilities {
 }
 
 impl RtpCodecCapability {
-    pub fn base_codec(&self) -> RtpCodec {
-        RtpCodec::from_native(ffi::rtp_codec_capability_base(self.native()))
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.fields.name
     }
-    /// Assigns every inherited field without replacing capability-only fields.
-    pub fn set_base_codec(&mut self, value: &RtpCodec) {
-        ffi::rtp_codec_capability_set_base(self.native.pin_mut(), value.native());
+    pub fn kind(&self) -> crate::MediaType {
+        crate::MediaType::from_native(self.fields.kind)
+    }
+    pub fn parameters(&self) -> &[ffi::FfiRtpCodecParameter] {
+        &self.fields.parameters
     }
     pub fn preferred_payload_type(&self) -> Option<i32> {
-        let fields = ffi::rtp_codec_capability_fields(self.native());
-        fields.has_payload_type.then_some(fields.payload_type)
-    }
-    pub fn set_preferred_payload_type(&mut self, value: Option<i32>) {
-        ffi::rtp_codec_capability_set_payload_type(
-            self.native.pin_mut(),
-            value.is_some(),
-            value.unwrap_or(0),
-        );
-    }
-    pub fn scalability_modes(&self) -> Vec<ScalabilityMode> {
-        ffi::rtp_codec_capability_modes(self.native())
-            .into_iter()
-            .map(ScalabilityMode::from_raw)
-            .collect()
-    }
-    pub fn set_scalability_modes(&mut self, value: &[ScalabilityMode]) {
-        let raw: Vec<_> = value.iter().map(|mode| mode.raw()).collect();
-        ffi::rtp_codec_capability_set_modes(self.native.pin_mut(), &raw);
-    }
-    pub fn native_string_bytes(&self) -> Vec<u8> {
-        ffi::rtp_codec_capability_string(self.native())
-    }
-    pub fn mime_type_bytes(&self) -> Option<Vec<u8>> {
-        let mut valid = false;
-        let bytes = ffi::rtp_codec_capability_mime_type(self.native(), &mut valid);
-        valid.then_some(bytes)
-    }
-    pub fn is_resiliency_codec(&self) -> bool {
-        ffi::rtp_codec_capability_is_resiliency(self.native())
-    }
-    pub fn is_media_codec(&self) -> bool {
-        ffi::rtp_codec_capability_is_media(self.native())
+        self.fields
+            .has_payload_type
+            .then_some(self.fields.payload_type)
     }
 }
 impl std::fmt::Debug for RtpCodecCapability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RtpCodecCapability")
-            .field("base_codec", &self.base_codec())
+            .field("name", &self.name_bytes())
             .field("preferred_payload_type", &self.preferred_payload_type())
-            .field("scalability_modes", &self.scalability_modes())
-            .finish()
-    }
-}
-
-impl RtpHeaderExtensionCapabilityValue {
-    pub fn new(uri: impl AsRef<[u8]>) -> Self {
-        Self::construct(uri.as_ref(), &RtpHeaderExtensionId::not_set(), false, 0, 0)
-    }
-    pub fn with_id(uri: impl AsRef<[u8]>, id: &RtpHeaderExtensionId) -> Self {
-        Self::construct(uri.as_ref(), id, false, 0, 1)
-    }
-    pub fn with_direction(
-        uri: impl AsRef<[u8]>,
-        id: &RtpHeaderExtensionId,
-        direction: RtpTransceiverDirectionValue,
-    ) -> Self {
-        Self::construct(uri.as_ref(), id, false, direction.raw(), 2)
-    }
-    pub fn with_preferences(
-        uri: impl AsRef<[u8]>,
-        id: &RtpHeaderExtensionId,
-        encrypt: bool,
-        direction: RtpTransceiverDirectionValue,
-    ) -> Self {
-        Self::construct(uri.as_ref(), id, encrypt, direction.raw(), 3)
-    }
-    /// Equivalent to the SDK deprecated integer convenience overload.
-    pub fn with_raw_id(uri: impl AsRef<[u8]>, id: i32) -> Self {
-        Self::with_id(uri, &RtpHeaderExtensionId::new(id))
-    }
-    pub fn with_raw_id_and_direction(
-        uri: impl AsRef<[u8]>,
-        id: i32,
-        direction: RtpTransceiverDirectionValue,
-    ) -> Self {
-        Self::with_direction(uri, &RtpHeaderExtensionId::new(id), direction)
-    }
-    pub fn with_raw_preferences(
-        uri: impl AsRef<[u8]>,
-        id: i32,
-        encrypt: bool,
-        direction: RtpTransceiverDirectionValue,
-    ) -> Self {
-        Self::with_preferences(uri, &RtpHeaderExtensionId::new(id), encrypt, direction)
-    }
-    fn construct(
-        uri: &[u8],
-        id: &RtpHeaderExtensionId,
-        encrypt: bool,
-        direction: i32,
-        constructor: u8,
-    ) -> Self {
-        Self::from_native(ffi::rtp_header_capability_new(
-            uri,
-            id.native(),
-            encrypt,
-            direction,
-            constructor,
-        ))
-    }
-    pub fn uri_bytes(&self) -> Vec<u8> {
-        ffi::rtp_header_capability_fields(self.native()).uri_bytes
-    }
-    pub fn set_uri(&mut self, uri: impl AsRef<[u8]>) {
-        ffi::rtp_header_capability_set_uri(self.native.pin_mut(), uri.as_ref());
-    }
-    pub fn preferred_id(&self) -> Option<RtpHeaderExtensionId> {
-        let value = ffi::rtp_header_capability_id(self.native());
-        (!value.is_null()).then(|| RtpHeaderExtensionId::from_native(value))
-    }
-    pub fn set_preferred_id(&mut self, id: Option<&RtpHeaderExtensionId>) {
-        if let Some(id) = id {
-            ffi::rtp_header_capability_set_id(self.native.pin_mut(), id.native());
-        } else {
-            ffi::rtp_header_capability_clear_id(self.native.pin_mut());
-        }
-    }
-    pub fn preferred_encrypt(&self) -> bool {
-        ffi::rtp_header_capability_fields(self.native()).encrypt
-    }
-    pub fn set_preferred_encrypt(&mut self, encrypt: bool) {
-        ffi::rtp_header_capability_set_encrypt(self.native.pin_mut(), encrypt);
-    }
-    pub fn direction(&self) -> RtpTransceiverDirectionValue {
-        RtpTransceiverDirectionValue::from_raw(self.direction_raw())
-    }
-    pub fn set_direction(&mut self, direction: RtpTransceiverDirectionValue) {
-        self.set_direction_raw(direction.raw());
-    }
-    /// Exact signed SDK enum metadata, not the closed legacy direction DTO.
-    pub fn direction_raw(&self) -> i32 {
-        ffi::rtp_header_capability_fields(self.native()).direction
-    }
-    pub fn set_direction_raw(&mut self, direction: i32) {
-        ffi::rtp_header_capability_set_direction(self.native.pin_mut(), direction);
-    }
-}
-impl std::fmt::Debug for RtpHeaderExtensionCapabilityValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RtpHeaderExtensionCapabilityValue")
-            .field("uri_bytes", &self.uri_bytes())
-            .field("preferred_id", &self.preferred_id())
-            .field("preferred_encrypt", &self.preferred_encrypt())
-            .field("direction_raw", &self.direction_raw())
             .finish()
     }
 }
@@ -471,44 +244,20 @@ impl RtpCapabilities {
             })
             .collect()
     }
-    pub fn set_codecs(&mut self, values: &[RtpCodecCapability]) {
+    pub(crate) fn set_codecs<'a>(
+        &mut self,
+        values: impl IntoIterator<Item = &'a RtpCodecCapability>,
+    ) {
         ffi::rtp_capabilities_codecs_clear(self.native.pin_mut());
         for value in values {
             ffi::rtp_capabilities_codecs_add(self.native.pin_mut(), value.native());
         }
-    }
-    pub fn header_extensions(&self) -> Vec<RtpHeaderExtensionCapabilityValue> {
-        (0..ffi::rtp_capabilities_header_extensions_len(self.native()))
-            .map(|index| {
-                RtpHeaderExtensionCapabilityValue::from_native(
-                    ffi::rtp_capabilities_header_extensions_get(self.native(), index),
-                )
-            })
-            .collect()
-    }
-    pub fn set_header_extensions(&mut self, values: &[RtpHeaderExtensionCapabilityValue]) {
-        ffi::rtp_capabilities_header_extensions_clear(self.native.pin_mut());
-        for value in values {
-            ffi::rtp_capabilities_header_extensions_add(self.native.pin_mut(), value.native());
-        }
-    }
-    pub fn fec(&self) -> Vec<FecMechanism> {
-        ffi::rtp_capabilities_fec(self.native())
-            .into_iter()
-            .map(FecMechanism::from_raw)
-            .collect()
-    }
-    pub fn set_fec(&mut self, values: &[FecMechanism]) {
-        let raw: Vec<_> = values.iter().map(|value| value.raw()).collect();
-        ffi::rtp_capabilities_set_fec(self.native.pin_mut(), &raw);
     }
 }
 impl std::fmt::Debug for RtpCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RtpCapabilities")
             .field("codecs", &self.codecs())
-            .field("header_extensions", &self.header_extensions())
-            .field("fec", &self.fec())
             .finish()
     }
 }

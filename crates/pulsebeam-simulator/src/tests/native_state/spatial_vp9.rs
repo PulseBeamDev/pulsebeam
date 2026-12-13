@@ -91,24 +91,22 @@ async fn connect_viewer(
                 codecs
                     .iter()
                     .find(|codec| {
-                        let base = codec.base_codec();
-                        base.name_bytes() == name
+                        codec.name_bytes() == name
                             && (name != b"H264"
-                                || (base.parameters().iter().any(|parameter| {
+                                || (codec.parameters().iter().any(|parameter| {
                                     parameter.key == b"profile-level-id"
                                         && parameter.value == b"42e01f"
-                                }) && base.parameters().iter().any(|parameter| {
+                                }) && codec.parameters().iter().any(|parameter| {
                                     parameter.key == b"packetization-mode"
                                         && parameter.value == b"1"
                                 })))
                     })
-                    .cloned()
                     .with_context(|| format!("missing stock codec capability for {name:?}"))
             };
             let rtx = codec(b"rtx")?;
             for name in codec_names {
                 let rtp_name: &[u8] = if *name == "vp9" { b"VP9" } else { b"H264" };
-                let codecs = [codec(rtp_name)?, rtx.clone()];
+                let codecs = [codec(rtp_name)?, rtx];
                 let receiver = session.publish_video(
                     peer,
                     source,
@@ -116,7 +114,7 @@ async fn connect_viewer(
                     RtpTransceiverDirection::ReceiveOnly,
                     &[],
                 )?;
-                session.set_rtp_codec_preferences(receiver, &codecs)?;
+                session.set_rtp_codec_preferences(receiver, codecs)?;
                 let mut extensions = session.header_extensions_to_negotiate(receiver)?;
                 for extension in &mut extensions {
                     if extension.uri() == pulsebeam_core::dd::URI {

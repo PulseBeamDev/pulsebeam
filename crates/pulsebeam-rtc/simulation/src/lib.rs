@@ -292,9 +292,8 @@ pub fn publish_opus(
         .codecs()
         .into_iter()
         .find(|codec| {
-            let base = codec.base_codec();
-            base.name_bytes().eq_ignore_ascii_case(b"opus")
-                && base
+            codec.name_bytes().eq_ignore_ascii_case(b"opus")
+                && codec
                     .parameters()
                     .iter()
                     .any(|p| p.key == b"stereo" && p.value == b"0")

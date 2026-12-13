@@ -255,10 +255,9 @@ fn application<R: SessionRuntime>(
         .codecs()
         .into_iter()
         .find(|codec| {
-            let base = codec.base_codec();
-            base.name_bytes() == codec_name.as_bytes()
+            codec.name_bytes() == codec_name.as_bytes()
                 && parameters.iter().all(|(key, value)| {
-                    base.parameters().iter().any(|parameter| {
+                    codec.parameters().iter().any(|parameter| {
                         parameter.key == key.as_bytes() && parameter.value == value.as_bytes()
                     })
                 })
@@ -976,7 +975,7 @@ pub fn check_sender_metadata_packetizer_codec() {
         .unwrap()
         .codecs()
         .into_iter()
-        .find(|codec| codec.base_codec().name_bytes() == b"VP8")
+        .find(|codec| codec.name_bytes() == b"VP8")
         .unwrap();
     call.sessions[0]
         .set_rtp_codec_preferences(transceiver, &[codec])

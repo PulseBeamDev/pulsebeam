@@ -419,7 +419,6 @@ fn application<R: SessionRuntime>(
         .into_iter()
         .find(|codec| {
             codec
-                .base_codec()
                 .name_bytes()
                 .eq_ignore_ascii_case(codec_name.as_bytes())
         })

@@ -475,14 +475,7 @@ bool rtp_transceiver_stopping(const NativeRtpTransceiver& transceiver) noexcept;
 bool rtp_transceiver_receptive(const NativeRtpTransceiver& transceiver) noexcept;
 bool rtp_transceiver_fired_direction(
     const NativeRtpTransceiver& transceiver, std::int32_t& direction) noexcept;
-std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_codec_preferences_value(
-    const NativeRtpTransceiver& transceiver) noexcept;
-std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_header_capabilities_value(
-    const NativeRtpTransceiver& transceiver, bool negotiated) noexcept;
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
-    const NativeRtpTransceiver& transceiver,
-    const NativeRtpCapabilities& values) noexcept;
-std::unique_ptr<NativeRtcError> rtp_transceiver_set_header_capabilities_value(
     const NativeRtpTransceiver& transceiver,
     const NativeRtpCapabilities& values) noexcept;
 rust::Vec<FfiRtpHeaderExtension> rtp_transceiver_header_extensions(

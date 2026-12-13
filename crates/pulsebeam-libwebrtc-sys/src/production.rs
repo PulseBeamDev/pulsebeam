@@ -3915,35 +3915,6 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?;
         Ok(())
     }
-    /// Entire independently owned SDK receiver snapshot.
-    pub fn get_receiver_parameters(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<crate::RtpParameters, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .get_parameters())
-    }
-
-    /// Preserves the legacy SDK receiver setter's unsupported false result.
-    pub fn set_receiver_parameters(
-        &mut self,
-        receiver: SessionReceiverId,
-        parameters: &crate::RtpParameters,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .set_parameters(parameters))
-    }
-
     pub fn set_receiver_jitter_buffer_minimum_delay(
         &mut self,
         receiver: SessionReceiverId,
@@ -4005,47 +3976,10 @@ impl<R: SessionRuntime> Session<R> {
             .header_extensions_to_negotiate()
     }
 
-    /// Full owned SDK preferences without legacy format reconstruction.
-    pub fn rtp_codec_preferences(
+    pub fn set_rtp_codec_preferences<'a>(
         &mut self,
         transceiver: SessionTransceiverId,
-    ) -> Result<Vec<crate::RtpCodecCapability>, PeerError> {
-        self.transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .rtp_codec_preferences()
-    }
-
-    pub fn header_extension_capabilities_to_negotiate(
-        &mut self,
-        transceiver: SessionTransceiverId,
-    ) -> Result<Vec<crate::RtpHeaderExtensionCapabilityValue>, PeerError> {
-        self.transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .header_extension_capabilities_to_negotiate()
-    }
-
-    pub fn negotiated_header_extension_capabilities(
-        &mut self,
-        transceiver: SessionTransceiverId,
-    ) -> Result<Vec<crate::RtpHeaderExtensionCapabilityValue>, PeerError> {
-        self.transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .negotiated_header_extension_capabilities()
-    }
-
-    pub fn set_rtp_codec_preferences(
-        &mut self,
-        transceiver: SessionTransceiverId,
-        codecs: &[crate::RtpCodecCapability],
+        codecs: impl IntoIterator<Item = &'a crate::RtpCodecCapability>,
     ) -> Result<(), crate::RtpCapabilityInstallError> {
         self.check_open()
             .map_err(crate::RtpCapabilityInstallError::Binding)?;
@@ -4055,21 +3989,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .value
             .set_rtp_codec_preferences(codecs)
-    }
-
-    pub fn set_header_extension_capabilities_to_negotiate(
-        &mut self,
-        transceiver: SessionTransceiverId,
-        extensions: &[crate::RtpHeaderExtensionCapabilityValue],
-    ) -> Result<(), crate::RtpCapabilityInstallError> {
-        self.check_open()
-            .map_err(crate::RtpCapabilityInstallError::Binding)?;
-        self.transceivers
-            .get(&transceiver)
-            .ok_or_else(|| crate::RtpCapabilityInstallError::Binding(missing()))?
-            .value
-            .value
-            .set_header_extension_capabilities_to_negotiate(extensions)
     }
 
     pub fn negotiated_header_extensions(

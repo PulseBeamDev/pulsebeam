@@ -254,9 +254,8 @@ pub(in crate::tests) fn camera(
         .codecs()
         .into_iter()
         .find(|codec| {
-            let base = codec.base_codec();
-            let parameters = base.parameters();
-            base.name_bytes().eq_ignore_ascii_case(b"h264")
+            let parameters = codec.parameters();
+            codec.name_bytes().eq_ignore_ascii_case(b"h264")
                 && parameters
                     .iter()
                     .any(|p| p.key == b"packetization-mode" && p.value == mode)

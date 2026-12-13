@@ -146,16 +146,6 @@ bool SdpVideoFormatStringSafe(const webrtc::SdpVideoFormat &) noexcept;
 std::int32_t
 SdpVideoFormatFuzzyMatchStatus(const std::vector<webrtc::SdpVideoFormat> &,
                                const webrtc::SdpVideoFormat &) noexcept;
-class NativeStringBuilder;
-class NativeRtcError;
-bool string_builder_append_sdp_video_format(
-    NativeStringBuilder &, const NativeSdpVideoFormat &) noexcept;
-bool rtc_error_builder_append_sdp_video_format(
-    NativeRtcError &, const NativeSdpVideoFormat &) noexcept;
-std::unique_ptr<NativeRtcError>
-rtc_error_stream_sdp_video_format(std::unique_ptr<NativeRtcError>,
-                                  const NativeSdpVideoFormat &,
-                                  bool &) noexcept;
 std::unique_ptr<NativeSdpVideoFormat>
     sdp_video_format_new(rust::Slice<const std::uint8_t>) noexcept;
 std::unique_ptr<NativeSdpVideoFormat> sdp_video_format_with_parameters(

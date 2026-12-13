@@ -393,32 +393,19 @@ pub use frame_transformer::{
     TransformableFrameDirection, TransformableFrameError, TransformableMediaFrame,
     TransformableVideoFrame,
 };
-mod rtp_extensions;
-pub use rtp_extensions::{
-    RtpExtension, RtpExtensionFilter, RtpExtensionFilterRangeError, RtpExtensionRef, RtpExtensions,
-};
 mod rtp_capabilities;
 pub use rtp_capabilities::{
-    FecMechanism, RtpCapabilities, RtpCapabilityInstallError, RtpCodecCapability,
-    RtpHeaderExtensionCapabilityValue, RtpTransceiverDirectionValue, RtpTransceiverOperationError,
-    ScalabilityMode,
+    RtpCapabilities, RtpCapabilityInstallError, RtpCodecCapability, RtpTransceiverDirectionValue,
+    RtpTransceiverOperationError, ScalabilityMode,
 };
 mod rtp_transceiver_init;
 pub use rtp_transceiver_init::RtpTransceiverInit;
 mod rtp_parameters;
-pub use rtp_parameters::{DegradationPreference, RtpParameters};
+pub use rtp_parameters::{RtcpParameters, RtpParameters};
 mod rtp_values;
-pub use rtp_values::{
-    Priority, PriorityValue, Resolution, RtcpFeedback, RtcpFeedbackMessageType, RtcpFeedbackType,
-    RtcpParameters, RtpCodec, RtpCodecParameter, RtpCodecParameters, RtpEncodingParameters,
-    RtpHeaderExtensionId,
-};
-mod string_builder;
-pub use string_builder::StringBuilder;
+pub use rtp_values::{Priority, Resolution, RtpEncodingParameters};
 mod rtc_error;
-pub use rtc_error::{
-    NativeLongOutOfRange, RtcError, RtcErrorDetailType, RtcErrorMessageBuilder, RtcErrorType,
-};
+pub use rtc_error::{RtcError, RtcErrorDetailType, RtcErrorType};
 mod encoded_video;
 mod event_log;
 mod event_log_values;

@@ -271,12 +271,6 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             }
         }
         for (_, receiver) in &observed.arrivals {
-            let snapshot = session.get_receiver_parameters(*receiver).unwrap();
-            assert!(!snapshot.codecs().is_empty());
-            assert_eq!(
-                session.set_receiver_parameters(*receiver, &snapshot),
-                Ok(false)
-            );
             for delay in [Some(0.0), Some(f64::INFINITY), None] {
                 session
                     .set_receiver_jitter_buffer_minimum_delay(*receiver, delay)

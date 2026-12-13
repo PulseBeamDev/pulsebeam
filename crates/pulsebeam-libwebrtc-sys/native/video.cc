@@ -2771,24 +2771,6 @@ bool rtp_transceiver_fired_direction(
   direction = static_cast<std::int32_t>(*value);
   return true;
 }
-std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_codec_preferences_value(
-    const NativeRtpTransceiver& transceiver) noexcept {
-  // The container is private FFI transport for the complete copied SDK vector.
-  // Neither header extensions nor FEC are fabricated as transceiver capabilities.
-  webrtc::RtpCapabilities result;
-  result.codecs = transceiver.state()->transceiver->codec_preferences();
-  return std::make_unique<NativeRtpCapabilities>(std::move(result));
-}
-
-std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_header_capabilities_value(
-    const NativeRtpTransceiver& transceiver, bool negotiated) noexcept {
-  webrtc::RtpCapabilities result;
-  result.header_extensions = negotiated
-      ? transceiver.state()->transceiver->GetNegotiatedHeaderExtensions()
-      : transceiver.state()->transceiver->GetHeaderExtensionsToNegotiate();
-  return std::make_unique<NativeRtpCapabilities>(std::move(result));
-}
-
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
     const NativeRtpTransceiver& transceiver,
     const NativeRtpCapabilities& values) noexcept {
@@ -2799,14 +2781,6 @@ std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
   auto result = transceiver.state()->transceiver->SetCodecPreferences(requested);
   return std::make_unique<NativeRtcError>(std::move(result));
 }
-std::unique_ptr<NativeRtcError> rtp_transceiver_set_header_capabilities_value(
-    const NativeRtpTransceiver& transceiver,
-    const NativeRtpCapabilities& values) noexcept {
-  auto requested = values.value().header_extensions;
-  auto result = transceiver.state()->transceiver->SetHeaderExtensionsToNegotiate(requested);
-  return std::make_unique<NativeRtcError>(std::move(result));
-}
-
 rust::Vec<FfiRtpHeaderExtension> rtp_transceiver_header_extensions(
     const NativeRtpTransceiver& transceiver, bool negotiated) noexcept {
   const auto extensions = negotiated
@@ -3230,20 +3204,6 @@ bool rtp_sender_set_video_track(const NativeRtpSender& sender,
 
 bool rtp_sender_clear_track(const NativeRtpSender& sender) noexcept {
   return sender.state()->sender->SetTrack(nullptr);
-}
-std::unique_ptr<NativeRtpParameters> rtp_receiver_parameters_value(
-    const NativeRtpReceiver& receiver) noexcept {
-  // The stock receiver proxy marshals GetParameters to the worker sequence.
-  // Copy the whole SDK value, without a sender transaction or overlay cache.
-  return std::make_unique<NativeRtpParameters>(
-      receiver.state()->receiver->GetParameters());
-}
-bool rtp_receiver_set_parameters_value(
-    const NativeRtpReceiver& receiver,
-    const NativeRtpParameters& parameters) noexcept {
-  // At this pin the stock proxy inherits the SDK's unsupported false result.
-  // Do not invent success or replace this call with a sender operation.
-  return receiver.state()->receiver->SetParameters(parameters.value());
 }
 bool rtp_receiver_set_jitter_buffer_minimum_delay(
     const NativeRtpReceiver& receiver, bool present, double seconds) noexcept {

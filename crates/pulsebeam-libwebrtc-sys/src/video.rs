@@ -2454,20 +2454,6 @@ impl RtpReceiver {
         self.set_frame_transformer(transformer)
     }
 
-    /// Copies the complete SDK receiver parameters through its worker proxy.
-    /// The result owns its metadata independently of this receiver and peer.
-    /// Unlike the sender getter, this does not start a sender transaction.
-    pub fn get_parameters(&self) -> crate::RtpParameters {
-        crate::RtpParameters::from_native(ffi::rtp_receiver_parameters_value(self.native()))
-    }
-
-    /// Calls the legacy SDK receiver setter. The pinned stock implementation
-    /// does not support changes and returns false, including for an unchanged
-    /// snapshot. No synthetic success or sender operation is substituted.
-    pub fn set_parameters(&self, parameters: &crate::RtpParameters) -> bool {
-        ffi::rtp_receiver_set_parameters_value(self.native(), parameters.native())
-    }
-
     /// Sets the native minimum playout delay in seconds. None restores the
     /// native default; Some(0.0) remains an explicit zero. The SDK performs its
     /// own saturation and 0..=10000-ms clamping, including for infinities and
@@ -2895,81 +2881,19 @@ impl RtpTransceiver {
         ffi::rtp_transceiver_stopped(self.native())
     }
 
-    /// Complete owned SDK codec preferences, not the legacy format DTOs.
-    /// Empty means no override; this does not synthesize factory defaults.
-    pub fn rtp_codec_preferences(&self) -> Result<Vec<crate::RtpCodecCapability>, PeerError> {
-        self.check_capability_peer_open()?;
-        Ok(
-            crate::RtpCapabilities::from_native(ffi::rtp_transceiver_codec_preferences_value(
-                self.native(),
-            ))
-            .codecs(),
-        )
-    }
-
-    /// Complete configured SDK header-extension values for the next negotiation.
-    /// Returned entries and their children are independent owned metadata.
-    pub fn header_extension_capabilities_to_negotiate(
-        &self,
-    ) -> Result<Vec<crate::RtpHeaderExtensionCapabilityValue>, PeerError> {
-        self.header_extension_capabilities(false)
-    }
-
-    /// Complete negotiated SDK snapshot. Unmatched entries are marked Stopped;
-    /// pre-negotiation snapshots need not be empty. IDs and encryption are the
-    /// actual SDK metadata, not sentinel-reconstructed or filtered DTO fields.
-    pub fn negotiated_header_extension_capabilities(
-        &self,
-    ) -> Result<Vec<crate::RtpHeaderExtensionCapabilityValue>, PeerError> {
-        self.header_extension_capabilities(true)
-    }
-
-    fn header_extension_capabilities(
-        &self,
-        negotiated: bool,
-    ) -> Result<Vec<crate::RtpHeaderExtensionCapabilityValue>, PeerError> {
-        self.check_capability_peer_open()?;
-        Ok(
-            crate::RtpCapabilities::from_native(ffi::rtp_transceiver_header_capabilities_value(
-                self.native(),
-                negotiated,
-            ))
-            .header_extensions(),
-        )
-    }
-
     /// Pass complete codec values to the SDK, including all inherited metadata.
     /// Empty clears the override. SDK validation and deduplication are retained;
     /// this does not substitute sender-factory capabilities by name/parameters.
     /// SDK failures retain their complete owning RTCError.
-    pub fn set_rtp_codec_preferences(
+    pub fn set_rtp_codec_preferences<'a>(
         &self,
-        codecs: &[crate::RtpCodecCapability],
+        codecs: impl IntoIterator<Item = &'a crate::RtpCodecCapability>,
     ) -> Result<(), crate::RtpCapabilityInstallError> {
         self.check_capability_peer_open()
             .map_err(crate::RtpCapabilityInstallError::Binding)?;
         let mut values = crate::RtpCapabilities::default();
         values.set_codecs(codecs);
         Self::capability_install_result(ffi::rtp_transceiver_set_codec_preferences_value(
-            self.native(),
-            values.native(),
-        ))
-    }
-
-    /// Pass the complete ordered configured snapshot to the SDK. The native
-    /// setter validates URI/order and mandatory extensions, then changes only
-    /// direction. Supplied IDs/encryption are metadata, not installation requests.
-    /// Unknown directions are retained where SDK semantics allow; this path
-    /// neither formats them nor converts them through the legacy closed DTO.
-    pub fn set_header_extension_capabilities_to_negotiate(
-        &self,
-        extensions: &[crate::RtpHeaderExtensionCapabilityValue],
-    ) -> Result<(), crate::RtpCapabilityInstallError> {
-        self.check_capability_peer_open()
-            .map_err(crate::RtpCapabilityInstallError::Binding)?;
-        let mut values = crate::RtpCapabilities::default();
-        values.set_header_extensions(extensions);
-        Self::capability_install_result(ffi::rtp_transceiver_set_header_capabilities_value(
             self.native(),
             values.native(),
         ))

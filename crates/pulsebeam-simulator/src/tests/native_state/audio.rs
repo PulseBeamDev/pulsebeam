@@ -380,6 +380,7 @@ impl WirePeer {
         observed[0].primary = params.encodings()[0].ssrc();
         let actual = params.rtcp();
         anyhow::ensure!(actual.mux(), "actual RTCP mux");
+        let reduced_size = actual.reduced_size();
         let cname = actual.cname_bytes();
         let cname = if cname.is_empty() {
             self.session.transceiver_applied_local_cname(transceiver)?
@@ -392,7 +393,7 @@ impl WirePeer {
             &observed,
             &client::RtcpParameters {
                 cname: Some(String::from_utf8(cname)?),
-                reduced_size: actual.reduced_size(),
+                reduced_size,
             },
         )?;
         let binding = self

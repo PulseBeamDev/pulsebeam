@@ -59,7 +59,6 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
             .unwrap();
         assert!(capabilities.codecs().iter().any(|codec| {
             codec
-                .base_codec()
                 .parameters()
                 .iter()
                 .any(|parameter| parameter.key == b"x-actor-factory" && parameter.value == [0xff])
@@ -71,7 +70,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
             receive
                 .codecs()
                 .iter()
-                .any(|codec| codec.base_codec().name_bytes() == b"VP8")
+                .any(|codec| codec.name_bytes() == b"VP8")
         );
         // Explicit stock audio selection must not silently substitute the Opus
         // carrier required by this separate compressed-input convenience.

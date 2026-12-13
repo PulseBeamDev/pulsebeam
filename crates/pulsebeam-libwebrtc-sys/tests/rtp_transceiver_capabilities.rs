@@ -33,7 +33,7 @@ fn finish_offer(
 }
 
 #[test]
-fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership() {
+fn codec_preferences_survive_refused_replacement_and_migration() {
     let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
@@ -90,103 +90,31 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
         RtpTransceiverDirectionValue::SendOnly
     );
     session.set_rtp_codec_preferences(transceiver, &[]).unwrap();
-    assert!(
-        session
-            .rtp_codec_preferences(transceiver)
-            .unwrap()
-            .is_empty()
-    );
-    let mut codec = session
+    let codec = session
         .get_rtp_sender_capabilities(MediaType::Audio)
         .unwrap()
         .codecs()
         .into_iter()
-        .find(|codec| codec.base_codec().name_bytes() == b"opus")
+        .find(|codec| codec.name_bytes() == b"opus")
         .unwrap();
-    // These fields are retained preferences, not direct codec-construction inputs.
-    codec.set_preferred_payload_type(Some(i32::MIN));
-    codec.set_scalability_modes(&[ScalabilityMode::from_raw(255), ScalabilityMode::L1T1]);
-    let mut base = codec.base_codec();
-    base.set_rtcp_feedback(&[RtcpFeedback::for_type(RtcpFeedbackType::Other(-7))]);
-    codec.set_base_codec(&base);
     session
-        .set_rtp_codec_preferences(transceiver, &[codec.clone(), codec.clone()])
+        .set_rtp_codec_preferences(transceiver, &[codec])
         .unwrap();
-    let stored = session.rtp_codec_preferences(transceiver).unwrap();
-    assert_eq!(stored.len(), 1); // SDK deduplication, not a bridge rejection.
-    assert_eq!(stored[0].base_codec(), codec.base_codec());
-    assert_eq!(stored[0].preferred_payload_type(), Some(i32::MIN));
-    assert_eq!(stored[0].scalability_modes(), codec.scalability_modes());
-
-    let mut invalid_codec = codec.clone();
-    let mut invalid_base = invalid_codec.base_codec();
-    invalid_base.set_kind(MediaType::Other(i32::MIN));
-    invalid_codec.set_base_codec(&invalid_base);
+    let video = session
+        .get_rtp_sender_capabilities(MediaType::Video)
+        .unwrap()
+        .codecs();
+    assert!(!video.is_empty());
     let RtpCapabilityInstallError::Native(error) = session
-        .set_rtp_codec_preferences(transceiver, &[invalid_codec.clone()])
+        .set_rtp_codec_preferences(transceiver, &video)
         .unwrap_err()
     else {
-        panic!("semantic codec rejection must be the owning SDK RTCError");
+        panic!("expected SDK rejection");
     };
     assert_eq!(error.kind(), RtcErrorType::InvalidModification);
     assert!(!error.message_bytes().is_empty());
-    assert_eq!(invalid_codec.base_codec(), invalid_base);
-    assert_eq!(session.rtp_codec_preferences(transceiver).unwrap(), stored);
-
-    let defaults = session
-        .header_extension_capabilities_to_negotiate(transceiver)
-        .unwrap();
-    let mut configured = defaults.clone();
-    let index = configured
-        .iter()
-        .position(|extension| extension.uri_bytes() != b"urn:ietf:params:rtp-hdrext:sdes:mid")
-        .unwrap();
-    let requested = &mut configured[index];
-    requested.set_direction(RtpTransceiverDirectionValue::Other(i32::MIN));
-    requested.set_preferred_id(Some(&RtpHeaderExtensionId::new(255)));
-    requested.set_preferred_encrypt(!defaults[index].preferred_encrypt());
-    session
-        .set_header_extension_capabilities_to_negotiate(transceiver, &configured)
-        .unwrap();
-    let actual = session
-        .header_extension_capabilities_to_negotiate(transceiver)
-        .unwrap();
-    assert_eq!(actual[index].direction_raw(), i32::MIN);
-    // The SDK setter consumes only directions. Do not claim IDs/encryption were installed.
-    assert_eq!(actual[index].preferred_id(), defaults[index].preferred_id());
-    assert_eq!(
-        actual[index].preferred_encrypt(),
-        defaults[index].preferred_encrypt()
-    );
-    assert_eq!(configured[index].preferred_id().unwrap().value(), 255);
-    assert!(
-        session
-            .negotiated_header_extension_capabilities(transceiver)
-            .unwrap()
-            .iter()
-            .all(|extension| extension.direction() == RtpTransceiverDirectionValue::Stopped)
-    );
-    let RtpCapabilityInstallError::Native(error) = session
-        .set_header_extension_capabilities_to_negotiate(transceiver, &[])
-        .unwrap_err()
-    else {
-        panic!("header order/size rejection must be the owning SDK RTCError");
-    };
-    assert_eq!(error.kind(), RtcErrorType::InvalidModification);
-    assert_eq!(
-        session
-            .header_extension_capabilities_to_negotiate(transceiver)
-            .unwrap(),
-        actual
-    );
-
-    // Restore the native header directions before the next SDP operation.
-    session
-        .set_header_extension_capabilities_to_negotiate(transceiver, &defaults)
-        .unwrap();
-    let session = thread::spawn(move || {
+    let mut session = thread::spawn(move || {
         let mut session = session;
-        assert_eq!(session.rtp_codec_preferences(transceiver).unwrap(), stored);
         assert_eq!(
             session.transceiver_media_type(transceiver).unwrap(),
             MediaType::Audio
@@ -202,12 +130,10 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
         let operation = session.create_offer(peer).unwrap();
         let offer = finish_offer(&mut session, peer, operation);
         assert!(offer.sdp.to_ascii_lowercase().contains("opus/48000"));
-        assert_eq!(session.rtp_codec_preferences(transceiver).unwrap(), stored);
-        (session, stored, configured)
+        session
     })
     .join()
     .unwrap();
-    let (mut session, stored, configured) = session;
     // Public stop is idempotent and native direction errors remain owning SDK errors.
     session.stop_standard(transceiver).unwrap();
     session.stop_standard(transceiver).unwrap();
@@ -243,8 +169,4 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
         }))
     ));
     session.shutdown().unwrap();
-    drop(session);
-    assert_eq!(stored[0].preferred_payload_type(), Some(i32::MIN));
-    assert_eq!(stored[0].scalability_modes()[0].raw(), 255);
-    assert_eq!(configured[index].direction_raw(), i32::MIN);
 }
