@@ -50,7 +50,6 @@ impl<R: SessionRuntime> Session<R> {
             audio_source_views: std::mem::take(&mut self.audio_source_views),
             frame_transformers: std::mem::take(&mut self.frame_transformers),
             media_sinks: std::mem::take(&mut self.media_sinks),
-            connectivity: std::mem::take(&mut self.connectivity),
             sframe_encrypters: std::mem::take(&mut self.sframe_encrypters),
             sframe_decrypters: std::mem::take(&mut self.sframe_decrypters),
             frame_encryptors: std::mem::take(&mut self.frame_encryptors),

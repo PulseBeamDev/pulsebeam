@@ -325,12 +325,6 @@ impl Observations {
                     PeerConnectionEvent::IceConnectionReceivingChanged(value) => {
                         format!("ice-receiving:{value}")
                     }
-                    PeerConnectionEvent::IceSelectedCandidatePairChanged(change) => {
-                        format!(
-                            "selected-pair:{:?}:{:?}",
-                            change.transport_name, change.reason
-                        )
-                    }
                     PeerConnectionEvent::InterestingUsage { usage_pattern } => {
                         format!("usage:{usage_pattern}")
                     }

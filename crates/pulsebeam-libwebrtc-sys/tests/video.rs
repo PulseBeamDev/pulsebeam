@@ -2158,7 +2158,6 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
         .unwrap();
     assert_eq!(transceiver.direction(), RtpTransceiverDirection::SendOnly);
     assert_eq!(transceiver.sender().track().unwrap().id(), "synthetic");
-    assert!(transceiver.sender().dtmf_sender().is_none());
     assert_eq!(
         transceiver.sender().media_type(),
         pulsebeam_webrtc_sys::MediaType::Video

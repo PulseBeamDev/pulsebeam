@@ -28,15 +28,15 @@ use pulsebeam_rtc_simulation::{
     AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ControlledSimulatedNetwork,
     CryptoOptions, DataChannelConfiguration, DataChannelMessage, DataChannelMessageKind,
     DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
-    DecodedImageCallbackSink, DtlsTransportState, EncodedAudioFrame, EncodedImage,
-    EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer,
-    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime,
-    NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError,
-    OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
-    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
-    RtcConfiguration, RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat,
-    SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent, SessionPeerId,
-    SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld, VideoCodecFormat,
+    DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage, EncodedImageFrameType,
+    EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer, EncodedVideoCodec,
+    EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
+    NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
+    OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration, PeerConnectionDependencies,
+    PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples, RtcConfiguration,
+    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session,
+    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
+    SessionSourceId, SimulatedUdpSocket, SimulationWorld, VideoCodecFormat,
     VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
     stock_h264_fixture_for_encoding,
 };
@@ -1489,23 +1489,13 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn native_sctp_dtls_parameters(&mut self) -> (Option<i32>, Option<i32>) {
-        let sctp = self
+        let info = self
             .session
-            .peer_sctp_transport(self.peer)
+            .sctp_dtls_status(self.peer)
             .expect("native peer")
-            .expect("native SCTP transport");
-        let dtls = self
-            .session
-            .sctp_dtls_transport(sctp)
-            .expect("native SCTP transport")
             .expect("native SCTP is bound to DTLS");
-        let info = self.session.dtls_information(dtls).expect("native DTLS");
-        assert_eq!(info.state(), DtlsTransportState::Connected);
-        assert!(
-            info.remote_certificate_data()
-                .is_some_and(|chain| !chain.is_empty())
-        );
-        (info.tls_version(), info.ssl_cipher_suite())
+        assert!(info.connected && info.has_remote_certificate);
+        (info.tls_version, info.cipher_suite)
     }
 
     pub fn installed_answer_fid(&self, mid: &str) -> [u32; 2] {
@@ -1523,21 +1513,13 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn native_media_dtls_parameters(&mut self, mid: &str) -> (Option<i32>, Option<i32>) {
-        let transport = self
-            .session
-            .peer_dtls_transport_by_mid(self.peer, mid.as_bytes())
-            .expect("native peer")
-            .expect("native media transport bound to the negotiated MID");
         let info = self
             .session
-            .dtls_information(transport)
-            .expect("native DTLS");
-        assert_eq!(info.state(), DtlsTransportState::Connected);
-        assert!(
-            info.remote_certificate_data()
-                .is_some_and(|chain| !chain.is_empty())
-        );
-        (info.tls_version(), info.srtp_cipher_suite())
+            .dtls_status(self.peer, mid.as_bytes())
+            .expect("native peer")
+            .expect("native media transport bound to the negotiated MID");
+        assert!(info.connected && info.has_remote_certificate);
+        (info.tls_version, info.srtp_cipher_suite)
     }
 
     pub fn record_transmits(&mut self) {

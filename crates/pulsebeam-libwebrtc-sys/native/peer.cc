@@ -1,6 +1,7 @@
 #include "pulsebeam-webrtc-sys/native/peer.h"
 #include "api/data_channel_event_observer_interface.h"
-#include "api/transport/bandwidth_estimation_settings.h"
+#include "api/dtls_transport_interface.h"
+#include "api/sctp_transport_interface.h"
 #include "pulsebeam-webrtc-sys/native/audio_frame_values.h"
 #include "pulsebeam-webrtc-sys/native/audio_device.h"
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
@@ -56,7 +57,6 @@
 #include "pulsebeam-webrtc-sys/native/codec_resources.h"
 #include "pulsebeam-webrtc-sys/native/encoded_frame_selection.h"
 #include "pulsebeam-webrtc-sys/native/data_channel.h"
-#include "pulsebeam-webrtc-sys/native/transport.h"
 #include "pulsebeam-webrtc-sys/native/execution.h"
 #include "pulsebeam-webrtc-sys/native/event_log.h"
 #include "pulsebeam-webrtc-sys/native/network.h"
@@ -95,7 +95,6 @@ enum EventKind : std::uint8_t {
   kLegacyIceConnectionState = 13,
   kStandardizedIceConnectionState = 14,
   kIceCandidateRemoved = 15,
-  kIceSelectedCandidatePairChanged = 17,
   kRenegotiationNeeded = 21, kIceReceiving = 22, kInterestingUsage = 23, kChannelMessage = 24,
 };
 
@@ -237,7 +236,7 @@ struct EventState {
   }
   static std::size_t ControlBytes(const FfiPeerEvent& event) {
     return event.channel_message.label.size() + event.channel_message.data.size() +
-           event.pair_change.retained_bytes + event.sdp.size() + event.sdp_mid.size() + event.candidate.size() +
+           event.sdp.size() + event.sdp_mid.size() + event.candidate.size() +
            event.address.size() + event.url.size() + event.message.size();
   }
   bool PushControlLocked(FfiPeerEvent event) {
@@ -549,26 +548,6 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
     event.sdp_mid = PeerTextBytes(candidate->sdp_mid());
     event.sdp_mline_index = candidate->sdp_mline_index();
     event.candidate = PeerTextBytes(candidate->ToString());
-    state_->Push(std::move(event));
-  }
-
-  void OnIceSelectedCandidatePairChanged(const webrtc::CandidatePairChangeEvent& value) override {
-    FfiPeerEvent event{};
-    event.kind = kIceSelectedCandidatePairChanged;
-    auto& change = event.pair_change;
-    change.transport_name = PeerTextBytes(value.transport_name);
-    change.reason = PeerTextBytes(value.reason);
-    change.last_data_received_ms = value.last_data_received_ms;
-    change.estimated_disconnected_time_ms = value.estimated_disconnected_time_ms;
-    change.local = std::make_unique<NativeTransportCandidate>(value.selected_candidate_pair.local);
-    change.remote = std::make_unique<NativeTransportCandidate>(value.selected_candidate_pair.remote);
-    auto bytes = [](const webrtc::Candidate& c) {
-      return c.id().size()+c.protocol().size()+c.relay_protocol().size()+c.username().size()+
-        c.password().size()+c.network_name().size()+c.foundation().size()+c.tcptype().size()+
-        c.url().size()+c.address().hostname().size()+c.related_address().hostname().size();
-    };
-    change.retained_bytes = change.transport_name.size()+change.reason.size()+
-        bytes(change.local->value)+bytes(change.remote->value);
     state_->Push(std::move(event));
   }
 
@@ -1000,6 +979,10 @@ struct NativePeerConnectionFactory::State {
 };
 
 struct NativePeerConnection::State {
+  // Retain only the last observed association so pointer reuse cannot turn a
+  // late channel close into a successful reset on its replacement.
+  webrtc::scoped_refptr<webrtc::SctpTransportInterface> association;
+  std::uint64_t association_generation = 0;
   std::unique_ptr<NativeFrameTransformerHosts> frame_transformer_hosts;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
@@ -1086,6 +1069,7 @@ NativePeerConnection::~NativePeerConnection() {
   if (state_ && state_->peer && state_->signaling_thread) {
     state_->signaling_thread->BlockingCall([this] {
       state_->observer->SetPeer(nullptr);
+      state_->association = nullptr;
       state_->peer = nullptr;
     });
   }
@@ -2192,16 +2176,59 @@ bool peer_should_fire_negotiation_needed(const NativePeerConnection& peer,
   return peer.state()->peer->ShouldFireNegotiationNeededEvent(event_id);
 }
 
-bool peer_reconfigure_bandwidth_estimation(const NativePeerConnection& peer, bool allow_probe) noexcept {
-  const auto& state = peer.state();
-  return state->signaling_thread->BlockingCall([&] {
-    if (state->closed) return false;
-    webrtc::BandwidthEstimationSettings settings;
-    settings.allow_probe_without_media = allow_probe;
-    // All admitted factories call EnableMedia; the SDK owns and cancels the
-    // posted worker task. Its void result is invocation, not probe evidence.
-    state->peer->ReconfigureBandwidthEstimation(settings);
-    return true;
+static FfiDtlsStatus DtlsStatus(
+    const webrtc::scoped_refptr<webrtc::DtlsTransportInterface>& transport) {
+  FfiDtlsStatus result{};
+  if (!transport) return result;
+  const auto info = transport->Information();
+  result.present = true;
+  result.connected = info.state() == webrtc::DtlsTransportState::kConnected;
+  const auto* chain = info.remote_ssl_certificates();
+  result.has_remote_certificate = chain && chain->GetSize() > 0;
+  result.has_version = info.tls_version().has_value();
+  result.version = info.tls_version().value_or(0);
+  result.has_cipher = info.ssl_cipher_suite().has_value();
+  result.cipher = info.ssl_cipher_suite().value_or(0);
+  result.has_srtp = info.srtp_cipher_suite().has_value();
+  result.srtp = info.srtp_cipher_suite().value_or(0);
+  return result;
+}
+
+FfiDtlsStatus peer_dtls_status(const NativePeerConnection& peer,
+                               rust::Slice<const std::uint8_t> mid) noexcept {
+  return peer.network_thread()->BlockingCall([&] {
+    return DtlsStatus(peer.peer()->LookupDtlsTransportByMid(
+        std::string(reinterpret_cast<const char*>(mid.data()), mid.size())));
+  });
+}
+
+FfiDtlsStatus peer_sctp_dtls_status(const NativePeerConnection& peer) noexcept {
+  const auto sctp = peer.peer()->GetSctpTransport();
+  return sctp ? DtlsStatus(sctp->Information().dtls_transport()) : FfiDtlsStatus{};
+}
+
+FfiSctpStatus peer_sctp_status(const NativePeerConnection& peer) noexcept {
+  auto& state = *peer.state();
+  return state.signaling_thread->BlockingCall([&] {
+    FfiSctpStatus result{};
+    auto transport = state.peer->GetSctpTransport();
+    if (state.association.get() != transport.get()) {
+      if (transport) {
+        if (state.association_generation == std::numeric_limits<std::uint64_t>::max()) {
+          result.exhausted = true;
+          return result;
+        }
+        ++state.association_generation;
+      }
+      state.association = transport;
+    }
+    if (!transport) return result;
+    const auto info = transport->Information();
+    result.generation = state.association_generation;
+    result.connected = info.state() == webrtc::SctpTransportState::kConnected;
+    result.has_max_channels = info.MaxChannels().has_value();
+    result.max_channels = info.MaxChannels().value_or(0);
+    return result;
   });
 }
 

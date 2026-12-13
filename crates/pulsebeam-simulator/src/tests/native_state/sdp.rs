@@ -222,12 +222,11 @@ pub(in crate::tests) async fn wait_sdp_dtls(
     peer: SessionPeerId,
     mid: &[u8],
 ) -> anyhow::Result<()> {
-    let transport = session
-        .peer_dtls_transport_by_mid(peer, mid)?
-        .context("SDP media transport")?;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while session.dtls_information(transport)?.state()
-            != pulsebeam_rtc_simulation::DtlsTransportState::Connected
+        while !session
+            .dtls_status(peer, mid)?
+            .context("SDP media transport")?
+            .connected
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

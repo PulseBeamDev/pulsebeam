@@ -298,17 +298,6 @@ void rtp_receiver_observer_unregister(const NativeRtpReceiverObserver& value) no
 FfiRtpPacketEvent rtp_receiver_observer_take(const NativeRtpReceiverObserver& value) noexcept;
 std::uint64_t rtp_receiver_observer_take_dropped(const NativeRtpReceiverObserver& value) noexcept;
 
-class NativeDtmfSender final {
- public:
-  struct State;
-  explicit NativeDtmfSender(std::unique_ptr<State> state) noexcept;
-  ~NativeDtmfSender();
-  const std::unique_ptr<State>& state() const noexcept;
-
- private:
-  std::unique_ptr<State> state_;
-};
-
 class NativeRtpReceiver final {
  public:
   struct State;
@@ -608,31 +597,11 @@ bool rtp_transceiver_set_direction(const NativeRtpTransceiver& transceiver,
                                    std::uint8_t direction,
                                    std::uint8_t& error_type,
                                    rust::String& error) noexcept;
-struct FfiDtmfToneChange;
 std::size_t rtp_sender_identity(const NativeRtpSender& sender) noexcept;
 std::unique_ptr<NativeRtpSender> rtp_sender_copy(const NativeRtpSender& sender) noexcept;
 bool rtp_sender_same_resource(const NativeRtpSender& first, const NativeRtpSender& second) noexcept;
 bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpReceiver& second) noexcept;
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept;
-std::size_t dtmf_sender_identity(const NativeDtmfSender& sender) noexcept;
-std::unique_ptr<NativeDtmfSender> rtp_sender_dtmf(const NativeRtpSender& sender, const NativePeerConnection& peer) noexcept;
-bool dtmf_sender_can_insert(const NativeDtmfSender& sender) noexcept;
-std::uint8_t dtmf_sender_insert(const NativeDtmfSender& sender, rust::Str tones,
-    std::int32_t duration, std::int32_t gap, bool has_comma_delay,
-    std::int32_t comma_delay) noexcept;
-rust::String dtmf_sender_tones(const NativeDtmfSender& sender) noexcept;
-std::int32_t dtmf_sender_duration(const NativeDtmfSender& sender) noexcept;
-std::int32_t dtmf_sender_inter_tone_gap(const NativeDtmfSender& sender) noexcept;
-std::int32_t dtmf_sender_comma_delay(const NativeDtmfSender& sender) noexcept;
-bool dtmf_sender_register_observer(const NativeDtmfSender& sender, std::size_t capacity) noexcept;
-void dtmf_sender_unregister_observer(const NativeDtmfSender& sender) noexcept;
-FfiDtmfToneChange dtmf_sender_take_tone_change(const NativeDtmfSender& sender) noexcept;
-std::uint64_t dtmf_sender_take_dropped(const NativeDtmfSender& sender) noexcept;
-class NativeDtlsTransport;
-std::unique_ptr<NativeDtlsTransport> rtp_sender_dtls(
-    const NativeRtpSender& sender, const NativePeerConnection& peer) noexcept;
-std::unique_ptr<NativeDtlsTransport> rtp_receiver_dtls(
-    const NativeRtpReceiver& receiver, const NativePeerConnection& peer) noexcept;
 std::unique_ptr<NativeFrameEncryptor> frame_encryptor_new(rust::Box<RustFrameEncryptorProvider> provider) noexcept;
 std::unique_ptr<NativeFrameEncryptor> frame_encryptor_clone(const NativeFrameEncryptor& value) noexcept;
 bool frame_encryptor_same(const NativeFrameEncryptor& lhs, const NativeFrameEncryptor& rhs) noexcept;

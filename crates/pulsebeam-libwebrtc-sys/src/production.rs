@@ -33,11 +33,36 @@ use crate::{
 
 #[path = "production_cleanup.rs"]
 mod cleanup;
-#[path = "production_connectivity.rs"]
-mod connectivity;
 #[path = "production_media.rs"]
 mod media;
-pub use connectivity::{SessionDtmfError, SessionSctpTransportInformation, SessionTransportError};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSctpAssociation(SessionPeerId, u64);
+
+pub struct SctpStatus {
+    pub association: SessionSctpAssociation,
+    pub connected: bool,
+    pub max_channels: Option<i32>,
+}
+
+pub struct DtlsStatus {
+    pub connected: bool,
+    pub has_remote_certificate: bool,
+    pub tls_version: Option<i32>,
+    pub cipher_suite: Option<i32>,
+    pub srtp_cipher_suite: Option<i32>,
+}
+
+impl DtlsStatus {
+    fn from_native(status: crate::ffi::FfiDtlsStatus) -> Option<Self> {
+        status.present.then_some(Self {
+            connected: status.connected,
+            has_remote_certificate: status.has_remote_certificate,
+            tls_version: status.has_version.then_some(status.version),
+            cipher_suite: status.has_cipher.then_some(status.cipher),
+            srtp_cipher_suite: status.has_srtp.then_some(status.srtp),
+        })
+    }
+}
 
 #[path = "production_codec.rs"]
 mod codec;
@@ -89,10 +114,6 @@ resource_id!(
     SessionFrameDecryptorId,
     SessionSframeEncrypterId,
     SessionSframeDecrypterId,
-    SessionDtmfSenderId,
-    SessionDtlsTransportId,
-    SessionSctpTransportId,
-    SessionIceTransportId
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
@@ -307,7 +328,6 @@ pub enum SessionEvent {
         usage_pattern: i32,
     },
     DataChannelMessage(crate::PeerDataChannelMessage),
-    IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
     IceCandidate(IceCandidate),
@@ -369,8 +389,6 @@ pub enum SessionEvent {
 /// assert_sync::<pulsebeam_webrtc_sys::Session>();
 /// ```
 pub struct Session<R: SessionRuntime = ThreadedRuntime> {
-    // Observers/transports retire before endpoints, peers and role threads.
-    connectivity: connectivity::ConnectivityResources,
     video_encoders: HashMap<SessionVideoEncoderId, crate::OwnedVideoEncoder>,
     video_decoders: HashMap<SessionVideoDecoderId, crate::OwnedVideoDecoder>,
     encoded_images: HashMap<SessionEncodedImageId, crate::EncodedImage>,
@@ -887,7 +905,6 @@ impl<R: SessionRuntime> Session<R> {
         // construction and final teardown never start that background role.
         let retirement = runtime::reserve(&runtime)?;
         Ok(Self {
-            connectivity: connectivity::ConnectivityResources::default(),
             video_encoders: HashMap::new(),
             video_decoders: HashMap::new(),
             encoded_images: HashMap::new(),
@@ -1058,13 +1075,33 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::set_local_description_auto)
     }
-    pub fn reconfigure_bandwidth_estimation(
-        &mut self,
+    pub fn sctp_status(&self, peer: SessionPeerId) -> Result<Option<SctpStatus>, PeerError> {
+        let status = crate::ffi::peer_sctp_status(self.peer(peer)?.inner.native());
+        if status.exhausted {
+            return Err(error(
+                PeerErrorKind::InvalidState,
+                "SCTP association identity exhausted",
+            ));
+        }
+        Ok((status.generation != 0).then_some(SctpStatus {
+            association: SessionSctpAssociation(peer, status.generation),
+            connected: status.connected,
+            max_channels: status.has_max_channels.then_some(status.max_channels),
+        }))
+    }
+
+    pub fn dtls_status(
+        &self,
         peer: SessionPeerId,
-        settings: crate::BandwidthEstimationSettings,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.reconfigure_bandwidth_estimation(settings)
+        mid: &[u8],
+    ) -> Result<Option<DtlsStatus>, PeerError> {
+        let status = crate::ffi::peer_dtls_status(self.peer(peer)?.inner.native(), mid);
+        Ok(DtlsStatus::from_native(status))
+    }
+
+    pub fn sctp_dtls_status(&self, peer: SessionPeerId) -> Result<Option<DtlsStatus>, PeerError> {
+        let status = crate::ffi::peer_sctp_dtls_status(self.peer(peer)?.inner.native());
+        Ok(DtlsStatus::from_native(status))
     }
     pub fn set_data_channel_message_observation(
         &mut self,
@@ -1135,7 +1172,6 @@ impl<R: SessionRuntime> Session<R> {
     /// Drain owned events/frames, then wait. Signals coalesce and may be spurious.
     /// Polling never enters the engine, pumps work or advances a clock. A single
     /// actor waiter may register; its waker must schedule, not execute engine work.
-    /// DTMF and registered transport observers share this readiness source.
     /// First-packet observer queues are explicit-poll-only and do not signal this
     /// readiness source; it is not a waiter for those observer records.
     pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -1155,9 +1191,6 @@ impl<R: SessionRuntime> Session<R> {
         let event = match event {
             PeerConnectionEvent::Stats(stats) => SessionEvent::Stats(stats),
             PeerConnectionEvent::OperationComplete(done) => SessionEvent::OperationComplete(done),
-            PeerConnectionEvent::IceSelectedCandidatePairChanged(value) => {
-                SessionEvent::IceSelectedCandidatePairChanged(value)
-            }
             PeerConnectionEvent::IceCandidate(v) => SessionEvent::IceCandidate(v),
             PeerConnectionEvent::IceCandidateBytes(value) => SessionEvent::IceCandidateBytes(value),
             PeerConnectionEvent::IceCandidateRemoved(value) => {
@@ -5165,7 +5198,6 @@ impl<R: SessionRuntime> Session<R> {
         // Admission precedes even observer unregistration, which can block on
         // native roles and must not partly mutate a rejected callback close.
         self.factory.check_control_call()?;
-        self.connectivity.retire_dtmf_observers(peer);
         // Retire raw observer slots before stopping the peer's resource graph.
         // Already queued records remain available, including after close.
         for observer in self

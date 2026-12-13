@@ -63,7 +63,7 @@ pub(crate) struct Progress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NativeChannel {
     native: rtc::SessionChannelId,
-    association: Option<rtc::SessionSctpTransportId>,
+    association: Option<rtc::SessionSctpAssociation>,
 }
 
 pub(crate) struct NativePeer<R: rtc::SessionRuntime> {
@@ -476,13 +476,9 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         if configuration.reliable != matches!(reliability, DataChannelReliability::Reliable) {
             return Err("inconsistent native channel reliability".to_string());
         }
-        let transport = self
+        let information = self
             .session
-            .peer_sctp_transport(self.peer)
-            .map_err(|_| "native SCTP transport unavailable".to_string())?;
-        let information = transport
-            .map(|transport| self.session.sctp_information(transport))
-            .transpose()
+            .sctp_status(self.peer)
             .map_err(|_| "native SCTP facts unavailable".to_string())?;
         let association_max_channels = information
             .and_then(|information| information.max_channels)
@@ -587,7 +583,10 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         if self.channels.contains_key(&channel) {
             return Err(error("data channel identity is already owned"));
         }
-        let association = self.session.peer_sctp_transport(self.peer)?;
+        let association = self
+            .session
+            .sctp_status(self.peer)?
+            .map(|status| status.association);
         let native = create_data_channel(&mut self.session, self.peer, specification)?;
         self.channels.insert(
             channel,
@@ -1017,14 +1016,13 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                 // the retained original association can justify graceful reset.
                 let reset_complete = matches!(self.session.channel_error(binding.native), Ok(None))
                     && binding.association.is_some_and(|association| {
-                        self.session.peer_sctp_transport(self.peer).ok().flatten()
-                            == Some(association)
-                            && self
-                                .session
-                                .sctp_information(association)
-                                .is_ok_and(|information| {
-                                    information.state == rtc::SctpTransportState::Connected
-                                })
+                        self.session
+                            .sctp_status(self.peer)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|status| {
+                                status.association == association && status.connected
+                            })
                     });
                 self.session.release_channel(binding.native);
                 events.push(HostEvent::DataChannel(

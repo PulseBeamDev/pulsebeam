@@ -434,8 +434,6 @@ pub(crate) use frame_crypto::{
     frame_encryptor_provider_encrypt, frame_encryptor_provider_failure,
     frame_encryptor_provider_max_size,
 };
-mod dtmf;
-pub use dtmf::{DtmfInsertError, DtmfSender, DtmfToneChange};
 mod rtp_extensions;
 pub use rtp_extensions::{
     RtpExtension, RtpExtensionFilter, RtpExtensionFilterRangeError, RtpExtensionRef, RtpExtensions,
@@ -464,21 +462,6 @@ mod rtc_error;
 pub use rtc_error::{
     NativeLongOutOfRange, RtcError, RtcErrorDetailType, RtcErrorMessageBuilder, RtcErrorType,
 };
-mod transport;
-pub use transport::{
-    CandidateNetworkCostOutOfRange, Dscp, DtlsTransport, DtlsTransportEvent,
-    DtlsTransportInformation, DtlsTransportRole, DtlsTransportState, IceCandidatePair,
-    IceCandidatePairChange, IceCandidatePairState, IceCandidateStats, IceConfig, IceConnectionInfo,
-    IceInternalUnavailable, IceMode, IceNetworkRoute, IceNominationMode, IceOperationError,
-    IcePacketDecryption, IcePacketEvent, IcePacketInfo, IcePacketObserverError, IcePacketOptions,
-    IcePacketSendError, IcePacketState, IcePacketTimeUpdate, IceParameters, IceReceivedPacket,
-    IceRouteEndpoint, IceSentPacket, IceSocketOperationResult, IceSocketOption, IceStunStats,
-    IceTransport, IceTransportGatheringState, IceTransportInternal, IceTransportInternalState,
-    IceTransportRole, IceTransportState, IceTransportStats, MAX_ICE_CANDIDATE_NETWORK_COST,
-    PacketInfoProtocol, PacketType, SctpTransport, SctpTransportInformation, SctpTransportState,
-    TransportCandidate, TransportCandidateProperties, TransportCandidateType, TransportError,
-    TransportObserverError,
-};
 mod encoded_video;
 mod event_log;
 mod event_log_codec;
@@ -497,7 +480,6 @@ mod execution;
 mod execution_resources;
 mod field_trials;
 mod network;
-pub use network::{EcnMarking, NetworkAdapterType, NetworkSlice};
 mod ntp_time;
 pub use ntp_time::{NtpTime, Q32x32, Uq32x32};
 mod time_delta;
@@ -527,14 +509,7 @@ pub(crate) use clock::{
 mod peer;
 mod peer_configuration;
 mod peer_dependencies;
-mod socket_address;
-pub use socket_address::{
-    AddressFamily, AddressParseError, InterfaceAddress, IpAddress, IpAddressType, NativeSockAddr,
-    SocketAddress,
-};
-mod tls;
 pub use peer_dependencies::PeerConnectionDependencies;
-pub use tls::{TlsCertificate, TlsCertificateChain, TlsCertificateStats};
 mod production;
 mod sender_parameters;
 pub use sender_parameters::SenderParametersOperation;
@@ -717,13 +692,13 @@ pub use network::{
     ReceivedPacket, SimulatedNetwork, SimulatedUdpSocket,
 };
 pub use peer::{
-    BandwidthEstimationSettings, CandidatePairStats, ConnectionState, DataChannelMessageDirection,
-    DataChannelStats, IceCandidate, IceCandidateBytes, IceGatheringState, IceServer,
-    IceTransportPolicy, InboundRtpStats, OperationCompletion, OperationId, OutboundRtpStats,
-    PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    PeerConnectionFactoryBuilder, PeerDataChannelMessage, PeerDescriptions, PeerError,
-    PeerErrorBytes, PeerErrorKind, PeerEventObservation, PeerIceConnectionState, PeerStatsRecord,
-    PeerStatsSnapshot, SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
+    CandidatePairStats, ConnectionState, DataChannelMessageDirection, DataChannelStats,
+    IceCandidate, IceCandidateBytes, IceGatheringState, IceServer, IceTransportPolicy,
+    InboundRtpStats, OperationCompletion, OperationId, OutboundRtpStats, PeerConfiguration,
+    PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerConnectionFactoryBuilder,
+    PeerDataChannelMessage, PeerDescriptions, PeerError, PeerErrorBytes, PeerErrorKind,
+    PeerEventObservation, PeerIceConnectionState, PeerStatsRecord, PeerStatsSnapshot,
+    SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
 };
 pub use peer_configuration::{
     BundlePolicy, CandidateNetworkPolicy, ContinualGatheringPolicy, NativeTimeDelta, NetworkMask,
@@ -731,21 +706,20 @@ pub use peer_configuration::{
     TcpCandidatePolicy, TlsCertificatePolicy, TurnPortPrunePolicy, VpnPreference,
 };
 pub use production::{
-    ManagedRuntime, Session, SessionAudioObserverId, SessionAudioSourceViewId,
-    SessionAudioTrackProcessorId, SessionBuilder, SessionCameraDeviceInfoId,
-    SessionCameraOptionsId, SessionChannelId, SessionConfig, SessionDecodedImageCallbackId,
-    SessionDesktopMetadataId, SessionDesktopOptionsId, SessionDtlsTransportId, SessionDtmfError,
-    SessionDtmfSenderId, SessionEncodedImageCallbackId, SessionEncodedImageId,
-    SessionEncodedVideoBufferId, SessionEvent, SessionFecOverrideId, SessionFrameDecryptorId,
-    SessionFrameEncryptorId, SessionFrameTransformerId, SessionIceTransportId, SessionPeerId,
-    SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId, SessionRuntime,
-    SessionSctpTransportId, SessionSctpTransportInformation, SessionSenderId,
+    DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
+    SessionAudioSourceViewId, SessionAudioTrackProcessorId, SessionBuilder,
+    SessionCameraDeviceInfoId, SessionCameraOptionsId, SessionChannelId, SessionConfig,
+    SessionDecodedImageCallbackId, SessionDesktopMetadataId, SessionDesktopOptionsId,
+    SessionEncodedImageCallbackId, SessionEncodedImageId, SessionEncodedVideoBufferId,
+    SessionEvent, SessionFecOverrideId, SessionFrameDecryptorId, SessionFrameEncryptorId,
+    SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
+    SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId,
     SessionSenderParametersOperationId, SessionSframeDecrypterId, SessionSframeEncrypterId,
-    SessionSourceId, SessionTrackId, SessionTransceiverId, SessionTransportError,
-    SessionVideoBufferPreparationId, SessionVideoDecoderId, SessionVideoEncoderId,
-    SessionVideoEncoderSelectorId, SessionVideoObserverId, SessionVideoSinkId,
-    SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, SessionWritableEncodedBufferId,
-    SessionWritableI420BufferId, ThreadedRuntime,
+    SessionSourceId, SessionTrackId, SessionTransceiverId, SessionVideoBufferPreparationId,
+    SessionVideoDecoderId, SessionVideoEncoderId, SessionVideoEncoderSelectorId,
+    SessionVideoObserverId, SessionVideoSinkId, SessionVideoSourceEncodedSinkId,
+    SessionVideoSourceViewId, SessionWritableEncodedBufferId, SessionWritableI420BufferId,
+    ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{

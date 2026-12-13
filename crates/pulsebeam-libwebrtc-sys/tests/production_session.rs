@@ -1671,9 +1671,9 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
             max_retransmits: Some(0),
             ..DataChannelConfiguration::default()
         };
-        let association = session.peer_sctp_transport(alice).unwrap().unwrap();
-        let information = session.sctp_information(association).unwrap();
-        assert_eq!(information.state, SctpTransportState::Connected);
+        let information = session.sctp_status(alice).unwrap().unwrap();
+        let association = information.association;
+        assert!(information.connected);
         assert_eq!(information.max_channels, Some(8));
         let mut retired = HashSet::new();
         for lifetime in 0..3u8 {
@@ -1728,14 +1728,9 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
                     wait(&mut session);
                 }
             }
-            assert_eq!(
-                session.peer_sctp_transport(alice).unwrap(),
-                Some(association)
-            );
-            assert_eq!(
-                session.sctp_information(association).unwrap().state,
-                SctpTransportState::Connected
-            );
+            let current = session.sctp_status(alice).unwrap().unwrap();
+            assert_eq!(current.association, association);
+            assert!(current.connected);
             for channel in [payload_out, payload_in] {
                 assert_eq!(session.channel_error(channel).unwrap(), None);
                 assert!(session.try_channel_event(channel).unwrap().is_none());

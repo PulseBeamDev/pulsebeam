@@ -145,7 +145,6 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     drop(source);
     drop(factory);
     assert_eq!(sender.audio_track().unwrap().id(), "pcm");
-    assert!(sender.dtmf_sender().is_some());
     assert_eq!(peer.transceivers().unwrap().len(), 1);
 }
 
@@ -193,7 +192,6 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
     drop(source);
     drop(factory);
     assert_eq!(sender.track().unwrap().id(), "camera");
-    assert!(sender.dtmf_sender().is_none());
     assert!(
         peer.transceivers()
             .unwrap()

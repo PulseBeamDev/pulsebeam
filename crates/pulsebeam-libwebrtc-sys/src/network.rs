@@ -9,63 +9,6 @@ use std::{
 
 use crate::{ControlledPeerDriver, ManualClock, ffi};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(i32)]
-pub enum NetworkAdapterType {
-    #[default]
-    Unknown = 0,
-    Ethernet = 1,
-    Wifi = 2,
-    Cellular = 4,
-    Vpn = 8,
-    Loopback = 16,
-    Any = 32,
-    Cellular2G = 64,
-    Cellular3G = 128,
-    Cellular4G = 256,
-    Cellular5G = 512,
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(i32)]
-pub enum NetworkSlice {
-    #[default]
-    None = 0,
-    UnifiedCommunications = 1,
-}
-
-/// Full scoped native ECN marking domain, including unknown uint8 values.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum EcnMarking {
-    #[default]
-    NotEct,
-    Ect1,
-    Ect0,
-    CongestionExperienced,
-    Unknown(u8),
-}
-impl EcnMarking {
-    pub fn native_bits(self) -> u8 {
-        match self {
-            Self::NotEct => 0,
-            Self::Ect1 => 1,
-            Self::Ect0 => 2,
-            Self::CongestionExperienced => 3,
-            Self::Unknown(value) => value,
-        }
-    }
-}
-impl From<u8> for EcnMarking {
-    fn from(value: u8) -> Self {
-        match value {
-            0 => Self::NotEct,
-            1 => Self::Ect1,
-            2 => Self::Ect0,
-            3 => Self::CongestionExperienced,
-            value => Self::Unknown(value),
-        }
-    }
-}
-
 /// A validated, fully resolved IP socket address.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NetworkAddress {

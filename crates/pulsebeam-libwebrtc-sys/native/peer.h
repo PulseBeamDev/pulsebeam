@@ -271,7 +271,11 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection &peer,
                                          std::uint8_t sdp_type,
                                          rust::Slice<const std::uint8_t> sdp) noexcept;
 std::uint8_t peer_request_sender_stats(const NativePeerConnection&, const NativeRtpSender&, std::uint64_t) noexcept;
-bool peer_reconfigure_bandwidth_estimation(const NativePeerConnection&, bool allow_probe) noexcept;
+struct FfiDtlsStatus;
+struct FfiSctpStatus;
+FfiDtlsStatus peer_dtls_status(const NativePeerConnection&, rust::Slice<const std::uint8_t> mid) noexcept;
+FfiSctpStatus peer_sctp_status(const NativePeerConnection&) noexcept;
+FfiDtlsStatus peer_sctp_dtls_status(const NativePeerConnection&) noexcept;
 std::uint8_t peer_observe_channel_messages(const NativePeerConnection&, bool enabled) noexcept;
 FfiPeerEvent peer_take_event(const NativePeerConnection &peer) noexcept;
 FfiPeerEventObservation

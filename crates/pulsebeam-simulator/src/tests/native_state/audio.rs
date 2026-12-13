@@ -735,13 +735,10 @@ pub(super) async fn prove_whip_whep_opus(
 
 fn assert_opus_gcm(session: &mut Native, peer: SessionPeerId, mid: &str) -> anyhow::Result<()> {
     let transport = session
-        .peer_dtls_transport_by_mid(peer, mid.as_bytes())?
+        .dtls_status(peer, mid.as_bytes())?
         .context("installed Opus transport")?;
     anyhow::ensure!(
-        matches!(
-            session.dtls_information(transport)?.srtp_cipher_suite(),
-            Some(0x0007 | 0x0008)
-        ),
+        matches!(transport.srtp_cipher_suite, Some(0x0007 | 0x0008)),
         "Opus did not negotiate full-tag GCM"
     );
     Ok(())

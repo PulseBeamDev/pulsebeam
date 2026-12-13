@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include "api/dtmf_sender_interface.h"
 #include "api/crypto/frame_encryptor_interface.h"
 #include "pulsebeam-webrtc-sys/native/video_encoder_selector.h"
 #include "api/crypto/frame_decryptor_interface.h"
@@ -69,7 +68,6 @@
 #include "pulsebeam-webrtc-sys/native/execution.h"
 #include "pulsebeam-webrtc-sys/native/clock.h"
 #include "pulsebeam-webrtc-sys/native/peer.h"
-#include "pulsebeam-webrtc-sys/native/transport.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 #include "rtc_base/thread.h"
 
@@ -1683,44 +1681,6 @@ void rtp_receiver_observer_unregister(const NativeRtpReceiverObserver& value) no
 FfiRtpPacketEvent rtp_receiver_observer_take(const NativeRtpReceiverObserver& value) noexcept { return value.state()->queue.Take(); }
 std::uint64_t rtp_receiver_observer_take_dropped(const NativeRtpReceiverObserver& value) noexcept { return value.state()->queue.TakeDropped(); }
 
-struct NativeDtmfSender::State final : webrtc::DtmfSenderObserverInterface {
-  // GetDtmfSender returns the signaling-thread proxy. Every method below,
-  // including unregister during destruction, is marshaled by that proxy.
-  webrtc::scoped_refptr<webrtc::DtmfSenderInterface> sender;
-  std::shared_ptr<ReadinessSignal> readiness;
-  bool registered = false;
-  std::mutex mutex;
-  std::size_t capacity = 0;
-  std::deque<FfiDtmfToneChange> events;
-  std::uint64_t dropped = 0;
-
-  ~State() override = default;
-
-  void OnToneChange(const std::string& tone, const std::string& buffer) override {
-    Push(tone, true, buffer);
-  }
-  void OnToneChange(const std::string& tone) override {
-    Push(tone, false, {});
-  }
-  void Push(const std::string& tone, bool has_buffer, const std::string& buffer) {
-    // Declare before the lock so the native callback wakes only after unlocking.
-    struct Notify { std::shared_ptr<ReadinessSignal> signal;
-      ~Notify() { SignalReadiness(signal); } } notify{readiness};
-    std::lock_guard<std::mutex> lock(mutex);
-    if (!capacity) return;
-    if (events.size() == capacity) {
-      events.pop_front();
-      if (dropped != std::numeric_limits<std::uint64_t>::max()) ++dropped;
-    }
-    FfiDtmfToneChange event;
-    event.present = true;
-    event.tone = rust::String(tone);
-    event.has_remaining_tones = has_buffer;
-    event.remaining_tones = rust::String(buffer);
-    events.push_back(std::move(event));
-  }
-};
-
 struct NativeRtpReceiver::State {
   webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
@@ -1796,18 +1756,6 @@ NativeRtpSender::state() const noexcept {
   return state_;
 }
 
-NativeDtmfSender::NativeDtmfSender(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeDtmfSender::~NativeDtmfSender() {
-  // Retire registration via the signaling proxy before the observer object's
-  // destructor begins, including any vtable teardown concurrent with callbacks.
-  if (state_->registered) {
-    state_->sender->UnregisterObserver();
-    state_->registered = false;
-  }
-}
-const std::unique_ptr<NativeDtmfSender::State>&
-NativeDtmfSender::state() const noexcept { return state_; }
 
 NativeRtpReceiver::NativeRtpReceiver(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
@@ -3409,94 +3357,6 @@ bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpR
 }
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept {
   return first.state()->transceiver.get() == second.state()->transceiver.get();
-}
-std::size_t dtmf_sender_identity(const NativeDtmfSender& sender) noexcept {
-  return reinterpret_cast<std::uintptr_t>(sender.state()->sender.get());
-}
-std::unique_ptr<NativeDtmfSender> rtp_sender_dtmf(const NativeRtpSender& sender,
-                                                const NativePeerConnection& peer) noexcept {
-  auto native = sender.state()->sender->GetDtmfSender();
-  if (!native) return nullptr;
-  auto state = std::make_unique<NativeDtmfSender::State>();
-  state->readiness = peer.readiness();
-  state->sender = std::move(native);
-  return std::make_unique<NativeDtmfSender>(std::move(state));
-}
-bool dtmf_sender_can_insert(const NativeDtmfSender& sender) noexcept {
-  return sender.state()->sender->CanInsertDtmf();
-}
-std::uint8_t dtmf_sender_insert(const NativeDtmfSender& sender, rust::Str tones,
-    std::int32_t duration, std::int32_t gap, bool has_comma_delay,
-    std::int32_t comma_delay) noexcept {
-  const std::string input(tones);
-  const int comma = has_comma_delay ? comma_delay :
-      webrtc::DtmfSenderInterface::kDtmfDefaultCommaDelayMs;
-  // Pinned native checks accept duration 40..6000 and gaps >=30, despite the
-  // interface comments' stricter values. Invalid native inputs are delegated
-  // unchanged and return false. Only a normal tone consumes duration + gap;
-  // empty/unrecognized/comma-only input must not receive an unused upper cap.
-  // Accepted parameters and tones are immutable between guarded InsertDtmf
-  // calls, retaining this proof for the asynchronously consumed signed sum.
-  if (duration >= 40 && duration <= 6000 && gap >= 30 && comma >= 30 &&
-      input.find_first_of("0123456789ABCDabcd#*") != std::string::npos &&
-      gap > std::numeric_limits<int>::max() - duration) return 2;
-  const bool accepted = has_comma_delay
-      ? sender.state()->sender->InsertDtmf(input, duration, gap, comma_delay)
-      : sender.state()->sender->InsertDtmf(input, duration, gap);
-  return accepted ? 1 : 0;
-}
-rust::String dtmf_sender_tones(const NativeDtmfSender& sender) noexcept {
-  return rust::String(sender.state()->sender->tones());
-}
-std::int32_t dtmf_sender_duration(const NativeDtmfSender& sender) noexcept {
-  return sender.state()->sender->duration();
-}
-std::int32_t dtmf_sender_inter_tone_gap(const NativeDtmfSender& sender) noexcept {
-  return sender.state()->sender->inter_tone_gap();
-}
-std::int32_t dtmf_sender_comma_delay(const NativeDtmfSender& sender) noexcept {
-  return sender.state()->sender->comma_delay();
-}
-bool dtmf_sender_register_observer(const NativeDtmfSender& sender, std::size_t capacity) noexcept {
-  auto& state = *sender.state();
-  if (!capacity || state.registered) return false;
-  {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.capacity = capacity;
-    state.events.clear();
-    state.dropped = 0;
-  }
-  state.sender->RegisterObserver(&state);
-  state.registered = true;
-  return true;
-}
-void dtmf_sender_unregister_observer(const NativeDtmfSender& sender) noexcept {
-  auto& state = *sender.state();
-  if (!state.registered) return;
-  state.sender->UnregisterObserver();
-  state.registered = false;
-}
-FfiDtmfToneChange dtmf_sender_take_tone_change(const NativeDtmfSender& sender) noexcept {
-  auto& state = *sender.state();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  if (state.events.empty()) return {};
-  auto event = std::move(state.events.front());
-  state.events.pop_front();
-  return event;
-}
-std::uint64_t dtmf_sender_take_dropped(const NativeDtmfSender& sender) noexcept {
-  auto& state = *sender.state();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  return std::exchange(state.dropped, 0);
-}
-
-std::unique_ptr<NativeDtlsTransport> rtp_sender_dtls(
-    const NativeRtpSender& sender, const NativePeerConnection& peer) noexcept {
-  return wrap_dtls_transport(sender.state()->sender->dtls_transport(), peer.network_thread(), peer.readiness());
-}
-std::unique_ptr<NativeDtlsTransport> rtp_receiver_dtls(
-    const NativeRtpReceiver& receiver, const NativePeerConnection& peer) noexcept {
-  return wrap_dtls_transport(receiver.state()->receiver->dtls_transport(), peer.network_thread(), peer.readiness());
 }
 bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept {
   // UNSUPPORTED/ANY are real enum alternatives but the pinned converter's

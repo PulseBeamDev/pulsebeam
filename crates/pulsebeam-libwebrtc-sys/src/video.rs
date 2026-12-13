@@ -1964,13 +1964,6 @@ impl RtpSender {
             self.peer.clone(),
         )
     }
-    pub fn dtls_transport(&self) -> Option<crate::DtlsTransport> {
-        crate::DtlsTransport::from_native(
-            ffi::rtp_sender_dtls(self.native(), self.peer.native()),
-            self.peer.clone(),
-        )
-    }
-
     /// Complete native initial encoding values, copied through the signaling
     /// proxy. Their SDK fields/optionality and comparison are not a partial DTO.
     pub fn init_send_encodings(&self) -> Vec<crate::RtpEncodingParameters> {
@@ -1998,13 +1991,6 @@ impl RtpSender {
             ffi::rtp_sender_observer(self.native()),
             self.peer.clone(),
         )
-    }
-
-    /// Native DTMF access for audio RTP senders. Video senders return `None`.
-    /// Repeated getters share one owning handle and one observer registration.
-    pub fn dtmf_sender(&self) -> Option<crate::DtmfSender> {
-        let native = ffi::rtp_sender_dtmf(self.native(), self.peer.native());
-        (!native.is_null()).then(|| crate::DtmfSender::from_native(native, self.peer.clone()))
     }
 
     pub(crate) fn resource_key(&self) -> usize {
@@ -2594,13 +2580,6 @@ impl RtpReceiver {
     pub fn packet_observer(&self) -> crate::RtpReceiverObserver {
         crate::RtpReceiverObserver::from_native(
             ffi::rtp_receiver_observer(self.native()),
-            self.peer.clone(),
-        )
-    }
-
-    pub fn dtls_transport(&self) -> Option<crate::DtlsTransport> {
-        crate::DtlsTransport::from_native(
-            ffi::rtp_receiver_dtls(self.native(), self.peer.native()),
             self.peer.clone(),
         )
     }

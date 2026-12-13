@@ -1,13 +1,8 @@
-use std::{
-    net::Ipv4Addr,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{net::Ipv4Addr, thread, time::Duration};
 
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
 
-use native_test_support::poll_native_until;
 use pulsebeam_webrtc_sys::{
     AudioFrameError, AudioPcmFrame, Environment, ManualClock, OperationId, PeerConfiguration,
     PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind,
@@ -190,41 +185,6 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
     parameters.set_encodings(&[]);
     assert_eq!(snapshot_encodings.len(), 1);
     assert_eq!(next.encodings().len(), 1);
-    assert!(sender.dtls_transport().is_none());
-    assert!(peer.sctp_transport().is_none());
-    let dtmf = transceiver
-        .sender()
-        .dtmf_sender()
-        .expect("audio native DTMF proxy");
-    let same_dtmf = transceiver.sender().dtmf_sender().unwrap();
-    assert!(dtmf.same_resource(&same_dtmf));
-    assert_eq!(dtmf.tones(), "");
-    assert_eq!(dtmf.duration_ms(), 100);
-    assert_eq!(dtmf.inter_tone_gap_ms(), 50);
-    assert_eq!(dtmf.comma_delay_ms(), 2000);
-    assert!(!dtmf.can_insert_tones());
-    let capacity = std::num::NonZeroUsize::new(4).unwrap();
-    assert!(dtmf.register_observer(capacity));
-    assert!(!same_dtmf.register_observer(capacity));
-    assert!(same_dtmf.take_tone_change().is_none());
-    assert_eq!(same_dtmf.take_dropped_tone_changes(), 0);
-    assert_eq!(dtmf.insert_tones("1", 39, i32::MAX), Ok(false));
-    assert_eq!(dtmf.insert_tones("1", 40, i32::MAX - 40), Ok(false));
-    assert_eq!(
-        dtmf.insert_tones("1", 40, i32::MAX - 39),
-        Err(pulsebeam_webrtc_sys::DtmfInsertError::DelayOverflow)
-    );
-    // No non-comma tone consumes duration + gap in these inputs.
-    assert_eq!(dtmf.insert_tones("x,", 40, i32::MAX), Ok(false));
-    assert_eq!(
-        dtmf.insert_tones_with_comma_delay("1", 40, i32::MAX, 29),
-        Ok(false)
-    );
-    same_dtmf.unregister_observer();
-    assert!(dtmf.register_observer(capacity));
-    dtmf.unregister_observer();
-    drop(dtmf);
-    drop(same_dtmf);
     source.push_frame(&frame).unwrap();
     source.close().unwrap();
     assert_eq!(source.push_frame(&frame), Err(AudioFrameError::Released));
@@ -451,80 +411,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
         received.samples.len(),
         received.samples_per_channel as usize
     );
-    let dtls = sender.dtls_transport().unwrap();
-    let alias = alice.audio_transceivers().unwrap()[0]
-        .sender()
-        .dtls_transport()
-        .unwrap();
-    assert!(dtls.same_resource(&alias));
-    assert_eq!(
-        dtls.information().state(),
-        pulsebeam_webrtc_sys::DtlsTransportState::Connected
-    );
-    assert_eq!(
-        receivers[0].dtls_transport().unwrap().information().state(),
-        pulsebeam_webrtc_sys::DtlsTransportState::Connected
-    );
-    let dtmf = alice.audio_transceivers().unwrap()[0]
-        .sender()
-        .dtmf_sender()
-        .unwrap();
-    assert!(dtmf.can_insert_tones());
-    assert!(dtmf.register_observer(std::num::NonZeroUsize::new(16).unwrap()));
-    assert_eq!(
-        dtmf.insert_tones_with_comma_delay("a,x#", 40, 30, 30),
-        Ok(true)
-    );
-    assert_eq!(dtmf.duration_ms(), 40);
-    assert_eq!(dtmf.inter_tone_gap_ms(), 30);
-    assert_eq!(dtmf.comma_delay_ms(), 30);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut tones = Vec::new();
-    let _ = poll_native_until(deadline, || {
-        while let Some(event) = dtmf.take_tone_change() {
-            tones.push((event.tone, event.remaining_tones));
-        }
-        while let Some(packet) = network.next_packet() {
-            network.deliver(packet.id).unwrap();
-        }
-        (tones.len() >= 8).then_some(())
-    });
-    assert_eq!(
-        tones,
-        vec![
-            ("a".into(), Some(",x#".into())),
-            ("a".into(), None),
-            (",".into(), Some("x#".into())),
-            (",".into(), None),
-            ("#".into(), Some("".into())),
-            ("#".into(), None),
-            ("".into(), Some("".into())),
-            ("".into(), None),
-        ]
-    );
-    assert_eq!(dtmf.tones(), "");
-    assert_eq!(dtmf.take_dropped_tone_changes(), 0);
-    dtmf.unregister_observer();
-    assert!(dtmf.register_observer(std::num::NonZeroUsize::new(1).unwrap()));
-    assert_eq!(dtmf.insert_tones("", 40, 30), Ok(true));
-    assert_eq!(dtmf.comma_delay_ms(), 2000);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let dropped = poll_native_until(deadline, || {
-        let dropped = dtmf.take_dropped_tone_changes();
-        (dropped != 0).then_some(dropped)
-    })
-    .unwrap_or_default();
-    assert_eq!(dropped, 1);
-    assert_eq!(
-        dtmf.take_tone_change().unwrap(),
-        pulsebeam_webrtc_sys::DtmfToneChange {
-            tone: "".into(),
-            remaining_tones: None,
-        }
-    );
-    assert_eq!(dtmf.take_dropped_tone_changes(), 0);
-    dtmf.unregister_observer();
-    drop(dtmf);
     sink.close().unwrap();
     sink.close().unwrap();
     assert!(sink.try_next_frame().is_none());

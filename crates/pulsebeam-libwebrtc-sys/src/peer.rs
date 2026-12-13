@@ -375,14 +375,6 @@ pub struct DataChannelStats {
     pub bytes_received: Option<u64>,
 }
 
-/// Native application-configurable bandwidth estimation settings. Enabling
-/// probes permits padding on a sending RTX-capable transceiver before media;
-/// it does not allocate a sender or guarantee that a probe will be emitted.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct BandwidthEstimationSettings {
-    pub allow_probe_without_media: bool,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataChannelMessageDirection {
     Send,
@@ -422,7 +414,6 @@ pub enum PeerConnectionEvent {
         usage_pattern: i32,
     },
     DataChannelMessage(PeerDataChannelMessage),
-    IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
     IceCandidate(IceCandidate),
@@ -1530,9 +1521,6 @@ impl PeerConnectionFactory {
                 audio_sender_tracks: RefCell::new(HashMap::new()),
                 sender_observers: RefCell::new(HashMap::new()),
                 receiver_observers: RefCell::new(HashMap::new()),
-                dtmf_senders: RefCell::new(HashMap::new()),
-                dtls_transports: RefCell::new(HashMap::new()),
-                sctp_transports: RefCell::new(HashMap::new()),
             });
             if let Some(driver) = &self.0._controlled_driver {
                 driver.register_peer(&inner);
@@ -2127,9 +2115,6 @@ pub(crate) struct PeerInner {
         RefCell<HashMap<usize, std::rc::Weak<crate::rtp_observers::SenderObserverInner>>>,
     pub(crate) receiver_observers:
         RefCell<HashMap<usize, std::rc::Weak<crate::rtp_observers::ReceiverObserverInner>>>,
-    pub(crate) dtmf_senders: RefCell<HashMap<usize, std::rc::Weak<crate::dtmf::DtmfInner>>>,
-    pub(crate) dtls_transports: RefCell<HashMap<usize, std::rc::Weak<crate::transport::DtlsInner>>>,
-    pub(crate) sctp_transports: RefCell<HashMap<usize, std::rc::Weak<crate::transport::SctpInner>>>,
 }
 
 impl Drop for PeerInner {
@@ -2145,24 +2130,6 @@ impl Drop for PeerInner {
 }
 
 impl PeerConnection {
-    /// Invoke native reconfiguration. The SDK posts application to its worker
-    /// role and may restart estimation. Success is not proof of emitted probes.
-    pub fn reconfigure_bandwidth_estimation(
-        &self,
-        settings: BandwidthEstimationSettings,
-    ) -> Result<(), PeerError> {
-        if ffi::peer_reconfigure_bandwidth_estimation(
-            self.native(),
-            settings.allow_probe_without_media,
-        ) {
-            Ok(())
-        } else {
-            Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer connection is closed".into(),
-            })
-        }
-    }
     /// Install/replace the owning SDK peer-wide message observer. This does
     /// not replace channel observers or provide message-consumption credit.
     /// Disable fences network replacement from ordinary callers. Caller-owned
@@ -2182,21 +2149,6 @@ impl PeerConnection {
             _ => unreachable!("native channel observer admission"),
         }
     }
-    /// Native MID lookup. No transport is guessed from a sender or SDP parse.
-    pub fn dtls_transport_by_mid(&self, mid: &[u8]) -> Option<crate::DtlsTransport> {
-        crate::DtlsTransport::from_native(
-            ffi::peer_dtls_transport_by_mid(self.native(), mid),
-            self.inner.clone(),
-        )
-    }
-
-    pub fn sctp_transport(&self) -> Option<crate::SctpTransport> {
-        crate::SctpTransport::from_native(
-            ffi::peer_sctp_transport(self.inner.native()),
-            self.inner.clone(),
-        )
-    }
-
     /// Owned effective native configuration, including retained certificates.
     pub fn configuration(&self) -> crate::RtcConfiguration {
         let native = ffi::peer_get_configuration(self.inner.native());
@@ -3174,9 +3126,6 @@ fn stats_record_from_ffi(record: ffi::FfiStatsRecord) -> PeerStatsRecord {
 
 fn event_from_ffi(event: ffi::FfiPeerEvent, peer: &Rc<PeerInner>) -> Option<PeerConnectionEvent> {
     match event.kind {
-        17 => Some(PeerConnectionEvent::IceSelectedCandidatePairChanged(
-            crate::IceCandidatePairChange::from_native(event.pair_change),
-        )),
         0 => None,
         12 => Some(PeerConnectionEvent::Stats(PeerStatsSnapshot {
             report: event.stats_report,

@@ -1141,13 +1141,6 @@ pub(super) mod ffi {
         event_type: u8,
         media_type: i32,
     }
-    struct FfiDtmfToneChange {
-        present: bool,
-        tone: String,
-        has_remaining_tones: bool,
-        remaining_tones: String,
-    }
-
     struct FfiSenderEncoding {
         rid: String,
         active: bool,
@@ -1434,12 +1427,6 @@ pub(super) mod ffi {
         key_exchange_groups: Vec<u16>,
     }
 
-    struct FfiTlsCertificateStats {
-        fingerprint: String,
-        fingerprint_algorithm: String,
-        base64_certificate: String,
-    }
-
     struct FfiCertificateKeyParams {
         kind: u8,
         modulus_bits: u32,
@@ -1452,25 +1439,21 @@ pub(super) mod ffi {
         certificate: String,
     }
 
-    struct FfiDtlsInformation {
-        state: i32,
-        has_role: bool,
-        role: i32,
-        has_tls_version: bool,
-        tls_version: i32,
-        has_ssl_cipher_suite: bool,
-        ssl_cipher_suite: i32,
-        has_srtp_cipher_suite: bool,
-        srtp_cipher_suite: i32,
-        has_ssl_group_id: bool,
-        ssl_group_id: i32,
-        has_remote_certificates: bool,
+    struct FfiDtlsStatus {
+        present: bool,
+        connected: bool,
+        has_remote_certificate: bool,
+        has_version: bool,
+        version: i32,
+        has_cipher: bool,
+        cipher: i32,
+        has_srtp: bool,
+        srtp: i32,
     }
-    struct FfiSctpInformation {
-        state: i32,
-        has_dtls_transport: bool,
-        has_max_message_size: bool,
-        max_message_size: f64,
+    struct FfiSctpStatus {
+        generation: u64,
+        exhausted: bool,
+        connected: bool,
         has_max_channels: bool,
         max_channels: i32,
     }
@@ -1481,210 +1464,6 @@ pub(super) mod ffi {
         has_sctp_cause_code: bool,
         sctp_cause_code: u16,
     }
-    struct FfiIcePacketEvent {
-        kind: u8,
-        flag: bool,
-        state: i32,
-        payload: Vec<u8>,
-        source: UniquePtr<NativeSocketAddress>,
-        has_arrival_time: bool,
-        arrival_time: i64,
-        ecn: i32,
-        decryption: i32,
-        packet_id: i64,
-        send_time_ms: i64,
-        info: FfiIcePacketInfo,
-        route: FfiIceRoute,
-    }
-
-    struct FfiIceRouteEndpoint {
-        adapter_type: i32,
-        adapter_id: u16,
-        network_id: u16,
-        uses_turn: bool,
-    }
-    struct FfiIceRoute {
-        present: bool,
-        connected: bool,
-        local: FfiIceRouteEndpoint,
-        remote: FfiIceRouteEndpoint,
-        last_sent_packet_id: i32,
-        packet_overhead: i32,
-    }
-    struct FfiIcePacketInfo {
-        included_in_feedback: bool,
-        included_in_allocation: bool,
-        is_media: bool,
-        packet_type: i32,
-        protocol: i32,
-        has_network_id: bool,
-        network_id: u16,
-        packet_size_bytes: usize,
-        turn_overhead_bytes: usize,
-        ip_overhead_bytes: usize,
-    }
-    struct FfiIcePacketOptions {
-        dscp: i32,
-        ect_1: bool,
-        packet_id: i64,
-        rtp_sendtime_extension_id: i32,
-        srtp_auth_key: Vec<u8>,
-        srtp_auth_tag_len: i32,
-        srtp_packet_index: i64,
-        info: FfiIcePacketInfo,
-        batchable: bool,
-        last_packet_in_batch: bool,
-    }
-    struct FfiIcePacketState {
-        available: bool,
-        name: Vec<u8>,
-        writable: bool,
-        receiving: bool,
-        error: i32,
-    }
-    struct FfiIceSocketResult {
-        available: bool,
-        result: i32,
-        error: i32,
-    }
-    struct FfiIceOption {
-        available: bool,
-        success: bool,
-        value: i32,
-    }
-    struct FfiIceRouteResult {
-        available: bool,
-        route: FfiIceRoute,
-    }
-
-    struct FfiTransportCandidate {
-        id: Vec<u8>,
-        protocol: Vec<u8>,
-        relay_protocol: Vec<u8>,
-        username: Vec<u8>,
-        password: Vec<u8>,
-        network_name: Vec<u8>,
-        foundation: Vec<u8>,
-        tcptype: Vec<u8>,
-        url: Vec<u8>,
-        component: i32,
-        priority: u32,
-        candidate_type: i32,
-        network_type: i32,
-        underlying_type_for_vpn: i32,
-        generation: u32,
-        network_id: u16,
-        network_cost: u16,
-        network_slice: i32,
-        address: UniquePtr<NativeSocketAddress>,
-        related_address: UniquePtr<NativeSocketAddress>,
-    }
-    struct FfiTransportCandidateParse {
-        candidate: UniquePtr<NativeTransportCandidate>,
-        error: UniquePtr<NativeRtcError>,
-    }
-    struct FfiIceCandidateStats {
-        candidate: UniquePtr<NativeTransportCandidate>,
-        has_stun_stats: bool,
-        stun_binding_requests_sent: i32,
-        stun_binding_responses_received: i32,
-        stun_binding_rtt_ms_total: f64,
-        stun_binding_rtt_ms_squared_total: f64,
-    }
-    struct FfiIceConnectionInfo {
-        best_connection: bool,
-        writable: bool,
-        receiving: bool,
-        timeout: bool,
-        rtt: usize,
-        sent_discarded_bytes: usize,
-        sent_total_bytes: usize,
-        sent_bytes_second: usize,
-        sent_discarded_packets: usize,
-        sent_total_packets: usize,
-        sent_ping_requests_total: usize,
-        sent_ping_requests_before_first_response: usize,
-        sent_ping_responses: usize,
-        recv_total_bytes: usize,
-        recv_bytes_second: usize,
-        packets_received: usize,
-        recv_ping_requests: usize,
-        recv_ping_responses: usize,
-        local_candidate: UniquePtr<NativeTransportCandidate>,
-        remote_candidate: UniquePtr<NativeTransportCandidate>,
-        state: i32,
-        priority: u64,
-        nominated: bool,
-        total_round_trip_time_ms: u64,
-        has_current_round_trip_time_ms: bool,
-        current_round_trip_time_ms: u32,
-        has_last_data_received: bool,
-        last_data_received: i64,
-        has_last_data_sent: bool,
-        last_data_sent: i64,
-    }
-    struct FfiIceStats {
-        available: bool,
-        success: bool,
-        candidate_stats: Vec<FfiIceCandidateStats>,
-        connection_infos: Vec<FfiIceConnectionInfo>,
-        selected_candidate_pair_changes: u32,
-        bytes_sent: u64,
-        bytes_received: u64,
-        packets_sent: u64,
-        packets_received: u64,
-        ice_role: i32,
-        ice_local_username_fragment: Vec<u8>,
-        ice_state: i32,
-    }
-    struct FfiIcePair {
-        available: bool,
-        local: UniquePtr<NativeTransportCandidate>,
-        remote: UniquePtr<NativeTransportCandidate>,
-    }
-
-    struct FfiIceConfig {
-        has_receiving_timeout: bool,
-        receiving_timeout: i64,
-        has_backup_connection_ping_interval: bool,
-        backup_connection_ping_interval: i64,
-        has_stable_writable_connection_ping_interval: bool,
-        stable_writable_connection_ping_interval: i64,
-        has_regather_on_failed_networks_interval: bool,
-        regather_on_failed_networks_interval: i64,
-        has_receiving_switching_delay: bool,
-        receiving_switching_delay: i64,
-        has_ice_check_interval_strong_connectivity: bool,
-        ice_check_interval_strong_connectivity: i64,
-        has_ice_check_interval_weak_connectivity: bool,
-        ice_check_interval_weak_connectivity: i64,
-        has_ice_check_min_interval: bool,
-        ice_check_min_interval: i64,
-        has_ice_unwritable_timeout: bool,
-        ice_unwritable_timeout: i64,
-        has_ice_inactive_timeout: bool,
-        ice_inactive_timeout: i64,
-        has_stun_keepalive_interval: bool,
-        stun_keepalive_interval: i64,
-        prioritize_most_likely_candidate_pairs: bool,
-        presume_writable_when_fully_relayed: bool,
-        surface_ice_candidates_on_ice_transport_type_changed: bool,
-        dtls_handshake_in_stun: bool,
-        continual_gathering_policy: u8,
-        default_nomination_mode: u8,
-        vpn_preference: u8,
-        has_network_preference: bool,
-        network_preference: i32,
-        has_ice_unwritable_min_checks: bool,
-        ice_unwritable_min_checks: i32,
-    }
-
-    struct FfiIceInternalValue {
-        available: bool,
-        present: bool,
-        value: i32,
-    }
-
     struct FfiCertificateData {
         pem: String,
         der: Vec<u8>,
@@ -1826,15 +1605,6 @@ pub(super) mod ffi {
         pending_operations: u32,
     }
 
-    struct FfiIcePairChange {
-        transport_name: Vec<u8>,
-        local: UniquePtr<NativeTransportCandidate>,
-        remote: UniquePtr<NativeTransportCandidate>,
-        last_data_received_ms: i64,
-        reason: Vec<u8>,
-        estimated_disconnected_time_ms: i64,
-        retained_bytes: usize,
-    }
     struct FfiPeerChannelMessage {
         unix_timestamp_ms: i64,
         datachannel_id: i32,
@@ -1845,7 +1615,6 @@ pub(super) mod ffi {
     }
     struct FfiPeerEvent {
         channel_message: FfiPeerChannelMessage,
-        pair_change: FfiIcePairChange,
         ice_state: i32,
         stats_report: UniquePtr<NativeRtcStatsReport>,
         stats_timestamp_us: i64,
@@ -3996,75 +3765,6 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             source: Box<RustFecControllerFactory>,
         ) -> u32;
-        include!("pulsebeam-webrtc-sys/native/socket_address.h");
-        type NativeSocketAddress;
-        fn address_family(kind: u8) -> i32;
-        fn ip_address_parse(text: &[u8]) -> Vec<u8>;
-        fn ip_address_special(family: i32, loopback: bool) -> Vec<u8>;
-        fn ip_address_transform(ip: &[u8], operation: u8, length: i32) -> Vec<u8>;
-        fn ip_address_text(ip: &[u8], kind: u8, flags: i32) -> Vec<u8>;
-        fn ip_address_info(ip: &[u8], kind: u8) -> i64;
-        fn ip_address_hash(ip: &[u8]) -> u64;
-        fn ip_address_predicates(ip: &[u8]) -> u32;
-        fn ip_address_compare(a: &[u8], b: &[u8]) -> i8;
-        fn socket_address_new(ip: &[u8], port: u16) -> UniquePtr<NativeSocketAddress>;
-        fn socket_address_host(host: &[u8], port: u16) -> UniquePtr<NativeSocketAddress>;
-        fn socket_address_empty(family: i32) -> UniquePtr<NativeSocketAddress>;
-        fn socket_address_clone(address: &NativeSocketAddress) -> UniquePtr<NativeSocketAddress>;
-        fn socket_address_clear(address: Pin<&mut NativeSocketAddress>);
-        fn socket_address_set_ip(address: Pin<&mut NativeSocketAddress>, ip: &[u8], resolved: bool);
-        fn socket_address_set_host(address: Pin<&mut NativeSocketAddress>, host: &[u8]);
-        fn socket_address_set_port(address: Pin<&mut NativeSocketAddress>, port: u16);
-        fn socket_address_set_scope(address: Pin<&mut NativeSocketAddress>, scope: i32);
-        fn socket_address_parse(address: Pin<&mut NativeSocketAddress>, text: &[u8]) -> u8;
-        fn socket_address_bytes(address: &NativeSocketAddress, kind: u8) -> Vec<u8>;
-        fn socket_address_info(address: &NativeSocketAddress, kind: u8) -> i64;
-        fn socket_address_predicates(address: &NativeSocketAddress) -> u32;
-        fn socket_address_hash(address: &NativeSocketAddress) -> u64;
-        fn socket_address_compare(a: &NativeSocketAddress, b: &NativeSocketAddress) -> i8;
-        fn socket_address_equal_ip(a: &NativeSocketAddress, b: &NativeSocketAddress) -> bool;
-        fn socket_address_equal_port(a: &NativeSocketAddress, b: &NativeSocketAddress) -> bool;
-        fn socket_address_native_size(kind: u8) -> usize;
-        fn socket_address_storage(address: &NativeSocketAddress, kind: u8) -> Vec<u8>;
-        fn socket_address_storage_written(address: &NativeSocketAddress, kind: u8) -> usize;
-        fn socket_address_from_storage(bytes: &[u8], ipv4: bool) -> UniquePtr<NativeSocketAddress>;
-        fn ip_address_from_storage(bytes: &[u8]) -> Vec<u8>;
-        include!("pulsebeam-webrtc-sys/native/tls.h");
-        type NativeTlsCertificate;
-        type NativeTlsCertificateChain;
-        fn tls_certificate_from_pem(pem: &str) -> UniquePtr<NativeTlsCertificate>;
-        fn tls_certificate_clone(
-            certificate: &NativeTlsCertificate,
-        ) -> UniquePtr<NativeTlsCertificate>;
-        fn tls_certificate_pem(certificate: &NativeTlsCertificate) -> String;
-        fn tls_certificate_der(certificate: &NativeTlsCertificate) -> Vec<u8>;
-        fn tls_certificate_signature_digest(
-            certificate: &NativeTlsCertificate,
-            valid: &mut bool,
-        ) -> String;
-        fn tls_certificate_digest(
-            certificate: &NativeTlsCertificate,
-            algorithm: &str,
-            capacity: usize,
-            valid: &mut bool,
-        ) -> Vec<u8>;
-        fn tls_certificate_expiration(certificate: &NativeTlsCertificate) -> i64;
-        fn tls_certificate_stats(certificate: &NativeTlsCertificate)
-        -> Vec<FfiTlsCertificateStats>;
-        fn tls_chain_new() -> UniquePtr<NativeTlsCertificateChain>;
-        fn tls_chain_append(
-            chain: Pin<&mut NativeTlsCertificateChain>,
-            certificate: UniquePtr<NativeTlsCertificate>,
-        );
-        fn tls_chain_clone(
-            chain: &NativeTlsCertificateChain,
-        ) -> UniquePtr<NativeTlsCertificateChain>;
-        fn tls_chain_size(chain: &NativeTlsCertificateChain) -> usize;
-        fn tls_chain_get(
-            chain: &NativeTlsCertificateChain,
-            index: usize,
-        ) -> UniquePtr<NativeTlsCertificate>;
-        fn tls_chain_stats(chain: &NativeTlsCertificateChain) -> Vec<FfiTlsCertificateStats>;
         include!("pulsebeam-webrtc-sys/native/data_channel.h");
         include!("pulsebeam-webrtc-sys/native/video.h");
         include!("pulsebeam-webrtc-sys/native/audio.h");
@@ -4752,10 +4452,9 @@ pub(super) mod ffi {
         type NativeScreenCapture;
         type NativeCamera;
         type NativeVideoSource;
-        fn peer_reconfigure_bandwidth_estimation(
-            peer: &NativePeerConnection,
-            allow_probe: bool,
-        ) -> bool;
+        fn peer_dtls_status(peer: &NativePeerConnection, mid: &[u8]) -> FfiDtlsStatus;
+        fn peer_sctp_status(peer: &NativePeerConnection) -> FfiSctpStatus;
+        fn peer_sctp_dtls_status(peer: &NativePeerConnection) -> FfiDtlsStatus;
         fn peer_observe_channel_messages(peer: &NativePeerConnection, enabled: bool) -> u8;
         fn rtp_receiver_track_id(receiver: &NativeRtpReceiver, id: &mut Vec<u8>) -> bool;
         fn rtp_sender_set_track_enabled(sender: &NativeRtpSender, enabled: &mut bool) -> bool;
@@ -6130,195 +5829,6 @@ pub(super) mod ffi {
         fn rtc_error_append_f32(error: Pin<&mut NativeRtcError>, value: f32);
         fn rtc_error_append_f64(error: Pin<&mut NativeRtcError>, value: f64);
 
-        include!("pulsebeam-webrtc-sys/native/transport.h");
-        type NativeDtlsTransport;
-        type NativeSctpTransport;
-        fn ice_transport_register_packet_observer(
-            transport: &NativeIceTransport,
-            capacity: usize,
-        ) -> u8;
-        fn ice_transport_unregister_packet_observer(transport: &NativeIceTransport) -> bool;
-        fn ice_transport_packet_event(transport: &NativeIceTransport) -> FfiIcePacketEvent;
-        fn ice_transport_packet_dropped(transport: &NativeIceTransport) -> u64;
-        fn ice_packet_options_default() -> FfiIcePacketOptions;
-        fn ice_transport_packet_state(transport: &NativeIceTransport) -> FfiIcePacketState;
-        fn ice_transport_send_packet(
-            transport: &NativeIceTransport,
-            data: &[u8],
-            options: &FfiIcePacketOptions,
-            flags: i32,
-        ) -> FfiIceSocketResult;
-        fn ice_transport_set_option(
-            transport: &NativeIceTransport,
-            option: u8,
-            value: i32,
-        ) -> FfiIceSocketResult;
-        fn ice_transport_get_option(transport: &NativeIceTransport, option: u8) -> FfiIceOption;
-        fn ice_transport_route(transport: &NativeIceTransport) -> FfiIceRouteResult;
-        type NativeTransportCandidate;
-        fn transport_candidate_default() -> UniquePtr<NativeTransportCandidate>;
-        fn transport_candidate_clone(
-            candidate: &NativeTransportCandidate,
-        ) -> UniquePtr<NativeTransportCandidate>;
-        fn transport_candidate_fields(
-            candidate: &NativeTransportCandidate,
-        ) -> FfiTransportCandidate;
-        fn transport_candidate_parse(bytes: &[u8]) -> FfiTransportCandidateParse;
-        fn transport_candidate_verify(
-            candidate: &NativeTransportCandidate,
-        ) -> UniquePtr<NativeRtcError>;
-        fn transport_candidate_set_bytes(
-            candidate: Pin<&mut NativeTransportCandidate>,
-            field: u8,
-            value: &[u8],
-        );
-        fn transport_candidate_set_integer(
-            candidate: Pin<&mut NativeTransportCandidate>,
-            field: u8,
-            value: i64,
-        );
-        fn transport_candidate_set_address(
-            candidate: Pin<&mut NativeTransportCandidate>,
-            related: bool,
-            value: &NativeSocketAddress,
-        );
-        fn transport_candidate_serialize(
-            candidate: &NativeTransportCandidate,
-            kind: u8,
-            include_ufrag: bool,
-        ) -> Vec<u8>;
-        fn transport_candidate_equivalent(
-            first: &NativeTransportCandidate,
-            second: &NativeTransportCandidate,
-            removal: bool,
-        ) -> bool;
-        fn ice_transport_candidate(
-            transport: &NativeIceTransport,
-            candidate: &NativeTransportCandidate,
-            remove: bool,
-        ) -> bool;
-        fn ice_transport_remove_all_candidates(transport: &NativeIceTransport) -> bool;
-        fn ice_transport_stats(transport: &NativeIceTransport) -> FfiIceStats;
-        fn ice_transport_selected_pair(transport: &NativeIceTransport) -> FfiIcePair;
-
-        type NativeIceTransport;
-        fn ice_config_default() -> FfiIceConfig;
-        fn ice_config_resolve(config: &FfiIceConfig) -> FfiIceConfig;
-        fn ice_config_validate(config: &FfiIceConfig) -> UniquePtr<NativeRtcError>;
-        fn ice_transport_config(transport: &NativeIceTransport, config: &mut FfiIceConfig) -> bool;
-        fn ice_transport_set_config(
-            transport: &NativeIceTransport,
-            config: &FfiIceConfig,
-        ) -> UniquePtr<NativeRtcError>;
-        fn ice_transport_set_role(transport: &NativeIceTransport, role: i32) -> bool;
-        fn ice_transport_set_parameters(
-            transport: &NativeIceTransport,
-            remote: bool,
-            ufrag: &[u8],
-            password: &[u8],
-            renomination: bool,
-        ) -> bool;
-        fn ice_transport_set_remote_mode(transport: &NativeIceTransport, mode: u8) -> bool;
-        fn ice_transport_maybe_start_gathering(transport: &NativeIceTransport) -> bool;
-        type NativeDtlsInformation;
-        type NativeSctpInformation;
-        type NativeDtlsEvent;
-        fn peer_dtls_transport_by_mid(
-            peer: &NativePeerConnection,
-            mid: &[u8],
-        ) -> UniquePtr<NativeDtlsTransport>;
-        fn ice_transport_same_resource(
-            first: &NativeIceTransport,
-            second: &NativeIceTransport,
-        ) -> bool;
-        fn peer_sctp_transport(peer: &NativePeerConnection) -> UniquePtr<NativeSctpTransport>;
-        fn dtls_transport_identity(transport: &NativeDtlsTransport) -> usize;
-        fn sctp_transport_identity(transport: &NativeSctpTransport) -> usize;
-        fn dtls_transport_information(
-            transport: &NativeDtlsTransport,
-        ) -> UniquePtr<NativeDtlsInformation>;
-        fn sctp_transport_information(
-            transport: &NativeSctpTransport,
-        ) -> UniquePtr<NativeSctpInformation>;
-        fn sctp_transport_dtls(transport: &NativeSctpTransport) -> UniquePtr<NativeDtlsTransport>;
-        fn sctp_information_dtls(
-            information: &NativeSctpInformation,
-            peer: &NativePeerConnection,
-        ) -> UniquePtr<NativeDtlsTransport>;
-        fn dtls_information_fields(information: &NativeDtlsInformation) -> FfiDtlsInformation;
-        fn sctp_information_fields(information: &NativeSctpInformation) -> FfiSctpInformation;
-        fn dtls_information_remote_certificates(
-            information: &NativeDtlsInformation,
-        ) -> Vec<FfiCertificateData>;
-        fn dtls_information_default() -> UniquePtr<NativeDtlsInformation>;
-        fn dtls_information_new(state: i32) -> UniquePtr<NativeDtlsInformation>;
-        fn sctp_information_default() -> UniquePtr<NativeSctpInformation>;
-        fn sctp_information_new(state: i32) -> UniquePtr<NativeSctpInformation>;
-        fn dtls_information_from_parts(
-            fields: &FfiDtlsInformation,
-            chain: UniquePtr<NativeTlsCertificateChain>,
-        ) -> UniquePtr<NativeDtlsInformation>;
-        fn dtls_information_from_legacy_parts(
-            fields: &FfiDtlsInformation,
-            chain: UniquePtr<NativeTlsCertificateChain>,
-        ) -> UniquePtr<NativeDtlsInformation>;
-        fn dtls_information_assign(
-            target: Pin<&mut NativeDtlsInformation>,
-            source: &NativeDtlsInformation,
-        );
-        fn dtls_information_move_assign(
-            target: Pin<&mut NativeDtlsInformation>,
-            source: UniquePtr<NativeDtlsInformation>,
-        );
-        fn dtls_information_certificate_chain(
-            information: &NativeDtlsInformation,
-        ) -> UniquePtr<NativeTlsCertificateChain>;
-        fn sctp_information_without_dtls(
-            fields: &FfiSctpInformation,
-        ) -> UniquePtr<NativeSctpInformation>;
-        fn sctp_information_with_dtls(
-            fields: &FfiSctpInformation,
-            transport: &NativeDtlsTransport,
-        ) -> UniquePtr<NativeSctpInformation>;
-        fn sctp_information_assign(
-            target: Pin<&mut NativeSctpInformation>,
-            source: &NativeSctpInformation,
-        );
-        fn sctp_information_string(information: &NativeSctpInformation) -> String;
-        fn sctp_state_string(state: i32) -> String;
-        fn dtls_information_clone(
-            information: &NativeDtlsInformation,
-        ) -> UniquePtr<NativeDtlsInformation>;
-        fn sctp_information_clone(
-            information: &NativeSctpInformation,
-        ) -> UniquePtr<NativeSctpInformation>;
-        fn dtls_transport_register_observer(
-            transport: &NativeDtlsTransport,
-            capacity: usize,
-        ) -> bool;
-        fn sctp_transport_register_observer(
-            transport: &NativeSctpTransport,
-            capacity: usize,
-        ) -> bool;
-        fn dtls_transport_unregister_observer(transport: &NativeDtlsTransport);
-        fn sctp_transport_unregister_observer(transport: &NativeSctpTransport);
-        fn dtls_transport_take_event(transport: &NativeDtlsTransport)
-        -> UniquePtr<NativeDtlsEvent>;
-        fn sctp_transport_take_event(
-            transport: &NativeSctpTransport,
-        ) -> UniquePtr<NativeSctpInformation>;
-        fn dtls_transport_take_dropped(transport: &NativeDtlsTransport) -> u64;
-        fn sctp_transport_take_dropped(transport: &NativeSctpTransport) -> u64;
-        fn dtls_event_information(
-            event: Pin<&mut NativeDtlsEvent>,
-        ) -> UniquePtr<NativeDtlsInformation>;
-        fn dtls_event_error(event: &NativeDtlsEvent) -> UniquePtr<NativeRtcError>;
-        fn dtls_transport_ice(transport: &NativeDtlsTransport) -> UniquePtr<NativeIceTransport>;
-        fn ice_transport_has_internal(transport: &NativeIceTransport) -> bool;
-        fn ice_transport_internal_value(
-            transport: &NativeIceTransport,
-            field: u8,
-        ) -> FfiIceInternalValue;
         type NativeRtpSender;
         type NativeRtpSenderObserver;
         fn rtp_sender_observer(value: &NativeRtpSender) -> UniquePtr<NativeRtpSenderObserver>;
@@ -6339,7 +5849,6 @@ pub(super) mod ffi {
         fn rtp_receiver_observer_take(value: &NativeRtpReceiverObserver) -> FfiRtpPacketEvent;
         fn rtp_receiver_observer_take_dropped(value: &NativeRtpReceiverObserver) -> u64;
 
-        type NativeDtmfSender;
         type NativeRtpReceiver;
         type NativeRtpTransceiver;
         type NativeTransceiverList;
@@ -7697,37 +7206,7 @@ pub(super) mod ffi {
             first: &NativeRtpTransceiver,
             second: &NativeRtpTransceiver,
         ) -> bool;
-        fn dtmf_sender_identity(sender: &NativeDtmfSender) -> usize;
-        fn rtp_sender_dtmf(
-            sender: &NativeRtpSender,
-            peer: &NativePeerConnection,
-        ) -> UniquePtr<NativeDtmfSender>;
-        fn dtmf_sender_can_insert(sender: &NativeDtmfSender) -> bool;
-        fn dtmf_sender_insert(
-            sender: &NativeDtmfSender,
-            tones: &str,
-            duration: i32,
-            gap: i32,
-            has_comma_delay: bool,
-            comma_delay: i32,
-        ) -> u8;
-        fn dtmf_sender_tones(sender: &NativeDtmfSender) -> String;
-        fn dtmf_sender_duration(sender: &NativeDtmfSender) -> i32;
-        fn dtmf_sender_inter_tone_gap(sender: &NativeDtmfSender) -> i32;
-        fn dtmf_sender_comma_delay(sender: &NativeDtmfSender) -> i32;
-        fn dtmf_sender_register_observer(sender: &NativeDtmfSender, capacity: usize) -> bool;
-        fn dtmf_sender_unregister_observer(sender: &NativeDtmfSender);
-        fn dtmf_sender_take_tone_change(sender: &NativeDtmfSender) -> FfiDtmfToneChange;
-        fn dtmf_sender_take_dropped(sender: &NativeDtmfSender) -> u64;
         fn media_type_to_string(kind: i32, name: &mut String) -> bool;
-        fn rtp_sender_dtls(
-            sender: &NativeRtpSender,
-            peer: &NativePeerConnection,
-        ) -> UniquePtr<NativeDtlsTransport>;
-        fn rtp_receiver_dtls(
-            receiver: &NativeRtpReceiver,
-            peer: &NativePeerConnection,
-        ) -> UniquePtr<NativeDtlsTransport>;
         fn rtp_sender_ssrc(sender: &NativeRtpSender) -> u32;
         fn rtp_sender_media_type(sender: &NativeRtpSender) -> i32;
         fn rtp_sender_generate_keyframe(
