@@ -140,6 +140,15 @@ impl NativeControl {
         )
     }
 
+    pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
+        self.handler
+            .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
+                generation: std::num::NonZeroU64::MIN,
+                media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
+                profiles,
+            })
+            .unwrap();
+    }
     pub(crate) fn observe_participant(
         &mut self,
         participant: pulsebeam_proto::state::Participant,

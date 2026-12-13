@@ -76,6 +76,7 @@ struct Pair {
     local: SocketAddr,
     remote: SocketAddr,
     received: Vec<str0m::rtp::RtpPacket>,
+    resource_channel: Option<str0m::channel::ChannelId>,
     data_received: Vec<str0m::channel::ChannelData>,
     refresh: Vec<str0m::media::KeyframeRequest>,
     output_form: Option<pulsebeam_rtc::RtpExtensionForm>,
@@ -463,16 +464,16 @@ fn endpoint_pair_at(
             reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
         })
     });
-    let signaling = native.then(crate::participant::signaling::native_signaling_config);
-    if let Some(signaling) = &signaling {
+    let signaling = native.then(|| crate::participant::signaling::web_resource_config().unwrap());
+    let resource_channel = signaling.as_ref().map(|signaling| {
         changes.add_channel_with_config(str0m::channel::ChannelConfig {
             label: signaling.label.to_string(),
             protocol: signaling.protocol.to_string(),
-            negotiated: Some(0),
-            ordered: true,
-            reliability: str0m::channel::Reliability::Reliable,
-        });
-    }
+            negotiated: Some(pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL),
+            ordered: false,
+            reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
+        })
+    });
     let (offer, pending) = changes.apply().unwrap();
     let capabilities = if native
         && matches!(
@@ -512,7 +513,7 @@ fn endpoint_pair_at(
     };
     let mid = Mid::new(mid).unwrap();
     if let Some(signaling) = signaling {
-        resources.signaling_channel = Some(
+        resources.web_resource_channel = Some(
             crate::participant::signaling::SignalingChannel::compile(&signaling),
         );
         accepted
@@ -559,6 +560,7 @@ fn endpoint_pair_at(
         local,
         remote,
         received: Vec::new(),
+        resource_channel,
         data_received: Vec::new(),
         refresh: Vec::new(),
         output_form,
@@ -574,40 +576,129 @@ fn endpoint_pair_at(
 
 #[test]
 fn native_data_match_activates_the_prepared_sctp_receiver_without_a_local_route() {
-    exercise_native_data_v1(pulsebeam_proto::state::DataV1Delivery::Unreliable);
+    exercise_native_topic(pulsebeam_proto::state::DataDelivery::Lossy);
 }
 
 #[test]
 fn reliable_native_data_uses_the_exact_sctp_packet_match() {
-    exercise_native_data_v1(pulsebeam_proto::state::DataV1Delivery::Reliable);
+    exercise_native_topic(pulsebeam_proto::state::DataDelivery::Ordered);
 }
 
-fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
+const TOPIC_RESOURCE: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
+
+impl Pair {
+    fn send_resource(
+        &mut self,
+        owner: &mut Connection,
+        request: pulsebeam_proto::state::ResourceRequest,
+    ) {
+        use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+        use pulsebeam_proto::state::datagram::{MAX_CONTROL_BYTES, encode_resource_request};
+        let id = self.resource_channel.unwrap();
+        for _ in 0..40 {
+            if owner.web_resource_channel.is_some() && self.peer.channel(id).is_some() {
+                break;
+            }
+            self.step(owner, None);
+        }
+        let payload = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
+        let packet = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES)
+            .unwrap()
+            .packet(0, 0, &payload)
+            .unwrap();
+        assert!(self.peer.channel(id).unwrap().write(true, &packet).unwrap());
+        self.step(owner, None);
+    }
+}
+
+fn topic_request(
+    source: Option<&crate::track::Track>,
+    stream: NonZeroU16,
+    delivery: pulsebeam_proto::state::DataDelivery,
+) -> pulsebeam_proto::state::ResourceRequest {
+    use pulsebeam_proto::state::{
+        self as wire, control_intent::Action, resource_request::Attachment,
+    };
+    let settings = Some(wire::ResourceSettings {
+        enabled: Some(true),
+        receive: None,
+    });
+    let data_delivery = Some(delivery.into());
+    let action = match source {
+        None => Action::Publication(wire::ControlPublication {
+            name: "cursor".into(),
+            profile_id: 1,
+            settings,
+            data_delivery,
+            binding_id: None,
+        }),
+        Some(track) => Action::Subscription(wire::ControlSubscription {
+            room: track.meta().room.room.to_string(),
+            publication_id: track.id().as_str(),
+            profile_id: 2,
+            settings,
+            data_delivery,
+            binding_id: None,
+        }),
+    };
+    wire::ResourceRequest {
+        generation: 1,
+        intent: Some(wire::ControlIntent {
+            resource: TOPIC_RESOURCE,
+            revision: 1,
+            action: Some(action),
+        }),
+        attachment: Some(Attachment::WebByte(wire::WebByteInstance {
+            stream_id: stream.get().into(),
+            primary: if source.is_some() { 2 } else { 1 },
+        })),
+    }
+}
+
+fn topic_confirmation(
+    control: &mut crate::control::native::fixture::NativeControl,
+    owner: &mut Connection,
+    source: Option<&crate::track::Track>,
+) -> Option<pulsebeam_proto::state::ControlLive> {
+    use pulsebeam_proto::state::{control_result::Outcome, datagram};
+    control
+        .service(|id| source.filter(|track| track.id() == id))
+        .unwrap();
+    let bytes = owner.native_handoff.as_mut().unwrap().output_datagram()?;
+    let result = datagram::decode_resource_observation(&bytes, datagram::MAX_CONTROL_BYTES)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!((result.resource, result.revision), (TOPIC_RESOURCE, 1));
+    let Some(Outcome::Live(live)) = result.outcome else {
+        panic!("expected live resource: {result:?}")
+    };
+    Some(live)
+}
+
+fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
-    use pulsebeam_proto::{data_endpoint::FABRIC_PACKET, state as wire};
     use str0m::media::{Direction, MediaKind};
 
     let sid = NonZeroU16::new(2).unwrap();
-    let reliable = delivery == wire::DataV1Delivery::Reliable;
     let (mut publisher, mut config, _, _, _, peer_channel) = endpoint_pair_with_control(
         MediaKind::Audio,
         Direction::SendOnly,
         false,
         Some(sid),
-        reliable,
+        true,
     );
     let (mut subscriber, mut receiver, _, _, _, subscriber_channel) = endpoint_pair_with_control(
         MediaKind::Audio,
         Direction::RecvOnly,
         false,
         Some(sid),
-        reliable,
+        true,
     );
     let now = super::native_data::unix_now();
-    let mut control = fabric_native_control(&mut config, now, publisher.clock.monotonic);
-    let mut subscriber_control =
-        fabric_native_control(&mut receiver, now, subscriber.clock.monotonic);
+    let mut control = fabric_native_control(&mut config, now);
+    let mut subscriber_control = fabric_native_control(&mut receiver, now);
     let mut shard = FabricRtpFixture::new(config, receiver, Profile::Data, None);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
@@ -615,48 +706,8 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
     publisher.connect(shard.publisher());
     subscriber.connect(shard.receiver());
 
-    let spec = wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::Publication(
-            wire::PublicationSpec {
-                track_id: "cursor".into(),
-                kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    capture_clock: None,
-                    delivery: if reliable {
-                        wire::DataDelivery::Ordered
-                    } else {
-                        wire::DataDelivery::Lossy
-                    } as i32,
-                    binding: Some(wire::TrackBinding {
-                        transport: Some(wire::track_binding::Transport::SctpDataV1(
-                            wire::SctpDataV1Parameters {
-                                stream_id: Some(u32::from(sid.get())),
-                                packet_format: FABRIC_PACKET,
-                                channel_incarnation: 1,
-                                rtp_ssrc: 1,
-                                delivery: delivery as i32,
-                            },
-                        )),
-                    }),
-                })),
-            },
-        )),
-    };
-    control
-        .apply_input(&super::native_data::tests::frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(spec)),
-        ))
-        .unwrap();
-    let work = control.take_preparation().unwrap().unwrap();
-    let command = control
-        .prepare_execution(&work, now, None, |_| None)
-        .unwrap()
-        .unwrap();
-    control.command(command);
+    publisher.send_resource(shard.publisher(), topic_request(None, sid, delivery));
+    control.service(|_| None).unwrap();
     let (owner, mut sink) = shard.publisher_with_sink();
     owner.begin_native_control_turn(publisher.clock.monotonic, &mut sink);
     let peer_channel = peer_channel.unwrap();
@@ -665,22 +716,13 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         publisher.step_with_sink(owner, None, &mut sink);
     }
     assert!(publisher.peer.channel(peer_channel).is_some());
-    let publication = |value| match value {
-        wire::confirmed_state::Value::Owned(live) => Some(*live),
-        _ => None,
-    };
-    assert!(fabric_confirmation(&mut control, shard.publisher(), None, publication).is_none());
+    assert!(topic_confirmation(&mut control, shard.publisher(), None).is_none());
     shard.flush_receiver_feedback_with_clock(|| publisher.clock.monotonic);
-    let live = fabric_confirmation(&mut control, shard.publisher(), None, publication)
+    let live = topic_confirmation(&mut control, shard.publisher(), None)
         .expect("shard acknowledged the publisher route");
-    assert_eq!(live.execution(), wire::ExecutionStatus::Installed);
-    assert!(live.data_v1_source.is_some_and(|source| source != 0));
-    let id = PublicationKey::Data(live.track.as_ref().unwrap().publication_id.parse().unwrap());
+    let id = PublicationKey::Data(live.publication_id.parse().unwrap());
     let track = shard.take_published_track(id).unwrap();
-    assert_eq!(
-        track.fabric_data_source().map(NonZeroU64::get),
-        live.data_v1_source
-    );
+    assert_eq!(track.id().as_str(), live.track.unwrap().publication_id);
     let anchor = crate::route::fabric::DataPublisher {
         publication: id,
         connection: track.meta().connection_id,
@@ -702,23 +744,23 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         None
     );
     let driver = captured.try_recv().unwrap();
-    let (reference, _, _) = prepare_fabric_test_subscription(
+    prepare_fabric_test_subscription(
         &mut shard,
         &mut subscriber_control,
         &mut subscriber,
         &track,
         sid,
-        now,
         delivery,
     );
+    let reference = TOPIC_RESOURCE;
     let sctp = shard
         .publisher()
         .native_data
-        .publication_installation(work.reference)
+        .publication_installation(reference)
         .unwrap();
     let (_, _, _, source) = shard
         .publisher()
-        .native_data_direct_source(work.reference)
+        .native_data_direct_source(reference)
         .unwrap();
     let scope = pulsebeam_rtc::BareRtp::new(
         1,
@@ -832,25 +874,10 @@ fn exercise_direct_data_match(
         .next()
         .unwrap();
     assert_eq!(report.state, crate::fabric::InstallState::Installed);
-    use pulsebeam_proto::state as wire;
-    let installed = fabric_confirmation(
-        subscriber_control,
-        shard.receiver(),
-        Some(track),
-        |state| match state {
-            wire::confirmed_state::Value::LogicalSubscription(value)
-                if value.execution.is_some() =>
-            {
-                Some(*value)
-            }
-            _ => None,
-        },
-    )
-    .expect("the exact match acknowledges the prepared subscription");
-    assert!(matches!(
-        installed.execution,
-        Some(wire::logical_subscription_state::Execution::Installed(_))
-    ));
+    let installed = topic_confirmation(subscriber_control, shard.receiver(), Some(track))
+        .expect("the exact match acknowledges the prepared subscription");
+    assert_eq!(installed.publication_id, id.as_str());
+    assert_eq!(installed.binding_id, reference);
     let (owner, mut sink) = shard.receiver_with_sink();
     for _ in 0..2 {
         owner.advance_native_source(&mut sink);
@@ -933,9 +960,14 @@ fn exercise_direct_data_match(
 fn fabric_native_control(
     config: &mut ConnectionConfig,
     now: u64,
-    rtc_now: Instant,
 ) -> crate::control::native::fixture::NativeControl {
-    fabric_native_control_with_capabilities(config, now, rtc_now, None)
+    use pulsebeam_proto::native_lite::{Direction, RtpProfile};
+    let mut control = fabric_native_control_with_capabilities(config, now, Instant::now(), None);
+    control.web_profiles(vec![
+        RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
+        RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
+    ]);
+    control
 }
 
 fn fabric_native_control_with_capabilities(
@@ -1001,90 +1033,19 @@ fn prepare_fabric_test_subscription(
     subscriber: &mut Pair,
     track: &crate::track::Track,
     stream: NonZeroU16,
-    now: u64,
-    delivery: pulsebeam_proto::state::DataV1Delivery,
-) -> (u64, u64, pulsebeam_proto::state::TrackBinding) {
-    use pulsebeam_proto::{data_endpoint::FABRIC_PACKET, state as wire};
-    let meta = track.meta();
-    let spec = wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-            wire::LogicalSubscriptionSpec {
-                source: Some(wire::LogicalSourceAddress {
-                    room: meta.room.room.to_string(),
-                    participant_id: meta.origin.to_string(),
-                    kind: wire::TrackKind::Data as i32,
-                    track_id: meta.track_id.unwrap().to_string(),
-                }),
-            },
-        )),
-    };
+    delivery: pulsebeam_proto::state::DataDelivery,
+) {
     control
-        .apply_input(&super::native_data::tests::frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(spec)),
-        ))
-        .unwrap();
-    let logical = |value| match value {
-        wire::confirmed_state::Value::LogicalSubscription(logical) if logical.data_v1.is_some() => {
-            Some(*logical)
-        }
-        _ => None,
-    };
-    let offer = fabric_confirmation(control, shard.receiver(), Some(track), logical)
-        .expect("one explicit subscriber offer");
-    assert_eq!(
-        offer.data_v1.as_ref().map(|offer| offer.source),
-        track.fabric_data_source().map(NonZeroU64::get)
-    );
-    let binding = wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(
-            wire::SctpDataV1Parameters {
-                stream_id: Some(u32::from(stream.get())),
-                packet_format: FABRIC_PACKET,
-                channel_incarnation: 2,
-                rtp_ssrc: 2,
-                delivery: delivery as i32,
-            },
-        )),
-    };
-    let report = wire::ClientStateBatch {
-        records: vec![wire::ClientStateRecord {
-            owned: 1,
-            desired: None,
-            execution: Some(wire::ExecutionReport {
-                revision: 2,
-                outcome: Some(wire::execution_report::Outcome::LogicalReceiver(
-                    wire::LogicalReceiverReport {
-                        source_revision: offer.source_revision,
-                        outcome: Some(wire::logical_receiver_report::Outcome::Prepared(
-                            binding.clone(),
-                        )),
-                    },
-                )),
-            }),
-        }],
-    };
-    assert!(
-        control
-            .receive_input(&wire::codec::encode_client(&report).unwrap(), now)
-            .unwrap()
-            .is_empty()
-    );
-    let work = control.take_preparation().unwrap().unwrap();
-    let command = control
-        .prepare_execution(&work, now, None, |_| {
-            Some(crate::control::native::ResolvedSource {
-                track,
-                publisher: &meta.origin,
-            })
+        .observe_participant(pulsebeam_proto::state::Participant {
+            participant_id: track.meta().origin.to_string(),
+            room_id: track.meta().room.room.to_string(),
         })
-        .unwrap()
         .unwrap();
-    control.command(command);
+    subscriber.send_resource(
+        shard.receiver(),
+        topic_request(Some(track), stream, delivery),
+    );
+    control.service(|_| Some(track)).unwrap();
     let (owner, mut sink) = shard.receiver_with_sink();
     owner.begin_native_control_turn(subscriber.clock.monotonic, &mut sink);
     for _ in 0..32 {
@@ -1092,12 +1053,7 @@ fn prepare_fabric_test_subscription(
         subscriber.step_with_sink(owner, None, &mut sink);
     }
     shard.flush_receiver_feedback();
-    assert!(
-        fabric_confirmation(control, shard.receiver(), Some(track), logical)
-            .is_none_or(|state| state.execution.is_none())
-    );
-
-    (work.reference, offer.source_revision, binding)
+    assert!(topic_confirmation(control, shard.receiver(), Some(track)).is_none());
 }
 
 #[test]
@@ -3503,14 +3459,16 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     control.observe_candidate(&source).unwrap();
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
-    let channel = crate::media::ChannelId::from_value(0);
+    let channel = crate::media::ChannelId::from_value(
+        pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL,
+    );
     for _ in 0..40 {
-        if path.receiver().native_channel_id() == Some(channel) {
+        if path.receiver().web_resource_channel == Some(channel) {
             break;
         }
         rx.step(path.receiver(), None);
     }
-    assert_eq!(path.receiver().native_channel_id(), Some(channel));
+    assert_eq!(path.receiver().web_resource_channel, Some(channel));
     let now = rx.clock.monotonic;
     let mut sink = MockParticipantSink::new();
     for (reference, mid, ssrc) in [(1, "audio", 7), (2, "second", 8)] {
