@@ -21,13 +21,6 @@ pub struct AudioDevice {
     pub id: String,
 }
 
-/// The layout and representation of a CPU audio frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AudioSampleFormat {
-    /// Signed 16-bit, native-endian, interleaved samples.
-    I16Interleaved,
-}
-
 /// An invalid or unsupported PCM frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioFrameError {
@@ -55,13 +48,13 @@ impl std::error::Error for AudioFrameError {}
 /// Owned, timestamped PCM ready for injection into an audio source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioPcmFrame {
-    pub format: AudioSampleFormat,
     pub sample_rate_hz: u32,
     pub channels: u8,
     pub samples_per_channel: u32,
     /// Caller capture timestamp in microseconds. The current raw source does
     /// not forward this value as an absolute capture clock or RTP timestamp.
     pub timestamp_us: i64,
+    /// Signed 16-bit interleaved samples.
     pub samples: Vec<i16>,
 }
 
@@ -79,7 +72,6 @@ impl AudioPcmFrame {
         let samples_per_channel =
             Self::validate(sample_rate_hz, channels, timestamp_us, samples.len())?;
         Ok(Self {
-            format: AudioSampleFormat::I16Interleaved,
             sample_rate_hz,
             channels,
             samples_per_channel,
@@ -111,8 +103,7 @@ impl AudioPcmFrame {
     }
 }
 
-/// An owning PCM block observed on a native audio track. Remote tracks supply
-/// decoded audio; local tracks expose their actual source handoff.
+/// An owning PCM block decoded on a remote audio track.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedAudioFrame {
     pub sample_rate_hz: u32,
@@ -213,38 +204,6 @@ impl AudioSink {
 
     fn native(&self) -> &ffi::NativeAudioSink {
         self.native.as_ref().expect("validated audio sink")
-    }
-}
-
-/// Bounded owning observation of a local audio track's actual native OnData.
-/// No headless playout or RTP receiver identity is invented for a local track.
-/// The track, its source and its factory outlive native sink detachment.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::AudioTrackSink>();
-/// ```
-pub struct AudioTrackSink {
-    native: cxx::UniquePtr<ffi::NativeAudioSink>,
-    _track: Rc<TrackInner>,
-}
-impl AudioTrackSink {
-    fn native(&self) -> &ffi::NativeAudioSink {
-        self.native.as_ref().expect("local native audio sink")
-    }
-    pub fn try_next_frame(&self) -> Option<DecodedAudioFrame> {
-        DecodedAudioFrame::from_native(ffi::audio_sink_take_frame(self.native()))
-    }
-    pub fn dropped_frames(&self) -> u64 {
-        ffi::audio_sink_dropped_frames(self.native())
-    }
-    pub fn close(&mut self) -> Result<(), PeerError> {
-        ffi::close_audio_sink(self.native())
-            .then_some(())
-            .ok_or_else(|| PeerError {
-                kind: PeerErrorKind::Internal,
-                message: "failed to detach local audio sink".into(),
-            })
     }
 }
 
@@ -350,6 +309,16 @@ struct SourceInner {
     closed: Cell<bool>,
 }
 
+fn pcm_capture_ms(capture: Option<std::time::Duration>) -> Result<i64, AudioFrameError> {
+    let Some(value) = capture else { return Ok(-1) };
+    let millis = i64::try_from(value.as_millis()).map_err(|_| AudioFrameError::InvalidTimestamp)?;
+    // ChannelSend multiplies elapsed capture milliseconds by the sample rate on resume.
+    millis
+        .checked_mul(48_000)
+        .ok_or(AudioFrameError::InvalidTimestamp)?;
+    Ok(millis)
+}
+
 impl AudioSource {
     pub(crate) fn from_native(
         native: cxx::UniquePtr<ffi::NativeAudioSource>,
@@ -376,8 +345,7 @@ impl AudioSource {
             .ok_or(AudioFrameError::InvalidTimestamp)
     }
 
-    /// Preserve the legacy unstamped source handoff. `frame.timestamp_us` is
-    /// not interpreted as an absolute native capture clock.
+    /// An unstamped block does not claim an absolute capture instant.
     pub fn push_frame(&self, frame: &AudioPcmFrame) -> Result<(), AudioFrameError> {
         self.push_frame_with_capture_time(frame, None)
     }
@@ -411,25 +379,13 @@ impl AudioSource {
         if frame.samples_per_channel != samples {
             return Err(AudioFrameError::InvalidSampleCount);
         }
-        let capture_us = capture_time.map_or(Ok(-1), |value| {
-            let micros =
-                i64::try_from(value.as_micros()).map_err(|_| AudioFrameError::InvalidTimestamp)?;
-            // ChannelSend's resume path multiplies the difference between two
-            // capture milliseconds by up to 48000 before dividing. All admitted
-            // capture values must keep that reached signed product in range.
-            if micros / 1000 > i64::MAX / 48000 {
-                return Err(AudioFrameError::InvalidTimestamp);
-            }
-            Ok(micros)
-        })?;
         let (mut failure, mut processing_error) = (0, 0);
         if ffi::audio_source_push_pcm(
             self.native(),
             &frame.samples,
             frame.sample_rate_hz,
             frame.channels,
-            frame.timestamp_us,
-            capture_us,
+            pcm_capture_ms(capture_time)?,
             &mut failure,
             &mut processing_error,
         ) {
@@ -707,17 +663,10 @@ pub struct AudioTrack {
     inner: Rc<TrackInner>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AudioInputKind {
-    Pcm,
-    OpusFrames,
-}
-
 struct TrackInner {
     native: cxx::UniquePtr<ffi::NativeAudioTrack>,
     _source: Option<Rc<SourceInner>>,
     _factory: Rc<FactoryInner>,
-    input_kind: AudioInputKind,
 }
 
 impl AudioTrack {
@@ -731,7 +680,6 @@ impl AudioTrack {
                 native,
                 _source: Some(source.inner.clone()),
                 _factory: factory,
-                input_kind: AudioInputKind::Pcm,
             }),
         }
     }
@@ -746,42 +694,8 @@ impl AudioTrack {
                 native,
                 _source: None,
                 _factory: factory,
-                input_kind: AudioInputKind::Pcm,
             }),
         }
-    }
-
-    pub(crate) fn mark_opus_frames(mut self) -> Self {
-        Rc::get_mut(&mut self.inner)
-            .expect("new audio track has one owner")
-            .input_kind = AudioInputKind::OpusFrames;
-        self
-    }
-
-    pub(crate) fn is_opus_frames(&self) -> bool {
-        self.inner.input_kind == AudioInputKind::OpusFrames
-    }
-
-    /// Observe actual source samples, rate, channel geometry and optional
-    /// capture milliseconds through an owning native sink queue.
-    pub fn attach_sink(&self) -> Result<AudioTrackSink, PeerError> {
-        if self.is_opus_frames() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "encoded Opus tracks do not expose their private carrier as PCM".into(),
-            });
-        }
-        let native = ffi::audio_track_attach_sink(self.native());
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: "audio track has no live native sink attachment".into(),
-            });
-        }
-        Ok(AudioTrackSink {
-            native,
-            _track: self.inner.clone(),
-        })
     }
 
     pub(crate) fn belongs_to(&self, factory: &Rc<FactoryInner>) -> bool {
@@ -848,6 +762,26 @@ impl crate::RtpSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_input_distinguishes_unstamped_from_zero_and_checks_resume_arithmetic() {
+        use std::time::Duration;
+        assert_eq!(pcm_capture_ms(None), Ok(-1));
+        assert_eq!(pcm_capture_ms(Some(Duration::ZERO)), Ok(0));
+        assert_eq!(
+            pcm_capture_ms(Some(Duration::from_micros(1_234_567))),
+            Ok(1234)
+        );
+        let last = i64::MAX / 48_000;
+        let limit = Duration::from_millis(last as u64);
+        assert_eq!(pcm_capture_ms(Some(limit)), Ok(last));
+        for invalid in [limit + Duration::from_millis(1), Duration::MAX] {
+            assert_eq!(
+                pcm_capture_ms(Some(invalid)),
+                Err(AudioFrameError::InvalidTimestamp)
+            );
+        }
+    }
 
     #[test]
     fn native_pcm_capture_milliseconds_preserve_the_full_signed_optional_domain() {

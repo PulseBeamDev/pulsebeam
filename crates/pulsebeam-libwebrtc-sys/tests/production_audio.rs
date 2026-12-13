@@ -39,6 +39,40 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
         .build()
         .unwrap();
     assert!(encoded.create_pcm_source().is_err());
+    assert_eq!(
+        encoded.create_opus_source(3).unwrap_err().kind,
+        PeerErrorKind::InvalidParameter
+    );
+    #[cfg(feature = "native")]
+    assert_eq!(
+        Session::builder(Default::default())
+            .encoded_audio()
+            .native_audio(AudioDeviceLayer::PlatformDefault)
+            .build()
+            .err()
+            .unwrap()
+            .kind,
+        PeerErrorKind::InvalidParameter
+    );
+    for kind in [
+        MediaType::Data,
+        MediaType::Unsupported,
+        MediaType::Any,
+        MediaType::Other(i32::MIN),
+    ] {
+        assert!(
+            encoded
+                .get_rtp_sender_capabilities(kind)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            encoded
+                .get_rtp_receiver_capabilities(kind)
+                .unwrap()
+                .is_empty()
+        );
+    }
     let encoded_source = encoded.create_opus_source(1).unwrap();
     assert!(
         Session::builder(SessionConfig::default())
@@ -61,6 +95,28 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
         rtp_timestamp: 0,
         samples_per_channel: 960,
     };
+    for (data, samples_per_channel) in [
+        (vec![0xfc, 0x01], 960),
+        (vec![0xf8, 0x01], 480),
+        (vec![0xf8; 1201], 960),
+    ] {
+        let invalid = OpusInputFrame {
+            data,
+            samples_per_channel,
+            rtp_timestamp: 0,
+        };
+        assert_eq!(
+            encoded
+                .push_opus(encoded_source, &invalid)
+                .unwrap_err()
+                .kind,
+            PeerErrorKind::InvalidParameter
+        );
+    }
+    assert_eq!(
+        encoded.push_opus(encoded_source, &frame).unwrap_err().kind,
+        PeerErrorKind::ResourceExhausted
+    );
     let mut source = encoded_source;
     for _ in 0..128 {
         encoded.close_source(source).unwrap();
@@ -74,6 +130,26 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     }
     encoded.close_source(source).unwrap();
     let source = raw.create_pcm_source().unwrap();
+    let mut frame = pcm(0);
+    frame.samples_per_channel += 1;
+    assert_eq!(
+        raw.push_pcm(source, &frame).unwrap_err().kind,
+        PeerErrorKind::InvalidParameter
+    );
+    let unsupported = AudioPcmFrame::i16_interleaved(44_100, 2, 0, vec![17; 882]).unwrap();
+    for error in [
+        raw.push_pcm(source, &unsupported),
+        raw.push_pcm_at(source, &unsupported, Duration::ZERO),
+    ] {
+        assert_eq!(error.unwrap_err().kind, PeerErrorKind::UnsupportedOperation);
+    }
+    let peer = raw.create_peer(Default::default()).unwrap();
+    assert_eq!(
+        raw.publish_pcm(peer, source, "", RtpTransceiverDirection::SendOnly)
+            .unwrap_err()
+            .kind,
+        PeerErrorKind::InvalidParameter
+    );
     let foreign_peer = encoded.create_peer(PeerConfiguration::default()).unwrap();
     assert!(
         raw.publish_pcm(
@@ -205,7 +281,7 @@ fn measure(
     // capture blocks and allow pipeline history to settle before measurement.
     for block in 0..100 {
         push_at_pcm_cadence(session, source, timestamp);
-        if let Some(frame) = session.try_pcm_audio_frame(receiver).unwrap() {
+        if let Some(frame) = session.try_pcm_frame(receiver).unwrap() {
             assert_eq!(frame.channels, 1);
             assert_eq!(frame.samples_per_channel, frame.sample_rate_hz / 100);
             assert_eq!(frame.samples.len(), frame.samples_per_channel as usize);
@@ -248,6 +324,12 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
     ];
     let (session, source) = thread::spawn(move || {
         let source = session.create_pcm_source().unwrap();
+        assert!(session.pcm_capture_time_now(source).is_err());
+        assert!(
+            session
+                .push_pcm_at(source, &pcm(0), Duration::ZERO)
+                .is_err()
+        );
         let transceiver = session
             .publish_pcm(peers[0], source, "pcm", RtpTransceiverDirection::SendOnly)
             .unwrap();
@@ -275,7 +357,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         events.finish(&mut session, peers, peers[0], operation);
         events.until(&mut session, peers, |events| events.connected == [true; 2]);
         let receiver = events.receiver.unwrap();
-        session.attach_pcm_audio(receiver).unwrap();
+        session.attach_pcm(receiver).unwrap();
         assert!(session.attach_encoded_audio(receiver).is_err());
         let mut timestamp = 0;
         let (baseline, _) = measure(&mut session, source, receiver, &mut timestamp);
@@ -296,7 +378,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
                 "installed RTCP packet-loss control was not observed"
             );
             push_at_pcm_cadence(&mut session, source, &mut timestamp);
-            session.try_pcm_audio_frame(receiver).unwrap();
+            session.try_pcm_frame(receiver).unwrap();
         }
         assert_eq!(
             failure.failure(),
@@ -317,16 +399,16 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
                 error: AudioEncoderError::UnsafeClock,
             })
         );
-        session.detach_audio(receiver).unwrap();
+        session.close_media_sink(receiver).unwrap();
         session.attach_encoded_audio(receiver).unwrap();
-        assert!(session.attach_pcm_audio(receiver).is_err());
-        session.detach_audio(receiver).unwrap();
-        session.attach_pcm_audio(receiver).unwrap();
+        assert!(session.attach_pcm(receiver).is_err());
+        session.close_media_sink(receiver).unwrap();
+        session.attach_pcm(receiver).unwrap();
         session.close_source(source).unwrap();
         assert!(session.push_pcm(source, &pcm(timestamp)).is_err());
         session.close_peer(peers[0]).unwrap();
         session.close_peer(peers[1]).unwrap();
-        assert!(session.try_pcm_audio_frame(receiver).unwrap().is_none());
+        assert!(session.try_pcm_frame(receiver).unwrap().is_none());
         session.shutdown().unwrap();
         session.shutdown().unwrap();
         drop(session);

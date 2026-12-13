@@ -1484,19 +1484,6 @@ pub(super) mod ffi {
         fn data_channel_send_queue_capacity() -> u64;
         fn data_channel_set_event_observation(channel: &NativeDataChannel, enabled: bool);
 
-        fn audio_source_push_opus(
-            source: &NativeAudioSource,
-            payload: &[u8],
-            rtp_timestamp: u32,
-            samples_per_channel: u32,
-        ) -> bool;
-        fn audio_source_push_opus_at(
-            source: &NativeAudioSource,
-            payload: &[u8],
-            rtp_timestamp: u32,
-            samples_per_channel: u32,
-            capture_time_us: i64,
-        ) -> bool;
         fn audio_source_push_opus_with_level_at(
             source: &NativeAudioSource,
             payload: &[u8],
@@ -1522,12 +1509,10 @@ pub(super) mod ffi {
             samples: &[i16],
             sample_rate_hz: u32,
             channels: u8,
-            timestamp_us: i64,
-            capture_time_us: i64,
+            capture_time_ms: i64,
             failure: &mut u8,
             processing_error: &mut i32,
         ) -> bool;
-        fn audio_track_attach_sink(track: &NativeAudioTrack) -> UniquePtr<NativeAudioSink>;
         fn rtp_sender_set_audio_track(sender: &NativeRtpSender, track: &NativeAudioTrack) -> bool;
         fn create_microphone_track(
             factory: &NativePeerConnectionFactory,

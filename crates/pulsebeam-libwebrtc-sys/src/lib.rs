@@ -125,9 +125,9 @@ pub(crate) use readiness::{RustReadiness, notify_readiness};
 #[cfg(feature = "native")]
 pub use audio::AudioDevice;
 pub use audio::{
-    AudioFrameError, AudioPcmFrame, AudioSampleFormat, AudioSink, AudioSource, AudioTrack,
-    AudioTrackSink, DecodedAudioFrame, EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource,
-    OpusAudioLevel, OpusInputError, OpusInputFrame, ReceivedAudioFrame,
+    AudioFrameError, AudioPcmFrame, AudioSink, AudioSource, AudioTrack, DecodedAudioFrame,
+    EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, OpusAudioLevel, OpusInputError,
+    OpusInputFrame, ReceivedAudioFrame,
 };
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{

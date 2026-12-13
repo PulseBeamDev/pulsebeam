@@ -512,7 +512,7 @@ impl WirePeer {
         );
 
         native.frames(5)?;
-        self.session.detach_audio(sink)?;
+        self.session.close_media_sink(sink)?;
         self.session.attach_pcm(sink)?;
         prove_source_pcm(&mut self.session, source, sink).await?;
         media_claims::emit(MediaClaim {
@@ -530,7 +530,7 @@ impl WirePeer {
             fault: "none",
             sample_min_frames: MIN_MATCHING_PCM_BLOCKS,
         })?;
-        self.session.detach_audio(sink)?;
+        self.session.close_media_sink(sink)?;
         self.session.attach_encoded_audio(sink)?;
         native.enabled(33, false).await?;
         drain_in_flight(&mut self.session, &mut native, Some(sink)).await?;

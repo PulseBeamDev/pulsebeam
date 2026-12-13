@@ -94,36 +94,26 @@ impl Call {
             .unwrap()
     }
     fn negotiate(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
-        self.negotiate_answer_source(session, peers, None);
+        self.offer(session, peers);
+        self.answer(session, peers, false);
     }
-    fn negotiate_answer_source(
-        &mut self,
-        session: &mut Session,
-        peers: [SessionPeerId; 2],
-        answer_source: Option<SessionSourceId>,
-    ) {
+    fn offer(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
         let operation = session.create_offer(peers[0]).unwrap();
         let offer = self.finish(session, peers, peers[0], operation).unwrap();
         let offer = self.gather(session, peers, 0, offer);
         let operation = session.set_remote_description(peers[1], offer).unwrap();
         self.finish(session, peers, peers[1], operation);
-        if let Some(source) = answer_source {
-            let transceiver = self
-                .all_audio
-                .iter()
-                .find(|(index, _, _)| *index == 1)
-                .unwrap()
-                .2;
-            let sender = session.sender(transceiver).unwrap();
-            session
-                .replace_audio_source(sender, Some(source), "tone-1")
-                .unwrap();
-            session
-                .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
-                .unwrap();
-        }
+    }
+    fn answer(&mut self, session: &mut Session, peers: [SessionPeerId; 2], stereo: bool) {
         let operation = session.create_answer(peers[1]).unwrap();
-        let answer = self.finish(session, peers, peers[1], operation).unwrap();
+        let mut answer = self.finish(session, peers, peers[1], operation).unwrap();
+        if stereo {
+            // Bundled audio m-lines sharing one PT must share its fmtp.
+            answer.sdp = answer
+                .sdp
+                .replace("useinbandfec=1", "useinbandfec=1;stereo=1");
+        }
+        assert_eq!(answer.sdp.contains(";stereo=1"), stereo);
         let answer = self.gather(session, peers, 1, answer);
         let operation = session.set_remote_description(peers[0], answer).unwrap();
         self.finish(session, peers, peers[0], operation);
@@ -212,8 +202,58 @@ fn drive_pcm_tones(
     frames
 }
 
+fn check_pcm_interception(
+    session: &mut Session,
+    source: SessionSourceId,
+    receiver: SessionReceiverId,
+    ssrc: u32,
+    level: bool,
+) {
+    session.attach_encoded_audio(receiver).unwrap();
+    assert_eq!(
+        session.attach_pcm(receiver).unwrap_err().kind,
+        PeerErrorKind::InvalidState
+    );
+    assert!(session.attach_encoded_audio(receiver).is_err());
+    let tone = AudioPcmFrame::i16_interleaved(48000, 1, 0, vec![1000; 480]).unwrap();
+    let start = Instant::now();
+    let mut next = Duration::ZERO;
+    let frame = loop {
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "missing Opus after sink change"
+        );
+        if elapsed >= next {
+            session.push_pcm(source, &tone).unwrap();
+            next = elapsed + Duration::from_millis(10);
+        }
+        if let Some(frame) = session.try_audio_frame(receiver).unwrap() {
+            break frame;
+        }
+        thread::yield_now();
+    };
+    assert!(!frame.data.is_empty());
+    assert!((1..=5760).contains(&frame.samples_per_channel));
+    assert_ne!(ssrc, 0);
+    assert_eq!(frame.ssrc, ssrc);
+    assert!(frame.sequence_number.is_some());
+    assert_eq!(frame.voice_activity, level.then_some(true));
+    assert_eq!(frame.audio_level_dbov.is_some(), level);
+    assert!(frame.audio_level_dbov.is_none_or(|v| v <= 127));
+    session.close_media_sink(receiver).unwrap();
+    session.close_media_sink(receiver).unwrap();
+    assert!(session.try_audio_frame(receiver).is_err());
+}
+
 #[test]
 fn two_way_pcm_survives_session_migration() {
+    for level in [false, true] {
+        two_way_pcm(level);
+    }
+}
+
+fn two_way_pcm(level: bool) {
     let mut session = Session::new(SessionConfig::default()).unwrap();
     let peers = [
         session.create_peer(PeerConfiguration::default()).unwrap(),
@@ -223,7 +263,7 @@ fn two_way_pcm_survives_session_migration() {
         session.create_pcm_source().unwrap(),
         session.create_pcm_source().unwrap(),
     ];
-    session
+    let outgoing = session
         .publish_pcm(
             peers[0],
             sources[0],
@@ -231,16 +271,63 @@ fn two_way_pcm_survives_session_migration() {
             RtpTransceiverDirection::SendReceive,
         )
         .unwrap();
-    let (session, call, warm) = thread::spawn(move || {
+    let opus = session
+        .get_rtp_sender_capabilities(MediaType::Audio)
+        .unwrap()
+        .into_iter()
+        .find(|codec| codec.name_bytes().eq_ignore_ascii_case(b"opus"))
+        .unwrap();
+    session
+        .set_rtp_codec_preferences(outgoing, &[opus])
+        .unwrap();
+    if !level {
+        let mut extensions = session.header_extensions_to_negotiate(outgoing).unwrap();
+        extensions
+            .iter_mut()
+            .find(|ext| ext.uri() == "urn:ietf:params:rtp-hdrext:ssrc-audio-level")
+            .unwrap()
+            .direction = RtpHeaderExtensionDirection::Stopped;
+        session
+            .set_header_extensions_to_negotiate(outgoing, &extensions)
+            .unwrap();
+    }
+    let (session, call, warm, ssrc) = thread::spawn(move || {
         let mut session = session;
         let mut call = Call::default();
-        call.negotiate_answer_source(&mut session, peers, Some(sources[1]));
+        call.offer(&mut session, peers);
+        let transceiver = call
+            .all_audio
+            .iter()
+            .find(|(index, _, _)| *index == 1)
+            .unwrap()
+            .2;
+        let sender = session.sender(transceiver).unwrap();
+        session
+            .replace_audio_source(sender, Some(sources[1]), "tone-1")
+            .unwrap();
+        session
+            .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
+            .unwrap();
+        call.answer(&mut session, peers, false);
+        let sender = session.sender(outgoing).unwrap();
+        let ssrc = session.sender_ssrc(sender).unwrap();
+        let receiver = call.audio.unwrap();
+        for delay in [Some(-1.0), Some(f64::NEG_INFINITY), Some(f64::MAX), None] {
+            session
+                .set_receiver_jitter_buffer_minimum_delay(receiver, delay)
+                .unwrap();
+        }
+        assert_eq!(
+            session.set_receiver_jitter_buffer_minimum_delay(receiver, Some(f64::NAN)),
+            Err(RtpReceiverOperationError::UnsafeDelayNaN)
+        );
+        check_pcm_interception(&mut session, sources[0], receiver, ssrc, level);
         assert_eq!(call.all_audio.len(), 2);
         for &(_, receiver, _) in &call.all_audio {
             session.attach_pcm(receiver).unwrap();
         }
         let warm = drive_pcm_tones(&mut session, &mut call, peers, sources);
-        (session, call, warm)
+        (session, call, warm, ssrc)
     })
     .join()
     .unwrap();
@@ -248,14 +335,9 @@ fn two_way_pcm_survives_session_migration() {
         let mut session = session;
         let mut call = call;
         let later = drive_pcm_tones(&mut session, &mut call, peers, sources);
-        for source in sources {
-            session
-                .push_pcm(
-                    source,
-                    &AudioPcmFrame::i16_interleaved(48000, 1, 0, vec![99; 480]).unwrap(),
-                )
-                .unwrap();
-        }
+        let receiver = call.audio.unwrap();
+        session.close_media_sink(receiver).unwrap();
+        check_pcm_interception(&mut session, sources[0], receiver, ssrc, level);
         (session, later)
     })
     .join()
@@ -305,6 +387,12 @@ fn receive_encoded_audio(
 
 #[test]
 fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
+    for stereo in [false, true] {
+        replace_opus(stereo);
+    }
+}
+
+fn replace_opus(stereo: bool) {
     let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
@@ -315,7 +403,7 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
     ];
     let sources = [
         session.create_opus_source(1).unwrap(),
-        session.create_opus_source(1).unwrap(),
+        session.create_opus_source(2).unwrap(),
     ];
     let transceivers = sources.map(|source| {
         session
@@ -327,14 +415,27 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
             )
             .unwrap()
     });
+    let opus: Vec<_> = session
+        .get_rtp_sender_capabilities(MediaType::Audio)
+        .unwrap()
+        .into_iter()
+        .filter(|codec| codec.name_bytes().eq_ignore_ascii_case(b"opus"))
+        .collect();
+    assert_eq!(opus.len(), 1);
+    for transceiver in transceivers {
+        session
+            .set_rtp_codec_preferences(transceiver, &opus)
+            .unwrap();
+    }
     let senders = transceivers.map(|transceiver| session.sender(transceiver).unwrap());
     let old = vec![0xf8, 0x11, 0x01];
-    let independent = vec![0xf8, 0x22, 0x02];
+    let independent = vec![0xfc, 0x12, 0x34, 0x56];
     let replacement = vec![0xf8, 0x33, 0x03];
     let (session, mut call, first, ssrcs, independent) = thread::spawn(move || {
         let mut session = session;
         let mut call = Call::default();
-        call.negotiate(&mut session, peers);
+        call.offer(&mut session, peers);
+        call.answer(&mut session, peers, stereo);
         assert_eq!(call.audio_arrivals.len(), 2);
         for receiver in &call.audio_arrivals {
             session.attach_encoded_audio(*receiver).unwrap();
@@ -373,6 +474,7 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
                 .any(|frame| frame.data == independent && frame.ssrc == ssrcs[1])
         );
         let previous = frames.iter().find(|frame| frame.data == old).unwrap();
+        assert_eq!(previous.samples_per_channel, 960);
         assert_eq!(
             (previous.audio_level_dbov, previous.voice_activity),
             (Some(17), Some(true))
@@ -381,6 +483,7 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
             .iter()
             .find(|frame| frame.data == independent)
             .unwrap();
+        assert_eq!(unrelated.samples_per_channel, 960);
         assert_eq!(
             (unrelated.audio_level_dbov, unrelated.voice_activity),
             (Some(83), Some(false))
@@ -485,16 +588,40 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
         session
             .replace_audio_source(senders[0], Some(new_source), "reattached-opus")
             .unwrap();
-        session
-            .push_opus(
-                new_source,
-                &OpusInputFrame {
-                    data: replacement,
-                    rtp_timestamp: 2880,
-                    samples_per_channel: 960,
-                },
-            )
-            .unwrap();
+        let variants = [
+            (vec![0xf0, 0x11], 480, 127, true),
+            (vec![0xff, 3, 0x11, 0x12, 0x13], 2880, 0, false),
+        ];
+        for (index, (data, samples, level, voice)) in variants.iter().enumerate() {
+            session
+                .push_opus_with_audio_level(
+                    [new_source, sources[1]][index],
+                    &OpusInputFrame {
+                        data: data.clone(),
+                        rtp_timestamp: [2880, 1920][index],
+                        samples_per_channel: *samples,
+                    },
+                    OpusAudioLevel::new(*level, *voice).unwrap(),
+                )
+                .unwrap();
+        }
+        let output = receive_encoded_audio(
+            &mut session,
+            &mut call,
+            peers,
+            &[&variants[0].0, &variants[1].0],
+        );
+        for (index, (data, samples, level, voice)) in variants.into_iter().enumerate() {
+            let packet = output.iter().find(|packet| packet.data == data).unwrap();
+            assert_eq!(
+                (packet.ssrc, packet.samples_per_channel),
+                (ssrcs[index], samples)
+            );
+            assert_eq!(
+                (packet.audio_level_dbov, packet.voice_activity),
+                (Some(level), Some(voice))
+            );
+        }
         (session, frames)
     })
     .join()

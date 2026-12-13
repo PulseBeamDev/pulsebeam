@@ -351,26 +351,22 @@ class EncodedAudioCollector : public AudioFrameTap {
 }  // namespace
 
 void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
-                              const FfiAudioProcessingConfig& settings,
-                              const webrtc::AudioOptions& options) noexcept {
+                              const FfiAudioProcessingConfig& settings) noexcept {
   using Config = webrtc::AudioProcessing::Config;
-  config.echo_canceller.enabled =
-      options.echo_cancellation.value_or(settings.echo_cancellation);
-  config.noise_suppression.enabled =
-      options.noise_suppression.value_or(settings.noise_suppression != 0);
+  config.echo_canceller.enabled = settings.echo_cancellation;
+  config.noise_suppression.enabled = settings.noise_suppression != 0;
   if (settings.noise_suppression != 0) {
     config.noise_suppression.level = static_cast<Config::NoiseSuppression::Level>(
         settings.noise_suppression - 1);
   }
-  const bool gain = options.auto_gain_control.value_or(settings.gain_control != 0);
-  config.gain_controller1.enabled = gain && settings.gain_control != 4;
-  config.gain_controller2.enabled = gain && settings.gain_control == 4;
-  if (settings.gain_control >= 1 && settings.gain_control <= 3) {
+  config.gain_controller1.enabled = settings.gain_control >= 1 && settings.gain_control <= 3;
+  config.gain_controller2.enabled = settings.gain_control == 4;
+  if (config.gain_controller1.enabled) {
     config.gain_controller1.mode = static_cast<Config::GainController1::Mode>(
         settings.gain_control - 1);
     config.gain_controller1.analog_gain_controller.enabled = settings.gain_control == 1;
   }
-  if (settings.gain_control == 4)
+  if (config.gain_controller2.enabled)
     config.gain_controller2.adaptive_digital.enabled = true;
 }
 
@@ -425,7 +421,6 @@ struct NativeAudioTrack::State {
   bool opus_frames = false;
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> track;
   webrtc::scoped_refptr<webrtc::AudioSourceInterface> microphone_source;
-  webrtc::Thread* signaling_thread = nullptr;
 };
 
 NativeEncodedAudioSink::NativeEncodedAudioSink(std::unique_ptr<State> state) noexcept
@@ -505,8 +500,7 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
                            rust::Slice<const std::int16_t> samples,
                            std::uint32_t sample_rate_hz,
                            std::uint8_t channels,
-                           std::int64_t timestamp_us,
-                           std::int64_t capture_time_us,
+                           std::int64_t capture_time_ms,
                            std::uint8_t& failure,
                            std::int32_t& processing_error) noexcept {
   failure = 0;
@@ -514,14 +508,15 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
   auto& state = *source.state();
   PcmCaptureScope caller_scope(&state);
   if (!caller_scope.admitted()) { failure = 3; return false; }
-  const auto capture_ms = capture_time_us < 0 ? std::nullopt
-      : std::optional<std::int64_t>(capture_time_us / 1000);
-  if (capture_time_us < -1 || capture_time_us / 1000 > std::numeric_limits<std::int64_t>::max() / 48000) return false;
-  if (timestamp_us < 0 ||
-      sample_rate_hz < 100 || sample_rate_hz > 48000 ||
+  const auto capture_ms = capture_time_ms < 0 ? std::nullopt : std::optional(capture_time_ms);
+  if (sample_rate_hz < 100 || sample_rate_hz > 48000 ||
       (channels != 1 && channels != 2 && channels != 4 && channels != 6 && channels != 8) ||
       samples.size() != (sample_rate_hz / 100) * channels) return false;
-  if (state.processing && ((sample_rate_hz != 8000 && sample_rate_hz != 16000 && sample_rate_hz != 32000 && sample_rate_hz != 48000) || (channels != 1 && channels != 2))) return false;
+  if (state.processing && ((sample_rate_hz != 8000 && sample_rate_hz != 16000 &&
+                            sample_rate_hz != 32000 && sample_rate_hz != 48000) || channels > 2)) {
+    failure = 2;
+    return false;
+  }
   if (!state.processing)
     return state.source->Push(samples.data(), static_cast<int>(sample_rate_hz),
                               channels, sample_rate_hz / 100, capture_ms);
@@ -536,7 +531,7 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
     // own scope before APM can call environment dependencies.
     const auto current = state.processing->GetConfig();
     auto config = current;
-    ConfigureAudioProcessing(config, state.processing_config, state.source->options());
+    ConfigureAudioProcessing(config, state.processing_config);
     if (config.echo_canceller.enabled ||
         (config.gain_controller1.enabled && config.gain_controller1.mode ==
              webrtc::AudioProcessing::Config::GainController1::kAdaptiveAnalog)) {
@@ -546,9 +541,7 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
       return;
     }
     // The voice engine's generic Linux options force analog AGC and High NS.
-    // At this custom capture boundary preserve the actual selected algorithms,
-    // while applying the source's native enable/disable choices. Reconfigure
-    // only when those settings differ, retaining ordinary DSP history.
+    // Reapply the selected algorithms only on drift to retain DSP history.
     if (config.echo_canceller.enabled != current.echo_canceller.enabled ||
         config.noise_suppression.enabled != current.noise_suppression.enabled ||
         config.noise_suppression.level != current.noise_suppression.level ||
@@ -563,21 +556,6 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
   if (failure) return false;
   return state.source->Push(processed.data(), static_cast<int>(sample_rate_hz),
                             channels, sample_rate_hz / 100, capture_ms);
-}
-bool audio_source_push_opus(const NativeAudioSource& source,
-                            rust::Slice<const std::uint8_t> payload,
-                            std::uint32_t rtp_timestamp,
-                            std::uint32_t samples_per_channel) noexcept {
-  return audio_source_push_opus_at(source, payload, rtp_timestamp,
-                                   samples_per_channel, -1);
-}
-bool audio_source_push_opus_at(const NativeAudioSource& source,
-                            rust::Slice<const std::uint8_t> payload,
-                            std::uint32_t rtp_timestamp,
-                            std::uint32_t samples_per_channel,
-                            std::int64_t capture_time_us) noexcept {
-  return audio_source_push_opus_with_level_at(source, payload, rtp_timestamp,
-      samples_per_channel, capture_time_us, false, 0, false);
 }
 bool audio_source_push_opus_with_level_at(const NativeAudioSource& source,
                             rust::Slice<const std::uint8_t> payload,
@@ -625,7 +603,6 @@ std::unique_ptr<NativeAudioTrack> create_microphone_track(
   auto state = std::make_unique<NativeAudioTrack::State>();
   state->track = std::move(track);
   state->microphone_source = std::move(source);
-  state->signaling_thread = factory.signaling_thread();
   return std::make_unique<NativeAudioTrack>(std::move(state));
 }
 std::unique_ptr<NativeAudioTrack> create_audio_track(
@@ -638,20 +615,8 @@ std::unique_ptr<NativeAudioTrack> create_audio_track(
   if (!track) return nullptr;
   auto state = std::make_unique<NativeAudioTrack::State>();
   state->track = std::move(track);
-  state->signaling_thread = factory.signaling_thread();
   state->opus_frames = source.state()->encoded_channels != 0;
   return std::make_unique<NativeAudioTrack>(std::move(state));
-}
-std::unique_ptr<NativeAudioSink> audio_track_attach_sink(const NativeAudioTrack& track) noexcept {
-  if (track.state()->opus_frames || !track.state()->signaling_thread || !track.state()->track ||
-      track.state()->track->state() != webrtc::MediaStreamTrackInterface::kLive)
-    return nullptr;
-  auto state = std::make_unique<NativeAudioSink::State>();
-  state->track = track.state()->track;
-  state->signaling_thread = track.state()->signaling_thread;
-  state->collector = std::make_unique<ReceivedAudioCollector>();
-  state->signaling_thread->BlockingCall([&] { state->track->AddSink(state->collector.get()); });
-  return std::make_unique<NativeAudioSink>(std::move(state));
 }
 bool rtp_sender_set_audio_track(const NativeRtpSender& sender, const NativeAudioTrack& track) noexcept {
   return sender.sender()->SetTrack(track.state()->track.get());
@@ -687,7 +652,7 @@ FfiReceivedAudioFrame audio_sink_take_frame(const NativeAudioSink& sink) noexcep
       sink.state()->track->state() == webrtc::MediaStreamTrackInterface::kEnded)
     return {};
   auto frame = sink.state()->collector->Take();
-  if (!frame.valid && !sink.state()->closed.load() && sink.state()->peer &&
+  if (!frame.valid && !sink.state()->closed.load() &&
       pump_headless_audio(*sink.state()->peer)) {
     frame = sink.state()->collector->Take();
   }
@@ -703,7 +668,7 @@ bool close_audio_sink(const NativeAudioSink& sink) noexcept {
   state.signaling_thread->BlockingCall([&] {
     state.track->RemoveSink(state.collector.get());
   });
-  if (state.peer) state.peer->release_audio_receiver(state.receiver_id);
+  state.peer->release_audio_receiver(state.receiver_id);
   return true;
 }
 std::unique_ptr<NativeEncodedAudioSink> rtp_receiver_attach_encoded_audio_sink(

@@ -25,8 +25,7 @@ class NativeAudioTrack;
 
 struct FfiAudioProcessingConfig;
 void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
-                              const FfiAudioProcessingConfig& settings,
-                              const webrtc::AudioOptions& options) noexcept;
+                              const FfiAudioProcessingConfig& settings) noexcept;
 
 class NativeAudioSource final {
  public:
@@ -82,19 +81,9 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
                            rust::Slice<const std::int16_t> samples,
                            std::uint32_t sample_rate_hz,
                            std::uint8_t channels,
-                           std::int64_t timestamp_us,
-                           std::int64_t capture_time_us,
+                           std::int64_t capture_time_ms,
                            std::uint8_t& failure,
                            std::int32_t& processing_error) noexcept;
-bool audio_source_push_opus(const NativeAudioSource& source,
-                            rust::Slice<const std::uint8_t> payload,
-                            std::uint32_t rtp_timestamp,
-                            std::uint32_t samples_per_channel) noexcept;
-bool audio_source_push_opus_at(const NativeAudioSource& source,
-                              rust::Slice<const std::uint8_t> payload,
-                              std::uint32_t rtp_timestamp,
-                              std::uint32_t samples_per_channel,
-                              std::int64_t capture_time_us) noexcept;
 bool audio_source_push_opus_with_level_at(const NativeAudioSource& source,
                               rust::Slice<const std::uint8_t> payload,
                               std::uint32_t rtp_timestamp,
@@ -106,7 +95,6 @@ std::unique_ptr<NativeAudioTrack> create_microphone_track(
 std::unique_ptr<NativeAudioTrack> create_audio_track(
     const NativePeerConnectionFactory& factory, const NativeAudioSource& source,
     rust::Str id) noexcept;
-std::unique_ptr<NativeAudioSink> audio_track_attach_sink(const NativeAudioTrack& track) noexcept;
 bool rtp_sender_set_audio_track(const NativeRtpSender& sender, const NativeAudioTrack& track) noexcept;
 std::unique_ptr<NativeAudioSink> rtp_receiver_attach_audio_sink(
     const NativePeerConnection& peer, const NativeRtpReceiver& receiver) noexcept;

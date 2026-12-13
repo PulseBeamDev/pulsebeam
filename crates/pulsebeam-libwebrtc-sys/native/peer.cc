@@ -1233,7 +1233,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       return nullptr;
     }
     webrtc::AudioProcessing::Config config;
-    ConfigureAudioProcessing(config, processing, {});
+    ConfigureAudioProcessing(config, processing);
     requested_processing = config;
     dependencies.audio_processing_builder =
         std::make_unique<RetainedAudioProcessingBuilder>(config, processing_selection);

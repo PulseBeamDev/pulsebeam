@@ -107,6 +107,15 @@ fn missing() -> PeerError {
         "resource does not belong to this session",
     )
 }
+fn opus_error(value: crate::OpusInputError) -> PeerError {
+    let kind = match value {
+        crate::OpusInputError::Backpressure => PeerErrorKind::ResourceExhausted,
+        crate::OpusInputError::Released => PeerErrorKind::Closed,
+        _ => PeerErrorKind::InvalidParameter,
+    };
+    error(kind, &value.to_string())
+}
+
 fn codec_error(value: CodecError) -> PeerError {
     PeerError {
         kind: PeerErrorKind::InvalidParameter,
@@ -1102,36 +1111,6 @@ impl<R: SessionRuntime> Session<R> {
         Ok(id)
     }
 
-    /// Read the native PCM capture timeline without pumping engine work.
-    pub fn pcm_capture_time_now(
-        &mut self,
-        source: SessionSourceId,
-    ) -> Result<std::time::Duration, PeerError> {
-        self.check_open()?;
-        let Some(Source::Pcm(source)) = self.sources.get(&source) else {
-            return Err(missing());
-        };
-        source
-            .capture_time_now()
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
-    }
-
-    /// Submit PCM with an actual capture instant mapped into the native domain.
-    pub fn push_pcm_at(
-        &mut self,
-        source: SessionSourceId,
-        frame: &crate::AudioPcmFrame,
-        capture_time: std::time::Duration,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let Some(Source::Pcm(source)) = self.sources.get(&source) else {
-            return Err(missing());
-        };
-        source
-            .push_frame_at(frame, capture_time)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
-    }
-
     /// Submit a raw frame with capture time in the native clock's timeline.
     /// The engine retains its own frame-dropping and RTP timestamp semantics.
     pub fn push_raw_video(
@@ -1226,16 +1205,53 @@ impl<R: SessionRuntime> Session<R> {
         Ok(id)
     }
 
+    /// Read the native PCM capture timeline without pumping engine work.
+    pub fn pcm_capture_time_now(
+        &mut self,
+        source: SessionSourceId,
+    ) -> Result<std::time::Duration, PeerError> {
+        self.check_open()?;
+        let Some(Source::Pcm(source)) = self.sources.get(&source) else {
+            return Err(missing());
+        };
+        source
+            .capture_time_now()
+            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+    }
+
+    /// Submit PCM with an actual capture instant mapped into the native domain.
+    pub fn push_pcm_at(
+        &mut self,
+        source: SessionSourceId,
+        frame: &crate::AudioPcmFrame,
+        capture_time: std::time::Duration,
+    ) -> Result<(), PeerError> {
+        self.submit_pcm(source, frame, Some(capture_time))
+    }
+
     pub fn push_pcm(
         &mut self,
         source: SessionSourceId,
         frame: &crate::AudioPcmFrame,
     ) -> Result<(), PeerError> {
+        self.submit_pcm(source, frame, None)
+    }
+
+    fn submit_pcm(
+        &mut self,
+        source: SessionSourceId,
+        frame: &crate::AudioPcmFrame,
+        capture: Option<std::time::Duration>,
+    ) -> Result<(), PeerError> {
         self.check_open()?;
         let Some(Source::Pcm(source)) = self.sources.get(&source) else {
             return Err(missing());
         };
-        source.push_frame(frame).map_err(|e| {
+        match capture {
+            Some(time) => source.push_frame_at(frame, time),
+            None => source.push_frame(frame),
+        }
+        .map_err(|e| {
             let kind = match e {
                 crate::AudioFrameError::ProcessingFailed(_) => PeerErrorKind::Internal,
                 crate::AudioFrameError::UnsupportedProcessing => {
@@ -1259,9 +1275,7 @@ impl<R: SessionRuntime> Session<R> {
         let Some(Source::Opus(source)) = self.sources.get(&source) else {
             return Err(missing());
         };
-        source
-            .capture_time_now()
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+        source.capture_time_now().map_err(opus_error)
     }
 
     /// Submit actual capture timing mapped into opus_capture_time_now's domain.
@@ -1276,9 +1290,7 @@ impl<R: SessionRuntime> Session<R> {
         let Some(Source::Opus(source)) = self.sources.get(&source) else {
             return Err(missing());
         };
-        source
-            .push_opus_at(frame, capture_time)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+        source.push_opus_at(frame, capture_time).map_err(opus_error)
     }
 
     /// Submit mapped capture timing with independent producer RFC6464 metadata.
@@ -1295,7 +1307,7 @@ impl<R: SessionRuntime> Session<R> {
         };
         source
             .push_opus_at_with_audio_level(frame, capture_time, level)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+            .map_err(opus_error)
     }
 
     pub fn push_opus(
@@ -1307,9 +1319,7 @@ impl<R: SessionRuntime> Session<R> {
         let Some(Source::Opus(source)) = self.sources.get(&source) else {
             return Err(missing());
         };
-        source
-            .push_opus(frame)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+        source.push_opus(frame).map_err(opus_error)
     }
     /// Submit producer RFC6464 metadata without exposing sequence-bound handles.
     pub fn push_opus_with_audio_level(
@@ -1324,7 +1334,7 @@ impl<R: SessionRuntime> Session<R> {
         };
         source
             .push_opus_with_audio_level(frame, level)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
+            .map_err(opus_error)
     }
     pub fn push_video(
         &mut self,
@@ -1960,36 +1970,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .request_keyframe()
     }
-    pub fn attach_pcm_audio(&mut self, receiver: SessionReceiverId) -> Result<(), PeerError> {
-        self.attach_pcm(receiver)
-    }
-
-    /// Detach either selected audio receive mode without changing video sinks.
-    pub fn detach_audio(&mut self, receiver: SessionReceiverId) -> Result<(), PeerError> {
-        if self
-            .receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .media_type()
-            != crate::MediaType::Audio
-        {
-            return Err(error(
-                PeerErrorKind::InvalidParameter,
-                "receiver is not audio",
-            ));
-        }
-        self.close_media_sink(receiver)
-    }
-
-    /// Caller-paced headless playout, sharing the exclusive receiver mode.
-    pub fn try_pcm_audio_frame(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<crate::DecodedAudioFrame>, PeerError> {
-        self.try_pcm_frame(receiver)
-    }
-
     fn receiver_without_sink(
         &self,
         receiver: SessionReceiverId,
@@ -2168,7 +2148,6 @@ impl<R: SessionRuntime> Session<R> {
         let sink = self.raw_video_sink(receiver)?;
         Ok(sink.try_next_frame())
     }
-    /// Pop a native raw-sink control callback without pumping native work.
     pub fn try_audio_frame(
         &mut self,
         receiver: SessionReceiverId,

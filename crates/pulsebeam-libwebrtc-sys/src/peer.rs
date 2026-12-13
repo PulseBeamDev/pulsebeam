@@ -1242,7 +1242,6 @@ impl PeerConnectionFactory {
         source: &EncodedAudioSource,
     ) -> Result<AudioTrack, PeerError> {
         self.create_audio_track(id, source.source())
-            .map(AudioTrack::mark_opus_frames)
     }
 
     pub fn create_audio_track(
