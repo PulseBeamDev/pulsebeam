@@ -74,7 +74,11 @@ impl Config {
             .as_nanos()
             .div_ceil(self.tick.as_nanos());
         let threshold = u32::try_from(sweeps).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut kernel = KernelConfig::default().retx_threshold(threshold);
+        // Controlled RTC sockets choose their own ports from 49152..=65535
+        // before binding in the kernel. Give auto-binds a disjoint equal range.
+        let mut kernel = KernelConfig::default()
+            .ephemeral_ports(32768..=49151)
+            .retx_threshold(threshold);
         if let Some(window) = self.tcp_window {
             kernel = kernel.send_buf_cap(window.get()).recv_buf_cap(window.get());
         }

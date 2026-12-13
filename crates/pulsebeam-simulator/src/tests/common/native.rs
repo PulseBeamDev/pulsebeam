@@ -809,6 +809,8 @@ mod tests {
             .expect("valid simulation topology");
         sim.start(host, async {
             let source = NetworkAddress::new("192.168.0.2".parse().unwrap(), 49152).unwrap();
+            let other = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+            assert!(other.local_addr().unwrap().port() < source.port());
             let mut flows = Flows::default();
             for _ in 0..3 {
                 let socket = Arc::new(UdpSocket::bind(udp_bind_addr(source)).await.unwrap());
