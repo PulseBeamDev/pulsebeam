@@ -229,66 +229,10 @@ pub use raw_video_frame::{
 };
 pub use source_encoded_video::{RecordableVideoFrame, VideoSourceEncodedSink};
 pub use video_sink_wants::{VideoSinkAggregates, VideoSinkFrameSize, VideoSinkWants};
-mod camera_options;
-mod camera_sink;
 mod decoded_video_observer;
 pub use decoded_video_observer::{DecodedVideoFrameObservation, DecodedVideoFrameObserver};
 use decoded_video_observer::{RustDecodedVideoObserver, decoded_video_frame_observed};
 mod encoded_video_observer;
-pub use encoded_video_observer::{EncodedVideoFrameObservation, EncodedVideoFrameObserver};
-use encoded_video_observer::{
-    RustEncodedVideoObserver, encoded_video_frame_observed, encoded_video_observer_closed,
-};
-mod desktop_frame;
-mod desktop_memory;
-#[cfg(feature = "native")]
-pub use desktop_memory::{
-    DesktopMemory, DesktopMemoryFactory, DesktopMemoryFactoryHandle, DesktopMemoryInfo,
-};
-use desktop_memory::{
-    RustDesktopMemoryFactory, RustDesktopMemoryLease, desktop_memory_factory_create,
-    desktop_memory_factory_present,
-};
-mod desktop_metadata;
-#[cfg(feature = "native")]
-pub use desktop_metadata::{DesktopCaptureMetadata, DesktopCaptureMetadataSnapshot};
-mod desktop_receiver;
-#[cfg(feature = "native")]
-pub use camera_options::{
-    CameraCaptureOptions, CameraInitializationObserver, CameraInitializationObserverHandle,
-    CameraInitializationStatus, CameraOptionSettings,
-};
-use camera_options::{RustCameraInitializationObserver, camera_options_initialized};
-#[cfg(feature = "native")]
-pub use camera_sink::{RawCameraFrame, RawCameraFrameSnapshot, RawCameraSink, RawCameraSinkHandle};
-use camera_sink::{RustRawCameraSink, camera_raw_frame, camera_raw_sink_present};
-#[cfg(feature = "native")]
-pub use desktop_frame::{
-    CapturedDesktopFrame, DesktopFrame, DesktopFrameInfo, DesktopFrameMetadata,
-    DesktopFrameSnapshot, DesktopRect, DesktopSharedMemoryInfo,
-};
-#[cfg(feature = "native")]
-pub use desktop_receiver::{
-    DesktopCaptureReceiver, DesktopCaptureReceiverHandle, DesktopCaptureResult,
-    DesktopSelectionObserver, DesktopSelectionObserverHandle,
-};
-use desktop_receiver::{
-    RustDesktopCaptureReceiver, RustDesktopSelectionObserver, desktop_receiver_present,
-    desktop_receiver_result, desktop_receiver_start, desktop_selection_notify,
-    desktop_selection_present,
-};
-#[cfg(feature = "native")]
-mod camera_device_info;
-#[cfg(feature = "native")]
-mod desktop_capture;
-#[cfg(feature = "native")]
-pub use camera_device_info::{CameraDeviceInfo, CameraDeviceName, CameraDeviceNameCapacities};
-#[cfg(feature = "native")]
-pub use desktop_capture::{
-    DesktopCaptureKind, DesktopCaptureOptions, DesktopCaptureSettings, DesktopScreenCastStream,
-    DesktopXDisplay, PipeWireCaptureSettings,
-};
-
 pub(crate) use codec::{
     RustVideoDecoder, RustVideoDecoderFactory, RustVideoEncoder, RustVideoEncoderFactory,
     decoder_configure_value, decoder_decode, decoder_decode_value, decoder_factory_create,
@@ -301,6 +245,10 @@ pub(crate) use codec::{
     encoder_init, encoder_init_value, encoder_is_valid, encoder_loss_notification,
     encoder_packet_loss, encoder_register_callback, encoder_register_callback_value,
     encoder_release, encoder_rtt, encoder_set_rates, encoder_set_rates_value,
+};
+pub use encoded_video_observer::{EncodedVideoFrameObservation, EncodedVideoFrameObserver};
+use encoded_video_observer::{
+    RustEncodedVideoObserver, encoded_video_frame_observed, encoded_video_observer_closed,
 };
 pub use event_log::{
     EventLogEnvironment, RtcEvent, RtcEventKind, RtcEventLogFactory, RtcEventLogger,
@@ -375,9 +323,8 @@ pub use peer::{
 };
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
-    SessionAudioSourceViewId, SessionBuilder, SessionCameraDeviceInfoId, SessionCameraOptionsId,
-    SessionChannelId, SessionConfig, SessionDecodedImageCallbackId, SessionDesktopMetadataId,
-    SessionDesktopOptionsId, SessionEncodedImageCallbackId, SessionEncodedImageId,
+    SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig,
+    SessionDecodedImageCallbackId, SessionEncodedImageCallbackId, SessionEncodedImageId,
     SessionEncodedVideoBufferId, SessionEvent, SessionFrameTransformerId, SessionPeerId,
     SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId, SessionRuntime,
     SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTrackId, SessionTransceiverId,
@@ -388,9 +335,8 @@ pub use production::{
 };
 #[cfg(feature = "native")]
 pub use video::{
-    CameraCapture, CameraCaptureStatus, CameraControlError, CameraDevice, CameraFormat,
-    CameraPixelFormat, CameraSettings, ScreenCapture, ScreenCaptureStatus, ScreenSource,
-    WindowCapture, WindowSource,
+    CameraCapture, CameraCaptureStatus, CameraDevice, CameraFormat, CameraPixelFormat,
+    ScreenCapture, ScreenCaptureStatus, ScreenSource, WindowCapture, WindowSource,
 };
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, EncodedVideoSink, MediaType,

@@ -1438,113 +1438,6 @@ impl PeerConnectionFactory {
             .collect())
     }
 
-    /// Construct real SDK options. defaults initializes native platform
-    /// resources; false is the empty SDK constructor. selected_environment
-    /// chooses this factory's actual Environment rather than the SDK global clock.
-    #[cfg(feature = "native")]
-    pub fn desktop_capture_options(
-        &self,
-        defaults: bool,
-        selected_environment: bool,
-    ) -> Result<crate::DesktopCaptureOptions, PeerError> {
-        self.require_native_capture()?;
-        let native = ffi::desktop_options_new(
-            self.native(),
-            self.0._environment.native(),
-            defaults,
-            selected_environment,
-        );
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "SDK desktop options unavailable".into(),
-            });
-        }
-        let clock = if selected_environment {
-            self.0._environment.clock().map_err(|e| PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: e.to_string(),
-            })?
-        } else {
-            crate::Clock::real_time().map_err(|e| PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: e.to_string(),
-            })?
-        };
-        Ok(crate::DesktopCaptureOptions::new(
-            native,
-            self.0.clone(),
-            clock,
-        ))
-    }
-    /// Use the selected SDK screen/window/generic factory without fallback or
-    /// source-list filtering. None preserves the native unselected/default
-    /// state; Some is forwarded even for SDK restore-token identities.
-    #[cfg(feature = "native")]
-    pub fn create_desktop_capture(
-        &self,
-        options: &crate::DesktopCaptureOptions,
-        kind: crate::DesktopCaptureKind,
-        source_id: Option<i64>,
-    ) -> Result<crate::ScreenCapture, PeerError> {
-        self.create_desktop_capture_with_callbacks(options, kind, source_id, None, None)
-    }
-    /// Install the actual SDK callback and delegated observer before selection
-    /// and Start, so synchronous initialization notifications are not missed.
-    #[cfg(feature = "native")]
-    pub fn create_desktop_capture_with_callbacks(
-        &self,
-        options: &crate::DesktopCaptureOptions,
-        kind: crate::DesktopCaptureKind,
-        source_id: Option<i64>,
-        receiver: Option<&crate::DesktopCaptureReceiverHandle>,
-        observer: Option<&crate::DesktopSelectionObserverHandle>,
-    ) -> Result<crate::ScreenCapture, PeerError> {
-        self.create_desktop_capture_with_providers(
-            options, kind, source_id, receiver, observer, None,
-        )
-    }
-    /// A selected memory factory is rejected before source creation: the pinned
-    /// Linux SDK capturers inherit the unsupported/no-op setter. Other callback
-    /// registrations are installed before native selection and Start.
-    #[cfg(feature = "native")]
-    pub fn create_desktop_capture_with_providers(
-        &self,
-        options: &crate::DesktopCaptureOptions,
-        kind: crate::DesktopCaptureKind,
-        source_id: Option<i64>,
-        receiver: Option<&crate::DesktopCaptureReceiverHandle>,
-        observer: Option<&crate::DesktopSelectionObserverHandle>,
-        memory_factory: Option<&crate::DesktopMemoryFactoryHandle>,
-    ) -> Result<crate::ScreenCapture, PeerError> {
-        self.require_native_capture()?;
-        options.compatible(&self.0)?;
-        if memory_factory.is_some() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "pinned Linux capturers do not consume SharedMemoryFactory".into(),
-            });
-        }
-        let source = self.create_video_source()?;
-        let mut message = String::new();
-        let native = ffi::create_desktop_capture(
-            source.native(),
-            options.value(),
-            kind.tag(),
-            source_id.is_some(),
-            source_id.unwrap_or_default(),
-            crate::desktop_receiver::RustDesktopCaptureReceiver::new(receiver),
-            crate::desktop_receiver::RustDesktopSelectionObserver::new(observer),
-            &mut message,
-        );
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Operation,
-                message,
-            });
-        }
-        Ok(crate::ScreenCapture::new(native, source))
-    }
     /// Select a display for caller-paced capture into a regular video track.
     #[cfg(feature = "native")]
     pub fn open_screen(&self, screen_id: i64) -> Result<crate::ScreenCapture, PeerError> {
@@ -1573,43 +1466,6 @@ impl PeerConnectionFactory {
         Ok(crate::ScreenCapture::new(native, source))
     }
 
-    /// Create the real empty SDK camera-options value. Its Linux backend flags
-    /// initially remain false; no default device or session is initialized.
-    #[cfg(feature = "native")]
-    pub fn create_camera_options(&self) -> Result<crate::CameraCaptureOptions, PeerError> {
-        self.require_native_capture()?;
-        let native = ffi::camera_options_new(self.native());
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "SDK camera options unavailable".into(),
-            });
-        }
-        Ok(crate::CameraCaptureOptions::new(native, self.0.clone()))
-    }
-
-    /// Create a stable SDK DeviceInfo product. A native null result stays
-    /// None, distinct from a live product reporting zero devices.
-    #[cfg(feature = "native")]
-    pub fn create_camera_device_info(&self) -> Result<Option<crate::CameraDeviceInfo>, PeerError> {
-        self.require_native_capture()?;
-        let native = ffi::camera_info_new(self.native());
-        Ok((!native.is_null()).then(|| crate::CameraDeviceInfo::new(native, self.0.clone())))
-    }
-    /// Use the SDK options-taking DeviceInfo overload, retaining an independent
-    /// options copy through the product's final native release. Native null is None.
-    #[cfg(feature = "native")]
-    pub fn create_camera_device_info_with_options(
-        &self,
-        options: &crate::CameraCaptureOptions,
-    ) -> Result<Option<crate::CameraDeviceInfo>, PeerError> {
-        self.require_native_capture()?;
-        options.consumable(&self.0)?;
-        let selected = options.try_clone()?;
-        let native = ffi::camera_info_new_with_options(self.native(), selected.value());
-        Ok((!native.is_null())
-            .then(|| crate::CameraDeviceInfo::new(native, self.0.clone()).with_options(selected)))
-    }
     /// List physical cameras on supported native artifacts. Empty is valid
     /// and does not indicate an error on a headless host.
     #[cfg(feature = "native")]
@@ -1633,56 +1489,6 @@ impl PeerConnectionFactory {
             .collect())
     }
 
-    /// Complete capabilities without filtering signed/default/interlace fields.
-    #[cfg(feature = "native")]
-    pub fn camera_capabilities(
-        &self,
-        device_id: &str,
-    ) -> Result<Vec<crate::CameraSettings>, crate::CameraControlError> {
-        self.require_native_capture()
-            .map_err(crate::CameraControlError::Binding)?;
-        let reply =
-            ffi::camera_device_control(device_id, 0, &crate::CameraSettings::default().native());
-        crate::CameraControlError::check(reply.status, reply.native_result)?;
-        Ok(reply
-            .capabilities
-            .into_iter()
-            .map(crate::CameraSettings::from_native)
-            .collect())
-    }
-    #[cfg(feature = "native")]
-    pub fn camera_orientation(
-        &self,
-        device_id: &str,
-    ) -> Result<crate::VideoRotation, crate::CameraControlError> {
-        self.require_native_capture()
-            .map_err(crate::CameraControlError::Binding)?;
-        let reply =
-            ffi::camera_device_control(device_id, 1, &crate::CameraSettings::default().native());
-        crate::CameraControlError::check(reply.status, reply.native_result)?;
-        Ok(crate::VideoRotation::from_degrees(reply.orientation))
-    }
-    /// Native matched capability index plus complete returned settings.
-    #[cfg(feature = "native")]
-    pub fn best_camera_capability(
-        &self,
-        device_id: &str,
-        requested: &crate::CameraSettings,
-    ) -> Result<(i32, crate::CameraSettings), crate::CameraControlError> {
-        self.require_native_capture()
-            .map_err(crate::CameraControlError::Binding)?;
-        let reply = ffi::camera_device_control(device_id, 2, &requested.native());
-        crate::CameraControlError::check(reply.status, reply.native_result)?;
-        let value = reply
-            .capabilities
-            .into_iter()
-            .next()
-            .expect("successful native capability match");
-        Ok((
-            reply.matched_index,
-            crate::CameraSettings::from_native(value),
-        ))
-    }
     /// Enumerate formats advertised by a camera. Refresh after device changes.
     #[cfg(feature = "native")]
     pub fn camera_formats(&self, device_id: &str) -> Result<Vec<crate::CameraFormat>, PeerError> {
@@ -1712,49 +1518,6 @@ impl PeerConnectionFactory {
             .collect())
     }
 
-    /// Create a native camera without starting it or selecting a substitute
-    /// capability. Use start_device with complete CameraSettings explicitly.
-    #[cfg(feature = "native")]
-    pub fn create_camera(&self, device_id: &str) -> Result<crate::CameraCapture, PeerError> {
-        self.require_native_capture()?;
-        let source = self.create_video_source()?;
-        let mut message = String::new();
-        let native = ffi::create_camera(source.native(), device_id, &mut message);
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Operation,
-                message,
-            });
-        }
-        Ok(crate::CameraCapture::new(native, source))
-    }
-    /// Use SDK Create(options, id), without starting or choosing a capability.
-    /// The selected options and descriptor lease outlive their original owner.
-    #[cfg(feature = "native")]
-    pub fn create_camera_with_options(
-        &self,
-        options: &crate::CameraCaptureOptions,
-        device_id: &str,
-    ) -> Result<crate::CameraCapture, PeerError> {
-        self.require_native_capture()?;
-        options.consumable(&self.0)?;
-        let selected = options.try_clone()?;
-        let source = self.create_video_source()?;
-        let mut message = String::new();
-        let native = ffi::create_camera_with_options(
-            source.native(),
-            selected.value(),
-            device_id,
-            &mut message,
-        );
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Operation,
-                message,
-            });
-        }
-        Ok(crate::CameraCapture::new(native, source).with_options(selected))
-    }
     /// Open a selected camera into a regular local video source. Camera
     /// start/stop are explicit; no physical camera is required for CI.
     #[cfg(feature = "native")]

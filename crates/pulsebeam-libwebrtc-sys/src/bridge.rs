@@ -739,83 +739,6 @@ pub(super) mod ffi {
         display_id: i64,
     }
 
-    #[derive(Default)]
-    struct FfiDesktopOptions {
-        use_update_notifications: bool,
-        disable_effects: bool,
-        detect_updated_region: bool,
-        prefer_cursor_embedded: bool,
-        pipewire_supported: bool,
-        allow_pipewire: bool,
-        width: u32,
-        height: u32,
-        pipewire_use_damage_region: bool,
-        x11_supported: bool,
-        has_x_display: bool,
-        has_screencast_stream: bool,
-        has_full_screen_window_detector: bool,
-    }
-    #[derive(Default)]
-    struct FfiDesktopRect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[derive(Default)]
-    struct FfiDesktopFrameInfo {
-        width: i32,
-        height: i32,
-        stride: i32,
-        pixel_format: u32,
-        left: i32,
-        top: i32,
-        scale_factor: f32,
-        rect_valid: bool,
-        rect: FfiDesktopRect,
-        dpi_x: i32,
-        dpi_y: i32,
-        has_device_scale: bool,
-        device_scale: f32,
-        may_contain_cursor: bool,
-        capture_time_ms: i64,
-        capturer_id: u32,
-        icc_profile: Vec<u8>,
-        updated_region: Vec<FfiDesktopRect>,
-        has_cpu_data: bool,
-        has_texture: bool,
-        has_shared_memory: bool,
-        shared_memory_size: usize,
-        shared_memory_id: i32,
-        shared_memory_has_handle: bool,
-    }
-    #[derive(Default)]
-    struct FfiDesktopBytes {
-        status: u8,
-        bytes: Vec<u8>,
-    }
-    struct FfiDesktopMemoryInfo {
-        size: usize,
-        id: i32,
-        has_handle: bool,
-    }
-    struct FfiDesktopFd {
-        fd: i32,
-        error: i32,
-    }
-    #[derive(Default)]
-    struct FfiDesktopMetadata {
-        session_handle: String,
-        pipewire_stream_node_id: u32,
-        has_proxy: bool,
-        has_cancellable: bool,
-    }
-    #[derive(Default)]
-    struct FfiDesktopControl {
-        status: u8,
-        flag: bool,
-        sources: Vec<FfiScreenSource>,
-    }
     struct FfiCameraFormat {
         width: u32,
         height: u32,
@@ -823,55 +746,6 @@ pub(super) mod ffi {
         pixel_format: i32,
     }
 
-    #[derive(Default)]
-    struct FfiCameraSettings {
-        width: i32,
-        height: i32,
-        max_fps: i32,
-        pixel_format: i32,
-        interlaced: bool,
-    }
-    #[derive(Default)]
-    struct FfiCameraControl {
-        status: u8,
-        native_result: i32,
-        flag: bool,
-        device_name: String,
-        settings: FfiCameraSettings,
-    }
-    #[derive(Default)]
-    struct FfiCameraDeviceControl {
-        status: u8,
-        native_result: i32,
-        orientation: u16,
-        matched_index: i32,
-        capabilities: Vec<FfiCameraSettings>,
-    }
-    #[derive(Default)]
-    struct FfiCameraInfoRequest {
-        kind: u8,
-        index: u32,
-        id: String,
-        title: String,
-        name_capacity: u32,
-        unique_capacity: u32,
-        product_present: bool,
-        product_capacity: u32,
-        x: u32,
-        y: u32,
-        settings: FfiCameraSettings,
-    }
-    #[derive(Default)]
-    struct FfiCameraInfoReply {
-        status: u8,
-        native_result: i32,
-        count: u32,
-        rotation: u16,
-        settings: FfiCameraSettings,
-        name: Vec<u8>,
-        unique_id: Vec<u8>,
-        product_id: Vec<u8>,
-    }
     struct FfiCameraDevice {
         name: String,
         id: String,
@@ -1090,26 +964,6 @@ pub(super) mod ffi {
     }
     extern "Rust" {
         fn copy_native_bytes(data: &[u8]) -> Vec<u8>;
-        type RustDesktopMemoryFactory;
-        type RustDesktopMemoryLease;
-        fn desktop_memory_factory_present(source: &RustDesktopMemoryFactory) -> bool;
-        fn desktop_memory_factory_create(
-            source: &RustDesktopMemoryFactory,
-            size: usize,
-        ) -> UniquePtr<NativeDesktopMemory>;
-        type RustDesktopCaptureReceiver;
-        type RustDesktopSelectionObserver;
-        fn desktop_receiver_present(source: &RustDesktopCaptureReceiver) -> bool;
-        fn desktop_receiver_start(source: &RustDesktopCaptureReceiver);
-        fn desktop_receiver_result(
-            source: &RustDesktopCaptureReceiver,
-            result: i32,
-            frame: UniquePtr<NativeDesktopFrame>,
-        );
-        fn desktop_selection_present(source: &RustDesktopSelectionObserver) -> bool;
-        fn desktop_selection_notify(source: &RustDesktopSelectionObserver, event: u8);
-        type RustCameraInitializationObserver;
-        fn camera_options_initialized(source: &RustCameraInitializationObserver, status: i32);
         type RustEncodedVideoObserver;
         fn encoded_video_observer_closed(source: &RustEncodedVideoObserver);
         fn encoded_video_frame_observed(
@@ -1123,15 +977,6 @@ pub(super) mod ffi {
             frame: UniquePtr<NativeRawVideoFrame>,
             native_observed_at_us: i64,
         );
-        type RustRawCameraSink;
-        fn camera_raw_sink_present(source: &RustRawCameraSink) -> bool;
-        fn camera_raw_frame(
-            source: &RustRawCameraSink,
-            bytes: &mut [u8],
-            settings: FfiCameraSettings,
-            rotation: u16,
-            capture_time: i64,
-        ) -> i32;
         type RustFrameTransformerProvider;
         fn frame_transformer_provider_transform(
             provider: &RustFrameTransformerProvider,
@@ -2076,165 +1921,6 @@ pub(super) mod ffi {
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
         type NativePeerConnection;
         type NativeDataChannel;
-        type NativeDesktopMemory;
-        fn desktop_memory_new(
-            size: usize,
-            id: i32,
-            heap: bool,
-            error: &mut i32,
-        ) -> UniquePtr<NativeDesktopMemory>;
-        fn desktop_memory_map(
-            fd: i32,
-            size: usize,
-            id: i32,
-            error: &mut i32,
-        ) -> UniquePtr<NativeDesktopMemory>;
-        fn desktop_memory_info(memory: &NativeDesktopMemory) -> FfiDesktopMemoryInfo;
-        fn desktop_memory_read(
-            memory: &NativeDesktopMemory,
-            offset: usize,
-            size: usize,
-        ) -> FfiDesktopBytes;
-        fn desktop_memory_write(
-            memory: Pin<&mut NativeDesktopMemory>,
-            offset: usize,
-            bytes: &[u8],
-        ) -> bool;
-        fn desktop_memory_fd(memory: &NativeDesktopMemory) -> FfiDesktopFd;
-        fn desktop_memory_retain(
-            memory: Pin<&mut NativeDesktopMemory>,
-            lease: Box<RustDesktopMemoryLease>,
-        );
-        type NativeDesktopFrame;
-        fn desktop_frame_shared(
-            width: i32,
-            height: i32,
-            stride: i32,
-            format: u32,
-            offset: usize,
-            memory: UniquePtr<NativeDesktopMemory>,
-            factory: Box<RustDesktopMemoryFactory>,
-            create: bool,
-            error: &mut u8,
-        ) -> UniquePtr<NativeDesktopFrame>;
-        fn desktop_frame_fd(frame: &NativeDesktopFrame) -> FfiDesktopFd;
-        fn desktop_frame_new(width: i32, height: i32, format: u32)
-        -> UniquePtr<NativeDesktopFrame>;
-        fn desktop_frame_copy(frame: &NativeDesktopFrame) -> UniquePtr<NativeDesktopFrame>;
-        fn desktop_frame_info(frame: &NativeDesktopFrame) -> FfiDesktopFrameInfo;
-        fn desktop_frame_write_info(
-            frame: Pin<&mut NativeDesktopFrame>,
-            info: &FfiDesktopFrameInfo,
-        ) -> u8;
-        fn desktop_frame_pixels(
-            frame: &NativeDesktopFrame,
-            pixel: bool,
-            x: i32,
-            y: i32,
-        ) -> FfiDesktopBytes;
-        fn desktop_frame_black(frame: Pin<&mut NativeDesktopFrame>, write: bool) -> u8;
-        fn desktop_frame_is_black(frame: &NativeDesktopFrame) -> u8;
-        fn desktop_frame_copy_metadata(
-            frame: Pin<&mut NativeDesktopFrame>,
-            source: &NativeDesktopFrame,
-        ) -> u8;
-        fn desktop_frame_copy_buffer(
-            frame: Pin<&mut NativeDesktopFrame>,
-            bytes: &[u8],
-            offset: usize,
-            stride: i32,
-            dest: &FfiDesktopRect,
-        ) -> u8;
-        fn desktop_frame_copy_pixels(
-            frame: Pin<&mut NativeDesktopFrame>,
-            source: &NativeDesktopFrame,
-            x: i32,
-            y: i32,
-            dest: &FfiDesktopRect,
-        ) -> u8;
-        fn desktop_frame_copy_info(
-            frame: Pin<&mut NativeDesktopFrame>,
-            source: Pin<&mut NativeDesktopFrame>,
-            move_info: bool,
-        ) -> u8;
-        fn desktop_frame_copy_intersection(
-            frame: Pin<&mut NativeDesktopFrame>,
-            source: &NativeDesktopFrame,
-            horizontal_scale: f64,
-            vertical_scale: f64,
-        ) -> u8;
-        type NativeCameraOptions;
-        fn camera_options_new(
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeCameraOptions>;
-        fn camera_options_clone(options: &NativeCameraOptions) -> UniquePtr<NativeCameraOptions>;
-        fn camera_options_flags(options: &NativeCameraOptions) -> u8;
-        fn camera_options_write(options: &NativeCameraOptions, v4l2: bool, pipewire: bool) -> bool;
-        fn camera_options_set_fd(options: &NativeCameraOptions, fd: i32) -> bool;
-        fn camera_options_initialize(
-            options: &NativeCameraOptions,
-            observer: &RustCameraInitializationObserver,
-        ) -> i32;
-        type NativeCameraDeviceInfo;
-        fn camera_info_new(
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeCameraDeviceInfo>;
-        fn camera_info_new_with_options(
-            factory: &NativePeerConnectionFactory,
-            options: &NativeCameraOptions,
-        ) -> UniquePtr<NativeCameraDeviceInfo>;
-        fn camera_info_query(
-            info: &NativeCameraDeviceInfo,
-            request: &FfiCameraInfoRequest,
-        ) -> FfiCameraInfoReply;
-        fn camera_info_close(info: &NativeCameraDeviceInfo);
-        type NativeDesktopOptions;
-        fn desktop_options_new(
-            factory: &NativePeerConnectionFactory,
-            environment: &NativeEnvironment,
-            defaults: bool,
-            selected_environment: bool,
-        ) -> UniquePtr<NativeDesktopOptions>;
-        fn desktop_options_clone(options: &NativeDesktopOptions)
-        -> UniquePtr<NativeDesktopOptions>;
-        fn desktop_options_read(options: &NativeDesktopOptions) -> FfiDesktopOptions;
-        fn desktop_is_wayland(options: &NativeDesktopOptions) -> u8;
-        fn desktop_options_write(options: &NativeDesktopOptions, fields: &FfiDesktopOptions) -> u8;
-        fn desktop_options_time_us(options: &NativeDesktopOptions) -> i64;
-        fn desktop_options_clock_matches(
-            options: &NativeDesktopOptions,
-            clock: &NativeClock,
-        ) -> bool;
-        fn desktop_options_resource(
-            options: &NativeDesktopOptions,
-            kind: u8,
-        ) -> UniquePtr<NativeDesktopOptions>;
-        fn desktop_resource_create(
-            options: &NativeDesktopOptions,
-            kind: u8,
-            name: &str,
-        ) -> UniquePtr<NativeDesktopOptions>;
-        fn desktop_options_set_resource(
-            options: &NativeDesktopOptions,
-            kind: u8,
-            present: bool,
-            resource: &NativeDesktopOptions,
-        ) -> u8;
-        fn desktop_resource_equal(
-            a: &NativeDesktopOptions,
-            b: &NativeDesktopOptions,
-            kind: u8,
-        ) -> bool;
-        fn create_desktop_capture(
-            source: &NativeVideoSource,
-            options: &NativeDesktopOptions,
-            kind: u8,
-            select: bool,
-            id: i64,
-            receiver: Box<RustDesktopCaptureReceiver>,
-            observer: Box<RustDesktopSelectionObserver>,
-            error: &mut String,
-        ) -> UniquePtr<NativeScreenCapture>;
         type NativeScreenCapture;
         type NativeCamera;
         type NativeVideoSource;
@@ -3556,63 +3242,12 @@ pub(super) mod ffi {
         fn screen_capture_status(capture: &NativeScreenCapture) -> u8;
         fn screen_capture_failed_frames(capture: &NativeScreenCapture) -> u64;
         fn close_screen(capture: &NativeScreenCapture) -> bool;
-        fn desktop_control(
-            capture: &NativeScreenCapture,
-            kind: u8,
-            id: i64,
-            x: i32,
-            y: i32,
-            width: u32,
-            height: u32,
-        ) -> FfiDesktopControl;
-        type NativeDesktopMetadata;
-        fn desktop_capture_metadata(
-            capture: &NativeScreenCapture,
-        ) -> UniquePtr<NativeDesktopMetadata>;
-        fn desktop_metadata_clone(
-            metadata: &NativeDesktopMetadata,
-        ) -> UniquePtr<NativeDesktopMetadata>;
-        fn desktop_metadata_read(metadata: &NativeDesktopMetadata) -> FfiDesktopMetadata;
-        fn desktop_metadata_equal(
-            a: &NativeDesktopMetadata,
-            b: &NativeDesktopMetadata,
-            cancellable: bool,
-        ) -> bool;
-        fn desktop_set_memory_factory(
-            capture: &NativeScreenCapture,
-            source: Box<RustDesktopMemoryFactory>,
-        ) -> u8;
-        fn desktop_set_receiver(
-            capture: &NativeScreenCapture,
-            source: Box<RustDesktopCaptureReceiver>,
-        ) -> u8;
-        fn desktop_set_selection_observer(
-            capture: &NativeScreenCapture,
-            source: Box<RustDesktopSelectionObserver>,
-        ) -> u8;
         fn camera_devices(devices: &mut Vec<FfiCameraDevice>, error: &mut String) -> bool;
-        fn camera_device_control(
-            device_id: &str,
-            kind: u8,
-            settings: &FfiCameraSettings,
-        ) -> FfiCameraDeviceControl;
         fn camera_formats(
             device_id: &str,
             formats: &mut Vec<FfiCameraFormat>,
             error: &mut String,
         ) -> bool;
-        fn create_camera(
-            source: &NativeVideoSource,
-            device_id: &str,
-            error: &mut String,
-        ) -> UniquePtr<NativeCamera>;
-        fn create_camera_with_options(
-            source: &NativeVideoSource,
-            options: &NativeCameraOptions,
-            device_id: &str,
-            error: &mut String,
-        ) -> UniquePtr<NativeCamera>;
-        fn camera_set_raw_sink(camera: &NativeCamera, source: Box<RustRawCameraSink>) -> u8;
         fn open_camera(
             source: &NativeVideoSource,
             device_id: &str,
@@ -3623,13 +3258,6 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeCamera>;
         fn camera_capture_status(camera: &NativeCamera, stale_after_ms: u64) -> u8;
         fn close_camera(camera: &NativeCamera) -> bool;
-        fn camera_control(
-            camera: &NativeCamera,
-            kind: u8,
-            rotation: u16,
-            flag: bool,
-            settings: &FfiCameraSettings,
-        ) -> FfiCameraControl;
         fn create_video_source(
             factory: &NativePeerConnectionFactory,
         ) -> UniquePtr<NativeVideoSource>;

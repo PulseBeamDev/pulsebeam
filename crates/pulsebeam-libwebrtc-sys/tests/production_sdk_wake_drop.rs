@@ -94,13 +94,6 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     let _source_sink = session.attach_video_source_sink(video_view).unwrap();
     let _track_sink = session.attach_video_track_sink(video_track).unwrap();
     let _buffer = session.create_writable_i420_buffer(2, 2).unwrap();
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    {
-        let camera = session.create_camera_options().unwrap();
-        session.clone_camera_options(camera).unwrap();
-        let desktop = session.create_desktop_options(false, true).unwrap();
-        session.clone_desktop_options(desktop).unwrap();
-    }
     // Drain setup before arming the final-owner waker for the SDK stats callback.
     let warmup = session.request_stats(peer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -98,10 +98,6 @@ resource_id!(
     SessionVideoObserverId,
     SessionAudioSourceViewId,
     SessionAudioObserverId,
-    SessionDesktopOptionsId,
-    SessionDesktopMetadataId,
-    SessionCameraOptionsId,
-    SessionCameraDeviceInfoId,
     SessionTransceiverId,
     SessionSenderId,
     SessionReceiverId,
@@ -406,14 +402,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     senders: HashMap<SessionSenderId, Resource<RtpSender>>,
     receivers: HashMap<SessionReceiverId, Resource<RtpReceiver>>,
     sources: HashMap<SessionSourceId, Source>,
-    #[cfg(feature = "native")]
-    desktop_options: HashMap<SessionDesktopOptionsId, crate::DesktopCaptureOptions>,
-    #[cfg(feature = "native")]
-    camera_device_info: HashMap<SessionCameraDeviceInfoId, crate::CameraDeviceInfo>,
-    #[cfg(feature = "native")]
-    camera_options: HashMap<SessionCameraOptionsId, crate::CameraCaptureOptions>,
-    #[cfg(feature = "native")]
-    desktop_metadata: HashMap<SessionDesktopMetadataId, crate::DesktopCaptureMetadata>,
     peers: HashMap<SessionPeerId, PeerConnection>,
     input: Option<EncodedVideoInput>,
     // Release defaults after native peer dependents, before their role owners.
@@ -811,14 +799,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             sources: HashMap::new(),
-            #[cfg(feature = "native")]
-            desktop_options: HashMap::new(),
-            #[cfg(feature = "native")]
-            camera_device_info: HashMap::new(),
-            #[cfg(feature = "native")]
-            camera_options: HashMap::new(),
-            #[cfg(feature = "native")]
-            desktop_metadata: HashMap::new(),
             video_bitrate_allocator_factory,
             video_observers: HashMap::new(),
             video_source_views: HashMap::new(),
@@ -3895,14 +3875,6 @@ impl<R: SessionRuntime> Session<R> {
         self.audio_observers.clear();
         self.audio_source_views.clear();
         self.sources.clear();
-        #[cfg(feature = "native")]
-        self.desktop_options.clear();
-        #[cfg(feature = "native")]
-        self.camera_device_info.clear();
-        #[cfg(feature = "native")]
-        self.camera_options.clear();
-        #[cfg(feature = "native")]
-        self.desktop_metadata.clear();
         self.closed = true;
         self.readiness.notify();
         Ok(())

@@ -53,14 +53,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: std::mem::take(&mut self.senders),
             receivers: std::mem::take(&mut self.receivers),
             sources: std::mem::take(&mut self.sources),
-            #[cfg(feature = "native")]
-            desktop_options: std::mem::take(&mut self.desktop_options),
-            #[cfg(feature = "native")]
-            desktop_metadata: std::mem::take(&mut self.desktop_metadata),
-            #[cfg(feature = "native")]
-            camera_options: std::mem::take(&mut self.camera_options),
-            #[cfg(feature = "native")]
-            camera_device_info: std::mem::take(&mut self.camera_device_info),
             video_bitrate_allocator_factory: self.video_bitrate_allocator_factory.take(),
             retirement: self.retirement.take(),
             runtime: self.runtime.take(),
