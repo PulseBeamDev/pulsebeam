@@ -214,6 +214,11 @@ class RuntimeObjectsTest(unittest.TestCase):
                     "headers": {"type": "action", "deps": ["generator"]},
                     "generator": {"type": "executable", "source_outputs": {"main.cc": ["host/main.o"]}},
                 }
+                if abi_type == "source_set":
+                    graph["cpp"]["deps"].append("//build/config/sanitizers:deps")
+                    graph["//build/config/sanitizers:deps"] = {"type": "group", "deps": ["hooks"]}
+                    graph["hooks"] = {"type": "source_set", "deps": ["dso"], "source_outputs": {"hooks.cc": ["obj/hooks.o"]}}
+                    graph["dso"] = {"type": "shared_library"}
                 self.assertEqual(runtime_objects(graph), ["obj/abi.o", "obj/atomic.o", "obj/cpp.o"])
                 graph["abi"]["source_outputs"] = {"abi.cc": ["../outside.o"]}
                 with self.assertRaisesRegex(ValueError, "escapes build directory"):

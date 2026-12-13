@@ -175,6 +175,11 @@ def runtime_objects(targets, root="//pulsebeam:runtime"):
         visited.add(label)
         target = targets[label]
         kind = target["type"]
+        # GN's executable pulls in Chromium-specific sanitizer options and a
+        # hooks DSO. Bazel links the Rust executable with Clang's ASan runtime;
+        # only the instrumented C++ runtime belongs in this static archive.
+        if label == "//build/config/sanitizers:deps" and kind == "group":
+            return
         if kind not in ("group", "source_set", "static_library"):
             if kind in ("shared_library", "loadable_module"):
                 raise ValueError(f"C++ runtime is not statically packageable: {label}")
