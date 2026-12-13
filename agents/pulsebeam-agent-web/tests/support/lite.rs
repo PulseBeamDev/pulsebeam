@@ -283,7 +283,7 @@ impl Received {
                     // independent unit below proves that the camera arrived.
                     units::Event::Discontinuity(gap)
                         if gap.cause == units::Cause::MissingBoundary
-                            && gap.sequence.end - gap.sequence.start == 1 =>
+                            && gap.sequence.end.checked_sub(gap.sequence.start) == Some(1) =>
                     {
                         continue;
                     }

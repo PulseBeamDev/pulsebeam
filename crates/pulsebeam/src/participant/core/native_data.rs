@@ -622,7 +622,7 @@ impl Connection {
         &self,
         work: Preparation,
         id: PublicationKey,
-    ) -> Option<()> {
+    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         self.native_preparation_time(work)?;
         let publication = self.native_data.publications.get(&work.reference)?;
         let fabric = publication.fabric.as_ref()?;
@@ -635,7 +635,6 @@ impl Connection {
         }
         self.transport
             .bind_rtp_data(publication.installation, fabric.parameters)
-            .map(|_| ())
     }
 
     pub(crate) fn complete_native_fabric_publisher(
@@ -658,10 +657,10 @@ impl Connection {
         {
             return false;
         }
-        if self.prepared_native_fabric_publisher(work, id).is_none() {
+        let Some(binding) = self.prepared_native_fabric_publisher(work, id) else {
             self.drop_unpublished_native_data(work);
             return false;
-        }
+        };
         let Some((source, publisher, relay)) = source else {
             self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
             return false;
@@ -670,13 +669,6 @@ impl Connection {
             return false;
         };
         let Some(fabric) = &mut publication.fabric else {
-            return false;
-        };
-        let Some(binding) = self
-            .transport
-            .bind_rtp_data(publication.installation, fabric.parameters)
-        else {
-            self.fail_native_data(work.reference, ExecutionFailureKind::Conflict);
             return false;
         };
         fabric.direct = Some(DirectDataSource {

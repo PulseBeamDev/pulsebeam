@@ -9,10 +9,7 @@ pub const MAJOR: u8 = 1;
 pub const REGISTRY_REVISION: u8 = 1;
 pub const MAX_UDP_PAYLOAD_BYTES: u16 = 1_280 - 40 - 8;
 pub const SRTP_GCM_TAG_BYTES: usize = 16;
-pub const MAX_WAN_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - SRTP_GCM_TAG_BYTES;
-
-const RTP_BASE_BYTES: usize = 12;
-const EXTENSION_PREFIX_BYTES: usize = 4;
+pub const MAX_GCM_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - SRTP_GCM_TAG_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -373,14 +370,6 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         self.payload.as_ref()
     }
 
-    /// Bytes in the backing payload and extension blocks, not the fixed header.
-    pub fn retained_body_bytes(&self) -> usize {
-        self.payload
-            .as_ref()
-            .len()
-            .saturating_add(self.optional.as_ref().len())
-    }
-
     pub fn extensions(&self) -> impl Iterator<Item = Extension<'_>> {
         let mut rest = self.optional.as_ref();
         std::iter::from_fn(move || {
@@ -393,20 +382,14 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         })
     }
 
-    pub fn wan_plaintext_len(&self) -> usize {
-        wan_size(self.optional.as_ref().len(), self.payload().len())
+    /// Normalized primary including its fixed header and aligned extension block.
+    pub fn rtp_plaintext_len(&self) -> usize {
+        rtp_size(self.optional.as_ref().len(), self.payload().len())
     }
 }
 
-fn wan_size(optional_len: usize, payload_len: usize) -> usize {
-    let extension_block = if optional_len == 0 {
-        0
-    } else {
-        EXTENSION_PREFIX_BYTES.saturating_add(optional_len.div_ceil(4).saturating_mul(4))
-    };
-    RTP_BASE_BYTES
-        .saturating_add(extension_block)
-        .saturating_add(payload_len)
+fn rtp_size(optional_len: usize, payload_len: usize) -> usize {
+    crate::rtp_wire::encoded_len(payload_len, optional_len).unwrap_or(usize::MAX)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

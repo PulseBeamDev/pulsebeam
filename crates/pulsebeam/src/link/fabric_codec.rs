@@ -10,7 +10,7 @@ use crate::route::fabric::local::OwnedPacket;
 
 const WAN_RTP_TAG_BYTES: usize = 16;
 const _: () = assert!(
-    pulsebeam_core::fabric::MAX_WAN_RTP_BYTES + WAN_RTP_TAG_BYTES
+    pulsebeam_core::fabric::MAX_GCM_RTP_BYTES + WAN_RTP_TAG_BYTES
         == pulsebeam_link::wan::MAX_DATAGRAM_BYTES
 );
 
@@ -66,7 +66,7 @@ impl pulsebeam_link::wan::Codec<OwnedPacket> for FabricWanCodec {
             #[cfg(feature = "sim")]
             if packet.header().profile == pulsebeam_core::fabric::Profile::Opus {
                 crate::sim_metrics::record_routing_counter("fabric_wan_opus_encode_rejected");
-                tracing::debug!(?error, source_bytes = ?packet.source_protected_bytes(), plaintext_bytes = packet.wan_plaintext_len(), "WAN Opus encoding rejected");
+                tracing::debug!(?error, source_bytes = ?packet.source_protected_bytes(), plaintext_bytes = packet.rtp_plaintext_len(), "WAN Opus encoding rejected");
             }
             to_codec_error(error)
         })

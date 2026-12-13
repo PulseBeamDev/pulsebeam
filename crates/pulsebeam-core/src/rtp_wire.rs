@@ -156,6 +156,17 @@ struct ExtensionLayout {
     words: u16,
 }
 
+/// Size of a primary with no CSRCs. Extension bytes include element headers
+/// but exclude the block header and its alignment fill.
+pub(crate) fn encoded_len(payload: usize, extension_bytes: usize) -> Option<usize> {
+    let base = RTP_HEADER_BYTES.checked_add(payload)?;
+    if extension_bytes == 0 {
+        return Some(base);
+    }
+    base.checked_add(4)?
+        .checked_add(extension_bytes.checked_next_multiple_of(4)?)
+}
+
 impl PacketLayout {
     pub const fn wire_bytes(self) -> usize {
         self.bytes
@@ -166,10 +177,9 @@ impl PacketLayout {
         mut extensions: impl Iterator<Item = (u8, usize)> + Clone,
         form: RtpExtensionForm,
     ) -> Option<Self> {
-        let base = RTP_HEADER_BYTES.checked_add(payload)?;
         if extensions.clone().next().is_none() {
             return Some(Self {
-                bytes: base,
+                bytes: encoded_len(payload, 0)?,
                 extensions: None,
             });
         }
@@ -195,10 +205,8 @@ impl PacketLayout {
                 .checked_add(if one_byte { 1 } else { 2 })?
                 .checked_add(len)
         })?;
-        let words = u16::try_from(data.checked_add(3)?.checked_div(4)?).ok()?;
-        let bytes = base
-            .checked_add(4)?
-            .checked_add(usize::from(words).checked_mul(4)?)?;
+        let words = u16::try_from(data.div_ceil(4)).ok()?;
+        let bytes = encoded_len(payload, data)?;
         Some(Self {
             bytes,
             extensions: Some(ExtensionLayout { one_byte, words }),

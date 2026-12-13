@@ -178,12 +178,12 @@ fn projected_carrier_cannot_exceed_the_plaintext_budget() {
             kind: ExtensionKind::DependencyDescriptor,
             value: &[0xc0, 0, 0],
         }],
-        [1; MAX_WAN_RTP_BYTES - 20],
+        [1; MAX_GCM_RTP_BYTES - 20],
         Some(Form::One),
     )
     .unwrap();
-    let mut bytes = [0; MAX_WAN_RTP_BYTES];
-    assert_eq!(window.write(1, &packet, &mut bytes), Ok(MAX_WAN_RTP_BYTES));
+    let mut bytes = [0; MAX_GCM_RTP_BYTES];
+    assert_eq!(window.write(1, &packet, &mut bytes), Ok(MAX_GCM_RTP_BYTES));
     assert_eq!(
         window.write_projected(1, &packet, OmissionRun::new(1).unwrap(), &mut bytes),
         Err(WireError::Oversize)
@@ -223,8 +223,8 @@ fn timing_revision_does_not_restore_the_retired_opus_budget_extension() {
 #[test]
 fn accepts_through_envelope_and_rejects_next_byte() {
     for (profile, cap) in [
-        (Profile::H264, MAX_WAN_RTP_BYTES),
-        (Profile::Data, MAX_WAN_RTP_BYTES - 2),
+        (Profile::H264, MAX_GCM_RTP_BYTES),
+        (Profile::Data, MAX_GCM_RTP_BYTES - 2),
     ] {
         check_envelope(profile, cap);
     }
@@ -259,23 +259,23 @@ fn check_envelope(profile: Profile, cap: usize) {
                 timestamp: 0,
             };
             let packet = FabricPacket::new(header, &[], &image[12..]).unwrap();
-            let mut out = [0; MAX_WAN_RTP_BYTES + 1];
+            let mut out = [0; MAX_GCM_RTP_BYTES + 1];
             assert_eq!(
                 window.write(0x18002, &packet, &mut out),
                 Err(WireError::Oversize)
             );
         } else {
             let (position, packet) = window.decode(&image).unwrap();
-            assert_eq!(packet.wan_plaintext_len(), len);
+            assert_eq!(packet.rtp_plaintext_len(), len);
             assert_eq!(
                 Window::protected_len(&packet, None),
                 Ok(len + GCM_TAG_BYTES)
             );
-            let mut out = [0; MAX_WAN_RTP_BYTES];
+            let mut out = [0; MAX_GCM_RTP_BYTES];
             assert_eq!(window.write(position, &packet, &mut out), Ok(len));
             let repair_label = NonZeroU32::new(12).unwrap();
             let repair = window.repair_window(position, repair_label).unwrap();
-            let mut repaired = [0; MAX_WAN_RTP_BYTES];
+            let mut repaired = [0; MAX_GCM_RTP_BYTES];
             assert_eq!(repair.write(position, &packet, &mut repaired), Ok(len));
 
             assert_eq!(out[..len], image);

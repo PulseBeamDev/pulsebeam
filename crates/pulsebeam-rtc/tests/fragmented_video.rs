@@ -102,7 +102,7 @@ fn stock_native_whole_source_h264_and_rtx_fit_without_dd() {
 )]
 fn stock_native_keyframe_and_rtx_report_fabric_size_with_negotiated_dd() {
     use pulsebeam_core::fabric::{
-        Extension, ExtensionKind, FabricPacket, Header, MAX_WAN_RTP_BYTES, Profile, WireError,
+        Extension, ExtensionKind, FabricPacket, Header, MAX_GCM_RTP_BYTES, Profile, WireError,
     };
 
     let mut fixture = PeerFixture::connected_bounded_video_dd(PROTECTED_UDP_CEILING);
@@ -156,8 +156,8 @@ fn stock_native_keyframe_and_rtx_report_fabric_size_with_negotiated_dd() {
             extensions.as_slice(),
             payload,
         )
-        .map(|packet| packet.wan_plaintext_len());
-        if expected > MAX_WAN_RTP_BYTES {
+        .map(|packet| packet.rtp_plaintext_len());
+        if expected > MAX_GCM_RTP_BYTES {
             assert_eq!(fabric_len, Err(WireError::Oversize));
             oversize += 1;
         } else {

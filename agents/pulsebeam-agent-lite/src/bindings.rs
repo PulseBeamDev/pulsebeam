@@ -75,7 +75,7 @@ impl LiveBinding<'_> {
         let stream = message::ByteStream::new(
             self.instance.primary,
             self.rtp.codec.payload_type,
-            u16::try_from(pulsebeam_core::fabric::MAX_WAN_RTP_BYTES).ok()?,
+            u16::try_from(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES).ok()?,
         )?;
         Some(message::Receiver::new(
             stream,

@@ -921,7 +921,13 @@ fn exercise_direct_data_match(
         NonZeroU64::MIN
     };
     let wrong_actor = fabric.publication_actor(id).unwrap();
-    let wrong = wrong_actor.data_publisher(wrong_incarnation, None).unwrap();
+    let wrong = wrong_actor
+        .data_publisher(
+            wrong_incarnation,
+            usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
+            None,
+        )
+        .unwrap();
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.source(),

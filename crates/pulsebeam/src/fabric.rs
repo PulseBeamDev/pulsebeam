@@ -44,8 +44,6 @@ use history::History;
 // keep the final ingress slot available to the packet that fills a hole.
 const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
 const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
-// Preserve the legacy burst budget until both byte senders pace fragments.
-const LEGACY_RECORD_INGRESS_RING: NonZeroUsize = ring_for(256, 2);
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
 // The RTC edge can hold one packet outside the inbox for deferred admission.
 const SINK_RING: NonZeroUsize = ring_for(32, 2);
@@ -59,7 +57,7 @@ const fn ring_for(budget: usize, reserved: usize) -> NonZeroUsize {
 }
 
 const LIFECYCLE_BATCH: usize = 32;
-const INGRESS_BATCH: usize = 8;
+pub(crate) const INGRESS_BATCH: usize = 8;
 const FANOUT_BATCH: usize = 16;
 const SWEEP_BATCH: usize = 8;
 
@@ -169,16 +167,11 @@ impl Control {
         &self,
         publication: PublicationKey,
     ) -> Option<PublicationActor> {
-        let ring = if publication.kind() == pulsebeam_core::identity::TrackKind::Data {
-            LEGACY_RECORD_INGRESS_RING
-        } else {
-            PUBLICATION_RING
-        };
-        let (ingress, packets) = pulsebeam_queue::bounded(ring);
+        let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let scope = Arc::new(PublicationScope {
             gate: Gate::new(self.fabric.clone()),
-            available: AtomicUsize::new(ring.get()),
+            available: AtomicUsize::new(PUBLICATION_RING.get()),
         });
         let lifecycle = Arc::new(LifecycleSender {
             queue,
@@ -338,15 +331,21 @@ impl PublicationActor {
         if profile == Profile::Data {
             return None;
         }
-        self.create_publisher(SourceFormat::Rtp(profile), expiry, refresh)
+        self.create_publisher(
+            SourceFormat::Rtp(profile),
+            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
+            expiry,
+            refresh,
+        )
     }
 
     pub(crate) fn data_publisher(
         &self,
         incarnation: NonZeroU64,
+        packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<Publisher> {
-        self.create_publisher(SourceFormat::Data(incarnation), expiry, None)
+        self.create_publisher(SourceFormat::Data(incarnation), packet_budget, expiry, None)
     }
 
     #[allow(
@@ -356,14 +355,19 @@ impl PublicationActor {
     fn create_publisher(
         &self,
         format: SourceFormat,
+        packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         let scope = &self.lifecycle.scope;
-        if !scope.gate.is_live() {
+        if !scope.gate.is_live()
+            || packet_budget <= pulsebeam_core::rtp_wire::RTP_HEADER_BYTES
+            || packet_budget > pulsebeam_core::fabric::MAX_GCM_RTP_BYTES
+        {
             return None;
         }
         Some(Publisher {
+            packet_budget,
             source: Source(Arc::new(Origin {
                 key: scope.gate.fabric.allocate()?,
                 publication: self.publication,
@@ -393,6 +397,7 @@ impl Drop for PublicationActor {
     reason = "the unique encoding owner issues retirement on drop"
 )]
 pub(crate) struct Publisher {
+    packet_budget: usize,
     source: Source,
     ingress: Sender<Ingress>,
     lifecycle: Arc<LifecycleSender>,
@@ -401,7 +406,7 @@ pub(crate) struct Publisher {
 impl Publisher {
     pub(crate) fn publish(&self, packet: Packet) {
         if self.source.is_live()
-            && packet.image.retained_body_bytes() <= pulsebeam_udp::MAX_DATAGRAM_BYTES
+            && packet.image.rtp_plaintext_len() <= self.packet_budget
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self.ingress.try_send(Ingress { slot, packet });

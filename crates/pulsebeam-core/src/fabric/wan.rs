@@ -19,8 +19,8 @@
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 use super::{
-    BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_WAN_RTP_BYTES, Profile,
-    WireError, wan_size,
+    BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_GCM_RTP_BYTES, Profile,
+    WireError, rtp_size,
 };
 
 mod window_bits;
@@ -38,8 +38,8 @@ const OMISSION_ID: u8 = 10;
 fn primary_budget(profile: Profile) -> usize {
     // DATA has one managed envelope across lanes, including the RTX OSN.
     match profile {
-        Profile::Data => const { MAX_WAN_RTP_BYTES - size_of::<u16>() },
-        _ => MAX_WAN_RTP_BYTES,
+        Profile::Data => const { MAX_GCM_RTP_BYTES - size_of::<u16>() },
+        _ => MAX_GCM_RTP_BYTES,
     }
 }
 
@@ -48,7 +48,7 @@ fn check_size(
     optional_len: usize,
     payload_len: usize,
 ) -> Result<usize, WireError> {
-    let len = wan_size(optional_len, payload_len);
+    let len = rtp_size(optional_len, payload_len);
     (len <= primary_budget(profile))
         .then_some(len)
         .ok_or(WireError::Oversize)
@@ -430,7 +430,7 @@ impl Window {
         }
         let payload = packet.payload();
         let len = check_size(self.profile, optional_len, payload.len())?;
-        let header_len = wan_size(optional_len, 0);
+        let header_len = rtp_size(optional_len, 0);
         let (rtp, payload_out) = output
             .get_mut(..len)
             .and_then(|out| out.split_at_mut_checked(header_len))

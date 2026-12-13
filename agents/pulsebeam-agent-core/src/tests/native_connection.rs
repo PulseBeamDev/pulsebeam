@@ -486,7 +486,25 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     let mut incoming = Vec::new();
     let chunks = bytes.chunks(1036);
     let count = chunks.len();
+    let mut elapsed = Duration::ZERO;
     for (index, chunk) in chunks.enumerate() {
+        if index > 0 && index.is_multiple_of(8) {
+            let timer = loop {
+                match next_effect(&mut agent) {
+                    Effect::Timer(TimerEffect::Cancel { .. }) => continue,
+                    Effect::Timer(TimerEffect::Schedule { timer, after }) => {
+                        assert_eq!(after, Duration::from_millis(1));
+                        elapsed = elapsed.saturating_add(after);
+                        break timer;
+                    }
+                    effect => panic!("unpaced fragment: {effect:?}"),
+                }
+            };
+            assert!(agent.next_effect().is_none());
+            agent
+                .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+                .unwrap();
+        }
         let (operation, channel, payload) = next_data_record(&mut agent);
         assert_eq!(channel, sending);
         let (packet, record, offset, fragment) = decode_data_payload(&payload);
@@ -540,10 +558,13 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     };
     assert_eq!(read(&mut sink), event(0, bytes));
 
-    agent.send_data_at(spec, vec![], now).unwrap();
+    assert_eq!(elapsed, Duration::from_millis(7));
+    agent
+        .send_data_at(spec, vec![], now.saturating_add(Duration::from_millis(8)))
+        .unwrap();
     let (operation, channel, payload) = next_data_record(&mut agent);
     let (packet, record, offset, bytes) = decode_data_payload(&payload);
-    assert_eq!((packet.timestamp(), record, offset), (90_000, 1, 0));
+    assert_eq!((packet.timestamp(), record, offset), (90_720, 1, 0));
     assert!(bytes.is_empty() && packet.marker());
     acknowledge_send(&mut agent, generation, channel, operation);
     receive(&mut sink, payload);

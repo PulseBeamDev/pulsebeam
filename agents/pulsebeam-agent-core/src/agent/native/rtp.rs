@@ -62,12 +62,18 @@ impl Channel {
 }
 
 const RECORD_LIFETIME: Duration = Duration::from_secs(2);
+// A channel completion can mean only local buffering. Limit each burst to
+// one small drain turn, even when every host operation settles immediately.
+const BURST_PACKETS: u8 = 8;
+const BURST_INTERVAL: Duration = Duration::from_millis(1);
 
 pub(in crate::agent) struct Sender {
     pub(super) channel: Channel,
     sender: message::Sender,
     sequence: u16,
     pending: Option<OperationId>,
+    remaining: u8,
+    refill: Duration,
 }
 
 impl Sender {
@@ -77,6 +83,8 @@ impl Sender {
             sender: message::Sender::default(),
             sequence: 0,
             pending: None,
+            remaining: 0,
+            refill: Duration::ZERO,
         }
     }
 
@@ -92,21 +100,36 @@ impl Sender {
             .enqueue(bytes, now, now.saturating_add(RECORD_LIFETIME))
     }
 
-    pub(in crate::agent) fn deadline(&self) -> Option<Duration> {
-        self.sender.deadline()
+    fn paced(&self, now: Duration) -> bool {
+        self.remaining == 0 && now < self.refill
+    }
+
+    pub(in crate::agent) fn deadline(&self, now: Duration) -> Option<Duration> {
+        let expiry = self.sender.deadline()?;
+        Some(if self.pending.is_none() && self.paced(now) {
+            expiry.min(self.refill)
+        } else {
+            expiry
+        })
     }
 
     pub(in crate::agent) fn next_effect(
         &mut self,
-        operation: OperationId,
+        ids: &mut IdGenerator,
         now: Duration,
     ) -> Option<DataChannelEffect> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.paced(now) {
             return None;
         }
         let bytes = self
             .sender
             .next_packet(now, self.channel.stream, &mut self.sequence)?;
+        if now >= self.refill {
+            self.remaining = BURST_PACKETS;
+            self.refill = now.saturating_add(BURST_INTERVAL);
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        let operation = ids.operation();
         self.pending = Some(operation);
         Some(self.channel.send(operation, bytes))
     }

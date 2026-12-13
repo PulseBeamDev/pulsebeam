@@ -45,7 +45,7 @@ fn projections_preserve_every_legal_extension_subset() {
         PlayoutDelay,
     ];
     let mut native = [0xff; packet::MAX_PACKET_BYTES];
-    let mut rtp = [0xff; MAX_WAN_RTP_BYTES];
+    let mut rtp = [0xff; MAX_GCM_RTP_BYTES];
     for (profile, permitted) in [
         (Opus, 0b0000_0111),
         (Data, 0b0000_0011),

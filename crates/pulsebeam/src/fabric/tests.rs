@@ -73,7 +73,8 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
         );
     }
     let shared = fast.try_receive().unwrap().packet;
-    let last = u32::try_from(SINK_RING.get() + 2).unwrap();
+    // The consumer can hold one more deferred head outside this prefetch and ring.
+    let last = 32;
     for position in 2..=last {
         publisher.publish(packet(position, None));
         turn(&mut service);
@@ -359,19 +360,40 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
 
 #[test]
 fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
-    let (control, actor, driver) = Control::fixture(publication());
+    let id = ConnectionId::new().fixture_publication(TrackKind::Data, "topic");
+    let (control, actor, driver) = Control::fixture(id);
     let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
+    let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);
+    let publisher = actor.data_publisher(NonZeroU64::MIN, limit, None).unwrap();
+    let record = |sequence, bytes: usize| Packet {
+        image: pulsebeam_core::fabric::FabricPacket::new(
+            Header {
+                profile: Profile::ByteRecord,
+                marker: true,
+                sequence,
+                timestamp: 1_000,
+            },
+            &[],
+            vec![7; bytes - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES].into_boxed_slice(),
+        )
+        .unwrap()
+        .into(),
+        position: u64::from(sequence),
+        arrival: Instant::now(),
+    };
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
     let authority = control
         .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
-    publisher.publish(packet(1, None));
+    publisher.publish(record(1, limit + 1));
+    publisher.publish(record(1, limit));
     turn(&mut service);
     let held = subscriber.try_receive().unwrap();
-    for position in 2..=u32::try_from(PUBLICATION_RING.get() + 2).unwrap() {
-        publisher.publish(packet(position, None));
+    assert_eq!(held.packet.image.rtp_plaintext_len(), limit);
+    // Thirty-one queued or prefetched packets and one active fanout.
+    for position in 2..=32 {
+        publisher.publish(record(position, limit));
     }
     assert!(IngressSlot::acquire(&source).is_none());
     authority.revoke();

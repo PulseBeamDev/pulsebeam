@@ -1766,7 +1766,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     );
 
     let large = packet(2);
-    assert_eq!(large.wan_plaintext_len(), 1200);
+    assert_eq!(large.rtp_plaintext_len(), 1200);
     {
         use crate::participant::event::{FabricPublication, ParticipantSink};
         let owner = producer.registry.resolve_mut(publisher).unwrap();

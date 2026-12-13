@@ -751,7 +751,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             DecodeTargetIndication::NotPresent, DependencyDescriptor, FrameDependencyTemplate,
             evidence::TargetSet,
         },
-        fabric::{Extension, MAX_WAN_RTP_BYTES, wan::Window},
+        fabric::{Extension, MAX_GCM_RTP_BYTES, wan::Window},
     };
     use std::num::{NonZeroU32, NonZeroUsize};
     let now = Instant::now();
@@ -831,7 +831,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
 
     offer(106, true, 100, requested);
     assert_eq!(
-        offer(107, false, MAX_WAN_RTP_BYTES - 20, requested).omitted,
+        offer(107, false, MAX_GCM_RTP_BYTES - 20, requested).omitted,
         0
     );
     assert_eq!(fixture.take(), Some((106, None)));

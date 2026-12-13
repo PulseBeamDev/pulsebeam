@@ -152,7 +152,7 @@ pub(crate) fn bootstrap(
     let [_, _, _, _, _, _, _, _, a, b, c, d, e, f, g, h] = *connection.as_bytes();
     let generation =
         NonZeroU64::new(u64::from_be_bytes([a, b, c, d, e, f, g, h])).ok_or(InvalidProfile)?;
-    let media_packet_bytes = u16::try_from(pulsebeam_core::fabric::MAX_WAN_RTP_BYTES)
+    let media_packet_bytes = u16::try_from(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES)
         .ok()
         .and_then(NonZeroU16::new)
         .ok_or(InvalidProfile)?;

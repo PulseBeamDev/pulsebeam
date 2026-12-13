@@ -355,7 +355,7 @@ impl RtpIngressShadow {
             } => Observation::Media {
                 sequence,
                 first,
-                wan_plaintext_bytes: packet.wan_plaintext_len(),
+                wan_plaintext_bytes: packet.rtp_plaintext_len(),
             },
         })
     }

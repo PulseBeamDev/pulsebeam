@@ -14,6 +14,10 @@ pub struct RtpDataChannel {
 }
 
 impl RtpDataChannel {
+    pub fn packet_budget(self) -> usize {
+        self.wire.wire_budget()
+    }
+
     pub const fn installation(self) -> DataChannelInstallation {
         self.installation
     }

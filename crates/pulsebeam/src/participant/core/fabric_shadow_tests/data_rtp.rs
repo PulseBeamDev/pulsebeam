@@ -172,7 +172,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     };
     let connection = entity::ConnectionId::new();
     let publisher = actor
-        .data_publisher(std::num::NonZeroU64::MIN, None)
+        .data_publisher(std::num::NonZeroU64::MIN, incoming.packet_budget(), None)
         .unwrap();
     let (sink, mut subscriber) = control.subscriber(connection, None);
     let authority = control

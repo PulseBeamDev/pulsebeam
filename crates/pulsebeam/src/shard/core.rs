@@ -1936,7 +1936,7 @@ impl ShardExecution {
             .resolve_mut(publisher)
             .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication));
         let mut reserved = false;
-        let source = prepared.and_then(|()| {
+        let source = prepared.and_then(|binding| {
             if self.runtime.track_handle(publication).is_some() {
                 return None;
             }
@@ -1947,9 +1947,12 @@ impl ShardExecution {
             let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
             let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
             let incarnation = self.runtime.fabric_incarnation(source)?;
-            let actor = self
-                .runtime
-                .direct_data_publisher(track, incarnation, expiry)?;
+            let actor = self.runtime.direct_data_publisher(
+                track,
+                incarnation,
+                binding.packet_budget(),
+                expiry,
+            )?;
             Some((incarnation, actor, source))
         });
         let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {

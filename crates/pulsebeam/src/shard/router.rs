@@ -558,12 +558,13 @@ impl ShardRuntime {
         &mut self,
         track: TrackHandle,
         incarnation: NonZeroU64,
+        packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<crate::fabric::Publisher> {
         self.tracks
             .get_mut(track)?
             .publication_actor(self.fabric.as_ref()?)?
-            .data_publisher(incarnation, expiry)
+            .data_publisher(incarnation, packet_budget, expiry)
     }
 
     pub(super) fn direct_source(

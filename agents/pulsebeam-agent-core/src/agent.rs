@@ -1188,15 +1188,11 @@ impl Agent {
             if !current {
                 continue;
             }
-            let effect = match &mut physical.sender {
-                Some(sender) if sender.deadline().is_some() => sender
-                    .next_effect(self.ids.operation(), self.data_now)
-                    .map(Effect::DataChannel),
-                _ => None,
-            };
-            if effect.is_some() {
+            if let Some(sender) = &mut physical.sender
+                && let Some(effect) = sender.next_effect(&mut self.ids, self.data_now)
+            {
                 self.schedule_data_expiry();
-                return effect;
+                return Some(Effect::DataChannel(effect));
             }
         }
         None
@@ -2503,7 +2499,7 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                     physical
                         .sender
                         .as_ref()
-                        .and_then(|sender| sender.deadline()),
+                        .and_then(|sender| sender.deadline(self.data_now)),
                 ]
                 .into_iter()
                 .flatten()

@@ -1,6 +1,6 @@
 use std::{num::NonZeroU16, time::Duration};
 
-use pulsebeam_core::fabric::{MAX_WAN_RTP_BYTES, WireError};
+use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError};
 
 use super::*;
 
@@ -422,9 +422,9 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
         (16, &[0; 28][..]),
     ];
     // 257 DD + 18 ACT + 3 CVO + 257 VLA + 3 content + 30 HDR.
-    let budget = MAX_WAN_RTP_BYTES.checked_sub(16 + 568).unwrap();
+    let budget = MAX_GCM_RTP_BYTES.checked_sub(16 + 568).unwrap();
     let now = Instant::now();
-    let oversized = [0; MAX_WAN_RTP_BYTES];
+    let oversized = [0; MAX_GCM_RTP_BYTES];
     let input = Wire {
         first_csrc: Some(42),
         ..wire(&oversized[..budget + 1], false)
@@ -443,7 +443,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
     else {
         panic!("the logical packet must retain all authenticated media");
     };
-    assert_eq!(packet.wan_plaintext_len(), MAX_WAN_RTP_BYTES + 1);
+    assert_eq!(packet.rtp_plaintext_len(), MAX_GCM_RTP_BYTES + 1);
     assert_eq!(packet.extensions().count(), hints.len());
 }
 

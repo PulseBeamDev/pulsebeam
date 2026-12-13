@@ -48,6 +48,9 @@ use pulsebeam_core::fabric::{WireError, media_source::Rejected};
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_WORK_BUDGET: usize = 256;
+// The socket worker drives endpoints twice per tick. A burst of primary
+// packets on either carrier must yield to publication work between batches.
+const PACKET_WORK: usize = POLL_WORK_BUDGET / (crate::fabric::INGRESS_BATCH / 2);
 const NATIVE_PREPARATION_BUDGET: usize = 32;
 
 enum RtcDrainResult {
@@ -1819,7 +1822,15 @@ impl Connection {
                     return RtcDrainResult::Quiescent(deadline);
                 }
                 TransportPollOutput::Transmit => {}
-                TransportPollOutput::Event(event) => self.handle_event(now, *event, events),
+                TransportPollOutput::Event(event) => {
+                    if matches!(
+                        *event,
+                        Event::Rtp { .. } | Event::DataChannel(DataChannelEvent::Message { .. })
+                    ) {
+                        *work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
+                    }
+                    self.handle_event(now, *event, events);
+                }
                 TransportPollOutput::Closed(reason) => {
                     self.disconnect(DisconnectReason::RtcClosed(reason));
                     return RtcDrainResult::Closed;

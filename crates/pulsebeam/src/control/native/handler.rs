@@ -80,7 +80,7 @@ impl StateProtocolHandler {
         generation: NonZeroU64,
         profiles: &ProfileTable,
     ) -> Result<(), OutputError> {
-        let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_WAN_RTP_BYTES)
+        let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES)
             .ok_or(OutputError::InvalidObservation)?;
         let profiles = AppliedProfiles::new(
             ResourceCarrier::Lite,
