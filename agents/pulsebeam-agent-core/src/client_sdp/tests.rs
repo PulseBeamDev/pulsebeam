@@ -1094,6 +1094,10 @@ fn bootstrap_slots_correlate_actual_bindings_without_changing_the_applied_answer
         &mut ctx,
         [(&crate::MediaSlot::LocalVideo("v0".into()), Some("v".into()))],
         |_| false,
+        |mid| {
+            assert_eq!(mid, "v");
+            Ok(vec![Some("L1T3".into())])
+        },
     )
     .unwrap();
     assert_eq!(
@@ -1102,6 +1106,14 @@ fn bootstrap_slots_correlate_actual_bindings_without_changing_the_applied_answer
     );
     assert_eq!(bindings.publications[0].encodings[0].primary, Some(0));
     assert_eq!(bindings.publications[0].encodings[0].repair, Some(1));
+    assert_eq!(
+        bindings.publications[0].encodings[0]
+            .runtime
+            .scalability_mode
+            .as_deref(),
+        Some("L1T3")
+    );
+    assert_eq!(ctx.applied_bindings(), &bindings);
     assert!(bindings.publications[0].complete());
 }
 

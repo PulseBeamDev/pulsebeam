@@ -50,6 +50,20 @@ impl SenderIds<'_> {
     }
 }
 
+impl Binding {
+    pub(crate) fn set_sender_modes(&mut self, modes: &[Option<String>]) -> Result<(), Error> {
+        if modes.len() != self.encodings.len()
+            || modes.iter().flatten().any(|mode| !sdp::token(mode))
+        {
+            return Err(Error::Observation);
+        }
+        for (encoding, mode) in self.encodings.iter_mut().zip(modes) {
+            encoding.runtime.scalability_mode.clone_from(mode);
+        }
+        Ok(())
+    }
+}
+
 impl Context {
     pub(crate) fn prepare_sender_modes(
         &mut self,
@@ -69,14 +83,7 @@ impl Context {
             .find(|binding| binding.mid == mid)
             .cloned()
             .ok_or(Error::Observation)?;
-        if modes.len() != binding.encodings.len()
-            || modes.iter().flatten().any(|mode| !sdp::token(mode))
-        {
-            return Err(Error::Observation);
-        }
-        for (encoding, mode) in binding.encodings.iter_mut().zip(modes) {
-            encoding.runtime.scalability_mode.clone_from(mode);
-        }
+        binding.set_sender_modes(modes)?;
         for target in pending
             .bindings
             .publications

@@ -559,6 +559,9 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                     .values()
                     .map(|binding| (&binding.slot, Some(binding.mid.clone()))),
                 |slot| self.bootstrap_reservations.contains(slot),
+                |mid| {
+                    preparation::sender_modes(&mut self.session, &self.bindings, &self.sources, mid)
+                },
             )
             .map_err(|_| error("unsupported applied bootstrap SDP"))?;
         self.sdp = Some(executor);

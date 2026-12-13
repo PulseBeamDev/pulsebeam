@@ -30,6 +30,33 @@ pub(crate) fn media_event(
     })
 }
 
+pub(super) fn sender_modes<R: rtc::SessionRuntime>(
+    session: &mut rtc::Session<R>,
+    bindings: &BTreeMap<MediaSlot, SlotBinding>,
+    sources: &BTreeMap<MediaSlot, NativeSource>,
+    mid: &str,
+) -> Result<Vec<Option<String>>, Error> {
+    let sender = bindings
+        .values()
+        .find(|binding| binding.mid == mid)
+        .and_then(|binding| sources.get(&binding.slot))
+        .ok_or(Error::Observation)?
+        .sender;
+    session
+        .get_sender_parameters(sender)
+        .map_err(|_| Error::Observation)?
+        .encodings()
+        .into_iter()
+        .map(|encoding| {
+            encoding
+                .scalability_mode_bytes()
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|_| Error::Observation)
+        })
+        .collect()
+}
+
 impl<R: rtc::SessionRuntime> NativePeer<R> {
     pub fn prepare_media(
         &mut self,
@@ -522,34 +549,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                 .map(|binding| binding.mid.clone())
                 .collect::<Vec<_>>();
             for mid in mids {
-                let transceiver = self
-                    .transceivers
-                    .iter()
-                    .find_map(|(slot, transceiver)| {
-                        self.bindings
-                            .get(slot)
-                            .filter(|binding| binding.mid == mid)
-                            .map(|_| *transceiver)
-                    })
-                    .ok_or(Error::Observation)?;
-                let sender = self
-                    .session
-                    .sender(transceiver)
-                    .map_err(|_| Error::Observation)?;
-                let modes = self
-                    .session
-                    .get_sender_parameters(sender)
-                    .map_err(|_| Error::Observation)?
-                    .encodings()
-                    .into_iter()
-                    .map(|encoding| {
-                        encoding
-                            .scalability_mode_bytes()
-                            .map(String::from_utf8)
-                            .transpose()
-                            .map_err(|_| Error::Observation)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let modes = sender_modes(&mut self.session, &self.bindings, &self.sources, &mid)?;
                 executor.prepare_sender_modes(operation, &mut candidate, &mid, &modes)?;
             }
         }

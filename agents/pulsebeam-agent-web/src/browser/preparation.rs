@@ -169,6 +169,34 @@ async fn apply_descriptions(
     Ok(())
 }
 
+pub(super) fn sender_modes(
+    transceivers: &[(MediaSlot, RtcRtpTransceiver)],
+    mid: &str,
+) -> Result<Vec<Option<String>>, Error> {
+    let transceiver = transceivers
+        .iter()
+        .map(|(_, transceiver)| transceiver)
+        .find(|transceiver| transceiver.mid().as_deref() == Some(mid))
+        .ok_or(Error::Observation)?;
+    let parameters = transceiver.sender().get_parameters();
+    let encodings = Reflect::get(parameters.as_ref(), &JsValue::from_str("encodings"))
+        .map_err(|_| Error::Observation)?
+        .dyn_into::<Array>()
+        .map_err(|_| Error::Observation)?;
+    encodings
+        .iter()
+        .map(|encoding| {
+            let mode = Reflect::get(&encoding, &JsValue::from_str("scalabilityMode"))
+                .map_err(|_| Error::Observation)?;
+            if mode.is_undefined() || mode.is_null() {
+                Ok(None)
+            } else {
+                mode.as_string().map(Some).ok_or(Error::Observation)
+            }
+        })
+        .collect()
+}
+
 impl RuntimeInner {
     pub(super) fn prepare_media(
         self: &Rc<Self>,
@@ -404,29 +432,7 @@ impl RuntimeInner {
                 .map(|binding| binding.mid.clone())
                 .collect::<Vec<_>>();
             for mid in mids {
-                let transceiver = peer
-                    .transceivers
-                    .iter()
-                    .map(|(_, transceiver)| transceiver)
-                    .find(|transceiver| transceiver.mid().as_deref() == Some(mid.as_str()))
-                    .ok_or(Error::Observation)?;
-                let parameters = transceiver.sender().get_parameters();
-                let encodings = Reflect::get(parameters.as_ref(), &JsValue::from_str("encodings"))
-                    .map_err(|_| Error::Observation)?
-                    .dyn_into::<Array>()
-                    .map_err(|_| Error::Observation)?;
-                let modes = encodings
-                    .iter()
-                    .map(|encoding| {
-                        let mode = Reflect::get(&encoding, &JsValue::from_str("scalabilityMode"))
-                            .map_err(|_| Error::Observation)?;
-                        if mode.is_undefined() || mode.is_null() {
-                            Ok(None)
-                        } else {
-                            mode.as_string().map(Some).ok_or(Error::Observation)
-                        }
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
+                let modes = sender_modes(&peer.transceivers, &mid)?;
                 executor.prepare_sender_modes(operation, &mut candidate, &mid, &modes)?;
             }
         }

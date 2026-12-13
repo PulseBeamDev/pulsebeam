@@ -277,11 +277,23 @@ impl Received {
     fn release(&mut self, now: std::time::Instant, elapsed: Duration) -> TestResult<()> {
         if let Some(video) = &mut self.video {
             while let Some(event) = video.poll(now)? {
-                let units::Event::Unit(unit) = event else {
-                    return Err("gap in browser keyframe".into());
+                let unit = match event {
+                    units::Event::Unit(unit) => unit,
+                    // A live join can start inside a picture. Only a complete
+                    // independent unit below proves that the camera arrived.
+                    units::Event::Discontinuity(gap)
+                        if gap.cause == units::Cause::MissingBoundary
+                            && gap.sequence.end - gap.sequence.start == 1 =>
+                    {
+                        continue;
+                    }
+                    units::Event::Discontinuity(gap) => {
+                        return Err(format!("browser H.264 discontinuity: {gap:?}").into());
+                    }
                 };
                 if unit.access == units::Access::IndependentVideo && !unit.data.is_empty() {
                     self.camera = true;
+                    self.video = None;
                     break;
                 }
             }

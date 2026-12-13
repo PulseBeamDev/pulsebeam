@@ -32,6 +32,7 @@ impl BootstrapCapabilities {
         generation: Generation,
         slots: impl IntoIterator<Item = (&'a MediaSlot, Option<String>)>,
         reserved: impl Fn(&MediaSlot) -> bool,
+        sender_modes: impl FnMut(&str) -> Result<Vec<Option<String>>, crate::client_sdp::Error>,
     ) -> Result<(crate::client_sdp::Executor, crate::RtcEvent), crate::client_sdp::Error> {
         let [a, b, c, d, _, _, _, _] = generation.get().to_le_bytes();
         let mut context = crate::client_sdp::Context::new(
@@ -41,8 +42,12 @@ impl BootstrapCapabilities {
             u32::from_le_bytes([a, b, c, d]),
             crate::client_sdp::Limits::default(),
         )?;
-        let preparation =
-            crate::rtc_preparation::adopt_bootstrap_media(&mut context, slots, reserved);
+        let preparation = crate::rtc_preparation::adopt_bootstrap_media(
+            &mut context,
+            slots,
+            reserved,
+            sender_modes,
+        );
         Ok((
             crate::client_sdp::Executor::new(context),
             crate::RtcEvent::AnswerApplied {

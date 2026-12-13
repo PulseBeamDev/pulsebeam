@@ -2105,6 +2105,7 @@ impl RuntimeInner {
                     .iter()
                     .map(|(slot, transceiver)| (slot, transceiver.mid())),
                 |_| true,
+                |mid| preparation::sender_modes(&peer.transceivers, mid),
             )
             .map_err(|_| "unsupported applied bootstrap SDP".to_owned())?;
         peer.sdp = Some(executor);

@@ -183,6 +183,14 @@ impl Context {
     /// answer. Call once before preparing subsequent candidates. SCTP-only
     /// bootstrap needs no adoption. Keys remain caller-owned even for bootstrap.
     pub fn adopt_bootstrap_media(&mut self, requests: &[Preparation]) -> Result<&Bindings, Error> {
+        self.adopt_bootstrap_with(requests, |_| Ok(()))
+    }
+
+    pub(crate) fn adopt_bootstrap_with(
+        &mut self,
+        requests: &[Preparation],
+        mut observe: impl FnMut(&mut Binding) -> Result<(), Error>,
+    ) -> Result<&Bindings, Error> {
         if self.next_candidate != 0 || self.pending.is_some() || self.accepted.declarable {
             return Err(Error::CandidateState);
         }
@@ -327,6 +335,9 @@ impl Context {
             if list.iter().any(|b| !keys.insert(&b.key)) {
                 return Err(Error::Identifier);
             }
+        }
+        for sender in &mut bindings.publications {
+            observe(sender)?;
         }
         self.accepted.retained = bindings.clone();
         self.accepted.bindings = bindings;

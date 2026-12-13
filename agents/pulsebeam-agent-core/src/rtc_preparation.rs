@@ -77,6 +77,7 @@ pub(crate) fn adopt_bootstrap_media<'a>(
     context: &mut Context,
     slots: impl IntoIterator<Item = (&'a MediaSlot, Option<String>)>,
     reserved: impl Fn(&MediaSlot) -> bool,
+    mut sender_modes: impl FnMut(&str) -> Result<Vec<Option<String>>, Error>,
 ) -> Result<Bindings, Error> {
     let mut reservations = Vec::new();
     let mut requests = Vec::new();
@@ -100,7 +101,9 @@ pub(crate) fn adopt_bootstrap_media<'a>(
             reception: (!publication).then_some(owner),
         });
     }
-    context.adopt_bootstrap_media(&requests)?;
+    context.adopt_bootstrap_with(&requests, |sender| {
+        sender.set_sender_modes(&sender_modes(&sender.mid)?)
+    })?;
     context.reserve_bootstrap_media(&reservations)?;
     Ok(context.applied_bindings().clone())
 }
