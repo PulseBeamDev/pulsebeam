@@ -2,13 +2,8 @@ use super::*;
 
 mod lite;
 use crate::control::controller::catalog::neighbor;
-use crate::control::native::{
-    ExecutionAction, ExecutionCompletion, PreparedResource, ReceiverPreparation, ResourceExecution,
-    ResourcePermissions, handoff,
-};
-use crate::participant::policy::ReceiverExecution;
-use crate::participant::signaling::SignalingProgress;
-use pulsebeam_proto::state::{self as wire, codec};
+use crate::control::native::{ResourcePermissions, handoff};
+use pulsebeam_proto::state as wire;
 
 fn service_catalog(actor: &mut ControllerActor) {
     let mut catalog = std::mem::take(&mut actor.catalog);
@@ -49,77 +44,6 @@ fn authorize(
             .unwrap()
     );
     assert!(native.handoff.schedule());
-}
-
-fn install_receiver(
-    actor: &mut ControllerActor,
-    endpoint: &mut handoff::EndpointHandoff,
-    track: &crate::track::Track,
-) {
-    let request = wire::ClientStateBatch {
-        records: vec![wire::ClientStateRecord {
-            owned: 1,
-            execution: None,
-            desired: Some(wire::DesiredState {
-                revision: 1,
-                value: Some(wire::desired_state::Value::Present(Box::new(
-                    crate::control::native::fixture::audio_receiver(track.id(), "catalog-source"),
-                ))),
-            }),
-        }],
-    };
-    assert!(endpoint.input(codec::encode_client(&request).unwrap()));
-    actor.service_native_connections();
-    let ExecutionAction::Prepare {
-        work,
-        resource: PreparedResource::Receiver(ReceiverPreparation::Ready(plan)),
-    } = endpoint.command().unwrap().into_action()
-    else {
-        panic!("authoritative receiver preparation");
-    };
-    assert_eq!(plan.source.id(), track.id());
-    if let Some(output) = endpoint.output() {
-        assert!(endpoint.progress(SignalingProgress {
-            sequence: output.sequence,
-            cid: output.cid,
-            at: pulsebeam_runtime::time::Instant::now(),
-        }));
-    }
-    assert!(
-        endpoint.fact(handoff::Fact::Completion(ExecutionCompletion {
-            work,
-            result: Ok(ResourceExecution::Receiver(ReceiverExecution {
-                source: track.id(),
-                enabled: true,
-                ready: true,
-                failed: false,
-            })),
-            released: false,
-            unix_now: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        }))
-    );
-    actor.service_native_connections();
-    let output = endpoint.output().unwrap();
-    let batch = codec::decode_server(&output.bytes).unwrap();
-    assert!(
-        batch
-            .records
-            .iter()
-            .any(|record| record.confirmed.as_ref().is_some_and(
-                |confirmed| matches!(&confirmed.value,
-            Some(wire::confirmed_state::Value::Owned(live))
-                if live.execution == wire::ExecutionStatus::Installed as i32
-                    && live.track == crate::control::native::track_descriptor(track))
-            ))
-    );
-    assert!(endpoint.progress(SignalingProgress {
-        sequence: output.sequence,
-        cid: output.cid,
-        at: pulsebeam_runtime::time::Instant::now(),
-    }));
 }
 
 fn register_viewer(
@@ -179,7 +103,7 @@ fn register_viewer_at(
         .core
         .registry
         .update_authorization(&participant, connection, lease.clone());
-    let (controller, mut endpoint) = handoff::pair(connection, actor.native_ready_tx.clone());
+    let (controller, endpoint) = handoff::pair(connection, actor.native_ready_tx.clone());
     let mut native = StateProtocolHandler::new(
         participant,
         Some(viewer_room),
@@ -198,10 +122,6 @@ fn register_viewer_at(
             deadline: None,
         },
     );
-    assert!(endpoint.opened(handoff::Opened {
-        channel: crate::media::ChannelId::from_value(0),
-        at: pulsebeam_runtime::time::Instant::now()
-    }));
     actor.core.registry.mark_materialized(&participant);
     (participant, connection, lease, endpoint)
 }
@@ -1293,18 +1213,8 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     let (participant, connection, mut lease, mut endpoint) = register_viewer(&mut actor, project);
     actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
     // Establish a named receiver before the first catalog cut exists.
-    install_receiver(&mut actor, &mut endpoint, &track);
-    actor
-        .native_connections
-        .get_mut(&connection)
-        .unwrap()
-        .handler
-        .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
-            generation: std::num::NonZeroU64::MIN,
-            media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
-            profiles: Vec::new(),
-        })
-        .unwrap();
+    request_receiver(&mut actor, connection, &endpoint, &track);
+    confirm_receiver(&mut actor, &mut endpoint, &track);
 
     use wire::{
         control_catalog_page::Progress, control_catalog_record::Value,
@@ -1423,27 +1333,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     lease.permissions = source_permissions(&["discover"]);
     authorize(&mut actor, participant, connection, &lease);
     actor.service_native_connections();
-    let ExecutionAction::Retire(scope) = endpoint.command().unwrap().into_action() else {
-        panic!("Subscribe loss must retire the receiver");
-    };
-    assert_eq!(scope.binding, 1);
-    assert_eq!(scope.authorization, 4);
-    if let Some(output) = endpoint.output() {
-        let batch = codec::decode_server(&output.bytes).unwrap();
-        assert!(batch.records.iter().all(|record| !matches!(
-            record.key.as_ref().and_then(|key| key.key.as_ref()),
-            Some(wire::resource_key::Key::Owned(1))
-        )));
-        assert!(endpoint.progress(SignalingProgress {
-            sequence: output.sequence,
-            cid: output.cid,
-            at: pulsebeam_runtime::time::Instant::now(),
-        }));
-    }
-    assert!(endpoint.fact(handoff::Fact::Resource(
-        crate::participant::policy::ResourceObservation::Released { binding: 1 }
-    )));
-    actor.service_native_connections();
+    finish_receiver_revocation(&mut actor, &mut endpoint, 4);
     assert_eq!(
         collect(&mut actor, &mut endpoint, first_request(160)).0,
         ordered

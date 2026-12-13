@@ -4954,16 +4954,164 @@ mod replacement_tests {
         )
     }
 
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn native_exact_reception_and_discovery_scopes_use_authoritative_source_facts() {
+    const RECEIVER: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
+
+    fn request_receiver(
+        actor: &mut ControllerActor,
+        connection: ConnectionId,
+        endpoint: &crate::control::native::handoff::EndpointHandoff,
+        track: &crate::track::Track,
+    ) {
+        use pulsebeam_proto::{
+            native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile},
+            state::{self as wire, datagram},
+        };
+        let room = track.meta().room.room.as_str();
+        let (parameters, settings) = crate::control::native::fixture::audio_receiver_parameters();
+        let profile = RtpProfile::from_applied_media(
+            1,
+            Direction::EdgeToClient,
+            ResourceCarrier::Web,
+            ExtensionForm::OneByte,
+            &parameters,
+        )
+        .unwrap();
+        actor
+            .native_connections
+            .get_mut(&connection)
+            .unwrap()
+            .handler
+            .use_web(&crate::control::native::fixture::web_bootstrap(vec![
+                profile,
+            ]))
+            .unwrap();
+        let request = wire::ResourceRequest {
+            generation: 1,
+            intent: Some(wire::ControlIntent {
+                resource: RECEIVER,
+                revision: 1,
+                action: Some(wire::control_intent::Action::Subscription(
+                    wire::ControlSubscription {
+                        profile_id: 1,
+                        room: room.into(),
+                        publication_id: track.id().as_str(),
+                        settings: Some(settings),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            attachment: Some(wire::resource_request::Attachment::Web(
+                wire::WebRtpInstance::try_from(&parameters).unwrap(),
+            )),
+        };
+        assert!(endpoint.input_datagram(
+            &datagram::encode_resource_request(&request, datagram::MAX_CONTROL_BYTES).unwrap()
+        ));
+        actor.service_native_connections();
+    }
+
+    fn receiver_result(
+        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+    ) -> pulsebeam_proto::state::control_result::Outcome {
+        use pulsebeam_proto::state::datagram;
+        let bytes = endpoint.output_datagram().unwrap();
+        let message =
+            datagram::decode_resource_observation(&bytes, datagram::MAX_CONTROL_BYTES).unwrap();
+        let result = message.result.unwrap();
+        assert_eq!(
+            (message.generation, result.resource, result.revision),
+            (1, RECEIVER, 1)
+        );
+        result.outcome.unwrap()
+    }
+
+    fn confirm_receiver(
+        actor: &mut ControllerActor,
+        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+        track: &crate::track::Track,
+    ) {
         use crate::control::native::{
             ExecutionAction, ExecutionCompletion, PreparedResource, ReceiverPreparation,
             ResourceExecution, handoff,
         };
+        use crate::participant::policy::{ReceiverExecution, ResourceObservation};
+        use pulsebeam_proto::state::control_result::Outcome;
+        let ExecutionAction::Prepare {
+            work,
+            resource: PreparedResource::Receiver(ReceiverPreparation::Ready(plan)),
+        } = endpoint.command().unwrap().into_action()
+        else {
+            panic!("authoritative receiver preparation")
+        };
+        assert_eq!(plan.source.id(), track.id());
+        assert_eq!(plan.source.meta().origin, track.meta().origin);
+        assert_eq!(plan.source.meta().room, track.meta().room);
+        assert_eq!(plan.source.meta().track_id, track.meta().track_id);
+        let execution = ReceiverExecution {
+            source: track.id(),
+            enabled: true,
+            ready: false,
+            failed: false,
+        };
+        assert!(
+            endpoint.fact(handoff::Fact::Completion(ExecutionCompletion {
+                work,
+                result: Ok(ResourceExecution::Receiver(execution)),
+                released: false,
+                unix_now: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            }))
+        );
+        actor.service_native_connections();
+        assert!(endpoint.output_datagram().is_none());
+        assert!(
+            endpoint.fact(handoff::Fact::Resource(ResourceObservation::Receiver {
+                binding: RECEIVER,
+                execution: ReceiverExecution {
+                    ready: true,
+                    ..execution
+                }
+            }))
+        );
+        actor.service_native_connections();
+        let Outcome::Live(live) = receiver_result(endpoint) else {
+            panic!("installed receiver")
+        };
+        assert_eq!(live.binding_id, RECEIVER);
+        assert_eq!(live.track, crate::control::native::track_descriptor(track));
+        assert!(endpoint.output_datagram().is_none());
+    }
+
+    fn finish_receiver_revocation(
+        actor: &mut ControllerActor,
+        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+        revision: u64,
+    ) {
+        use crate::control::native::{ExecutionAction, handoff};
+        use pulsebeam_proto::state::{FailureCode, control_result::Outcome};
+        let ExecutionAction::Retire(scope) = endpoint.command().unwrap().into_action() else {
+            panic!("Subscribe loss must retire the receiver")
+        };
+        assert_eq!((scope.binding, scope.authorization), (RECEIVER, revision));
+        assert!(endpoint.output_datagram().is_none());
+        assert!(endpoint.fact(handoff::Fact::Resource(
+            crate::participant::policy::ResourceObservation::Released { binding: RECEIVER }
+        )));
+        actor.service_native_connections();
+        assert_eq!(
+            receiver_result(endpoint),
+            Outcome::Gone(crate::control::native::failure(
+                FailureCode::PermissionDenied
+            ))
+        );
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn native_exact_reception_and_discovery_scopes_use_authoritative_source_facts() {
+        use crate::control::native::handoff;
         use crate::entity::{ParticipantId, TrackKind};
-        use crate::participant::policy::ReceiverExecution;
-        use crate::participant::signaling::SignalingProgress;
-        use pulsebeam_proto::state::{self as wire, codec};
 
         for (source_published, same_room) in
             [(true, true), (true, false), (false, true), (false, false)]
@@ -5060,87 +5208,9 @@ mod replacement_tests {
                     deadline: None,
                 },
             );
-            assert!(endpoint.opened(handoff::Opened {
-                channel: crate::media::ChannelId::from_value(0),
-                at: pulsebeam_runtime::time::Instant::now()
-            }));
-            let request = wire::ClientStateBatch {
-                records: vec![wire::ClientStateRecord {
-                    owned: 1,
-                    execution: None,
-                    desired: Some(wire::DesiredState {
-                        revision: 1,
-                        value: Some(wire::desired_state::Value::Present(Box::new(
-                            crate::control::native::fixture::audio_receiver(
-                                track.id(),
-                                "source-authority",
-                            ),
-                        ))),
-                    }),
-                }],
-            };
-            assert!(endpoint.input(codec::encode_client(&request).unwrap()));
-            actor.service_native_connections();
-            let output = endpoint.output().unwrap();
-            let mut records = codec::decode_server(&output.bytes).unwrap().records;
+            request_receiver(&mut actor, connection_id(3), &endpoint, &track);
             if source_published {
-                let ExecutionAction::Prepare {
-                    work,
-                    resource: PreparedResource::Receiver(ReceiverPreparation::Ready(plan)),
-                } = endpoint.command().unwrap().into_action()
-                else {
-                    panic!("authoritative receiver preparation")
-                };
-                assert_eq!(plan.source.id(), track.id());
-                assert_eq!(plan.source.meta().origin, publisher);
-                assert_eq!(plan.source.meta().track_id, track.meta().track_id);
-                assert!(endpoint.progress(SignalingProgress {
-                    sequence: output.sequence,
-                    cid: output.cid,
-                    at: pulsebeam_runtime::time::Instant::now()
-                }));
-                assert!(
-                    endpoint.fact(handoff::Fact::Completion(ExecutionCompletion {
-                        work,
-                        result: Ok(ResourceExecution::Receiver(ReceiverExecution {
-                            source: track.id(),
-                            enabled: true,
-                            ready: false,
-                            failed: false
-                        })),
-                        released: false,
-                        unix_now: SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs(),
-                    }))
-                );
-                actor.service_native_connections();
-                let confirmed = endpoint.output().unwrap();
-                let batch = codec::decode_server(&confirmed.bytes).unwrap();
-                let live = batch
-                    .records
-                    .iter()
-                    .find_map(|record| match record.confirmed.as_ref()?.value.as_ref()? {
-                        wire::confirmed_state::Value::Owned(live) => Some(live),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert_eq!(
-                    live.participant.as_ref().unwrap().participant_id,
-                    publisher.as_str()
-                );
-                assert_eq!(
-                    live.participant.as_ref().unwrap().room_id,
-                    track.meta().room.room.as_str()
-                );
-                assert_eq!(live.track, crate::control::native::track_descriptor(&track));
-                records.extend(batch.records);
-                assert!(endpoint.progress(SignalingProgress {
-                    sequence: confirmed.sequence,
-                    cid: confirmed.cid,
-                    at: pulsebeam_runtime::time::Instant::now(),
-                }));
+                confirm_receiver(&mut actor, &mut endpoint, &track);
                 let native = &mut actor
                     .native_connections
                     .get_mut(&connection_id(3))
@@ -5156,37 +5226,7 @@ mod replacement_tests {
                     .unwrap();
                 assert!(native.handoff.schedule());
                 actor.service_native_connections();
-                let ExecutionAction::Retire(scope) = endpoint.command().unwrap().into_action()
-                else {
-                    panic!("permission reduction must dispatch retirement")
-                };
-                assert_eq!(scope.binding, 1);
-                assert_eq!(scope.authorization, 2);
-                let authorization = endpoint.output().unwrap();
-                let batch = codec::decode_server(&authorization.bytes).unwrap();
-                assert!(batch.records.iter().all(|record| !matches!(
-                    record.key.as_ref().and_then(|key| key.key.as_ref()),
-                    Some(wire::resource_key::Key::Owned(1))
-                )));
-                records.extend(batch.records);
-                assert!(endpoint.progress(SignalingProgress {
-                    sequence: authorization.sequence,
-                    cid: authorization.cid,
-                    at: pulsebeam_runtime::time::Instant::now()
-                }));
-                assert!(endpoint.fact(handoff::Fact::Resource(
-                    crate::participant::policy::ResourceObservation::Released { binding: 1 }
-                )));
-                actor.service_native_connections();
-                let revoked = endpoint.output().unwrap();
-                let batch = codec::decode_server(&revoked.bytes).unwrap();
-                assert!(batch.records.iter().any(|record| record.confirmed.as_ref().is_some_and(|value| matches!(&value.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::PermissionRevoked as i32))));
-                records.extend(batch.records);
-                assert!(endpoint.progress(SignalingProgress {
-                    sequence: revoked.sequence,
-                    cid: revoked.cid,
-                    at: pulsebeam_runtime::time::Instant::now()
-                }));
+                finish_receiver_revocation(&mut actor, &mut endpoint, 2);
                 if same_room {
                     let discovery_scope = |discover| {
                         use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind};
@@ -5234,40 +5274,23 @@ mod replacement_tests {
                             .schedule()
                     );
                     actor.service_native_connections();
-                    let output = endpoint.output().unwrap();
-                    let state = codec::decode_server(&output.bytes).unwrap();
-                    assert!(state.records.iter().all(|record| !matches!(
-                        record.key.as_ref().and_then(|key| key.key.as_ref()),
-                        Some(wire::resource_key::Key::Publication(_))
-                    )));
-                    assert!(state.records.iter().all(|record| !matches!(
-                        record.key.as_ref().and_then(|key| key.key.as_ref()),
-                        Some(wire::resource_key::Key::Participant(id)) if id.participant_id == publisher.as_str()
-                    )));
+                    assert!(
+                        endpoint.output_datagram().is_none(),
+                        "discovery is pull-only"
+                    );
                     assert!(endpoint.command().is_none());
                 }
             } else {
                 assert!(endpoint.command().is_none());
             }
-            assert!(records.iter().all(|record| !matches!(
-                record.key.as_ref().and_then(|key| key.key.as_ref()),
-                Some(wire::resource_key::Key::Publication(_))
-            )));
-            assert!(records.iter().all(|record| {
-                match record.key.as_ref().and_then(|key| key.key.as_ref()) {
-                    Some(wire::resource_key::Key::Participant(id)) => {
-                        id.participant_id != publisher.as_str()
-                    }
-                    _ => true,
-                }
-            }));
+            assert!(endpoint.output_datagram().is_none());
         }
     }
 
     #[test]
-    fn native_handler_rearms_bounded_source_lookup_refresh_until_drained() {
+    fn native_handler_rearms_bounded_source_lookups_until_drained() {
         use crate::control::native::handoff;
-        use pulsebeam_proto::state::{self as wire, codec};
+        use pulsebeam_proto::state::{self as wire, datagram};
 
         let connection = connection_id(37);
         let (ready_tx, mut ready_rx) = mailbox::bounded(std::num::NonZeroUsize::new(4).unwrap());
@@ -5285,67 +5308,61 @@ mod replacement_tests {
             )
             .unwrap();
 
-        for start in (1_u64..=48).step_by(16) {
-            let records = (start..start + 16)
-                .map(|reference| wire::ClientStateRecord {
-                    owned: reference,
-                    execution: None,
-                    desired: Some(wire::DesiredState {
-                        revision: reference,
-                        value: Some(wire::desired_state::Value::Present(Box::new(
-                            wire::ResourceSpec {
-                                settings: Some(wire::ResourceSettings {
-                                    enabled: Some(true),
-                                    receive: None,
-                                }),
-                                declaration: Some(
-                                    wire::resource_spec::Declaration::LogicalSubscription(
-                                        wire::LogicalSubscriptionSpec {
-                                            source: Some(wire::LogicalSourceAddress {
-                                                room: "handler-room".into(),
-                                                participant_id: "publisher".into(),
-                                                kind: wire::TrackKind::Data as i32,
-                                                track_id: "label".into(),
-                                            }),
-                                        },
-                                    ),
-                                ),
-                            },
-                        ))),
-                    }),
-                })
-                .collect();
-            let bytes = codec::encode_client(&wire::ClientStateBatch { records }).unwrap();
-            assert!(bytes.len() <= codec::MAX_FRAME_SIZE);
-            assert!(handler.model.receive_input(&bytes, 1).unwrap().is_empty());
+        handler
+            .use_web(&crate::control::native::fixture::web_bootstrap(Vec::new()))
+            .unwrap();
+        let lookup = |request| wire::ControlSourceLookupRequest {
+            request,
+            grant_revision: 1,
+            source: Some(wire::LogicalSourceAddress {
+                room: "handler-room".into(),
+                participant_id: "publisher".into(),
+                kind: wire::TrackKind::Data.into(),
+                track_id: "label".into(),
+            }),
+        };
+        for id in 1..=3 {
+            assert!(
+                endpoint.input_datagram(
+                    &datagram::encode_source_lookup_request(
+                        &lookup(id),
+                        datagram::MAX_CONTROL_BYTES
+                    )
+                    .unwrap()
+                )
+            );
         }
-
-        assert!(handler.handoff.schedule());
-        assert_eq!(ready_rx.try_recv().unwrap(), connection);
         let branches = crate::control::native::DataBranchIds::default();
-        handler
-            .service(
-                1,
-                &branches,
-                |_| None,
-                |_, _| None,
-                |_| std::task::Poll::Ready(None),
-                |_, _, _, _| None,
-            )
-            .unwrap();
-        assert!(handler.model.lookup_refresh_pending());
-        assert_eq!(ready_rx.try_recv().unwrap(), connection);
-        handler
-            .service(
-                1,
-                &branches,
-                |_| None,
-                |_, _| None,
-                |_| std::task::Poll::Ready(None),
-                |_, _, _, _| None,
-            )
-            .unwrap();
-        assert!(!handler.model.lookup_refresh_pending());
+        for id in 1..=3 {
+            assert_eq!(ready_rx.try_recv().unwrap(), connection);
+            assert!(ready_rx.try_recv().is_err());
+            let mut calls = 0;
+            handler
+                .service(
+                    1,
+                    &branches,
+                    |_| None,
+                    |_, _| None,
+                    |address| {
+                        calls += 1;
+                        assert_eq!(Some(address), lookup(id).source.as_ref());
+                        std::task::Poll::Ready(None)
+                    },
+                    |_, _, _, _| None,
+                )
+                .unwrap();
+            assert_eq!(calls, 1);
+            endpoint.acknowledge_wakeup();
+            let response = endpoint.output_datagram().unwrap();
+            let result =
+                datagram::decode_source_lookup_result(&response, datagram::MAX_CONTROL_BYTES)
+                    .unwrap();
+            assert_eq!(result.request, id);
+            assert_eq!(
+                result.outcome,
+                Some(wire::control_source_lookup_result::Outcome::Absent(true))
+            );
+        }
         assert!(!handler.model.preparation_pending(1));
         assert!(endpoint.command().is_none());
         assert!(ready_rx.try_recv().is_err());
@@ -5451,11 +5468,7 @@ mod replacement_tests {
                 )
                 .unwrap();
             native
-                .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
-                    generation: std::num::NonZeroU64::MIN,
-                    media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
-                    profiles: Vec::new(),
-                })
+                .use_web(&crate::control::native::fixture::web_bootstrap(Vec::new()))
                 .unwrap();
             actor.native_connections.insert(
                 old,

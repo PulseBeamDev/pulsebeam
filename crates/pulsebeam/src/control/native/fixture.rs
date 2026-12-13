@@ -22,56 +22,59 @@ pub(crate) fn audio_track(meta: TrackMeta) -> Track {
 }
 
 pub(crate) fn audio_receiver(publication: PublicationKey, room: &str) -> wire::ResourceSpec {
+    let (parameters, settings) = audio_receiver_parameters();
     wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: Some(wire::resource_settings::Receive::Audio(
-                wire::AudioReceiveOptions::default(),
-            )),
-        }),
+        settings: Some(settings),
         declaration: Some(wire::resource_spec::Declaration::Subscription(
             wire::SubscriptionSpec {
                 publication_id: publication.as_str(),
                 kind: wire::TrackKind::Audio as i32,
                 source_room: room.into(),
-                binding: Some(audio_receiver_binding()),
+                binding: Some(wire::TrackBinding {
+                    transport: Some(wire::track_binding::Transport::Rtp(parameters)),
+                }),
             },
         )),
     }
 }
 
-fn audio_receiver_binding() -> wire::TrackBinding {
-    wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
-            extmap_allow_mixed: None,
-            mid: "audio".into(),
-            codec: Some(wire::RtpCodecParameters {
-                payload_type: Some(111),
-                rtx_payload_type: None,
-                feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
-                format: Some(opus()),
-            }),
-            header_extensions: [
-                wire::RtpHeaderExtensionType::RtpHeaderExtensionMid,
-                wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, uri)| wire::RtpHeaderExtensionParameters {
-                uri: uri.as_str().into(),
-                id: u32::try_from(index).unwrap() + 1,
-            })
-            .collect(),
-            encodings: vec![wire::RtpEncodingParameters {
-                ssrc: Some(7),
-                ..Default::default()
-            }],
-            rtcp: Some(wire::RtcpParameters {
-                cname: "receiver".into(),
-                reduced_size: false,
-            }),
-        })),
-    }
+pub(crate) fn audio_receiver_parameters() -> (wire::RtpParameters, wire::ResourceSettings) {
+    let settings = wire::ResourceSettings {
+        enabled: Some(true),
+        receive: Some(wire::resource_settings::Receive::Audio(
+            wire::AudioReceiveOptions::default(),
+        )),
+    };
+    let parameters = wire::RtpParameters {
+        extmap_allow_mixed: None,
+        mid: "audio".into(),
+        codec: Some(wire::RtpCodecParameters {
+            payload_type: Some(111),
+            rtx_payload_type: None,
+            feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
+            format: Some(opus()),
+        }),
+        header_extensions: [
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionMid,
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, uri)| wire::RtpHeaderExtensionParameters {
+            uri: uri.as_str().into(),
+            id: u32::try_from(index).unwrap() + 1,
+        })
+        .collect(),
+        encodings: vec![wire::RtpEncodingParameters {
+            ssrc: Some(7),
+            ..Default::default()
+        }],
+        rtcp: Some(wire::RtcpParameters {
+            cname: "receiver".into(),
+            reduced_size: false,
+        }),
+    };
+    (parameters, settings)
 }
 
 pub(crate) fn data_v1_binding(stream: u32) -> wire::TrackBinding {
@@ -108,6 +111,16 @@ pub(crate) struct NativeControl {
     data_branches: super::DataBranchIds,
 }
 
+pub(crate) fn web_bootstrap(
+    profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>,
+) -> pulsebeam_proto::native_lite::WebResourceBootstrap {
+    pulsebeam_proto::native_lite::WebResourceBootstrap {
+        generation: std::num::NonZeroU64::MIN,
+        media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
+        profiles,
+    }
+}
+
 impl NativeControl {
     pub(crate) fn new(
         participant: ParticipantId,
@@ -141,13 +154,7 @@ impl NativeControl {
     }
 
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
-        self.handler
-            .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
-                generation: std::num::NonZeroU64::MIN,
-                media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
-                profiles,
-            })
-            .unwrap();
+        self.handler.use_web(&web_bootstrap(profiles)).unwrap();
     }
     pub(crate) fn observe_participant(
         &mut self,

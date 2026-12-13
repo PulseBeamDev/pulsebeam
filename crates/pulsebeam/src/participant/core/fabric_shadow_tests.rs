@@ -3444,9 +3444,8 @@ fn submit_direct_video(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
-    use crate::control::native::fixture::audio_receiver;
+    use crate::control::native::fixture::audio_receiver_parameters;
     use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
-    use pulsebeam_proto::state as wire;
     use str0m::media::{Direction, MediaKind};
 
     let (mut tx, mut sender, _, tx_mid, tx_pt, _) =
@@ -3486,7 +3485,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         Some(capabilities),
     );
     control
-        .observe_participant(wire::Participant {
+        .observe_participant(pulsebeam_proto::state::Participant {
             participant_id: source.meta().origin.as_str().into(),
             room_id: source.meta().room.room.as_str().into(),
         })
@@ -3496,17 +3495,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     let mut sink = MockParticipantSink::new();
     let [_, second] = [(FIRST_RESOURCE, "audio", 7), (SECOND_RESOURCE, "second", 8)].map(
         |(reference, mid, ssrc)| {
-            let mut spec = audio_receiver(publication, source.meta().room.room.as_str());
-            let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-                &mut spec.declaration
-            else {
-                panic!("receiver fixture")
-            };
-            let Some(wire::track_binding::Transport::Rtp(rtp)) =
-                &mut subscription.binding.as_mut().unwrap().transport
-            else {
-                panic!("RTP fixture")
-            };
+            let (mut rtp, settings) = audio_receiver_parameters();
             rtp.mid = mid.into();
             rtp.codec.as_mut().unwrap().format.clone_from(&audio.format);
             rtp.encodings[0].ssrc = Some(ssrc);
@@ -3515,8 +3504,8 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
                 &mut control,
                 reference,
                 Some(&source),
-                rtp,
-                spec.settings.unwrap().receive,
+                &rtp,
+                settings.receive,
             );
             path.receiver()
                 .begin_native_control_turn(rx.clock.monotonic, &mut sink);
