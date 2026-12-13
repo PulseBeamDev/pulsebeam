@@ -13,7 +13,6 @@
 #include "api/units/timestamp.h"
 #include "api/video/color_space.h"
 #include "api/video/hdr_metadata.h"
-#include "api/video/video_timing.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 
 namespace pulsebeam::webrtc_sys {
@@ -30,16 +29,6 @@ webrtc::TimeDelta Delta(std::int64_t us) {
 }
 template <typename T> std::int64_t Bits(T value) {
   return value.IsMinusInfinity() ? kMinus : value.IsPlusInfinity() ? kPlus : value.us();
-}
-std::string String(const rust::Vec<std::uint8_t>& bytes) {
-  if (bytes.empty()) return {};
-  return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
-}
-rust::Vec<std::uint8_t> Bytes(const std::string& value) {
-  rust::Vec<std::uint8_t> result;
-  result.reserve(value.size());
-  for (unsigned char byte : value) result.push_back(byte);
-  return result;
 }
 webrtc::AbsoluteCaptureTime Capture(const FfiAbsoluteCaptureTime& value) {
   webrtc::AbsoluteCaptureTime result;
@@ -146,100 +135,6 @@ bool media_color_space_set(FfiMediaColorSpace& value, std::uint8_t field, std::u
   if (accepted) value = Color(native);
   return accepted;
 }
-std::int64_t media_absolute_send_timestamp(std::uint32_t value) noexcept {
-  if (value >= (1u << 24)) return kMinus;
-  webrtc::RTPHeaderExtension native;
-  native.hasAbsoluteSendTime = true;
-  native.absoluteSendTime = value;
-  return Bits(native.GetAbsoluteSendTimestamp());
-}
-std::uint16_t media_video_timing_difference(std::int64_t base, std::int64_t time) noexcept {
-  if ((base > 0 && time < kMinus + base) || (base < 0 && time > kPlus + base)) return 0;
-  return webrtc::VideoSendTiming::GetDeltaCappedMs(base, time);
-}
-std::uint16_t media_video_timing_duration(std::int64_t us) noexcept {
-  if (us == kMinus || us == kPlus) return 0;
-  return webrtc::VideoSendTiming::GetDeltaCappedMs(Delta(us));
-}
-bool MediaRtpHeaderFromFfi(const FfiMediaRtpHeader& value, webrtc::RTPHeader& result) noexcept {
-  const auto& v = value.extension;
-  // Largest rotation enumerator is 270: the unscoped enum range is 0..511.
-  // Preserve unnamed but representable values, even with a false presence flag.
-  if (v.video_rotation < 0 || v.video_rotation > 511 ||
-      (v.has_audio_level && (v.audio_level < 0 || v.audio_level > 127))) return false;
-  result.markerBit = value.marker; result.payloadType = value.payload_type;
-  result.sequenceNumber = value.sequence_number; result.timestamp = value.timestamp;
-  result.ssrc = value.ssrc; result.numCSRCs = value.csrc_count;
-  std::copy(value.csrcs.begin(), value.csrcs.end(), std::begin(result.arrOfCSRCs));
-  result.paddingLength = value.padding_length; result.headerLength = value.header_length;
-  auto& n = result.extension;
-  n.hasTransmissionTimeOffset = v.has_transmission_time_offset; n.transmissionTimeOffset = v.transmission_time_offset;
-  n.hasAbsoluteSendTime = v.has_absolute_send_time; n.absoluteSendTime = v.absolute_send_time;
-  n.absolute_capture_time = v.has_absolute_capture_time ? std::optional(Capture(v.absolute_capture_time)) : std::nullopt;
-  n.hasTransportSequenceNumber = v.has_transport_sequence_number; n.transportSequenceNumber = v.transport_sequence_number;
-  n.feedback_request = v.has_feedback_request ? std::optional(webrtc::FeedbackRequest{
-      v.feedback_include_timestamps, v.feedback_sequence_count}) : std::nullopt;
-  n.set_audio_level(v.has_audio_level ? std::optional(webrtc::AudioLevel(v.audio_voice_activity, v.audio_level)) : std::nullopt);
-  n.hasVideoRotation = v.has_video_rotation; n.videoRotation = static_cast<webrtc::VideoRotation>(v.video_rotation);
-  n.hasVideoContentType = v.has_video_content_type; n.videoContentType = static_cast<webrtc::VideoContentType>(v.video_content_type);
-  n.has_video_timing = v.has_video_timing;
-  n.video_timing.flags = v.video_timing.flags;
-  n.video_timing.encode_start_delta_ms = v.video_timing.encode_start_delta_ms;
-  n.video_timing.encode_finish_delta_ms = v.video_timing.encode_finish_delta_ms;
-  n.video_timing.packetization_finish_delta_ms = v.video_timing.packetization_finish_delta_ms;
-  n.video_timing.pacer_exit_delta_ms = v.video_timing.pacer_exit_delta_ms;
-  n.video_timing.network_timestamp_delta_ms = v.video_timing.network_timestamp_delta_ms;
-  n.video_timing.network2_timestamp_delta_ms = v.video_timing.network2_timestamp_delta_ms;
-  n.playout_delay = Playout(v.playout_delay);
-  n.stream_id = String(v.stream_id); n.repaired_stream_id = String(v.repaired_stream_id); n.mid = String(v.mid);
-  n.color_space = v.has_color_space ? std::optional(Color(v.color_space)) : std::nullopt;
-  return true;
-}
-FfiMediaRtpHeader MediaRtpHeaderToFfi(const webrtc::RTPHeader& value) noexcept {
-  FfiMediaRtpHeader result{};
-  result.marker = value.markerBit; result.payload_type = value.payloadType;
-  result.sequence_number = value.sequenceNumber; result.timestamp = value.timestamp;
-  result.ssrc = value.ssrc; result.csrc_count = value.numCSRCs;
-  std::copy(std::begin(value.arrOfCSRCs), std::end(value.arrOfCSRCs), result.csrcs.begin());
-  result.padding_length = value.paddingLength; result.header_length = value.headerLength;
-  const auto& n = value.extension;
-  auto& v = result.extension;
-  v.has_transmission_time_offset = n.hasTransmissionTimeOffset; v.transmission_time_offset = n.transmissionTimeOffset;
-  v.has_absolute_send_time = n.hasAbsoluteSendTime; v.absolute_send_time = n.absoluteSendTime;
-  v.has_absolute_capture_time = n.absolute_capture_time.has_value();
-  if (n.absolute_capture_time) v.absolute_capture_time = Capture(*n.absolute_capture_time);
-  v.has_transport_sequence_number = n.hasTransportSequenceNumber; v.transport_sequence_number = n.transportSequenceNumber;
-  v.has_feedback_request = n.feedback_request.has_value();
-  if (n.feedback_request) {
-    v.feedback_include_timestamps = n.feedback_request->include_timestamps;
-    v.feedback_sequence_count = n.feedback_request->sequence_count;
-  }
-  v.has_audio_level = n.audio_level().has_value();
-  if (n.audio_level()) { v.audio_voice_activity = n.audio_level()->voice_activity(); v.audio_level = n.audio_level()->level(); }
-  v.has_video_rotation = n.hasVideoRotation; v.video_rotation = static_cast<std::int32_t>(n.videoRotation);
-  v.has_video_content_type = n.hasVideoContentType; v.video_content_type = static_cast<std::uint8_t>(n.videoContentType);
-  v.has_video_timing = n.has_video_timing;
-  v.video_timing.flags = n.video_timing.flags;
-  v.video_timing.encode_start_delta_ms = n.video_timing.encode_start_delta_ms;
-  v.video_timing.encode_finish_delta_ms = n.video_timing.encode_finish_delta_ms;
-  v.video_timing.packetization_finish_delta_ms = n.video_timing.packetization_finish_delta_ms;
-  v.video_timing.pacer_exit_delta_ms = n.video_timing.pacer_exit_delta_ms;
-  v.video_timing.network_timestamp_delta_ms = n.video_timing.network_timestamp_delta_ms;
-  v.video_timing.network2_timestamp_delta_ms = n.video_timing.network2_timestamp_delta_ms;
-  v.playout_delay = Playout(n.playout_delay);
-  v.stream_id = Bytes(n.stream_id); v.repaired_stream_id = Bytes(n.repaired_stream_id); v.mid = Bytes(n.mid);
-  v.has_color_space = n.color_space.has_value();
-  if (n.color_space) v.color_space = Color(*n.color_space);
-  return result;
-}
-FfiMediaRtpHeader media_rtp_header_round_trip(const FfiMediaRtpHeader& value, bool& valid) noexcept {
-  webrtc::RTPHeader native;
-  valid = MediaRtpHeaderFromFfi(value, native);
-  // Failed conversion has not initialized the native header's timing scalars.
-  // The carrier is not an observation: callers must check valid before use.
-  if (!valid) return FfiMediaRtpHeader{};
-  return MediaRtpHeaderToFfi(native);
-}
 webrtc::RtpPacketInfo MediaPacketInfoFromFfi(const FfiRtpReceivedPacketInfo& value) noexcept {
   webrtc::RtpPacketInfo result(value.ssrc, std::vector<std::uint32_t>(value.csrcs.begin(), value.csrcs.end()),
       value.rtp_timestamp, Timestamp(value.receive_time_us));
@@ -272,17 +167,5 @@ rust::Vec<FfiRtpReceivedPacketInfo> MediaPacketInfosToFfi(const webrtc::RtpPacke
   entries.reserve(value.size());
   for (const auto& entry : value) entries.push_back(MediaPacketInfoToFfi(entry));
   return entries;
-}
-FfiRtpReceivedPacketInfo media_packet_info_from_header(const FfiMediaRtpHeader& value, std::int64_t time, bool& valid) noexcept {
-  webrtc::RTPHeader native;
-  valid = MediaRtpHeaderFromFfi(value, native);
-  if (!valid) return MediaPacketInfoToFfi(webrtc::RtpPacketInfo());
-  return MediaPacketInfoToFfi(webrtc::RtpPacketInfo(native, Timestamp(time)));
-}
-FfiRtpReceivedPacketInfo media_packet_info_round_trip(const FfiRtpReceivedPacketInfo& value) noexcept {
-  return MediaPacketInfoToFfi(MediaPacketInfoFromFfi(value));
-}
-rust::Vec<FfiRtpReceivedPacketInfo> media_packet_infos_round_trip(rust::Slice<const FfiRtpReceivedPacketInfo> value) noexcept {
-  return MediaPacketInfosToFfi(MediaPacketInfosFromFfi(value));
 }
 }  // namespace pulsebeam::webrtc_sys

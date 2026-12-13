@@ -29,8 +29,6 @@ impl AbsoluteCaptureTime {
     }
 }
 
-/// Complete owning `webrtc::RtpPacketInfo` value. Its optional audio level is
-/// a native uint8, unlike RTP header `AudioLevel`'s checked 0..=127 value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpReceivedPacketInfo {
     pub sequence_number: u16,
@@ -67,23 +65,6 @@ impl RtpReceivedPacketInfo {
             receive_time,
             ..Self::default()
         }
-    }
-    /// Calls the native compatibility constructor, including its CSRC-count
-    /// clamp and capture/audio-level extraction. No RTP wire encoding occurs.
-    pub fn from_header(
-        header: &crate::RtpHeaderValues,
-        receive_time: Timestamp,
-    ) -> Result<Self, crate::RtpValueError> {
-        let mut valid = false;
-        let value = ffi::media_packet_info_from_header(
-            &header.to_native(),
-            receive_time.native_microsecond_bits(),
-            &mut valid,
-        );
-        if !valid {
-            return Err(crate::RtpValueError::InvalidRotation);
-        }
-        Ok(Self::from_native(value))
     }
     pub(crate) fn to_native(&self) -> ffi::FfiRtpReceivedPacketInfo {
         ffi::FfiRtpReceivedPacketInfo {
@@ -150,69 +131,5 @@ impl RtpReceivedPacketInfos {
             .map(RtpReceivedPacketInfo::from_native)
             .collect::<Vec<_>>()
             .into()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn ffi_round_trip_preserves_all_optionals_widths_and_infinities() {
-        for receive_time in [
-            Timestamp::minus_infinity(),
-            Timestamp::plus_infinity(),
-            Timestamp::from_microseconds(-1).unwrap(),
-        ] {
-            for local_capture_clock_offset in [
-                None,
-                Some(TimeDelta::zero()),
-                Some(TimeDelta::minus_infinity()),
-                Some(TimeDelta::plus_infinity()),
-            ] {
-                let packet = RtpReceivedPacketInfo {
-                    sequence_number: u16::MAX,
-                    ssrc: u32::MAX,
-                    csrcs: vec![0, u32::MAX, 1],
-                    rtp_timestamp: u32::MAX,
-                    receive_time,
-                    audio_level: Some(u8::MAX),
-                    absolute_capture_time: Some(AbsoluteCaptureTime {
-                        absolute_capture_timestamp: u64::MAX,
-                        estimated_capture_clock_offset: Some(i64::MIN),
-                    }),
-                    local_capture_clock_offset,
-                };
-                assert_eq!(
-                    RtpReceivedPacketInfo::from_native(ffi::media_packet_info_round_trip(
-                        &packet.to_native()
-                    )),
-                    packet
-                );
-                let entries: RtpReceivedPacketInfos =
-                    vec![packet, RtpReceivedPacketInfo::default()].into();
-                assert_eq!(
-                    RtpReceivedPacketInfos::from_native(ffi::media_packet_infos_round_trip(
-                        &entries.to_native()
-                    )),
-                    entries
-                );
-                assert_eq!(entries.clone().as_ptr(), entries.as_ptr());
-            }
-        }
-        let empty = RtpReceivedPacketInfo::default();
-        assert_eq!(
-            RtpReceivedPacketInfo::from_native(ffi::media_packet_info_round_trip(
-                &empty.to_native()
-            )),
-            empty
-        );
-        let present_zero = AbsoluteCaptureTime {
-            absolute_capture_timestamp: 0,
-            estimated_capture_clock_offset: Some(0),
-        };
-        assert_eq!(
-            AbsoluteCaptureTime::from_native(present_zero.to_native()),
-            present_zero
-        );
     }
 }

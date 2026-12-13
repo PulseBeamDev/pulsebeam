@@ -50,7 +50,6 @@ rtc_static_library("pulsebeam") {
     "pulsebeam-webrtc-sys/native/audio.cc",
     "pulsebeam-webrtc-sys/native/audio_device.cc",
     "pulsebeam-webrtc-sys/native/audio_echo_config.cc",
-    "pulsebeam-webrtc-sys/native/audio_frame_values.cc",
     "pulsebeam-webrtc-sys/native/audio_processor.cc",
     "pulsebeam-webrtc-sys/native/clock.cc",
     "pulsebeam-webrtc-sys/native/codec.cc",

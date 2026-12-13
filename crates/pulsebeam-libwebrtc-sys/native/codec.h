@@ -13,7 +13,6 @@
 #include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 
-#include "api/neteq/neteq.h"
 #include "api/scoped_refptr.h"
 #include "rust/cxx.h"
 
@@ -28,64 +27,12 @@ struct SdpVideoFormat;
 class VideoEncoder;
 class VideoDecoderFactory;
 class VideoEncoderFactory;
-class NetEqFactory;
 } // namespace webrtc
 
 namespace pulsebeam::webrtc_sys {
 
-// Lossless value conversions shared by owning products and provider adapters.
-// Conversion alone does not validate an engine's invocation preconditions.
-struct FfiNetEqConfig;
-webrtc::NetEq::Config NetEqConfigFromFfi(const FfiNetEqConfig &value) noexcept;
-FfiNetEqConfig NetEqConfigToFfi(const webrtc::NetEq::Config &value) noexcept;
-FfiNetEqConfig neteq_config_round_trip(const FfiNetEqConfig &value) noexcept;
-struct FfiNetEqNetworkStatistics;
-webrtc::NetEqNetworkStatistics
-NetEqNetworkStatisticsFromFfi(const FfiNetEqNetworkStatistics &value) noexcept;
-FfiNetEqNetworkStatistics NetEqNetworkStatisticsToFfi(
-    const webrtc::NetEqNetworkStatistics &value) noexcept;
-FfiNetEqNetworkStatistics neteq_network_statistics_round_trip(
-    const FfiNetEqNetworkStatistics &value) noexcept;
-struct FfiNetEqLifetimeStatistics;
-webrtc::NetEqLifetimeStatistics NetEqLifetimeStatisticsFromFfi(
-    const FfiNetEqLifetimeStatistics &value) noexcept;
-FfiNetEqLifetimeStatistics NetEqLifetimeStatisticsToFfi(
-    const webrtc::NetEqLifetimeStatistics &value) noexcept;
-FfiNetEqLifetimeStatistics neteq_lifetime_statistics_round_trip(
-    const FfiNetEqLifetimeStatistics &value) noexcept;
-struct FfiNetEqOperationsAndState;
-webrtc::NetEqOperationsAndState NetEqOperationsAndStateFromFfi(
-    const FfiNetEqOperationsAndState &value) noexcept;
-FfiNetEqOperationsAndState NetEqOperationsAndStateToFfi(
-    const webrtc::NetEqOperationsAndState &value) noexcept;
-FfiNetEqOperationsAndState neteq_operations_and_state_round_trip(
-    const FfiNetEqOperationsAndState &value) noexcept;
-struct FfiNetEqDecoderFormat;
-webrtc::NetEq::DecoderFormat
-NetEqDecoderFormatFromFfi(const FfiNetEqDecoderFormat &value) noexcept;
-FfiNetEqDecoderFormat
-NetEqDecoderFormatToFfi(const webrtc::NetEq::DecoderFormat &value) noexcept;
-FfiNetEqDecoderFormat
-neteq_decoder_format_round_trip(const FfiNetEqDecoderFormat &value) noexcept;
-FfiNetEqConfig neteq_config_default() noexcept;
-rust::String neteq_config_description(const FfiNetEqConfig &value) noexcept;
-// Stock-only preconditions, not restrictions on representable config values or
-// caller NetEq products. Packet-count arithmetic assumes guarded stock
-// payloads.
-bool neteq_stock_config_safe(const FfiNetEqConfig &value) noexcept;
-bool neteq_stock_payload_size_safe(std::size_t size) noexcept;
-bool neteq_stock_buffer_packets_safe(std::size_t count) noexcept;
-// Extract RED's nonempty inner payload types without unsigned underflow or
-// out-of-buffer pointer arithmetic. Does not instantiate any decoder.
-bool neteq_stock_red_payload_types(rust::Slice<const std::uint8_t> payload,
-                                   rust::Vec<std::uint8_t> &types) noexcept;
-
 struct FfiCodecFormat;
 struct FfiSdpAudioFormat;
-webrtc::SdpAudioFormat
-AudioFormatFromFfi(const FfiSdpAudioFormat &value) noexcept;
-FfiSdpAudioFormat
-AudioFormatToFfi(const webrtc::SdpAudioFormat &value) noexcept;
 struct FfiAudioCodecInfo;
 struct FfiAudioCodecSpec;
 struct FfiAudioDecoderCreation;
@@ -378,10 +325,6 @@ class NativeAudioDecoderFactory final {
 public:
   struct State;
   explicit NativeAudioDecoderFactory(std::unique_ptr<State> state) noexcept;
-  // Internal factory-Create context: retain the exact SDK-supplied factory.
-  // No replacement factory, decoder construction, or added telemetry wrapper.
-  explicit NativeAudioDecoderFactory(
-      webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory) noexcept;
   ~NativeAudioDecoderFactory();
   const State &state() const noexcept;
   webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory() const noexcept;
@@ -389,18 +332,6 @@ public:
 private:
   std::unique_ptr<State> state_;
 };
-
-// Preserve null and the exact supplied SDK identity, never stock substitution.
-// Optional selected provenance transfers only on exact pointer equality.
-std::unique_ptr<NativeAudioDecoderFactory> wrap_audio_decoder_factory(
-    webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory,
-    const NativeAudioDecoderFactory *selected = nullptr) noexcept;
-std::uint8_t audio_decoder_factory_builtin_kind(
-    const NativeAudioDecoderFactory &factory) noexcept;
-bool audio_decoder_factory_context_contract(
-    const NativeAudioDecoderFactory &factory,
-    const NativeAudioDecoderFactory &other,
-    const NativeEnvironment &environment) noexcept;
 
 class NativeAudioCodecPairId final {
 public:
@@ -444,11 +375,6 @@ public:
 private:
   std::shared_ptr<State> state_;
 };
-// Internal ownership handoff for a just-created decoder. NetEq's lazy factory
-// must consume this exact instance, not make a throwaway construction probe.
-// Refuses to detach a decoder shared with any outstanding parsed frame.
-std::unique_ptr<webrtc::AudioDecoder>
-audio_decoder_take_fresh(std::unique_ptr<NativeAudioDecoder> decoder) noexcept;
 // Non-consuming handoff preflight, not permission to detach the backend or
 // discard its environment/provenance. Native parsed-frame owners must be gone.
 bool audio_decoder_factory_transfer_ready(const NativeAudioDecoder &decoder) noexcept;
@@ -479,167 +405,6 @@ rust::Vec<FfiAudioCodecSpec> audio_caller_decoder_factory_formats(const NativeCa
 bool audio_caller_decoder_factory_supported(const NativeCallerAudioDecoderFactory &, const RustAudioDecoderFactoryCall &, const FfiSdpAudioFormat &) noexcept;
 std::unique_ptr<NativeAudioDecoder> audio_caller_decoder_factory_create(const NativeCallerAudioDecoderFactory &, const RustAudioDecoderFactoryCall &,
     const NativeEnvironment &, const FfiSdpAudioFormat &, bool compatibility, const std::unique_ptr<NativeAudioCodecPairId> &) noexcept;
-
-// Internal single-use handoff, not a public decoder provider. Request identity
-// includes the exact format and Create overload/pair identity, never an RTP PT.
-// The engine guard must prepare each lazy request before entering stock NetEq.
-// A missing/mismatched request returns null and never probes the source
-// factory.
-enum class NetEqDecoderLifetimeState { Prepared, Consumed, Destroyed };
-struct NetEqDecoderLifetime final {
-  std::atomic<NetEqDecoderLifetimeState> state{
-      NetEqDecoderLifetimeState::Prepared};
-};
-class PreparedNetEqDecoderFactory : public webrtc::AudioDecoderFactory {
-public:
-  struct State;
-  explicit PreparedNetEqDecoderFactory(
-      const NativeAudioDecoderFactory &factory);
-  ~PreparedNetEqDecoderFactory() override;
-  std::vector<webrtc::AudioCodecSpec> GetSupportedDecoders() override;
-  bool IsSupportedDecoder(const webrtc::SdpAudioFormat &format) override;
-  std::unique_ptr<webrtc::AudioDecoder>
-  Create(const webrtc::Environment &env,
-         const webrtc::SdpAudioFormat &format) override;
-  std::unique_ptr<webrtc::AudioDecoder>
-  Create(const webrtc::Environment &env, const webrtc::SdpAudioFormat &format,
-         std::optional<webrtc::AudioCodecPairId> pair_id) override;
-  // Takes the exact fresh owning decoder. Rejects shared/non-NetEq-compatible
-  // decoders and duplicate pending identities, without replacement
-  // construction.
-  std::shared_ptr<NetEqDecoderLifetime>
-  Prepare(const webrtc::SdpAudioFormat &format, bool compatibility,
-          std::optional<webrtc::AudioCodecPairId> pair_id,
-          std::unique_ptr<NativeAudioDecoder> decoder);
-  void CancelPrepared();
-  std::shared_ptr<NetEqDecoderLifetime>
-  PrepareDecoder(const NativeEnvironment &environment,
-                 const webrtc::SdpAudioFormat &format);
-
-private:
-  std::unique_ptr<webrtc::AudioDecoder>
-  Consume(const webrtc::Environment &env, const webrtc::SdpAudioFormat &format,
-          bool compatibility, std::optional<webrtc::AudioCodecPairId> pair_id);
-  std::unique_ptr<State> state_;
-};
-bool neteq_decoder_handoff_contract(
-    const NativeAudioDecoderFactory &factory,
-    const NativeEnvironment &environment) noexcept;
-
-// Uniquely owned, thread-compatible product. All calls must be serialized.
-class NativeAudioFrame;
-struct FfiMediaRtpHeader;
-struct FfiRtpReceivedPacketInfo;
-struct FfiNetEqCodec;
-struct FfiNetEqAudioResult;
-struct FfiNetEqNetworkStatisticsResult;
-struct FfiNetEqDecoderFormatResult;
-struct RustNetEqProvider;
-class NativeNetEq final {
-public:
-  explicit NativeNetEq(std::unique_ptr<webrtc::NetEq> value, bool stock = false,
-                       bool failed = false,
-                       std::function<bool()> failure_query = {}) noexcept;
-  ~NativeNetEq();
-  webrtc::NetEq &value() noexcept;
-  const webrtc::NetEq &value() const noexcept;
-  bool is_stock() const noexcept;
-  bool is_failed() const noexcept;
-  std::unique_ptr<webrtc::NetEq> Release() noexcept;
-
-private:
-  std::unique_ptr<webrtc::NetEq> value_;
-  const bool stock_;
-  const bool failed_;
-  // Destroyed before value_; its non-owning query never outlives that product.
-  const std::function<bool()> failure_query_;
-};
-struct RustNetEqFactory;
-struct FfiNetEqFactoryCreation;
-// Standalone invocation uses the native Create inputs and ownership rules but
-// does not apply SDK receive-channel output restrictions.
-FfiNetEqFactoryCreation
-neteq_factory_create(rust::Box<RustNetEqFactory> source,
-                     const NativeEnvironment &environment,
-                     const FfiNetEqConfig &config,
-                     const NativeAudioDecoderFactory *decoder_factory) noexcept;
-bool neteq_factory_failed_product_contract(
-    rust::Box<RustNetEqFactory> source, const NativeEnvironment &environment,
-    const NativeAudioDecoderFactory &decoder_factory) noexcept;
-std::unique_ptr<NativeNetEq>
-neteq_provider_create(const NativeEnvironment &environment,
-                      rust::Box<RustNetEqProvider> provider) noexcept;
-std::unique_ptr<NativeNetEq>
-neteq_failed_create(std::int32_t configured_rate) noexcept;
-std::unique_ptr<NativeNetEq>
-neteq_failed_create_for_sdk(std::int32_t configured_rate) noexcept;
-bool neteq_is_failed(const NativeNetEq &) noexcept;
-bool neteq_is_stock(const NativeNetEq &) noexcept;
-std::unique_ptr<NativeNetEq> neteq_stock_create(
-    const NativeEnvironment &environment, const FfiNetEqConfig &config,
-    const NativeAudioDecoderFactory *factory, std::int64_t minimum_time_us,
-    std::int64_t maximum_time_us) noexcept;
-std::int32_t
-neteq_insert_packet(NativeNetEq &value, const FfiMediaRtpHeader &header,
-                    rust::Slice<const std::uint8_t> payload) noexcept;
-std::int32_t neteq_insert_packet_at(NativeNetEq &value,
-                                    const FfiMediaRtpHeader &header,
-                                    rust::Slice<const std::uint8_t> payload,
-                                    std::int64_t receive_time_us) noexcept;
-std::int32_t
-neteq_insert_packet_info(NativeNetEq &value, const FfiMediaRtpHeader &header,
-                         rust::Slice<const std::uint8_t> payload,
-                         const FfiRtpReceivedPacketInfo &info) noexcept;
-FfiNetEqAudioResult neteq_get_audio(NativeNetEq &value, NativeAudioFrame &frame,
-                                    bool want_muted, bool muted, bool want_rate,
-                                    std::int32_t rate, bool has_override,
-                                    std::int32_t operation) noexcept;
-bool neteq_set_codecs(NativeNetEq &value,
-                      rust::Slice<const FfiNetEqCodec> codecs) noexcept;
-bool neteq_register_payload_type(NativeNetEq &value, std::int32_t payload_type,
-                                 const FfiSdpAudioFormat &format) noexcept;
-bool neteq_create_decoder(NativeNetEq &value,
-                          std::int32_t payload_type) noexcept;
-std::int32_t neteq_remove_payload_type(NativeNetEq &value,
-                                       std::uint8_t payload_type) noexcept;
-bool neteq_remove_all_payload_types(NativeNetEq &value) noexcept;
-bool neteq_set_maximum_buffer_packets(NativeNetEq &value,
-                                      std::size_t count) noexcept;
-void neteq_set_fast_accelerate(NativeNetEq &value, bool enable) noexcept;
-bool neteq_set_minimum_delay(NativeNetEq &value,
-                             std::int32_t delay_ms) noexcept;
-bool neteq_set_maximum_delay(NativeNetEq &value,
-                             std::int32_t delay_ms) noexcept;
-bool neteq_set_base_minimum_delay(NativeNetEq &value,
-                                  std::int32_t delay_ms) noexcept;
-std::int32_t neteq_base_minimum_delay(const NativeNetEq &value) noexcept;
-std::int32_t neteq_target_delay(const NativeNetEq &value) noexcept;
-std::int32_t neteq_filtered_current_delay(const NativeNetEq &value) noexcept;
-FfiNetEqNetworkStatisticsResult
-neteq_network_statistics(NativeNetEq &value) noexcept;
-FfiNetEqNetworkStatistics
-neteq_current_network_statistics(const NativeNetEq &value) noexcept;
-FfiNetEqLifetimeStatistics
-neteq_lifetime_statistics(const NativeNetEq &value) noexcept;
-FfiNetEqOperationsAndState
-neteq_operations_and_state(const NativeNetEq &value) noexcept;
-std::uint32_t neteq_playout_timestamp(const NativeNetEq &value,
-                                      bool &present) noexcept;
-std::int32_t neteq_last_output_sample_rate(const NativeNetEq &value) noexcept;
-FfiNetEqDecoderFormatResult
-neteq_current_decoder_format(NativeNetEq &value) noexcept;
-FfiNetEqDecoderFormatResult
-neteq_decoder_format(const NativeNetEq &value,
-                     std::int32_t payload_type) noexcept;
-void neteq_flush_buffers(NativeNetEq &value) noexcept;
-std::int32_t neteq_sync_buffer_size(const NativeNetEq &value) noexcept;
-void neteq_insert_empty_packet(NativeNetEq &value,
-                               const FfiMediaRtpHeader &header) noexcept;
-void neteq_enable_nack(NativeNetEq &value, std::size_t max_list_size) noexcept;
-void neteq_disable_nack(NativeNetEq &value) noexcept;
-rust::Vec<std::uint16_t>
-neteq_nack_list(const NativeNetEq &value,
-                std::int64_t round_trip_time_ms) noexcept;
 
 class NativeDecodableAudioFrame final {
 public:

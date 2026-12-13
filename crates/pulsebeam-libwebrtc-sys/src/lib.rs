@@ -114,23 +114,6 @@ use audio_echo_provider::{
     apm_echo_control_invalid, apm_echo_control_metrics, apm_echo_control_process,
     apm_echo_control_usage,
 };
-mod audio_mixer;
-mod audio_mixer_provider;
-pub use audio_mixer::{
-    AudioMixer, AudioMixerError, AudioMixerFailureObserver, AudioMixerSource,
-    AudioMixerSourceProvider, MixerAudioFrame,
-};
-use audio_mixer::{RustMixerModule, mixer_module_failed};
-use audio_mixer::{
-    RustMixerSource, mixer_source_frame, mixer_source_invalid, mixer_source_rate, mixer_source_ssrc,
-};
-pub use audio_mixer_provider::{
-    AudioMixerInputs, AudioMixerProvider, AudioMixerSourceInfo, AudioMixerSourceToken,
-};
-use audio_mixer_provider::{
-    RustMixerProvider, mixer_provider_add, mixer_provider_invalid, mixer_provider_mix,
-    mixer_provider_remove,
-};
 mod codec;
 mod panic_payload;
 mod video_factory_values;
@@ -189,63 +172,14 @@ pub use video_bitrate::{
 };
 mod rtp_header_values;
 pub use rtp_header_values::{
-    AudioLevel, ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata, RtpFeedbackRequest,
-    RtpHeaderExtensionValues, RtpHeaderValues, RtpValueError, VideoPlayoutDelay, VideoSendTiming,
+    ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata, VideoPlayoutDelay,
+    VideoSendTiming,
 };
 mod rtp_packet_values;
 pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
 mod audio_track_processor;
 pub use audio_track_processor::{
     AudioProcessingStats, AudioProcessorStatistics, AudioTrackProcessor,
-};
-mod pcm_view;
-pub use pcm_view::{
-    DeinterleavedPcm, DeinterleavedPcmMut, InterleavedPcm, InterleavedPcmMut, MonoPcm, MonoPcmMut,
-    PcmLayout, PcmRead, PcmSample, PcmViewError, PcmViewInfo, PcmWrite, copy_samples,
-};
-mod audio_frame_mut;
-mod audio_frame_values;
-pub use audio_frame_mut::AudioFrameMut;
-pub use audio_frame_values::{
-    AudioChannel, AudioFrame, AudioFrameFields, AudioFrameSpeechType, AudioFrameVadActivity,
-    AudioFrameValueError, ChannelLayout,
-};
-mod neteq_safety;
-mod neteq_sdk_safety;
-mod neteq_values;
-pub(crate) use neteq_safety::receive_time_bits_are_safe as neteq_receive_time_safe;
-mod neteq;
-mod neteq_callback_scope;
-mod neteq_factory;
-mod neteq_provider;
-pub use neteq::{NetEq, NetEqError};
-pub use neteq_factory::{
-    NetEqCreationContext, NetEqFactory, NetEqFactoryError, NetEqFactoryFailureObserver,
-    NetEqFactoryProvider,
-};
-pub(crate) use neteq_factory::{
-    RustNetEqFactory, RustNetEqFailureObserver, neteq_factory_create_product,
-};
-pub use neteq_provider::{NetEqFailure, NetEqFailureObserver, NetEqOutput, NetEqProvider};
-pub(crate) use neteq_provider::{
-    RustNetEqProvider, neteq_provider_base_minimum_delay, neteq_provider_create_decoder,
-    neteq_provider_current_decoder_format, neteq_provider_current_network_statistics,
-    neteq_provider_decoder_format, neteq_provider_disable_nack, neteq_provider_enable_nack,
-    neteq_provider_failed, neteq_provider_filtered_current_delay, neteq_provider_flush_buffers,
-    neteq_provider_get_audio, neteq_provider_insert_empty_packet, neteq_provider_insert_packet,
-    neteq_provider_insert_packet_at, neteq_provider_insert_packet_info,
-    neteq_provider_last_output_sample_rate, neteq_provider_lifetime_statistics,
-    neteq_provider_nack_list, neteq_provider_network_statistics,
-    neteq_provider_operations_and_state, neteq_provider_playout_timestamp,
-    neteq_provider_register_payload_type, neteq_provider_remove_all_payload_types,
-    neteq_provider_remove_payload_type, neteq_provider_set_base_minimum_delay,
-    neteq_provider_set_codecs, neteq_provider_set_fast_accelerate,
-    neteq_provider_set_maximum_buffer_packets, neteq_provider_set_maximum_delay,
-    neteq_provider_set_minimum_delay, neteq_provider_sync_buffer_size, neteq_provider_target_delay,
-};
-pub use neteq_values::{
-    NetEqConfig, NetEqDecoderFormat, NetEqLifetimeStatistics, NetEqMode, NetEqNetworkStatistics,
-    NetEqOperation, NetEqOperationsAndState, NetEqReturnCode,
 };
 mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};

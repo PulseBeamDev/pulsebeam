@@ -580,7 +580,6 @@ pub struct PeerConnectionFactoryBuilder {
     #[cfg(all(feature = "native", target_os = "linux"))]
     audio_device_module: Option<crate::AudioDeviceModule>,
     audio_processor: Option<crate::AudioProcessingModule>,
-    audio_mixer: Option<crate::AudioMixer>,
     options: crate::FactoryOptions,
     readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
 }
@@ -709,12 +708,6 @@ impl PeerConnectionFactoryBuilder {
     pub fn audio_device_module(mut self, module: crate::AudioDeviceModule) -> Self {
         self.settings.native_audio = true;
         self.audio_device_module = Some(module);
-        self
-    }
-    /// Transfer this exact owning mixer, including retained source registrations,
-    /// into the native media engine. No mutable standalone alias survives.
-    pub fn audio_mixer(mut self, mixer: crate::AudioMixer) -> Self {
-        self.audio_mixer = Some(mixer);
         self
     }
     /// Install this exact owning APM. No standalone mutable alias survives.
@@ -970,10 +963,6 @@ impl PeerConnectionFactoryBuilder {
                 message: e.to_string(),
             })?
             .unwrap_or_else(cxx::UniquePtr::null);
-        let audio_mixer_failure = self
-            .audio_mixer
-            .as_ref()
-            .map(crate::AudioMixer::failure_observer);
         let native = unsafe {
             ffi::new_peer_connection_factory(
                 environment.native(),
@@ -1046,8 +1035,6 @@ impl PeerConnectionFactoryBuilder {
                     },
                     crate::AudioProcessingConfig::ffi,
                 ),
-                self.audio_mixer
-                    .map_or_else(cxx::UniquePtr::null, crate::AudioMixer::into_native),
                 installed_audio_processor,
                 &mut message,
             )
@@ -1076,7 +1063,6 @@ impl PeerConnectionFactoryBuilder {
             _network_thread: network_thread,
             _signaling_thread: signaling_thread,
             _controlled_driver: self.controlled_driver,
-            audio_mixer_failure,
             _network_manager: self.network_manager,
             _packet_socket_factory: self.packet_socket_factory,
             _audio_encoder: self.settings.audio_encoder,
@@ -1100,7 +1086,6 @@ pub(crate) struct FactoryInner {
     _worker_thread: WorkerThread,
     _network_thread: NetworkThread,
     _signaling_thread: SignalingThread,
-    audio_mixer_failure: Option<crate::AudioMixerFailureObserver>,
     _network_manager: Option<NetworkManagerProvider>,
     _packet_socket_factory: Option<PacketSocketFactoryProvider>,
     _audio_encoder: Option<AudioEncoderFactory>,
@@ -1259,9 +1244,6 @@ impl PeerConnectionFactory {
             ffi::audio_device_from_factory(self.native()),
             self.0.clone(),
         )
-    }
-    pub fn audio_mixer_failure_observer(&self) -> Option<crate::AudioMixerFailureObserver> {
-        self.0.audio_mixer_failure.clone()
     }
     pub fn audio_encoder_failure_observer(&self) -> crate::AudioEncoderSdkFailureObserver {
         crate::AudioEncoderSdkFailureObserver::from_native(

@@ -2,7 +2,6 @@
 #include "api/data_channel_event_observer_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/sctp_transport_interface.h"
-#include "pulsebeam-webrtc-sys/native/audio_frame_values.h"
 #include "pulsebeam-webrtc-sys/native/audio_device.h"
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
@@ -942,7 +941,6 @@ struct NativePeerConnectionFactory::State {
   FfiAudioProcessingConfig processing_config{};
   std::unique_ptr<NativeInstalledAudioProcessor> selected_audio_processor;
   std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_encoder;
-  std::unique_ptr<NativeAudioMixer> selected_audio_mixer;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
   std::shared_ptr<PeerCallCreationContext> call_creation;
   webrtc::Thread* network_thread = nullptr;
@@ -1112,7 +1110,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeReadiness* readiness,
     std::int32_t codec_core_budget,
     const FfiAudioProcessingConfig& processing,
-    std::unique_ptr<NativeAudioMixer> audio_mixer,
     std::unique_ptr<NativeInstalledAudioProcessor> audio_processor,
     rust::String& error) noexcept {
   if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
@@ -1266,7 +1263,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     dependencies.audio_processing_builder =
         std::make_unique<RetainedAudioProcessingBuilder>(config, processing_selection);
   }
-  if (audio_mixer) dependencies.audio_mixer = audio_mixer->mixer();
   webrtc::EnableMedia(dependencies);
   auto call_creation = std::make_shared<PeerCallCreationContext>();
   // Wrap the actual selected instance. Do not substitute engines, encoder stream
@@ -1306,7 +1302,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->processing_config = processing;
   state->selected_audio_processor = std::move(audio_processor);
   state->audio_encoder = std::move(installed_audio_encoder);
-  state->selected_audio_mixer = std::move(audio_mixer);
   state->opus_transformer = audio_encoder ? audio_encoder->opus_transformer() : nullptr;
   state->factory = std::move(factory);
   state->call_creation = std::move(call_creation);

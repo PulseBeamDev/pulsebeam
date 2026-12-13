@@ -1755,22 +1755,6 @@ impl AudioEncoderFactory {
     }
 }
 impl AudioDecoderFactory {
-    /// Internal exact SDK factory view for creation-provider contexts. This
-    /// owns the supplied refcounted factory, not a separately selected builtin.
-    /// SDK-null remains absent. Selected builtin capacity and telemetry evidence
-    /// transfer only after native comparison with the configured factory identity.
-    /// An unproven reference is retained, but stock parser/decoder operations
-    /// reject it before invoking a backend with unjustified capacity assumptions.
-    pub(crate) fn from_native(
-        native: cxx::UniquePtr<ffi::NativeAudioDecoderFactory>,
-    ) -> Option<Self> {
-        let factory = native.as_ref()?;
-        let builtin_opus = ffi::audio_decoder_factory_builtin_kind(factory) == 2;
-        Some(Self(Arc::new(AudioDecoderFactoryInner {
-            native,
-            builtin_opus,
-        })))
-    }
     /// Select only the pinned real software Opus decoder. Parsed primary and
     /// FEC frames retain their decoder and preserve upstream decode behavior.
     pub fn builtin_opus() -> Result<Self, CodecError> {
@@ -3469,22 +3453,6 @@ mod tests {
         let copied = native.to_legacy().unwrap();
         drop(native);
         assert_eq!(copied, original);
-    }
-
-    #[test]
-    fn sdk_factory_context_retains_identity_and_only_exact_selected_provenance() {
-        let environment = crate::Environment::builder().build().unwrap();
-        let other = AudioDecoderFactory::builtin().unwrap();
-        for factory in [
-            AudioDecoderFactory::builtin().unwrap(),
-            AudioDecoderFactory::builtin_opus().unwrap(),
-        ] {
-            assert!(ffi::audio_decoder_factory_context_contract(
-                factory.native(),
-                other.native(),
-                environment.native()
-            ));
-        }
     }
 
     #[test]

@@ -1,61 +1,20 @@
 //! One standalone application procedure, without a PeerConnectionFactory.
 use pulsebeam_webrtc_sys::*;
-use serde::Serialize;
-
-#[path = "support/standalone_mixing.rs"]
-mod mixing;
 use std::time::Duration;
-struct Source(Vec<i16>);
-impl AudioMixerSourceProvider for Source {
-    fn preferred_sample_rate(&mut self) -> Result<i32, AudioMixerError> {
-        Ok(8000)
-    }
-    fn ssrc(&mut self) -> Result<i32, AudioMixerError> {
-        Ok(42)
-    }
-    fn audio_frame(&mut self, rate: i32) -> Result<MixerAudioFrame, AudioMixerError> {
-        assert_eq!(rate, 8000);
-        let mut frame = AudioFrame::new();
-        frame
-            .update_frame(
-                0,
-                Some(&self.0),
-                self.0.len(),
-                rate,
-                AudioFrameSpeechType::NORMAL_SPEECH,
-                AudioFrameVadActivity::ACTIVE,
-                1,
-            )
-            .unwrap();
-        Ok(MixerAudioFrame::Normal(frame))
-    }
-}
 
-// Typed equality covers every config member. The optional trace renders the
-// complete plain-value Debug snapshot, not the SDK's shorter ToString subset.
-fn serialize_config<S: serde::Serializer>(
-    config: &AudioProcessorConfig,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&format!("{config:?}"))
-}
-
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq)]
 struct GainObservation {
-    #[serde(serialize_with = "serialize_config")]
     configuration: AudioProcessorConfig,
     status: i32,
     input: Vec<i16>,
     output: Vec<i16>,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq)]
 struct Observation {
     processed: Vec<i16>,
-    mixed: Vec<i16>,
     encoded: Vec<u8>,
     decoded: Vec<i16>,
-    multi_source: mixing::Observation,
     gain_initialization_status: i32,
     active_processing: Vec<GainObservation>,
 }
@@ -151,17 +110,11 @@ fn application<R: SessionRuntime>(runtime: R) -> Observation {
             .unwrap(),
         AudioProcessingStatus::OK
     );
-    let mut mixer = AudioMixer::stock().unwrap();
-    let source = AudioMixerSource::from_provider(Source(processed.clone()));
-    assert!(mixer.add_source(&source).unwrap());
-    drop(source);
-    let mixed = mixer.mix(1).unwrap().data_view().unwrap().to_vec();
-    assert_eq!(mixed, processed);
 
     let mut encoded = Vec::new();
     let mut decoded = Vec::new();
     for block in 0..encoder.maximum_frames_in_packet() {
-        let packet = encoder.encode((block * 80) as u32, &mixed).unwrap();
+        let packet = encoder.encode((block * 80) as u32, &processed).unwrap();
         if packet.bytes.is_empty() {
             continue;
         }
@@ -173,25 +126,18 @@ fn application<R: SessionRuntime>(runtime: R) -> Observation {
     assert!(!encoded.is_empty());
     assert!(!decoded.is_empty());
     assert!(decoded.iter().any(|&sample| sample != 0));
-    // The stock SDK mixer is context-free. Keep its ordinary constructor,
-    // inside the same generic native application rather than inventing an
-    // environment dependency or a managed-only media procedure.
-    let multi_source = mixing::run();
     Observation {
         processed,
-        mixed,
         encoded,
         decoded,
-        multi_source,
         gain_initialization_status: gain_initialization_status.0,
         active_processing,
     }
 }
 
 #[test]
-fn same_standalone_procedure_uses_native_processing_mixing_and_codecs() {
+fn same_standalone_procedure_uses_native_processing_and_codecs() {
     let real = application(ThreadedRuntime);
-    let mut observations = Vec::new();
     for _ in 0..2 {
         eprintln!("CONTROLLED_MEDIA_BEGIN");
         let world = ControlledWorld::acquire(1001, Duration::from_secs(7)).unwrap();
@@ -201,10 +147,6 @@ fn same_standalone_procedure_uses_native_processing_mixing_and_codecs() {
         // Retire the final context/products without advancing virtual time.
         drop(world);
         eprintln!("CONTROLLED_MEDIA_END");
-        observations.push(managed);
-    }
-    if let Some(path) = std::env::var_os("PULSEBEAM_STANDALONE_MIXING_TRACE_PATH") {
-        std::fs::write(path, serde_json::to_vec(&(&real, &observations)).unwrap()).unwrap();
     }
 }
 

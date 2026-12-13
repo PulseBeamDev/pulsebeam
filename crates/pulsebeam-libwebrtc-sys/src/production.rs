@@ -461,8 +461,6 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     factory: crate::peer::FactorySettings,
     config: SessionConfig,
     pcm_audio: bool,
-    audio_mixer_sources: Option<Vec<crate::AudioMixerSource>>,
-    audio_mixer_provider: Option<Box<dyn crate::AudioMixerProvider>>,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
     field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
@@ -499,19 +497,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
 
     /// Select the factory's software processing module. PCM input is required;
     /// already encoded packets cannot be processed as captured PCM.
-    /// Construct and install a stock mixer retaining these exact source products
-    /// inside the actor. No sequence-bound standalone mixer crosses the boundary.
-    pub fn audio_mixer_sources(mut self, sources: Vec<crate::AudioMixerSource>) -> Self {
-        self.audio_mixer_provider = None;
-        self.audio_mixer_sources = Some(sources);
-        self
-    }
-    /// Construct the exact caller mixer inside the actor, not a stock delegate.
-    pub fn audio_mixer_provider(mut self, provider: impl crate::AudioMixerProvider) -> Self {
-        self.audio_mixer_sources = None;
-        self.audio_mixer_provider = Some(Box::new(provider));
-        self
-    }
     /// A Send-only owning recipe, built in the actor's exact environment. The
     /// resulting local APM never crosses the public actor boundary.
     pub fn audio_processor_builder(mut self, builder: crate::BuiltinAudioProcessorBuilder) -> Self {
@@ -704,8 +689,6 @@ impl<R: SessionRuntime> Session<R> {
             environment_factory: None,
             factory: Default::default(),
             pcm_audio: true,
-            audio_mixer_sources: None,
-            audio_mixer_provider: None,
             temporal_fps: None,
             simulcast: false,
             field_trials: None,
@@ -758,8 +741,6 @@ impl<R: SessionRuntime> Session<R> {
             environment_factory,
             config,
             pcm_audio,
-            audio_mixer_sources,
-            audio_mixer_provider,
             temporal_fps,
             simulcast,
             field_trials,
@@ -794,22 +775,6 @@ impl<R: SessionRuntime> Session<R> {
         let readiness = Arc::new(Readiness::default());
         let mut builder =
             runtime::configure(&mut runtime, factory.into_builder()).readiness(readiness.clone());
-        if let Some(sources) = audio_mixer_sources {
-            let mut mixer = crate::AudioMixer::stock()
-                .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?;
-            for source in &sources {
-                mixer
-                    .add_source(source)
-                    .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?;
-            }
-            builder = builder.audio_mixer(mixer);
-        }
-        if let Some(provider) = audio_mixer_provider {
-            builder = builder.audio_mixer(
-                crate::AudioMixer::from_boxed_provider(provider)
-                    .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?,
-            );
-        }
         if let Some(factory) = &task_queue_factory {
             runtime::validate_queues(&runtime, Some(factory.is_cooperative()))?;
         }
@@ -3197,12 +3162,6 @@ impl<R: SessionRuntime> Session<R> {
         self.factory
             .audio_device_module()?
             .device_name(recording, index)
-    }
-    pub fn audio_mixer_failure_observer(
-        &mut self,
-    ) -> Result<Option<crate::AudioMixerFailureObserver>, PeerError> {
-        self.check_open()?;
-        Ok(self.factory.audio_mixer_failure_observer())
     }
     pub fn audio_encoder_failure_observer(
         &mut self,

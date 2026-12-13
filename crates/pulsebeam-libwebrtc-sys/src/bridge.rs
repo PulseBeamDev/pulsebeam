@@ -350,46 +350,6 @@ pub(super) mod ffi {
         network2_timestamp_delta_ms: u16,
         flags: u8,
     }
-    struct FfiMediaRtpHeaderExtension {
-        has_transmission_time_offset: bool,
-        transmission_time_offset: i32,
-        has_absolute_send_time: bool,
-        absolute_send_time: u32,
-        has_absolute_capture_time: bool,
-        absolute_capture_time: FfiAbsoluteCaptureTime,
-        has_transport_sequence_number: bool,
-        transport_sequence_number: u16,
-        has_feedback_request: bool,
-        feedback_include_timestamps: bool,
-        feedback_sequence_count: i32,
-        has_audio_level: bool,
-        audio_voice_activity: bool,
-        audio_level: i32,
-        has_video_rotation: bool,
-        video_rotation: i32,
-        has_video_content_type: bool,
-        video_content_type: u8,
-        has_video_timing: bool,
-        video_timing: FfiMediaVideoSendTiming,
-        playout_delay: FfiMediaPlayoutDelay,
-        stream_id: Vec<u8>,
-        repaired_stream_id: Vec<u8>,
-        mid: Vec<u8>,
-        has_color_space: bool,
-        color_space: FfiMediaColorSpace,
-    }
-    struct FfiMediaRtpHeader {
-        marker: bool,
-        payload_type: u8,
-        sequence_number: u16,
-        timestamp: u32,
-        ssrc: u32,
-        csrc_count: u8,
-        csrcs: [u32; 15],
-        padding_length: usize,
-        header_length: usize,
-        extension: FfiMediaRtpHeaderExtension,
-    }
     struct FfiAbsoluteCaptureTime {
         absolute_capture_timestamp: u64,
         has_estimated_capture_clock_offset: bool,
@@ -407,130 +367,6 @@ pub(super) mod ffi {
         absolute_capture_time: FfiAbsoluteCaptureTime,
         has_local_capture_clock_offset: bool,
         local_capture_clock_offset_us: i64,
-    }
-
-    struct FfiMixerFrame {
-        disposition: u8,
-        frame: UniquePtr<NativeAudioFrame>,
-        failed: bool,
-    }
-    struct FfiPcmViewInfo {
-        valid: bool,
-        channels: usize,
-        samples: usize,
-        size: usize,
-        empty: bool,
-        mono: bool,
-        interleaved: bool,
-    }
-
-    struct FfiAudioFrameFields {
-        timestamp: u32,
-        elapsed_time_ms: i64,
-        ntp_time_ms: i64,
-        samples_per_channel: usize,
-        sample_rate_hz: i32,
-        num_channels: usize,
-        speech_type: i32,
-        vad_activity: i32,
-        packet_infos: Vec<FfiRtpReceivedPacketInfo>,
-    }
-
-    struct FfiNetEqConfig {
-        sample_rate_hz: i32,
-        max_packets_in_buffer: usize,
-        max_delay_ms: i32,
-        min_delay_ms: i32,
-        enable_fast_accelerate: bool,
-        enable_muted_state: bool,
-        enable_rtx_handling: bool,
-        for_test_no_time_stretching: bool,
-    }
-
-    struct FfiNetEqNetworkStatistics {
-        current_buffer_size_ms: u16,
-        preferred_buffer_size_ms: u16,
-        jitter_peaks_found: u16,
-        expand_rate: u16,
-        speech_expand_rate: u16,
-        preemptive_rate: u16,
-        accelerate_rate: u16,
-        secondary_decoded_rate: u16,
-        secondary_discarded_rate: u16,
-        mean_waiting_time_ms: i32,
-        median_waiting_time_ms: i32,
-        min_waiting_time_ms: i32,
-        max_waiting_time_ms: i32,
-    }
-
-    struct FfiNetEqLifetimeStatistics {
-        total_samples_received: u64,
-        concealed_samples: u64,
-        concealment_events: u64,
-        jitter_buffer_delay_ms: u64,
-        jitter_buffer_emitted_count: u64,
-        jitter_buffer_target_delay_ms: u64,
-        jitter_buffer_minimum_delay_ms: u64,
-        inserted_samples_for_deceleration: u64,
-        removed_samples_for_acceleration: u64,
-        silent_concealed_samples: u64,
-        fec_packets_received: u64,
-        fec_packets_discarded: u64,
-        packets_discarded: u64,
-        delayed_packet_outage_samples: u64,
-        delayed_packet_outage_events: u64,
-        relative_packet_arrival_delay_ms: u64,
-        jitter_buffer_packets_received: u64,
-        generated_noise_samples: u64,
-        total_processing_delay_us: u64,
-        interruption_count: i32,
-        total_interruption_duration_ms: i32,
-    }
-
-    struct FfiNetEqOperationsAndState {
-        preemptive_samples: u64,
-        accelerate_samples: u64,
-        packet_buffer_flushes: u64,
-        last_waiting_time_ms: u64,
-        current_buffer_size_ms: u64,
-        current_frame_size_ms: u64,
-        next_packet_available: bool,
-    }
-    struct FfiNetEqDecoderFormat {
-        payload_type: i32,
-        sample_rate_hz: i32,
-        num_channels: i32,
-        sdp_format: FfiSdpAudioFormat,
-    }
-
-    struct FfiNetEqCodec {
-        payload_type: i32,
-        format: FfiSdpAudioFormat,
-    }
-    struct FfiNetEqAudioResult {
-        code: i32,
-        muted: bool,
-        sample_rate_hz: i32,
-    }
-    struct FfiNetEqNetworkStatisticsResult {
-        code: i32,
-        value: FfiNetEqNetworkStatistics,
-    }
-    struct FfiNetEqProviderAudioResult {
-        code: i32,
-        muted_written: bool,
-        muted: bool,
-        rate_written: bool,
-        sample_rate_hz: i32,
-    }
-    struct FfiNetEqProviderStatisticsResult {
-        code: i32,
-        written: bool,
-        value: FfiNetEqNetworkStatistics,
-    }
-    struct FfiNetEqDecoderFormatResult {
-        present: bool,
-        value: FfiNetEqDecoderFormat,
     }
 
     struct FfiAudioCodecParameter {
@@ -1372,13 +1208,6 @@ pub(super) mod ffi {
         checksum: u64,
     }
 
-    struct FfiNetEqFactoryCreation {
-        product: UniquePtr<NativeNetEq>,
-        observer: Box<RustNetEqFailureObserver>,
-        failure: u8,
-        message: String,
-    }
-
     struct FfiAudioDevicePcm {
         frames: usize,
         bytes_per_frame: usize,
@@ -1636,26 +1465,6 @@ pub(super) mod ffi {
     }
     extern "Rust" {
         fn copy_native_bytes(data: &[u8]) -> Vec<u8>;
-        type RustMixerProvider;
-        fn mixer_provider_add(
-            provider: &RustMixerProvider,
-            token: UniquePtr<NativeMixerSourceToken>,
-            inputs: &NativeMixerInputs,
-            failed: &mut bool,
-        ) -> bool;
-        fn mixer_provider_remove(
-            provider: &RustMixerProvider,
-            token: UniquePtr<NativeMixerSourceToken>,
-            inputs: &NativeMixerInputs,
-        ) -> bool;
-        fn mixer_provider_mix(
-            provider: &RustMixerProvider,
-            channels: usize,
-            inputs: &NativeMixerInputs,
-        ) -> FfiMixerFrame;
-        fn mixer_provider_invalid(provider: &RustMixerProvider);
-        type RustMixerModule;
-        fn mixer_module_failed(module: &RustMixerModule, error: u8);
         type RustAudioDeviceCallbacks;
         fn audio_device_callbacks_dispose(callbacks: &mut RustAudioDeviceCallbacks);
         fn audio_device_callbacks_invalid(callbacks: &RustAudioDeviceCallbacks, operation: u8);
@@ -1789,11 +1598,6 @@ pub(super) mod ffi {
         fn apm_dump_config(dump: &RustCallerApmDump, config: FfiApmDumpConfig) -> bool;
         type RustApmDumpWorker;
         fn apm_dump_worker_queue(worker: &RustApmDumpWorker) -> &NativeTaskQueue;
-        type RustMixerSource;
-        fn mixer_source_frame(source: &RustMixerSource, rate: i32) -> FfiMixerFrame;
-        fn mixer_source_ssrc(source: &RustMixerSource, valid: &mut bool) -> i32;
-        fn mixer_source_rate(source: &RustMixerSource, valid: &mut bool) -> i32;
-        fn mixer_source_invalid(source: &RustMixerSource);
         type RustDesktopMemoryFactory;
         type RustDesktopMemoryLease;
         fn desktop_memory_factory_present(source: &RustDesktopMemoryFactory) -> bool;
@@ -1940,96 +1744,6 @@ pub(super) mod ffi {
             registered: bool,
         );
         fn frame_transformer_provider_panics(provider: &RustFrameTransformerProvider) -> u64;
-        type RustNetEqFactory;
-        type RustNetEqFailureObserver;
-        fn neteq_factory_create_product(
-            source: &RustNetEqFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            config: FfiNetEqConfig,
-            decoder_factory: UniquePtr<NativeAudioDecoderFactory>,
-            sdk_consumer: bool,
-        ) -> FfiNetEqFactoryCreation;
-        type RustNetEqProvider;
-        fn neteq_provider_failed(source: &RustNetEqProvider) -> bool;
-        fn neteq_provider_insert_packet(
-            source: &RustNetEqProvider,
-            header: FfiMediaRtpHeader,
-            payload: &[u8],
-        ) -> i32;
-        fn neteq_provider_insert_packet_at(
-            source: &RustNetEqProvider,
-            header: FfiMediaRtpHeader,
-            payload: &[u8],
-            receive_time: i64,
-        ) -> i32;
-        fn neteq_provider_insert_packet_info(
-            source: &RustNetEqProvider,
-            header: FfiMediaRtpHeader,
-            payload: &[u8],
-            info: FfiRtpReceivedPacketInfo,
-        ) -> i32;
-        fn neteq_provider_insert_empty_packet(
-            source: &RustNetEqProvider,
-            header: FfiMediaRtpHeader,
-        );
-        fn neteq_provider_get_audio(
-            source: &RustNetEqProvider,
-            frame: Pin<&mut NativeAudioFrame>,
-            initialized: bool,
-            has_muted: bool,
-            has_rate: bool,
-            has_override: bool,
-            operation: i32,
-        ) -> FfiNetEqProviderAudioResult;
-        fn neteq_provider_set_codecs(source: &RustNetEqProvider, codecs: Vec<FfiNetEqCodec>);
-        fn neteq_provider_register_payload_type(
-            source: &RustNetEqProvider,
-            payload_type: i32,
-            format: FfiSdpAudioFormat,
-        ) -> bool;
-        fn neteq_provider_create_decoder(source: &RustNetEqProvider, payload_type: i32) -> bool;
-        fn neteq_provider_remove_payload_type(source: &RustNetEqProvider, payload_type: u8) -> i32;
-        fn neteq_provider_remove_all_payload_types(source: &RustNetEqProvider);
-        fn neteq_provider_set_maximum_buffer_packets(source: &RustNetEqProvider, count: usize);
-        fn neteq_provider_set_fast_accelerate(source: &RustNetEqProvider, enable: bool);
-        fn neteq_provider_set_minimum_delay(source: &RustNetEqProvider, delay_ms: i32) -> bool;
-        fn neteq_provider_set_maximum_delay(source: &RustNetEqProvider, delay_ms: i32) -> bool;
-        fn neteq_provider_set_base_minimum_delay(source: &RustNetEqProvider, delay_ms: i32)
-        -> bool;
-        fn neteq_provider_base_minimum_delay(source: &RustNetEqProvider) -> i32;
-        fn neteq_provider_target_delay(source: &RustNetEqProvider) -> i32;
-        fn neteq_provider_filtered_current_delay(source: &RustNetEqProvider) -> i32;
-        fn neteq_provider_network_statistics(
-            source: &RustNetEqProvider,
-            has_stats: bool,
-        ) -> FfiNetEqProviderStatisticsResult;
-        fn neteq_provider_current_network_statistics(
-            source: &RustNetEqProvider,
-        ) -> FfiNetEqNetworkStatistics;
-        fn neteq_provider_lifetime_statistics(
-            source: &RustNetEqProvider,
-        ) -> FfiNetEqLifetimeStatistics;
-        fn neteq_provider_operations_and_state(
-            source: &RustNetEqProvider,
-        ) -> FfiNetEqOperationsAndState;
-        fn neteq_provider_playout_timestamp(source: &RustNetEqProvider, present: &mut bool) -> u32;
-        fn neteq_provider_last_output_sample_rate(source: &RustNetEqProvider) -> i32;
-        fn neteq_provider_current_decoder_format(
-            source: &RustNetEqProvider,
-        ) -> FfiNetEqDecoderFormatResult;
-        fn neteq_provider_decoder_format(
-            source: &RustNetEqProvider,
-            payload_type: i32,
-        ) -> FfiNetEqDecoderFormatResult;
-        fn neteq_provider_flush_buffers(source: &RustNetEqProvider);
-        fn neteq_provider_enable_nack(source: &RustNetEqProvider, max_list_size: usize);
-        fn neteq_provider_disable_nack(source: &RustNetEqProvider);
-        fn neteq_provider_nack_list(
-            source: &RustNetEqProvider,
-            round_trip_time_ms: i64,
-        ) -> Vec<u16>;
-        fn neteq_provider_sync_buffer_size(source: &RustNetEqProvider) -> i32;
-        fn neteq_receive_time_safe(minimum: i64, maximum: i64, receive: i64) -> bool;
         type RustEnvironmentFactoryRetention;
         type RustRtcEventLogFactory;
         type RustRtcEventLog;
@@ -3071,162 +2785,6 @@ pub(super) mod ffi {
             buffer: UniquePtr<NativeWritableEncodedBuffer>,
         ) -> UniquePtr<NativeEncodedVideoBuffer>;
         include!("pulsebeam-webrtc-sys/native/raw_video_frame.h");
-        include!("pulsebeam-webrtc-sys/native/audio_frame_values.h");
-        type NativeMixerSource;
-        type NativeAudioMixer;
-        fn mixer_source_new(source: Box<RustMixerSource>) -> UniquePtr<NativeMixerSource>;
-        fn mixer_source_get_audio(
-            source: &NativeMixerSource,
-            rate: i32,
-            error: &mut u8,
-        ) -> FfiMixerFrame;
-        fn mixer_source_get_ssrc(source: &NativeMixerSource, valid: &mut bool) -> i32;
-        fn mixer_source_get_rate(source: &NativeMixerSource, valid: &mut bool) -> i32;
-        type NativeMixerSourceToken;
-        type NativeMixerInputs;
-        fn mixer_token_clone(token: &NativeMixerSourceToken) -> UniquePtr<NativeMixerSourceToken>;
-        fn mixer_token_equal(a: &NativeMixerSourceToken, b: &NativeMixerSourceToken) -> bool;
-        fn mixer_input_ssrc(
-            inputs: &NativeMixerInputs,
-            token: &NativeMixerSourceToken,
-            error: &mut u8,
-        ) -> i32;
-        fn mixer_input_rate(
-            inputs: &NativeMixerInputs,
-            token: &NativeMixerSourceToken,
-            error: &mut u8,
-        ) -> i32;
-        fn mixer_input_frame(
-            inputs: &NativeMixerInputs,
-            token: &NativeMixerSourceToken,
-            rate: i32,
-            error: &mut u8,
-        ) -> FfiMixerFrame;
-        fn audio_mixer_new(module: Box<RustMixerModule>) -> UniquePtr<NativeAudioMixer>;
-        fn audio_mixer_from_provider(
-            module: Box<RustMixerModule>,
-            provider: Box<RustMixerProvider>,
-        ) -> UniquePtr<NativeAudioMixer>;
-        fn audio_mixer_add(
-            mixer: Pin<&mut NativeAudioMixer>,
-            source: &NativeMixerSource,
-            error: &mut u8,
-        ) -> bool;
-        fn audio_mixer_remove(
-            mixer: Pin<&mut NativeAudioMixer>,
-            source: &NativeMixerSource,
-            error: &mut u8,
-        ) -> bool;
-        fn audio_mixer_mix(
-            mixer: Pin<&mut NativeAudioMixer>,
-            channels: usize,
-            error: &mut u8,
-        ) -> UniquePtr<NativeAudioFrame>;
-        type NativeAudioFrame;
-        fn pcm_i16_shape(
-            data: &[i16],
-            samples: usize,
-            channels: usize,
-            layout: u8,
-        ) -> FfiPcmViewInfo;
-        fn pcm_f32_shape(
-            data: &[f32],
-            samples: usize,
-            channels: usize,
-            layout: u8,
-        ) -> FfiPcmViewInfo;
-        unsafe fn pcm_i16_planar_shape(pointers: &[usize], samples: usize) -> FfiPcmViewInfo;
-        unsafe fn pcm_f32_planar_shape(pointers: &[usize], samples: usize) -> FfiPcmViewInfo;
-        unsafe fn pcm_i16_clear(pointers: &[usize], samples: usize);
-        unsafe fn pcm_f32_clear(pointers: &[usize], samples: usize);
-        fn pcm_i16_copy(
-            destination: &mut [i16],
-            source: &[i16],
-            samples: usize,
-            channels: usize,
-            destination_mono: bool,
-            source_mono: bool,
-            method: bool,
-        ) -> u8;
-        fn pcm_f32_copy(
-            destination: &mut [f32],
-            source: &[f32],
-            samples: usize,
-            channels: usize,
-            destination_mono: bool,
-            source_mono: bool,
-            method: bool,
-        ) -> u8;
-        fn media_audio_frame_new() -> UniquePtr<NativeAudioFrame>;
-        fn media_audio_frame_with_format(
-            rate: i32,
-            channels: usize,
-            layout: i32,
-        ) -> UniquePtr<NativeAudioFrame>;
-        fn media_audio_default_channel_size(rate: usize) -> usize;
-        fn media_channel_layout_count(layout: i32) -> i32;
-        fn media_channel_order(layout: i32, channel: i32) -> i32;
-        fn media_channel_layout_guess(channels: i32) -> i32;
-        fn media_channel_layout_string(layout: i32) -> String;
-        fn media_audio_frame_fields(frame: &NativeAudioFrame) -> FfiAudioFrameFields;
-        fn media_audio_frame_set_fields(
-            frame: Pin<&mut NativeAudioFrame>,
-            value: &FfiAudioFrameFields,
-        ) -> bool;
-        fn media_audio_frame_reset(frame: Pin<&mut NativeAudioFrame>, mute: bool);
-        fn media_audio_frame_update(
-            frame: Pin<&mut NativeAudioFrame>,
-            timestamp: u32,
-            data: &[i16],
-            present: bool,
-            samples: usize,
-            rate: i32,
-            speech: i32,
-            vad: i32,
-            channels: usize,
-        ) -> bool;
-        fn media_audio_frame_copy(
-            frame: Pin<&mut NativeAudioFrame>,
-            source: &NativeAudioFrame,
-        ) -> bool;
-        fn media_audio_frame_data(frame: &NativeAudioFrame) -> &[i16];
-        fn media_audio_frame_data_view<'a>(
-            frame: &'a NativeAudioFrame,
-            valid: &mut bool,
-        ) -> &'a [i16];
-        fn media_audio_frame_mutable_data(frame: Pin<&mut NativeAudioFrame>) -> &mut [i16];
-        fn media_audio_frame_mutable_shape<'a>(
-            frame: Pin<&'a mut NativeAudioFrame>,
-            samples: usize,
-            channels: usize,
-            valid: &mut bool,
-        ) -> &'a mut [i16];
-        fn media_audio_frame_fill_shape<'a>(
-            frame: Pin<&'a mut NativeAudioFrame>,
-            samples: usize,
-            channels: usize,
-            value: i16,
-            valid: &mut bool,
-        ) -> &'a mut [i16];
-        fn media_audio_frame_mute(frame: Pin<&mut NativeAudioFrame>);
-        fn media_audio_frame_muted(frame: &NativeAudioFrame) -> bool;
-        fn media_audio_frame_max_samples(frame: &NativeAudioFrame) -> usize;
-        fn media_audio_frame_samples_per_channel(frame: &NativeAudioFrame) -> usize;
-        fn media_audio_frame_num_channels(frame: &NativeAudioFrame) -> usize;
-        fn media_audio_frame_layout(frame: &NativeAudioFrame) -> i32;
-        fn media_audio_frame_sample_rate(frame: &NativeAudioFrame) -> i32;
-        fn media_audio_frame_set_layout(
-            frame: Pin<&mut NativeAudioFrame>,
-            layout: i32,
-            channels: usize,
-        ) -> bool;
-        fn media_audio_frame_capture_timestamp(frame: &NativeAudioFrame, present: &mut bool)
-        -> i64;
-        fn media_audio_frame_set_capture_timestamp(
-            frame: Pin<&mut NativeAudioFrame>,
-            timestamp: i64,
-        );
-        fn media_audio_frame_set_sample_rate(frame: Pin<&mut NativeAudioFrame>, rate: i32) -> bool;
         include!("pulsebeam-webrtc-sys/native/media_values.h");
         fn media_playout_delay_new(minimum_us: i64, maximum_us: i64) -> FfiMediaPlayoutDelay;
         fn media_playout_delay_set(
@@ -3237,24 +2795,6 @@ pub(super) mod ffi {
         fn media_hdr_validate(value: &FfiMediaHdrMetadata) -> bool;
         fn media_color_space_string(value: &FfiMediaColorSpace) -> String;
         fn media_color_space_set(value: &mut FfiMediaColorSpace, field: u8, candidate: u8) -> bool;
-        fn media_absolute_send_timestamp(value: u32) -> i64;
-        fn media_video_timing_difference(base_ms: i64, time_ms: i64) -> u16;
-        fn media_video_timing_duration(delta_us: i64) -> u16;
-        fn media_rtp_header_round_trip(
-            value: &FfiMediaRtpHeader,
-            valid: &mut bool,
-        ) -> FfiMediaRtpHeader;
-        fn media_packet_info_from_header(
-            value: &FfiMediaRtpHeader,
-            receive_time_us: i64,
-            valid: &mut bool,
-        ) -> FfiRtpReceivedPacketInfo;
-        fn media_packet_info_round_trip(
-            value: &FfiRtpReceivedPacketInfo,
-        ) -> FfiRtpReceivedPacketInfo;
-        fn media_packet_infos_round_trip(
-            value: &[FfiRtpReceivedPacketInfo],
-        ) -> Vec<FfiRtpReceivedPacketInfo>;
         include!("pulsebeam-webrtc-sys/native/peer.h");
         include!("pulsebeam-webrtc-sys/native/video_bitrate.h");
         include!("pulsebeam-webrtc-sys/native/scream_replay.h");
@@ -3449,119 +2989,6 @@ pub(super) mod ffi {
             target: Pin<&mut NativeAudioEncoderOptions>,
             pair: &UniquePtr<NativeAudioCodecPairId>,
         );
-        type NativeNetEq;
-        unsafe fn neteq_factory_create(
-            source: Box<RustNetEqFactory>,
-            environment: &NativeEnvironment,
-            config: &FfiNetEqConfig,
-            decoder_factory: *const NativeAudioDecoderFactory,
-        ) -> FfiNetEqFactoryCreation;
-        fn neteq_factory_failed_product_contract(
-            source: Box<RustNetEqFactory>,
-            environment: &NativeEnvironment,
-            decoder_factory: &NativeAudioDecoderFactory,
-        ) -> bool;
-        fn neteq_provider_create(
-            environment: &NativeEnvironment,
-            provider: Box<RustNetEqProvider>,
-        ) -> UniquePtr<NativeNetEq>;
-        fn neteq_failed_create(configured_rate: i32) -> UniquePtr<NativeNetEq>;
-        fn neteq_failed_create_for_sdk(configured_rate: i32) -> UniquePtr<NativeNetEq>;
-        fn neteq_is_failed(value: &NativeNetEq) -> bool;
-        fn neteq_is_stock(value: &NativeNetEq) -> bool;
-        unsafe fn neteq_stock_create(
-            environment: &NativeEnvironment,
-            config: &FfiNetEqConfig,
-            factory: *const NativeAudioDecoderFactory,
-            minimum_time_us: i64,
-            maximum_time_us: i64,
-        ) -> UniquePtr<NativeNetEq>;
-        fn neteq_insert_packet(
-            value: Pin<&mut NativeNetEq>,
-            header: &FfiMediaRtpHeader,
-            payload: &[u8],
-        ) -> i32;
-        fn neteq_insert_packet_at(
-            value: Pin<&mut NativeNetEq>,
-            header: &FfiMediaRtpHeader,
-            payload: &[u8],
-            receive_time_us: i64,
-        ) -> i32;
-        fn neteq_insert_packet_info(
-            value: Pin<&mut NativeNetEq>,
-            header: &FfiMediaRtpHeader,
-            payload: &[u8],
-            info: &FfiRtpReceivedPacketInfo,
-        ) -> i32;
-        fn neteq_get_audio(
-            value: Pin<&mut NativeNetEq>,
-            frame: Pin<&mut NativeAudioFrame>,
-            want_muted: bool,
-            muted: bool,
-            want_rate: bool,
-            rate: i32,
-            has_override: bool,
-            operation: i32,
-        ) -> FfiNetEqAudioResult;
-        fn neteq_set_codecs(value: Pin<&mut NativeNetEq>, codecs: &[FfiNetEqCodec]) -> bool;
-        fn neteq_register_payload_type(
-            value: Pin<&mut NativeNetEq>,
-            payload_type: i32,
-            format: &FfiSdpAudioFormat,
-        ) -> bool;
-        fn neteq_create_decoder(value: Pin<&mut NativeNetEq>, payload_type: i32) -> bool;
-        fn neteq_remove_payload_type(value: Pin<&mut NativeNetEq>, payload_type: u8) -> i32;
-        fn neteq_remove_all_payload_types(value: Pin<&mut NativeNetEq>) -> bool;
-        fn neteq_set_maximum_buffer_packets(value: Pin<&mut NativeNetEq>, count: usize) -> bool;
-        fn neteq_set_fast_accelerate(value: Pin<&mut NativeNetEq>, enable: bool);
-        fn neteq_set_minimum_delay(value: Pin<&mut NativeNetEq>, delay_ms: i32) -> bool;
-        fn neteq_set_maximum_delay(value: Pin<&mut NativeNetEq>, delay_ms: i32) -> bool;
-        fn neteq_set_base_minimum_delay(value: Pin<&mut NativeNetEq>, delay_ms: i32) -> bool;
-        fn neteq_base_minimum_delay(value: &NativeNetEq) -> i32;
-        fn neteq_target_delay(value: &NativeNetEq) -> i32;
-        fn neteq_filtered_current_delay(value: &NativeNetEq) -> i32;
-        fn neteq_network_statistics(
-            value: Pin<&mut NativeNetEq>,
-        ) -> FfiNetEqNetworkStatisticsResult;
-        fn neteq_current_network_statistics(value: &NativeNetEq) -> FfiNetEqNetworkStatistics;
-        fn neteq_lifetime_statistics(value: &NativeNetEq) -> FfiNetEqLifetimeStatistics;
-        fn neteq_operations_and_state(value: &NativeNetEq) -> FfiNetEqOperationsAndState;
-        fn neteq_playout_timestamp(value: &NativeNetEq, present: &mut bool) -> u32;
-        fn neteq_last_output_sample_rate(value: &NativeNetEq) -> i32;
-        fn neteq_current_decoder_format(
-            value: Pin<&mut NativeNetEq>,
-        ) -> FfiNetEqDecoderFormatResult;
-        fn neteq_decoder_format(
-            value: &NativeNetEq,
-            payload_type: i32,
-        ) -> FfiNetEqDecoderFormatResult;
-        fn neteq_flush_buffers(value: Pin<&mut NativeNetEq>);
-        fn neteq_sync_buffer_size(value: &NativeNetEq) -> i32;
-        fn neteq_insert_empty_packet(value: Pin<&mut NativeNetEq>, header: &FfiMediaRtpHeader);
-        fn neteq_enable_nack(value: Pin<&mut NativeNetEq>, max_list_size: usize);
-        fn neteq_disable_nack(value: Pin<&mut NativeNetEq>);
-        fn neteq_nack_list(value: &NativeNetEq, round_trip_time_ms: i64) -> Vec<u16>;
-        fn neteq_decoder_handoff_contract(
-            factory: &NativeAudioDecoderFactory,
-            environment: &NativeEnvironment,
-        ) -> bool;
-        fn neteq_config_default() -> FfiNetEqConfig;
-        fn neteq_config_description(value: &FfiNetEqConfig) -> String;
-        fn neteq_stock_config_safe(value: &FfiNetEqConfig) -> bool;
-        fn neteq_stock_payload_size_safe(size: usize) -> bool;
-        fn neteq_stock_buffer_packets_safe(count: usize) -> bool;
-        fn neteq_stock_red_payload_types(payload: &[u8], types: &mut Vec<u8>) -> bool;
-        fn neteq_config_round_trip(value: &FfiNetEqConfig) -> FfiNetEqConfig;
-        fn neteq_network_statistics_round_trip(
-            value: &FfiNetEqNetworkStatistics,
-        ) -> FfiNetEqNetworkStatistics;
-        fn neteq_lifetime_statistics_round_trip(
-            value: &FfiNetEqLifetimeStatistics,
-        ) -> FfiNetEqLifetimeStatistics;
-        fn neteq_operations_and_state_round_trip(
-            value: &FfiNetEqOperationsAndState,
-        ) -> FfiNetEqOperationsAndState;
-        fn neteq_decoder_format_round_trip(value: &FfiNetEqDecoderFormat) -> FfiNetEqDecoderFormat;
         fn audio_codec_pair_id_create() -> UniquePtr<NativeAudioCodecPairId>;
         fn audio_codec_pair_id_copy(
             source: &NativeAudioCodecPairId,
@@ -4801,12 +4228,6 @@ pub(super) mod ffi {
             maximum: i32,
         ) -> bool;
         fn audio_decoder_formats(factory: &NativeAudioDecoderFactory) -> Vec<FfiAudioCodecSpec>;
-        fn audio_decoder_factory_builtin_kind(factory: &NativeAudioDecoderFactory) -> u8;
-        fn audio_decoder_factory_context_contract(
-            factory: &NativeAudioDecoderFactory,
-            other: &NativeAudioDecoderFactory,
-            environment: &NativeEnvironment,
-        ) -> bool;
         fn audio_decoder_supported(
             factory: &NativeAudioDecoderFactory,
             format: &FfiSdpAudioFormat,
@@ -5062,7 +4483,6 @@ pub(super) mod ffi {
             readiness: *const NativeReadiness,
             codec_core_budget: i32,
             processing: &FfiAudioProcessingConfig,
-            audio_mixer: UniquePtr<NativeAudioMixer>,
             audio_processor: UniquePtr<NativeInstalledAudioProcessor>,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;
