@@ -243,7 +243,7 @@ fn is_direct_rtp(
             }
             Track::Video(video) => {
                 origin.native_rtc
-                    && (video.uses_spatial_dd()
+                    && (video.guarantees_video_dd
                         || video.format.as_ref().is_some_and(|format| {
                             format.mime_type.eq_ignore_ascii_case("video/av1")
                                 || matches!(format.known_codec(), Some(Codec::H264(_)))
@@ -2012,12 +2012,6 @@ impl TrackLifecycle {
                         continue;
                     };
                     let selected_encoding = (target.receiver.is_some()
-                        && matches!(
-                            source.emission.profile(),
-                            pulsebeam_core::fabric::Profile::H264
-                                | pulsebeam_core::fabric::Profile::Vp9
-                                | pulsebeam_core::fabric::Profile::Av1
-                        )
                         && matches!(&desired.track, Track::Video(video) if video.guarantees_video_dd)
                         && source.emission.selects_dd_encoding())
                     .then_some(source.encoding);
@@ -3111,6 +3105,7 @@ mod tests {
             (Profile::H264, false),
             (Profile::H264, true),
             (Profile::Av1, false),
+            (Profile::Vp8, true),
             (Profile::Vp9, true),
             (Profile::Av1, true),
         ] {
@@ -3181,7 +3176,7 @@ mod tests {
             Profile::H264 | Profile::Av1 => {
                 (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..])
             }
-            Profile::Vp9 if selected => {
+            Profile::Vp8 | Profile::Vp9 if selected => {
                 (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..])
             }
             Profile::Vp8 | Profile::Vp9 => (TrackKind::Video, &[][..]),

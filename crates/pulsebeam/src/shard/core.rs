@@ -2742,7 +2742,7 @@ impl ShardExecution {
             whip || matches!(
                 profile,
                 Profile::Opus | Profile::H264 | Profile::Av1 | Profile::ByteRecord
-            ) || profile == Profile::Vp9 && emission.selects_dd_encoding();
+            ) || emission.selects_dd_encoding();
         if direct
             && self.runtime.fabric.is_some()
             && let Some(owner) = self.registry.resolve_mut(publisher)
