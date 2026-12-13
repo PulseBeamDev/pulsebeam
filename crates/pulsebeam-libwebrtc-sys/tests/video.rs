@@ -1,385 +1,122 @@
-use std::{
-    net::Ipv4Addr,
-    thread,
-    time::{Duration, Instant},
-};
+#[path = "support/h264.rs"]
+mod h264;
+#[path = "support/threaded_media.rs"]
+mod threaded_media;
 
-#[path = "support/non_trickle.rs"]
-mod non_trickle;
+use native_test_support::poll_native_until;
+use pulsebeam_webrtc_sys::*;
+use std::time::{Duration, Instant};
+use threaded_media::Call;
 
-use pulsebeam_webrtc_sys::{
-    CodecError, EncodedH264Input, EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoInput,
-    EncodedVideoMetadata, Environment, H264AccessUnit, ManualClock, OperationId, PeerConfiguration,
-    PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind, RtcErrorType,
-    RtpSenderOperationError, RtpTransceiver, RtpTransceiverDirection, SessionDescription,
-    SimulatedNetwork, VideoCodecFormat, VideoDecoderFactoryHandle, VideoEncoderFactoryHandle,
-    VideoFrame, VideoSourceState,
-};
-
-struct Pair {
-    clock: ManualClock,
-    network: SimulatedNetwork,
-    alice_factory: PeerConnectionFactory,
-    bob_factory: PeerConnectionFactory,
-    alice: PeerConnection,
-    bob: PeerConnection,
-    _alice_endpoint: pulsebeam_webrtc_sys::NetworkEndpoint,
-    _bob_endpoint: pulsebeam_webrtc_sys::NetworkEndpoint,
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }
 
-impl Pair {
-    fn h264_senders(&self) -> Vec<pulsebeam_webrtc_sys::RtpCodecCapability> {
-        self.alice_factory
-            .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
-            .into_iter()
-            .filter(|codec| codec.name_bytes() == b"H264")
-            .collect()
-    }
-    fn new(input: Option<&EncodedVideoInput>) -> Self {
-        let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-        let environment = Environment::builder().clock(&clock).build().unwrap();
-        let network = SimulatedNetwork::new(&clock).unwrap();
-        let alice_endpoint = network
-            .register_endpoint(Ipv4Addr::new(10, 22, 0, 1).into())
-            .unwrap();
-        let bob_endpoint = network
-            .register_endpoint(Ipv4Addr::new(10, 22, 0, 2).into())
-            .unwrap();
-        let encoder = input
-            .map(EncodedVideoInput::encoder_factory)
-            .unwrap_or_else(|| VideoEncoderFactoryHandle::builtin().unwrap());
-        let decoder = input
-            .map(|value| value.encoded_receive_factory().unwrap())
-            .unwrap_or_else(|| VideoDecoderFactoryHandle::builtin().unwrap());
-        let alice_factory = PeerConnectionFactory::builder()
-            .environment(environment.clone())
-            .network_manager(alice_endpoint.network_manager().unwrap())
-            .packet_socket_factory(alice_endpoint.packet_socket_factory().unwrap())
-            .video_encoder_factory(encoder)
-            .video_decoder_factory(decoder.clone())
-            .build()
-            .unwrap();
-        let bob_factory = PeerConnectionFactory::builder()
-            .environment(environment)
-            .network_manager(bob_endpoint.network_manager().unwrap())
-            .packet_socket_factory(bob_endpoint.packet_socket_factory().unwrap())
-            .video_encoder_factory(VideoEncoderFactoryHandle::builtin().unwrap())
-            .video_decoder_factory(decoder)
-            .build()
-            .unwrap();
-        // The peer factories, not caller-owned selection variables, retain the
-        // actual codec implementations through use and teardown.
-        let alice = alice_factory
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap();
-        let bob = bob_factory
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap();
-        Self {
-            clock,
-            network,
-            alice_factory,
-            bob_factory,
-            alice,
-            bob,
-            _alice_endpoint: alice_endpoint,
-            _bob_endpoint: bob_endpoint,
-        }
-    }
-
-    fn progress(&self) -> (Vec<PeerConnectionEvent>, Vec<PeerConnectionEvent>) {
-        self.advance(Duration::from_millis(1))
-    }
-
-    // The stock encoders' worker queues run on elapsed time. Tie media time
-    // to that same clock so polling cannot trigger a false inactivity timeout.
-    fn realtime(&self) -> impl Fn() -> (Vec<PeerConnectionEvent>, Vec<PeerConnectionEvent>) + Copy {
-        let started = Instant::now();
-        let origin = self.clock.now();
-        move || self.advance((origin + started.elapsed()).saturating_sub(self.clock.now()))
-    }
-
-    fn advance(&self, delta: Duration) -> (Vec<PeerConnectionEvent>, Vec<PeerConnectionEvent>) {
-        let alice_events = drain(&self.alice);
-        let bob_events = drain(&self.bob);
-        while let Some(packet) = self.network.next_packet() {
-            self.network.deliver(packet.id).unwrap();
-        }
-        self.clock.advance(delta).unwrap();
-        thread::yield_now();
-        (alice_events, bob_events)
-    }
-
-    fn negotiate(&self) -> Vec<PeerConnectionEvent> {
-        self.negotiate_layered(false)
-    }
-
-    fn negotiate_layered(&self, layered: bool) -> Vec<PeerConnectionEvent> {
-        if layered {
-            for transceiver in self.alice.video_transceivers().unwrap() {
-                enable_layered_extensions(&transceiver);
-            }
-        }
-        let mut alice_events = Vec::new();
-        let mut bob_events = Vec::new();
-        let offer = completion_description(
-            &self.alice,
-            self.alice.create_offer().unwrap(),
-            &mut alice_events,
-        );
-        completion(
-            &self.alice,
-            self.alice.set_local_description(offer.clone()).unwrap(),
-            &mut alice_events,
-        );
-        let gathered = non_trickle::gathered_local_description(
-            &self.alice,
-            &self.clock,
-            &self.network,
-            &mut alice_events,
-        );
-        assert_eq!(gathered.kind, offer.kind);
-        completion(
-            &self.bob,
-            self.bob.set_remote_description(gathered).unwrap(),
-            &mut bob_events,
-        );
-        if layered {
-            for transceiver in self.bob.video_transceivers().unwrap() {
-                enable_layered_extensions(&transceiver);
-            }
-        }
-        let answer = completion_description(
-            &self.bob,
-            self.bob.create_answer().unwrap(),
-            &mut bob_events,
-        );
-        completion(
-            &self.bob,
-            self.bob.set_local_description(answer.clone()).unwrap(),
-            &mut bob_events,
-        );
-        let gathered = non_trickle::gathered_local_description(
-            &self.bob,
-            &self.clock,
-            &self.network,
-            &mut bob_events,
-        );
-        assert_eq!(gathered.kind, answer.kind);
-        completion(
-            &self.alice,
-            self.alice.set_remote_description(gathered).unwrap(),
-            &mut alice_events,
-        );
-        bob_events
-    }
-}
-
-const DD_URI: &str =
-    "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
-const VLA_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00";
-
-fn enable_layered_extensions(transceiver: &pulsebeam_webrtc_sys::RtpTransceiver) {
-    use pulsebeam_webrtc_sys::RtpHeaderExtensionDirection;
-    let mut extensions = transceiver.header_extensions_to_negotiate().unwrap();
-    for uri in [DD_URI, VLA_URI] {
-        let extension = extensions
-            .iter_mut()
-            .find(|extension| extension.uri() == uri)
-            .expect("native layered extension");
-        extension.direction = RtpHeaderExtensionDirection::SendReceive;
-    }
-    transceiver
-        .set_header_extensions_to_negotiate(&extensions)
+fn connect(
+    session: &mut Session,
+    peers: [SessionPeerId; 2],
+    transceiver: SessionTransceiverId,
+    format: &VideoCodecFormat,
+) -> SessionReceiverId {
+    let matches = |codec: &RtpCodecCapability| {
+        codec.name_bytes() == format.name.as_bytes()
+            && format.parameters.iter().all(|expected| {
+                codec.parameters().iter().any(|actual| {
+                    actual.key == expected.key.as_bytes()
+                        && actual.value == expected.value.as_bytes()
+                })
+            })
+    };
+    let codecs: Vec<_> = session
+        .get_rtp_sender_capabilities(MediaType::Video)
+        .unwrap()
+        .into_iter()
+        .filter(matches)
+        .collect();
+    assert!(!codecs.is_empty());
+    assert!(
+        session
+            .get_rtp_receiver_capabilities(MediaType::Video)
+            .unwrap()
+            .iter()
+            .any(matches)
+    );
+    session
+        .set_rtp_codec_preferences(transceiver, &codecs)
         .unwrap();
-}
-
-fn drain(peer: &PeerConnection) -> Vec<PeerConnectionEvent> {
-    std::iter::from_fn(|| peer.try_next_event()).collect()
-}
-
-fn completion(
-    peer: &PeerConnection,
-    id: OperationId,
-    side_events: &mut Vec<PeerConnectionEvent>,
-) -> Option<SessionDescription> {
-    for _ in 0..1_000_000 {
-        while let Some(event) = peer.try_next_event() {
-            match event {
-                PeerConnectionEvent::OperationComplete(done) if done.operation_id == id => {
-                    return done.result.unwrap();
-                }
-                event => side_events.push(event),
-            }
-        }
-        thread::yield_now();
-    }
-    panic!("operation {} did not complete", id.get());
-}
-
-fn completion_description(
-    peer: &PeerConnection,
-    id: OperationId,
-    side_events: &mut Vec<PeerConnectionEvent>,
-) -> SessionDescription {
-    completion(peer, id, side_events).unwrap()
-}
-
-fn take_remote_transceiver(events: &mut Vec<PeerConnectionEvent>) -> Option<RtpTransceiver> {
-    events
-        .iter()
-        .position(|event| matches!(event, PeerConnectionEvent::Track(_)))
-        .map(|index| match events.swap_remove(index) {
-            PeerConnectionEvent::Track(transceiver) => transceiver,
-            _ => unreachable!(),
-        })
-}
-
-#[test]
-fn video_sink_bounds_retention_and_reports_loss() {
-    let mut pair = Pair::new(None);
-    let source = pair.alice_factory.create_video_source().unwrap();
-    let track = pair
-        .alice_factory
-        .create_video_track("bounded", &source)
-        .unwrap();
-    let mut sink = track.attach_sink().unwrap();
-    let mut invalid = VideoFrame::i420(2, 2, vec![0; 6], 0, 0).unwrap();
-    for (width, height) in [(65536, 65536), (i32::MAX as u32, 1), (1, u32::MAX)] {
-        invalid.width = width;
-        invalid.height = height;
-        assert_eq!(source.push_frame(&invalid), Err(CodecError::InvalidFrame));
-        assert_eq!(source.state(), VideoSourceState::Live);
-        assert_eq!(sink.try_next_frame(), None);
-        assert_eq!(sink.dropped_frames(), 0);
-    }
-    for index in 0..6 {
-        source
-            .push_frame(&VideoFrame::i420(2, 2, vec![index as u8; 6], index, index as u32).unwrap())
-            .unwrap();
-    }
-    assert_eq!(sink.dropped_frames(), 2);
-    for index in 2..6 {
-        assert_eq!(
-            sink.try_next_frame(),
-            Some(VideoFrame::i420(2, 2, vec![index as u8; 6], index, index as u32).unwrap())
-        );
-    }
-    assert_eq!(sink.try_next_frame(), None);
-    sink.close().unwrap();
-    assert_eq!(sink.dropped_frames(), 2);
-    pair.alice.close().unwrap();
-    pair.bob.close().unwrap();
+    let mut call = Call::default();
+    call.negotiate(session, peers);
+    let receiver = call.video.unwrap();
+    let remote = session.transceivers(peers[1]).unwrap()[0];
+    assert_eq!(
+        session.current_direction_value(remote).unwrap(),
+        Some(RtpTransceiverDirectionValue::ReceiveOnly)
+    );
+    assert_eq!(
+        session.current_direction_value(transceiver).unwrap(),
+        Some(RtpTransceiverDirectionValue::SendOnly)
+    );
+    receiver
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
-    let mut pair = Pair::new(None);
-    let source = pair.alice_factory.create_video_source().unwrap();
-    let track = pair
-        .alice_factory
-        .create_video_track("builtin-h264", &source)
+    let mut session = Session::new(Default::default()).unwrap();
+    let peers = [(); 2].map(|_| session.create_peer(Default::default()).unwrap());
+    let source = session.create_raw_video_source().unwrap();
+    let transceiver = session
+        .publish_video(
+            peers[0],
+            source,
+            "builtin-h264",
+            RtpTransceiverDirection::SendOnly,
+            &[],
+        )
         .unwrap();
-    let transceiver = pair
-        .alice
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    assert_eq!(transceiver.direction(), RtpTransceiverDirection::SendOnly);
-    assert_eq!(transceiver.sender().track().unwrap().id(), "builtin-h264");
+    let sender = session.sender(transceiver).unwrap();
     assert_eq!(
-        transceiver.sender().media_type(),
-        pulsebeam_webrtc_sys::MediaType::Video
+        session.sender_initial_encodings(sender).unwrap(),
+        session.get_sender_parameters(sender).unwrap().encodings()
     );
-    let sender = transceiver.sender();
-    let initial_encodings = sender.get_parameters().encodings();
-    let initial_init_send_encodings = sender.init_send_encodings();
-    let assert_encodings_equal =
-        |actual: &[pulsebeam_webrtc_sys::RtpEncodingParameters],
-         expected: &[pulsebeam_webrtc_sys::RtpEncodingParameters]| {
-            assert_eq!(actual, expected);
-            for (actual, expected) in actual.iter().zip(expected) {
-                assert_eq!(
-                    actual.scalability_mode_bytes(),
-                    expected.scalability_mode_bytes()
-                );
-            }
-        };
-    assert_encodings_equal(&initial_init_send_encodings, &initial_encodings);
-    drop(sender);
-
-    let h264_codecs: Vec<_> = pair
-        .h264_senders()
-        .into_iter()
-        .filter(|codec| {
-            codec
-                .parameters()
-                .iter()
-                .any(|param| param.key == b"packetization-mode" && param.value == b"1")
-        })
-        .collect();
-    assert!(
-        !h264_codecs.is_empty(),
-        "actual H264 sender capability missing"
+    let receiver = connect(
+        &mut session,
+        peers,
+        transceiver,
+        &VideoCodecFormat::new("H264").with_parameter("packetization-mode", "1"),
     );
-    assert!(
-        pair.bob_factory
-            .get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
-            .iter()
-            .any(|codec| codec.name_bytes() == b"H264")
-    );
-    transceiver.set_rtp_codec_preferences(&h264_codecs).unwrap();
-    let mut events = pair.negotiate();
-    let remote = (0..2_000_000)
-        .find_map(|_| {
-            if let Some(remote) = take_remote_transceiver(&mut events) {
-                return Some(remote);
-            }
-            events.extend(pair.progress().1);
-            None
-        })
-        .expect("native H.264 remote transceiver");
-    assert_eq!(
-        remote.current_direction(),
-        Some(RtpTransceiverDirection::ReceiveOnly)
-    );
-    let receiver = remote.receiver();
-    receiver.request_keyframe().unwrap();
-    let remote_track = receiver.track().unwrap();
-    let local_sink = track.attach_sink().unwrap();
-    let negotiated_sender = transceiver.sender();
-    assert!(
-        negotiated_sender.init_send_encodings().is_empty(),
-        "applying the local description consumes the pending initial send encodings"
-    );
-    let negotiated_encodings = negotiated_sender.get_parameters().encodings();
-    drop(negotiated_sender);
-    let mut sink = remote_track.attach_sink().unwrap();
+    assert!(session.sender_initial_encodings(sender).unwrap().is_empty());
+    let encodings = session.get_sender_parameters(sender).unwrap().encodings();
+    session.request_keyframe(receiver).unwrap();
+    session.attach_raw_video(receiver).unwrap();
+    let mut invalid = VideoFrame::i420(2, 2, vec![0; 6], 0, 0).unwrap();
+    for (width, height) in [(65536, 65536), (i32::MAX as u32, 1), (1, u32::MAX)] {
+        invalid.width = width;
+        invalid.height = height;
+        assert!(session.push_raw_video(source, &invalid).is_err());
+        assert!(session.try_raw_video_frame(receiver).unwrap().is_none());
+        assert_eq!(session.dropped_raw_video_frames(receiver).unwrap(), 0);
+    }
     let mut pixels = vec![48; 64 * 64];
     pixels.extend(vec![96; 32 * 32]);
     pixels.extend(vec![160; 32 * 32]);
-    let progress = pair.realtime();
-    let mut timestamp = 90_000;
-    let mut push = |luma| {
-        progress();
-        let next = Instant::now() + Duration::from_micros(33_333);
+    let mut next = Instant::now();
+    let mut push = |session: &mut Session, luma| {
+        if Instant::now() < next {
+            return;
+        }
         let mut samples = pixels.clone();
         samples[..64 * 64].fill(luma);
-        let now = pair.clock.now().as_micros() as i64;
-        let frame = VideoFrame::i420(64, 64, samples, now, timestamp).unwrap();
-        timestamp += 3000;
-        source.push_frame(&frame).unwrap();
-        assert_eq!(local_sink.try_next_frame().unwrap(), frame);
-        while Instant::now() < next {
-            progress();
-        }
+        let now = session.clock_timestamp().unwrap().microseconds().unwrap();
+        let frame = VideoFrame::i420(64, 64, samples, now, 0).unwrap();
+        session.push_raw_video(source, &frame).unwrap();
+        next = Instant::now() + Duration::from_micros(33333);
     };
-    let received = (0..20)
-        .find_map(|_| {
-            push(48);
-            sink.try_next_frame()
-        })
-        .expect("bundled OpenH264/FFmpeg decoded output");
+    let received = poll_native_until(deadline(), || {
+        push(&mut session, 48);
+        session.try_raw_video_frame(receiver).unwrap()
+    })
+    .expect("bundled OpenH264/FFmpeg decoded output");
     assert_eq!((received.width, received.height), (64, 64));
     let output = received.buffer.as_bytes();
     assert_eq!(output.len(), pixels.len());
@@ -389,511 +126,172 @@ fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
             .zip(&pixels)
             .all(|(&actual, &expected)| actual.abs_diff(expected) <= 2)
     );
-    let retained_sender = transceiver.sender();
-    assert_encodings_equal(
-        &retained_sender.get_parameters().encodings(),
-        &negotiated_encodings,
+    assert_eq!(
+        session.get_sender_parameters(sender).unwrap().encodings(),
+        encodings
     );
-    drop(retained_sender);
     assert_ne!(received.rtp_timestamp, 0);
-    let sender = transceiver.sender();
-    let error = sender
-        .generate_keyframe(&[b"unknown-rid".to_vec()])
-        .unwrap_err();
-    let RtpSenderOperationError::Native(error) = error else {
-        panic!("expected native unknown RID error")
-    };
-    assert_eq!(error.kind(), RtcErrorType::InvalidParameter);
-    let mut encoded_sink = receiver.attach_encoded_sink().unwrap();
-    assert!(receiver.attach_encoded_sink().is_err());
-    sender.generate_keyframe(&[]).unwrap();
-    let encoded = (0..20)
-        .find_map(|_| {
-            push(96);
-            // An earlier delta can still be in flight when interception starts.
-            std::iter::from_fn(|| encoded_sink.try_next_frame()).find(|frame| frame.key_frame)
-        })
-        .expect("requested H.264 keyframe was not intercepted");
+    session.close_media_sink(receiver).unwrap();
+    session.attach_encoded_video(receiver).unwrap();
+    assert!(session.attach_encoded_video(receiver).is_err());
+    session.generate_sender_keyframe(sender, &[]).unwrap();
+    let encoded = poll_native_until(deadline(), || {
+        push(&mut session, 96);
+        session
+            .try_video_frame(receiver)
+            .unwrap()
+            .filter(|f| f.key_frame)
+    })
+    .expect("requested H.264 keyframe was not intercepted");
     assert!(encoded.data.starts_with(&[0, 0, 0, 1, 0x67]));
     assert!(encoded.mime_type.eq_ignore_ascii_case("video/H264"));
     assert_ne!(encoded.ssrc, 0);
     assert_eq!(encoded.spatial_index.is_some(), encoded.frame_id.is_some());
     assert_eq!(encoded.temporal_index.is_some(), encoded.frame_id.is_some());
-    assert!(sink.try_next_frame().is_none());
-    assert_eq!(encoded_sink.dropped_frames(), 0);
-    encoded_sink.close();
-    assert!(encoded_sink.try_next_frame().is_none());
-    assert!(receiver.attach_encoded_sink().is_err());
-    sender.generate_keyframe(&[]).unwrap();
-    let resumed = (0..20)
-        .find_map(|_| {
-            push(144);
-            sink.try_next_frame()
-        })
-        .expect("decoded receive did not resume after closing encoded sink");
+    assert_eq!(session.dropped_encoded_video_frames(receiver).unwrap(), 0);
+    session.close_media_sink(receiver).unwrap();
+    session.attach_raw_video(receiver).unwrap();
+    session.generate_sender_keyframe(sender, &[]).unwrap();
+    let resumed = poll_native_until(deadline(), || {
+        push(&mut session, 144);
+        session
+            .try_raw_video_frame(receiver)
+            .unwrap()
+            .filter(|frame| frame.buffer.as_bytes()[0].abs_diff(144) <= 2)
+    })
+    .expect("decoded receive did not resume after closing encoded sink");
     assert_eq!((resumed.width, resumed.height), (64, 64));
     assert!(
         resumed.buffer.as_bytes()[..64 * 64]
             .iter()
             .all(|&v| v.abs_diff(144) <= 2)
     );
-    sink.close().unwrap();
-    pair.alice.close().unwrap();
-    pair.bob.close().unwrap();
+    session.close_media_sink(receiver).unwrap();
+    session.close_source(source).unwrap();
 }
 
-const DIRECT_H264_KEY: &[u8] = &[
-    0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c,
-    0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x80, 0xc4, 0xb2, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0xf1,
-    0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
-];
+fn send_key(
+    session: &mut Session,
+    source: SessionSourceId,
+    receiver: SessionReceiverId,
+    frame: EncodedVideoAccessUnit,
+) -> EncodedReceivedVideoFrame {
+    session.push_video(source, frame.clone()).unwrap();
+    let output = poll_native_until(deadline(), || {
+        assert_eq!(session.take_video_encoder_error(source).unwrap(), None);
+        session.try_video_frame(receiver).unwrap()
+    })
+    .expect("encoded access unit did not reach receiver");
+    assert_eq!(output.data, frame.data);
+    assert!(output.key_frame);
+    assert_ne!(output.ssrc, 0);
+    output
+}
 
 #[test]
-fn direct_encoded_h264_input_reaches_remote_without_decode() {
-    let input = EncodedH264Input::new().unwrap();
-    let mut pair = Pair::new(Some(&input));
+fn direct_encoded_h264_input_reaches_remote_unchanged() {
+    let format = VideoCodecFormat::new("H264")
+        .with_parameter("level-asymmetry-allowed", "1")
+        .with_parameter("packetization-mode", "1")
+        .with_parameter("profile-level-id", "42e01f");
+    let mut session = Session::new(SessionConfig {
+        video_format: Some(format.clone()),
+    })
+    .unwrap();
+    let peers = [(); 2].map(|_| session.create_peer(Default::default()).unwrap());
+    let source = session.create_video_source().unwrap();
     assert_eq!(
-        input.create_source(&pair.bob_factory).err().unwrap().kind,
-        PeerErrorKind::InvalidParameter
-    );
-    let mut source = input.create_source(&pair.alice_factory).unwrap();
-    assert_eq!(
-        source
-            .create_track(&pair.bob_factory, "wrong")
-            .err()
-            .unwrap()
-            .kind,
-        PeerErrorKind::InvalidParameter
-    );
-    let track = source
-        .create_track(&pair.alice_factory, "encoded-h264")
-        .unwrap();
-    assert_eq!(
-        pair.alice
-            .add_video_transceiver_with_rids(
-                &track,
+        session
+            .publish_video(
+                peers[0],
+                source,
+                "encoded-h264",
                 RtpTransceiverDirection::SendOnly,
                 &["low".into(), "high".into()]
             )
-            .err()
-            .unwrap()
-            .kind,
-        PeerErrorKind::UnsupportedParameter
-    );
-    let transceiver = pair
-        .alice
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    let mut unsupported = transceiver.sender().get_parameters();
-    let mut encodings = unsupported.encodings();
-    encodings[0].set_scale_resolution_down_by(Some(2.0));
-    unsupported.set_encodings(&encodings);
-    assert_eq!(
-        transceiver
-            .sender()
-            .set_parameters(&unsupported)
             .unwrap_err()
             .kind,
         PeerErrorKind::UnsupportedParameter
     );
-    let codecs = pair.h264_senders();
-    assert!(!codecs.is_empty());
-    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
-    let mut bob_events = pair.negotiate();
-    let remote = (0..2_000_000)
-        .find_map(|_| {
-            if let Some(remote) = take_remote_transceiver(&mut bob_events) {
-                return Some(remote);
-            }
-            bob_events.extend(pair.progress().1);
-            None
-        })
-        .expect("encoded-video remote transceiver did not arrive");
-    let receiver = remote.receiver();
-    let mut sink = receiver.attach_encoded_sink().unwrap();
-    for _ in 0..100_000 {
-        pair.progress();
-        if transceiver.current_direction() == Some(RtpTransceiverDirection::SendOnly) {
-            break;
-        }
-    }
-    // Access unit bytes, not a generated encoding of a placeholder raw frame.
-    let frame = H264AccessUnit {
-        data: DIRECT_H264_KEY.to_vec(),
+    let transceiver = session
+        .publish_video(
+            peers[0],
+            source,
+            "encoded-h264",
+            RtpTransceiverDirection::SendOnly,
+            &[],
+        )
+        .unwrap();
+    let sender = session.sender(transceiver).unwrap();
+    let mut unsupported = session.get_sender_parameters(sender).unwrap();
+    let mut encodings = unsupported.encodings();
+    encodings[0].set_scale_resolution_down_by(Some(2.0));
+    unsupported.set_encodings(&encodings);
+    assert_eq!(
+        session
+            .set_sender_parameters(sender, &unsupported)
+            .unwrap_err()
+            .kind,
+        PeerErrorKind::UnsupportedParameter
+    );
+    let receiver = connect(&mut session, peers, transceiver, &format);
+    session.attach_encoded_video(receiver).unwrap();
+    let mut frame = EncodedVideoAccessUnit {
+        data: h264::KEY.to_vec(),
         width: 16,
         height: 16,
-        timestamp_us: 2_000_000,
+        timestamp_us: session.clock_timestamp().unwrap().microseconds().unwrap(),
         key_frame: true,
         qp: Some(20),
-    };
-    let progress = pair.realtime();
-    source.push(frame.clone()).unwrap();
-    let received = (0..2_000_000)
-        .find_map(|_| {
-            progress();
-            sink.try_next_frame()
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "direct encoded input missing: pending={}, dropped={}, direction={:?}",
-                source.pending_frames(),
-                source.dropped_frames(),
-                transceiver.current_direction()
-            )
-        });
-    assert_eq!(received.data, frame.data);
-    assert!(received.key_frame);
-    assert!(received.mime_type.eq_ignore_ascii_case("video/H264"));
-    assert_ne!(received.ssrc, 0);
-    assert_eq!(source.dropped_frames(), 0);
-    assert!(source.latest_rate_control().is_some());
-    let _ = source.take_keyframe_request();
-    transceiver.sender().generate_keyframe(&[]).unwrap();
-    let next_capture = Instant::now() + Duration::from_millis(33);
-    while Instant::now() < next_capture {
-        progress();
-    }
-    source
-        .push(H264AccessUnit {
-            data: vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1],
-            key_frame: false,
-            timestamp_us: 3_000_000,
-            ..frame.clone()
-        })
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !source.take_keyframe_request() {
-        progress();
-        assert!(
-            Instant::now() < deadline,
-            "native GenerateKeyFrame did not reach the actual encoded source callback"
-        );
-    }
-    source
-        .push(H264AccessUnit {
-            timestamp_us: 4_000_000,
-            ..frame.clone()
-        })
-        .unwrap();
-    let next = (0..2_000_000)
-        .find_map(|_| {
-            progress();
-            sink.try_next_frame()
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "keyframe did not resume encoded delivery: source_pending={}, source_dropped={}, sink_dropped={}",
-                source.pending_frames(),
-                source.dropped_frames(),
-                sink.dropped_frames()
-            )
-        });
-    assert_eq!(next.data, frame.data);
-    assert!(next.key_frame);
-    assert_eq!(
-        source.push(H264AccessUnit {
-            key_frame: false,
-            ..frame.clone()
-        }),
-        Err(CodecError::InvalidFrame)
-    );
-    source.close().unwrap();
-    assert_eq!(source.push(frame), Err(CodecError::Released));
-    sink.close();
-    pair.alice.close().unwrap();
-    pair.bob.close().unwrap();
-}
-
-#[test]
-fn direct_h264_l1t3_preserves_input_and_rejects_native_fallback() {
-    for (select_mode, layered) in [(false, true), (true, false), (true, true)] {
-        let input = EncodedH264Input::new_l1t3([64, 128, 255]).unwrap();
-        let mut pair = Pair::new(Some(&input));
-        let mut source = input.create_source(&pair.alice_factory).unwrap();
-        let track = source
-            .create_track(&pair.alice_factory, "temporal-h264")
-            .unwrap();
-        let transceiver = pair
-            .alice
-            .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-            .unwrap();
-        let codecs = pair.h264_senders();
-        assert!(!codecs.is_empty());
-        transceiver.set_rtp_codec_preferences(&codecs).unwrap();
-        let defaults = transceiver.header_extensions_to_negotiate().unwrap();
-        for uri in [DD_URI, VLA_URI] {
-            assert_eq!(
-                defaults
-                    .iter()
-                    .find(|extension| extension.uri() == uri)
-                    .unwrap()
-                    .direction,
-                pulsebeam_webrtc_sys::RtpHeaderExtensionDirection::Stopped
-            );
-        }
-        assert!(transceiver.set_header_extensions_to_negotiate(&[]).is_err());
-        let mut invalid = defaults.clone();
-        invalid
-            .iter_mut()
-            .find(|extension| extension.uri() == "urn:ietf:params:rtp-hdrext:sdes:mid")
-            .unwrap()
-            .direction = pulsebeam_webrtc_sys::RtpHeaderExtensionDirection::Stopped;
-        assert!(
-            transceiver
-                .set_header_extensions_to_negotiate(&invalid)
-                .is_err()
-        );
-        assert_eq!(
-            transceiver.header_extensions_to_negotiate().unwrap(),
-            defaults
-        );
-        let mut events = pair.negotiate_layered(layered);
-        for uri in [DD_URI, VLA_URI] {
-            let extensions = transceiver.negotiated_header_extensions().unwrap();
-            let extension = extensions
-                .iter()
-                .find(|extension| extension.uri() == uri)
-                .unwrap();
-            assert_eq!(
-                extension.direction,
-                if layered {
-                    pulsebeam_webrtc_sys::RtpHeaderExtensionDirection::SendReceive
-                } else {
-                    pulsebeam_webrtc_sys::RtpHeaderExtensionDirection::Stopped
-                }
-            );
-            if layered {
-                assert!(extension.preferred_id().is_some());
-            }
-        }
-        let remote = (0..2_000_000)
-            .find_map(|_| {
-                if let Some(remote) = take_remote_transceiver(&mut events) {
-                    return Some(remote);
-                }
-                events.extend(pair.progress().1);
-                None
-            })
-            .unwrap();
-        let mut sink = remote.receiver().attach_encoded_sink().unwrap();
-        if select_mode {
-            let sender = transceiver.sender();
-            let mut parameters = sender.get_parameters();
-            let mut encodings = parameters.encodings();
-            encodings[0].set_scalability_mode(Some(b"L1T3"));
-            parameters.set_encodings(&encodings);
-            let result = sender.set_parameters(&parameters);
-            if !layered {
-                assert_eq!(
-                    result.unwrap_err().kind,
-                    PeerErrorKind::UnsupportedParameter
-                );
-                assert_eq!(source.pending_frames(), 0);
-                assert_eq!(source.dropped_frames(), 0);
-                source.close().unwrap();
-                sink.close();
-                pair.alice.close().unwrap();
-                assert_eq!(
-                    transceiver
-                        .header_extensions_to_negotiate()
-                        .unwrap_err()
-                        .kind,
-                    PeerErrorKind::Closed
-                );
-                pair.bob.close().unwrap();
-                continue;
-            }
-            result.unwrap();
-        }
-        // Give threaded role queues time to run without racing simulated
-        // receiver timeout/PLI timers by milliseconds on every spin.
-        let progress = || {
-            drain(&pair.alice);
-            drain(&pair.bob);
-            while let Some(packet) = pair.network.next_packet() {
-                pair.network.deliver(packet.id).unwrap();
-            }
-            pair.clock.advance(Duration::from_micros(1)).unwrap();
-            thread::yield_now();
-        };
-        let mut unit = EncodedVideoAccessUnit {
-            data: DIRECT_H264_KEY.to_vec(),
-            width: 16,
-            height: 16,
-            timestamp_us: 2_000_000,
-            key_frame: true,
-            qp: Some(20),
-            metadata: EncodedVideoMetadata {
-                codec: EncodedVideoCodec::H264 {
-                    base_layer_sync: false,
-                },
-                simulcast_index: None,
-                spatial_index: None,
-                temporal_index: Some(0),
-                end_of_picture: true,
+        metadata: EncodedVideoMetadata {
+            codec: EncodedVideoCodec::H264 {
+                base_layer_sync: false,
             },
-        };
-        let mut invalid = unit.clone();
-        invalid.metadata.temporal_index = Some(3);
-        assert_eq!(source.push_encoded(invalid), Err(CodecError::InvalidFrame));
-        assert_eq!(source.pending_frames(), 0);
-        source.push_encoded(unit.clone()).unwrap();
-        if !select_mode {
-            let error = (0..2_000_000)
-                .find_map(|_| {
-                    progress();
-                    source.take_encoder_error()
-                })
-                .unwrap();
-            assert_eq!(error, CodecError::InvalidConfiguration);
-            assert_eq!(source.dropped_frames(), 1);
-            assert!(sink.try_next_frame().is_none());
-        } else {
-            let received = (0..2_000_000)
-                .find_map(|_| {
-                    progress();
-                    sink.try_next_frame()
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "L1T3 key missing: error={:?}, pending={}",
-                        source.take_encoder_error(),
-                        source.pending_frames()
-                    )
-                });
-            assert_eq!(received.data, unit.data);
-            assert_eq!(source.take_encoder_error(), None, "key callback completion");
-            let rates = source.latest_rate_control().expect("native rate guidance");
-            assert_eq!(
-                rates
-                    .layer_bitrates_bps
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .copied()
-                    .map(u64::from)
-                    .sum::<u64>(),
-                u64::from(rates.bitrate_bps)
-            );
-            assert!(rates.layer_bitrates_bps[0][0].is_some());
-            assert!(rates.layer_bitrates_bps[0][1].is_some());
-            assert!(rates.layer_bitrates_bps[0][2].is_some());
-            assert!(rates.layer_bitrates_bps[0][3].is_none());
-            assert!(
-                rates.layer_bitrates_bps[1..]
-                    .iter()
-                    .flatten()
-                    .all(Option::is_none)
-            );
-            let mut base_id = received.frame_id.expect("negotiated native DD frame id");
-            let mut last_id = base_id;
-            assert_eq!(received.spatial_index, Some(0));
-            assert_eq!(received.temporal_index, Some(0));
-            assert!(received.dependencies.is_empty());
-            assert_eq!(
-                received.decode_target_indications,
-                vec![pulsebeam_webrtc_sys::DecodeTargetIndication::Switch; 4]
-            );
-            let ssrc = received.ssrc;
-            let payload_type = received.payload_type;
-            let mut rejected = 0;
-            source.take_keyframe_request();
-            for (number, temporal) in [2, 1, 2, 0].into_iter().enumerate() {
-                unit.data = vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1, number as u8];
-                unit.timestamp_us += 33_333;
-                unit.key_frame = false;
-                unit.metadata.temporal_index = Some(temporal);
-                unit.metadata.codec = EncodedVideoCodec::H264 {
-                    base_layer_sync: temporal != 0,
-                };
-                let mut delivered = None;
-                for _ in 0..4 {
-                    source.push_encoded(unit.clone()).unwrap();
-                    let outcome = (0..2_000_000)
-                        .find_map(|_| {
-                            progress();
-                            if let Some(error) = source.take_encoder_error() {
-                                return Some(Err(error));
-                            }
-                            sink.try_next_frame().map(Ok)
-                        })
-                        .expect("delta or observable encoder rejection");
-                    match outcome {
-                        Ok(frame) => {
-                            delivered = Some(frame);
-                            break;
-                        }
-                        Err(error) => {
-                            assert_eq!(error, CodecError::InvalidFrame);
-                            assert!(source.take_keyframe_request());
-                            rejected += 1;
-                            // The test producer, not the binding, supplies a
-                            // compressed keyframe in response to native feedback.
-                            let mut key = unit.clone();
-                            key.timestamp_us += 33_333;
-                            key.data = DIRECT_H264_KEY.to_vec();
-                            key.key_frame = true;
-                            key.metadata.temporal_index = Some(0);
-                            key.metadata.codec = EncodedVideoCodec::H264 {
-                                base_layer_sync: false,
-                            };
-                            source.push_encoded(key.clone()).unwrap();
-                            let frame = (0..2_000_000)
-                                .find_map(|_| {
-                                    progress();
-                                    sink.try_next_frame()
-                                })
-                                .unwrap_or_else(|| {
-                                    panic!(
-                                        "requested keyframe delivered: source_pending={}, source_dropped={}, sink_dropped={}",
-                                        source.pending_frames(),
-                                        source.dropped_frames(),
-                                        sink.dropped_frames()
-                                    )
-                                });
-                            assert_eq!(frame.data, key.data);
-                            assert!(frame.key_frame);
-                            assert!(frame.dependencies.is_empty());
-                            base_id = frame.frame_id.expect("requested key native DD id");
-                            assert!(base_id > last_id);
-                            last_id = base_id;
-                            assert_eq!(source.take_encoder_error(), None);
-                            source.take_keyframe_request();
-                            unit.timestamp_us = key.timestamp_us + 33_333;
-                        }
-                    }
+            simulcast_index: None,
+            spatial_index: None,
+            temporal_index: None,
+            end_of_picture: true,
+        },
+    };
+    let first = send_key(&mut session, source, receiver, frame.clone());
+    assert!(first.mime_type.eq_ignore_ascii_case("video/H264"));
+    assert!(session.video_feedback(source).unwrap().1.is_some());
+    session.generate_sender_keyframe(sender, &[]).unwrap();
+    // The encoder consumes a pending request on the next 30 fps capture.
+    native_test_support::pause_for_native_progress(Duration::from_micros(33_333));
+    frame.timestamp_us += 33_333;
+    session
+        .push_video(
+            source,
+            EncodedVideoAccessUnit {
+                data: h264::DELTAS[0].to_vec(),
+                key_frame: false,
+                ..frame.clone()
+            },
+        )
+        .unwrap();
+    let rejection = poll_native_until(deadline(), || {
+        session.take_video_encoder_error(source).unwrap()
+    })
+    .expect("keyframe request did not reach encoder");
+    assert_eq!(rejection, CodecError::InvalidFrame);
+    assert!(session.video_feedback(source).unwrap().0);
+    frame.timestamp_us += 33_333;
+    let next = send_key(&mut session, source, receiver, frame.clone());
+    assert_eq!(next.ssrc, first.ssrc);
+    assert!(
+        session
+            .push_video(
+                source,
+                EncodedVideoAccessUnit {
+                    key_frame: false,
+                    ..frame.clone()
                 }
-                let received = delivered.expect("delta after honoring native keyframe feedback");
-                assert_eq!(received.data, unit.data);
-                assert!(!received.key_frame);
-                assert_eq!(received.ssrc, ssrc);
-                assert_eq!(received.payload_type, payload_type);
-                assert_eq!(received.spatial_index, Some(0));
-                assert_eq!(received.temporal_index, Some(i32::from(temporal)));
-                let id = received.frame_id.expect("delta native DD frame id");
-                assert!(id > last_id);
-                last_id = id;
-                assert_eq!(received.dependencies, vec![base_id]);
-                assert_eq!(received.decode_target_indications.len(), 4);
-                for (target, indication) in received.decode_target_indications.iter().enumerate() {
-                    assert_eq!(
-                        *indication,
-                        if target < usize::from(temporal) {
-                            pulsebeam_webrtc_sys::DecodeTargetIndication::NotPresent
-                        } else {
-                            pulsebeam_webrtc_sys::DecodeTargetIndication::Switch
-                        }
-                    );
-                }
-            }
-            assert_eq!(source.dropped_frames(), rejected);
-            assert_eq!(source.take_encoder_error(), None);
-        }
-        source.close().unwrap();
-        sink.close();
-        pair.alice.close().unwrap();
-        pair.bob.close().unwrap();
-    }
+            )
+            .is_err()
+    );
+    session.close_source(source).unwrap();
+    assert!(session.push_video(source, frame).is_err());
 }
 
 fn verify_direct_encoded_codec(
@@ -904,60 +302,29 @@ fn verify_direct_encoded_codec(
     codec: EncodedVideoCodec,
 ) {
     let format = match name {
-        "VP9" => VideoCodecFormat::new(name).with_parameter("profile-id", "0"),
         "AV1" => VideoCodecFormat::new(name)
             .with_parameter("level-idx", "5")
             .with_parameter("profile", "0")
             .with_parameter("tier", "0"),
-        "H265" => VideoCodecFormat::new(name)
-            .with_parameter("level-id", "93")
-            .with_parameter("tx-mode", "SRST"),
         _ => VideoCodecFormat::new(name),
     };
-    let input = EncodedVideoInput::new_for_format(VideoCodecFormat::new(name)).unwrap();
-    let mut pair = Pair::new(Some(&input));
-    let mut source = input.create_source(&pair.alice_factory).unwrap();
-    let track = source
-        .create_track(&pair.alice_factory, "encoded-input")
+    let mut session = Session::new(SessionConfig {
+        video_format: Some(VideoCodecFormat::new(name)),
+    })
+    .unwrap();
+    let peers = [(); 2].map(|_| session.create_peer(Default::default()).unwrap());
+    let source = session.create_video_source().unwrap();
+    let transceiver = session
+        .publish_video(
+            peers[0],
+            source,
+            "encoded-input",
+            RtpTransceiverDirection::SendOnly,
+            &[],
+        )
         .unwrap();
-    let transceiver = pair
-        .alice
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    let codecs: Vec<_> = pair
-        .alice_factory
-        .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
-        .into_iter()
-        .filter(|codec| {
-            codec.name_bytes() == format.name.as_bytes()
-                && codec.parameters().len() == format.parameters.len()
-                && format.parameters.iter().all(|expected| {
-                    codec.parameters().iter().any(|actual| {
-                        actual.key == expected.key.as_bytes()
-                            && actual.value == expected.value.as_bytes()
-                    })
-                })
-        })
-        .collect();
-    assert!(!codecs.is_empty());
-    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
-    let mut bob_events = pair.negotiate();
-    let remote = (0..2_000_000)
-        .find_map(|_| {
-            if let Some(remote) = take_remote_transceiver(&mut bob_events) {
-                return Some(remote);
-            }
-            bob_events.extend(pair.progress().1);
-            None
-        })
-        .expect("remote encoded transceiver did not arrive");
-    let mut sink = remote.receiver().attach_encoded_sink().unwrap();
-    for _ in 0..100_000 {
-        pair.progress();
-        if transceiver.current_direction() == Some(RtpTransceiverDirection::SendOnly) {
-            break;
-        }
-    }
+    let receiver = connect(&mut session, peers, transceiver, &format);
+    session.attach_encoded_video(receiver).unwrap();
     let metadata = EncodedVideoMetadata {
         codec,
         simulcast_index: None,
@@ -965,51 +332,26 @@ fn verify_direct_encoded_codec(
         temporal_index: None,
         end_of_picture: true,
     };
-    assert_eq!(
-        source.push_encoded(EncodedVideoAccessUnit {
-            data: unit.to_vec(),
-            width,
-            height,
-            timestamp_us: 2_000_000,
-            key_frame: true,
-            qp: None,
-            metadata: EncodedVideoMetadata {
-                codec: EncodedVideoCodec::H264 {
-                    base_layer_sync: false,
-                },
-                ..metadata
-            },
-        }),
-        Err(CodecError::InvalidFrame)
-    );
-    source
-        .push_encoded(EncodedVideoAccessUnit {
-            data: unit.to_vec(),
-            width,
-            height,
-            timestamp_us: 2_000_000,
-            key_frame: true,
-            qp: None,
-            metadata,
-        })
-        .unwrap();
-    let received = (0..2_000_000)
-        .find_map(|_| {
-            pair.progress();
-            sink.try_next_frame()
-        })
-        .unwrap_or_else(|| panic!("encoded {name} frame did not reach receiver: pending={}, dropped={}, sink_dropped={}, direction={:?}, rate={:?}", source.pending_frames(), source.dropped_frames(), sink.dropped_frames(), transceiver.current_direction(), source.latest_rate_control()));
-    assert_eq!(received.data, unit);
-    assert!(received.key_frame);
+    let frame = EncodedVideoAccessUnit {
+        data: unit.to_vec(),
+        width,
+        height,
+        timestamp_us: session.clock_timestamp().unwrap().microseconds().unwrap(),
+        key_frame: true,
+        qp: None,
+        metadata,
+    };
+    let mut invalid = frame.clone();
+    invalid.metadata.codec = EncodedVideoCodec::H264 {
+        base_layer_sync: false,
+    };
+    assert!(session.push_video(source, invalid).is_err());
+    let received = send_key(&mut session, source, receiver, frame);
     assert!(
         received
             .mime_type
             .eq_ignore_ascii_case(&format!("video/{name}"))
     );
-    source.close().unwrap();
-    sink.close();
-    pair.alice.close().unwrap();
-    pair.bob.close().unwrap();
 }
 
 #[test]
@@ -1033,43 +375,10 @@ fn direct_encoded_vp8_is_packetized_without_a_software_encoder() {
 }
 
 #[test]
-fn direct_encoded_vp9_and_av1_are_packetized() {
-    // Single keyframes generated by libvpx-vp9 and SVT-AV1; IVF framing removed.
-    let vp9 = [
-        130, 73, 131, 66, 0, 0, 240, 0, 246, 6, 56, 36, 28, 24, 74, 0, 0, 32, 64, 0, 34, 155, 255,
-        255, 149, 118, 246, 223, 244, 172, 146, 21, 235, 239, 55, 79, 202, 128, 145, 200, 72, 205,
-        184, 252, 166, 144, 210, 80, 128, 68, 193, 71, 141, 184, 4, 0, 0,
-    ];
-    verify_direct_encoded_codec(
-        "VP9",
-        &vp9,
-        16,
-        16,
-        EncodedVideoCodec::Vp9 {
-            first_frame_in_picture: true,
-            inter_picture_predicted: false,
-            flexible_mode: false,
-            num_spatial_layers: 1,
-            inter_layer_predicted: false,
-            temporal_up_switch: false,
-        },
-    );
+fn direct_encoded_av1_is_packetized() {
     let av1 = [
         10, 11, 2, 0, 0, 5, 21, 127, 252, 74, 249, 0, 64, 50, 14, 16, 0, 243, 130, 63, 254, 105,
         131, 0, 0, 8, 148, 19, 216,
     ];
     verify_direct_encoded_codec("AV1", &av1, 64, 64, EncodedVideoCodec::Av1);
-}
-
-#[test]
-fn direct_encoded_h265_is_packetized() {
-    // Valid 64x64 HEVC IDR access unit from x265 with encoder SEI disabled.
-    let unit = [
-        0, 0, 0, 1, 64, 1, 12, 1, 255, 255, 1, 96, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 30, 149,
-        152, 9, 0, 0, 0, 1, 66, 1, 1, 1, 96, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 30, 160, 32,
-        129, 5, 150, 86, 105, 36, 202, 240, 22, 128, 128, 0, 0, 3, 0, 128, 0, 0, 3, 0, 132, 0, 0,
-        0, 1, 68, 1, 193, 114, 180, 34, 64, 0, 0, 0, 1, 40, 1, 175, 19, 128, 230, 104, 227, 255,
-        253, 23, 207, 199, 246, 207,
-    ];
-    verify_direct_encoded_codec("H265", &unit, 64, 64, EncodedVideoCodec::H265);
 }

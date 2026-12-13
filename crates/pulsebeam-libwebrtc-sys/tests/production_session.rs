@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/h264.rs"]
+mod h264;
 use native_test_support::poll_native_until;
 use pulsebeam_webrtc_sys::*;
 
@@ -682,11 +684,7 @@ fn temporal_actor_keeps_native_extension_control_owned_across_migration() {
 fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
     const DD: &str =
         "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
-    const KEY: &[u8] = &[
-        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0,
-        0x3c, 0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x80, 0xc4, 0xb2, 0, 0, 0, 1, 0x65, 0x88,
-        0x84, 0xf1, 0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
-    ];
+    use h264::{DELTAS, KEY};
     fn outcome(
         session: &mut Session,
         peers: [SessionPeerId; 2],
@@ -988,6 +986,11 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                     end_of_picture: true,
                 },
             };
+            let mut invalid = unit.clone();
+            invalid.metadata.temporal_index = Some(3);
+            if !simulcast {
+                assert!(session.push_video(source, invalid).is_err());
+            }
             if simulcast {
                 // Actual distinct spatial keyframes, all at T0. This exercises
                 // native 3xT3 configuration and base DD, not enhancement media.
@@ -1130,67 +1133,97 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                 first.decode_target_indications,
                 vec![DecodeTargetIndication::Switch; 4]
             );
-            assert!(
-                session
-                    .video_feedback(source)
-                    .unwrap()
-                    .1
-                    .unwrap()
-                    .layer_bitrates_bps[0][2]
-                    .is_some()
+            let rates = session.video_feedback(source).unwrap().1.unwrap();
+            assert_eq!(
+                rates
+                    .layer_bitrates_bps
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .map(u64::from)
+                    .sum::<u64>(),
+                u64::from(rates.bitrate_bps)
             );
-            let mut delivered = None;
-            for _ in 0..4 {
-                unit.timestamp_us += 33_333;
-                unit.data = vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1, 7];
-                unit.key_frame = false;
-                unit.metadata.temporal_index = Some(2);
-                unit.metadata.codec = EncodedVideoCodec::H264 {
-                    base_layer_sync: true,
-                };
-                session.push_video(source, unit.clone()).unwrap();
-                match outcome(&mut session, peers, source, receiver) {
-                    Ok(frame) => {
-                        delivered = Some(frame);
-                        break;
-                    }
-                    Err(error) => {
-                        assert_eq!(error, CodecError::InvalidFrame);
-                        assert!(session.video_feedback(source).unwrap().0);
-                        let mut key = unit.clone();
-                        key.timestamp_us += 33_333;
-                        key.data = KEY.to_vec();
-                        key.key_frame = true;
-                        key.metadata.temporal_index = Some(0);
-                        key.metadata.codec = EncodedVideoCodec::H264 {
-                            base_layer_sync: false,
-                        };
-                        session.push_video(source, key.clone()).unwrap();
-                        let frame = outcome(&mut session, peers, source, receiver).unwrap();
-                        assert_eq!(frame.data, KEY);
-                        base_id = frame.frame_id.unwrap();
-                        session.video_feedback(source).unwrap();
-                        unit.timestamp_us = key.timestamp_us;
+            assert!(rates.layer_bitrates_bps[0][0].is_some());
+            assert!(rates.layer_bitrates_bps[0][1].is_some());
+            assert!(rates.layer_bitrates_bps[0][2].is_some());
+            assert!(rates.layer_bitrates_bps[0][3].is_none());
+            assert!(
+                rates.layer_bitrates_bps[1..]
+                    .iter()
+                    .flatten()
+                    .all(Option::is_none)
+            );
+            let mut last_id = base_id;
+            let mut retained = None;
+            let mut delta_index = 0;
+            for temporal in [2, 1, 2, 0] {
+                let mut delivered = None;
+                for _ in 0..4 {
+                    unit.timestamp_us += 33_333;
+                    unit.data = DELTAS[delta_index].to_vec();
+                    unit.key_frame = false;
+                    unit.metadata.temporal_index = Some(temporal);
+                    unit.metadata.codec = EncodedVideoCodec::H264 {
+                        base_layer_sync: temporal != 0,
+                    };
+                    session.push_video(source, unit.clone()).unwrap();
+                    match outcome(&mut session, peers, source, receiver) {
+                        Ok(frame) => {
+                            delivered = Some(frame);
+                            break;
+                        }
+                        Err(error) => {
+                            assert_eq!(error, CodecError::InvalidFrame);
+                            assert!(session.video_feedback(source).unwrap().0);
+                            let mut key = unit.clone();
+                            key.timestamp_us += 33_333;
+                            key.data = KEY.to_vec();
+                            key.key_frame = true;
+                            key.metadata.temporal_index = Some(0);
+                            key.metadata.codec = EncodedVideoCodec::H264 {
+                                base_layer_sync: false,
+                            };
+                            session.push_video(source, key.clone()).unwrap();
+                            let frame = outcome(&mut session, peers, source, receiver).unwrap();
+                            assert_eq!(frame.data, KEY);
+                            base_id = frame.frame_id.unwrap();
+                            assert!(base_id > last_id);
+                            last_id = base_id;
+                            session.video_feedback(source).unwrap();
+                            unit.timestamp_us = key.timestamp_us;
+                            delta_index = 0;
+                        }
                     }
                 }
+                let received = delivered.expect("delta after honoring native keyframe feedback");
+                assert_eq!(received.data, unit.data);
+                assert!(!received.key_frame);
+                assert_eq!(received.ssrc, first.ssrc);
+                assert_eq!(received.payload_type, first.payload_type);
+                assert_eq!(received.spatial_index, Some(0));
+                assert_eq!(received.temporal_index, Some(i32::from(temporal)));
+                let id = received.frame_id.expect("delta native DD frame id");
+                assert!(id > last_id);
+                last_id = id;
+                assert_eq!(received.dependencies, vec![base_id]);
+                assert_eq!(received.decode_target_indications.len(), 4);
+                for (target, indication) in received.decode_target_indications.iter().enumerate() {
+                    assert_eq!(
+                        *indication,
+                        if target < usize::from(temporal) {
+                            DecodeTargetIndication::NotPresent
+                        } else {
+                            DecodeTargetIndication::Switch
+                        }
+                    );
+                }
+                delta_index += 1;
+                retained = Some(received);
             }
-            let delivered = delivered.expect("producer delta after native keyframe feedback");
-            assert_eq!(delivered.data, unit.data);
-            assert_eq!(delivered.temporal_index, Some(2));
-            assert_eq!(delivered.ssrc, first.ssrc);
-            assert!(delivered.frame_id.unwrap() > base_id);
-            assert_eq!(delivered.dependencies, vec![base_id]);
-            assert_eq!(
-                delivered.decode_target_indications,
-                vec![
-                    DecodeTargetIndication::NotPresent,
-                    DecodeTargetIndication::NotPresent,
-                    DecodeTargetIndication::Switch,
-                    DecodeTargetIndication::Switch
-                ]
-            );
             assert_eq!(session.dropped_frames(receiver).unwrap(), 0);
-            (session, Some(delivered))
+            (session, retained)
         })
         .join()
         .unwrap();
@@ -1199,7 +1232,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
             session.shutdown().unwrap();
             drop(session);
             if let Some(frame) = owned {
-                assert_eq!(frame.data, vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1, 7]);
+                assert!(DELTAS.iter().any(|delta| frame.data == *delta));
             }
             let world = ControlledWorld::acquire(741, Duration::from_secs(1)).unwrap();
             assert_eq!(world.pump(0).dispatched, 0);
