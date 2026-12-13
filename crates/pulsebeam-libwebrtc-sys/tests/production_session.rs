@@ -44,12 +44,19 @@ fn finish(
     peer: SessionPeerId,
     operation: OperationId,
 ) -> Option<SessionDescription> {
+    completion(session, peer, operation).result.unwrap()
+}
+fn completion(
+    session: &mut Session,
+    peer: SessionPeerId,
+    operation: OperationId,
+) -> OperationCompletion {
     loop {
         while let Some(event) = session.try_peer_event(peer).unwrap() {
             if let SessionEvent::OperationComplete(done) = event
                 && done.operation_id == operation
             {
-                return done.result.unwrap();
+                return done;
             }
         }
         wait(session);
@@ -1244,6 +1251,128 @@ fn gather_local(
 }
 
 #[test]
+fn rollback_restores_stable_descriptions_and_rejects_nonempty_sdp() {
+    let mut session = Session::new(Default::default()).unwrap();
+    let peer = session.create_peer(Default::default()).unwrap();
+    assert_eq!(session.descriptions(peer).unwrap(), Default::default());
+    let offer_id = session.create_offer(peer).unwrap();
+    let offer = finish(&mut session, peer, offer_id).unwrap();
+    let local_id = session.set_local_description(peer, offer).unwrap();
+    finish(&mut session, peer, local_id);
+    assert!(session.descriptions(peer).unwrap().pending_local.is_some());
+    let rollback = session
+        .set_local_description(
+            peer,
+            SessionDescription {
+                kind: SessionDescriptionType::Rollback,
+                sdp: String::new(),
+            },
+        )
+        .unwrap();
+    finish(&mut session, peer, rollback);
+    assert_eq!(session.descriptions(peer).unwrap(), Default::default());
+    let invalid = session
+        .set_local_description(
+            peer,
+            SessionDescription {
+                kind: SessionDescriptionType::Rollback,
+                sdp: "unexpected SDP".into(),
+            },
+        )
+        .unwrap();
+    let error = completion(&mut session, peer, invalid).result.unwrap_err();
+    assert_eq!(error.kind, PeerErrorKind::Syntax);
+    session.close_peer(peer).unwrap();
+    assert_eq!(
+        session.descriptions(peer).unwrap_err().kind,
+        PeerErrorKind::Closed
+    );
+}
+
+#[test]
+fn ice_server_policy_and_restart_offer_are_explicit() {
+    let mut session = Session::new(Default::default()).unwrap();
+    for urls in [
+        vec![],
+        vec!["http://invalid.example".into()],
+        vec!["turn:".into()],
+    ] {
+        let error = session
+            .create_peer(PeerConfiguration {
+                ice_servers: vec![IceServer {
+                    urls,
+                    username: "user".into(),
+                    password: "secret".into(),
+                }],
+                ..Default::default()
+            })
+            .expect_err("invalid URL should fail");
+        assert_eq!(error.kind, PeerErrorKind::Syntax);
+    }
+    let error = session
+        .create_peer(PeerConfiguration {
+            ice_servers: vec![IceServer {
+                urls: vec!["turn:relay.example.test:3478?transport=udp".into()],
+                username: String::new(),
+                password: String::new(),
+            }],
+            ..Default::default()
+        })
+        .expect_err("TURN requires credentials");
+    assert_eq!(error.kind, PeerErrorKind::InvalidParameter);
+    for invalid_ca in ["", "not a PEM certificate"] {
+        let error = session
+            .create_peer(PeerConfiguration {
+                turn_tls_ca_pem: Some(invalid_ca.into()),
+                ..Default::default()
+            })
+            .expect_err("invalid TURN CA should fail");
+        assert_eq!(error.kind, PeerErrorKind::InvalidParameter);
+    }
+
+    let config = PeerConfiguration {
+        ice_servers: vec![
+            IceServer {
+                urls: vec!["stun:stun.example.test:3478".into()],
+                username: String::new(),
+                password: String::new(),
+            },
+            IceServer {
+                urls: vec![
+                    "turn:relay.example.test:3478?transport=udp".into(),
+                    "turn:relay.example.test:3478?transport=tcp".into(),
+                    "turns:relay.example.test:5349?transport=tcp".into(),
+                ],
+                username: "user".into(),
+                password: "secret".into(),
+            },
+        ],
+        ice_transport_policy: IceTransportPolicy::RelayOnly,
+        ..Default::default()
+    };
+    assert!(!format!("{config:?}").contains("secret"));
+    let peer = session.create_peer(config).unwrap();
+    let op = session.create_offer(peer).unwrap();
+    let first = finish(&mut session, peer, op).unwrap();
+    let op = session.set_local_description(peer, first).unwrap();
+    finish(&mut session, peer, op);
+    session.restart_ice(peer).unwrap();
+    let op = session.create_offer(peer).unwrap();
+    let restart = finish(&mut session, peer, op).unwrap();
+    assert!(restart.sdp.contains("a=ice-ufrag:"));
+}
+
+#[test]
+fn repeated_partial_lifecycles_quiesce_on_drop() {
+    for _ in 0..32 {
+        let mut session = Session::new(Default::default()).unwrap();
+        let peer = session.create_peer(Default::default()).unwrap();
+        session.create_offer(peer).unwrap();
+        session.close_peer(peer).unwrap();
+    }
+}
+
+#[test]
 fn migrated_actor_preserves_native_signaling_choices() {
     let mut session = Session::new(SessionConfig::default()).unwrap();
     let alice = session.create_peer(PeerConfiguration::default()).unwrap();
@@ -1666,25 +1795,41 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
 fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close() {
     let mut session = Session::new(SessionConfig::default()).unwrap();
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
+    let invalid = || SessionDescription {
+        kind: SessionDescriptionType::Offer,
+        sdp: "invalid".into(),
+    };
     let mut accepted = HashSet::new();
     for _ in 0..64 {
-        // Parse rejection still reserves and delivers exactly one terminal result.
-        accepted.insert(
-            session
-                .set_remote_description(
-                    peer,
-                    SessionDescription {
-                        kind: SessionDescriptionType::Offer,
-                        sdp: "invalid".into(),
-                    },
-                )
-                .unwrap(),
+        assert!(accepted.insert(session.set_remote_description(peer, invalid()).unwrap()));
+    }
+    let full = session.peer_event_observation(peer).unwrap();
+    assert_eq!(full.admitted_operations, 64);
+    assert_eq!(full.pending_operations, 0);
+    for _ in 0..256 {
+        assert_eq!(
+            session.create_offer(peer).unwrap_err().kind,
+            PeerErrorKind::ResourceExhausted
         );
     }
     assert_eq!(
-        session.create_offer(peer).unwrap_err().kind,
+        session.request_stats(peer).unwrap_err().kind,
         PeerErrorKind::ResourceExhausted
     );
+    assert_eq!(session.peer_event_observation(peer).unwrap(), full);
+    let Some(SessionEvent::OperationComplete(first)) = session.try_peer_event(peer).unwrap() else {
+        panic!("missing first terminal result")
+    };
+    assert!(accepted.remove(&first.operation_id));
+    assert_eq!(first.result.unwrap_err().kind, PeerErrorKind::Syntax);
+    assert_eq!(
+        session
+            .peer_event_observation(peer)
+            .unwrap()
+            .admitted_operations,
+        63
+    );
+    assert!(accepted.insert(session.set_remote_description(peer, invalid()).unwrap()));
     let session = thread::spawn(move || {
         let mut session = session;
         assert_eq!(
@@ -1692,25 +1837,46 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
             PeerDescriptions::default()
         );
         session.close_peer(peer).unwrap();
-        let mut observed = HashSet::new();
-        while let Some(event) = session.try_peer_event(peer).unwrap() {
-            if let SessionEvent::OperationComplete(done) = event {
-                let error = done.result.unwrap_err();
-                assert!(matches!(
-                    error.kind,
-                    PeerErrorKind::Syntax | PeerErrorKind::Closed
-                ));
-                assert!(!error.message.is_empty());
-                assert!(
-                    observed.insert(done.operation_id),
-                    "duplicate terminal outcome"
-                );
-            }
-        }
-        assert_eq!(observed, accepted);
+        session.close_peer(peer).unwrap();
         assert_eq!(
             session.create_offer(peer).unwrap_err().kind,
             PeerErrorKind::Closed
+        );
+        assert_eq!(
+            session.request_stats(peer).unwrap_err().kind,
+            PeerErrorKind::Closed
+        );
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .admitted_operations,
+            64
+        );
+        let mut closed = 0;
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
+            match event {
+                SessionEvent::OperationComplete(done) => {
+                    assert!(
+                        accepted.remove(&done.operation_id),
+                        "duplicate or unaccepted terminal outcome"
+                    );
+                    let error = done.result.unwrap_err();
+                    assert_eq!(error.kind, PeerErrorKind::Syntax);
+                    assert!(!error.message.is_empty());
+                }
+                SessionEvent::Closed => closed += 1,
+                event => panic!("unexpected closed-peer event: {event:?}"),
+            }
+        }
+        assert!(accepted.is_empty());
+        assert_eq!(closed, 1);
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .admitted_operations,
+            0
         );
         session
     })

@@ -56,6 +56,23 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
         PeerErrorKind::UnsupportedOperation
     );
     assert!(raw.push_pcm(encoded_source, &pcm(0)).is_err());
+    let frame = OpusInputFrame {
+        data: vec![0xf8, 0xff, 0xfe],
+        rtp_timestamp: 0,
+        samples_per_channel: 960,
+    };
+    let mut source = encoded_source;
+    for _ in 0..128 {
+        encoded.close_source(source).unwrap();
+        encoded.close_source(source).unwrap();
+        let old = source;
+        source = encoded.create_opus_source(1).unwrap();
+        assert_eq!(
+            encoded.push_opus(old, &frame).unwrap_err().kind,
+            PeerErrorKind::InvalidParameter
+        );
+    }
+    encoded.close_source(source).unwrap();
     let source = raw.create_pcm_source().unwrap();
     let foreign_peer = encoded.create_peer(PeerConfiguration::default()).unwrap();
     assert!(

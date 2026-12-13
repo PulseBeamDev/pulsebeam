@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 #[path = "support/isolated.rs"]
 mod isolated;
@@ -11,19 +15,10 @@ fn native_thread_ids() -> BTreeSet<std::ffi::OsString> {
         .collect()
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "controlled-world and native thread-count checks need an exclusive process"
-)]
-static DRIVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-use pulsebeam_webrtc_sys::{
-    ControlledPeerDriver, ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent,
-    DataChannelMessage, DataChannelSendResult, DataChannelState, Environment, IceGatheringState,
-    IceServer, ManualClock, OperationId, OutboundKind, PeerConfiguration, PeerConnection,
-    PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind, RandomnessLease,
-    RtpTransceiverDirection, SessionDescription, SessionDescriptionType, TaskQueueFactory,
-};
+#[path = "support/managed_signaling.rs"]
+mod signaling;
+use pulsebeam_webrtc_sys::*;
+use signaling::{Managed, completed, gathered, managed, negotiate, start_gathering};
 
 #[test]
 fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
@@ -32,47 +27,15 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     ) {
         return;
     }
-    let _serial = DRIVER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&queues)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
-    assert!(ControlledPeerDriver::new(&clock).is_err());
-    assert!(driver.run_ready());
-    assert_eq!(driver.next_deadline(), None);
-
-    let mismatched = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let wrong_queues = TaskQueueFactory::cooperative(&mismatched).unwrap();
-    let wrong_environment = Environment::builder()
-        .task_queue_factory(&wrong_queues)
-        .build()
-        .unwrap();
-    assert!(
-        PeerConnectionFactory::builder()
-            .environment(wrong_environment)
-            .controlled_driver(&driver)
-            .build()
-            .is_err()
-    );
-    #[cfg(feature = "native")]
-    assert!(
-        PeerConnectionFactory::builder()
-            .environment(environment.clone())
-            .controlled_driver(&driver)
-            .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
-            .build()
-            .is_err()
-    );
-
+    let world = ControlledWorld::acquire(30, Duration::from_secs(1)).unwrap();
+    assert!(ControlledWorld::acquire(31, world.now()).is_err());
+    assert!(!world.pump(1024).blocked);
+    assert_eq!(world.next_deadline(), None);
+    let mismatched = ManualClock::new(world.now()).unwrap();
     #[cfg(target_os = "linux")]
     let threads_before = native_thread_ids();
-    assert!(ControlledSimulatedNetwork::new(&mismatched, &driver).is_err());
-    let network = ControlledSimulatedNetwork::new(&clock, &driver).unwrap();
+    assert!(ControlledSimulatedNetwork::new(&mismatched, world.driver()).is_err());
+    let network = world.create_network().unwrap();
     let endpoint = network
         .register_endpoint(Ipv4Addr::new(10, 30, 0, 1).into())
         .unwrap();
@@ -99,7 +62,7 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     let early = network.next_packet().unwrap();
     network.deliver(early.id).unwrap();
     assert_eq!(receiver.try_receive().unwrap().payload, b"early");
-    clock.advance(Duration::from_millis(7)).unwrap();
+    world.advance(Duration::from_millis(7)).unwrap();
     network.deliver_copy(late.id).unwrap();
     network.deliver(late.id).unwrap();
     assert_eq!(receiver.try_receive().unwrap().payload, b"late");
@@ -115,26 +78,27 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     receiver.close();
     drop(sender);
     drop(receiver);
+    let runtime = || world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
+    let wrong = TaskQueueFactory::cooperative(&mismatched).unwrap();
     assert!(
-        PeerConnectionFactory::builder()
-            .environment(environment.clone())
-            .network_manager(endpoint.network_manager().unwrap())
-            .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
+        Session::with_runtime(runtime(), Default::default())
+            .task_queue_factory(&wrong)
             .build()
             .is_err()
     );
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
-        .controlled_driver(&driver)
-        .network_manager(endpoint.network_manager().unwrap())
-        .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-        .build()
-        .unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration::default())
-        .unwrap();
-    let channel = peer
-        .create_data_channel(
+    #[cfg(feature = "native")]
+    assert!(
+        Session::with_runtime(runtime(), Default::default())
+            .native_audio(AudioDeviceLayer::PlatformDefault)
+            .build()
+            .is_err()
+    );
+    assert!(Session::new(Default::default()).is_err());
+    let mut session = managed(&world, &endpoint);
+    let peer = session.create_peer(PeerConfiguration::default()).unwrap();
+    let channel = session
+        .create_channel(
+            peer,
             "async-controlled",
             DataChannelConfiguration {
                 priority: Some(pulsebeam_webrtc_sys::DataChannelPriority::Custom(67)),
@@ -144,154 +108,152 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         )
         .unwrap();
     assert_eq!(
-        channel.configuration().priority,
+        session.channel_configuration(channel).unwrap().priority,
         Some(pulsebeam_webrtc_sys::DataChannelPriority::Custom(67))
     );
-    assert!(!channel.reliable());
-    driver.run_ready();
-    queues.run_ready();
-    let negotiation = std::iter::from_fn(|| peer.try_next_event())
+    assert!(!session.channel_reliable(channel).unwrap());
+    assert!(!world.pump(1024).blocked);
+    let negotiation = std::iter::from_fn(|| session.try_peer_event(peer).unwrap())
         .find_map(|event| {
-            if let PeerConnectionEvent::NegotiationNeeded { event_id } = event {
+            if let SessionEvent::NegotiationNeeded { event_id } = event {
                 Some(event_id)
             } else {
                 None
             }
         })
         .expect("native negotiation event was not delivered");
-    assert!(peer.should_fire_negotiation_needed(negotiation).unwrap());
-    assert!(!peer.should_fire_negotiation_needed(u32::MAX).unwrap());
+    assert!(
+        session
+            .should_fire_negotiation_needed(peer, negotiation)
+            .unwrap()
+    );
+    assert!(
+        !session
+            .should_fire_negotiation_needed(peer, u32::MAX)
+            .unwrap()
+    );
     let mut admitted = BTreeSet::new();
     for _ in 0..64 {
         admitted.insert(
-            channel
-                .send_async(DataChannelMessage::binary([1]))
+            session
+                .send_async(channel, DataChannelMessage::binary([1]))
                 .unwrap()
                 .get(),
         );
     }
     assert_eq!(
-        channel
-            .send_async(DataChannelMessage::binary([2]))
+        session
+            .send_async(channel, DataChannelMessage::binary([2]))
             .unwrap_err()
             .kind,
         PeerErrorKind::ResourceExhausted
     );
     // No autonomous work: the caller must run the driver's posted send tasks.
     assert!(!matches!(
-        channel.try_next_event(),
+        session.try_channel_event(channel).unwrap(),
         Some(DataChannelEvent::SendComplete(_))
     ));
-    driver.run_ready();
-    queues.run_ready();
-    while let Some(event) = channel.try_next_event() {
+    assert!(!world.pump(1024).blocked);
+    while let Some(event) = session.try_channel_event(channel).unwrap() {
         if let DataChannelEvent::SendComplete(done) = event {
             assert!(admitted.remove(&done.send_id.get()));
             assert!(done.result.is_err());
         }
     }
     assert!(admitted.is_empty());
-    drop(channel);
+    session.release_channel(channel);
     #[cfg(target_os = "linux")]
     assert!(
         native_thread_ids().is_subset(&threads_before),
         "constructing and asynchronously using a controlled peer started an OS thread"
     );
-    let operation = peer.create_offer().unwrap();
-    let mut offer_completed = false;
-    for _ in 0..200 {
-        driver.run_ready();
-        queues.run_ready();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = event
-                && result.operation_id == operation
-            {
-                assert!(result.result.is_ok(), "offer failed: {result:?}");
-                offer_completed = true;
-            }
-        }
-        if offer_completed {
-            break;
-        }
-        if let Some(deadline) = [driver.next_deadline(), queues.next_deadline()]
-            .into_iter()
-            .flatten()
-            .min()
-            && deadline > clock.now()
-        {
-            clock.advance(deadline - clock.now()).unwrap();
-        }
-    }
-    assert!(
-        offer_completed,
-        "the controlled peer did not produce an offer"
-    );
-    let mut auto_events = Vec::new();
-    assert_eq!(
-        completed(
-            &peer,
-            peer.set_local_description_auto().unwrap(),
-            &mut auto_events,
-            &driver,
-            &queues,
-            &clock,
-            &network,
-        ),
-        None
-    );
-    assert!(peer.descriptions().unwrap().pending_local.is_some());
-    let original = gathered(&peer, &mut auto_events, &driver, &queues, &clock, &network);
-    assert!(original.sdp.contains("a=candidate:"));
-    assert!(!peer.should_fire_negotiation_needed(negotiation).unwrap());
-    peer.restart_ice().unwrap();
-    let mut init = pulsebeam_webrtc_sys::RtpTransceiverInit::default();
-    init.set_direction(pulsebeam_webrtc_sys::RtpTransceiverDirectionValue::ReceiveOnly);
-    peer.add_transceiver(pulsebeam_webrtc_sys::MediaType::Video, &init)
-        .unwrap();
-    let media_offer = peer.create_offer().unwrap();
+    let mut events = Vec::new();
+    let id = session.create_offer(peer).unwrap();
     assert!(
         completed(
-            &peer,
-            media_offer,
-            &mut auto_events,
-            &driver,
-            &queues,
-            &clock,
-            &network
+            &mut || pump(&world, &network),
+            &mut session,
+            peer,
+            id,
+            &mut events
         )
         .is_some()
     );
-    let automatic = peer.set_local_description_auto().unwrap();
+    let id = session.set_local_description_auto(peer).unwrap();
     assert!(
         completed(
-            &peer,
-            automatic,
-            &mut auto_events,
-            &driver,
-            &queues,
-            &clock,
-            &network
+            &mut || pump(&world, &network),
+            &mut session,
+            peer,
+            id,
+            &mut events
+        )
+        .is_none()
+    );
+    assert!(session.descriptions(peer).unwrap().pending_local.is_some());
+    gathered(
+        &mut || pump(&world, &network),
+        &mut session,
+        peer,
+        &mut events,
+    );
+    assert!(
+        !session
+            .should_fire_negotiation_needed(peer, negotiation)
+            .unwrap()
+    );
+    session.restart_ice(peer).unwrap();
+    let mut init = RtpTransceiverInit::default();
+    init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
+    session
+        .add_transceiver(peer, MediaType::Video, &init)
+        .unwrap();
+    let id = session.create_offer(peer).unwrap();
+    assert!(
+        completed(
+            &mut || pump(&world, &network),
+            &mut session,
+            peer,
+            id,
+            &mut events
+        )
+        .is_some()
+    );
+    let id = session.set_local_description_auto(peer).unwrap();
+    assert!(
+        completed(
+            &mut || pump(&world, &network),
+            &mut session,
+            peer,
+            id,
+            &mut events
         )
         .is_none()
     );
     #[cfg(target_os = "linux")]
     assert!(native_thread_ids().is_subset(&threads_before));
-    // Raw source installation uses the same native operations as threaded
-    // execution. No sealed direct-encoded source profile is required.
-    let source = factory.create_video_source().unwrap();
-    let track = factory.create_video_track("raw-video", &source).unwrap();
-    let video = peer
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
+    let source = session.create_raw_video_source().unwrap();
+    let video = session
+        .publish_video(
+            peer,
+            source,
+            "raw-video",
+            RtpTransceiverDirection::SendOnly,
+            &[],
+        )
         .unwrap();
-    assert_eq!(video.media_type(), pulsebeam_webrtc_sys::MediaType::Video);
-    let audio_source = factory.create_audio_source().unwrap();
-    let audio_track = factory
-        .create_audio_track("raw-audio", &audio_source)
+    assert_eq!(
+        session.transceiver_media_type(video).unwrap(),
+        MediaType::Video
+    );
+    let source = session.create_pcm_source().unwrap();
+    let audio = session
+        .publish_pcm(peer, source, "raw-audio", RtpTransceiverDirection::SendOnly)
         .unwrap();
-    let audio = peer
-        .add_audio_transceiver(&audio_track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    assert_eq!(audio.media_type(), pulsebeam_webrtc_sys::MediaType::Audio);
+    assert_eq!(
+        session.transceiver_media_type(audio).unwrap(),
+        MediaType::Audio
+    );
     for media in ["audio", "video"] {
         for local in [true, false] {
             let description = SessionDescription {
@@ -299,15 +261,15 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
                 sdp: format!("v=0\r\nm={media} 9 UDP/TLS/RTP/SAVPF 96\r\n"),
             };
             let rejected = if local {
-                peer.set_local_description(description).unwrap()
+                session.set_local_description(peer, description).unwrap()
             } else {
-                peer.set_remote_description(description).unwrap()
+                session.set_remote_description(peer, description).unwrap()
             };
             let result = (0..1024)
                 .find_map(|_| {
-                    driver.pump(64);
-                    while let Some(event) = peer.try_next_event() {
-                        if let PeerConnectionEvent::OperationComplete(done) = event
+                    world.pump(64);
+                    while let Some(event) = session.try_peer_event(peer).unwrap() {
+                        if let SessionEvent::OperationComplete(done) = event
                             && done.operation_id == rejected
                         {
                             return Some(done);
@@ -321,17 +283,10 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             assert_eq!(result.result.unwrap_err().kind, PeerErrorKind::Syntax);
         }
     }
-    drop(audio);
-    drop(video);
-    drop(audio_track);
-    drop(audio_source);
-    drop(track);
-    drop(source);
-    peer.close().unwrap();
-    drop(peer);
+    session.close_peer(peer).unwrap();
 
-    let mut dns_peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let dns_peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec!["stun:relay.test:3478".into()],
                 username: String::new(),
@@ -340,22 +295,10 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             ..PeerConfiguration::default()
         })
         .unwrap();
-    let mut events = Vec::new();
-    let offer = completed(
-        &dns_peer,
-        dns_peer.create_offer().unwrap(),
-        &mut events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    )
-    .unwrap();
-    let _operation = dns_peer.set_local_description(offer).unwrap();
+    start_gathering(&mut || pump(&world, &network), &mut session, dns_peer);
     let mut resolved_stun = false;
     for _ in 0..10_000 {
-        driver.run_ready();
-        queues.run_ready();
+        assert!(!world.pump(1024).blocked);
         while let Some(packet) = network.next_packet() {
             if packet.destination.ip() == remote_ip && packet.destination.port() == 3478 {
                 resolved_stun = true;
@@ -365,17 +308,16 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         if resolved_stun {
             break;
         }
-        clock.advance(Duration::from_millis(1)).unwrap();
+        world.advance(Duration::from_millis(1)).unwrap();
     }
     assert!(
         resolved_stun,
         "DNS answer did not reach the UDP STUN socket"
     );
-    dns_peer.close().unwrap();
-    drop(dns_peer);
+    session.close_peer(dns_peer).unwrap();
 
-    let mut tcp_peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let tcp_peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec!["turn:relay.test:3478?transport=tcp".into()],
                 username: "client".into(),
@@ -384,22 +326,11 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             ..PeerConfiguration::default()
         })
         .unwrap();
-    let offer = completed(
-        &tcp_peer,
-        tcp_peer.create_offer().unwrap(),
-        &mut events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    )
-    .unwrap();
-    let _operation = tcp_peer.set_local_description(offer).unwrap();
+    start_gathering(&mut || pump(&world, &network), &mut session, tcp_peer);
     let mut connected = None;
     let mut sent_tcp_data = false;
     for _ in 0..10_000 {
-        driver.run_ready();
-        queues.run_ready();
+        assert!(!world.pump(1024).blocked);
         while let Some(packet) = network.next_packet() {
             match packet.kind {
                 OutboundKind::TcpConnect => {
@@ -420,7 +351,7 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         if sent_tcp_data {
             break;
         }
-        clock.advance(Duration::from_millis(1)).unwrap();
+        world.advance(Duration::from_millis(1)).unwrap();
     }
     let (source, destination) = connected.expect("TURN TCP never attempted to connect");
     assert!(sent_tcp_data, "TURN TCP sent no bytes after connect");
@@ -429,16 +360,15 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     network
         .inject_tcp_data(source, destination, &[0, 0, 0, 0])
         .unwrap();
-    driver.run_ready();
-    tcp_peer.close().unwrap();
-    drop(tcp_peer);
+    assert!(!world.pump(1024).blocked);
+    session.close_peer(tcp_peer).unwrap();
     assert!(network.inject_tcp_data(source, destination, &[]).is_err());
 
     // TLS must run through the same caller-driven TCP byte stream. The
     // externally delivered connect releases a genuine client handshake; no
     // server certificate or TURN relay success is asserted by this fixture.
-    let mut tls_peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let tls_peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec!["turns:relay.test:5349?transport=tcp".into()],
                 username: "client".into(),
@@ -447,22 +377,11 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             ..PeerConfiguration::default()
         })
         .unwrap();
-    let offer = completed(
-        &tls_peer,
-        tls_peer.create_offer().unwrap(),
-        &mut events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    )
-    .unwrap();
-    let _operation = tls_peer.set_local_description(offer).unwrap();
+    start_gathering(&mut || pump(&world, &network), &mut session, tls_peer);
     let mut tls_connect = false;
     let mut client_hello = false;
     for _ in 0..10_000 {
-        driver.run_ready();
-        queues.run_ready();
+        assert!(!world.pump(1024).blocked);
         while let Some(packet) = network.next_packet() {
             match packet.kind {
                 OutboundKind::TcpConnect => {
@@ -485,27 +404,31 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         if client_hello {
             break;
         }
-        clock.advance(Duration::from_millis(1)).unwrap();
+        world.advance(Duration::from_millis(1)).unwrap();
     }
     assert!(tls_connect, "TURN/TLS never attempted to connect");
     assert!(client_hello, "TURN/TLS never sent a client handshake");
-    tls_peer.close().unwrap();
-    drop(tls_peer);
+    session.close_peer(tls_peer).unwrap();
     drop(remote);
 
-    let mut pending = factory
-        .create_peer_connection(PeerConfiguration::default())
-        .unwrap();
-    let _operation = pending.create_offer().unwrap();
-    pending.close().unwrap();
-    drop(pending);
-    driver.run_ready();
-    queues.run_ready();
-    drop(factory);
+    let pending = session.create_peer(PeerConfiguration::default()).unwrap();
+    let id = session.create_offer(pending).unwrap();
+    session.close_peer(pending).unwrap();
+    assert!(!world.pump(1024).blocked);
+    let mut results = 0;
+    while let Some(event) = session.try_peer_event(pending).unwrap() {
+        if let SessionEvent::OperationComplete(done) = event {
+            assert_eq!(done.operation_id, id);
+            assert!(done.result.is_err());
+            results += 1;
+        }
+    }
+    assert_eq!(results, 1);
+    drop(session);
     drop(endpoint);
     drop(network);
-    drop(driver);
-    assert!(ControlledPeerDriver::new(&clock).is_ok());
+    drop(world);
+    assert!(ControlledWorld::acquire(31, Duration::from_secs(1)).is_ok());
 }
 
 trait PacketDelivery {
@@ -556,93 +479,112 @@ impl PacketDelivery for FirstDtlsFlightLoss {
     }
 }
 
-fn pump(
-    driver: &ControlledPeerDriver,
-    queues: &TaskQueueFactory,
-    clock: &ManualClock,
-    network: &impl PacketDelivery,
-) {
-    let turn = driver.pump(1_024);
+fn pump(world: &ControlledWorld, network: &impl PacketDelivery) {
+    let turn = world.pump(1024);
     assert!(!turn.blocked);
-    let queued = queues.run_ready();
     let delivered = network.deliver_ready();
-    // Let callers consume events before moving to a future timer.
-    if turn.dispatched > 0 || queued > 0 || delivered > 0 {
-        return;
-    }
-    if let Some(deadline) = [driver.next_deadline(), queues.next_deadline()]
-        .into_iter()
-        .flatten()
-        .min()
-        && deadline > clock.now()
+    if turn.dispatched == 0
+        && delivered == 0
+        && let Some(deadline) = world.next_deadline()
+        && deadline > world.now()
     {
-        clock.advance(deadline - clock.now()).unwrap();
+        world.advance(deadline - world.now()).unwrap();
     }
 }
 
-fn completed(
-    peer: &PeerConnection,
-    operation: OperationId,
-    events: &mut Vec<PeerConnectionEvent>,
-    driver: &ControlledPeerDriver,
-    queues: &TaskQueueFactory,
-    clock: &ManualClock,
+fn check_stats(
+    world: &ControlledWorld,
     network: &impl PacketDelivery,
-) -> Option<SessionDescription> {
+    session: &mut Managed,
+    peer: SessionPeerId,
+) {
+    let stats_id = session.request_stats(peer).unwrap();
+    assert_eq!(
+        session.request_stats(peer).unwrap_err().kind,
+        PeerErrorKind::InvalidState
+    );
+    let mut snapshot = None;
     for _ in 0..10_000 {
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = &event
-                && result.operation_id == operation
-            {
-                return result.result.clone().unwrap();
+        if let Some(event) = session.try_peer_event(peer).unwrap() {
+            match event {
+                SessionEvent::Stats(stats) if stats.operation_id == stats_id => {
+                    snapshot = Some(stats);
+                    break;
+                }
+                SessionEvent::OperationComplete(completion)
+                    if completion.operation_id == stats_id =>
+                {
+                    panic!("stats failed: {:?}", completion.result);
+                }
+                _ => {}
             }
-            events.push(event);
         }
-        pump(driver, queues, clock, network);
+        pump(world, network);
     }
-    panic!(
-        "operation {} did not complete on the driver",
-        operation.get()
+    let snapshot = snapshot.expect("stats snapshot did not arrive");
+    let records = snapshot.records();
+    assert!(records.len() <= 256);
+    let pairs: Vec<_> = records
+        .iter()
+        .filter_map(|record| {
+            if let PeerStatsRecord::CandidatePair(pair) = record {
+                Some(pair.id.as_slice())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(records.iter().any(|record| {
+        matches!(record, PeerStatsRecord::Transport(transport)
+            if transport.selected_candidate_pair_id.as_ref().is_some_and(|id| pairs.contains(&id.as_slice())))
+    }));
+    assert!(
+        session.request_stats(peer).is_ok(),
+        "snapshot consumption frees the capacity"
     );
 }
 
-fn gathered(
-    peer: &PeerConnection,
-    events: &mut Vec<PeerConnectionEvent>,
-    driver: &ControlledPeerDriver,
-    queues: &TaskQueueFactory,
-    clock: &ManualClock,
+fn exchange(
+    world: &ControlledWorld,
     network: &impl PacketDelivery,
-) -> SessionDescription {
+    a: (&mut Managed, SessionChannelId, DataChannelMessage),
+    b: (&mut Managed, SessionChannelId, DataChannelMessage),
+) -> (Vec<DataChannelMessage>, Vec<DataChannelMessage>) {
+    let (a, alice_channel, from_alice) = a;
+    let (b, bob_channel, from_bob) = b;
+    assert_eq!(
+        a.send(alice_channel, from_alice.clone()).unwrap(),
+        DataChannelSendResult::Sent
+    );
+    assert_eq!(
+        b.send(bob_channel, from_bob.clone()).unwrap(),
+        DataChannelSendResult::Sent
+    );
+    let mut received_by_alice = Vec::new();
+    let mut received_by_bob = Vec::new();
     for _ in 0..10_000 {
-        while let Some(event) = peer.try_next_event() {
-            events.push(event);
+        pump(world, network);
+        for (session, channel, messages) in [
+            (&mut *a, alice_channel, &mut received_by_alice),
+            (&mut *b, bob_channel, &mut received_by_bob),
+        ] {
+            while let Some(event) = session.try_channel_event(channel).unwrap() {
+                if let DataChannelEvent::Message(message) = event {
+                    messages.push(message);
+                }
+            }
         }
-        if events.iter().any(|event| {
-            matches!(
-                event,
-                PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-            )
-        }) {
-            let descriptions = peer.descriptions().unwrap();
-            let sdp = descriptions
-                .pending_local
-                .or(descriptions.current_local)
-                .unwrap();
-            assert!(
-                sdp.sdp.contains("a=candidate:"),
-                "ICE produced no candidate"
-            );
-            return sdp;
+        if !received_by_alice.is_empty() && !received_by_bob.is_empty() {
+            break;
         }
-        pump(driver, queues, clock, network);
     }
-    panic!("ICE gathering did not complete on the driver");
+    assert_eq!(received_by_alice, [from_bob]);
+    assert_eq!(received_by_bob, [from_alice]);
+    (received_by_alice, received_by_bob)
 }
-
-fn connection_trace(event: &PeerConnectionEvent) -> Option<String> {
+fn connection_trace(event: &SessionEvent) -> Option<ConnectionState> {
     match event {
-        PeerConnectionEvent::ConnectionStateChanged(state) => Some(format!("{state:?}")),
+        SessionEvent::ConnectionStateChanged(state) => Some(*state),
         _ => None,
     }
 }
@@ -652,32 +594,21 @@ fn two_peers_retransmit_lost_dtls_flight_with_virtual_time_only() {
     if isolated::run_in_child("two_peers_retransmit_lost_dtls_flight_with_virtual_time_only") {
         return;
     }
-    let _serial = DRIVER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
     assert_eq!(connect_with_seed(), connect_with_seed());
 }
 
 fn connect_with_seed() -> (
-    Vec<String>,
-    Vec<String>,
+    Vec<ConnectionState>,
+    Vec<ConnectionState>,
     Vec<DataChannelMessage>,
     Vec<DataChannelMessage>,
 ) {
-    let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let randomness = RandomnessLease::acquire(0x53eed).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&queues)
-        .randomness(&randomness)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
+    let world = ControlledWorld::acquire(0x53eed, Duration::from_secs(1)).unwrap();
     let network = FirstDtlsFlightLoss {
-        network: ControlledSimulatedNetwork::new(&clock, &driver).unwrap(),
+        network: world.create_network().unwrap(),
         dropped: std::cell::Cell::new(false),
     };
-    let handshake_started = clock.now();
+    let handshake_started = world.now();
     let handshake_deadline = handshake_started + Duration::from_secs(5);
     #[cfg(target_os = "linux")]
     let threads_before = native_thread_ids();
@@ -687,139 +618,73 @@ fn connect_with_seed() -> (
     let endpoint_b = network
         .register_endpoint(Ipv4Addr::new(10, 31, 0, 2).into())
         .unwrap();
-    let factory = |endpoint: &pulsebeam_webrtc_sys::NetworkEndpoint| {
-        PeerConnectionFactory::builder()
-            .environment(environment.clone())
-            .controlled_driver(&driver)
-            .network_manager(endpoint.network_manager().unwrap())
-            .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-            .build()
-            .unwrap()
+    let mut a = managed(&world, &endpoint_a);
+    let mut b = managed(&world, &endpoint_b);
+    let alice = a.create_peer(PeerConfiguration::default()).unwrap();
+    let bob = b.create_peer(PeerConfiguration::default()).unwrap();
+    let alice_channel = a
+        .create_channel(alice, "controlled", DataChannelConfiguration::default())
+        .unwrap();
+    let negotiated = DataChannelConfiguration {
+        negotiated: true,
+        id: Some(2),
+        ..Default::default()
     };
-    let factory_a = factory(&endpoint_a);
-    let factory_b = factory(&endpoint_b);
-    let mut alice = factory_a
-        .create_peer_connection(PeerConfiguration::default())
+    let left = a
+        .create_channel(alice, "restart-probe", negotiated.clone())
         .unwrap();
-    let mut bob = factory_b
-        .create_peer_connection(PeerConfiguration::default())
-        .unwrap();
-    let mut alice_channel = alice
-        .create_data_channel("controlled", DataChannelConfiguration::default())
-        .unwrap();
+    let right = b.create_channel(bob, "restart-probe", negotiated).unwrap();
     assert!(
-        factory_a
-            .create_peer_connection(PeerConfiguration {
-                ice_servers: vec![IceServer {
-                    urls: vec!["turns:127.0.0.1:5349".into()],
-                    username: String::new(),
-                    password: String::new()
-                }],
-                ..PeerConfiguration::default()
-            })
-            .is_err()
+        a.create_peer(PeerConfiguration {
+            ice_servers: vec![IceServer {
+                urls: vec!["turns:127.0.0.1:5349".into()],
+                username: String::new(),
+                password: String::new()
+            }],
+            ..PeerConfiguration::default()
+        })
+        .is_err()
     );
-    let mut alice_events = Vec::new();
-    let mut bob_events = Vec::new();
-    let offer = completed(
-        &alice,
-        alice.create_offer().unwrap(),
-        &mut alice_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    )
-    .unwrap();
-    completed(
-        &alice,
-        alice.set_local_description(offer).unwrap(),
-        &mut alice_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    );
-    let offer = gathered(
-        &alice,
-        &mut alice_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    );
-    assert!(offer.sdp.contains("a=fingerprint:sha-256 "));
-    completed(
-        &bob,
-        bob.set_remote_description(offer).unwrap(),
-        &mut bob_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    );
-    let answer = completed(
-        &bob,
-        bob.create_answer().unwrap(),
-        &mut bob_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    )
-    .unwrap();
-    completed(
-        &bob,
-        bob.set_local_description(answer).unwrap(),
-        &mut bob_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
-    );
-    let answer = gathered(&bob, &mut bob_events, &driver, &queues, &clock, &network);
-    assert!(answer.sdp.contains("a=fingerprint:sha-256 "));
-    completed(
-        &alice,
-        alice.set_remote_description(answer).unwrap(),
-        &mut alice_events,
-        &driver,
-        &queues,
-        &clock,
-        &network,
+    let (alice_events, mut bob_events) = negotiate(
+        &mut || pump(&world, &network),
+        |_| {},
+        &mut a,
+        alice,
+        &mut b,
+        bob,
     );
     let mut alice_trace: Vec<_> = alice_events.iter().filter_map(connection_trace).collect();
     let mut bob_trace: Vec<_> = bob_events.iter().filter_map(connection_trace).collect();
     let mut bob_channel = bob_events
         .iter()
-        .position(|event| matches!(event, PeerConnectionEvent::DataChannel(_)))
+        .position(|event| matches!(event, SessionEvent::DataChannel { .. }))
         .map(|index| match bob_events.remove(index) {
-            PeerConnectionEvent::DataChannel(channel) => channel,
+            SessionEvent::DataChannel { channel, .. } => channel,
             _ => unreachable!(),
         });
-    let mut alice_connected = alice_trace.iter().any(|state| state == "Connected");
-    let mut bob_connected = bob_trace.iter().any(|state| state == "Connected");
+    let mut alice_connected = alice_trace.contains(&ConnectionState::Connected);
+    let mut bob_connected = bob_trace.contains(&ConnectionState::Connected);
     for _ in 0..10_000 {
-        while let Some(event) = alice.try_next_event() {
+        while let Some(event) = a.try_peer_event(alice).unwrap() {
             if let Some(state) = connection_trace(&event) {
-                alice_connected |= state == "Connected";
+                alice_connected |= state == ConnectionState::Connected;
                 alice_trace.push(state);
             }
         }
-        while let Some(event) = bob.try_next_event() {
-            if let PeerConnectionEvent::DataChannel(channel) = event {
+        while let Some(event) = b.try_peer_event(bob).unwrap() {
+            if let SessionEvent::DataChannel { channel, .. } = event {
                 assert!(bob_channel.replace(channel).is_none());
             } else if let Some(state) = connection_trace(&event) {
-                bob_connected |= state == "Connected";
+                bob_connected |= state == ConnectionState::Connected;
                 bob_trace.push(state);
             }
         }
         if (alice_connected && bob_connected && bob_channel.is_some())
-            || clock.now() >= handshake_deadline
+            || world.now() >= handshake_deadline
         {
             break;
         }
-        pump(&driver, &queues, &clock, &network);
+        pump(&world, &network);
     }
     assert!(
         alice_connected && bob_connected,
@@ -829,55 +694,177 @@ fn connect_with_seed() -> (
         network.dropped.get(),
         "the DTLS loss fault was not exercised"
     );
-    let mut bob_channel = bob_channel.expect("remote data channel was not announced");
+    let bob_channel = bob_channel.expect("remote data channel was not announced");
     for _ in 0..10_000 {
-        if (alice_channel.state() == DataChannelState::Open
-            && bob_channel.state() == DataChannelState::Open)
-            || clock.now() >= handshake_deadline
+        if (a.channel_state(alice_channel).unwrap() == DataChannelState::Open
+            && b.channel_state(bob_channel).unwrap() == DataChannelState::Open)
+            || world.now() >= handshake_deadline
         {
             break;
         }
-        pump(&driver, &queues, &clock, &network);
+        pump(&world, &network);
     }
-    assert_eq!(alice_channel.state(), DataChannelState::Open);
-    assert_eq!(bob_channel.state(), DataChannelState::Open);
+    assert_eq!(
+        a.channel_state(alice_channel).unwrap(),
+        DataChannelState::Open
+    );
+    assert_eq!(
+        b.channel_state(bob_channel).unwrap(),
+        DataChannelState::Open
+    );
     assert!(
-        clock.now() <= handshake_deadline,
+        world.now() <= handshake_deadline,
         "DTLS/SCTP startup exceeded five virtual seconds"
     );
-    assert_eq!(
-        alice_channel.send(DataChannelMessage::binary([1, 2, 3, 0])),
-        DataChannelSendResult::Sent
+    let (received_by_alice, received_by_bob) = exchange(
+        &world,
+        &network,
+        (
+            &mut a,
+            alice_channel,
+            DataChannelMessage::binary([1, 2, 3, 0]),
+        ),
+        (&mut b, bob_channel, DataChannelMessage::text("from bob")),
     );
-    assert_eq!(
-        bob_channel.send(DataChannelMessage::text("from bob")),
-        DataChannelSendResult::Sent
+    check_stats(&world, &network, &mut a, alice);
+    let ufrag = |session: &Managed| {
+        session
+            .descriptions(alice)
+            .unwrap()
+            .current_local
+            .unwrap()
+            .sdp
+            .lines()
+            .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+            .unwrap()
+            .to_owned()
+    };
+    let old = ufrag(&a);
+    a.restart_ice(alice).unwrap();
+    negotiate(
+        &mut || pump(&world, &network),
+        |_| {},
+        &mut a,
+        alice,
+        &mut b,
+        bob,
     );
-    let mut received_by_alice = Vec::new();
-    let mut received_by_bob = Vec::new();
-    for _ in 0..10_000 {
-        pump(&driver, &queues, &clock, &network);
-        for event in std::iter::from_fn(|| alice_channel.try_next_event()) {
-            if let DataChannelEvent::Message(message) = event {
-                received_by_alice.push(message);
-            }
-        }
-        for event in std::iter::from_fn(|| bob_channel.try_next_event()) {
-            if let DataChannelEvent::Message(message) = event {
-                received_by_bob.push(message);
-            }
-        }
-        if !received_by_alice.is_empty() && !received_by_bob.is_empty() {
-            break;
-        }
-    }
-    assert_eq!(received_by_alice, [DataChannelMessage::text("from bob")]);
-    assert_eq!(received_by_bob, [DataChannelMessage::binary([1, 2, 3, 0])]);
+    assert_ne!(ufrag(&a), old);
+    exchange(
+        &world,
+        &network,
+        (
+            &mut a,
+            left,
+            DataChannelMessage::binary(b"alice-after-restart"),
+        ),
+        (
+            &mut b,
+            right,
+            DataChannelMessage::binary(b"bob-after-restart"),
+        ),
+    );
     #[cfg(target_os = "linux")]
     assert!(native_thread_ids().is_subset(&threads_before));
-    alice_channel.close().unwrap();
-    bob_channel.close().unwrap();
-    alice.close().unwrap();
-    bob.close().unwrap();
+    a.close_channel(alice_channel).unwrap();
+    b.close_channel(bob_channel).unwrap();
+    a.close_peer(alice).unwrap();
+    b.close_peer(bob).unwrap();
     (alice_trace, bob_trace, received_by_alice, received_by_bob)
+}
+
+#[test]
+fn simulated_stun_gathers_server_reflexive_candidates() {
+    if isolated::run_in_child("simulated_stun_gathers_server_reflexive_candidates") {
+        return;
+    }
+    let world = ControlledWorld::acquire(31, Duration::from_secs(1)).unwrap();
+    for (client_ip, server_ip, mapped_ip) in [
+        ("10.20.0.1", "10.20.0.3", "198.51.100.40"),
+        ("2001:db8::1", "2001:db8::3", "2001:db8:1::40"),
+    ] {
+        let network = world.create_network().unwrap();
+        let endpoint = network
+            .register_endpoint(client_ip.parse().unwrap())
+            .unwrap();
+        let server = network
+            .register_endpoint(server_ip.parse().unwrap())
+            .unwrap();
+        let server_socket = server.bind_udp(3478).unwrap();
+        let mapped_ip: IpAddr = mapped_ip.parse().unwrap();
+        let url = format!(
+            "stun:{}",
+            std::net::SocketAddr::new(server_ip.parse().unwrap(), 3478)
+        );
+        let mut session = managed(&world, &endpoint);
+        let peer = session
+            .create_peer(PeerConfiguration {
+                ice_servers: vec![IceServer {
+                    urls: vec![url],
+                    username: String::new(),
+                    password: String::new(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        start_gathering(&mut || pump(&world, &network), &mut session, peer);
+        let mut responded = false;
+        let mut gathered = false;
+        for _ in 0..10_000 {
+            assert!(!world.pump(1024).blocked);
+            while let Some(event) = session.try_peer_event(peer).unwrap() {
+                gathered |= matches!(
+                    event,
+                    SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
+                );
+            }
+            while let Some(packet) = network.next_packet() {
+                if packet.destination == server_socket.local_address() {
+                    network.deliver(packet.id).unwrap();
+                    while let Some(request) = server_socket.try_receive() {
+                        let body = &request.payload;
+                        assert!(body.len() >= 20 && body[0..2] == [0, 1]);
+                        assert_eq!(&body[4..8], &[0x21, 0x12, 0xa4, 0x42]);
+                        // RFC 5389 Binding Success with XOR-MAPPED-ADDRESS, using a
+                        // different public mapping to distinguish srflx from host.
+                        let (family, ip_octets): (u8, Vec<u8>) = match mapped_ip {
+                            IpAddr::V4(ip) => (1, ip.octets().to_vec()),
+                            IpAddr::V6(ip) => (2, ip.octets().to_vec()),
+                        };
+                        let attribute_size = ip_octets.len() + 4;
+                        let mut response = vec![0x01, 0x01, 0, (attribute_size + 4) as u8];
+                        response.extend_from_slice(&body[4..20]);
+                        response.extend_from_slice(&[0, 0x20, 0, attribute_size as u8, 0, family]);
+                        response.extend_from_slice(&(45678_u16 ^ 0x2112).to_be_bytes());
+                        let key = &body[4..20];
+                        response.extend(ip_octets.iter().zip(key).map(|(ip, mask)| ip ^ mask));
+                        server_socket.send_to(request.source, response).unwrap();
+                        responded = true;
+                    }
+                } else {
+                    network.deliver(packet.id).unwrap();
+                }
+            }
+            if responded && gathered {
+                break;
+            }
+            world.advance(Duration::from_millis(1)).unwrap();
+        }
+        assert!(responded, "no STUN Binding Request reached the fixture");
+        assert!(
+            gathered,
+            "ICE gathering did not complete after the Binding Success"
+        );
+        assert!(
+            session
+                .descriptions(peer)
+                .unwrap()
+                .pending_local
+                .unwrap()
+                .sdp
+                .contains(" typ srflx "),
+            "non-trickle SDP did not include the server-reflexive candidate"
+        );
+        session.close_peer(peer).unwrap();
+    }
 }

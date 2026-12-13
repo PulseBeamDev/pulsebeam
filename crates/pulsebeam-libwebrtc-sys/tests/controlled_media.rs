@@ -2696,34 +2696,33 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
         let endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 79, 0, 1).into())
             .unwrap();
-        let factory = world
-            .peer_factory_builder()
-            .unwrap()
-            .network_manager(endpoint.network_manager().unwrap())
-            .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
+        let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
+        let mut session = Session::with_runtime(runtime, SessionConfig::default())
             .build()
             .unwrap();
-        let mut peer = factory
-            .create_peer_connection(PeerConfiguration::default())
-            .unwrap();
+        let peer = session.create_peer(PeerConfiguration::default()).unwrap();
         let mut accepted = std::collections::HashSet::new();
         for _ in 0..63 {
             accepted.insert(
-                peer.set_remote_description(SessionDescription {
-                    kind: SessionDescriptionType::Offer,
-                    sdp: "invalid".into(),
-                })
-                .unwrap(),
+                session
+                    .set_remote_description(
+                        peer,
+                        SessionDescription {
+                            kind: SessionDescriptionType::Offer,
+                            sdp: "invalid".into(),
+                        },
+                    )
+                    .unwrap(),
             );
         }
-        accepted.insert(peer.create_offer().unwrap());
+        accepted.insert(session.create_offer(peer).unwrap());
         // Keep one real native SDP callback pending; queuing more behind it
         // is rejected rather than creating upstream shutdown callback hazards.
         assert_eq!(
-            peer.create_offer().unwrap_err().kind,
+            session.create_offer(peer).unwrap_err().kind,
             PeerErrorKind::ResourceExhausted
         );
-        let before = peer.event_observation();
+        let before = session.peer_event_observation(peer).unwrap();
         assert_eq!(before.admitted_operations, 64);
         assert!(
             before.pending_operations > 0,
@@ -2734,12 +2733,8 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        let source = factory.create_video_source().unwrap();
-        let track = factory
-            .create_video_track("controlled-sink", &source)
-            .unwrap();
-        let mut sink = track.attach_sink().unwrap();
-        sink.close().unwrap();
+        let source = session.create_raw_video_source().unwrap();
+        session.close_source(source).unwrap();
         #[cfg(target_os = "linux")]
         {
             let threads_after: std::collections::BTreeSet<_> = std::fs::read_dir("/proc/self/task")
@@ -2750,22 +2745,22 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
         }
         // Real callbacks were pending before these source operations. They
         // must not pump that work, advance time or create worker threads.
-        assert_eq!(peer.event_observation(), before);
+        assert_eq!(session.peer_event_observation(peer).unwrap(), before);
         assert_eq!(world.now(), Duration::from_secs(10));
         for _ in 0..128 {
             assert_eq!(
-                peer.create_offer().unwrap_err().kind,
+                session.create_offer(peer).unwrap_err().kind,
                 PeerErrorKind::ResourceExhausted
             );
         }
-        assert_eq!(peer.event_observation(), before);
+        assert_eq!(session.peer_event_observation(peer).unwrap(), before);
         assert_eq!(world.now(), Duration::from_secs(10));
-        peer.close().unwrap();
-        peer.close().unwrap();
+        session.close_peer(peer).unwrap();
+        session.close_peer(peer).unwrap();
         let mut closed = 0;
-        while let Some(event) = peer.try_next_event() {
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
             match event {
-                PeerConnectionEvent::OperationComplete(done) => {
+                SessionEvent::OperationComplete(done) => {
                     assert!(accepted.remove(&done.operation_id));
                     assert!(
                         done.result.is_err(),
@@ -2774,15 +2769,20 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
                     // Native close can invoke an engine Internal error before
                     // binding cancellation; keep that actual error, not Closed.
                 }
-                PeerConnectionEvent::Closed => closed += 1,
+                SessionEvent::Closed => closed += 1,
                 event => panic!("unexpected control after close: {event:?}"),
             }
         }
         assert!(accepted.is_empty());
         assert_eq!(closed, 1);
-        assert_eq!(peer.event_observation().admitted_operations, 0);
-        drop(peer);
-        drop(factory);
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .admitted_operations,
+            0
+        );
+        drop(session);
         // No later pump of now-inaccessible peer resources is needed for drop.
     }
     {

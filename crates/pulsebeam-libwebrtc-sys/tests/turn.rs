@@ -17,8 +17,7 @@ use std::{
 
 use pulsebeam_webrtc_sys::{
     ConnectionState, IceGatheringState, IceServer, IceTransportPolicy, OperationId,
-    PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    SessionDescription,
+    PeerConfiguration, Session, SessionDescription, SessionEvent, SessionPeerId,
 };
 
 struct TurnServer(Child);
@@ -262,27 +261,19 @@ fn fixture_hostname(ip: IpAddr, port: u16) -> String {
 }
 
 fn wait_for<T>(
-    peer: &PeerConnection,
+    session: &mut Session,
+    peer: SessionPeerId,
     label: &str,
-    events: &mut Vec<PeerConnectionEvent>,
-    check: impl FnMut(&PeerConnectionEvent) -> Option<T>,
-) -> T {
-    wait_for_timeout(peer, label, events, Duration::from_secs(15), check)
-}
-
-fn wait_for_timeout<T>(
-    peer: &PeerConnection,
-    label: &str,
-    events: &mut Vec<PeerConnectionEvent>,
+    events: &mut Vec<SessionEvent>,
     timeout: Duration,
-    mut check: impl FnMut(&PeerConnectionEvent) -> Option<T>,
+    mut check: impl FnMut(&SessionEvent) -> Option<T>,
 ) -> T {
     let deadline = Instant::now() + timeout;
     if let Some(found) = events.iter().find_map(&mut check) {
         return found;
     }
     while Instant::now() < deadline {
-        while let Some(event) = peer.try_next_event() {
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
             let found = check(&event);
             events.push(event);
             if let Some(found) = found {
@@ -294,36 +285,107 @@ fn wait_for_timeout<T>(
     panic!("timed out waiting for {label}: {events:#?}");
 }
 
+const SETUP: Duration = Duration::from_secs(15);
+
 fn succeeded(
-    peer: &PeerConnection,
+    session: &mut Session,
+    peer: SessionPeerId,
     id: OperationId,
-    events: &mut Vec<PeerConnectionEvent>,
+    events: &mut Vec<SessionEvent>,
 ) -> Option<SessionDescription> {
-    wait_for(peer, "operation completion", events, |event| match event {
-        PeerConnectionEvent::OperationComplete(result) if result.operation_id == id => {
-            Some(result.result.clone().expect("operation failed"))
-        }
-        _ => None,
-    })
+    wait_for(
+        session,
+        peer,
+        "operation completion",
+        events,
+        SETUP,
+        |event| match event {
+            SessionEvent::OperationComplete(result) if result.operation_id == id => {
+                Some(result.result.clone().expect("operation failed"))
+            }
+            _ => None,
+        },
+    )
 }
 
-fn gathered(peer: &PeerConnection, events: &mut Vec<PeerConnectionEvent>) -> SessionDescription {
-    wait_for(peer, "ICE gathering completion", events, |event| {
-        if matches!(
-            event,
-            PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-        ) {
-            Some(
-                peer.descriptions()
-                    .unwrap()
-                    .pending_local
-                    .or_else(|| peer.descriptions().unwrap().current_local)
-                    .expect("missing local description"),
+fn gather(
+    session: &mut Session,
+    peer: SessionPeerId,
+    id: OperationId,
+    events: &mut Vec<SessionEvent>,
+) -> SessionDescription {
+    let description = succeeded(session, peer, id, events).unwrap();
+    let local = session.set_local_description(peer, description).unwrap();
+    succeeded(session, peer, local, events);
+    wait_for(
+        session,
+        peer,
+        "ICE gathering completion",
+        events,
+        SETUP,
+        |event| {
+            matches!(
+                event,
+                SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
             )
-        } else {
-            None
-        }
-    })
+            .then_some(())
+        },
+    );
+    let descriptions = session.descriptions(peer).unwrap();
+    descriptions
+        .pending_local
+        .or(descriptions.current_local)
+        .expect("missing local description")
+}
+
+fn offer(
+    session: &mut Session,
+    peer: SessionPeerId,
+    events: &mut Vec<SessionEvent>,
+) -> SessionDescription {
+    let id = session.create_offer(peer).unwrap();
+    gather(session, peer, id, events)
+}
+
+fn connect(
+    session: &mut Session,
+    config: PeerConfiguration,
+    expected_relay: Option<IpAddr>,
+) -> [SessionPeerId; 2] {
+    let alice = session.create_peer(config.clone()).unwrap();
+    let bob = session.create_peer(config).unwrap();
+    let mut alice_events = Vec::new();
+    let mut bob_events = Vec::new();
+    let offer = offer(session, alice, &mut alice_events);
+    assert!(
+        offer.sdp.contains("typ relay"),
+        "{offer:?} {alice_events:#?}"
+    );
+    if let Some(ip) = expected_relay {
+        assert!(offer.sdp.contains(&ip.to_string()));
+    }
+    let remote = session.set_remote_description(bob, offer).unwrap();
+    succeeded(session, bob, remote, &mut bob_events);
+    let id = session.create_answer(bob).unwrap();
+    let answer = gather(session, bob, id, &mut bob_events);
+    assert!(answer.sdp.contains("typ relay"), "{answer:?}");
+    let remote = session.set_remote_description(alice, answer).unwrap();
+    succeeded(session, alice, remote, &mut alice_events);
+    wait_for(
+        session,
+        alice,
+        "relay connection",
+        &mut alice_events,
+        SETUP,
+        |event| {
+            matches!(
+                event,
+                SessionEvent::ConnectionStateChanged(ConnectionState::Connected)
+            )
+            .then_some(())
+        },
+    );
+    [alice, bob]
 }
 
 // Run explicitly on a Linux host with a routable global IPv6 interface.
@@ -339,7 +401,7 @@ fn relay_only_ipv6_udp_with_gathered_sdp() {
         .map(|hex| Ipv6Addr::from(u128::from_str_radix(hex, 16).unwrap()))
         .expect("a global IPv6 interface is required for production IPv6 qualification");
     let (_server, ip, port) = TurnServer::start_on(ip.into(), None);
-    let factory = PeerConnectionFactory::builder().build().unwrap();
+    let mut session = Session::new(Default::default()).unwrap();
     let config = PeerConfiguration {
         ice_servers: vec![IceServer {
             urls: vec![format!("turn:[{ip}]:{port}?transport=udp")],
@@ -349,66 +411,17 @@ fn relay_only_ipv6_udp_with_gathered_sdp() {
         ice_transport_policy: IceTransportPolicy::RelayOnly,
         ..PeerConfiguration::default()
     };
-    let mut alice = factory.create_peer_connection(config.clone()).unwrap();
-    let mut bob = factory.create_peer_connection(config).unwrap();
-    let mut alice_events = Vec::new();
-    let mut bob_events = Vec::new();
-    let offer = succeeded(&alice, alice.create_offer().unwrap(), &mut alice_events).unwrap();
-    succeeded(
-        &alice,
-        alice.set_local_description(offer).unwrap(),
-        &mut alice_events,
-    );
-    let gathered_offer = gathered(&alice, &mut alice_events);
-    assert!(
-        gathered_offer.sdp.contains("typ relay"),
-        "IPv6 relay gathering failed: {alice_events:#?}"
-    );
-    assert!(gathered_offer.sdp.contains(&ip.to_string()));
-    succeeded(
-        &bob,
-        bob.set_remote_description(gathered_offer).unwrap(),
-        &mut bob_events,
-    );
-    let answer = succeeded(&bob, bob.create_answer().unwrap(), &mut bob_events).unwrap();
-    succeeded(
-        &bob,
-        bob.set_local_description(answer).unwrap(),
-        &mut bob_events,
-    );
-    let gathered_answer = gathered(&bob, &mut bob_events);
-    assert!(
-        gathered_answer.sdp.contains("typ relay"),
-        "{}",
-        gathered_answer.sdp
-    );
-    succeeded(
-        &alice,
-        alice.set_remote_description(gathered_answer).unwrap(),
-        &mut alice_events,
-    );
-    wait_for(
-        &alice,
-        "IPv6 relay connection",
-        &mut alice_events,
-        |event| {
-            matches!(
-                event,
-                PeerConnectionEvent::ConnectionStateChanged(ConnectionState::Connected)
-            )
-            .then_some(())
-        },
-    );
-    alice.close().unwrap();
-    bob.close().unwrap();
+    for peer in connect(&mut session, config, Some(ip)) {
+        session.close_peer(peer).unwrap();
+    }
 }
 
 #[test]
 fn bad_turn_credentials_fail_without_relay_candidates() {
     let (_server, ip, port) = TurnServer::start();
-    let factory = PeerConnectionFactory::builder().build().unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let mut session = Session::new(Default::default()).unwrap();
+    let peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec![format!("turn:{ip}:{port}?transport=udp")],
                 username: "alice".into(),
@@ -419,19 +432,13 @@ fn bad_turn_credentials_fail_without_relay_candidates() {
         })
         .unwrap();
     let mut events = Vec::new();
-    let offer = succeeded(&peer, peer.create_offer().unwrap(), &mut events).unwrap();
-    succeeded(
-        &peer,
-        peer.set_local_description(offer).unwrap(),
-        &mut events,
-    );
-    let description = gathered(&peer, &mut events);
+    let description = offer(&mut session, peer, &mut events);
     assert!(!description.sdp.contains("typ relay"), "{description:?}");
     assert!(
-        events.iter().any(|event| matches!(event, PeerConnectionEvent::IceCandidateError { url, .. } if url.contains("turn:"))),
+        events.iter().any(|event| matches!(event, SessionEvent::IceCandidateError { url, .. } if url.contains("turn:"))),
         "TURN authentication failure must surface as an ICE candidate error: {events:#?}"
     );
-    peer.close().unwrap();
+    session.close_peer(peer).unwrap();
 }
 
 #[test]
@@ -443,7 +450,7 @@ fn turn_tls_requires_trusted_ca_and_matching_hostname() {
     let fixture = FixtureCertificate::new(&hostname);
     let (_server, ip, port) = TurnServer::start_with_tls(Some((&fixture.cert, &fixture.key)));
     assert_eq!(fixture_hostname(ip, port), hostname);
-    let factory = PeerConnectionFactory::builder().build().unwrap();
+    let mut session = Session::new(Default::default()).unwrap();
     let ice_server = IceServer {
         urls: vec![format!("turns:{hostname}:{port}?transport=tcp")],
         username: "alice".into(),
@@ -455,58 +462,9 @@ fn turn_tls_requires_trusted_ca_and_matching_hostname() {
         turn_tls_ca_pem: Some(fixture.ca_pem.clone()),
         ..PeerConfiguration::default()
     };
-    let mut alice = factory.create_peer_connection(config.clone()).unwrap();
-    let mut bob = factory.create_peer_connection(config).unwrap();
-    let mut alice_events = Vec::new();
-    let mut bob_events = Vec::new();
-    let offer = succeeded(&alice, alice.create_offer().unwrap(), &mut alice_events).unwrap();
-    succeeded(
-        &alice,
-        alice.set_local_description(offer).unwrap(),
-        &mut alice_events,
-    );
-    let gathered_offer = gathered(&alice, &mut alice_events);
-    assert!(
-        gathered_offer.sdp.contains("typ relay"),
-        "{}",
-        gathered_offer.sdp
-    );
-    succeeded(
-        &bob,
-        bob.set_remote_description(gathered_offer).unwrap(),
-        &mut bob_events,
-    );
-    let answer = succeeded(&bob, bob.create_answer().unwrap(), &mut bob_events).unwrap();
-    succeeded(
-        &bob,
-        bob.set_local_description(answer).unwrap(),
-        &mut bob_events,
-    );
-    let gathered_answer = gathered(&bob, &mut bob_events);
-    assert!(
-        gathered_answer.sdp.contains("typ relay"),
-        "{}",
-        gathered_answer.sdp
-    );
-    succeeded(
-        &alice,
-        alice.set_remote_description(gathered_answer).unwrap(),
-        &mut alice_events,
-    );
-    wait_for(
-        &alice,
-        "TURN/TLS relay connection",
-        &mut alice_events,
-        |event| {
-            matches!(
-                event,
-                PeerConnectionEvent::ConnectionStateChanged(ConnectionState::Connected)
-            )
-            .then_some(())
-        },
-    );
-    alice.close().unwrap();
-    bob.close().unwrap();
+    for peer in connect(&mut session, config, None) {
+        session.close_peer(peer).unwrap();
+    }
 
     for (url, ca) in [
         (format!("turns:{hostname}:{port}?transport=tcp"), None),
@@ -515,8 +473,8 @@ fn turn_tls_requires_trusted_ca_and_matching_hostname() {
             Some(fixture.ca_pem.clone()),
         ),
     ] {
-        let mut peer = factory
-            .create_peer_connection(PeerConfiguration {
+        let peer = session
+            .create_peer(PeerConfiguration {
                 ice_servers: vec![IceServer {
                     urls: vec![url],
                     ..ice_server.clone()
@@ -527,21 +485,15 @@ fn turn_tls_requires_trusted_ca_and_matching_hostname() {
             })
             .unwrap();
         let mut events = Vec::new();
-        let offer = succeeded(&peer, peer.create_offer().unwrap(), &mut events).unwrap();
-        succeeded(
-            &peer,
-            peer.set_local_description(offer).unwrap(),
-            &mut events,
-        );
-        let description = gathered(&peer, &mut events);
+        let description = offer(&mut session, peer, &mut events);
         assert!(!description.sdp.contains("typ relay"), "{description:?}");
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, PeerConnectionEvent::IceCandidateError { .. })),
+                .any(|event| matches!(event, SessionEvent::IceCandidateError { .. })),
             "TLS failure must surface: {events:#?}"
         );
-        peer.close().unwrap();
+        session.close_peer(peer).unwrap();
     }
 }
 
@@ -550,7 +502,7 @@ fn relay_only_udp_and_tcp_with_hostname_and_credentials() {
     let (mut server, ip, port) = TurnServer::start();
     let hostname = fixture_hostname(ip, port);
     for transport in ["udp", "tcp"] {
-        let factory = PeerConnectionFactory::builder().build().unwrap();
+        let mut session = Session::new(Default::default()).unwrap();
         let ice_server = IceServer {
             urls: vec![format!("turn:{hostname}:{port}?transport={transport}")],
             username: "alice".into(),
@@ -561,68 +513,22 @@ fn relay_only_udp_and_tcp_with_hostname_and_credentials() {
             ice_transport_policy: IceTransportPolicy::RelayOnly,
             ..PeerConfiguration::default()
         };
-        let mut alice = factory.create_peer_connection(config.clone()).unwrap();
-        let mut bob = factory.create_peer_connection(config).unwrap();
-        let mut alice_events = Vec::new();
-        let mut bob_events = Vec::new();
-        let offer = succeeded(&alice, alice.create_offer().unwrap(), &mut alice_events).unwrap();
-        succeeded(
-            &alice,
-            alice.set_local_description(offer).unwrap(),
-            &mut alice_events,
-        );
-        let gathered_offer = gathered(&alice, &mut alice_events);
-        assert!(
-            gathered_offer.sdp.contains("typ relay"),
-            "{transport}: {}",
-            gathered_offer.sdp
-        );
-        assert!(gathered_offer.sdp.contains(&ip.to_string()));
-        succeeded(
-            &bob,
-            bob.set_remote_description(gathered_offer).unwrap(),
-            &mut bob_events,
-        );
-        let answer = succeeded(&bob, bob.create_answer().unwrap(), &mut bob_events).unwrap();
-        succeeded(
-            &bob,
-            bob.set_local_description(answer).unwrap(),
-            &mut bob_events,
-        );
-        let gathered_answer = gathered(&bob, &mut bob_events);
-        assert!(
-            gathered_answer.sdp.contains("typ relay"),
-            "{transport}: {}",
-            gathered_answer.sdp
-        );
-        succeeded(
-            &alice,
-            alice.set_remote_description(gathered_answer).unwrap(),
-            &mut alice_events,
-        );
-        wait_for(&alice, "relay connection", &mut alice_events, |event| {
-            matches!(
-                event,
-                PeerConnectionEvent::ConnectionStateChanged(ConnectionState::Connected)
-            )
-            .then_some(())
-        });
+        let [alice, bob] = connect(&mut session, config, Some(ip));
         if transport == "tcp" {
             // The only candidate pair uses this relay. Once it disappears,
             // the native peer must expose the broken connection to Rust.
-            while let Some(event) = alice.try_next_event() {
-                alice_events.push(event);
-            }
+            while session.try_peer_event(alice).unwrap().is_some() {}
             server.stop();
-            wait_for_timeout(
-                &alice,
+            wait_for(
+                &mut session,
+                alice,
                 "connection loss after TURN shutdown",
                 &mut Vec::new(),
                 Duration::from_secs(45),
                 |event| {
                     matches!(
                         event,
-                        PeerConnectionEvent::ConnectionStateChanged(
+                        SessionEvent::ConnectionStateChanged(
                             ConnectionState::Disconnected | ConnectionState::Failed
                         )
                     )
@@ -630,7 +536,7 @@ fn relay_only_udp_and_tcp_with_hostname_and_credentials() {
                 },
             );
         }
-        alice.close().unwrap();
-        bob.close().unwrap();
+        session.close_peer(alice).unwrap();
+        session.close_peer(bob).unwrap();
     }
 }

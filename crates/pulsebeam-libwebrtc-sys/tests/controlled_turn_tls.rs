@@ -13,13 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_webrtc_sys::{
-    ControlledPeerDriver, ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent,
-    DataChannelMessage, DataChannelSendResult, DataChannelState, Environment, IceGatheringState,
-    IceServer, IceTransportPolicy, ManualClock, NetworkAddress, OperationId, OutboundKind,
-    PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    SessionDescription, TaskQueueFactory,
-};
+#[path = "support/managed_signaling.rs"]
+mod signaling;
+use pulsebeam_webrtc_sys::*;
+#[path = "support/isolated.rs"]
+mod isolated;
 use rustls::{
     ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -31,6 +29,11 @@ use tls_certificate::certificate;
 
 #[test]
 fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
+    if isolated::run_in_child(
+        "turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator",
+    ) {
+        return;
+    }
     let temp =
         std::env::temp_dir().join(format!("pulsebeam-controlled-tls-{}", std::process::id()));
     fs::create_dir_all(&temp).unwrap();
@@ -47,28 +50,16 @@ fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
     )
     .unwrap();
     let mut server = ServerConnection::new(Shared::new(config).into_arc()).unwrap();
-    let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&queues)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
-    let network = ControlledSimulatedNetwork::new(&clock, &driver).unwrap();
+    let world = ControlledWorld::acquire(117, Duration::from_secs(1)).unwrap();
+    let network = world.create_network().unwrap();
     let client_ip = Ipv4Addr::new(10, 71, 0, 1).into();
     let server_ip = Ipv4Addr::new(10, 71, 0, 2).into();
     let client = network.register_endpoint(client_ip).unwrap();
     let remote = network.register_endpoint(server_ip).unwrap();
     network.add_dns_record("relay.test", server_ip).unwrap();
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
-        .controlled_driver(&driver)
-        .network_manager(client.network_manager().unwrap())
-        .packet_socket_factory(client.packet_socket_factory().unwrap())
-        .build()
-        .unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let mut session = signaling::managed(&world, &client);
+    let peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec!["turns:relay.test:5349?transport=tcp".into()],
                 username: "client".into(),
@@ -78,31 +69,18 @@ fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
             ..PeerConfiguration::default()
         })
         .unwrap();
-    let operation = peer.create_offer().unwrap();
-    let mut offer = None;
-    for _ in 0..1_000 {
-        driver.run_ready();
-        queues.run_ready();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = event
-                && result.operation_id == operation
-            {
-                offer = Some(result.result.unwrap().unwrap());
-            }
-        }
-        if offer.is_some() {
-            break;
-        }
-        clock.advance(Duration::from_millis(1)).unwrap();
-    }
-    peer.set_local_description(offer.expect("offer not created"))
-        .unwrap();
+    signaling::start_gathering(
+        &mut || {
+            assert!(!world.pump(1024).blocked);
+        },
+        &mut session,
+        peer,
+    );
 
     let mut connected = false;
     let mut request = false;
     for _ in 0..10_000 {
-        driver.run_ready();
-        queues.run_ready();
+        assert!(!world.pump(1024).blocked);
         while let Some(packet) = network.next_packet() {
             match packet.kind {
                 OutboundKind::TcpConnect => {
@@ -140,20 +118,19 @@ fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
         if request {
             break;
         }
-        clock.advance(Duration::from_millis(1)).unwrap();
+        world.advance(Duration::from_millis(1)).unwrap();
     }
     assert!(connected, "no simulated TCP connection");
     assert!(
         request,
         "no decrypted TURN request after verified TLS handshake"
     );
-    peer.close().unwrap();
-    drop(peer);
-    drop(factory);
+    session.close_peer(peer).unwrap();
+    drop(session);
     drop(remote);
     drop(client);
     drop(network);
-    drop(driver);
+    drop(world);
     fs::remove_dir_all(temp).unwrap();
 }
 
@@ -168,6 +145,10 @@ impl Drop for TurnServer {
 
 #[test]
 fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
+    if isolated::run_in_child("caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate")
+    {
+        return;
+    }
     let temp = std::env::temp_dir().join(format!(
         "pulsebeam-controlled-coturn-{}",
         std::process::id()
@@ -220,29 +201,17 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
         pause_for_native_progress(Duration::from_millis(10));
     }
 
-    let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&queues)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
-    let network = ControlledSimulatedNetwork::new(&clock, &driver).unwrap();
+    let world = ControlledWorld::acquire(117, Duration::from_secs(1)).unwrap();
+    let network = world.create_network().unwrap();
     let client = network
         .register_endpoint(Ipv4Addr::new(10, 72, 0, 1).into())
         .unwrap();
     let remote_ip = Ipv4Addr::new(10, 72, 0, 2).into();
     let remote = network.register_endpoint(remote_ip).unwrap();
     network.add_dns_record("relay.test", remote_ip).unwrap();
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
-        .controlled_driver(&driver)
-        .network_manager(client.network_manager().unwrap())
-        .packet_socket_factory(client.packet_socket_factory().unwrap())
-        .build()
-        .unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration {
+    let mut session = signaling::managed(&world, &client);
+    let peer = session
+        .create_peer(PeerConfiguration {
             ice_servers: vec![IceServer {
                 urls: vec![format!("turns:relay.test:{port}?transport=tcp")],
                 username: "client".into(),
@@ -253,33 +222,20 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
             ..PeerConfiguration::default()
         })
         .unwrap();
-    let offer_operation = peer.create_offer().unwrap();
-    let mut offer = None;
-    for _ in 0..1000 {
-        driver.run_ready();
-        queues.run_ready();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = event
-                && result.operation_id == offer_operation
-            {
-                offer = Some(result.result.unwrap().unwrap());
-            }
-        }
-        if offer.is_some() {
-            break;
-        }
-        clock.advance(Duration::from_millis(1)).unwrap();
-    }
-    peer.set_local_description(offer.expect("offer not created"))
-        .unwrap();
+    signaling::start_gathering(
+        &mut || {
+            assert!(!world.pump(1024).blocked);
+        },
+        &mut session,
+        peer,
+    );
 
     let mut streams: BTreeMap<NetworkAddress, TcpStream> = BTreeMap::new();
     let mut relayed = false;
     for iteration in 0..10_000 {
-        driver.run_ready();
-        queues.run_ready();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::IceCandidate(candidate) = event {
+        assert!(!world.pump(1024).blocked);
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
+            if let SessionEvent::IceCandidate(candidate) = event {
                 relayed |= candidate.candidate.contains("typ relay");
             }
         }
@@ -326,27 +282,24 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
         if iteration % 25 == 0 {
             pause_for_native_callback();
         }
-        clock.advance(Duration::from_millis(1)).unwrap();
+        world.advance(Duration::from_millis(1)).unwrap();
     }
     assert!(
         relayed,
         "TURN/TLS did not authenticate and gather a relay candidate"
     );
-    peer.close().unwrap();
-    drop(peer);
-    drop(factory);
+    session.close_peer(peer).unwrap();
+    drop(session);
     drop(remote);
     drop(client);
     drop(network);
-    drop(driver);
+    drop(world);
     drop(server);
     fs::remove_dir_all(temp).unwrap();
 }
 
 struct TurnTlsPump<'a> {
-    clock: &'a ManualClock,
-    queues: &'a TaskQueueFactory,
-    driver: &'a ControlledPeerDriver,
+    world: &'a ControlledWorld,
     network: &'a ControlledSimulatedNetwork,
     streams: BTreeMap<NetworkAddress, TcpStream>,
     server_ip: Ipv4Addr,
@@ -356,8 +309,7 @@ struct TurnTlsPump<'a> {
 
 impl TurnTlsPump<'_> {
     fn tick(&mut self) {
-        self.driver.run_ready();
-        self.queues.run_ready();
+        assert!(!self.world.pump(1024).blocked);
         for _ in 0..10_000 {
             let Some(packet) = self.network.next_packet() else {
                 break;
@@ -408,65 +360,15 @@ impl TurnTlsPump<'_> {
         if self.ticks.is_multiple_of(25) {
             pause_for_native_callback();
         }
-        self.clock.advance(Duration::from_millis(1)).unwrap();
+        self.world.advance(Duration::from_millis(1)).unwrap();
     }
-}
-
-fn turn_complete(
-    peer: &PeerConnection,
-    operation: OperationId,
-    events: &mut Vec<PeerConnectionEvent>,
-    pump: &mut TurnTlsPump<'_>,
-) -> Option<SessionDescription> {
-    for _ in 0..10_000 {
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = &event
-                && result.operation_id == operation
-            {
-                return result.result.clone().unwrap();
-            }
-            events.push(event);
-        }
-        pump.tick();
-    }
-    panic!("TURN/TLS operation {} timed out", operation.get());
-}
-
-fn turn_gathered(
-    peer: &PeerConnection,
-    events: &mut Vec<PeerConnectionEvent>,
-    pump: &mut TurnTlsPump<'_>,
-) -> SessionDescription {
-    for _ in 0..20_000 {
-        events.extend(std::iter::from_fn(|| peer.try_next_event()));
-        if events.iter().any(|event| {
-            matches!(
-                event,
-                PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-            )
-        }) {
-            let descriptions = peer.descriptions().unwrap();
-            let sdp = descriptions
-                .pending_local
-                .or(descriptions.current_local)
-                .unwrap();
-            assert!(
-                sdp.sdp.contains("typ relay"),
-                "no relay candidate in gathered SDP"
-            );
-            assert!(
-                !sdp.sdp.contains("typ host"),
-                "host candidate bypassed relay-only policy"
-            );
-            return sdp;
-        }
-        pump.tick();
-    }
-    panic!("TURN/TLS relay-only ICE gathering timed out");
 }
 
 #[test]
 fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
+    if isolated::run_in_child("two_caller_pumped_peers_connect_over_relay_only_turn_tls") {
+        return;
+    }
     let temp = std::env::temp_dir().join(format!(
         "pulsebeam-controlled-coturn-pair-{}",
         std::process::id()
@@ -519,14 +421,8 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
         assert!(Instant::now() < startup, "coturn did not listen");
         pause_for_native_progress(Duration::from_millis(10));
     }
-    let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&queues)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
-    let network = ControlledSimulatedNetwork::new(&clock, &driver).unwrap();
+    let world = ControlledWorld::acquire(117, Duration::from_secs(1)).unwrap();
+    let network = world.create_network().unwrap();
     let server_ip = Ipv4Addr::new(10, 73, 0, 3);
     let _remote = network.register_endpoint(server_ip.into()).unwrap();
     network
@@ -538,17 +434,8 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
     let b = network
         .register_endpoint(Ipv4Addr::new(10, 73, 0, 2).into())
         .unwrap();
-    let factory = |endpoint: &pulsebeam_webrtc_sys::NetworkEndpoint| {
-        PeerConnectionFactory::builder()
-            .environment(environment.clone())
-            .controlled_driver(&driver)
-            .network_manager(endpoint.network_manager().unwrap())
-            .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-            .build()
-            .unwrap()
-    };
-    let factory_a = factory(&a);
-    let factory_b = factory(&b);
+    let mut left = signaling::managed(&world, &a);
+    let mut right = signaling::managed(&world, &b);
     let configuration = || PeerConfiguration {
         ice_servers: vec![IceServer {
             urls: vec![format!("turns:relay.test:{port}?transport=tcp")],
@@ -559,92 +446,65 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
         turn_tls_ca_pem: Some(ca_pem.clone()),
         ..PeerConfiguration::default()
     };
-    let mut alice = factory_a.create_peer_connection(configuration()).unwrap();
-    let mut bob = factory_b.create_peer_connection(configuration()).unwrap();
-    let alice_channel = alice
-        .create_data_channel("over-turn", DataChannelConfiguration::default())
+    let alice = left.create_peer(configuration()).unwrap();
+    let bob = right.create_peer(configuration()).unwrap();
+    let alice_channel = left
+        .create_channel(alice, "over-turn", DataChannelConfiguration::default())
         .unwrap();
     let mut pump = TurnTlsPump {
-        clock: &clock,
-        queues: &queues,
-        driver: &driver,
+        world: &world,
         network: &network,
         streams: BTreeMap::new(),
         server_ip,
         server_port: port,
         ticks: 0,
     };
-    let mut a_events = Vec::new();
-    let mut b_events = Vec::new();
-    let offer = turn_complete(
-        &alice,
-        alice.create_offer().unwrap(),
-        &mut a_events,
-        &mut pump,
-    )
-    .unwrap();
-    turn_complete(
-        &alice,
-        alice.set_local_description(offer).unwrap(),
-        &mut a_events,
-        &mut pump,
+    let (mut a_events, mut b_events) = signaling::negotiate(
+        &mut || pump.tick(),
+        |sdp| {
+            assert!(
+                sdp.contains("typ relay"),
+                "no relay candidate in gathered SDP"
+            );
+            assert!(
+                !sdp.contains("typ host"),
+                "host candidate bypassed relay-only policy"
+            );
+        },
+        &mut left,
+        alice,
+        &mut right,
+        bob,
     );
-    let offer = turn_gathered(&alice, &mut a_events, &mut pump);
-    turn_complete(
-        &bob,
-        bob.set_remote_description(offer).unwrap(),
-        &mut b_events,
-        &mut pump,
-    );
-    let answer =
-        turn_complete(&bob, bob.create_answer().unwrap(), &mut b_events, &mut pump).unwrap();
-    turn_complete(
-        &bob,
-        bob.set_local_description(answer).unwrap(),
-        &mut b_events,
-        &mut pump,
-    );
-    let answer = turn_gathered(&bob, &mut b_events, &mut pump);
-    turn_complete(
-        &alice,
-        alice.set_remote_description(answer).unwrap(),
-        &mut a_events,
-        &mut pump,
-    );
-
-    let mut connected_a = a_events.iter().any(|event| {
-        matches!(event,
-        PeerConnectionEvent::ConnectionStateChanged(state) if format!("{state:?}") == "Connected")
-    });
-    let mut connected_b = b_events.iter().any(|event| {
-        matches!(event,
-        PeerConnectionEvent::ConnectionStateChanged(state) if format!("{state:?}") == "Connected")
-    });
+    let connected = |events: &[SessionEvent]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::ConnectionStateChanged(ConnectionState::Connected)
+            )
+        })
+    };
     for _ in 0..30_000 {
-        a_events.extend(std::iter::from_fn(|| alice.try_next_event()));
-        b_events.extend(std::iter::from_fn(|| bob.try_next_event()));
-        connected_a |= a_events.iter().any(|event| matches!(event,
-            PeerConnectionEvent::ConnectionStateChanged(state) if format!("{state:?}") == "Connected"));
-        connected_b |= b_events.iter().any(|event| matches!(event,
-            PeerConnectionEvent::ConnectionStateChanged(state) if format!("{state:?}") == "Connected"));
-        if connected_a && connected_b {
+        a_events.extend(std::iter::from_fn(|| left.try_peer_event(alice).unwrap()));
+        b_events.extend(std::iter::from_fn(|| right.try_peer_event(bob).unwrap()));
+        if connected(&a_events) && connected(&b_events) {
             break;
         }
         pump.tick();
     }
     assert!(
-        connected_a && connected_b,
+        connected(&a_events) && connected(&b_events),
         "relay-only TURN/TLS peers did not connect: alice={a_events:?}, bob={b_events:?}"
     );
     let mut bob_channel = None;
     for _ in 0..10_000 {
-        b_events.extend(std::iter::from_fn(|| bob.try_next_event()));
+        b_events.extend(std::iter::from_fn(|| right.try_peer_event(bob).unwrap()));
         if let Some(index) = b_events
             .iter()
-            .position(|event| matches!(event, PeerConnectionEvent::DataChannel(_)))
+            .position(|event| matches!(event, SessionEvent::DataChannel { .. }))
         {
             bob_channel = Some(match b_events.remove(index) {
-                PeerConnectionEvent::DataChannel(channel) => channel,
+                SessionEvent::DataChannel { channel, .. } => channel,
                 _ => unreachable!(),
             });
             break;
@@ -653,23 +513,30 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
     }
     let bob_channel = bob_channel.expect("remote data channel was not announced over relay");
     for _ in 0..10_000 {
-        if alice_channel.state() == DataChannelState::Open
-            && bob_channel.state() == DataChannelState::Open
+        if left.channel_state(alice_channel).unwrap() == DataChannelState::Open
+            && right.channel_state(bob_channel).unwrap() == DataChannelState::Open
         {
             break;
         }
         pump.tick();
     }
-    assert_eq!(alice_channel.state(), DataChannelState::Open);
-    assert_eq!(bob_channel.state(), DataChannelState::Open);
     assert_eq!(
-        alice_channel.send(DataChannelMessage::binary([7, 0, 9])),
+        left.channel_state(alice_channel).unwrap(),
+        DataChannelState::Open
+    );
+    assert_eq!(
+        right.channel_state(bob_channel).unwrap(),
+        DataChannelState::Open
+    );
+    assert_eq!(
+        left.send(alice_channel, DataChannelMessage::binary([7, 0, 9]))
+            .unwrap(),
         DataChannelSendResult::Sent
     );
     let mut received = false;
     for _ in 0..10_000 {
         pump.tick();
-        while let Some(event) = bob_channel.try_next_event() {
+        while let Some(event) = right.try_channel_event(bob_channel).unwrap() {
             if let DataChannelEvent::Message(message) = event {
                 assert_eq!(message.bytes, [7, 0, 9]);
                 received = true;
@@ -680,8 +547,8 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
         }
     }
     assert!(received, "data did not traverse both TURN/TLS allocations");
-    alice.close().unwrap();
-    bob.close().unwrap();
+    left.close_peer(alice).unwrap();
+    right.close_peer(bob).unwrap();
     drop(pump);
     drop(server);
     fs::remove_dir_all(temp).unwrap();
