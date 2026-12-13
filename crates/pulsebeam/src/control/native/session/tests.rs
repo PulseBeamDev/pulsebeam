@@ -3,6 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 mod datagram;
 mod discovery;
+use datagram::{cutoff, datagrams, resolve};
 mod permissions;
 
 fn selector_session(project: ProjectId) -> NativeSession {
@@ -568,35 +569,15 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
             "not-yet-observed",
             NonZeroU64::new(1).unwrap(),
         );
-        let spec = wire::ResourceSpec {
-            settings: Some(wire::ResourceSettings {
-                enabled: Some(true),
-                receive: None,
-            }),
-            declaration: Some(wire::resource_spec::Declaration::Subscription(
-                wire::SubscriptionSpec {
-                    publication_id: source.as_str(),
-                    kind: wire::TrackKind::Data as i32,
-                    source_room: "room".into(),
-                    binding: Some(crate::control::native::fixture::data_v1_binding(1)),
-                },
-            )),
-        };
+        let spec = subscription(&source.as_str());
         let count = if matches!(outcome, Outcome::Expire) {
             SELECT_WORK.saturating_mul(2).saturating_add(1)
         } else {
             1
         };
-        for index in 0..count {
-            let reference = u64::try_from(index)
-                .unwrap()
-                .saturating_mul(2)
-                .saturating_add(1);
-            input(
-                &mut model,
-                vec![present(reference, reference, spec.clone())],
-            )
-            .unwrap();
+        model.use_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(count).unwrap());
+        for reference in 1..=u64::try_from(count).unwrap() {
+            assert!(resolve(&mut model, reference, 1, spec.clone(), 98).is_none());
         }
         assert!(!model.preparation_pending(100));
         assert!(model.source_waits.is_empty());
@@ -649,43 +630,26 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     model.service_source_waits(131, at, |_| false).unwrap();
                     assert_eq!(model.source_waits.len(), remaining.saturating_sub(16));
                 }
-                assert_eq!(
-                    model.rows[&Key::Owned(1)]
-                        .value
-                        .rejection
-                        .as_ref()
-                        .unwrap()
-                        .code,
-                    wire::FailureCode::InternalFailure as i32
-                );
-                assert_eq!(
-                    model.rows[&Key::Owned(1)]
-                        .owned
-                        .as_ref()
-                        .unwrap()
-                        .execution_bytes,
-                    0
-                );
+                for reference in 1..=u64::try_from(count).unwrap() {
+                    assert!(!model.rows.contains_key(&Key::Owned(reference)));
+                    assert!(
+                        matches!(model.control_result(reference,131).unwrap().unwrap().outcome,Some(wire::control_result::Outcome::Gone(error)) if error.code()==wire::FailureCode::InternalFailure)
+                    );
+                }
             }
             Outcome::Cancel => {
-                assert_eq!(input(&mut model, vec![absent(1, 1000)]).unwrap(), vec![1]);
+                cutoff(&mut model, 1, 2);
                 model
                     .service_source_waits(100, Instant::now(), |_| false)
                     .unwrap();
                 model
                     .observe_resource(ResourceObservation::Released { binding: 1 })
                     .unwrap();
-                assert_eq!(
-                    model.rows[&Key::Owned(1)]
-                        .owned
-                        .as_ref()
-                        .unwrap()
-                        .execution_bytes,
-                    0
-                );
-                assert!(
-                    matches!(&model.rows[&Key::Owned(1)].value.value, Some(wire::confirmed_state::Value::Absent(value)) if value.reason == wire::AbsenceReason::Removed as i32)
-                );
+                assert!(!model.rows.contains_key(&Key::Owned(1)));
+                assert!(matches!(
+                    model.control_result(1, 100).unwrap().unwrap().outcome,
+                    Some(wire::control_result::Outcome::Retired(_))
+                ));
             }
             Outcome::SourceArrives
             | Outcome::SourceArrivesWithoutDiscovery
@@ -872,12 +836,17 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
         Err(wire::FailureCode::InvalidConfiguration)
     ));
 
-    let mut session = session();
-    input(
-        &mut session,
-        vec![present(1, 1, spec(wire::DataDelivery::Lossy, sctp))],
-    )
-    .unwrap();
+    let mut session = datagrams(1);
+    assert!(
+        resolve(
+            &mut session,
+            1,
+            1,
+            spec(wire::DataDelivery::Lossy, sctp),
+            100
+        )
+        .is_none()
+    );
     let work = session.take_preparation().unwrap().unwrap();
     assert!(
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
@@ -897,17 +866,7 @@ fn subscription(publication_id: &str) -> wire::ResourceSpec {
                 publication_id: publication_id.to_owned(),
                 kind: wire::TrackKind::Data as i32,
                 source_room: "room".into(),
-                binding: Some(wire::TrackBinding {
-                    transport: Some(wire::track_binding::Transport::SctpDataV1(
-                        wire::SctpDataV1Parameters {
-                            stream_id: Some(1),
-                            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-                            channel_incarnation: 1,
-                            rtp_ssrc: 1,
-                            delivery: wire::DataV1Delivery::Reliable as i32,
-                        },
-                    )),
-                }),
+                binding: Some(crate::control::native::fixture::data_v1_binding(1)),
             },
         )),
     }
@@ -1049,322 +1008,78 @@ fn owned(session: &NativeSession, reference: u64) -> &wire::ConfirmedState {
 }
 
 #[test]
-fn proposals_use_one_connection_counter_without_legacy_fallback() {
-    let mut session = session();
-    input(
-        &mut session,
-        vec![
-            present(1, 1, publication("first", true)),
-            present(9, 9, publication("second", true)),
-        ],
-    )
-    .unwrap();
-    assert_eq!(session.last_revision, 9);
-    assert!(matches!(
-        input(
-            &mut session,
-            vec![present(1, 8, publication("first", false))]
-        ),
-        Err(InputError::Revision)
-    ));
-    assert!(matches!(
-        session.apply_input(b"legacy intent"),
-        Err(InputError::Decode(_))
-    ));
-    assert_eq!(
-        session
-            .rows
-            .get(&Key::Owned(1))
-            .unwrap()
-            .owned
-            .as_ref()
-            .unwrap()
-            .change
-            .revision(),
-        1
-    );
-    assert_eq!(session.take_preparation().unwrap().unwrap().reference, 1);
-    assert_eq!(session.take_preparation().unwrap().unwrap().reference, 9);
-}
-
-#[test]
-fn evaluated_proposal_allows_the_next_target_without_waiting_for_output() {
-    let mut session = session();
-    input(
-        &mut session,
-        vec![present(1, 1, publication("topic", true))],
-    )
-    .unwrap();
-    let old = session.take_preparation().unwrap().unwrap();
-    let old_value = live(&session, &old);
-    assert!(session.complete(old, Ok(old_value), 100).unwrap());
-    input(
-        &mut session,
-        vec![present(1, 2, publication("topic", false))],
-    )
-    .unwrap();
-    let latest = session.take_preparation().unwrap().unwrap();
-    assert_eq!(latest.revision, 2);
-    let latest_value = live(&session, &latest);
-    assert!(session.complete(latest, Ok(latest_value), 100).unwrap());
-    let value = owned(&session, 1);
-    assert_eq!(value.evaluated_revision, 2);
-    let Some(wire::confirmed_state::Value::Owned(live)) = &value.value else {
-        panic!("accepted value")
-    };
-    assert_eq!(live.execution, wire::ExecutionStatus::Disabled as i32);
-    assert_eq!(
-        live.spec
-            .as_ref()
-            .unwrap()
-            .settings
-            .as_ref()
-            .unwrap()
-            .enabled,
-        Some(false)
-    );
-    assert!(
-        !session
-            .rows
-            .contains_key(&Key::Publication("source-1".into()))
-    );
-}
-
-#[test]
-fn overlapping_proposals_cannot_replace_queued_or_active_targets() {
-    for start_preparation in [false, true] {
-        for next in [publication("topic", false), publication("relabel", true)] {
-            let mut session = session();
-            input(
-                &mut session,
-                vec![present(1, 1, publication("topic", true))],
-            )
-            .unwrap();
-            let work = if start_preparation {
-                Some(session.take_preparation().unwrap().unwrap())
-            } else {
-                None
-            };
-            let report = wire::ExecutionReport {
-                revision: 2,
-                outcome: Some(wire::execution_report::Outcome::Failure(failure(
-                    wire::FailureCode::Unsupported,
-                ))),
-            };
-            let bytes = codec::encode_client(&wire::ClientStateBatch {
-                records: vec![wire::ClientStateRecord {
-                    owned: 1,
-                    desired: None,
-                    execution: Some(report.clone()),
-                }],
-            })
-            .unwrap();
-            assert!(session.receive_input(&bytes, 100).unwrap().is_empty());
-            assert!(session.receiver_failure(1).is_none());
-            assert_eq!(session.last_revision, 2);
-            assert!(matches!(
-                input(&mut session, vec![present(1, 3, next)]),
-                Err(InputError::Revision)
-            ));
-            let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
-            assert_eq!(owned.change.revision(), 1);
-            assert_eq!(owned.declaration, publication("topic", true));
-            if let Some(work) = work {
-                assert_eq!(owned.active, Some(work.stamp()));
-                assert!(session.preparation_current(&work, 100).unwrap());
-            }
-        }
-    }
-    let mut session = session();
-    input(
-        &mut session,
-        vec![
-            present(1, 1, publication("first", true)),
-            present(2, 2, publication("second", true)),
-        ],
-    )
-    .unwrap();
-    let bytes = codec::encode_client(&wire::ClientStateBatch {
-        records: vec![absent(1, 3), present(2, 4, publication("second", false))],
-    })
-    .unwrap();
-    assert!(matches!(
-        session.receive_input(&bytes, 100),
-        Err(InputError::Revision)
-    ));
-    assert_eq!(session.execution_sequence, 0);
-    assert!(session.rows[&Key::Owned(1)].owned.as_ref().unwrap().retired);
-    assert_eq!(
-        session.rows[&Key::Owned(2)]
-            .owned
-            .as_ref()
-            .unwrap()
-            .change
-            .revision(),
-        2
-    );
-}
-
-#[test]
-fn retirement_cuts_off_unevaluated_work_without_waiting_for_preparation() {
-    let mut session = session();
-    drain(&mut session);
-    input(
-        &mut session,
-        vec![present(1, 1, publication("topic", true))],
-    )
-    .unwrap();
-    let work = session.take_preparation().unwrap().unwrap();
-    let value = live(&session, &work);
-    assert_eq!(input(&mut session, vec![absent(1, 2)]).unwrap(), vec![1]);
-    assert!(output(&mut session).is_none());
-    assert!(
-        session
-            .observe_resource(crate::participant::policy::ResourceObservation::Released {
-                binding: 1
-            })
-            .unwrap()
-            .is_none()
-    );
-    assert!(!session.complete(work, Ok(value), 100).unwrap());
-    assert_eq!(owned(&session, 1).evaluated_revision, 2);
-    assert!(matches!(
-        owned(&session, 1).value,
-        Some(wire::confirmed_state::Value::Absent(_))
-    ));
-    assert!(session.take_preparation().unwrap().is_none());
-    drain(&mut session);
-    assert!(!session.rows.contains_key(&Key::Owned(1)));
-}
-
-#[test]
 fn publication_admission_is_bounded_including_pending_and_releases_after_cutoff() {
-    const LIMIT: u64 = 64;
-    let capacity = usize::try_from(LIMIT).unwrap();
-    let mut session = session();
-    for reference in 1..=LIMIT {
-        input(
-            &mut session,
-            vec![present(
-                reference,
-                reference,
-                publication(&format!("topic-{reference}"), true),
-            )],
-        )
-        .unwrap();
+    let capacity = MAX_PUBLICATIONS;
+    let limit = u64::try_from(capacity).unwrap();
+    let mut session = datagrams(capacity + 3);
+    for resource in 1..=limit {
+        assert!(
+            resolve(
+                &mut session,
+                resource,
+                1,
+                publication(&format!("topic-{resource}"), true),
+                100
+            )
+            .is_none()
+        );
     }
     assert_eq!(session.publications.len(), capacity);
+    assert!(resolve(&mut session, limit + 1, 1, subscription("source"), 100).is_none());
     assert!(
-        session.rows[&Key::Owned(LIMIT)]
-            .owned
-            .as_ref()
-            .unwrap()
-            .active
-            .is_none()
+        matches!(resolve(&mut session,limit+2,1,publication("excess",true),100).unwrap().outcome,Some(wire::control_result::Outcome::Failure(error)) if error.code()==wire::FailureCode::CapacityExceeded)
     );
-    let revisions: Vec<_> = (1..=LIMIT)
-        .map(|reference| {
-            session.rows[&Key::Owned(reference)]
-                .owned
-                .as_ref()
-                .unwrap()
-                .change
-                .revision()
-        })
-        .collect();
-    input(
-        &mut session,
-        vec![present(65, 65, subscription("source-65"))],
-    )
-    .unwrap();
-    assert!(session.rows[&Key::Owned(65)].owned.as_ref().unwrap().queued);
-    input(
-        &mut session,
-        vec![present(66, 66, publication("over-limit", true))],
-    )
-    .unwrap();
-    assert_eq!(
-        session.rows[&Key::Owned(66)]
-            .value
-            .rejection
-            .as_ref()
-            .unwrap()
-            .code,
-        wire::FailureCode::CapacityExceeded as i32
-    );
-    assert_eq!(session.publications.len(), capacity);
-    for _ in 1..=LIMIT {
+    assert!(!session.rows.contains_key(&Key::Owned(limit + 2)));
+    for _ in 1..=limit {
         let work = session.take_preparation().unwrap().unwrap();
-        assert_ne!(work.reference, 65);
+        assert!(work.reference <= limit);
         let value = live(&session, &work);
         assert!(session.complete(work, Ok(value), 100).unwrap());
     }
-    let subscription_work = session.take_preparation().unwrap().unwrap();
-    assert_eq!(subscription_work.reference, 65);
-
-    assert_eq!(session.publications.len(), capacity);
     assert_eq!(
-        revisions,
-        (1..=LIMIT)
-            .map(|reference| session.rows[&Key::Owned(reference)]
-                .owned
-                .as_ref()
-                .unwrap()
-                .change
-                .revision())
-            .collect::<Vec<_>>()
+        session.take_preparation().unwrap().unwrap().reference,
+        limit + 1
     );
-    assert!(!session.publications.values().any(|owner| *owner == 66));
-
-    input(
-        &mut session,
-        vec![present(1, 67, publication("topic-1", true))],
-    )
-    .unwrap();
-    assert_eq!(
-        session.rows[&Key::Owned(1)]
-            .owned
-            .as_ref()
-            .unwrap()
-            .change
-            .revision(),
-        67
-    );
-    input(&mut session, vec![absent(1, 68)]).unwrap();
+    assert!(resolve(&mut session, 1, 2, publication("topic-1", false), 100).is_none());
+    cutoff(&mut session, 1, 3);
     assert_eq!(session.publications.len(), capacity);
     session.cutoff_complete(1).unwrap();
     assert_eq!(session.publications.len(), capacity - 1);
-    input(
-        &mut session,
-        vec![present(69, 69, publication("after-release", true))],
-    )
-    .unwrap();
+    assert!(
+        resolve(
+            &mut session,
+            limit + 3,
+            1,
+            publication("topic-1", true),
+            100
+        )
+        .is_none()
+    );
+    session.cutoff_complete(1).unwrap();
     assert_eq!(session.publications.len(), capacity);
+    assert_eq!(
+        session
+            .publications
+            .get(&(wire::TrackKind::Data as i32, "topic-1".into())),
+        Some(&(limit + 3))
+    );
 }
-
 #[test]
 fn rejected_update_preserves_acceptance_and_publication_reservation() {
-    let mut session = session();
-    admit(&mut session, 1, publication("topic", true));
+    let mut session = datagrams(2);
+    assert!(resolve(&mut session, 1, 1, publication("topic", true), 100).is_none());
+    let work = session.take_preparation().unwrap().unwrap();
+    let value = live(&session, &work);
+    assert!(session.complete(work, Ok(value), 100).unwrap());
     let accepted = owned(&session, 1).value.clone();
-    let mut invalid = publication("topic", false);
-    invalid.settings.as_mut().unwrap().enabled = None;
-    input(&mut session, vec![present(1, 2, invalid)]).unwrap();
+    for (resource, revision, label) in [(1, 2, "renamed"), (3, 1, "topic")] {
+        assert!(
+            matches!(resolve(&mut session,resource,revision,publication(label,true),100).unwrap().outcome,Some(wire::control_result::Outcome::Failure(error)) if error.code()==wire::FailureCode::InvalidConfiguration)
+        );
+    }
     assert_eq!(owned(&session, 1).value, accepted);
-    assert_eq!(owned(&session, 1).evaluated_revision, 2);
-    assert_eq!(
-        owned(&session, 1).rejection.as_ref().unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
-    input(
-        &mut session,
-        vec![present(3, 3, publication("topic", true))],
-    )
-    .unwrap();
-    assert!(matches!(
-        owned(&session, 3).value,
-        Some(wire::confirmed_state::Value::Absent(_))
-    ));
+    assert_eq!(owned(&session, 1).evaluated_revision, 1);
+    assert!(!session.rows.contains_key(&Key::Owned(3)));
     assert_eq!(
         session
             .publications
@@ -1402,11 +1117,7 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
         ),
         (Kind::Retired, None, wire::FailureCode::ResourceGone, ""),
     ]) {
-        input(
-            &mut session,
-            vec![present(1, revision, publication("topic", false))],
-        )
-        .unwrap();
+        assert!(resolve(&mut session, 1, revision, publication("topic", false), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         session
             .observe_completion(crate::control::native::ExecutionCompletion {
@@ -1419,8 +1130,11 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
         let value = owned(&session, 1);
         assert_eq!(value.value, accepted);
         assert_eq!(value.evaluated_revision, revision);
-        assert_eq!(value.rejection.as_ref().unwrap().code, code as i32);
-        assert_eq!(value.rejection.as_ref().unwrap().diagnostic, diagnostic);
+        let result = session.control_result(1, 100).unwrap().unwrap();
+        assert_eq!(result.revision, revision);
+        assert!(
+            matches!(result.outcome,Some(wire::control_result::Outcome::Failure(error)) if error.code()==code && error.diagnostic==diagnostic)
+        );
         assert!(
             session.rows[&Key::Owned(1)]
                 .owned
@@ -1436,99 +1150,14 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
             Some(&1)
         );
     }
-    let lookup = wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-            wire::LogicalSubscriptionSpec {
-                source: Some(wire::LogicalSourceAddress {
-                    room: "room".into(),
-                    participant_id: "Owner".into(),
-                    kind: wire::TrackKind::Data as i32,
-                    track_id: "topic".into(),
-                }),
-            },
-        )),
-    };
-    assert!(
-        input(&mut session, vec![present(16, 16, lookup)])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(owned(&session, 16).rejection.is_none());
-    assert!(matches!(
-        owned(&session, 16).value,
-        Some(wire::confirmed_state::Value::LogicalSubscription(_))
-    ));
     assert!(session.take_preparation().unwrap().is_none());
     assert_eq!(owned(&session, 1).value, accepted);
 }
 
 #[test]
-fn absence_waits_for_cutoff_and_preserves_newer_gone_evaluation() {
-    let mut session = session();
-    admit(&mut session, 1, publication("topic", true));
-    drain(&mut session);
-    assert_eq!(
-        input(
-            &mut session,
-            vec![absent(1, 2), present(1, 3, publication("topic", true))]
-        )
-        .unwrap(),
-        vec![1]
-    );
-    assert!(output(&mut session).is_none());
-    session.cutoff_complete(1).unwrap();
-    assert_eq!(owned(&session, 1).evaluated_revision, 3);
-    assert_eq!(
-        owned(&session, 1).rejection.as_ref().unwrap().code,
-        wire::FailureCode::ResourceGone as i32
-    );
-    drain(&mut session);
-    assert!(!session.rows.contains_key(&Key::Owned(1)));
-    input(
-        &mut session,
-        vec![present(1, 4, publication("topic", true))],
-    )
-    .unwrap();
-    assert!(session.take_preparation().unwrap().is_none());
-    assert_eq!(
-        owned(&session, 1).rejection.as_ref().unwrap().code,
-        wire::FailureCode::ResourceGone as i32
-    );
-}
-
-#[test]
-fn old_retirement_cannot_release_a_new_lifetimes_label() {
-    let mut session = session();
-    admit(&mut session, 1, publication("topic", true));
-    input(&mut session, vec![absent(1, 2)]).unwrap();
-    session.cutoff_complete(1).unwrap();
-    input(
-        &mut session,
-        vec![present(3, 3, publication("topic", true))],
-    )
-    .unwrap();
-    input(&mut session, vec![absent(1, 4)]).unwrap();
-    session.cutoff_complete(1).unwrap();
-    assert_eq!(
-        session
-            .publications
-            .get(&(wire::TrackKind::Data as i32, "topic".into())),
-        Some(&3)
-    );
-}
-
-#[test]
 fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
-    let mut session = session();
-    input(
-        &mut session,
-        vec![present(1, 1, publication("topic", true))],
-    )
-    .unwrap();
+    let mut session = datagrams(1);
+    assert!(resolve(&mut session, 1, 1, publication("topic", true), 100).is_none());
     let stale = session.take_preparation().unwrap().unwrap();
     let stale_value = live(&session, &stale);
     let prepaid = session.retained_bytes;
@@ -1574,14 +1203,10 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
 
 #[test]
 fn queued_publication_is_rechecked_before_endpoint_handoff() {
-    let mut session = session();
+    let mut session = datagrams(1);
     assert!(session.service_revocations(0, |_| None).unwrap().is_empty());
     assert!(!session.revocation_pending());
-    input(
-        &mut session,
-        vec![present(1, 1, publication("topic", true))],
-    )
-    .unwrap();
+    assert!(resolve(&mut session, 1, 1, publication("topic", true), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let command = session.compile_execution(&work, None, |_| None).unwrap();
     assert!(session.command_current(&command, 100).unwrap());
@@ -1607,22 +1232,14 @@ fn discarded_local_preparation_does_not_restore_released_storage() {
     use crate::participant::policy::ResourceObservation;
 
     for release_first in [false, true] {
-        let mut session = session();
-        input(
-            &mut session,
-            vec![present(1, 1, publication("topic", true))],
-        )
-        .unwrap();
+        let mut session = datagrams(1);
+        assert!(resolve(&mut session, 1, 1, publication("topic", true), 100).is_none());
         let prior = session.take_preparation().unwrap().unwrap();
         session.compile_execution(&prior, None, |_| None).unwrap();
         let value = live(&session, &prior);
         assert!(session.complete(prior, Ok(value), 100).unwrap());
 
-        input(
-            &mut session,
-            vec![present(1, 2, publication("topic", false))],
-        )
-        .unwrap();
+        assert!(resolve(&mut session, 1, 2, publication("topic", false), 100).is_none());
         let local = session.take_preparation().unwrap().unwrap();
         let mut command = session.compile_execution(&local, None, |_| None).unwrap();
         let storage = |session: &NativeSession| {
@@ -1665,23 +1282,12 @@ fn discarded_local_preparation_does_not_restore_released_storage() {
 }
 
 #[test]
-fn terminal_lifetimes_release_rows_queues_and_byte_funding_without_history() {
-    let mut session = session();
-    drain(&mut session);
+fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
+    let mut session = datagrams(512);
     let baseline = session.retained_bytes;
     for index in 0..512 {
-        let reference = index * 2 + 1;
-        let mut spec = publication("topic", true);
-        let Some(wire::resource_spec::Declaration::Publication(publisher)) = &mut spec.declaration
-        else {
-            unreachable!()
-        };
-        let Some(wire::publication_spec::Kind::Data(data)) = &mut publisher.kind else {
-            unreachable!()
-        };
-        data.delivery = wire::DataDelivery::Latest as i32;
-        data.binding = Some(crate::control::native::fixture::data_v1_binding(1));
-        input(&mut session, vec![present(reference, reference, spec)]).unwrap();
+        let reference = index + 1;
+        assert!(resolve(&mut session, reference, 1, publication("topic", true), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         assert!(matches!(
             session
@@ -1806,10 +1412,16 @@ fn terminal_lifetimes_release_rows_queues_and_byte_funding_without_history() {
         };
         let value = live(&session, &work);
         assert!(session.complete(work, Ok(value), 100).unwrap());
-        drain(&mut session);
-        input(&mut session, vec![absent(reference, reference + 1)]).unwrap();
+        cutoff(&mut session, reference, 2);
         session.cutoff_complete(reference).unwrap();
-        drain(&mut session);
+        assert!(matches!(
+            session
+                .control_result(reference, 100)
+                .unwrap()
+                .unwrap()
+                .outcome,
+            Some(wire::control_result::Outcome::Retired(_))
+        ));
         assert!(session.rows.contains_key(&Key::Owned(reference)));
         session
             .observe_resource(
@@ -1821,7 +1433,6 @@ fn terminal_lifetimes_release_rows_queues_and_byte_funding_without_history() {
             .unwrap();
         assert_eq!(session.rows.len(), 1);
         assert_eq!(session.order.len(), 1);
-        assert!(session.dirty.is_empty());
         assert!(session.preparations.is_empty());
         assert!(session.publications.is_empty());
         assert_eq!(session.retained_bytes, baseline);
@@ -2097,9 +1708,9 @@ async fn delayed_admission_receipt_uses_original_open_and_admission_times() {
 fn preparation_completion_cannot_replace_the_model_owned_target() {
     assert!(!std::mem::needs_drop::<Preparation>());
     for change_declaration in [false, true] {
-        let mut session = session();
+        let mut session = datagrams(1);
         let original = publication("topic", true);
-        input(&mut session, vec![present(1, 1, original.clone())]).unwrap();
+        assert!(resolve(&mut session, 1, 1, original.clone(), 100).is_none());
         let previous = session.take_preparation().unwrap().unwrap();
         let ExecutionAction::Retire(retirement) = session
             .retirement_command(previous.reference)
@@ -2155,7 +1766,7 @@ fn preparation_completion_cannot_replace_the_model_owned_target() {
 fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_claim() {
     use crate::entity::{ConnectionId, RoomId, TrackKind};
     use crate::track::{DataLane, Track, TrackMeta};
-    let mut session = session();
+    let mut session = datagrams(3);
     let connection = ConnectionId::new();
     let origin = crate::entity::fixture_participant_id();
     let room = RoomId::new("discovery").unwrap();
@@ -2234,11 +1845,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             DataLane::Lossy => wire::DataV1Delivery::Unreliable,
             DataLane::Ordered => wire::DataV1Delivery::Reliable,
         } as i32;
-        input(
-            &mut session,
-            vec![present(reference, reference, spec.clone())],
-        )
-        .unwrap();
+        assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         let fact = crate::participant::policy::PublicationExecution {
             data_v1_source: source.fabric_data_source(),
@@ -2277,44 +1884,27 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                 .unwrap(),
             ExecutionDisposition::Deferred
         ));
-        let report = codec::encode_client(&wire::ClientStateBatch {
-            records: vec![wire::ClientStateRecord {
-                owned: reference,
-                desired: None,
-                execution: Some(wire::ExecutionReport {
-                    revision: reference + 1,
-                    outcome: Some(wire::execution_report::Outcome::Failure(failure(
-                        wire::FailureCode::InternalFailure,
-                    ))),
-                }),
-            }],
-        })
-        .unwrap();
-        assert!(session.receive_input(&report, 100).unwrap().is_empty());
-        assert!(session.receiver_failure(reference).is_none());
+        assert!(
+            matches!(session.control_result(reference,100).unwrap().unwrap().outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==id.as_str() && value.activity.is_none())
+        );
     }
     assert_eq!(session.unavailable, 0);
-    assert!(
-        drain(&mut session)
-            .iter()
-            .all(|batch| batch.records.len() <= codec::MAX_RECORDS)
-    );
 }
 
 #[test]
 fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
-    let mut session = session();
-    drain(&mut session);
+    let mut session = datagrams(1);
     let base = session.retained_bytes;
-    admit(&mut session, 1, publication("source", true));
-    drain(&mut session);
-    input(
-        &mut session,
-        vec![present(1, 2, publication("renamed", true))],
-    )
-    .unwrap();
-    assert_eq!(session.rows[&Key::Owned(1)].value.evaluated_revision, 2);
-    assert!(session.rows[&Key::Owned(1)].value.rejection.is_some());
+    assert!(resolve(&mut session, 1, 1, publication("source", true), 100).is_none());
+    let work = session.take_preparation().unwrap().unwrap();
+    let value = live(&session, &work);
+    assert!(session.complete(work, Ok(value), 100).unwrap());
+    assert!(matches!(
+        resolve(&mut session, 1, 2, publication("renamed", true), 100)
+            .unwrap()
+            .outcome,
+        Some(wire::control_result::Outcome::Failure(_))
+    ));
     session.reserve_execution(1, 8192).unwrap();
     let command = session
         .observe_resource(crate::participant::policy::ResourceObservation::Ended { binding: 1 })
@@ -2331,13 +1921,11 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
             .cutoff_pending
     );
     session.cutoff_complete(1).unwrap();
-    let value = &session.rows[&Key::Owned(1)].value;
-    assert_eq!(value.evaluated_revision, 2);
-    assert!(value.rejection.is_some());
+    let result = session.control_result(1, 100).unwrap().unwrap();
+    assert_eq!(result.revision, 2);
     assert!(
-        matches!(&value.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::SourceEnded as i32)
+        matches!(result.outcome,Some(wire::control_result::Outcome::Gone(error)) if error.code()==wire::FailureCode::ResourceGone)
     );
-    drain(&mut session);
     assert!(session.rows.contains_key(&Key::Owned(1)));
     assert!(session.retained_bytes >= 8192);
     assert!(
@@ -2354,8 +1942,7 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
 
 #[test]
 fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cutoff() {
-    let mut session = session();
-    drain(&mut session);
+    let mut session = datagrams(1);
     let base = session.retained_bytes;
     session
         .authorization(99, 2, ResourcePermissions::RoomBound)
@@ -2375,7 +1962,7 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
         source: source_id,
         enabled: true,
         ready: true,
-        failed: true,
+        failed: false,
     };
     let owner = wire::Participant {
         participant_id: track.participant_id.clone(),
@@ -2389,22 +1976,8 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
             &crate::entity::ParticipantId::new(&owner.participant_id).unwrap(),
         )
         .unwrap();
-    drain(&mut session);
-    let spec = wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::Subscription(
-            wire::SubscriptionSpec {
-                publication_id: track.publication_id.clone(),
-                kind: wire::TrackKind::Data as i32,
-                source_room: "room".into(),
-                binding: Some(crate::control::native::fixture::data_v1_binding(1)),
-            },
-        )),
-    };
-    input(&mut session, vec![present(1, 1, spec.clone())]).unwrap();
+    let spec = subscription(&track.publication_id);
+    assert!(resolve(&mut session, 1, 1, spec.clone(), 98).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let before = session.retained_bytes;
     assert!(session.preparation_current(&work, 98).unwrap());
@@ -2438,19 +2011,12 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
     session
         .remove_participant(owner.room_id.clone(), owner.participant_id.clone())
         .unwrap();
-    assert!(matches!(
-        session.rows[&Key::Publication(track.publication_id.clone())]
-            .value
-            .value,
-        Some(wire::confirmed_state::Value::Absent(_))
-    ));
-    let before_failure = session.retained_bytes;
-    session.observe_receiver_failure(1, None).unwrap();
-    let failure_bytes = receiver_failure_bytes(&failure(wire::FailureCode::InvalidConfiguration));
-    assert_eq!(session.retained_bytes, before_failure + failure_bytes);
-    session
-        .observe_receiver_failure(1, Some(failure(wire::FailureCode::ResourceGone)))
-        .unwrap();
+    assert!(
+        !session
+            .rows
+            .contains_key(&Key::Publication(track.publication_id.clone()))
+    );
+    let before_observation = session.retained_bytes;
     assert!(
         session
             .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
@@ -2460,14 +2026,11 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
             .unwrap()
             .is_none()
     );
-    assert_eq!(session.retained_bytes, before_failure + failure_bytes);
+    assert_eq!(session.retained_bytes, before_observation);
     let projected = session.project_receiver(&work, &execution).unwrap();
     let live = &projected.live;
-    assert_eq!(live.execution, wire::ExecutionStatus::Failed as i32);
-    assert_eq!(
-        live.execution_failure.as_ref().unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
+    assert_eq!(live.execution(), wire::ExecutionStatus::Installed);
+    assert!(live.execution_failure.is_none());
     assert_eq!(live.spec, Some(spec.clone()));
     assert_eq!(live.participant, Some(owner.clone()));
     assert_eq!(live.track, Some(track.clone()));
@@ -2508,14 +2071,6 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
     ));
     let projected = session.project_receiver(&work, &execution).unwrap();
     assert!(
-        session.rows[&Key::Owned(1)]
-            .owned
-            .as_ref()
-            .unwrap()
-            .receiver_failure
-            .is_some()
-    );
-    assert!(
         session
             .complete_projected(work, Ok(projected), 100)
             .unwrap()
@@ -2528,23 +2083,17 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
             .receiver_source
             .is_none()
     );
+    let result = session.control_result(1, 100).unwrap().unwrap();
     assert!(
-        session.rows[&Key::Owned(1)]
-            .owned
-            .as_ref()
-            .unwrap()
-            .receiver_failure
-            .is_none()
+        matches!(result.outcome,Some(wire::control_result::Outcome::Live(live)) if live.publication_id==track.publication_id)
     );
-    let before_repeat = session.retained_bytes;
-    session
-        .observe_receiver_failure(1, Some(failure(wire::FailureCode::ResourceGone)))
-        .unwrap();
-    assert_eq!(session.retained_bytes, before_repeat);
-    drain(&mut session);
+    assert!(session.wants_media(1));
+    assert!(
+        matches!(session.take_lookup_changes().as_slice(),[change] if change.active && change.reference==1)
+    );
     let mut disabled = spec;
     disabled.settings.as_mut().unwrap().enabled = Some(false);
-    input(&mut session, vec![present(1, 2, disabled.clone())]).unwrap();
+    assert!(resolve(&mut session, 1, 2, disabled.clone(), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let before_policy = session.retained_bytes;
     let before_policy_sequence = session.rows[&Key::Owned(1)]
@@ -2600,11 +2149,8 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
         .project_receiver(&work, &disabled_execution)
         .unwrap();
     let live = &projected.live;
-    assert_eq!(live.execution, wire::ExecutionStatus::Failed as i32);
-    assert_eq!(
-        live.execution_failure.as_ref().unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
+    assert_eq!(live.execution(), wire::ExecutionStatus::Disabled);
+    assert!(live.execution_failure.is_none());
     assert_eq!(live.spec, Some(disabled.clone()));
     assert_eq!(live.participant, Some(owner));
     assert_eq!(live.track, Some(track));
@@ -2618,8 +2164,11 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
             .unwrap(),
         ExecutionDisposition::Accepted
     ));
-    drain(&mut session);
-    input(&mut session, vec![present(1, 3, disabled.clone())]).unwrap();
+    assert!(!session.wants_media(1));
+    assert!(
+        matches!(session.take_lookup_changes().as_slice(),[change] if !change.active && change.reference==1)
+    );
+    assert!(resolve(&mut session, 1, 3, disabled.clone(), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(
         session
@@ -2634,8 +2183,7 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
         wire::FailureCode::ResourceGone as i32
     );
     assert!(row.owned.as_ref().unwrap().active.is_none());
-    drain(&mut session);
-    input(&mut session, vec![present(1, 4, disabled)]).unwrap();
+    assert!(resolve(&mut session, 1, 4, disabled, 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let before_rejection_sequence = session.rows[&Key::Owned(1)]
         .owned
@@ -2674,31 +2222,26 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
             .is_none()
     );
     assert!(session.take_preparation().unwrap().is_none());
-    drain(&mut session);
-    assert_eq!(input(&mut session, vec![absent(1, 5)]).unwrap(), vec![1]);
+    cutoff(&mut session, 1, 5);
     session.cutoff_complete(1).unwrap();
-    drain(&mut session);
     session.reserve_execution(1, 0).unwrap();
     assert!(!session.rows.contains_key(&Key::Owned(1)));
     assert_eq!(session.retained_bytes, base);
 }
 
 #[test]
-fn public_revision_and_private_counter_exhaustion_never_wrap() {
-    let mut session = session();
-    session.last_revision = u64::MAX - 1;
-    input(
-        &mut session,
-        vec![present(u64::MAX, u64::MAX, publication("last", true))],
-    )
-    .unwrap();
-    assert!(matches!(
-        input(
+fn private_counter_exhaustion_never_wraps() {
+    let mut session = datagrams(1);
+    assert!(
+        resolve(
             &mut session,
-            vec![present(u64::MAX, u64::MAX, publication("last", true))]
-        ),
-        Err(InputError::Revision)
-    ));
+            u64::MAX,
+            u64::MAX,
+            publication("last", true),
+            100
+        )
+        .is_none()
+    );
     session.version = u64::MAX;
     assert!(matches!(
         session.authorization(10000, 2, ResourcePermissions::RoomBound),

@@ -12,12 +12,69 @@ use wire::{
 
 const NOW: u64 = 100;
 
-fn datagrams(capacity: usize) -> NativeSession {
-    let mut model = session();
+pub(super) fn datagrams(capacity: usize) -> NativeSession {
+    let mut model = NativeSession::default();
     model.use_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(capacity).unwrap());
+    model
+        .authorization(10_000, 1, ResourcePermissions::RoomBound)
+        .unwrap();
     model
 }
 
+pub(super) fn resolve(
+    model: &mut NativeSession,
+    resource: u64,
+    revision: u64,
+    spec: wire::ResourceSpec,
+    now: u64,
+) -> Option<wire::ControlResult> {
+    use wire::resource_spec::Declaration;
+    let action = match spec.declaration.as_ref().unwrap() {
+        Declaration::Publication(publication) => {
+            let Some(wire::publication_spec::Kind::Data(data)) = &publication.kind else {
+                panic!("topic")
+            };
+            Action::Publication(wire::ControlPublication {
+                name: publication.track_id.clone(),
+                profile_id: 1,
+                settings: spec.settings,
+                data_delivery: Some(data.delivery),
+                binding_id: None,
+            })
+        }
+        Declaration::Subscription(sub) => Action::Subscription(wire::ControlSubscription {
+            room: sub.source_room.clone(),
+            publication_id: sub.publication_id.clone(),
+            profile_id: 1,
+            settings: spec.settings,
+            data_delivery: (sub.kind() == wire::TrackKind::Data)
+                .then_some(wire::DataDelivery::Latest as i32),
+            binding_id: None,
+        }),
+        _ => panic!("media execution"),
+    };
+    let (command, result) = model
+        .apply_control_intent(
+            request(wire::ControlIntent {
+                resource,
+                revision,
+                action: Some(action),
+            }),
+            now,
+            |_, _| Ok(spec),
+        )
+        .unwrap();
+    assert!(command.is_none());
+    result
+}
+
+pub(super) fn cutoff(model: &mut NativeSession, resource: u64, revision: u64) {
+    let (command, result) = reoffer(model, retire(resource, revision));
+    assert!(
+        matches!(command.unwrap().into_action(),ExecutionAction::Retire(scope) if scope.binding==resource)
+    );
+    assert!(result.is_none());
+}
 #[test]
 fn web_datagrams_and_ordered_state_do_not_share_resource_keys() {
     let mut model = session();
