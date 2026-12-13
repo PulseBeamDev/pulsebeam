@@ -433,9 +433,6 @@ impl Connection {
                 self.execute_native_resource(work, resource, events);
             }
             ExecutionAction::Retire(scope) => self.apply_native_retirement(scope, events),
-            ExecutionAction::FailReceiver(scope) => {
-                self.apply_native_receiver_failure(scope, events);
-            }
         }
     }
 
@@ -747,13 +744,13 @@ impl Connection {
         installation: pulsebeam_rtc::DataChannelInstallation,
         message: &DataMessage,
         events: &mut impl ParticipantSink,
-    ) -> bool {
+    ) {
         let Some(&reference) = self.native_data.channels.get(&installation.channel()) else {
-            return false;
+            return;
         };
         let authorized = self.fabric_io_authorized() && !self.native_callback_fenced(reference);
         let Some(publication) = self.native_data.publications.get_mut(&reference) else {
-            return false;
+            return;
         };
         let enabled = authorized
             && publication.enabled
@@ -764,18 +761,15 @@ impl Connection {
             .as_mut()
             .and_then(|fabric| fabric.direct.as_mut())
         else {
-            return false;
+            return;
         };
-        if !enabled {
-            return true;
-        }
-        if let Some(packet) = self
-            .transport
-            .read_rtp_data(source.binding, installation, message)
+        if enabled
+            && let Some(packet) =
+                self.transport
+                    .read_rtp_data(source.binding, installation, message)
         {
             source.publish(packet, Instant::now(), events);
         }
-        true
     }
 
     fn commit_native_data(

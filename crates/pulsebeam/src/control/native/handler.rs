@@ -403,7 +403,6 @@ impl StateProtocolHandler {
                 break;
             }
         }
-        let _ = self.handoff.input();
         let _ = self.handoff.datagram();
         // Arm before trying the terminal slot so a concurrent discard cannot lose its wake.
         if !self.handoff.rearm_for(false) {
@@ -450,7 +449,7 @@ impl StateProtocolHandler {
         branches: &super::DataBranchIds,
         source: impl Fn(PublicationKey) -> Option<ResolvedSource<'a>>,
         source_in_room: impl Fn(&str, PublicationKey) -> Option<ResolvedSource<'a>>,
-        mut lookup_source: impl FnMut(
+        lookup_source: impl FnOnce(
             &pulsebeam_proto::state::LogicalSourceAddress,
         ) -> std::task::Poll<Option<ResolvedSource<'a>>>,
         scan_selector: impl FnOnce(
@@ -479,7 +478,7 @@ impl StateProtocolHandler {
             };
             match fact {
                 Fact::Completion(completion) => {
-                    let reference = completion.work.owned();
+                    let reference = completion.work.reference;
                     self.model.observe_completion(completion)?;
                     wake |= self.output_resource(reference, unix_now)?;
                 }
@@ -514,29 +513,11 @@ impl StateProtocolHandler {
         )? {
             self.retain(command)?;
         }
-        // One bounded wire batch per quantum, without making essential facts wait for input space.
-        if self.commands.len() < PREPARATION_BUDGET {
-            if let Some(bytes) = self.handoff.datagram()
-                && self.datagram_resources.is_some()
-            {
-                wake |= self.receive_datagram(&bytes, unix_now, &mut lookup_source)?;
-            }
-            if let Some(bytes) = self.handoff.input()
-                && self.uses_ordered_state()
-            {
-                for command in self.model.receive_input(&bytes, unix_now)? {
-                    self.retain(command)?;
-                }
-            }
-        }
-        if self.uses_ordered_state() {
-            self.model
-                .refresh_source_lookups(FACT_BUDGET, unix_now, branches, |address| {
-                    match lookup_source(address) {
-                        std::task::Poll::Ready(source) => source,
-                        std::task::Poll::Pending => None,
-                    }
-                })?;
+        if self.commands.len() < PREPARATION_BUDGET
+            && let Some(bytes) = self.handoff.datagram()
+            && self.datagram_resources.is_some()
+        {
+            wake |= self.receive_datagram(&bytes, unix_now, lookup_source)?;
         }
         self.model.refresh_selector(unix_now, scan_selector)?;
         self.model.service_source_waits_in_room(
@@ -547,12 +528,6 @@ impl StateProtocolHandler {
                     .is_some_and(|source| source.track.id() == track && source.is_available())
             },
         )?;
-        while self.commands.len() < PREPARATION_BUDGET {
-            let Some(command) = self.model.take_logical_retirement()? else {
-                break;
-            };
-            self.retain(command)?;
-        }
         for _ in 0..PREPARATION_BUDGET {
             if self.commands.len() >= PREPARATION_BUDGET
                 || !self.model.preparation_pending(unix_now)
@@ -576,7 +551,7 @@ impl StateProtocolHandler {
             )? {
                 self.retain(command)?;
             } else {
-                wake |= self.output_resource(work.owned(), unix_now)?;
+                wake |= self.output_resource(work.reference, unix_now)?;
             }
         }
         wake |= self.flush_commands(unix_now)?;
@@ -598,9 +573,7 @@ impl StateProtocolHandler {
         if self.commands.len() < PREPARATION_BUDGET
             && (self.model.revocation_pending()
                 || self.model.preparation_pending(unix_now)
-                || self.model.lookup_refresh_pending()
-                || self.model.selector_scan_pending(unix_now)
-                || self.model.logical_retirement_pending())
+                || self.model.selector_scan_pending(unix_now))
             && !self.handoff.schedule()
         {
             return Err(OutputError::Capacity.into());

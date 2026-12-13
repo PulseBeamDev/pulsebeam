@@ -5051,7 +5051,6 @@ mod replacement_tests {
             source: track.id(),
             enabled: true,
             ready: false,
-            failed: false,
         };
         assert!(
             endpoint.fact(handoff::Fact::Completion(ExecutionCompletion {

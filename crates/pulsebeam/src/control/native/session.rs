@@ -40,12 +40,6 @@ impl Key {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputError {
-    #[error("invalid ClientStateBatch message: {0:?}")]
-    Decode(codec::DecodeError),
-    #[error("invalid connection revision order")]
-    Revision,
-    #[error("retained control work exhausted")]
-    Capacity,
     #[error("resource request refused: {0:?}")]
     Resource(wire::resource::Refusal),
     #[error("native execution command failed: {0}")]
@@ -66,12 +60,6 @@ pub(crate) enum OutputError {
     AuthorizationExpired,
 }
 
-#[derive(Default)]
-pub(crate) struct NativeInput {
-    pub(crate) cutoffs: Vec<u64>,
-    pub(crate) executions: Vec<(u64, wire::ExecutionReport)>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LookupInterestChange {
     pub(crate) reference: u64,
@@ -83,7 +71,6 @@ pub(crate) struct LookupInterestChange {
 pub(crate) struct Preparation {
     pub(crate) reference: u64,
     pub(crate) revision: u64,
-    logical_owner: Option<std::num::NonZeroU64>,
     grant_revision: u64,
     sequence: u64,
     started_at: pulsebeam_runtime::time::Instant,
@@ -96,11 +83,6 @@ impl Preparation {
             sequence: self.sequence,
             authorization: self.grant_revision,
         }
-    }
-
-    pub(crate) fn owned(self) -> u64 {
-        self.logical_owner
-            .map_or(self.reference, std::num::NonZeroU64::get)
     }
 
     fn stamp(self) -> (u64, u64, u64) {
@@ -124,7 +106,6 @@ pub(crate) enum ExecutionAction {
         resource: crate::control::native::PreparedResource,
     },
     Retire(crate::participant::policy::ExecutionScope),
-    FailReceiver(crate::participant::policy::ExecutionScope),
 }
 
 impl ExecutionCommand {
@@ -170,10 +151,8 @@ impl ReceiverSource {
 struct Owned {
     receiver_source: Option<Box<ReceiverSource>>,
     receiver_binding: Option<crate::participant::policy::ReceiverBinding>,
-    receiver_failure: Option<Box<wire::Failure>>,
-    logical_binding: Option<Box<logical::Binding>>,
     declaration: wire::ResourceSpec,
-    change: ExecutionChange,
+    change: wire::resource::Operation,
     active: Option<(u64, u64, u64)>,
     queued: bool,
     retired: bool,
@@ -200,7 +179,6 @@ struct Row {
 mod datagram;
 mod discovery;
 mod incident;
-mod logical;
 pub(in crate::control) mod page;
 mod revocation;
 mod selectors;
@@ -255,8 +233,6 @@ pub(crate) struct NativeSession {
     successor: Option<wire::SuccessorReceipt>,
     reserves_web_resource_keys: bool,
     preparations: VecDeque<u64>,
-    logical_bindings: BTreeMap<u64, u64>,
-    logical_retirements: VecDeque<u64>,
     source_waits: BTreeMap<u64, SourceWait>,
     source_deadlines: BTreeSet<(pulsebeam_runtime::time::Instant, u64)>,
     source_scan: bool,
@@ -265,15 +241,12 @@ pub(crate) struct NativeSession {
     pending: Option<Pending>,
     output_sequence: u64,
     execution_sequence: u64,
-    last_revision: u64,
     version: u64,
     ordinal: u64,
     initial_end: Option<u64>,
     initial_cursor: u64,
     initial_complete: bool,
     lookup_cursor: u64,
-    lookup_refresh_pending: bool,
-    lookup_refresh_again: bool,
     lookup_interests: BTreeMap<u64, wire::LogicalSourceAddress>,
     lookup_changes: VecDeque<LookupInterestChange>,
     closed_lookup_pending: bool,
@@ -397,7 +370,6 @@ impl NativeSession {
         &mut self,
         reference: u64,
         execution: wire::ExecutionStatus,
-        failure: Option<wire::Failure>,
     ) -> Result<(), OutputError> {
         let key = Key::Owned(reference);
         let Some(row) = self.rows.get(&key) else {
@@ -411,81 +383,21 @@ impl NativeSession {
             return Ok(());
         };
         live.execution = execution as i32;
-        live.execution_failure = failure;
         self.put(key, value)?;
         self.sync_lookup_interest(reference)
     }
 
-    fn observe_receiver_failure(
-        &mut self,
-        reference: u64,
-        error: Option<wire::Failure>,
-    ) -> Result<(), OutputError> {
-        let key = Key::Owned(reference);
-        let Some(row) = self.rows.get(&key) else {
-            return Ok(());
-        };
-        if row.owned.as_ref().is_none_or(|owned| owned.retired)
-            || self.receiver_failure(reference).is_some()
-        {
-            return Ok(());
-        }
-        let error = error.unwrap_or_else(|| failure(wire::FailureCode::InvalidConfiguration));
-        if matches!(
-            row.value.value,
-            Some(wire::confirmed_state::Value::Owned(_))
-        ) {
-            return self.observe_execution_result(
-                reference,
-                wire::ExecutionStatus::Failed,
-                Some(error),
-            );
-        }
-        self.charge(0, receiver_failure_bytes(&error))?;
-        if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
-            owned.receiver_failure = Some(Box::new(error));
-        }
-        Ok(())
-    }
-
-    fn receiver_failure(&self, reference: u64) -> Option<&wire::Failure> {
-        let row = self.rows.get(&Key::Owned(reference))?;
-        row.owned
-            .as_ref()?
-            .receiver_failure
-            .as_deref()
-            .or(match &row.value.value {
-                Some(wire::confirmed_state::Value::Owned(live)) => live.execution_failure.as_ref(),
-                _ => None,
-            })
-    }
-
-    fn receiver_result(
-        &self,
-        reference: u64,
+    fn receiver_status(
         execution: &crate::participant::policy::ReceiverExecution,
-    ) -> Result<(wire::ExecutionStatus, Option<wire::Failure>), OutputError> {
-        let error = if execution.failed {
-            Some(
-                self.receiver_failure(reference)
-                    .ok_or(OutputError::InvalidObservation)?
-                    .clone(),
-            )
-        } else {
-            None
-        };
-        let status = if execution.failed {
-            wire::ExecutionStatus::Failed
-        } else if !execution.enabled {
+    ) -> wire::ExecutionStatus {
+        if !execution.enabled {
             wire::ExecutionStatus::Disabled
         } else if execution.ready {
             wire::ExecutionStatus::Installed
         } else {
             wire::ExecutionStatus::WaitingForSource
-        };
-        Ok((status, error))
+        }
     }
-
     fn observe_receiver_execution(
         &mut self,
         reference: u64,
@@ -504,8 +416,7 @@ impl NativeSession {
         {
             return Ok(());
         }
-        let (status, error) = self.receiver_result(reference, execution)?;
-        self.observe_execution_result(reference, status, error)
+        self.observe_execution_result(reference, Self::receiver_status(execution))
     }
 
     pub(crate) fn observe_resource(
@@ -521,10 +432,6 @@ impl NativeSession {
             | ResourceObservation::Released { binding }
             | ResourceObservation::StorageReleased { binding, .. } => *binding,
         };
-        if let Some(&reference) = self.logical_bindings.get(&binding) {
-            self.observe_logical_resource(reference, observation)?;
-            return Ok(None);
-        }
         if !self
             .rows
             .get(&Key::Owned(binding))
@@ -717,69 +624,14 @@ impl NativeSession {
                     .rows
                     .get(&Key::Owned(reference))
                     .and_then(|row| row.owned.as_ref())
-                    .is_some_and(|owned| !owned.retired && is_observed_intent(&owned.declaration))
+                    .is_some_and(|owned| {
+                        !owned.retired && selector_spec(&owned.declaration).is_some()
+                    })
             {
-                self.finish_source_lookup(reference, wire::AbsenceReason::Removed)?;
+                self.finish_selector(reference, wire::AbsenceReason::Removed)?;
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn receive_input(
-        &mut self,
-        bytes: &[u8],
-        unix_now: u64,
-    ) -> Result<Vec<ExecutionCommand>, InputError> {
-        let input = self.apply_input(bytes)?;
-        let mut commands =
-            Vec::with_capacity(input.cutoffs.len().saturating_add(input.executions.len()));
-        for reference in input.cutoffs {
-            commands.push(self.retirement_command(reference)?);
-        }
-        for (reference, report) in input.executions {
-            use wire::execution_report::Outcome;
-            let failure = match report.outcome {
-                Some(Outcome::LogicalReceiver(outcome)) => {
-                    self.report_logical_receiver(reference, report.revision, outcome, unix_now)?;
-                    continue;
-                }
-                Some(Outcome::Failure(failure)) => failure,
-                None => continue,
-            };
-            if !self.authorization_current(unix_now) || self.receiver_failure(reference).is_some() {
-                continue;
-            }
-            let eligible = self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
-                let Some(owned) = &row.owned else {
-                    return false;
-                };
-                let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-                    &owned.declaration.declaration
-                else {
-                    return false;
-                };
-                !owned.retired
-                    && matches!(
-                        row.value.value,
-                        Some(wire::confirmed_state::Value::Owned(_))
-                    )
-                    && matches!(
-                        subscription
-                            .binding
-                            .as_ref()
-                            .and_then(|binding| binding.transport.as_ref()),
-                        Some(wire::track_binding::Transport::Rtp(_))
-                    )
-            });
-            if !eligible {
-                continue;
-            }
-            self.observe_receiver_failure(reference, Some(failure))?;
-            commands.push(ExecutionCommand::restrictive(
-                ExecutionAction::FailReceiver(self.execution_scope(reference)?),
-            ));
-        }
-        Ok(commands)
     }
 
     fn cancel_unsent(&mut self) {
@@ -795,64 +647,23 @@ impl NativeSession {
         }
     }
 
-    pub(crate) fn apply_input(&mut self, bytes: &[u8]) -> Result<NativeInput, InputError> {
-        self.source_wait_changed();
-        let batch = codec::decode_client(bytes).map_err(InputError::Decode)?;
-        let mut effects = NativeInput::default();
-        for record in batch.records {
-            let reference = record.owned;
-            let revision = record
-                .desired
-                .as_ref()
-                .map(|desired| desired.revision)
-                .or_else(|| record.execution.as_ref().map(|report| report.revision))
-                .ok_or(InputError::Revision)?;
-            if self.closed
-                || revision <= self.last_revision
-                || (self.reserves_web_resource_keys
-                    && reference >= wire::datagram::WEB_RESOURCE_KEY_BIT)
-            {
-                return Err(InputError::Revision);
-            }
-            self.last_revision = revision;
-            if let Some(report) = record.execution {
-                effects.executions.push((reference, report));
-                continue;
-            }
-            let target = record.desired.ok_or(InputError::Revision)?;
-            let spec = match target.value {
-                Some(wire::desired_state::Value::Present(spec)) => Some(*spec),
-                Some(wire::desired_state::Value::Absent(true)) => None,
-                _ => return Err(InputError::Revision),
-            };
-            let change = ExecutionChange::Ordered {
-                reference,
-                revision,
-            };
-            if self.apply_change(change, spec)? {
-                effects.cutoffs.push(reference);
-            }
-        }
-        Ok(effects)
-    }
-
     fn apply_change(
         &mut self,
-        change: ExecutionChange,
+        change: wire::resource::Operation,
         spec: Option<wire::ResourceSpec>,
-    ) -> Result<bool, InputError> {
-        let reference = change.reference();
+    ) -> Result<bool, OutputError> {
+        let reference = change.resource();
         let revision = change.revision();
         let key = Key::Owned(reference);
         let Some(spec) = spec else {
-            let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) else {
-                self.put(key, absence(revision, wire::AbsenceReason::Gone, None))
-                    .map_err(|_| InputError::Capacity)?;
-                return Ok(false);
-            };
+            let owned = self
+                .rows
+                .get_mut(&key)
+                .and_then(|row| row.owned.as_mut())
+                .ok_or(OutputError::InvalidObservation)?;
             owned.change = change;
-            if is_observed_intent(&owned.declaration) {
-                self.finish_source_lookup(reference, wire::AbsenceReason::Removed)?;
+            if selector_spec(&owned.declaration).is_some() {
+                self.finish_selector(reference, wire::AbsenceReason::Removed)?;
                 return Ok(false);
             }
             owned.retired = true;
@@ -861,30 +672,7 @@ impl NativeSession {
             return Ok(true);
         };
         let existing = self.rows.get(&key).and_then(|row| row.owned.as_ref());
-        if matches!(change, ExecutionChange::Ordered { .. }) {
-            if self.rows.get(&key).is_some_and(|row| {
-                existing.is_some_and(|owned| {
-                    !owned.retired && row.value.evaluated_revision < owned.change.revision()
-                })
-            }) {
-                return Err(InputError::Revision);
-            }
-            if reference < revision && existing.is_none_or(|owned| owned.retired) {
-                self.put(
-                    key,
-                    absence(
-                        revision,
-                        wire::AbsenceReason::Gone,
-                        Some(failure(wire::FailureCode::ResourceGone)),
-                    ),
-                )
-                .map_err(|_| InputError::Capacity)?;
-                return Ok(false);
-            }
-        }
-        let invalid = matches!(change, ExecutionChange::Ordered { .. })
-            && (self.reserves_web_resource_keys || selector_spec(&spec).is_some())
-            || validation::validate_spec(&spec).is_err()
+        let invalid = validation::validate_spec(&spec).is_err()
             || matches!(
                 spec.declaration.as_ref(),
                 Some(wire::resource_spec::Declaration::Subscription(subscription))
@@ -899,10 +687,9 @@ impl NativeSession {
         }
         if !self.permits_owned_intent(&spec) {
             if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
-                let lookup = is_observed_intent(&owned.declaration);
                 owned.change = change;
-                if lookup {
-                    self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked)?;
+                if selector_spec(&owned.declaration).is_some() {
+                    self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked)?;
                 } else {
                     self.revoke(reference)?;
                     return Ok(true);
@@ -931,25 +718,24 @@ impl NativeSession {
             self.reject_change(change, wire::FailureCode::CapacityExceeded)?;
             return Ok(false);
         }
-        let observes_source = is_observed_intent(&spec);
+        let selector = selector_spec(&spec).is_some();
         let previous = existing.map_or(0, |owned| owned.declaration.encoded_len());
-        self.charge(previous, spec.encoded_len())
-            .map_err(|_| InputError::Capacity)?;
+        self.charge(previous, spec.encoded_len())?;
         if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
             owned.change = change;
             owned.declaration = spec;
         } else {
-            self.put(key.clone(), absence(0, wire::AbsenceReason::Gone, None))
-                .map_err(|_| InputError::Capacity)?;
+            self.put(key.clone(), absence(0, wire::AbsenceReason::Gone, None))?;
             if let Some(label) = publication_key(&spec) {
                 self.publications.insert(label, reference);
             }
-            let row = self.rows.get_mut(&key).ok_or(InputError::Capacity)?;
+            let row = self
+                .rows
+                .get_mut(&key)
+                .ok_or(OutputError::InvalidObservation)?;
             row.owned = Some(Owned {
                 receiver_source: None,
                 receiver_binding: None,
-                receiver_failure: None,
-                logical_binding: None,
                 declaration: spec,
                 change,
                 active: None,
@@ -963,22 +749,21 @@ impl NativeSession {
             // Pending entries have no authoritative absence to send.
             row.dirty = false;
         }
-        if observes_source {
-            self.project_observed_intent(reference, revision)?;
+        if selector {
+            self.project_selector(reference, revision)?;
         } else {
             self.queue_preparation(reference);
         }
         Ok(false)
     }
 
-    fn finish_source_lookup(
+    fn finish_selector(
         &mut self,
         reference: u64,
         reason: wire::AbsenceReason,
     ) -> Result<(), OutputError> {
         let key = Key::Owned(reference);
         self.selectors.remove(reference);
-        let pending = !self.closed && self.request_logical_retirement(reference);
         let owned = self
             .rows
             .get_mut(&key)
@@ -986,12 +771,9 @@ impl NativeSession {
             .ok_or(OutputError::InvalidObservation)?;
         let revision = owned.change.revision();
         owned.retired = true;
-        owned.cutoff_pending = pending;
+        owned.cutoff_pending = false;
         owned.cutoff_reason = reason;
-        if !pending {
-            self.put(key.clone(), absence(revision, reason, None))?;
-        }
-        self.sync_lookup_interest(reference)?;
+        self.put(key.clone(), absence(revision, reason, None))?;
         self.collect(&key)
     }
 
@@ -1009,14 +791,13 @@ impl NativeSession {
                 return None;
             }
             let value = row.value.value.as_ref()?;
-            let spec = observed_spec(value).unwrap_or(&owned.declaration);
+            let spec = &owned.declaration;
             if !enabled(spec) || !self.permissions.permits_intent(spec) {
                 return None;
             }
             if let wire::confirmed_state::Value::Owned(live) = value
                 && let wire::resource_spec::Declaration::Subscription(subscription) =
                     spec.declaration.as_ref()?
-                && matches!(owned.change, ExecutionChange::Datagram(_))
             {
                 if !matches!(
                     live.execution(),
@@ -1035,7 +816,7 @@ impl NativeSession {
                     && self.permissions.can_lookup_source(&address))
                 .then_some(address);
             }
-            observed_address(spec).cloned()
+            None
         });
         let previous = self.lookup_interests.get(&reference).cloned();
         if previous == next {
@@ -1077,10 +858,7 @@ impl NativeSession {
             }
             matches!(
                 row.value.value.as_ref(),
-                Some(
-                    wire::confirmed_state::Value::LogicalSubscription(_)
-                        | wire::confirmed_state::Value::SubscriptionSelector(_)
-                )
+                Some(wire::confirmed_state::Value::SubscriptionSelector(_))
             )
         })
     }
@@ -1094,135 +872,48 @@ impl NativeSession {
         changes
     }
 
-    fn project_observed_intent(
-        &mut self,
-        reference: u64,
-        evaluated_revision: u64,
-    ) -> Result<(), InputError> {
+    fn project_selector(&mut self, reference: u64, revision: u64) -> Result<(), OutputError> {
+        use wire::confirmed_state::Value;
         let key = Key::Owned(reference);
-        let owned = self
-            .rows
-            .get(&key)
-            .and_then(|row| row.owned.as_ref())
-            .ok_or(InputError::Capacity)?;
-        let spec = owned.declaration.clone();
-        use wire::{confirmed_state::Value, resource_spec::Declaration};
-        let is_enabled = enabled(&spec);
-        let row = self.rows.get_mut(&key).ok_or(InputError::Capacity)?;
-        let current = row.value.value.as_ref();
-        if is_enabled
-            && let Some(binding) = row
-                .owned
-                .as_mut()
-                .and_then(|owned| owned.logical_binding.as_mut())
-            && !binding.retiring
-            && (!binding.evaluated
-                || current
-                    .and_then(observed_spec)
-                    .is_some_and(|previous| previous.settings != spec.settings))
-        {
-            // Keep the installed policy authoritative until its replacement is evaluated.
-            self.queue_preparation(reference);
-            return Ok(());
-        }
-        let projected = match spec.declaration.as_ref() {
-            Some(Declaration::LogicalSubscription(_)) => {
-                let mut next = match current {
-                    Some(Value::LogicalSubscription(previous)) => previous.as_ref().clone(),
-                    _ => wire::LogicalSubscriptionState::default(),
-                };
-                if !is_enabled {
-                    self.request_logical_retirement(reference);
-                    set_logical_source(&mut next, None, None).map_err(|_| InputError::Capacity)?;
-                }
-                next.spec = Some(spec);
-                Value::LogicalSubscription(Box::new(next))
-            }
-            Some(Declaration::SubscriptionSelector(_)) => {
-                let previous = match current {
-                    Some(Value::SubscriptionSelector(previous)) => Some(previous.as_ref()),
-                    _ => None,
-                };
-                Value::SubscriptionSelector(Box::new(
-                    self.selectors.project(reference, spec, previous),
-                ))
-            }
-            _ => return Err(InputError::Capacity),
+        let row = self.rows.get(&key).ok_or(OutputError::InvalidObservation)?;
+        let spec = row
+            .owned
+            .as_ref()
+            .ok_or(OutputError::InvalidObservation)?
+            .declaration
+            .clone();
+        let previous = match row.value.value.as_ref() {
+            Some(Value::SubscriptionSelector(previous)) => Some(previous.as_ref()),
+            _ => None,
         };
-        let mut value = confirmed(projected);
-        value.evaluated_revision = evaluated_revision;
-        self.put(key, value).map_err(|_| InputError::Capacity)?;
-        self.sync_lookup_interest(reference)
-            .map_err(|_| InputError::Capacity)
+        let state = self.selectors.project(reference, spec, previous);
+        let mut value = confirmed(Value::SubscriptionSelector(Box::new(state)));
+        value.evaluated_revision = revision;
+        self.put(key, value)
     }
-
     fn reject_change(
         &mut self,
-        change: ExecutionChange,
+        change: wire::resource::Operation,
         code: wire::FailureCode,
-    ) -> Result<(), InputError> {
-        if let ExecutionChange::Datagram(operation) = change {
-            let reducer = self
-                .resource_wire
-                .as_mut()
-                .ok_or(OutputError::InvalidObservation)?;
-            if !reducer.refuse(operation, code) {
-                return Err(OutputError::InvalidObservation.into());
-            }
-            return Ok(());
+    ) -> Result<(), OutputError> {
+        let reducer = self
+            .resource_wire
+            .as_mut()
+            .ok_or(OutputError::InvalidObservation)?;
+        if !reducer.refuse(change, code) {
+            return Err(OutputError::InvalidObservation);
         }
-        let reference = change.reference();
-        let rejection = failure(code);
-        let key = Key::Owned(reference);
-        if let Some(row) = self.rows.get_mut(&key)
-            && let Some(owned) = &mut row.owned
-        {
-            owned.change = change;
-            let mut value = row.value.clone();
-            if !matches!(
-                value.value,
-                Some(
-                    wire::confirmed_state::Value::Owned(_)
-                        | wire::confirmed_state::Value::LogicalSubscription(_)
-                        | wire::confirmed_state::Value::SubscriptionSelector(_)
-                )
-            ) {
-                owned.retired = true;
-                value.value = Some(wire::confirmed_state::Value::Absent(wire::AbsentState {
-                    reason: wire::AbsenceReason::CreateRejected as i32,
-                }));
-            }
-            value.evaluated_revision = change.revision();
-            value.rejection = Some(rejection);
-            self.put(key, value).map_err(|_| InputError::Capacity)?;
-            self.release_label(reference);
-            Ok(())
-        } else {
-            self.put(
-                key,
-                absence(
-                    change.revision(),
-                    wire::AbsenceReason::CreateRejected,
-                    Some(rejection),
-                ),
-            )
-            .map_err(|_| InputError::Capacity)
-        }
+        Ok(())
     }
-
     fn queue_preparation(&mut self, reference: u64) {
         let revision = self.control_revision(reference);
         if let Some(row) = self.rows.get_mut(&Key::Owned(reference))
             && let Some(owned) = &mut row.owned
-            && revision.is_none_or(|revision| owned.change.revision() == revision)
+            && revision == Some(owned.change.revision())
             && !owned.retired
             && owned.active.is_none()
             && !owned.queued
-            && (owned
-                .logical_binding
-                .as_ref()
-                .is_some_and(|binding| !binding.evaluated && !binding.retiring)
-                || row.value.evaluated_revision < owned.change.revision())
+            && row.value.evaluated_revision < owned.change.revision()
         {
             owned.queued = true;
             self.preparations.push_back(reference);
@@ -1280,37 +971,16 @@ impl NativeSession {
             if owned.retired || owned.active.is_some() {
                 continue;
             }
-            let (physical, revision, logical_owner) =
-                if let Some(binding) = &mut owned.logical_binding {
-                    if binding.retiring {
-                        continue;
-                    }
-                    let revision = if row.value.evaluated_revision < owned.change.revision() {
-                        binding.exact.settings = owned.declaration.settings;
-                        owned.change.revision()
-                    } else if !binding.evaluated {
-                        binding.id
-                    } else {
-                        continue;
-                    };
-                    (binding.id, revision, std::num::NonZeroU64::new(reference))
-                } else {
-                    if row.value.evaluated_revision >= owned.change.revision()
-                        || self
-                            .resource_wire
-                            .as_ref()
-                            .and_then(|reducer| reducer.revision(reference))
-                            .is_some_and(|revision| revision != owned.change.revision())
-                    {
-                        continue;
-                    }
-                    (reference, owned.change.revision(), None)
-                };
+            let revision = owned.change.revision();
+            if row.value.evaluated_revision >= revision
+                || self.control_revision(reference) != Some(revision)
+            {
+                continue;
+            }
             let sequence = self.next_execution_sequence()?;
             let work = Preparation {
-                reference: physical,
+                reference,
                 revision,
-                logical_owner,
                 grant_revision: self.grant_revision,
                 sequence,
                 started_at: pulsebeam_runtime::time::Instant::now(),
@@ -1346,7 +1016,7 @@ impl NativeSession {
     }
 
     fn defer_preparation(&mut self, work: Preparation) -> Result<(), OutputError> {
-        let key = Key::Owned(work.owned());
+        let key = Key::Owned(work.reference);
         let Some(owned) = self.rows.get(&key).and_then(|row| row.owned.as_ref()) else {
             return Ok(());
         };
@@ -1357,126 +1027,18 @@ impl NativeSession {
         if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
             owned.active = None;
         }
-        self.queue_preparation(work.owned());
+        self.queue_preparation(work.reference);
         self.collect(&key)?;
         Ok(())
     }
 
-    pub(in crate::control) fn refresh_source_lookups<'a>(
-        &mut self,
-        budget: usize,
-        unix_now: u64,
-        branches: &DataBranchIds,
-        mut source: impl FnMut(&wire::LogicalSourceAddress) -> Option<super::ResolvedSource<'a>>,
-    ) -> Result<(), OutputError> {
-        for _ in 0..budget {
-            let next = self
-                .order
-                .range((Excluded(self.lookup_cursor), Unbounded))
-                .next()
-                .map(|(&ordinal, key)| (ordinal, key.clone()));
-            let Some((ordinal, key)) = next else {
-                self.lookup_cursor = 0;
-                self.lookup_refresh_pending = std::mem::take(&mut self.lookup_refresh_again);
-                return Ok(());
-            };
-            self.lookup_cursor = ordinal;
-            let Key::Owned(reference) = key else {
-                continue;
-            };
-            let Some(row) = self.rows.get(&Key::Owned(reference)) else {
-                continue;
-            };
-            let Some(owned) = row.owned.as_ref() else {
-                continue;
-            };
-            if owned.retired {
-                continue;
-            }
-            let Some(spec) = row.value.value.as_ref().and_then(observed_spec) else {
-                continue;
-            };
-            let resolved = if enabled(spec)
-                && self.authorization_current(unix_now)
-                && self.permissions.permits_intent(spec)
-            {
-                let address = observed_address(spec).ok_or(OutputError::InvalidObservation)?;
-                source(address).and_then(|source| {
-                    let fabric_source = source.track.fabric_data_source();
-                    let track = track_descriptor(source.track)?;
-                    if matches!(
-                        &spec.declaration,
-                        Some(wire::resource_spec::Declaration::LogicalSubscription(_))
-                    ) && (address.kind == wire::TrackKind::Data as i32)
-                        != fabric_source.is_some()
-                    {
-                        return None;
-                    }
-                    validation::matches_source_address(&track, address)
-                        .then_some((track, fabric_source))
-                })
-            } else {
-                None
-            };
-            let mut value = row.value.clone();
-            let Some(wire::confirmed_state::Value::LogicalSubscription(subscription)) =
-                &mut value.value
-            else {
-                return Err(OutputError::InvalidObservation);
-            };
-            self.reconcile_logical_source(reference, subscription, resolved, branches)?;
-            self.put(Key::Owned(reference), value)?;
-        }
-        self.lookup_refresh_pending = self
-            .order
-            .range((Excluded(self.lookup_cursor), Unbounded))
-            .next()
-            .is_some();
-        if !self.lookup_refresh_pending {
-            self.lookup_cursor = 0;
-            self.lookup_refresh_pending = self.lookup_refresh_again;
-            self.lookup_refresh_again = false;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn lookup_refresh_pending(&self) -> bool {
-        self.lookup_refresh_pending
-    }
-
-    pub(crate) fn source_lookup_changed(&mut self) {
-        // Only ordered sessions resolve logical subscriptions by scanning rows.
-        // Datagram subscriptions own an exact publication until cutoff.
-        if self.resource_wire.is_some() {
-            return;
-        }
-        if self.lookup_refresh_pending {
-            self.lookup_refresh_again = true;
-        } else {
-            self.lookup_cursor = 0;
-            self.lookup_refresh_pending = true;
-        }
-    }
-
     pub(crate) fn preparation_spec(&self, work: &Preparation) -> Option<&wire::ResourceSpec> {
-        let owned = self.rows.get(&Key::Owned(work.owned()))?.owned.as_ref()?;
-        if work.logical_owner.is_some() {
-            let binding = owned.logical_binding.as_ref()?;
-            return (!self.closed
-                && !owned.retired
-                && !binding.retiring
-                && binding.id == work.reference
-                && owned.active == Some(work.stamp())
-                && self.grant_revision == work.grant_revision)
-                .then_some(&binding.exact);
-        }
+        let owned = self.rows.get(&Key::Owned(work.reference))?.owned.as_ref()?;
         if self.closed
             || owned.retired
             || owned.active != Some(work.stamp())
             || owned.change.revision() != work.revision
-            || self
-                .control_revision(work.owned())
-                .is_some_and(|revision| revision != work.revision)
+            || self.control_revision(work.reference) != Some(work.revision)
             || self.grant_revision != work.grant_revision
         {
             return None;
@@ -1535,10 +1097,6 @@ impl NativeSession {
             }
             Ok(command) => Ok(Some(command)),
             Err(error) => {
-                if work.logical_owner.is_some() {
-                    self.complete_logical(*work, Err(error), unix_now)?;
-                    return Ok(None);
-                }
                 if error.code == wire::FailureCode::PermissionDenied as i32 {
                     self.revoke(work.reference)?;
                     self.defer_preparation(*work)?;
@@ -1577,11 +1135,11 @@ impl NativeSession {
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let prior_storage = self
             .rows
-            .get(&Key::Owned(work.owned()))
+            .get(&Key::Owned(work.reference))
             .and_then(|row| row.owned.as_ref())
             .map(|owned| owned.storage_sequence)
             .filter(|&sequence| sequence != 0);
-        if !self.owned_may_continue(work.owned()) {
+        if !self.owned_may_continue(work.reference) {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
         let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
@@ -1591,7 +1149,7 @@ impl NativeSession {
         };
         if let Some(owned) = self
             .rows
-            .get_mut(&Key::Owned(work.owned()))
+            .get_mut(&Key::Owned(work.reference))
             .and_then(|row| row.owned.as_mut())
             && owned.execution_bytes != 0
         {
@@ -1621,11 +1179,11 @@ impl NativeSession {
         };
         let reserved = self
             .rows
-            .get(&Key::Owned(work.owned()))
+            .get(&Key::Owned(work.reference))
             .and_then(|row| row.owned.as_ref())
             .is_some_and(|owned| owned.execution_bytes != 0);
         if !reserved {
-            self.reserve_execution(work.owned(), bytes)
+            self.reserve_execution(work.reference, bytes)
                 .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?;
         }
         Ok(Some(plan))
@@ -1645,7 +1203,7 @@ impl NativeSession {
         let target = crate::control::native::receiver_target(spec).map_err(failure)?;
         if let Some(binding) = self
             .rows
-            .get(&Key::Owned(work.owned()))
+            .get(&Key::Owned(work.reference))
             .and_then(|row| row.owned.as_ref())
             .and_then(|owned| owned.receiver_binding)
         {
@@ -1658,7 +1216,6 @@ impl NativeSession {
                 source: target.source,
                 enabled: policy.enabled,
                 ready: false,
-                failed: false,
             };
             self.project_receiver(work, &preview)?;
             return Ok(ReceiverPreparation::Policy(policy));
@@ -1671,15 +1228,9 @@ impl NativeSession {
             return Err(failure(wire::FailureCode::Incompatible));
         }
         let Some(source) = source.filter(super::ResolvedSource::is_available) else {
-            // Exact subscriptions can precede the peer's publication image.
-            // A selector, in contrast, must still name its resolved live source.
-            if work.logical_owner.is_some() {
-                return Err(failure(wire::FailureCode::ResourceGone));
-            }
-            let source = target.source;
-            self.reserve_execution(work.owned(), 4096)
+            self.reserve_execution(work.reference, 4096)
                 .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?;
-            return Ok(ReceiverPreparation::Waiting(source));
+            return Ok(ReceiverPreparation::Waiting(target.source));
         };
         let track = track_descriptor(source.track)
             .ok_or_else(|| failure(wire::FailureCode::Incompatible))?;
@@ -1696,14 +1247,7 @@ impl NativeSession {
         {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
-        let data_v1_offer = work
-            .logical_owner
-            .and_then(|owner| self.rows.get(&Key::Owned(owner.get())))
-            .and_then(|row| row.owned.as_ref()?.logical_binding.as_ref())
-            .filter(|binding| binding.id == work.reference && !binding.retiring)
-            .and_then(|binding| binding.data_v1_offer.as_ref());
         let web_bytes = self.reserves_web_resource_keys
-            && work.logical_owner.is_none()
             && matches!(
                 spec.declaration.as_ref(),
                 Some(wire::resource_spec::Declaration::Subscription(subscription))
@@ -1721,17 +1265,12 @@ impl NativeSession {
         } else {
             None
         };
-        let (transport, policy) = crate::control::native::receiver(
-            spec,
-            source.track,
-            &track,
-            rtp,
-            web_offer.as_ref().or(data_v1_offer),
-        )
-        .map_err(|code| wire::Failure {
-            diagnostic: "native receiver transport preparation failed".to_owned(),
-            ..failure(code)
-        })?;
+        let (transport, policy) =
+            crate::control::native::receiver(spec, source.track, &track, rtp, web_offer.as_ref())
+                .map_err(|code| wire::Failure {
+                diagnostic: "native receiver transport preparation failed".to_owned(),
+                ..failure(code)
+            })?;
         let plan = Receiver {
             source_room: source.track.meta().room,
             source: source.track.clone(),
@@ -1775,14 +1314,14 @@ impl NativeSession {
         if released
             && self
                 .rows
-                .get(&Key::Owned(work.owned()))
+                .get(&Key::Owned(work.reference))
                 .and_then(|row| row.owned.as_ref())
                 .is_some_and(|owned| {
                     owned.active == Some(work.stamp())
                         || owned.storage_sequence == work.scope().sequence
                 })
         {
-            self.reserve_execution(work.owned(), 0)?;
+            self.reserve_execution(work.reference, 0)?;
         }
         Ok(())
     }
@@ -1797,7 +1336,7 @@ impl NativeSession {
         };
         if self.authorization_current(unix_now)
             && self.preparation_spec(work).is_some()
-            && self.owned_may_continue(work.owned())
+            && self.owned_may_continue(work.reference)
         {
             return Ok(true);
         }
@@ -1822,7 +1361,7 @@ impl NativeSession {
         if let Some(sequence) = deferral.retained_sequence {
             if let Some(owned) = self
                 .rows
-                .get_mut(&Key::Owned(deferral.work.owned()))
+                .get_mut(&Key::Owned(deferral.work.reference))
                 .and_then(|row| row.owned.as_mut())
                 && owned.active == Some(deferral.work.stamp())
                 && owned.execution_bytes != 0
@@ -1873,18 +1412,6 @@ impl NativeSession {
         result: Result<ResourceExecution, crate::participant::policy::ExecutionFailure>,
         unix_now: u64,
     ) -> Result<ExecutionDisposition, OutputError> {
-        if work.logical_owner.is_some() {
-            let result = result
-                .map_err(super::execution_failure)
-                .and_then(|execution| match execution {
-                    ResourceExecution::Receiver(receiver) => Ok(receiver),
-                    ResourceExecution::Publication(_) => {
-                        Err(failure(wire::FailureCode::InternalFailure))
-                    }
-                });
-            self.complete_logical(work, result, unix_now)?;
-            return Ok(ExecutionDisposition::Accepted);
-        }
         let projected = result
             .map_err(super::execution_failure)
             .and_then(|execution| match execution {
@@ -1928,7 +1455,7 @@ impl NativeSession {
         result: Result<wire::LiveResource, wire::Failure>,
         unix_now: u64,
     ) -> Result<bool, OutputError> {
-        let key = Key::Owned(work.owned());
+        let key = Key::Owned(work.reference);
         let Some(owned) = self.rows.get(&key).and_then(|row| row.owned.as_ref()) else {
             return Ok(false);
         };
@@ -1962,9 +1489,7 @@ impl NativeSession {
         owned.active = None;
         let value = match result {
             Ok(mut live) => {
-                if matches!(owned.change, ExecutionChange::Datagram(_)) {
-                    live.spec = None;
-                }
+                live.spec = None;
                 wire::ConfirmedState {
                     evaluated_revision: work.revision,
                     rejection: None,
@@ -1985,13 +1510,10 @@ impl NativeSession {
             }
         };
         self.put(key, value)?;
-        self.release_receiver_source(work.owned())?;
-        self.release_receiver_failure(work.owned())?;
-        self.release_label(work.owned());
-        if self.control_revision(work.owned()).is_some() {
-            self.sync_lookup_interest(work.owned())?;
-            self.collect(&Key::Owned(work.owned()))?;
-        }
+        self.release_receiver_source(work.reference)?;
+        self.release_label(work.reference);
+        self.sync_lookup_interest(work.reference)?;
+        self.collect(&Key::Owned(work.reference))?;
         Ok(true)
     }
 
@@ -2010,18 +1532,7 @@ impl NativeSession {
         } else {
             0
         };
-        let failure_bytes = if bytes == 0 {
-            owned
-                .receiver_failure
-                .as_deref()
-                .map_or(0, receiver_failure_bytes)
-        } else {
-            0
-        };
-        let previous = owned
-            .execution_bytes
-            .saturating_add(source_bytes)
-            .saturating_add(failure_bytes);
+        let previous = owned.execution_bytes.saturating_add(source_bytes);
         self.charge(previous, bytes)?;
         if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
             owned.execution_bytes = bytes;
@@ -2029,7 +1540,6 @@ impl NativeSession {
                 owned.storage_sequence = 0;
                 owned.receiver_source = None;
                 owned.receiver_binding = None;
-                owned.receiver_failure = None;
             }
         }
         self.collect(&key)?;
@@ -2057,7 +1567,7 @@ impl NativeSession {
         if !execution_fits(&preview) {
             return Err(OutputError::Capacity);
         }
-        let key = Key::Owned(work.owned());
+        let key = Key::Owned(work.reference);
         let owned = self
             .rows
             .get(&key)
@@ -2089,21 +1599,6 @@ impl NativeSession {
         self.charge(bytes, 0)?;
         if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
             owned.receiver_source = None;
-        }
-        Ok(())
-    }
-
-    fn release_receiver_failure(&mut self, reference: u64) -> Result<(), OutputError> {
-        let key = Key::Owned(reference);
-        let bytes = self
-            .rows
-            .get(&key)
-            .and_then(|row| row.owned.as_ref())
-            .and_then(|owned| owned.receiver_failure.as_deref())
-            .map_or(0, receiver_failure_bytes);
-        self.charge(bytes, 0)?;
-        if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
-            owned.receiver_failure = None;
         }
         Ok(())
     }
@@ -2163,7 +1658,7 @@ impl NativeSession {
     ) -> Result<ProjectedExecution, wire::Failure> {
         let (participant, track) = self
             .rows
-            .get(&Key::Owned(work.owned()))
+            .get(&Key::Owned(work.reference))
             .and_then(|row| {
                 row.owned
                     .as_ref()
@@ -2178,9 +1673,6 @@ impl NativeSession {
             })
             .filter(|(_, track)| track.publication_id == execution.source.as_str())
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
-        let (status, execution_failure) = self
-            .receiver_result(work.owned(), execution)
-            .map_err(|_| failure(wire::FailureCode::InternalFailure))?;
         let live = wire::LiveResource {
             data_v1_source: None,
             spec: Some(
@@ -2190,8 +1682,8 @@ impl NativeSession {
             ),
             participant: Some(participant.clone()),
             track: Some(track.clone()),
-            execution: status as i32,
-            execution_failure,
+            execution: Self::receiver_status(execution) as i32,
+            execution_failure: None,
             activity: None,
         };
         if !execution_fits(&live) {
@@ -2585,28 +2077,6 @@ impl NativeSession {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExecutionChange {
-    Ordered { reference: u64, revision: u64 },
-    Datagram(wire::resource::Operation),
-}
-
-impl ExecutionChange {
-    fn reference(self) -> u64 {
-        match self {
-            Self::Ordered { reference, .. } => reference,
-            Self::Datagram(operation) => operation.resource(),
-        }
-    }
-
-    fn revision(self) -> u64 {
-        match self {
-            Self::Ordered { revision, .. } => revision,
-            Self::Datagram(operation) => operation.revision(),
-        }
-    }
-}
-
 fn progress_deadline(at: pulsebeam_runtime::time::Instant) -> pulsebeam_runtime::time::Instant {
     at.checked_add(std::time::Duration::from_secs(30))
         .unwrap_or(at)
@@ -2767,10 +2237,6 @@ pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Trac
     })
 }
 
-fn receiver_failure_bytes(error: &wire::Failure) -> usize {
-    std::mem::size_of::<wire::Failure>().saturating_add(error.encoded_len())
-}
-
 pub(crate) fn failure(code: wire::FailureCode) -> wire::Failure {
     wire::Failure {
         code: code as i32,
@@ -2781,32 +2247,12 @@ pub(crate) fn failure(code: wire::FailureCode) -> wire::Failure {
 fn confirmed_bytes(value: &wire::ConfirmedState) -> usize {
     if matches!(
         value.value,
-        Some(
-            wire::confirmed_state::Value::LogicalSubscription(_)
-                | wire::confirmed_state::Value::SubscriptionSelector(_)
-        )
+        Some(wire::confirmed_state::Value::SubscriptionSelector(_))
     ) {
         // Pay for a full confirmation on admission, not when a source appears.
         codec::MAX_FRAME_SIZE
     } else {
         value.encoded_len()
-    }
-}
-
-fn observed_spec(value: &wire::confirmed_state::Value) -> Option<&wire::ResourceSpec> {
-    match value {
-        wire::confirmed_state::Value::LogicalSubscription(subscription) => {
-            subscription.spec.as_ref()
-        }
-        _ => None,
-    }
-}
-
-fn observed_address(spec: &wire::ResourceSpec) -> Option<&wire::LogicalSourceAddress> {
-    use wire::resource_spec::Declaration;
-    match spec.declaration.as_ref()? {
-        Declaration::LogicalSubscription(subscription) => subscription.source.as_ref(),
-        _ => None,
     }
 }
 
@@ -2817,35 +2263,8 @@ fn selector_spec(spec: &wire::ResourceSpec) -> Option<&wire::SubscriptionSelecto
     }
 }
 
-fn is_observed_intent(spec: &wire::ResourceSpec) -> bool {
-    observed_address(spec).is_some() || selector_spec(spec).is_some()
-}
-
 fn enabled(spec: &wire::ResourceSpec) -> bool {
     spec.settings.as_ref().and_then(|settings| settings.enabled) == Some(true)
-}
-
-fn set_logical_source(
-    subscription: &mut wire::LogicalSubscriptionState,
-    source: Option<wire::Track>,
-    data_v1: Option<wire::DataV1ReceiverOffer>,
-) -> Result<(), OutputError> {
-    if subscription
-        .source
-        .as_ref()
-        .map(|track| &track.publication_id)
-        != source.as_ref().map(|track| &track.publication_id)
-        || subscription.data_v1 != data_v1
-    {
-        subscription.source_revision = subscription
-            .source_revision
-            .checked_add(1)
-            .ok_or(OutputError::Capacity)?;
-        subscription.execution = None;
-    }
-    subscription.source = source;
-    subscription.data_v1 = data_v1;
-    Ok(())
 }
 
 fn publication_key(spec: &wire::ResourceSpec) -> Option<(i32, String)> {

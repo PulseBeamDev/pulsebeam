@@ -119,12 +119,9 @@ impl NativeSession {
                         .rows
                         .get(&Key::Owned(reference))
                         .and_then(|row| row.owned.as_ref())
-                        .is_some_and(|owned| is_observed_intent(&owned.declaration))
+                        .is_some_and(|owned| selector_spec(&owned.declaration).is_some())
                     {
-                        self.finish_source_lookup(
-                            reference,
-                            wire::AbsenceReason::PermissionRevoked,
-                        )?;
+                        self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked)?;
                     } else {
                         self.revoke(reference)?;
                         commands.push(self.retirement_command(reference)?);

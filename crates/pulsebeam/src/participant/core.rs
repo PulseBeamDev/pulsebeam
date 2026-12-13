@@ -2036,28 +2036,11 @@ impl Connection {
                     }
                     return;
                 }
-                if self.receive_direct_data(installation, &message, events) {
-                    return;
-                }
-                if Some(channel) == self.native_channel_id() {
-                    self.handle_native_signaling_message(message);
-                }
+                self.receive_direct_data(installation, &message, events);
             }
             _ => {
                 // tracing::warn!("unhandled event: {e:?}");
             }
-        }
-    }
-
-    fn handle_native_signaling_message(&mut self, message: DataMessage) {
-        let DataMessage::Binary(bytes) = message else {
-            self.disconnect(DisconnectReason::SignalingClosed);
-            return;
-        };
-        if let Some(handoff) = &self.native_handoff
-            && !handoff.input(bytes)
-        {
-            self.disconnect(DisconnectReason::SignalingInput);
         }
     }
 

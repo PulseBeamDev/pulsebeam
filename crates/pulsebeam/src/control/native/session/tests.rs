@@ -1611,7 +1611,6 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
         source: source_id,
         enabled: true,
         ready: true,
-        failed: false,
     };
     let owner = wire::Participant {
         participant_id: track.participant_id.clone(),

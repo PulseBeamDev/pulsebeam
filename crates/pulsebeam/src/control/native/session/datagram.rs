@@ -41,7 +41,10 @@ impl NativeSession {
         if !self.authorization_current(unix_now) {
             return Err(OutputError::AuthorizationExpired.into());
         }
-        let intent = request.intent.as_ref().ok_or(InputError::Revision)?;
+        let intent = request
+            .intent
+            .as_ref()
+            .ok_or(InputError::Resource(Refusal::Structure))?;
         let resource = intent.resource;
         if self.reserves_web_resource_keys && !wire::datagram::is_web_resource_key(resource) {
             return Err(InputError::Resource(Refusal::Structure));
@@ -69,7 +72,7 @@ impl NativeSession {
         };
         let mut command = None;
         if let Some((operation, spec)) = change {
-            if self.apply_change(ExecutionChange::Datagram(operation), spec)? {
+            if self.apply_change(operation, spec)? {
                 command = Some(self.retirement_command(resource)?);
             }
             if self.source_waits.contains_key(&resource) {
@@ -144,8 +147,7 @@ impl NativeSession {
         let mut ready = false;
         if let Some(row) = self.rows.get(&Key::Owned(resource))
             && let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired)
-            && let ExecutionChange::Datagram(operation) = owned.change
-            && operation.revision() == row.value.evaluated_revision
+            && owned.change.revision() == row.value.evaluated_revision
         {
             let outcome = match (&row.value.rejection, row.value.value.as_ref()) {
                 (Some(failure), _) => Some(Outcome::Failure(failure.clone())),
@@ -165,9 +167,6 @@ impl NativeSession {
                             })
                         })
                     }
-                    wire::ExecutionStatus::Failed => {
-                        live.execution_failure.clone().map(Outcome::Failure)
-                    }
                     _ => None,
                 },
                 _ => None,
@@ -175,7 +174,7 @@ impl NativeSession {
             if let Some(outcome) = outcome {
                 ready = matches!(outcome, Outcome::Live(_) | Outcome::Selector(_));
                 reducer
-                    .observe(operation, outcome)
+                    .observe(owned.change, outcome)
                     .map_err(resource_output_error)?;
             }
         }

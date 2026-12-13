@@ -607,7 +607,6 @@ fn contradictory_execution_fact_terminates_its_connection() {
                     .fixture_publication(TrackKind::Data, "contradiction"),
                 enabled: true,
                 ready: true,
-                failed: false,
             },
         )),
     );

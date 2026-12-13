@@ -121,7 +121,6 @@ pub(crate) struct ReceiverExecution {
     pub source: crate::entity::PublicationKey,
     pub enabled: bool,
     pub ready: bool,
-    pub failed: bool,
 }
 
 pub(crate) struct ReceiverRtpConfiguration {

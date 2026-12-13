@@ -175,13 +175,13 @@ impl NativeSession {
         };
         let spec = state.spec.as_ref().ok_or(OutputError::InvalidObservation)?;
         if !self.permits_owned_intent(spec) {
-            return self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked);
+            return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);
         }
         let selector = selector_spec(spec)
             .and_then(SubscriptionSelector::from_wire)
             .ok_or(OutputError::InvalidObservation)?;
         let Some(page) = scan(reference, &self.permissions, selector, after) else {
-            return self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked);
+            return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);
         };
         let work = self
             .selectors

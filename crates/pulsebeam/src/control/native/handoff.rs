@@ -118,7 +118,6 @@ struct DatagramOutput {
 }
 
 pub(crate) struct ControllerHandoff {
-    input: mailbox::Receiver<Vec<u8>>,
     datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
     opened: mailbox::Receiver<Opened>,
@@ -126,7 +125,6 @@ pub(crate) struct ControllerHandoff {
     commands: mailbox::Sender<ExecutionCommand>,
     output: mailbox::Sender<SignalingOutput>,
     datagram_output: mailbox::Sender<DatagramOutput>,
-    next_input: Option<Vec<u8>>,
     next_datagram: Option<Vec<u8>>,
     next_fact: Option<Fact>,
     next_opened: Option<Opened>,
@@ -135,7 +133,6 @@ pub(crate) struct ControllerHandoff {
 }
 
 pub(crate) struct EndpointHandoff {
-    input: mailbox::Sender<Vec<u8>>,
     datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
     opened: mailbox::Sender<Opened>,
@@ -153,7 +150,6 @@ pub(crate) fn pair(
     readiness: mailbox::Sender<ConnectionId>,
 ) -> (ControllerHandoff, EndpointHandoff) {
     let capacity = const { NonZeroUsize::new(INPUT_FRAMES).unwrap() };
-    let (input_tx, input_rx) = mailbox::bounded(capacity);
     let (datagram_tx, datagram_rx) = mailbox::bounded(capacity);
     let (facts_tx, facts_rx) = mailbox::bounded(const { NonZeroUsize::new(FACTS).unwrap() });
     let (opened_tx, opened_rx) = mailbox::bounded(NonZeroUsize::MIN);
@@ -168,7 +164,6 @@ pub(crate) fn pair(
         sender: readiness,
     });
     let controller = ControllerHandoff {
-        input: input_rx,
         datagrams: datagram_rx,
         facts: facts_rx,
         opened: opened_rx,
@@ -176,7 +171,6 @@ pub(crate) fn pair(
         commands: commands_tx,
         output: output_tx,
         datagram_output: datagram_output_tx,
-        next_input: None,
         next_datagram: None,
         next_fact: None,
         next_opened: None,
@@ -184,7 +178,6 @@ pub(crate) fn pair(
         signal: signal.clone(),
     };
     let endpoint = EndpointHandoff {
-        input: input_tx,
         datagrams: datagram_tx,
         facts: facts_tx,
         opened: opened_tx,
@@ -217,12 +210,6 @@ impl ControllerHandoff {
     // One metadata-only shard wake may be outstanding, including in controller egress.
     pub(crate) fn wake_endpoint(&self) -> bool {
         self.signal.state.fetch_or(ENDPOINT_READY, Ordering::AcqRel) & ENDPOINT_READY == 0
-    }
-
-    pub(crate) fn input(&mut self) -> Option<Vec<u8>> {
-        self.next_input
-            .take()
-            .or_else(|| self.input.try_recv().ok())
     }
 
     pub(crate) fn datagram(&mut self) -> Option<Vec<u8>> {
@@ -304,12 +291,11 @@ impl ControllerHandoff {
         self.next_opened = self.opened();
         self.next_progress = self.progress();
         self.next_fact = self.fact();
-        self.next_input = self.input();
         self.next_datagram = self.datagram();
         if self.next_opened.is_some()
             || self.next_progress.is_some()
             || self.next_fact.is_some()
-            || (input_ready && (self.next_input.is_some() || self.next_datagram.is_some()))
+            || (input_ready && self.next_datagram.is_some())
         {
             self.signal.notify()
         } else {
@@ -344,20 +330,6 @@ impl EndpointHandoff {
             self.next_command = self.receive_command();
         }
         self.next_command.is_some()
-    }
-
-    // False is terminal for this connection, never permission to discard and continue.
-    #[must_use]
-    pub(crate) fn input(&self, bytes: impl AsRef<[u8]>) -> bool {
-        let bytes = bytes.as_ref();
-        // Bound before copying; RTC's refcounted receive allocation stays on its owning core.
-        if bytes.len() > pulsebeam_proto::state::codec::MAX_FRAME_SIZE
-            || self.input.try_send(bytes.to_vec()).is_err()
-        {
-            self.signal.fail_lane("input");
-            return false;
-        }
-        self.signal.notify()
     }
 
     // Control datagrams may be lost. A full input lane drops the datagram

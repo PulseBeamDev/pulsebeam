@@ -1,4 +1,4 @@
-use super::native_data::{execution_bytes, unix_now};
+use super::native_data::execution_bytes;
 use super::*;
 use crate::control::native::Preparation;
 use crate::control::native::{
@@ -39,7 +39,6 @@ pub(super) struct Receiver {
     handle: Option<TrackHandle>,
     direct: BTreeMap<std::num::NonZeroU64, crate::fabric::Match>,
     enabled: bool,
-    failed: bool,
     pub(super) opened: bool,
     pub(super) installation: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(super) retiring: bool,
@@ -66,7 +65,6 @@ impl Receiver {
             source: self.source,
             enabled,
             ready,
-            failed: self.failed,
         }
     }
 }
@@ -199,7 +197,6 @@ impl NativeReceivers {
 
     fn receiver_ready(&self, receiver: &Receiver) -> bool {
         receiver.enabled
-            && !receiver.failed
             && receiver.installed()
             && !receiver.retiring
             && (receiver.direct.values().any(crate::fabric::Match::is_live)
@@ -657,7 +654,6 @@ impl Connection {
                 handle: None,
                 direct: BTreeMap::new(),
                 enabled: false,
-                failed: false,
                 transport,
                 fabric,
                 fabric_bound: false,
@@ -924,7 +920,6 @@ impl Connection {
             || receiver.source != grant.publication()
             || !receiver.opened
             || !receiver.enabled
-            || receiver.failed
             || receiver.retiring
             || self
                 .native_receivers
@@ -951,7 +946,6 @@ impl Connection {
         if self.native_callback_fenced(reference)
             || receiver.source != grant.publication()
             || !receiver.opened
-            || receiver.failed
             || receiver.retiring
             || source.profile() != pulsebeam_core::fabric::Profile::ByteRecord
             || source.data_incarnation() != fabric.endpoint.map(|endpoint| endpoint.source)
@@ -1294,7 +1288,6 @@ impl Connection {
         let enabled = policy.enabled;
         let handle = source.handle;
         let ready = enabled
-            && !receiver.failed
             && (source.bound && handle.is_some()
                 || receiver.direct.values().any(crate::fabric::Match::is_live));
         let execution = receiver.execution(enabled, ready);
@@ -1339,52 +1332,11 @@ impl Connection {
             }
         }
         receiver.handle = handle;
-        events.set_owned_subscription(
-            reference,
-            receiver.source_room,
-            receiver.source,
-            enabled && !receiver.failed,
-        );
+        events.set_owned_subscription(reference, receiver.source_room, receiver.source, enabled);
         if ready && self.local_rtp_receiver(reference).is_some() {
             events.stage_local_rtp_receiver(reference);
         }
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
-    }
-
-    pub(super) fn apply_native_receiver_failure(
-        &mut self,
-        scope: crate::participant::policy::ExecutionScope,
-        events: &mut impl ParticipantSink,
-    ) {
-        if !self.native_execution.advance(scope) || !self.native_scope_authorized(scope, unix_now())
-        {
-            return;
-        }
-        let reference = scope.binding;
-        let Some(receiver) = self
-            .native_receivers
-            .receivers
-            .get_mut(&reference)
-            .filter(|receiver| !receiver.retiring && receiver.opened && !receiver.failed)
-        else {
-            return;
-        };
-        if !matches!(&receiver.transport, ReceiveTransport::Rtp(_)) {
-            return;
-        }
-        receiver.failed = true;
-        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
-            return;
-        };
-        let source = receiver.source;
-        let source_room = receiver.source_room;
-        let demand = receiver.enabled && !receiver.failed;
-        let ready = self.native_receivers.receiver_ready(receiver);
-        if self.apply_native_receiver_gate(reference, ready).is_err() {
-            self.disconnect(DisconnectReason::SignalingOutput);
-            return;
-        }
-        events.set_owned_subscription(reference, source_room, source, demand);
     }
 
     pub(super) fn quiesce_native_receivers(&mut self) {
@@ -1576,14 +1528,13 @@ impl Connection {
         if self.disconnect_reason.is_some()
             || self
                 .authorization_expiry
-                .is_none_or(|expiry| expiry.is_expired_at(unix_now()))
+                .is_none_or(|expiry| expiry.is_expired_at(super::native_data::unix_now()))
         {
             return;
         }
         let receivers = &mut self.native_receivers;
         for receiver in receivers.receivers.values_mut() {
             let ready = receiver.enabled
-                && !receiver.failed
                 && receiver.opened
                 && !receiver.retiring
                 && receivers

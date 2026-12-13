@@ -622,7 +622,6 @@ impl ControllerActor {
             };
             match key {
                 InterestKey::Exact(_) | InterestKey::Read { .. } => {
-                    service.handler.model.source_lookup_changed();
                     service.handler.model.source_wait_changed();
                 }
                 InterestKey::Selector(..) => {

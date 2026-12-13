@@ -64,7 +64,6 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
                 source: target,
                 enabled: true,
                 ready: true,
-                failed: false,
             })),
             released: false,
             unix_now: 100,
@@ -102,7 +101,6 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
                 source: replacement,
                 enabled: true,
                 ready: false,
-                failed: false,
             },
         })
         .unwrap();

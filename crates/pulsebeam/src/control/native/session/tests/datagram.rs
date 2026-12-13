@@ -267,11 +267,11 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert!(reoffer(&mut model, a).1.is_none());
 
     model
-        .observe_execution_result(SECOND, wire::ExecutionStatus::WaitingForSource, None)
+        .observe_execution_result(SECOND, wire::ExecutionStatus::WaitingForSource)
         .unwrap();
     assert!(reoffer(&mut model, b.clone()).1.is_none());
     model
-        .observe_execution_result(SECOND, wire::ExecutionStatus::Installed, None)
+        .observe_execution_result(SECOND, wire::ExecutionStatus::Installed)
         .unwrap();
     assert_eq!(reoffer(&mut model, b.clone()).1.unwrap().version, b_version);
 
