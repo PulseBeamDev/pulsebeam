@@ -77,6 +77,7 @@ struct Pair {
     remote: SocketAddr,
     received: Vec<str0m::rtp::RtpPacket>,
     resource_channel: Option<str0m::channel::ChannelId>,
+    resource_sequence: u16,
     data_received: Vec<str0m::channel::ChannelData>,
     refresh: Vec<str0m::media::KeyframeRequest>,
     output_form: Option<pulsebeam_rtc::RtpExtensionForm>,
@@ -561,6 +562,7 @@ fn endpoint_pair_at(
         remote,
         received: Vec::new(),
         resource_channel,
+        resource_sequence: 0,
         data_received: Vec::new(),
         refresh: Vec::new(),
         output_form,
@@ -584,13 +586,14 @@ fn reliable_native_data_uses_the_exact_sctp_packet_match() {
     exercise_native_topic(pulsebeam_proto::state::DataDelivery::Ordered);
 }
 
-const TOPIC_RESOURCE: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
+const FIRST_RESOURCE: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
+const SECOND_RESOURCE: u64 = FIRST_RESOURCE + 1;
 
 impl Pair {
     fn send_resource(
         &mut self,
         owner: &mut Connection,
-        request: pulsebeam_proto::state::ResourceRequest,
+        request: &pulsebeam_proto::state::ResourceRequest,
     ) {
         use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
         use pulsebeam_proto::state::datagram::{MAX_CONTROL_BYTES, encode_resource_request};
@@ -601,13 +604,83 @@ impl Pair {
             }
             self.step(owner, None);
         }
-        let payload = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
+        let payload = encode_resource_request(request, MAX_CONTROL_BYTES).unwrap();
         let packet = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES)
             .unwrap()
-            .packet(0, 0, &payload)
+            .packet(self.resource_sequence, 0, &payload)
             .unwrap();
+        self.resource_sequence += 1;
         assert!(self.peer.channel(id).unwrap().write(true, &packet).unwrap());
         self.step(owner, None);
+    }
+
+    fn send_media(
+        &mut self,
+        owner: &mut Connection,
+        control: &mut crate::control::native::fixture::NativeControl,
+        resource: u64,
+        source: Option<&crate::track::Track>,
+        rtp: &pulsebeam_proto::state::RtpParameters,
+        receive: Option<pulsebeam_proto::state::resource_settings::Receive>,
+    ) -> pulsebeam_proto::state::ResourceRequest {
+        use pulsebeam_proto::{
+            native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile},
+            state::{self as wire, control_intent::Action, resource_request::Attachment},
+        };
+        let settings = Some(wire::ResourceSettings {
+            enabled: Some(true),
+            receive,
+        });
+        let (direction, action) = match source {
+            None => (
+                Direction::ClientToEdge,
+                Action::Publication(wire::ControlPublication {
+                    name: "selected".into(),
+                    profile_id: 1,
+                    settings,
+                    ..Default::default()
+                }),
+            ),
+            Some(track) => (
+                Direction::EdgeToClient,
+                Action::Subscription(wire::ControlSubscription {
+                    room: track.meta().room.room.to_string(),
+                    publication_id: track.id().as_str(),
+                    profile_id: 1,
+                    settings,
+                    ..Default::default()
+                }),
+            ),
+        };
+        if resource == FIRST_RESOURCE {
+            let form = if rtp.extmap_allow_mixed == Some(true) {
+                ExtensionForm::Mixed
+            } else if rtp.header_extensions.iter().any(|ext| ext.id > 14) {
+                ExtensionForm::TwoByte
+            } else {
+                ExtensionForm::OneByte
+            };
+            control.web_profiles(vec![
+                RtpProfile::from_applied_media(1, direction, ResourceCarrier::Web, form, rtp)
+                    .unwrap(),
+            ]);
+        }
+        let request = wire::ResourceRequest {
+            generation: 1,
+            intent: Some(wire::ControlIntent {
+                resource,
+                revision: 1,
+                action: Some(action),
+            }),
+            attachment: Some(Attachment::Web(
+                wire::WebRtpInstance::try_from(rtp).unwrap(),
+            )),
+        };
+        self.send_resource(owner, &request);
+        control
+            .service(|id| source.filter(|track| track.id() == id))
+            .unwrap();
+        request
     }
 }
 
@@ -644,7 +717,7 @@ fn topic_request(
     wire::ResourceRequest {
         generation: 1,
         intent: Some(wire::ControlIntent {
-            resource: TOPIC_RESOURCE,
+            resource: FIRST_RESOURCE,
             revision: 1,
             action: Some(action),
         }),
@@ -655,7 +728,7 @@ fn topic_request(
     }
 }
 
-fn topic_confirmation(
+fn fabric_confirmation(
     control: &mut crate::control::native::fixture::NativeControl,
     owner: &mut Connection,
     source: Option<&crate::track::Track>,
@@ -669,10 +742,11 @@ fn topic_confirmation(
         .unwrap()
         .result
         .unwrap();
-    assert_eq!((result.resource, result.revision), (TOPIC_RESOURCE, 1));
+    assert_eq!(result.revision, 1);
     let Some(Outcome::Live(live)) = result.outcome else {
         panic!("expected live resource: {result:?}")
     };
+    assert_eq!(result.resource, live.binding_id);
     Some(live)
 }
 
@@ -706,7 +780,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
     publisher.connect(shard.publisher());
     subscriber.connect(shard.receiver());
 
-    publisher.send_resource(shard.publisher(), topic_request(None, sid, delivery));
+    publisher.send_resource(shard.publisher(), &topic_request(None, sid, delivery));
     control.service(|_| None).unwrap();
     let (owner, mut sink) = shard.publisher_with_sink();
     owner.begin_native_control_turn(publisher.clock.monotonic, &mut sink);
@@ -716,9 +790,9 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         publisher.step_with_sink(owner, None, &mut sink);
     }
     assert!(publisher.peer.channel(peer_channel).is_some());
-    assert!(topic_confirmation(&mut control, shard.publisher(), None).is_none());
+    assert!(fabric_confirmation(&mut control, shard.publisher(), None).is_none());
     shard.flush_receiver_feedback_with_clock(|| publisher.clock.monotonic);
-    let live = topic_confirmation(&mut control, shard.publisher(), None)
+    let live = fabric_confirmation(&mut control, shard.publisher(), None)
         .expect("shard acknowledged the publisher route");
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
     let track = shard.take_published_track(id).unwrap();
@@ -752,7 +826,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         sid,
         delivery,
     );
-    let reference = TOPIC_RESOURCE;
+    let reference = FIRST_RESOURCE;
     let sctp = shard
         .publisher()
         .native_data
@@ -874,7 +948,7 @@ fn exercise_direct_data_match(
         .next()
         .unwrap();
     assert_eq!(report.state, crate::fabric::InstallState::Installed);
-    let installed = topic_confirmation(subscriber_control, shard.receiver(), Some(track))
+    let installed = fabric_confirmation(subscriber_control, shard.receiver(), Some(track))
         .expect("the exact match acknowledges the prepared subscription");
     assert_eq!(installed.publication_id, id.as_str());
     assert_eq!(installed.binding_id, reference);
@@ -962,7 +1036,7 @@ fn fabric_native_control(
     now: u64,
 ) -> crate::control::native::fixture::NativeControl {
     use pulsebeam_proto::native_lite::{Direction, RtpProfile};
-    let mut control = fabric_native_control_with_capabilities(config, now, Instant::now(), None);
+    let mut control = fabric_native_control_with_capabilities(config, now, None);
     control.web_profiles(vec![
         RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
         RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
@@ -973,12 +1047,11 @@ fn fabric_native_control(
 fn fabric_native_control_with_capabilities(
     config: &mut ConnectionConfig,
     now: u64,
-    rtc_now: Instant,
     capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
 ) -> crate::control::native::fixture::NativeControl {
     use crate::control::native::fixture::NativeControl;
     let expiry = now.checked_add(60).unwrap();
-    let (mut control, handoff) = NativeControl::new(
+    let (control, handoff) = NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
@@ -988,43 +1061,7 @@ fn fabric_native_control_with_capabilities(
     config.authorization_expiry =
         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry));
     config.resources.native_handoff = Some(handoff);
-    control.set_cid(crate::media::ChannelId::from_value(0), rtc_now);
     control
-}
-
-fn fabric_confirmation<T>(
-    control: &mut crate::control::native::fixture::NativeControl,
-    owner: &mut Connection,
-    source: Option<&crate::track::Track>,
-    pick: impl Fn(pulsebeam_proto::state::confirmed_state::Value) -> Option<T>,
-) -> Option<T> {
-    use pulsebeam_proto::state::{codec, resource_key};
-    for _ in 0..32 {
-        control
-            .service_with_lookup(|id| source.filter(|track| track.id() == id), |_| source)
-            .unwrap();
-        let handoff = owner.native_handoff.as_mut().unwrap();
-        let output = handoff.output()?;
-        let batch = codec::decode_server(&output.bytes).unwrap();
-        assert!(
-            handoff.progress(crate::participant::signaling::SignalingProgress {
-                sequence: output.sequence,
-                cid: output.cid,
-                at: Instant::now(),
-            })
-        );
-        for record in batch.records {
-            if record.key.and_then(|key| key.key) == Some(resource_key::Key::Owned(1))
-                && let Some(value) = record
-                    .confirmed
-                    .and_then(|confirmed| confirmed.value)
-                    .and_then(&pick)
-            {
-                return Some(value);
-            }
-        }
-    }
-    panic!("control output did not quiesce");
 }
 
 fn prepare_fabric_test_subscription(
@@ -1043,7 +1080,7 @@ fn prepare_fabric_test_subscription(
         .unwrap();
     subscriber.send_resource(
         shard.receiver(),
-        topic_request(Some(track), stream, delivery),
+        &topic_request(Some(track), stream, delivery),
     );
     control.service(|_| Some(track)).unwrap();
     let (owner, mut sink) = shard.receiver_with_sink();
@@ -1053,7 +1090,7 @@ fn prepare_fabric_test_subscription(
         subscriber.step_with_sink(owner, None, &mut sink);
     }
     shard.flush_receiver_feedback();
-    assert!(topic_confirmation(control, shard.receiver(), Some(track)).is_none());
+    assert!(fabric_confirmation(control, shard.receiver(), Some(track)).is_none());
 }
 
 #[test]
@@ -3408,7 +3445,6 @@ fn submit_direct_video(
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     use crate::control::native::fixture::audio_receiver;
-    use crate::participant::core::native_data::tests::frame_for;
     use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
     use pulsebeam_proto::state as wire;
     use str0m::media::{Direction, MediaKind};
@@ -3447,7 +3483,6 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     let mut control = fabric_native_control_with_capabilities(
         &mut config,
         native_data::unix_now(),
-        rx.clock.monotonic,
         Some(capabilities),
     );
     control
@@ -3456,63 +3491,52 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
             room_id: source.meta().room.room.as_str().into(),
         })
         .unwrap();
-    control.observe_candidate(&source).unwrap();
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
-    let channel = crate::media::ChannelId::from_value(
-        pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL,
-    );
-    for _ in 0..40 {
-        if path.receiver().web_resource_channel == Some(channel) {
-            break;
-        }
-        rx.step(path.receiver(), None);
-    }
-    assert_eq!(path.receiver().web_resource_channel, Some(channel));
-    let now = rx.clock.monotonic;
     let mut sink = MockParticipantSink::new();
-    for (reference, mid, ssrc) in [(1, "audio", 7), (2, "second", 8)] {
-        let mut spec = audio_receiver(publication, source.meta().room.room.as_str());
-        let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-            &mut spec.declaration
-        else {
-            panic!("receiver fixture")
-        };
-        let Some(wire::track_binding::Transport::Rtp(rtp)) =
-            &mut subscription.binding.as_mut().unwrap().transport
-        else {
-            panic!("RTP fixture")
-        };
-        rtp.mid = mid.into();
-        rtp.codec.as_mut().unwrap().format.clone_from(&audio.format);
-        rtp.encodings[0].ssrc = Some(ssrc);
-        let bytes = frame_for(
-            reference,
-            reference,
-            wire::desired_state::Value::Present(Box::new(spec)),
-        );
-        path.receiver()
-            .handle_native_signaling_message(DataMessage::Binary(bytes.into()));
-        control.service(|_| Some(&source)).unwrap();
-        path.receiver().begin_native_control_turn(now, &mut sink);
-        let mut api = rx.peer.direct_api();
-        let peer_mid = str0m::media::Mid::from(mid);
-        api.declare_media(peer_mid, MediaKind::Audio);
-        api.expect_stream_rx(ssrc.into(), None, peer_mid, None);
-    }
+    let [_, second] = [(FIRST_RESOURCE, "audio", 7), (SECOND_RESOURCE, "second", 8)].map(
+        |(reference, mid, ssrc)| {
+            let mut spec = audio_receiver(publication, source.meta().room.room.as_str());
+            let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
+                &mut spec.declaration
+            else {
+                panic!("receiver fixture")
+            };
+            let Some(wire::track_binding::Transport::Rtp(rtp)) =
+                &mut subscription.binding.as_mut().unwrap().transport
+            else {
+                panic!("RTP fixture")
+            };
+            rtp.mid = mid.into();
+            rtp.codec.as_mut().unwrap().format.clone_from(&audio.format);
+            rtp.encodings[0].ssrc = Some(ssrc);
+            let request = rx.send_media(
+                path.receiver(),
+                &mut control,
+                reference,
+                Some(&source),
+                rtp,
+                spec.settings.unwrap().receive,
+            );
+            path.receiver()
+                .begin_native_control_turn(rx.clock.monotonic, &mut sink);
+            let mut api = rx.peer.direct_api();
+            let peer_mid = str0m::media::Mid::from(mid);
+            api.declare_media(peer_mid, MediaKind::Audio);
+            api.expect_stream_rx(ssrc.into(), None, peer_mid, None);
+            request
+        },
+    );
     assert_eq!(
         sink.owned_subscriptions,
-        [(1, publication, true), (2, publication, true)]
+        [
+            (FIRST_RESOURCE, publication, true),
+            (SECOND_RESOURCE, publication, true)
+        ]
     );
-    let execution = |value| match value {
-        wire::confirmed_state::Value::Owned(live) => Some(live.execution),
-        _ => None,
-    };
-    assert_eq!(
-        fabric_confirmation(&mut control, path.receiver(), Some(&source), execution),
-        Some(wire::ExecutionStatus::WaitingForSource as i32)
-    );
-    path.set_receivers(&[Some(1), Some(2)]);
+    assert!(fabric_confirmation(&mut control, path.receiver(), Some(&source)).is_none());
+    let expected = [Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)];
+    path.set_receivers(&expected);
     assert!(
         path.receiver()
             .take_direct_install_reports()
@@ -3528,10 +3552,19 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
             report.authority.grant().target().receiver
         })
         .collect();
-    assert_eq!(installed, [Some(1), Some(2)]);
+    assert_eq!(installed, expected);
+    let first = fabric_confirmation(&mut control, path.receiver(), Some(&source)).unwrap();
     assert_eq!(
-        fabric_confirmation(&mut control, path.receiver(), Some(&source), execution),
-        Some(wire::ExecutionStatus::Installed as i32)
+        (first.binding_id, first.publication_id),
+        (FIRST_RESOURCE, publication.as_str())
+    );
+    // Both installs settled in one turn, but the output mailbox holds one reply.
+    assert!(fabric_confirmation(&mut control, path.receiver(), Some(&source)).is_none());
+    rx.send_resource(path.receiver(), &second);
+    let live = fabric_confirmation(&mut control, path.receiver(), Some(&source)).unwrap();
+    assert_eq!(
+        (live.binding_id, live.publication_id),
+        (SECOND_RESOURCE, publication.as_str())
     );
 
     for sequence in [100, 101, 102] {
@@ -3552,7 +3585,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
                 })
                 .expect("exact Native RTC handoff");
             if sequence == 101 {
-                path.prove_scoped_tcp_cutoff(admitted, Some(2));
+                path.prove_scoped_tcp_cutoff(admitted, Some(SECOND_RESOURCE));
             } else {
                 submit_direct_video(&mut rx, &mut path, admitted);
             }
@@ -3571,14 +3604,13 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         actual.sort_unstable();
         assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
         if sequence == 100 {
-            path.set_receivers(&[Some(2)]);
+            path.set_receivers(&[Some(SECOND_RESOURCE)]);
         }
     }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
-    use crate::participant::core::native_data::tests::frame_for;
     use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
     use pulsebeam_core::{
         dd::{
@@ -3623,17 +3655,16 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             .filter_map(|cap| cap.format.as_ref())
             .find(|format| format.mime_type == mime)
             .unwrap();
-        let configure = |config: &mut ConnectionConfig, now| {
+        let configure = |config: &mut ConnectionConfig| {
             crate::control::rtp::initialize(&mut config.rtc.connection, &caps).unwrap();
             fabric_native_control_with_capabilities(
                 config,
                 native_data::unix_now(),
-                now,
                 Some(caps.clone()),
             )
         };
-        let mut tx_control = configure(&mut sender, tx.clock.monotonic);
-        let mut rx_control = configure(&mut receiver, rx.clock.monotonic);
+        let mut tx_control = configure(&mut sender);
+        let mut rx_control = configure(&mut receiver);
         let mut origin = DirectRtpOrigin::new(sender);
         tx.connect(origin.with_sink().0);
         let tx_mid = str0m::media::Mid::from("seltx");
@@ -3684,93 +3715,80 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             .filter_map(|line| line.strip_prefix(&feedback_prefix))
             .map(str::to_owned)
             .collect();
-        let binding = |mid: String, ssrc, receiving: bool| wire::TrackBinding {
-            transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
-                extmap_allow_mixed: (selected || !receiving).then_some(true),
-                mid,
-                codec: Some(wire::RtpCodecParameters {
-                    payload_type: Some(u32::from(if receiving { rx_pt } else { tx_pt })),
-                    rtx_payload_type: receiving.then_some(u32::from(rx_rtx)),
-                    format: Some(format.clone()),
-                    feedback: if receiving {
-                        answer_feedback.clone()
-                    } else {
-                        vec![wire::RtcpFeedback::TransportCc.as_str().into()]
-                    },
-                }),
-                encodings: vec![wire::RtpEncodingParameters {
-                    ssrc: Some(ssrc),
-                    rtx_ssrc: receiving.then_some(repair),
-                    scalability_mode: (!receiving && selected).then(|| {
-                        if temporal {
-                            wire::RtpScalabilityMode::L1t3
-                        } else {
-                            wire::RtpScalabilityMode::L2t1
-                        }
-                        .as_str()
-                        .into()
-                    }),
-                    ..Default::default()
-                }],
-                rtcp: Some(wire::RtcpParameters {
-                    cname: if receiving && !selected {
-                        answer
-                            .lines()
-                            .find_map(|line| line.strip_prefix(&answer_cname))
-                            .unwrap()
-                            .into()
-                    } else {
-                        "native-rtc".into()
-                    },
-                    reduced_size: receiving
-                        && !selected
-                        && answer.lines().any(|line| line == "a=rtcp-rsize"),
-                }),
-                header_extensions: if receiving && !selected {
-                    answer_extensions.clone()
+        let binding = |mid: String, ssrc, receiving: bool| wire::RtpParameters {
+            extmap_allow_mixed: Some(
+                selected || !receiving || answer.lines().any(|line| line == "a=extmap-allow-mixed"),
+            ),
+            mid,
+            codec: Some(wire::RtpCodecParameters {
+                payload_type: Some(u32::from(if receiving { rx_pt } else { tx_pt })),
+                rtx_payload_type: receiving.then_some(u32::from(rx_rtx)),
+                format: Some(format.clone()),
+                feedback: if receiving {
+                    answer_feedback.clone()
                 } else {
-                    [
-                        (4, wire::RtpHeaderExtensionType::RtpHeaderExtensionMid),
-                        (
-                            3,
-                            wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01,
-                        ),
-                        (
-                            13,
-                            wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor,
-                        ),
-                    ]
-                    .into_iter()
-                    .filter(|(id, _)| selected || *id != 13)
-                    .map(|(id, ext)| wire::RtpHeaderExtensionParameters {
-                        id,
-                        uri: ext.as_str().into(),
-                    })
-                    .collect()
+                    vec![wire::RtcpFeedback::TransportCc.as_str().into()]
                 },
-            })),
+            }),
+            encodings: vec![wire::RtpEncodingParameters {
+                ssrc: Some(ssrc),
+                rtx_ssrc: receiving.then_some(repair),
+                scalability_mode: (!receiving && selected).then(|| {
+                    if temporal {
+                        wire::RtpScalabilityMode::L1t3
+                    } else {
+                        wire::RtpScalabilityMode::L2t1
+                    }
+                    .as_str()
+                    .into()
+                }),
+                ..Default::default()
+            }],
+            rtcp: Some(wire::RtcpParameters {
+                cname: if receiving && !selected {
+                    answer
+                        .lines()
+                        .find_map(|line| line.strip_prefix(&answer_cname))
+                        .unwrap()
+                        .into()
+                } else {
+                    "native-rtc".into()
+                },
+                reduced_size: receiving
+                    && !selected
+                    && answer.lines().any(|line| line == "a=rtcp-rsize"),
+            }),
+            header_extensions: if receiving && !selected {
+                answer_extensions.clone()
+            } else {
+                [
+                    (4, wire::RtpHeaderExtensionType::RtpHeaderExtensionMid),
+                    (
+                        3,
+                        wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01,
+                    ),
+                    (
+                        13,
+                        wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(id, _)| selected || *id != 13)
+                .map(|(id, ext)| wire::RtpHeaderExtensionParameters {
+                    id,
+                    uri: ext.as_str().into(),
+                })
+                .collect()
+            },
         };
-        let settings = Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        });
-        let desired = |spec| frame_for(1, 1, wire::desired_state::Value::Present(Box::new(spec)));
-        tx_control
-            .apply_input(&desired(wire::ResourceSpec {
-                settings,
-                declaration: Some(wire::resource_spec::Declaration::Publication(
-                    wire::PublicationSpec {
-                        track_id: "selected".into(),
-                        kind: Some(wire::publication_spec::Kind::Video(
-                            wire::VideoPublication {
-                                binding: Some(binding(tx_mid.to_string(), tx_ssrc, false)),
-                            },
-                        )),
-                    },
-                )),
-            }))
-            .unwrap();
-        tx_control.service(|_| None).unwrap();
+        tx.send_media(
+            origin.with_sink().0,
+            &mut tx_control,
+            FIRST_RESOURCE,
+            None,
+            &binding(tx_mid.to_string(), tx_ssrc, false),
+            None,
+        );
         {
             let (owner, mut sink) = origin.with_sink();
             owner.begin_native_control_turn(tx.clock.monotonic, &mut sink);
@@ -3790,33 +3808,28 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 room_id: source.meta().room.room.as_str().into(),
             })
             .unwrap();
-        rx_control.observe_candidate(&source).unwrap();
-        let receiver_spec = wire::ResourceSpec {
-            settings: Some(wire::ResourceSettings {
-                enabled: Some(true),
-                receive: Some(wire::resource_settings::Receive::Video(
-                    wire::VideoReceiveOptions {
-                        max_height: selected.then_some(180),
-                        ..Default::default()
-                    },
-                )),
-            }),
-            declaration: Some(wire::resource_spec::Declaration::Subscription(
-                wire::SubscriptionSpec {
-                    publication_id: publication.as_str(),
-                    kind: wire::TrackKind::Video as i32,
-                    source_room: source.meta().room.room.as_str().into(),
-                    binding: Some(binding(mid.as_str().into(), rx_ssrc, true)),
+        rx.send_media(
+            path.receiver(),
+            &mut rx_control,
+            FIRST_RESOURCE,
+            Some(&source),
+            &binding(mid.as_str().into(), rx_ssrc, true),
+            Some(wire::resource_settings::Receive::Video(
+                wire::VideoReceiveOptions {
+                    max_height: selected.then_some(180),
+                    ..Default::default()
                 },
             )),
-        };
-        rx_control.apply_input(&desired(receiver_spec)).unwrap();
-        rx_control.service(|_| Some(&source)).unwrap();
+        );
         let mut sink = MockParticipantSink::new();
         path.receiver()
             .begin_native_control_turn(rx.clock.monotonic, &mut sink);
-        assert_eq!(sink.owned_subscriptions, [(1, publication, true)]);
-        path.set_receivers(&[Some(1)]);
+        assert!(fabric_confirmation(&mut rx_control, path.receiver(), Some(&source)).is_none());
+        assert_eq!(
+            sink.owned_subscriptions,
+            [(FIRST_RESOURCE, publication, true)]
+        );
+        path.set_receivers(&[Some(FIRST_RESOURCE)]);
         path.drive_fabric();
         assert_eq!(
             path.receiver()
@@ -3825,6 +3838,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 .unwrap()
                 .state,
             crate::fabric::InstallState::Installed
+        );
+        let live = fabric_confirmation(&mut rx_control, path.receiver(), Some(&source)).unwrap();
+        assert_eq!(
+            (live.binding_id, live.publication_id),
+            (FIRST_RESOURCE, publication.as_str())
         );
         if !selected {
             for sequence in [100, 101] {
@@ -3840,7 +3858,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     })
                     .expect("whole Native picture reached RTC");
                 if sequence == 101 {
-                    path.prove_scoped_tcp_cutoff(handoff, Some(1));
+                    path.prove_scoped_tcp_cutoff(handoff, Some(FIRST_RESOURCE));
                 } else {
                     submit_direct_video(&mut rx, &mut path, handoff);
                     let packet = rx.received.pop().unwrap();
@@ -3971,7 +3989,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     })
                     .expect("complete selected picture reached RTC");
                 if cutoff {
-                    path.prove_scoped_tcp_cutoff(handoff, Some(1));
+                    path.prove_scoped_tcp_cutoff(handoff, Some(FIRST_RESOURCE));
                     break;
                 }
                 submit_direct_video(&mut rx, &mut path, handoff);

@@ -190,14 +190,6 @@ impl NativeControl {
         &mut self,
         source: impl Fn(PublicationKey) -> Option<&'a Track>,
     ) -> Result<(), InputError> {
-        self.service_with_lookup(source, |_| None)
-    }
-
-    pub(crate) fn service_with_lookup<'a>(
-        &mut self,
-        source: impl Fn(PublicationKey) -> Option<&'a Track>,
-        lookup: impl Fn(&pulsebeam_proto::state::LogicalSourceAddress) -> Option<&'a Track>,
-    ) -> Result<(), InputError> {
         while self.ready.try_recv().is_ok() {}
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -222,12 +214,7 @@ impl NativeControl {
                         publisher: publishers.get(&track.meta().origin)?,
                     })
                 },
-                |address| {
-                    std::task::Poll::Ready(lookup(address).map(|track| ResolvedSource {
-                        track,
-                        publisher: &track.meta().origin,
-                    }))
-                },
+                |_| std::task::Poll::Ready(None),
                 |_, _, _, _| None,
             )
             .map(|_| ())
