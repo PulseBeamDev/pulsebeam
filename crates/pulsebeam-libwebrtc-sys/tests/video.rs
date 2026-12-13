@@ -2574,8 +2574,6 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
             None
         })
         .expect("remote video transceiver did not arrive");
-    // TrackAdded also owns a receiver/peer. Retire unused observation handles
-    // before asserting final native codec destruction below.
     drop(bob_events);
     assert_eq!(
         remote.current_direction(),

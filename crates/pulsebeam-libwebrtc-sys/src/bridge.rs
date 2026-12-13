@@ -1902,7 +1902,6 @@ pub(super) mod ffi {
         ice_restart: bool,
         use_rtp_mux: bool,
         raw_packetization_for_video: bool,
-        simulcast_layers: i32,
         use_obsolete_sctp_sdp: bool,
     }
 
@@ -2114,7 +2113,6 @@ pub(super) mod ffi {
         stable_writable_connection_ping_interval_ms: FfiOptionalI32,
         report_usage_pattern_delay_ms: FfiOptionalI32,
         network_preference: FfiOptionalI32,
-        sdp_semantics: u8,
         crypto_options: FfiCryptoOptions,
         offer_extmap_allow_mixed: bool,
         turn_logging_id: String,
@@ -2249,10 +2247,6 @@ pub(super) mod ffi {
         reason: Vec<u8>,
         estimated_disconnected_time_ms: i64,
         retained_bytes: usize,
-    }
-    struct FfiTrackArrival {
-        receiver: UniquePtr<NativeRtpReceiver>,
-        streams: UniquePtr<NativeMediaStreams>,
     }
     struct FfiPeerChannelMessage {
         unix_timestamp_ms: i64,
@@ -5777,11 +5771,6 @@ pub(super) mod ffi {
             streams: &NativeMediaStreams,
             index: usize,
         ) -> UniquePtr<NativeMediaStream>;
-        fn peer_take_stream_event(
-            peer: &NativePeerConnection,
-            id: u64,
-        ) -> UniquePtr<NativeMediaStream>;
-        fn peer_take_track_event(peer: &NativePeerConnection, id: u64) -> FfiTrackArrival;
         fn peer_reconfigure_bandwidth_estimation(
             peer: &NativePeerConnection,
             allow_probe: bool,
@@ -5791,13 +5780,6 @@ pub(super) mod ffi {
             factory: &NativePeerConnectionFactory,
             id: &[u8],
         ) -> UniquePtr<NativeMediaStream>;
-        fn peer_mutate_stream(
-            peer: &NativePeerConnection,
-            stream: &NativeMediaStream,
-            remove: bool,
-        ) -> u8;
-        fn peer_streams(peer: &NativePeerConnection, remote: bool)
-        -> UniquePtr<NativeMediaStreams>;
         fn media_stream_mutate_track(
             stream: &NativeMediaStream,
             track: &NativeMediaTrack,
@@ -7487,7 +7469,6 @@ pub(super) mod ffi {
         type NativeRtpEndpoints;
         fn peer_endpoints(peer: &NativePeerConnection) -> UniquePtr<NativeRtpEndpoints>;
         fn endpoint_list_len(list: &NativeRtpEndpoints, kind: u8) -> usize;
-        fn endpoint_list_unified(list: &NativeRtpEndpoints) -> bool;
         fn endpoint_list_sender(
             list: &NativeRtpEndpoints,
             index: usize,
@@ -8286,11 +8267,7 @@ pub(super) mod ffi {
         fn peer_stop_event_log(peer: &NativePeerConnection) -> u8;
         fn peer_restart_ice(peer: &NativePeerConnection) -> bool;
         fn peer_should_fire_negotiation_needed(peer: &NativePeerConnection, event_id: u32) -> bool;
-        fn peer_set_local_description_auto(
-            peer: &NativePeerConnection,
-            operation_id: u64,
-            legacy: bool,
-        ) -> u8;
+        fn peer_set_local_description_auto(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_modify_ice_candidate(
             peer: &NativePeerConnection,
             remove: bool,
@@ -8346,14 +8323,12 @@ pub(super) mod ffi {
             operation_id: u64,
             sdp_type: u8,
             sdp: &[u8],
-            legacy: bool,
         ) -> u8;
         fn peer_set_remote_description(
             peer: &NativePeerConnection,
             operation_id: u64,
             sdp_type: u8,
             sdp: &[u8],
-            legacy: bool,
         ) -> u8;
         fn peer_add_ice_candidate(
             peer: &NativePeerConnection,

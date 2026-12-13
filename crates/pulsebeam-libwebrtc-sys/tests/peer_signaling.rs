@@ -83,7 +83,7 @@ fn native_offer_options_are_effective_and_failures_remain_typed() {
     );
     assert_eq!(
         peer.create_offer_with_options(OfferAnswerOptions {
-            simulcast_layers: u32::MAX,
+            receive_audio: Some(u32::MAX),
             ..Default::default()
         })
         .unwrap_err()

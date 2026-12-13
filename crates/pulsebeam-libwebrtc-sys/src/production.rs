@@ -378,16 +378,6 @@ pub enum SessionEvent {
     TrackRemoved {
         receiver: SessionReceiverId,
     },
-    StreamAdded {
-        stream: SessionMediaStreamId,
-    },
-    StreamRemoved {
-        stream: SessionMediaStreamId,
-    },
-    TrackAdded {
-        receiver: SessionReceiverId,
-        streams: Vec<SessionMediaStreamId>,
-    },
     Closed,
 }
 
@@ -1518,26 +1508,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .set_data_channel_message_observation(enabled)
     }
-    pub fn set_local_description_auto_legacy(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, PeerConnection::set_local_description_auto_legacy)
-    }
-    pub fn set_local_description_legacy(
-        &mut self,
-        peer: SessionPeerId,
-        description: impl Into<crate::SessionDescriptionBytes>,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| p.set_local_description_legacy(description))
-    }
-    pub fn set_remote_description_legacy(
-        &mut self,
-        peer: SessionPeerId,
-        description: impl Into<crate::SessionDescriptionBytes>,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| p.set_remote_description_legacy(description))
-    }
     pub fn add_ice_candidate_sync(
         &mut self,
         peer: SessionPeerId,
@@ -1945,20 +1915,6 @@ impl<R: SessionRuntime> Session<R> {
             PeerConnectionEvent::TrackRemoved(value) => {
                 let receiver = self.insert_receiver(peer, value)?;
                 SessionEvent::TrackRemoved { receiver }
-            }
-            PeerConnectionEvent::StreamAdded(value) => SessionEvent::StreamAdded {
-                stream: self.insert_media_stream(peer, value)?,
-            },
-            PeerConnectionEvent::StreamRemoved(value) => SessionEvent::StreamRemoved {
-                stream: self.insert_media_stream(peer, value)?,
-            },
-            PeerConnectionEvent::TrackAdded { receiver, streams } => {
-                let receiver = self.insert_receiver(peer, receiver)?;
-                let streams = streams
-                    .into_iter()
-                    .map(|s| self.insert_media_stream(peer, s))
-                    .collect::<Result<_, _>>()?;
-                SessionEvent::TrackAdded { receiver, streams }
             }
             PeerConnectionEvent::RenegotiationNeeded => SessionEvent::RenegotiationNeeded,
             PeerConnectionEvent::IceConnectionReceivingChanged(value) => {

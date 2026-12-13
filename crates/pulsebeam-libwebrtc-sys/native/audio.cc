@@ -1102,7 +1102,7 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_audio_transceiver_value(
     const NativePeerConnection& peer, const NativeAudioTrack& track,
     const NativeRtpTransceiverInit& init, bool& valid,
     std::unique_ptr<NativeRtcError>& error) noexcept {
-  valid = transceiver_init_consumption_safe(peer, init, false);
+  valid = transceiver_init_consumption_safe(init, false);
   if (!valid) return nullptr;
   auto result = peer.peer()->AddTransceiver(track.state()->track, init.value());
   if (!result.ok()) { error = std::make_unique<NativeRtcError>(result.MoveError()); return nullptr; }

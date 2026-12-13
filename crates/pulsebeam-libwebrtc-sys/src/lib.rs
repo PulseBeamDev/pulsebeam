@@ -908,7 +908,7 @@ pub use peer::{
 pub use peer_configuration::{
     BundlePolicy, CandidateNetworkPolicy, ContinualGatheringPolicy, NativeTimeDelta, NetworkMask,
     PeerConnectionOptions, PortAllocatorOptions, RtcConfiguration, RtcIceServer, RtcpMuxPolicy,
-    SdpSemantics, TcpCandidatePolicy, TlsCertificatePolicy, TurnPortPrunePolicy, VpnPreference,
+    TcpCandidatePolicy, TlsCertificatePolicy, TurnPortPrunePolicy, VpnPreference,
 };
 pub use production::{
     ManagedRuntime, ProductionSession, ProductionSessionBuilder, ProductionSessionConfig, Session,

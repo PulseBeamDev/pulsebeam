@@ -85,59 +85,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .remove_track(&self.media_tracks.get(&track).ok_or_else(missing)?.value))
     }
-    pub fn add_stream(
-        &mut self,
-        peer: SessionPeerId,
-        stream: SessionMediaStreamId,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .add_stream(&self.media_streams.get(&stream).ok_or_else(missing)?.value)
-    }
-    pub fn remove_stream(
-        &mut self,
-        peer: SessionPeerId,
-        stream: SessionMediaStreamId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .remove_stream(&self.media_streams.get(&stream).ok_or_else(missing)?.value)
-    }
-    fn peer_streams(
-        &mut self,
-        peer: SessionPeerId,
-        remote: bool,
-    ) -> Result<Vec<SessionMediaStreamId>, PeerError> {
-        self.check_open()?;
-        let peer_value = &self.peers.get(&peer).ok_or_else(missing)?.value;
-        let streams = if remote {
-            peer_value.remote_streams()?
-        } else {
-            peer_value.local_streams()?
-        };
-        streams
-            .into_iter()
-            .map(|value| self.insert_media_stream(peer, value))
-            .collect()
-    }
-    pub fn local_streams(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<Vec<SessionMediaStreamId>, PeerError> {
-        self.peer_streams(peer, false)
-    }
-    pub fn remote_streams(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<Vec<SessionMediaStreamId>, PeerError> {
-        self.peer_streams(peer, true)
-    }
     pub(super) fn insert_media_stream(
         &mut self,
         peer: SessionPeerId,

@@ -170,8 +170,6 @@ fn complete_local(
                     return done.result.unwrap();
                 }
                 PeerConnectionEvent::TrackRemoved(receiver) => removed.push(receiver),
-                // Drop TrackAdded transceivers: only endpoint handles may retain
-                // SDK graph owners across the second completed negotiation.
                 _ => (),
             }
         }

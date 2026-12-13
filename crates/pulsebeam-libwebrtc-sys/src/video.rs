@@ -1975,7 +1975,7 @@ impl MediaType {
     }
 }
 impl crate::PeerConnection {
-    /// A single native owning GetSenders snapshot, including Plan B senders.
+    /// A single native owning GetSenders snapshot.
     pub fn senders(&self) -> Vec<RtpSender> {
         self.inner.sender_snapshot()
     }
@@ -1990,12 +1990,6 @@ impl crate::PeerConnection {
     }
     pub fn transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
         let list = ffi::peer_endpoints(self.inner.native());
-        if !ffi::endpoint_list_unified(&list) {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "GetTransceivers requires Unified Plan semantics".into(),
-            });
-        }
         Ok((0..ffi::endpoint_list_len(&list, 2))
             .map(|i| {
                 RtpTransceiver::from_native(

@@ -253,8 +253,7 @@ FfiSframeEncrypterCreation rtp_sender_create_sframe(const NativeRtpSender& sende
 }
 FfiSframeDecrypterCreation rtp_receiver_create_sframe(const NativeRtpReceiver& receiver, const NativePeerConnection& peer, std::int32_t suite, rust::Box<RustSframeDecryptErrorObserver> observer) noexcept {
   auto owner = receiver.sframe_owner();
-  const bool unified = peer.peer()->GetConfiguration().sdp_semantics == webrtc::SdpSemantics::kUnifiedPlan;
-  if (!owner && unified) {
+  if (!owner) {
     // A receiver-only TrackRemoved record may predate transceiver destruction.
     // Use only exact SDK graph ownership, never IDs/SSRCs or guessed joins.
     for (const auto& candidate : peer.peer()->GetTransceivers()) {
@@ -3133,19 +3132,15 @@ std::unique_ptr<NativeRtpReceiver> wrap_rtp_receiver(
 }
 
 namespace { bool VideoParameterConsumptionSafe(const std::vector<webrtc::RtpEncodingParameters>&); }
-bool transceiver_init_consumption_safe(const NativePeerConnection& peer,
-    const NativeRtpTransceiverInit& init, bool video) noexcept {
-  // The pinned AddTransceiver overloads RTC_CHECK Unified Plan, and later
-  // consumers assume a real direction and safely representable video math.
+bool transceiver_init_consumption_safe(const NativeRtpTransceiverInit& init, bool video) noexcept {
   const auto direction = static_cast<int>(init.value().direction);
-  return peer.peer()->GetConfiguration().sdp_semantics == webrtc::SdpSemantics::kUnifiedPlan &&
-      direction >= 0 && direction <= 4 &&
-      (!video || VideoParameterConsumptionSafe(init.value().send_encodings));
+  return direction >= 0 && direction <= 4 &&
+         (!video || VideoParameterConsumptionSafe(init.value().send_encodings));
 }
 std::unique_ptr<NativeRtpTransceiver> peer_add_transceiver_value(
     const NativePeerConnection& peer, std::int32_t kind, const NativeRtpTransceiverInit& init,
     bool& valid, std::unique_ptr<NativeRtcError>& error) noexcept {
-  valid = transceiver_init_consumption_safe(peer, init, kind == static_cast<int>(webrtc::MediaType::VIDEO));
+  valid = transceiver_init_consumption_safe(init, kind == static_cast<int>(webrtc::MediaType::VIDEO));
   if (!valid) return nullptr;
   auto result = peer.peer()->AddTransceiver(static_cast<webrtc::MediaType>(kind), init.value());
   if (!result.ok()) { error = std::make_unique<NativeRtcError>(result.MoveError()); return nullptr; }
@@ -3154,7 +3149,7 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_transceiver_value(
 std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(
     const NativePeerConnection& peer, const NativeVideoTrack& track, const NativeRtpTransceiverInit& init,
     bool& valid, std::unique_ptr<NativeRtcError>& error) noexcept {
-  valid = transceiver_init_consumption_safe(peer, init, true);
+  valid = transceiver_init_consumption_safe(init, true);
   if (!valid) return nullptr;
   auto result = peer.peer()->AddTransceiver(track.state()->track, init.value());
   if (!result.ok()) { error = std::make_unique<NativeRtcError>(result.MoveError()); return nullptr; }
@@ -3163,7 +3158,7 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(
 std::unique_ptr<NativeRtpTransceiver> peer_add_media_transceiver_value(
     const NativePeerConnection& peer, const NativeMediaTrack& track, const NativeRtpTransceiverInit& init,
     bool& valid, std::unique_ptr<NativeRtcError>& error) noexcept {
-  valid = transceiver_init_consumption_safe(peer, init,
+  valid = transceiver_init_consumption_safe(init,
       track.track()->kind() == webrtc::MediaStreamTrackInterface::kVideoKind);
   if (!valid) return nullptr;
   auto result = peer.peer()->AddTransceiver(track.track(), init.value());
@@ -3216,15 +3211,13 @@ std::unique_ptr<NativeRtpEndpoints> peer_endpoints(const NativePeerConnection& p
   peer.signaling_thread()->BlockingCall([&] {
     value->senders = peer.peer()->GetSenders();
     value->receivers = peer.peer()->GetReceivers();
-    value->unified = peer.peer()->GetConfiguration().sdp_semantics == webrtc::SdpSemantics::kUnifiedPlan;
-    if (value->unified) value->transceivers = peer.peer()->GetTransceivers();
+    value->transceivers = peer.peer()->GetTransceivers();
   });
   return value;
 }
 std::size_t endpoint_list_len(const NativeRtpEndpoints& v, std::uint8_t kind) noexcept {
   return kind == 0 ? v.senders.size() : kind == 1 ? v.receivers.size() : v.transceivers.size();
 }
-bool endpoint_list_unified(const NativeRtpEndpoints& v) noexcept { return v.unified; }
 std::unique_ptr<NativeRtpSender> endpoint_list_sender(const NativeRtpEndpoints& v, std::size_t i) noexcept {
   if (i >= v.senders.size()) return nullptr;
   auto state = std::make_unique<NativeRtpSender::State>();

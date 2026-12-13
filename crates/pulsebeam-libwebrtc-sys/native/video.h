@@ -296,7 +296,7 @@ class NativeRtcError;
 class NativeRtpParameters;
 class NativeRtpTransceiverInit;
 class NativeRtpTransceiver;
-bool transceiver_init_consumption_safe(const NativePeerConnection&, const NativeRtpTransceiverInit&, bool video) noexcept;
+bool transceiver_init_consumption_safe(const NativeRtpTransceiverInit&, bool video) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_transceiver_value(const NativePeerConnection&, std::int32_t, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(const NativePeerConnection&, const NativeVideoTrack&, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_media_transceiver_value(const NativePeerConnection&, const NativeMediaTrack&, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
@@ -602,14 +602,12 @@ class NativeRtpEndpoints final {
  public:
   NativeRtpEndpoints();
   ~NativeRtpEndpoints();
-  bool unified = false;
   std::vector<webrtc::scoped_refptr<webrtc::RtpSenderInterface>> senders;
   std::vector<webrtc::scoped_refptr<webrtc::RtpReceiverInterface>> receivers;
   std::vector<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>> transceivers;
 };
 std::unique_ptr<NativeRtpEndpoints> peer_endpoints(const NativePeerConnection&) noexcept;
 std::size_t endpoint_list_len(const NativeRtpEndpoints&, std::uint8_t kind) noexcept;
-bool endpoint_list_unified(const NativeRtpEndpoints&) noexcept;
 std::unique_ptr<NativeRtpSender> endpoint_list_sender(const NativeRtpEndpoints&, std::size_t) noexcept;
 std::unique_ptr<NativeRtpReceiver> endpoint_list_receiver(const NativeRtpEndpoints&, std::size_t) noexcept;
 std::unique_ptr<NativeRtpTransceiver> endpoint_list_transceiver(const NativeRtpEndpoints&, std::size_t) noexcept;

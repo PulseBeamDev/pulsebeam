@@ -180,22 +180,6 @@ impl TurnPortPrunePolicy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub enum SdpSemantics {
-    PlanB,
-    UnifiedPlan,
-}
-impl SdpSemantics {
-    pub(crate) fn from_native(value: u8) -> Self {
-        match value {
-            0 => Self::PlanB,
-            1 => Self::UnifiedPlan,
-            _ => unreachable!("unknown pinned native SdpSemantics"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
 pub enum VpnPreference {
     Default,
     OnlyUseVpn,
@@ -308,7 +292,6 @@ pub struct PeerConnectionOptions {
     pub stable_writable_connection_ping_interval_ms: Option<i32>,
     pub report_usage_pattern_delay_ms: Option<i32>,
     pub network_preference: Option<NetworkAdapterMask>,
-    pub sdp_semantics: SdpSemantics,
     pub crypto_options: CryptoOptions,
     pub offer_extmap_allow_mixed: bool,
     pub turn_logging_id: String,
@@ -386,7 +369,6 @@ impl PeerConnectionOptions {
             ),
             report_usage_pattern_delay_ms: optional(self.report_usage_pattern_delay_ms),
             network_preference: optional(self.network_preference.map(|v| v.bits() as i32)),
-            sdp_semantics: self.sdp_semantics as u8,
             crypto_options: self.crypto_options.to_native(),
             offer_extmap_allow_mixed: self.offer_extmap_allow_mixed,
             turn_logging_id: self.turn_logging_id.clone(),
@@ -497,7 +479,6 @@ impl PeerConnectionOptions {
                 .network_preference
                 .present
                 .then(|| NetworkAdapterMask::from_bits(v.network_preference.value as u32)),
-            sdp_semantics: SdpSemantics::from_native(v.sdp_semantics),
             crypto_options: CryptoOptions::from_native(v.crypto_options),
             offer_extmap_allow_mixed: v.offer_extmap_allow_mixed,
             turn_logging_id: v.turn_logging_id,

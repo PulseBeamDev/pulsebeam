@@ -9,7 +9,6 @@ fn native_presets_and_compatibility_default_are_distinct() {
     let safe = RtcConfiguration::native_default();
     assert!(!safe.always_negotiate_data_channels);
     assert_eq!(safe.options.bundle_policy, BundlePolicy::Balanced);
-    assert_eq!(safe.options.sdp_semantics, SdpSemantics::UnifiedPlan);
     assert_eq!(safe.options.ice_connection_receiving_timeout, None);
     let aggressive = RtcConfiguration::aggressive();
     assert_eq!(aggressive.options.bundle_policy, BundlePolicy::MaxBundle);
@@ -176,22 +175,6 @@ fn updates_report_native_errors_and_preserve_effective_state() {
         PeerErrorKind::Syntax
     );
     assert_eq!(peer.configuration(), changed);
-}
-
-#[test]
-fn legacy_server_uri_and_plan_b_remain_native_options() {
-    let factory = factory();
-    let mut config = RtcConfiguration::native_default();
-    config.options.sdp_semantics = SdpSemantics::PlanB;
-    config.options.rtcp_mux_policy = RtcpMuxPolicy::Negotiate;
-    config.ice_servers.push(RtcIceServer {
-        uri: "stun:127.0.0.1:3478".into(),
-        ..Default::default()
-    });
-    let peer = factory
-        .create_peer_connection_with_configuration(config.clone())
-        .unwrap();
-    assert_eq!(peer.configuration(), config);
 }
 
 #[test]

@@ -351,18 +351,9 @@ mod stream_lease_tests {
         assert_eq!(ffi::track_source_state(native_source.as_ref().unwrap()), 2);
     }
     #[test]
-    fn retired_consumers_and_id_removed_track_leases_do_not_accumulate() {
+    fn id_removed_track_leases_do_not_accumulate() {
         let factory = crate::PeerConnectionFactory::builder().build().unwrap();
         let stream = factory.create_local_media_stream(b"reused-stream").unwrap();
-        for _ in 0..4 {
-            let mut config = crate::RtcConfiguration::default();
-            config.options.sdp_semantics = crate::SdpSemantics::PlanB;
-            let peer = factory
-                .create_peer_connection_with_configuration(config)
-                .unwrap();
-            assert!(peer.add_stream(&stream).unwrap());
-            assert_eq!(stream.0.peers.borrow().len(), 1);
-        }
         let source = factory.create_audio_source().unwrap();
         let first = factory
             .create_audio_track("same-id", &source)
@@ -385,7 +376,6 @@ struct StreamInner {
     factory: Rc<FactoryInner>,
     // Original source owners, not parent-stream edges that can form Rc cycles.
     tracks: std::cell::RefCell<Vec<MediaTrack>>,
-    peers: std::cell::RefCell<Vec<std::rc::Weak<crate::peer::PeerInner>>>,
 }
 #[derive(Clone)]
 pub struct MediaStream(Rc<StreamInner>);
@@ -406,7 +396,6 @@ impl MediaStream {
             native,
             factory,
             tracks: Default::default(),
-            peers: Default::default(),
         }))
     }
     pub(crate) fn factory(&self) -> &Rc<FactoryInner> {
@@ -417,32 +406,6 @@ impl MediaStream {
     }
     pub fn id(&self) -> Vec<u8> {
         ffi::media_stream_id(self.native())
-    }
-    pub(crate) fn register_peer(&self, peer: &Rc<crate::peer::PeerInner>) {
-        let mut peers = self.0.peers.borrow_mut();
-        peers.retain(|peer| peer.strong_count() != 0);
-        if !peers.iter().any(|p| p.ptr_eq(&Rc::downgrade(peer))) {
-            peers.push(Rc::downgrade(peer));
-        }
-    }
-    pub(crate) fn source_leases(&self) -> Vec<MediaTrack> {
-        self.0.tracks.borrow().clone()
-    }
-    fn refresh_peers(&self) {
-        self.0
-            .peers
-            .borrow_mut()
-            .retain(|peer| peer.strong_count() != 0);
-        let peers: Vec<_> = self
-            .0
-            .peers
-            .borrow()
-            .iter()
-            .filter_map(|p| p.upgrade())
-            .collect();
-        for peer in peers {
-            peer.refresh_stream_inputs();
-        }
     }
     /// Native AddTrack result. The source owner is retained only on acceptance.
     pub fn add_track(&self, track: &MediaTrack) -> Result<bool, crate::PeerError> {
@@ -455,7 +418,6 @@ impl MediaStream {
         let accepted = ffi::media_stream_mutate_track(self.native(), track.native(), false);
         if accepted {
             self.0.tracks.borrow_mut().push(track.clone());
-            self.refresh_peers();
         }
         Ok(accepted)
     }
@@ -465,7 +427,6 @@ impl MediaStream {
     pub fn remove_track(&self, track: &MediaTrack) -> bool {
         let removed = ffi::media_stream_mutate_track(self.native(), track.native(), true);
         if removed {
-            self.refresh_peers();
             let active: Vec<_> = self
                 .audio_tracks()
                 .into_iter()

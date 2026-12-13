@@ -109,20 +109,6 @@ fn native_rejections_and_binding_safety_failures_are_distinct_and_non_mutating()
             ..
         }))
     ));
-
-    // AddTransceiver on Plan B would terminate inside the pinned SDK.
-    let mut config = RtcConfiguration::default();
-    config.options.sdp_semantics = SdpSemantics::PlanB;
-    let plan_b = factory
-        .create_peer_connection_with_configuration(config)
-        .unwrap();
-    assert!(matches!(
-        plan_b.add_transceiver(MediaType::Audio, &init),
-        Err(RtpSenderOperationError::Binding(PeerError {
-            kind: PeerErrorKind::InvalidParameter,
-            ..
-        }))
-    ));
 }
 
 #[test]
