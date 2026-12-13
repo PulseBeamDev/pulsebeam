@@ -261,15 +261,16 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         for position in head + 1..=head + burst {
             publisher.publish(packet(position, None));
         }
-        turn(&mut service);
-        turn(&mut service);
+        for _ in 0..REORDER_PACKETS.div_ceil(INGRESS_BATCH) {
+            turn(&mut service);
+        }
         assert!(stable.try_receive().is_none());
         let overflow = head + burst + 1;
         publisher.publish(packet(if fill_hole { head } else { overflow }, None));
-        turn(&mut service);
-        turn(&mut service);
+        assert!(IngressSlot::acquire(&source).is_none());
         let first = if fill_hole { head } else { head + 1 };
         for position in first..=first + burst {
+            turn(&mut service);
             assert_eq!(
                 stable.try_receive().unwrap().packet.position,
                 u64::from(position)
@@ -370,13 +371,7 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     for position in 2..=u32::try_from(PUBLICATION_RING.get() + 2).unwrap() {
         publisher.publish(packet(position, None));
     }
-    assert!(matches!(
-        publisher.ingress.try_send(Ingress {
-            source,
-            packet: packet(100, None)
-        }),
-        Err(TrySendError::Full(_))
-    ));
+    assert!(IngressSlot::acquire(&source).is_none());
     authority.revoke();
     assert!(!held.authority.is_live());
     turn(&mut service);

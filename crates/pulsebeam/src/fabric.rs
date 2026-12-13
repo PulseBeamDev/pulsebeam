@@ -16,7 +16,7 @@ use std::{
 )]
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
 use pulsebeam_core::{
@@ -40,9 +40,10 @@ use crate::{
 mod history;
 use history::History;
 
-// Reserve space inside the publication budget for descriptor reordering.
-const REORDER_PACKETS: usize = 8;
-const PUBLICATION_RING: NonZeroUsize = ring_for(32, 2 + REORDER_PACKETS);
+// Queue, prefetch and reordering share slots. Reserve one for fanout and
+// keep the final ingress slot available to the packet that fills a hole.
+const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
+const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
 // Preserve the legacy burst budget until both byte senders pace fragments.
 const LEGACY_RECORD_INGRESS_RING: NonZeroUsize = ring_for(256, 2);
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
@@ -175,7 +176,10 @@ impl Control {
         };
         let (ingress, packets) = pulsebeam_queue::bounded(ring);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
-        let scope = Arc::new(Gate::new(self.fabric.clone()));
+        let scope = Arc::new(PublicationScope {
+            gate: Gate::new(self.fabric.clone()),
+            available: AtomicUsize::new(ring.get()),
+        });
         let lifecycle = Arc::new(LifecycleSender {
             queue,
             dirty: Arc::new(AtomicBool::new(false)),
@@ -279,7 +283,7 @@ struct Origin {
         clippy::disallowed_types,
         reason = "read-only publication cutoff on the packet path"
     )]
-    scope: Arc<Gate>,
+    scope: Arc<PublicationScope>,
     lifecycle: Weak<LifecycleSender>,
 }
 
@@ -310,7 +314,7 @@ impl Source {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.gate.is_live() && self.0.scope.is_live()
+        self.0.gate.is_live() && self.0.scope.gate.is_live()
     }
 }
 
@@ -356,17 +360,17 @@ impl PublicationActor {
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         let scope = &self.lifecycle.scope;
-        if !scope.is_live() {
+        if !scope.gate.is_live() {
             return None;
         }
         Some(Publisher {
             source: Source(Arc::new(Origin {
-                key: scope.fabric.allocate()?,
+                key: scope.gate.fabric.allocate()?,
                 publication: self.publication,
                 format,
                 expiry,
                 refresh,
-                gate: Gate::new(scope.fabric.clone()),
+                gate: Gate::new(scope.gate.fabric.clone()),
                 scope: scope.clone(),
                 lifecycle: Arc::downgrade(&self.lifecycle),
             })),
@@ -378,7 +382,7 @@ impl PublicationActor {
 
 impl Drop for PublicationActor {
     fn drop(&mut self) {
-        self.lifecycle.scope.close();
+        self.lifecycle.scope.gate.close();
         self.ingress.close();
         self.lifecycle.queue.close();
     }
@@ -398,11 +402,9 @@ impl Publisher {
     pub(crate) fn publish(&self, packet: Packet) {
         if self.source.is_live()
             && packet.image.retained_body_bytes() <= pulsebeam_udp::MAX_DATAGRAM_BYTES
+            && let Some(slot) = IngressSlot::acquire(&self.source)
         {
-            let _ = self.ingress.try_send(Ingress {
-                source: self.source.clone(),
-                packet,
-            });
+            let _ = self.ingress.try_send(Ingress { slot, packet });
         }
     }
 
@@ -702,8 +704,45 @@ pub(crate) struct Dd {
     pub proof: FrameProof,
 }
 
-struct Ingress {
+struct PublicationScope {
+    gate: Gate,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one independent slot count shared by ingress and reordered packets"
+    )]
+    available: AtomicUsize,
+}
+
+struct IngressSlot {
     source: Source,
+}
+
+impl IngressSlot {
+    fn acquire(source: &Source) -> Option<Self> {
+        source
+            .0
+            .scope
+            .available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()?;
+        Some(Self {
+            source: source.clone(),
+        })
+    }
+}
+
+impl Drop for IngressSlot {
+    fn drop(&mut self) {
+        self.source
+            .0
+            .scope
+            .available
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Ingress {
+    slot: IngressSlot,
     packet: Packet,
 }
 
@@ -715,7 +754,7 @@ struct LifecycleSender {
         clippy::disallowed_types,
         reason = "one cutoff shared by the publication's encodings"
     )]
-    scope: Arc<Gate>,
+    scope: Arc<PublicationScope>,
 }
 
 impl LifecycleSender {
@@ -831,7 +870,7 @@ pub(crate) struct Driver {
         clippy::disallowed_types,
         reason = "one cutoff shared by the publication's encodings"
     )]
-    scope: Arc<Gate>,
+    scope: Arc<PublicationScope>,
     #[allow(
         clippy::disallowed_types,
         reason = "inspect the exact overflow cleanup hint"
@@ -941,7 +980,7 @@ impl Driver {
         self.held
             .iter()
             .map(|(&(key, position), held)| {
-                let blocked = held.ingress.source.is_live()
+                let blocked = held.ingress.slot.source.is_live()
                     && self
                         .sources
                         .get(&key)
@@ -966,10 +1005,11 @@ impl Driver {
     )]
     fn forward(
         &mut self,
-        Ingress { source, mut packet }: Ingress,
+        Ingress { slot, mut packet }: Ingress,
         now: Instant,
         released: Option<u64>,
     ) {
+        let source = &slot.source;
         let header = packet.image.header();
         #[allow(
             clippy::cast_possible_truncation,
@@ -1022,7 +1062,7 @@ impl Driver {
                     self.held.insert(
                         coordinate,
                         Held {
-                            ingress: Ingress { source, packet },
+                            ingress: Ingress { slot, packet },
                             frontier,
                             deadline,
                         },
@@ -1074,7 +1114,7 @@ impl Driver {
 
 impl Service for Driver {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.scope.is_live() {
+        if !self.scope.gate.is_live() {
             return Poll::Ready(Ok(()));
         }
         for _ in 0..LIFECYCLE_BATCH {
@@ -1120,7 +1160,7 @@ impl Service for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        self.scope.close();
+        self.scope.gate.close();
         while let Ok(change) = self.changes.try_recv() {
             if let Change::Install { authority, .. } = change {
                 authority.finish_install(InstallState::Refused);
