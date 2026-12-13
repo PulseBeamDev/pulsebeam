@@ -497,8 +497,6 @@ fn vp8_frame(world: &ControlledWorld, bytes: &[u8]) -> EncodedVideoAccessUnit {
             },
             temporal_index: None,
             simulcast_index: None,
-            spatial_index: None,
-            end_of_picture: true,
         },
     }
 }
@@ -937,8 +935,6 @@ fn run_media_with_logs(
                                 },
                                 temporal_index: None,
                                 simulcast_index: None,
-                                spatial_index: None,
-                                end_of_picture: true,
                             },
                         })
                         .unwrap();
@@ -1715,9 +1711,7 @@ fn run_h264_profile_with_wire(
                     base_layer_sync: false,
                 },
                 simulcast_index: None,
-                spatial_index: None,
                 temporal_index: temporal.then_some(0),
-                end_of_picture: true,
             },
         };
         let before = observations.trace.encoded_video.len();
@@ -2493,9 +2487,7 @@ fn controlled_simulcast_admission_is_atomic_and_bitrate_errors_are_native() {
                 base_layer_sync: false,
             },
             simulcast_index: Some(index as u8),
-            spatial_index: None,
             temporal_index: None,
-            end_of_picture: true,
         },
     });
     let mutations: [fn(&mut [EncodedVideoAccessUnit; 3]); 8] = [

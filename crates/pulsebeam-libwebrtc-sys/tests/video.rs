@@ -248,9 +248,7 @@ fn direct_encoded_h264_input_reaches_remote_unchanged() {
                 base_layer_sync: false,
             },
             simulcast_index: None,
-            spatial_index: None,
             temporal_index: None,
-            end_of_picture: true,
         },
     };
     let first = send_key(&mut session, source, receiver, frame.clone());
@@ -328,9 +326,7 @@ fn verify_direct_encoded_codec(
     let metadata = EncodedVideoMetadata {
         codec,
         simulcast_index: None,
-        spatial_index: None,
         temporal_index: None,
-        end_of_picture: true,
     };
     let frame = EncodedVideoAccessUnit {
         data: unit.to_vec(),

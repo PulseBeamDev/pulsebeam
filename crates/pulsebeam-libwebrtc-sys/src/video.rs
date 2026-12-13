@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    CodecError, VideoFrame, ffi,
+    CodecError, EncodedVideoProfile, VideoFrame, ffi,
     peer::{FactoryInner, PeerError, PeerErrorKind, PeerInner, error_kind},
 };
 
@@ -295,34 +295,12 @@ pub struct VideoTrack {
     inner: Rc<TrackInner>,
 }
 
-/// Provenance assigned only by the crate's direct encoded-input adapter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DirectEncodedVideo {
-    H264,
-    H264L1T3,
-    H264Simulcast,
-    H264SimulcastL1T3,
-    Vp8,
-    Vp9,
-    Av1,
-    H265,
-}
-
-impl DirectEncodedVideo {
-    pub(crate) fn temporal(self) -> bool {
-        matches!(self, Self::H264L1T3 | Self::H264SimulcastL1T3)
-    }
-    pub(crate) fn simulcast(self) -> bool {
-        matches!(self, Self::H264Simulcast | Self::H264SimulcastL1T3)
-    }
-}
-
 struct TrackInner {
     native: cxx::UniquePtr<ffi::NativeVideoTrack>,
     _factory: Option<Rc<FactoryInner>>,
     _peer: Option<Rc<PeerInner>>,
     _source: Option<Rc<SourceInner>>,
-    encoded_codec: Cell<Option<DirectEncodedVideo>>,
+    encoded_profile: Cell<Option<EncodedVideoProfile>>,
 }
 
 impl VideoTrack {
@@ -337,7 +315,7 @@ impl VideoTrack {
                 _factory: Some(factory),
                 _peer: None,
                 _source: Some(source.inner.clone()),
-                encoded_codec: Cell::new(None),
+                encoded_profile: Cell::new(None),
             }),
         }
     }
@@ -349,7 +327,7 @@ impl VideoTrack {
                 _factory: None,
                 _peer: Some(peer),
                 _source: None,
-                encoded_codec: Cell::new(None),
+                encoded_profile: Cell::new(None),
             }),
         }
     }
@@ -438,8 +416,8 @@ impl VideoTrack {
         })
     }
 
-    pub(crate) fn mark_direct_encoded(&self, codec: DirectEncodedVideo) {
-        self.inner.encoded_codec.set(Some(codec));
+    pub(crate) fn mark_direct_encoded(&self, profile: EncodedVideoProfile) {
+        self.inner.encoded_profile.set(Some(profile));
     }
 
     pub(crate) fn register_encoded_sender(&self, peer: &Rc<PeerInner>) {
@@ -472,21 +450,21 @@ impl VideoTrack {
     }
 
     pub(crate) fn is_direct_encoded(&self) -> bool {
-        self.inner.encoded_codec.get().is_some()
+        self.inner.encoded_profile.get().is_some()
     }
 
     pub(crate) fn is_direct_l1t3(&self) -> bool {
         self.inner
-            .encoded_codec
+            .encoded_profile
             .get()
-            .is_some_and(DirectEncodedVideo::temporal)
+            .is_some_and(EncodedVideoProfile::temporal)
     }
 
     pub(crate) fn is_direct_simulcast(&self) -> bool {
         self.inner
-            .encoded_codec
+            .encoded_profile
             .get()
-            .is_some_and(DirectEncodedVideo::simulcast)
+            .is_some_and(EncodedVideoProfile::simulcast)
     }
 
     pub(crate) fn is_local_to(&self, factory: &Rc<FactoryInner>) -> bool {

@@ -5,7 +5,7 @@ const KEY: &[u8] = &[
     0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x80, 0xc4, 0xb2, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0xf1,
     0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
 ];
-fn unit(world: &ControlledWorld, profile: H264SourceProfile, tag: u8) -> EncodedVideoAccessUnit {
+fn unit(world: &ControlledWorld, profile: EncodedVideoProfile, tag: u8) -> EncodedVideoAccessUnit {
     let mut data = KEY.to_vec();
     // An unregistered-user-data SEI, not a fabricated decoded-pixel witness.
     data.extend_from_slice(&[0, 0, 0, 1, 6, 5, 17]);
@@ -13,12 +13,12 @@ fn unit(world: &ControlledWorld, profile: H264SourceProfile, tag: u8) -> Encoded
     data.extend_from_slice(&[tag, 128]);
     EncodedVideoAccessUnit {
         data,
-        width: if profile == H264SourceProfile::SimulcastL1T1 {
+        width: if profile == EncodedVideoProfile::SimulcastL1T1 {
             320
         } else {
             16
         },
-        height: if profile == H264SourceProfile::SimulcastL1T1 {
+        height: if profile == EncodedVideoProfile::SimulcastL1T1 {
             180
         } else {
             16
@@ -31,22 +31,20 @@ fn unit(world: &ControlledWorld, profile: H264SourceProfile, tag: u8) -> Encoded
                 base_layer_sync: false,
             },
             simulcast_index: None,
-            spatial_index: None,
-            temporal_index: (profile == H264SourceProfile::L1T3).then_some(0),
-            end_of_picture: true,
+            temporal_index: (profile == EncodedVideoProfile::L1T3).then_some(0),
         },
     }
 }
 fn contains_tag(frame: &EncodedReceivedVideoFrame, tag: u8) -> bool {
     frame.data.windows(16).any(|bytes| bytes == [tag; 16])
 }
-fn run_pair(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
+fn run_pair(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
     eprintln!("CONTROLLED_MEDIA_BEGIN");
     let trace = run_pair_inner(profiles, impaired);
     eprintln!("CONTROLLED_MEDIA_END");
     trace
 }
-fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
+fn run_pair_inner(profiles: [EncodedVideoProfile; 2], impaired: bool) -> Trace {
     let world = ControlledWorld::acquire(1209, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
     let input = EncodedVideoInput::new_h264_profiles([64, 128, 255]).unwrap();
@@ -90,7 +88,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
             let track = source
                 .create_track(&factories[0], &format!("mixed-{i}"))
                 .unwrap();
-            if profiles[i] == H264SourceProfile::SimulcastL1T1 {
+            if profiles[i] == EncodedVideoProfile::SimulcastL1T1 {
                 peers[0]
                     .add_video_transceiver_with_rids(
                         &track,
@@ -114,7 +112,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     };
     observations.negotiate_with_layers(&world, &network, &peers, 0, true);
     for (i, sender) in senders.iter().enumerate() {
-        if profiles[i] == H264SourceProfile::L1T3 {
+        if profiles[i] == EncodedVideoProfile::L1T3 {
             let mut parameters = sender.get_parameters();
             let mut encodings = parameters.encodings();
             encodings[0].set_scalability_mode(Some(b"L1T3"));
@@ -128,13 +126,13 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
         }
         let before = observations.trace.encoded_video.len();
         for i in 0..2 {
-            if round > 0 && profiles[i] == H264SourceProfile::SimulcastL1T1 {
+            if round > 0 && profiles[i] == EncodedVideoProfile::SimulcastL1T1 {
                 continue;
             }
             push_h264(
                 &sources[i],
                 unit(&world, profiles[i], 0x51 + i as u8),
-                profiles[i] == H264SourceProfile::SimulcastL1T1,
+                profiles[i] == EncodedVideoProfile::SimulcastL1T1,
             );
         }
         let mut declined = [false; 2];
@@ -144,7 +142,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
             // keyframe cannot be recovered from a source that never pushes again.
             if tick > 0 && tick % 40 == 0 {
                 for i in 0..2 {
-                    if profiles[i] != H264SourceProfile::SimulcastL1T1 {
+                    if profiles[i] != EncodedVideoProfile::SimulcastL1T1 {
                         push_h264(
                             &sources[i],
                             unit(&world, profiles[i], 0x51 + i as u8),
@@ -156,7 +154,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
             observations.step(&world, &network, &peers, true);
             for i in 0..2 {
                 if let Some(error) = sources[i].take_encoder_error() {
-                    assert_eq!(profiles[i], H264SourceProfile::SimulcastL1T1);
+                    assert_eq!(profiles[i], EncodedVideoProfile::SimulcastL1T1);
                     assert_eq!(error, CodecError::InvalidConfiguration);
                     declined[i] = true;
                     observations
@@ -166,7 +164,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
                 }
             }
             done = (0..2).all(|i| {
-                if profiles[i] == H264SourceProfile::SimulcastL1T1 {
+                if profiles[i] == EncodedVideoProfile::SimulcastL1T1 {
                     round > 0 || declined[i]
                 } else {
                     observations.trace.encoded_video[before..]
@@ -185,7 +183,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
             &observations.trace.events[observations.trace.events.len().saturating_sub(30)..]
         );
         for i in 0..2 {
-            if profiles[i] != H264SourceProfile::SimulcastL1T1 {
+            if profiles[i] != EncodedVideoProfile::SimulcastL1T1 {
                 let frame = &observations.trace.encoded_video[before..]
                     .iter()
                     .find(|(_, frame)| contains_tag(frame, 0x51 + i as u8))
@@ -201,10 +199,10 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
         }
     }
     // Replace one sender across profiles without rebuilding its peer/factory.
-    let replacement_profile = if profiles[0] == H264SourceProfile::L1T3 {
-        H264SourceProfile::L1T1
+    let replacement_profile = if profiles[0] == EncodedVideoProfile::L1T3 {
+        EncodedVideoProfile::L1T1
     } else {
-        H264SourceProfile::L1T3
+        EncodedVideoProfile::L1T3
     };
     let mut replacement = input
         .create_source_with_profile(&factories[0], replacement_profile)
@@ -215,8 +213,9 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     senders[0].set_track(Some(&track)).unwrap();
     let mut parameters = senders[0].get_parameters();
     let mut encodings = parameters.encodings();
-    encodings[0]
-        .set_scalability_mode((replacement_profile == H264SourceProfile::L1T3).then_some(b"L1T3"));
+    encodings[0].set_scalability_mode(
+        (replacement_profile == EncodedVideoProfile::L1T3).then_some(b"L1T3"),
+    );
     parameters.set_encodings(&encodings);
     senders[0].set_parameters(&parameters).unwrap();
     // Caller-driven reconfiguration progress, not an implicit SetTrack ack.
@@ -226,7 +225,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     }
     sources[0].close().unwrap();
     world.advance(Duration::from_millis(40)).unwrap();
-    let sibling = profiles[1] != H264SourceProfile::SimulcastL1T1;
+    let sibling = profiles[1] != EncodedVideoProfile::SimulcastL1T1;
     let before = observations.trace.encoded_video.len();
     let mut delivered = false;
     for step in 0..2000 {
@@ -289,7 +288,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
 #[test]
 fn distinct_h264_profile_pairs_keep_source_identity_and_replay() {
     let _guard = CONTROLLED_TEST.lock().unwrap_or_else(|p| p.into_inner());
-    use H264SourceProfile::*;
+    use EncodedVideoProfile::*;
     let mut traces = Vec::new();
     for profiles in [
         [L1T1, L1T3],

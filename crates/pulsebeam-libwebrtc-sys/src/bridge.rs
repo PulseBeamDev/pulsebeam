@@ -312,18 +312,10 @@ pub(super) mod ffi {
     struct FfiEncodedVideoMetadata {
         codec: u8,
         simulcast_index: i32,
-        spatial_index: i32,
         temporal_index: i32,
-        end_of_picture: bool,
         non_reference: bool,
         layer_sync: bool,
         key_index: i32,
-        first_frame_in_picture: bool,
-        inter_picture_predicted: bool,
-        flexible_mode: bool,
-        num_spatial_layers: u8,
-        inter_layer_predicted: bool,
-        temporal_up_switch: bool,
     }
 
     struct FfiScreenSource {

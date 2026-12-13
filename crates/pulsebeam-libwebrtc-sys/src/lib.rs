@@ -143,8 +143,7 @@ pub use data_channel::{
     DataChannelSendError, DataChannelSendId, DataChannelSendResult, DataChannelState,
 };
 pub use encoded_video::{
-    EncodedH264Input, EncodedH264Source, EncodedVideoAccessUnit, EncodedVideoInput,
-    EncodedVideoSource, H264AccessUnit, H264SourceProfile,
+    EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoProfile, EncodedVideoSource,
 };
 pub use execution::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, EnvironmentBuilder,

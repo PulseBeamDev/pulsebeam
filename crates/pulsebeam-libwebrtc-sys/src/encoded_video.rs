@@ -31,20 +31,6 @@ fn trace_input(event: &str, details: std::fmt::Arguments<'_>) {
     }
 }
 
-/// One encoded H.264 access unit, represented as start-code-delimited Annex-B
-/// NAL units. Timestamps use caller monotonic microseconds; WebRTC assigns the
-/// wire RTP timestamp from its capture clock, rather than trusting an input RTP
-/// clock. Each source is a separate stream.
-#[derive(Clone, Debug)]
-pub struct H264AccessUnit {
-    pub data: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub timestamp_us: i64,
-    pub key_frame: bool,
-    pub qp: Option<u8>,
-}
-
 /// One complete compressed access unit. Its codec metadata must match the
 /// format selected when constructing the input factory. Timestamps are
 /// monotonic capture microseconds, not caller-controlled wire RTP timestamps.
@@ -302,32 +288,35 @@ impl Broker {
     }
 }
 
-/// Codec setup for encoded video sending. Supply `encoder_factory()` to
-/// the peer factory builder, then create sources using that same factory.
-/// `new()` advertises constrained-baseline H.264, level 3.1, packetization
-/// mode 1. `new_for_format` accepts VP8, VP9, AV1 or H265, without supplying
-/// a decoder. The caller must provide a frame matching its advertised format.
 /// A source's declared native initialization profile, never inferred from
 /// capture geometry, SSRC, queue order or the first encoded access unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum H264SourceProfile {
+pub enum EncodedVideoProfile {
     L1T1,
     L1T3,
     SimulcastL1T1,
     SimulcastL1T3,
 }
 
+impl EncodedVideoProfile {
+    pub(crate) fn temporal(self) -> bool {
+        matches!(self, Self::L1T3 | Self::SimulcastL1T3)
+    }
+
+    pub(crate) fn simulcast(self) -> bool {
+        matches!(self, Self::SimulcastL1T1 | Self::SimulcastL1T3)
+    }
+}
+
 #[derive(Clone)]
-pub struct EncodedH264Input {
+pub struct EncodedVideoInput {
     broker: Arc<Mutex<Broker>>,
     encoder: VideoEncoderFactoryHandle,
     format: VideoCodecFormat,
-    codec: crate::video::DirectEncodedVideo,
-    temporal_fps: Option<[u8; 3]>,
-    simulcast: bool,
+    maximum: EncodedVideoProfile,
 }
 
-impl EncodedH264Input {
+impl EncodedVideoInput {
     pub fn new() -> Result<Self, CodecError> {
         Self::new_for_format(format())
     }
@@ -409,40 +398,21 @@ impl EncodedH264Input {
         temporal_fps: Option<[u8; 3]>,
         simulcast: bool,
     ) -> Result<Self, CodecError> {
-        if format.name == "VP9" && !format.parameters.iter().any(|p| p.key == "profile-id") {
-            format = format.with_parameter("profile-id", "0");
-        }
         if format.name == "AV1" && format.parameters.is_empty() {
             format = format
                 .with_parameter("level-idx", "5")
                 .with_parameter("profile", "0")
                 .with_parameter("tier", "0");
         }
-        if format.name == "H265" && format.parameters.is_empty() {
-            format = format
-                .with_parameter("level-id", "93")
-                .with_parameter("tx-mode", "SRST");
-        }
-        if !matches!(
-            format.name.as_str(),
-            "H264" | "VP8" | "VP9" | "AV1" | "H265"
-        ) || (format.name == "H264"
+        if format.name == "H264"
             && (!same_codec_format(&format, &self::format())
-                || (temporal_fps.is_none() && !format.scalability_modes.is_empty())))
+                || (temporal_fps.is_none() && !format.scalability_modes.is_empty()))
         {
             return Err(CodecError::UnsupportedFormat);
         }
-        use crate::video::DirectEncodedVideo;
-        let codec = match format.name.as_str() {
-            "H264" if simulcast => DirectEncodedVideo::H264Simulcast,
-            "H264" if temporal_fps.is_some() => DirectEncodedVideo::H264L1T3,
-            "H264" => DirectEncodedVideo::H264,
-            "VP8" => DirectEncodedVideo::Vp8,
-            "VP9" => DirectEncodedVideo::Vp9,
-            "AV1" => DirectEncodedVideo::Av1,
-            "H265" => DirectEncodedVideo::H265,
-            _ => unreachable!("validated encoded format"),
-        };
+        if !matches!(format.name.as_str(), "H264" | "VP8" | "AV1") {
+            return Err(CodecError::UnsupportedFormat);
+        }
         let broker = Arc::new(Mutex::new(Broker::default()));
         let encoder = VideoEncoderFactoryHandle::new_direct_encoded(
             InputFactory {
@@ -457,9 +427,12 @@ impl EncodedH264Input {
             broker,
             encoder,
             format,
-            codec,
-            temporal_fps,
-            simulcast,
+            maximum: match (simulcast, temporal_fps.is_some()) {
+                (false, false) => EncodedVideoProfile::L1T1,
+                (false, true) => EncodedVideoProfile::L1T3,
+                (true, false) => EncodedVideoProfile::SimulcastL1T1,
+                (true, true) => EncodedVideoProfile::SimulcastL1T3,
+            },
         })
     }
 
@@ -479,47 +452,39 @@ impl EncodedH264Input {
     pub fn create_source_with_profile(
         &self,
         factory: &PeerConnectionFactory,
-        profile: H264SourceProfile,
-    ) -> Result<EncodedH264Source, PeerError> {
+        profile: EncodedVideoProfile,
+    ) -> Result<EncodedVideoSource, PeerError> {
         self.create_profile_source_with_readiness(factory, profile, None)
     }
-    pub(crate) fn create_profile_source_with_readiness(
-        &self,
-        factory: &PeerConnectionFactory,
-        profile: H264SourceProfile,
-        readiness: Option<Arc<crate::readiness::Readiness>>,
-    ) -> Result<EncodedH264Source, PeerError> {
-        use crate::video::DirectEncodedVideo;
-        let codec = match profile {
-            H264SourceProfile::L1T1 if self.format.name == "H264" => DirectEncodedVideo::H264,
-            H264SourceProfile::L1T3 if self.temporal_fps.is_some() => DirectEncodedVideo::H264L1T3,
-            H264SourceProfile::SimulcastL1T1 if self.simulcast => DirectEncodedVideo::H264Simulcast,
-            H264SourceProfile::SimulcastL1T3 if self.simulcast && self.temporal_fps.is_some() => {
-                DirectEncodedVideo::H264SimulcastL1T3
-            }
-            _ => {
-                return Err(PeerError {
-                    kind: PeerErrorKind::UnsupportedParameter,
-                    message: "profile is not supported by this installed input factory".into(),
-                });
-            }
-        };
-        let mut source = self.create_source_with_readiness(factory, readiness)?;
-        source.codec = codec;
-        Ok(source)
+    pub(crate) fn default_profile(&self) -> EncodedVideoProfile {
+        if self.maximum.simulcast() {
+            EncodedVideoProfile::SimulcastL1T1
+        } else {
+            self.maximum
+        }
     }
+
     pub fn create_source(
         &self,
         factory: &PeerConnectionFactory,
-    ) -> Result<EncodedH264Source, PeerError> {
-        self.create_source_with_readiness(factory, None)
+    ) -> Result<EncodedVideoSource, PeerError> {
+        self.create_source_with_profile(factory, self.default_profile())
     }
 
-    pub(crate) fn create_source_with_readiness(
+    pub(crate) fn create_profile_source_with_readiness(
         &self,
         factory: &PeerConnectionFactory,
+        profile: EncodedVideoProfile,
         readiness: Option<Arc<crate::readiness::Readiness>>,
-    ) -> Result<EncodedH264Source, PeerError> {
+    ) -> Result<EncodedVideoSource, PeerError> {
+        if (profile.temporal() && !self.maximum.temporal())
+            || (profile.simulcast() && !self.maximum.simulcast())
+        {
+            return Err(PeerError {
+                kind: PeerErrorKind::UnsupportedParameter,
+                message: "profile is not supported by this installed input factory".into(),
+            });
+        }
         if !factory.uses_video_encoder(&self.encoder) {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
@@ -538,11 +503,11 @@ impl EncodedH264Input {
             })?;
             broker.next_source
         };
-        Ok(EncodedH264Source {
+        Ok(EncodedVideoSource {
             source,
             broker: self.broker.clone(),
             format: self.format.clone(),
-            codec: self.codec,
+            profile,
             id,
             closed: false,
             last_timestamp_us: Cell::new(None),
@@ -559,11 +524,11 @@ impl EncodedH264Input {
 /// A sequence-bound encoded-video source; use `create_track` to retain the
 /// underlying source in the returned video track. Dropping this handle stops
 /// accepting input and discards any queued access units for this source.
-pub struct EncodedH264Source {
+pub struct EncodedVideoSource {
     source: VideoSource,
     broker: Arc<Mutex<Broker>>,
     format: VideoCodecFormat,
-    codec: crate::video::DirectEncodedVideo,
+    profile: EncodedVideoProfile,
     id: u64,
     closed: bool,
     last_timestamp_us: Cell<Option<i64>>,
@@ -572,7 +537,7 @@ pub struct EncodedH264Source {
     feedback: Arc<SourceFeedback>,
 }
 
-impl EncodedH264Source {
+impl EncodedVideoSource {
     pub fn stream_id(&self) -> u64 {
         self.id
     }
@@ -589,32 +554,12 @@ impl EncodedH264Source {
             });
         }
         let track = factory.create_video_track(id, &self.source)?;
-        track.mark_direct_encoded(self.codec);
+        track.mark_direct_encoded(self.profile);
         Ok(track)
     }
 
-    pub fn push(&self, frame: H264AccessUnit) -> Result<(), CodecError> {
-        self.push_encoded(EncodedVideoAccessUnit {
-            data: frame.data,
-            width: frame.width,
-            height: frame.height,
-            timestamp_us: frame.timestamp_us,
-            key_frame: frame.key_frame,
-            qp: frame.qp,
-            metadata: EncodedVideoMetadata {
-                codec: EncodedVideoCodec::H264 {
-                    base_layer_sync: false,
-                },
-                simulcast_index: None,
-                spatial_index: None,
-                temporal_index: None,
-                end_of_picture: true,
-            },
-        })
-    }
-
     pub fn push_encoded(&self, frame: EncodedVideoAccessUnit) -> Result<(), CodecError> {
-        if self.codec.simulcast() {
+        if self.profile.simulcast() {
             return Err(CodecError::InvalidConfiguration);
         }
         self.validate_unit(&frame, None)?;
@@ -632,7 +577,7 @@ impl EncodedH264Source {
     /// are published separately; a later callback failure cannot retract an
     /// earlier image. Dimensions must match native sender configuration.
     pub fn push_simulcast(&self, frames: [EncodedVideoAccessUnit; 3]) -> Result<(), CodecError> {
-        if !self.codec.simulcast() {
+        if !self.profile.simulcast() {
             return Err(CodecError::InvalidConfiguration);
         }
         let time = frames[0].timestamp_us;
@@ -661,9 +606,7 @@ impl EncodedH264Source {
             (self.format.name.as_str(), frame.metadata.codec),
             ("H264", EncodedVideoCodec::H264 { .. })
                 | ("VP8", EncodedVideoCodec::Vp8 { .. })
-                | ("VP9", EncodedVideoCodec::Vp9 { .. })
                 | ("AV1", EncodedVideoCodec::Av1)
-                | ("H265", EncodedVideoCodec::H265)
         );
         if frame.width == 0
             || frame.height == 0
@@ -680,17 +623,14 @@ impl EncodedH264Source {
             || (!self.seen_keyframe.get() && !frame.key_frame)
             || (self.format.name == "H264" && frame.qp.is_some_and(|qp| qp > 51))
             || matches!(frame.metadata.codec, EncodedVideoCodec::Vp8 { key_index: Some(index), .. } if index > 31)
-            || matches!(frame.metadata.codec, EncodedVideoCodec::Vp9 { num_spatial_layers, .. } if num_spatial_layers != 1)
             || !matching_codec
             || frame.metadata.simulcast_index != index
-            || frame.metadata.spatial_index.is_some()
-            || if self.codec.temporal() {
+            || if self.profile.temporal() {
                 !matches!(frame.metadata.temporal_index, Some(0..=2))
                     || (frame.key_frame && frame.metadata.temporal_index != Some(0))
             } else {
                 frame.metadata.temporal_index.is_some()
             }
-            || !frame.metadata.end_of_picture
             || frame.data.is_empty()
             || frame.data.len() > MAX_PENDING_BYTES
             || (self.format.name == "H264" && !valid_annex_b(&frame.data, frame.key_frame))
@@ -701,7 +641,7 @@ impl EncodedH264Source {
     }
 
     fn enqueue(&self, frames: Vec<EncodedVideoAccessUnit>) -> Result<(), CodecError> {
-        if self.codec.temporal() && !self.source.admits_temporal_input() {
+        if self.profile.temporal() && !self.source.admits_temporal_input() {
             return Err(CodecError::InvalidConfiguration);
         }
         let largest = frames.last().ok_or(CodecError::InvalidFrame)?;
@@ -807,7 +747,7 @@ impl EncodedH264Source {
     }
 }
 
-impl Drop for EncodedH264Source {
+impl Drop for EncodedVideoSource {
     fn drop(&mut self) {
         let _ = self.close();
     }
@@ -1201,11 +1141,6 @@ impl InputEncoder {
     }
 }
 
-/// Codec-neutral name for the encoded input factory.
-pub type EncodedVideoInput = EncodedH264Input;
-/// Codec-neutral name for a direct encoded source.
-pub type EncodedVideoSource = EncodedH264Source;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,9 +1159,7 @@ mod tests {
                         base_layer_sync: false,
                     },
                     simulcast_index: Some(index as u8),
-                    spatial_index: None,
                     temporal_index: None,
-                    end_of_picture: true,
                 },
             })
             .collect()
@@ -1600,15 +1533,15 @@ mod tests {
         for profile_level_id in ["42e01f", "42c028", "42e028"] {
             let requested = h264_format(profile_level_id);
             assert!(same_codec_format(&requested, &format()));
-            assert!(EncodedH264Input::new_for_format(requested.clone()).is_ok());
-            assert!(EncodedH264Input::new_l1t3_for_format(requested, [64, 128, 255]).is_ok());
+            assert!(EncodedVideoInput::new_for_format(requested.clone()).is_ok());
+            assert!(EncodedVideoInput::new_l1t3_for_format(requested, [64, 128, 255]).is_ok());
         }
         for profile_level_id in ["640028", "42e0ff"] {
             assert!(!same_codec_format(
                 &h264_format(profile_level_id),
                 &format()
             ));
-            assert!(EncodedH264Input::new_for_format(h264_format(profile_level_id)).is_err());
+            assert!(EncodedVideoInput::new_for_format(h264_format(profile_level_id)).is_err());
         }
         for name in ["h264", "H264"] {
             let mut requested = format();

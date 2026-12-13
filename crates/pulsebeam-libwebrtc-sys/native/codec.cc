@@ -471,9 +471,7 @@ public:
       : encoder_(std::move(encoder)) {
     if (absl::EqualsIgnoreCase(format.name, "H264")) callback_.codec_type = webrtc::kVideoCodecH264;
     else if (absl::EqualsIgnoreCase(format.name, "VP8")) callback_.codec_type = webrtc::kVideoCodecVP8;
-    else if (absl::EqualsIgnoreCase(format.name, "VP9")) callback_.codec_type = webrtc::kVideoCodecVP9;
     else if (absl::EqualsIgnoreCase(format.name, "AV1")) callback_.codec_type = webrtc::kVideoCodecAV1;
-    else if (absl::EqualsIgnoreCase(format.name, "H265")) callback_.codec_type = webrtc::kVideoCodecH265;
     const auto packetization_mode =
         format.parameters.find("packetization-mode");
     if (packetization_mode != format.parameters.end() &&
@@ -2131,61 +2129,37 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
                                : webrtc::VideoFrameType::kVideoFrameDelta);
   image.qp_ = qp;
   if (metadata.simulcast_index >= static_cast<int>(webrtc::kMaxSimulcastStreams) ||
-      metadata.spatial_index < -1 ||
-      metadata.spatial_index >= static_cast<int>(webrtc::kMaxSpatialLayers) ||
       metadata.temporal_index < -1 ||
-      metadata.temporal_index >= static_cast<int>(webrtc::kMaxTemporalStreams) ||
-      metadata.num_spatial_layers == 0 ||
-      metadata.num_spatial_layers > webrtc::kMaxVp9NumberOfSpatialLayers)
+      metadata.temporal_index >= static_cast<int>(webrtc::kMaxTemporalStreams))
     return false;
   if (metadata.simulcast_index >= 0)
     image.SetSimulcastIndex(metadata.simulcast_index);
-  if (metadata.spatial_index >= 0)
-    image.SetSpatialIndex(metadata.spatial_index);
   if (metadata.temporal_index >= 0)
     image.SetTemporalIndex(metadata.temporal_index);
   const auto codec = callback.codec_type;
   if (!((metadata.codec == 1 && codec == webrtc::kVideoCodecVP8) ||
-        (metadata.codec == 2 && codec == webrtc::kVideoCodecVP9) ||
         (metadata.codec == 3 && codec == webrtc::kVideoCodecH264) ||
-        (metadata.codec == 4 && codec == webrtc::kVideoCodecAV1) ||
-        (metadata.codec == 5 && codec == webrtc::kVideoCodecH265)))
+        (metadata.codec == 4 && codec == webrtc::kVideoCodecAV1)))
     return false;
-  std::optional<webrtc::CodecSpecificInfo> codec_specific;
-  if (codec != webrtc::kVideoCodecGeneric) {
-    codec_specific.emplace();
-    codec_specific->codecType = codec;
-    codec_specific->end_of_picture = metadata.end_of_picture;
-    if (codec == webrtc::kVideoCodecH264) {
-      codec_specific->codecSpecific.H264.packetization_mode =
-          callback.h264_packetization_mode;
-      codec_specific->codecSpecific.H264.temporal_idx =
-          metadata.temporal_index < 0 ? webrtc::kNoTemporalIdx : metadata.temporal_index;
-      codec_specific->codecSpecific.H264.base_layer_sync = metadata.layer_sync;
-      codec_specific->codecSpecific.H264.idr_frame = key_frame;
-    } else if (codec == webrtc::kVideoCodecVP8) {
-      auto &vp8 = codec_specific->codecSpecific.VP8;
-      vp8.nonReference = metadata.non_reference;
-      vp8.temporalIdx = metadata.temporal_index < 0
-          ? webrtc::kNoTemporalIdx : metadata.temporal_index;
-      vp8.layerSync = metadata.layer_sync;
-      vp8.keyIdx = metadata.key_index;
-    } else if (codec == webrtc::kVideoCodecVP9) {
-      auto &vp9 = codec_specific->codecSpecific.VP9;
-      vp9.first_frame_in_picture = metadata.first_frame_in_picture;
-      vp9.inter_pic_predicted = metadata.inter_picture_predicted;
-      vp9.flexible_mode = metadata.flexible_mode;
-      vp9.temporal_idx = metadata.temporal_index < 0
-          ? webrtc::kNoTemporalIdx : metadata.temporal_index;
-      vp9.temporal_up_switch = metadata.temporal_up_switch;
-      vp9.inter_layer_predicted = metadata.inter_layer_predicted;
-      vp9.num_spatial_layers = metadata.num_spatial_layers;
-      vp9.spatial_layer_resolution_present = key_frame && metadata.num_spatial_layers == 1;
-      vp9.width[0] = width;
-      vp9.height[0] = height;
-    }
+  webrtc::CodecSpecificInfo info;
+  info.codecType = codec;
+  info.end_of_picture = true;
+  const auto temporal = metadata.temporal_index < 0
+      ? webrtc::kNoTemporalIdx : metadata.temporal_index;
+  if (codec == webrtc::kVideoCodecH264) {
+    auto &h264 = info.codecSpecific.H264;
+    h264.packetization_mode = callback.h264_packetization_mode;
+    h264.temporal_idx = temporal;
+    h264.base_layer_sync = metadata.layer_sync;
+    h264.idr_frame = key_frame;
+  } else if (codec == webrtc::kVideoCodecVP8) {
+    auto &vp8 = info.codecSpecific.VP8;
+    vp8.nonReference = metadata.non_reference;
+    vp8.temporalIdx = temporal;
+    vp8.layerSync = metadata.layer_sync;
+    vp8.keyIdx = metadata.key_index;
   }
-  const auto result = callback.target->OnEncodedImage(image, codec_specific ? &*codec_specific : nullptr);
+  const auto result = callback.target->OnEncodedImage(image, &info);
   return result.error == webrtc::EncodedImageCallback::Result::OK;
 }
 bool encoded_callback_dropped(const NativeEncodedImageCallback& callback, std::uint32_t timestamp, std::int32_t spatial_id, bool end) noexcept {

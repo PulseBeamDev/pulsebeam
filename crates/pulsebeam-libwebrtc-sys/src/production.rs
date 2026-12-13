@@ -1132,9 +1132,9 @@ impl<R: SessionRuntime> Session<R> {
         self.sources.insert(id, Source::Opus(source));
         Ok(id)
     }
-    pub fn create_h264_source_with_profile(
+    pub fn create_video_source_with_profile(
         &mut self,
-        profile: crate::H264SourceProfile,
+        profile: crate::EncodedVideoProfile,
     ) -> Result<SessionSourceId, PeerError> {
         self.check_open()?;
         let source = self
@@ -1152,19 +1152,13 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn create_video_source(&mut self) -> Result<SessionSourceId, PeerError> {
         self.check_open()?;
-        let id = SessionSourceId(next_id()?);
-        let source = self
-            .input
-            .as_ref()
-            .ok_or_else(|| {
-                error(
-                    PeerErrorKind::InvalidState,
-                    "session has no encoded video format",
-                )
-            })?
-            .create_source_with_readiness(&self.factory, Some(self.readiness.clone()))?;
-        self.sources.insert(id, Source::Video(source));
-        Ok(id)
+        let input = self.input.as_ref().ok_or_else(|| {
+            error(
+                PeerErrorKind::InvalidState,
+                "session has no encoded video format",
+            )
+        })?;
+        self.create_video_source_with_profile(input.default_profile())
     }
 
     pub fn audio_encoder_failure_observer(

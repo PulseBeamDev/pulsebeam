@@ -549,9 +549,7 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
                             base_layer_sync: false,
                         },
                         simulcast_index: None,
-                        spatial_index: None,
                         temporal_index: None,
-                        end_of_picture: true,
                     },
                 },
             )
@@ -740,7 +738,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
         if !simulcast {
             assert_eq!(
                 session
-                    .create_h264_source_with_profile(H264SourceProfile::SimulcastL1T3)
+                    .create_video_source_with_profile(EncodedVideoProfile::SimulcastL1T3)
                     .unwrap_err()
                     .kind,
                 PeerErrorKind::UnsupportedParameter
@@ -748,7 +746,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
         }
         let source = if simulcast {
             session
-                .create_h264_source_with_profile(H264SourceProfile::SimulcastL1T3)
+                .create_video_source_with_profile(EncodedVideoProfile::SimulcastL1T3)
                 .unwrap()
         } else {
             session.create_video_source().unwrap()
@@ -981,9 +979,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                         base_layer_sync: false,
                     },
                     simulcast_index: None,
-                    spatial_index: None,
                     temporal_index: Some(0),
-                    end_of_picture: true,
                 },
             };
             let mut invalid = unit.clone();

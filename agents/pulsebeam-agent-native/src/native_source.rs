@@ -230,19 +230,19 @@ impl NativeProducer {
             SourceKind::Video(VideoInput::I420) => session.create_raw_video_source(),
             SourceKind::Video(VideoInput::EncodedH264) => {
                 let profile = match encodings {
-                    [value] if value.temporal_layers == 1 => rtc::H264SourceProfile::L1T1,
-                    [_] => rtc::H264SourceProfile::L1T3,
+                    [value] if value.temporal_layers == 1 => rtc::EncodedVideoProfile::L1T1,
+                    [_] => rtc::EncodedVideoProfile::L1T3,
                     [a, b, c] if [a, b, c].iter().all(|value| value.temporal_layers == 3) => {
-                        rtc::H264SourceProfile::SimulcastL1T3
+                        rtc::EncodedVideoProfile::SimulcastL1T3
                     }
-                    [_, _, _] => rtc::H264SourceProfile::SimulcastL1T1,
+                    [_, _, _] => rtc::EncodedVideoProfile::SimulcastL1T1,
                     _ => {
                         return Err(invalid(
                             "native encoded H264 currently admits one or three encodings",
                         ));
                     }
                 };
-                session.create_h264_source_with_profile(profile)
+                session.create_video_source_with_profile(profile)
             }
         }
     }
@@ -609,7 +609,6 @@ fn video_unit(
                 base_layer_sync: frame.base_layer_sync,
             },
             simulcast_index,
-            spatial_index: None,
             // Core accepts an explicit base layer for L1T1; the native single-
             // layer encoder represents that same stream without a temporal ID.
             temporal_index: if temporal_layers == 1 {
@@ -617,7 +616,6 @@ fn video_unit(
             } else {
                 frame.temporal_index
             },
-            end_of_picture: true,
         },
     })
 }

@@ -186,9 +186,7 @@ impl VideoFrame {
 pub struct EncodedVideoMetadata {
     pub codec: EncodedVideoCodec,
     pub simulcast_index: Option<u8>,
-    pub spatial_index: Option<u8>,
     pub temporal_index: Option<u8>,
-    pub end_of_picture: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,14 +196,6 @@ pub enum EncodedVideoCodec {
         layer_sync: bool,
         key_index: Option<u8>,
     },
-    Vp9 {
-        first_frame_in_picture: bool,
-        inter_picture_predicted: bool,
-        flexible_mode: bool,
-        num_spatial_layers: u8,
-        inter_layer_predicted: bool,
-        temporal_up_switch: bool,
-    },
     H264 {
         /// Native CodecSpecificInfoH264::base_layer_sync: whether this temporal
         /// enhancement frame can synchronize with the base layer. Forwarded to
@@ -213,23 +203,11 @@ pub enum EncodedVideoCodec {
         base_layer_sync: bool,
     },
     Av1,
-    H265,
 }
 
 impl EncodedVideoMetadata {
     fn ffi(self) -> ffi::FfiEncodedVideoMetadata {
-        let (
-            codec,
-            non_reference,
-            layer_sync,
-            key_index,
-            first_frame_in_picture,
-            inter_picture_predicted,
-            flexible_mode,
-            num_spatial_layers,
-            inter_layer_predicted,
-            temporal_up_switch,
-        ) = match self.codec {
+        let (codec, non_reference, layer_sync, key_index) = match self.codec {
             EncodedVideoCodec::Vp8 {
                 non_reference,
                 layer_sync,
@@ -239,62 +217,17 @@ impl EncodedVideoMetadata {
                 non_reference,
                 layer_sync,
                 key_index.map_or(-1, i32::from),
-                false,
-                false,
-                false,
-                1,
-                false,
-                false,
             ),
-            EncodedVideoCodec::Vp9 {
-                first_frame_in_picture,
-                inter_picture_predicted,
-                flexible_mode,
-                num_spatial_layers,
-                inter_layer_predicted,
-                temporal_up_switch,
-            } => (
-                2,
-                false,
-                false,
-                -1,
-                first_frame_in_picture,
-                inter_picture_predicted,
-                flexible_mode,
-                num_spatial_layers,
-                inter_layer_predicted,
-                temporal_up_switch,
-            ),
-            EncodedVideoCodec::H264 { base_layer_sync } => (
-                3,
-                false,
-                base_layer_sync,
-                -1,
-                false,
-                false,
-                false,
-                1,
-                false,
-                false,
-            ),
-            EncodedVideoCodec::Av1 => (4, false, false, -1, false, false, false, 1, false, false),
-            EncodedVideoCodec::H265 => (5, false, false, -1, false, false, false, 1, false, false),
+            EncodedVideoCodec::H264 { base_layer_sync } => (3, false, base_layer_sync, -1),
+            EncodedVideoCodec::Av1 => (4, false, false, -1),
         };
         ffi::FfiEncodedVideoMetadata {
             codec,
             simulcast_index: self.simulcast_index.map_or(-1, i32::from),
-            spatial_index: self.spatial_index.map_or(-1, i32::from),
             temporal_index: self.temporal_index.map_or(-1, i32::from),
-            end_of_picture: self.end_of_picture,
             non_reference,
             layer_sync,
             key_index,
-            first_frame_in_picture,
-            inter_picture_predicted,
-            flexible_mode,
-            num_spatial_layers,
-            inter_layer_predicted,
-            temporal_up_switch,
         }
     }
 }
@@ -926,17 +859,13 @@ mod tests {
             let converted = EncodedVideoMetadata {
                 codec: EncodedVideoCodec::H264 { base_layer_sync },
                 simulcast_index: Some(1),
-                spatial_index: None,
                 temporal_index: Some(2),
-                end_of_picture: true,
             }
             .ffi();
             assert_eq!(converted.codec, 3);
             assert_eq!(converted.layer_sync, base_layer_sync);
             assert_eq!(converted.simulcast_index, 1);
-            assert_eq!(converted.spatial_index, -1);
             assert_eq!(converted.temporal_index, 2);
-            assert!(converted.end_of_picture);
         }
     }
 

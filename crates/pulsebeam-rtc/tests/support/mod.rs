@@ -1420,9 +1420,7 @@ impl<M> PeerFixture<M> {
                                 base_layer_sync: false,
                             },
                             simulcast_index: None,
-                            spatial_index: None,
                             temporal_index,
-                            end_of_picture: true,
                         },
                     },
                 )
@@ -2757,9 +2755,7 @@ fn push_stock_h264_keyframe(
                         base_layer_sync: layered && unit.base_layer_sync,
                     },
                     simulcast_index: None,
-                    spatial_index: None,
                     temporal_index: if layered { unit.temporal_index } else { None },
-                    end_of_picture: true,
                 },
             },
         )
@@ -2863,9 +2859,7 @@ impl NativeMediaEndpoint {
                     metadata: EncodedVideoMetadata {
                         codec: EncodedVideoCodec::Av1,
                         simulcast_index: None,
-                        spatial_index: None,
                         temporal_index: None,
-                        end_of_picture: true,
                     },
                 },
             )

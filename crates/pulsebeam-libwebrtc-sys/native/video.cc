@@ -753,7 +753,6 @@ bool screen_sources(bool windows, rust::Vec<FfiScreenSource>& screens,
 static std::unique_ptr<NativeScreenCapture> open_screen_impl(
     const NativeVideoSource& source, std::int64_t screen_id, bool window,
     std::shared_ptr<CaptureGlibContext> context, rust::String& error) noexcept {
-  auto* role = source.state()->signaling_thread;
 #if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO) && !defined(WEBRTC_ANDROID) && !defined(WEBRTC_IOS)
   if (source.state()->closed.load() || !source.state()->source) {
     error = "desktop source is closed";
@@ -761,7 +760,7 @@ static std::unique_ptr<NativeScreenCapture> open_screen_impl(
   }
   auto options = webrtc::DesktopCaptureOptions::CreateDefault();
   auto state = std::make_unique<NativeScreenCapture::State>();
-  state->role = role;
+  state->role = source.state()->signaling_thread;
   state->options = options;
   state->context = std::move(context);
   std::unique_ptr<webrtc::DesktopCapturer> capturer;

@@ -524,9 +524,7 @@ async fn session(
                 metadata: EncodedVideoMetadata {
                     codec: EncodedVideoCodec::Av1,
                     simulcast_index: None,
-                    spatial_index: None,
                     temporal_index: None,
-                    end_of_picture: true,
                 },
             },
         )?;
@@ -709,9 +707,7 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
                         metadata: EncodedVideoMetadata {
                             codec: EncodedVideoCodec::Av1,
                             simulcast_index: None,
-                            spatial_index: None,
                             temporal_index: None,
-                            end_of_picture: true,
                         },
                     },
                 )?,
