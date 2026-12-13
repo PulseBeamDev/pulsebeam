@@ -18,15 +18,13 @@ mod wire;
 #[cfg(feature = "datagram")]
 pub use datagram::*;
 #[cfg(feature = "datagram")]
-pub use quic::{QuicCongestion, QuicCredential, QuicPeer, QuicStats, QuicTuning};
+pub use quic::{QuicCredential, QuicPeer, QuicStats, QuicTuning};
 #[cfg(feature = "datagram")]
 pub use service::{Application, Datagram, Error, Health, SendOutcome, Staging, Transport};
 #[cfg(feature = "datagram")]
 pub use wire::{CONTROL_CONTEXT, CONTROL_FRAME_BYTES};
 #[cfg(feature = "dtls-srtp")]
 pub mod dtls_srtp;
-#[cfg(all(feature = "datagram", feature = "test-utils"))]
-pub mod experiment;
 #[cfg(any(feature = "datagram", feature = "dtls-srtp"))]
 pub mod fabric_wan;
 

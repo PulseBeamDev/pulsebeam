@@ -366,36 +366,6 @@ fn standalone_datagrams_preserve_context_boundaries_and_original_observations_ca
 }
 
 #[test]
-fn adaptive_quic_profiles_preserve_datagrams_and_outer_feedback() {
-    assert!(matches!(
-        QuicTuning::webtransport_like(QuicCongestion::OuterControlled),
-        Err(Error::UnsupportedProfile)
-    ));
-    assert_eq!(
-        QuicTuning::default().congestion,
-        QuicCongestion::OuterControlled
-    );
-    for congestion in [QuicCongestion::Cubic, QuicCongestion::Bbr3] {
-        let mut pair = Pair::quic_config(
-            false,
-            false,
-            QuicTuning::webtransport_like(congestion).unwrap(),
-        );
-        pair.connect();
-        pair.a
-            .try_submit([0; 4], b"adaptive", Time(pair.now.0 + 1_000_000_000))
-            .unwrap();
-        for _ in 0..100 {
-            pair.step().unwrap();
-        }
-        assert_eq!(pair.received.len(), 1);
-        assert_eq!(pair.received[0].0, b"adaptive");
-        assert_eq!(pair.a.health().bytes_in_flight, 0);
-        assert!(pair.a.health().quic.unwrap().acks_received > 0);
-    }
-}
-
-#[test]
 fn expiry_between_committed_packets_does_not_poison_later_feedback() {
     for quic in [false, true] {
         let mut pair = Pair::with_backend(false, quic);

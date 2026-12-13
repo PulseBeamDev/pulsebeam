@@ -67,7 +67,6 @@ test_suite(
         "//crates/pulsebeam-core:core_wire_values", "//crates/pulsebeam-core:dd_eligibility_histories", "//crates/pulsebeam-core:dd_projection_wire_owner",
         "//crates/pulsebeam-rtc:integration_tests", "//crates/pulsebeam-rtc:negotiation_offer_boundary",
         "//crates/pulsebeam-rtc:sctp_lifetime_proof", "//crates/pulsebeam-rtc/simulation:scream_differential", "//crates/pulsebeam-transport:shared_port_test",
-        "//crates/pulsebeam-transport:experiment_controls", "//crates/pulsebeam-transport:presentation_tests",
         "//crates/pulsebeam-transport:association_transport_transitions",
         "//crates/pulsebeam-runtime:steering_tests",
         "//crates/pulsebeam-udp:simulation_tests",

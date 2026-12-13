@@ -36,9 +36,6 @@ getrandom = { version = "0.4.2", optional = true }
 [dev-dependencies]
 bolero = "=0.13.7"
 bolero-libfuzzer = "=0.13.2"
-serde_json = "1.0.150"
-pulsebeam-testdata = { path = "../pulsebeam-testdata" }
-pulsebeam-webrtc-sys = { path = "../pulsebeam-libwebrtc-sys" }
 pulsebeam-rtc = { path = "../pulsebeam-rtc" }
 str0m.workspace = true
 pulsebeam-dtls = { path = "../pulsebeam-dtls", features = ["test-utils"] }
