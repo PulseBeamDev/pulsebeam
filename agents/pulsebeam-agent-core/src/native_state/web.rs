@@ -102,12 +102,8 @@ fn intent(
                 } else {
                     None
                 };
-                let mode = match parameters.delivery() {
-                    wire::DataV1Delivery::Latest => wire::DataDelivery::Latest,
-                    wire::DataV1Delivery::Unreliable => wire::DataDelivery::Lossy,
-                    wire::DataV1Delivery::Reliable => wire::DataDelivery::Ordered,
-                    _ => return Err(invalid),
-                } as i32;
+                parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
+                let mode = parameters.delivery;
                 if delivery.is_some_and(|declared| declared != mode) {
                     return Err(invalid);
                 }

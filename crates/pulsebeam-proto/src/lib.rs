@@ -14,24 +14,22 @@ pub mod state {
     include!(concat!(env!("OUT_DIR"), "/pulsebeam.media.v1.rs"));
 
     impl SctpDataV1Parameters {
-        pub fn format(&self) -> Option<crate::data_endpoint::Format> {
-            if !matches!(self.stream_id, Some(1..=65534)) || self.channel_incarnation == 0 {
+        pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
+            use crate::data_endpoint::{
+                FABRIC_PACKET, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
+            };
+            if !matches!(self.stream_id, Some(1..=65534))
+                || self.channel_incarnation == 0
+                || self.packet_format != FABRIC_PACKET
+                || self.delivery() == DataDelivery::Unspecified
+            {
                 return None;
             }
-            use crate::data_endpoint::{
-                SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
-            };
-            Some(
-                data_format(self.packet_format, self.delivery)?.with_sctp_rtp(SctpRtpScope {
-                    ssrc: core::num::NonZeroU32::new(self.rtp_ssrc)?,
-                    payload_type: SCTP_RTP_PAYLOAD_TYPE,
-                    plaintext_bytes: SCTP_RTP_PLAINTEXT_BYTES,
-                }),
-            )
-        }
-
-        pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
-            self.format()?.sctp_rtp()
+            Some(SctpRtpScope {
+                ssrc: core::num::NonZeroU32::new(self.rtp_ssrc)?,
+                payload_type: SCTP_RTP_PAYLOAD_TYPE,
+                plaintext_bytes: SCTP_RTP_PLAINTEXT_BYTES,
+            })
         }
 
         pub fn from_track(binding: &TrackBinding) -> Option<Self> {
@@ -49,28 +47,8 @@ pub mod state {
         }
 
         pub fn matches_delivery(self, delivery: i32) -> bool {
-            use crate::data_endpoint::{Delivery, Format};
-            matches!(
-                (
-                    self.format().map(Format::delivery),
-                    DataDelivery::try_from(delivery)
-                ),
-                (Some(Delivery::Unreliable), Ok(DataDelivery::Lossy))
-                    | (Some(Delivery::Latest), Ok(DataDelivery::Latest))
-                    | (Some(Delivery::Reliable), Ok(DataDelivery::Ordered))
-            )
+            self.delivery == delivery && self.rtp_scope().is_some()
         }
-    }
-
-    fn data_format(packet_format: u32, delivery: i32) -> Option<crate::data_endpoint::Format> {
-        use crate::data_endpoint::{Delivery, Format};
-        let delivery = match DataV1Delivery::try_from(delivery).ok()? {
-            DataV1Delivery::Unreliable => Delivery::Unreliable,
-            DataV1Delivery::Latest => Delivery::Latest,
-            DataV1Delivery::Reliable => Delivery::Reliable,
-            DataV1Delivery::Unspecified => return None,
-        };
-        Format::negotiate(packet_format, delivery)
     }
 
     impl core::fmt::Debug for SuccessorReceipt {

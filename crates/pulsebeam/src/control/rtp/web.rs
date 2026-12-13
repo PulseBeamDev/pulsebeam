@@ -106,23 +106,20 @@ pub(crate) fn resolve_bytes(
         return Err(Invalid);
     }
     let delivery = delivery.ok_or(Invalid)?;
-    let mode = match wire::DataDelivery::try_from(delivery).map_err(|_| Invalid)? {
-        wire::DataDelivery::Latest => wire::DataV1Delivery::Latest,
-        wire::DataDelivery::Lossy => wire::DataV1Delivery::Unreliable,
-        wire::DataDelivery::Ordered => wire::DataV1Delivery::Reliable,
-        _ => return Err(Invalid),
-    };
     let parameters = match (attachment, installed) {
         (Some(instance), None) => wire::SctpDataV1Parameters {
             stream_id: Some(instance.stream_id),
             channel_incarnation: u64::from(instance.primary),
-            delivery: mode.into(),
+            delivery,
             packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
             rtp_ssrc: instance.primary,
         },
-        (None, Some(current)) if current.delivery == i32::from(mode) => *current,
+        (None, Some(current)) if current.delivery == delivery => *current,
         _ => return Err(Invalid),
     };
+    if parameters.rtp_scope().is_none() {
+        return Err(Invalid);
+    }
     let binding = Some(wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::SctpDataV1(parameters)),
     });

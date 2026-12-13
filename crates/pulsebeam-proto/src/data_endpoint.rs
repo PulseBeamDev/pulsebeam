@@ -13,38 +13,3 @@ pub struct SctpRtpScope {
     pub payload_type: u8,
     pub plaintext_bytes: u16,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Delivery {
-    Reliable,
-    Unreliable,
-    Latest,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Format {
-    delivery: Delivery,
-    sctp_rtp: Option<SctpRtpScope>,
-}
-
-impl Format {
-    pub fn negotiate(packet_format: u32, delivery: Delivery) -> Option<Self> {
-        (packet_format == FABRIC_PACKET).then_some(Self {
-            delivery,
-            sctp_rtp: None,
-        })
-    }
-
-    pub(crate) fn with_sctp_rtp(mut self, scope: SctpRtpScope) -> Self {
-        self.sctp_rtp = Some(scope);
-        self
-    }
-
-    pub const fn sctp_rtp(self) -> Option<SctpRtpScope> {
-        self.sctp_rtp
-    }
-
-    pub const fn delivery(self) -> Delivery {
-        self.delivery
-    }
-}

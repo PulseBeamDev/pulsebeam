@@ -307,7 +307,7 @@ impl Publication {
     }
 }
 
-fn data_lane(delivery: i32) -> Result<DataLane, wire::FailureCode> {
+pub(crate) fn data_lane(delivery: i32) -> Result<DataLane, wire::FailureCode> {
     match wire::DataDelivery::try_from(delivery) {
         Ok(wire::DataDelivery::Latest) => Ok(DataLane::Latest),
         Ok(wire::DataDelivery::Lossy) => Ok(DataLane::Lossy),

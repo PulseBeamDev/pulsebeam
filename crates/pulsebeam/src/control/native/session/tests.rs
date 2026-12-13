@@ -757,7 +757,7 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
                                 packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 channel_incarnation: 1,
                                 rtp_ssrc: 1,
-                                delivery: wire::DataV1Delivery::Reliable as i32,
+                                delivery: wire::DataDelivery::Ordered as i32,
                             },
                         )),
                     }),
@@ -776,7 +776,7 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
         packet_format,
         channel_incarnation: u64::MAX,
         rtp_ssrc: 3,
-        delivery: wire::DataV1Delivery::Unreliable as i32,
+        delivery: wire::DataDelivery::Lossy as i32,
     };
     let sctp = wire::track_binding::Transport::SctpDataV1(parameters);
     let spec = |delivery: wire::DataDelivery, transport| {
@@ -1455,11 +1455,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         else {
             panic!("SCTP DATA binding")
         };
-        parameters.delivery = match lane {
-            DataLane::Latest => wire::DataV1Delivery::Latest,
-            DataLane::Lossy => wire::DataV1Delivery::Unreliable,
-            DataLane::Ordered => wire::DataV1Delivery::Reliable,
-        } as i32;
+        parameters.delivery = data.delivery;
         assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         let fact = crate::participant::policy::PublicationExecution {

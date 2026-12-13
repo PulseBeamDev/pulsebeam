@@ -695,7 +695,6 @@ impl Connection {
     > {
         match plan {
             ReceivePlan::FabricData(fabric) => {
-                use pulsebeam_proto::data_endpoint::{Delivery, Format};
                 let Some(channel) =
                     crate::participant::transport::fabric_data_config(fabric.parameters)
                         .and_then(|config| config.id)
@@ -707,12 +706,8 @@ impl Connection {
                 {
                     return Err(ExecutionFailureKind::Conflict);
                 }
-                let lane = match fabric.parameters.format().map(Format::delivery) {
-                    Some(Delivery::Unreliable) => DataLane::Lossy,
-                    Some(Delivery::Latest) => DataLane::Latest,
-                    Some(Delivery::Reliable) => DataLane::Ordered,
-                    _ => return Err(ExecutionFailureKind::Invalid),
-                };
+                let lane = crate::control::native::data_lane(fabric.parameters.delivery)
+                    .map_err(|_| ExecutionFailureKind::Invalid)?;
                 Ok((ReceiveTransport::Sctp { channel, lane }, Some(fabric)))
             }
             ReceivePlan::Rtp(configuration) => {

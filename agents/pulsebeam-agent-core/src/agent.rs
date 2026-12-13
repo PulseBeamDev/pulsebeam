@@ -238,7 +238,6 @@ struct WebRtcSession {
     media_capacity: native::MediaCapacity,
 
     authorization_expires_at: Option<i64>,
-    reliable_data_enabled: bool,
     signaling_channel: ChannelId,
     data_preparations: BTreeMap<ChannelId, Result<crate::PreparedDataChannel, String>>,
     capabilities: crate::BootstrapCapabilities,
@@ -314,7 +313,6 @@ impl WebRtcSession {
             media_blocked: BTreeMap::new(),
             media_capacity: native::MediaCapacity::default(),
             authorization_expires_at: None,
-            reliable_data_enabled: false,
             data_preparations: BTreeMap::new(),
             media_preparation: None,
             capabilities,
@@ -2968,15 +2966,11 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                 self.data_now,
             )?;
         state.refresh_web_session(self.data_now);
-        let reliable_data_enabled = capabilities
-            .data_delivery
-            .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
         let control_channel = resources.signaling_channel;
         let mut session = WebRtcSession::new(candidate.scope, state, control_channel, capabilities);
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
         session.bootstrap_anchor = attempt.bootstrap_anchor;
-        session.reliable_data_enabled = reliable_data_enabled;
         session.data_preparations = attempt.data_preparations;
         session.media_preparation = attempt.media_preparation;
         self.activate_session(Session::WebRtc(Box::new(session)), attempt.join_revision);

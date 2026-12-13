@@ -168,9 +168,9 @@ message DataTrack {
 
 enum DataDelivery {
   DATA_DELIVERY_UNSPECIFIED = 0; // Invalid in an admitted data track.
-  LATEST = 1;                   // Unordered, maxRetransmits=0 transport binding.
-  LOSSY = 2;                    // Unordered, maxRetransmits=0 transport binding.
-  ORDERED = 3;                  // Ordered transport, no retransmission limit.
+  LATEST = 1;
+  LOSSY = 2;
+  ORDERED = 3; // Message continuity policy, not SCTP ordering or retransmission.
 }
 
 enum TrackKind {
@@ -436,19 +436,10 @@ message TrackBinding {
 message SctpDataV1Parameters {
   // Required: 1..65534 and below the actual usable association ceiling.
   optional uint32 stream_id = 1;
-  reserved 2;
-  reserved "version";
-  fixed64 channel_incarnation = 3; // Nonzero; echoed with the complete binding.
-  DataV1Delivery delivery = 4;
+  fixed64 channel_incarnation = 3;
+  DataDelivery delivery = 4;
   uint32 packet_format = 7; // Required DATA profile reference.
   fixed32 rtp_ssrc = 8; // Nonzero primary SSRC for this channel lifetime.
-}
-
-enum DataV1Delivery {
-  DATA_V1_DELIVERY_UNSPECIFIED = 0;
-  DATA_V1_DELIVERY_UNRELIABLE = 1;
-  DATA_V1_DELIVERY_LATEST = 2;
-  DATA_V1_DELIVERY_RELIABLE = 3;
 }
 
 // Complete RTP facts for one local sender/receiver. These are not discovery IDs or

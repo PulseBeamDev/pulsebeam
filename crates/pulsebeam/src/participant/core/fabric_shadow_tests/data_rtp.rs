@@ -134,7 +134,7 @@ impl Endpoint {
 fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     use pulsebeam_proto::{
         data_endpoint::FABRIC_PACKET,
-        state::{DataV1Delivery, SctpDataV1Parameters},
+        state::{DataDelivery, SctpDataV1Parameters},
     };
     use str0m::media::Direction;
     let parameters = SctpDataV1Parameters {
@@ -142,7 +142,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         channel_incarnation: 1,
         rtp_ssrc: 66,
         packet_format: FABRIC_PACKET,
-        delivery: DataV1Delivery::Unreliable as i32,
+        delivery: DataDelivery::Lossy as i32,
     };
     let input_scope = parameters.rtp_scope().unwrap();
     let output_scope = SctpDataV1Parameters {

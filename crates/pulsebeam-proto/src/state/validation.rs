@@ -287,7 +287,7 @@ fn validate_data_binding(binding: Option<&TrackBinding>, delivery: i32) -> Resul
 fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
     match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::SctpDataV1(sctp))
-            if kind == TrackKind::Data && sctp.format().is_some() =>
+            if kind == TrackKind::Data && sctp.rtp_scope().is_some() =>
         {
             Ok(())
         }

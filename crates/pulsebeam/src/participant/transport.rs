@@ -72,7 +72,6 @@ fn fabric_wire(
 pub(super) fn fabric_data_config(
     parameters: pulsebeam_proto::state::SctpDataV1Parameters,
 ) -> Option<pulsebeam_rtc::DataChannelConfig> {
-    parameters.format()?;
     let stream = u16::try_from(parameters.stream_id?).ok()?;
     Some(pulsebeam_rtc::DataChannelConfig {
         protocol: "pulsebeam.data.v1".into(),

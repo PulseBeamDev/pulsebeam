@@ -740,7 +740,7 @@ fn payload_reservation_skips_the_bootstrap_control_identity() {
         kind: state::TrackKind::Data,
         track_id: "events".into(),
     };
-    assert!(
+    let mut reserve = |session: &mut WebRtcSession| {
         payload(
             session,
             &resource,
@@ -749,12 +749,18 @@ fn payload_reservation_skips_the_bootstrap_control_identity() {
                 mode: crate::DataDelivery::Unreliable,
             }),
             None,
-            state::DataV1Delivery::Unreliable,
             &mut ids,
             &mut effects,
         )
-        .is_none()
-    );
+    };
+    session.capabilities.data_delivery = vec![state::DataDelivery::Latest];
+    assert!(reserve(session).is_none());
+    assert!(!session.payload_resources.contains_key(&resource));
+    session
+        .capabilities
+        .data_delivery
+        .push(state::DataDelivery::Lossy);
+    assert!(reserve(session).is_none());
     let Some(Effect::Rtc(RtcEffect::CreateDataChannel {
         channel,
         specification,

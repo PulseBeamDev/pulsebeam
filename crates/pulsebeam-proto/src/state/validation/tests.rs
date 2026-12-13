@@ -27,7 +27,7 @@ fn publication() -> ResourceSpec {
                         packet_format: crate::data_endpoint::FABRIC_PACKET,
                         channel_incarnation: 1,
                         rtp_ssrc: 1,
-                        delivery: DataV1Delivery::Unreliable as i32,
+                        delivery: DataDelivery::Lossy as i32,
                     })),
                 }),
             })),
@@ -57,7 +57,7 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
         packet_format: crate::data_endpoint::FABRIC_PACKET,
         channel_incarnation: u64::MAX,
         rtp_ssrc: 3,
-        delivery: DataV1Delivery::Unreliable as i32,
+        delivery: DataDelivery::Lossy as i32,
     };
     let requested = specification(fmt, DataDelivery::Lossy);
     assert_eq!(
@@ -91,11 +91,11 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
             ..fmt
         },
         SctpDataV1Parameters {
-            delivery: DataV1Delivery::Unspecified as i32,
+            delivery: DataDelivery::Unspecified as i32,
             ..fmt
         },
         SctpDataV1Parameters {
-            delivery: DataV1Delivery::Latest as i32,
+            delivery: DataDelivery::Latest as i32,
             ..fmt
         },
     ] {

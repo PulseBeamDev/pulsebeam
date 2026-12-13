@@ -596,30 +596,27 @@ fn source_room_for_track(
         })
 }
 
-fn data_v1_delivery(mode: crate::DataDelivery, reliable: bool) -> Option<state::DataV1Delivery> {
-    match mode {
-        crate::DataDelivery::Unreliable => Some(state::DataV1Delivery::Unreliable),
-        crate::DataDelivery::Latest => Some(state::DataV1Delivery::Latest),
-        crate::DataDelivery::Reliable if reliable => Some(state::DataV1Delivery::Reliable),
-        crate::DataDelivery::Reliable => None,
-    }
-}
-
 fn payload(
     session: &mut WebRtcSession,
     resource: &Resource,
     registration: crate::TopicChannel,
     offer: Option<Offer>,
-    data_v1: state::DataV1Delivery,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) -> Option<state::TrackBinding> {
+    let delivery = match &registration {
+        crate::TopicChannel::Publisher(publisher) => publisher.mode,
+        crate::TopicChannel::Subscriber(subscriber) => subscriber.mode,
+    }
+    .delivery();
+    if !session.capabilities.data_delivery.contains(&delivery) {
+        return None;
+    }
     let channel = if let Some(channel) = session.payload_resources.get(resource).copied() {
         let physical = session.payloads.get(&channel)?;
         if physical.registration != registration
             || physical.offer != offer
             || physical.state != PayloadState::Active
-            || physical.data_v1.delivery != data_v1 as i32
         {
             return None;
         }
@@ -659,7 +656,7 @@ fn payload(
             packet_format,
             channel_incarnation: channel.get(),
             rtp_ssrc: u32::try_from(channel.get()).ok()?,
-            delivery: data_v1 as i32,
+            delivery: delivery.into(),
         };
         session.payloads.insert(
             channel,
@@ -953,9 +950,6 @@ pub(super) fn reconcile(
             topic: selector.track_id.clone(),
             mode: delivery,
         };
-        let Some(mode) = data_v1_delivery(delivery, session.reliable_data_enabled) else {
-            continue;
-        };
         let (publication, room) = (track.publication_id.clone(), track.room_id.clone());
         let resource = Resource::ByteReception(selector);
         if let Some(channel) = session.payload_resources.get(&resource).copied() {
@@ -989,7 +983,6 @@ pub(super) fn reconcile(
             &resource,
             crate::TopicChannel::Subscriber(registration),
             Some(offer),
-            mode,
             ids,
             effects,
         ) {
@@ -1065,21 +1058,11 @@ pub(super) fn reconcile(
         let crate::TopicChannel::Publisher(publisher) = &registration else {
             continue;
         };
-        let Some(mode) = data_v1_delivery(publisher.mode, session.reliable_data_enabled) else {
-            continue;
-        };
         if resources.data_record_dd(&publisher.topic) {
             continue;
         }
-        if let Some(binding) = payload(
-            session,
-            &resource,
-            registration.clone(),
-            None,
-            mode,
-            ids,
-            effects,
-        ) {
+        if let Some(binding) = payload(session, &resource, registration.clone(), None, ids, effects)
+        {
             wanted.insert(
                 resource,
                 publication(
