@@ -645,7 +645,6 @@ impl Match {
         {
             lifecycle.retire(Change::RetireMatch {
                 source: self.0.source.0.key,
-                sink: self.sink_key(),
                 id: self.id(),
             });
         }
@@ -679,12 +678,9 @@ impl Match {
         clippy::disallowed_types,
         reason = "the retained gate is the sink identity"
     )]
-    fn sink_key(&self) -> SinkKey {
-        // Pending and installed matches retain the gate so its index can't be reused.
-        (
-            Arc::as_ptr(&self.0.sink) as usize,
-            self.0.grant.target().receiver,
-        )
+    fn same_receiver(&self, other: &Match) -> bool {
+        Arc::ptr_eq(&self.0.sink, &other.0.sink)
+            && self.0.grant.target().receiver == other.0.grant.target().receiver
     }
 }
 
@@ -773,8 +769,6 @@ impl LifecycleSender {
     }
 }
 
-type SinkKey = (usize, Option<u64>);
-
 enum Change {
     Install {
         authority: Match,
@@ -783,7 +777,6 @@ enum Change {
     RetireSource(SourceKey),
     RetireMatch {
         source: SourceKey,
-        sink: SinkKey,
         id: NonZeroU64,
     },
     Sweep,
@@ -804,7 +797,8 @@ struct Fanout {
     packet: Arc<Packet>,
     dd: Option<Arc<Dd>>,
     frontier: u64,
-    through: Option<SinkKey>,
+    through: Option<NonZeroU64>,
+    gap: bool,
 }
 
 impl Fanout {
@@ -820,6 +814,10 @@ impl Fanout {
             *budget = remaining;
             self.through = Some(key);
             if route.ordinal.get() <= self.frontier && route.authority.is_live() {
+                if self.gap {
+                    route.authority.request_refresh();
+                    self.gap = false;
+                }
                 let _ = route.out.try_send(Delivery {
                     authority: route.authority.clone(),
                     packet: self.packet.clone(),
@@ -834,7 +832,8 @@ impl Fanout {
 struct Publication {
     source: Source,
     history: History,
-    matches: BTreeMap<SinkKey, Installed>,
+    // Visit in match allocation order, independent of sink addresses.
+    matches: BTreeMap<NonZeroU64, Installed>,
     frontier: u64,
 }
 
@@ -885,14 +884,9 @@ impl Driver {
             Change::RetireSource(source) => {
                 self.sources.remove(&source);
             }
-            Change::RetireMatch { source, sink, id } => {
-                if let Some(publication) = self.sources.get_mut(&source)
-                    && publication
-                        .matches
-                        .get(&sink)
-                        .is_some_and(|installed| installed.authority.id() == id)
-                {
-                    publication.matches.remove(&sink);
+            Change::RetireMatch { source, id } => {
+                if let Some(publication) = self.sources.get_mut(&source) {
+                    publication.matches.remove(&id);
                 }
             }
             Change::Sweep => {}
@@ -924,8 +918,13 @@ impl Driver {
             .entry(source.0.key)
             .or_insert_with(|| Publication::new(source.clone()));
         publication.retain_live_matches();
-        let key = authority.sink_key();
-        if publication.matches.len() >= MAX_BRANCHES || publication.matches.contains_key(&key) {
+        let key = authority.id();
+        if publication.matches.len() >= MAX_BRANCHES
+            || publication
+                .matches
+                .values()
+                .any(|route| route.authority.same_receiver(&authority))
+        {
             authority.finish_install(InstallState::Refused);
         } else if let Some(ordinal) = publication
             .frontier
@@ -1079,6 +1078,9 @@ impl Driver {
                 frontier
             }
         };
+        // A settled hole cannot be repaired by a later primary. Neither
+        // reordering within the window nor pressure alone warrants refresh.
+        let gap = released.is_some() && publication.history.has_gap_before(packet.position);
         publication.retain_live_matches();
         let Ok(dd) = publication
             .history
@@ -1095,6 +1097,7 @@ impl Driver {
             dd: dd.map(Arc::new),
             frontier,
             through: None,
+            gap,
         });
     }
 

@@ -175,13 +175,11 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
         .collect::<Vec<_>>();
     publisher.publish(packet(1, None));
     turn(&mut service);
-    let mut deferred = None;
-    for (index, (_, _, subscriber)) in branches.iter_mut().enumerate() {
-        if subscriber.try_receive().is_none() {
-            assert!(deferred.replace(index).is_none());
-        }
+    let ((old, sink, subscriber), visited) = branches.split_last_mut().unwrap();
+    for (_, _, visited) in visited {
+        assert!(visited.try_receive().is_some());
     }
-    let (old, sink, subscriber) = &mut branches[deferred.unwrap()];
+    assert!(subscriber.try_receive().is_none());
     old.revoke();
     let successor = control
         .try_install(&source, sink, grant(&source, sink))
@@ -200,7 +198,8 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let (control, actor, driver) = Control::fixture(publication());
-    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone());
+    let publisher = actor.publisher(Profile::H264, None, Some(signal)).unwrap();
     let source = publisher.source();
     let install = |sink: &Sink| {
         control
@@ -234,6 +233,8 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     assert!(stable.try_receive().is_none());
     assert_eq!(replaced.try_receive().unwrap().packet.position, 65_537);
     assert!(replaced.try_receive().is_none());
+    assert!(refresh.take(0, || false));
+    assert!(!refresh.take(0, || false));
 
     // With no more input, settle the missing position on the actor deadline.
     let start = Instant::now();
@@ -249,6 +250,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let released = stable.try_receive().unwrap();
     assert_eq!(released.packet.position, 65_539);
     assert!(released.dd.is_none());
+    assert!(refresh.take(0, || false));
     publisher.publish(packet(65_538, Some(&[0xc0, 0, 14])));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
@@ -277,6 +279,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
             );
         }
         assert!(stable.try_receive().is_none());
+        assert!(!refresh.take(0, || false));
         head = first + burst + 1;
     }
 }
