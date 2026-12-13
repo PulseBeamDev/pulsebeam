@@ -6,8 +6,6 @@ use alloc::{
 };
 use core::time::Duration;
 
-use pulsebeam_proto::prelude::Message;
-
 use crate::*;
 
 pub(crate) mod control;
@@ -926,7 +924,9 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
 
 #[test]
 fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
-    let (mut agent, generation, _) = native_connection::connected(Default::default());
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    assert_only_data_timers(&mut agent);
     assert_eq!(agent.snapshot().authorization_expires_at, Some(10_001));
     assert_eq!(agent.snapshot().credential_revision, 0);
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
@@ -990,7 +990,7 @@ fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
         }))
         .unwrap();
     assert!(matches!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::Close { .. })
     ));
     let Effect::Http(HttpEffect::Request {
@@ -1045,7 +1045,8 @@ fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
 
 #[test]
 fn accepted_renewal_commits_the_new_credential_only_on_authorization() {
-    let (mut agent, generation, control) = native_connection::connected(Default::default());
+    let (mut agent, control) = control::connected();
+    assert_only_data_timers(&mut agent);
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
     agent
         .command(AgentCommand::RenewAuthorization("new-secret".to_string()))
@@ -1078,12 +1079,7 @@ fn accepted_renewal_commits_the_new_credential_only_on_authorization() {
     agent
         .command(AgentCommand::RenewAuthorization("queued-newest".into()))
         .unwrap();
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![native_connection::grant(2)],
-    );
+    control.authorize(&mut agent, 2);
     assert_eq!(agent.snapshot().authorization_expires_at, Some(10_002));
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(1));
     assert_eq!(agent.snapshot().credential_revision, 2);
@@ -1116,7 +1112,7 @@ fn accepted_renewal_commits_the_new_credential_only_on_authorization() {
         }))
         .unwrap();
     assert!(matches!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::Close { .. })
     ));
     let Effect::Http(HttpEffect::Request {
@@ -1672,7 +1668,9 @@ fn rejected_bootstrap_is_terminal_and_late_completion_cannot_activate() {
 
 #[test]
 fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
-    let (mut agent, generation, cid) = native_connection::joining(Default::default());
+    let (mut agent, control) = control::joining(Default::default());
+    let generation = control.generation;
+    let cid = control.channel;
     assert_eq!(agent.snapshot().connection, ConnectionState::ApplyingAnswer);
     assert!(agent.snapshot().participant_id.is_none());
     agent
@@ -1703,7 +1701,8 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
     assert_eq!(agent.snapshot().participant_id.as_deref(), Some("p1"));
     assert_eq!(agent.snapshot().room_id.as_deref(), Some("room"));
-    assert!(agent.next_effect_after_turn().is_none());
+    control.authorize(&mut agent, 1);
+    assert_only_data_timers(&mut agent);
 
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
@@ -1713,7 +1712,7 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
         .unwrap();
     assert_eq!(agent.snapshot().connection, ConnectionState::Closing);
     assert_eq!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::Close { generation })
     );
     let delete = match next_effect(&mut agent) {
@@ -1988,7 +1987,9 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
 #[test]
 fn transport_loss_fences_incumbent_signaling_during_replacement() {
     for ending in 0..3 {
-        let (mut agent, generation, control) = native_connection::connected(Default::default());
+        let (mut agent, control) = control::connected();
+        let generation = control.generation;
+        assert_only_data_timers(&mut agent);
         agent
             .command(AgentCommand::RenewAuthorization("uncommitted".into()))
             .unwrap();
@@ -1999,12 +2000,8 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             panic!("PATCH")
         };
         assert_eq!(request.method, HttpMethod::Patch);
-        native_connection::observe(
-            &mut agent,
-            generation,
-            control,
-            vec![native_connection::grant(2)],
-        );
+        control.ownership(&mut agent, 1, 2, None);
+        assert_eq!(agent.snapshot().authorization_expires_at, Some(10_001));
         let event = match ending {
             0 => HostEvent::Rtc(RtcEvent::Disconnected { generation }),
             1 => HostEvent::Rtc(RtcEvent::Failed {
@@ -2013,19 +2010,19 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             }),
             _ => HostEvent::DataChannel(DataChannelEvent::Closed {
                 generation,
-                channel: control,
+                channel: control.channel,
                 reset_complete: true,
             }),
         };
         agent.handle(event).unwrap();
         assert_eq!(
-            next_effect(&mut agent),
+            next_without_data_timer(&mut agent),
             Effect::Http(HttpEffect::Cancel { operation })
         );
         let Effect::Rtc(RtcEffect::CreateOffer {
             generation: replacement,
             ..
-        }) = next_effect(&mut agent)
+        }) = next_without_data_timer(&mut agent)
         else {
             panic!("replacement")
         };
@@ -2038,14 +2035,12 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             ending == 1
         );
         let before = agent.snapshot().clone();
-        agent
-            .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-                generation,
-                channel: control,
-                binary: true,
-                payload: vec![0xff],
-            }))
-            .unwrap();
+        control.ownership(
+            &mut agent,
+            0,
+            2,
+            Some(pulsebeam_proto::state::CloseReason::ParticipantReplaced),
+        );
         agent
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
@@ -2062,7 +2057,7 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             .unwrap();
         assert_eq!(agent.snapshot(), &before);
         assert!(agent.next_notification().is_none());
-        assert!(agent.next_effect_after_turn().is_none());
+        assert_only_data_timers(&mut agent);
         agent
             .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
                 generation: replacement,
@@ -2533,30 +2528,20 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
 fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
     use pulsebeam_proto::state;
 
-    let (mut agent, generation, control) = native_connection::connected(Default::default());
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    assert_only_data_timers(&mut agent);
     agent
         .command(AgentCommand::RenewAuthorization("pending-token".into()))
         .unwrap();
     let Effect::Http(HttpEffect::Request { operation, .. }) = next_effect(&mut agent) else {
         panic!("authorization request")
     };
-    native_connection::observe(
+    control.ownership(
         &mut agent,
-        generation,
-        control,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Session(true),
-            0,
-            state::confirmed_state::Value::Session(state::SessionState {
-                authorization: Some(state::Authorization {
-                    expires_at_unix_seconds: 10_001,
-                    revision: 1,
-                }),
-                closed: Some(state::CloseReason::ParticipantReplaced as i32),
-                diagnostic: "opaque diagnostic, not a policy input".into(),
-                successor_receipt: None,
-            }),
-        )],
+        0,
+        1,
+        Some(state::CloseReason::ParticipantReplaced),
     );
     let failure = agent.snapshot().terminal_failure.clone().unwrap();
     assert_eq!(failure.class, FailureClass::ParticipantSuperseded);
@@ -3618,45 +3603,13 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
 }
 
 #[test]
-fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
+fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
     use pulsebeam_proto::state;
-    let (mut agent, generation, control) = native_connection::connected(Default::default());
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![
-            native_connection::confirmed(
-                state::resource_key::Key::Participant(state::Participant {
-                    participant_id: "remote".into(),
-                    room_id: "room".into(),
-                }),
-                0,
-                state::confirmed_state::Value::Participant(state::Participant {
-                    participant_id: "remote".into(),
-
-                    room_id: "room".into(),
-                }),
-            ),
-            native_connection::confirmed(
-                state::resource_key::Key::Publication("video-track".into()),
-                0,
-                state::confirmed_state::Value::Track(state::Track {
-                    publication_id: "video-track".into(),
-                    participant_id: "remote".into(),
-                    room_id: "room".into(),
-                    track_id: "camera".into(),
-                    kind: Some(state::track::Kind::Video(state::VideoTrack {
-                        av1_whole_source: false,
-                        guarantees_video_dd: false,
-                        format: Some(state::CodecFormat::from(state::codec_format::Codec::Vp8(
-                            state::Vp8Parameters {},
-                        ))),
-                    })),
-                }),
-            ),
-        ],
-    );
+    let (mut agent, media) = native_media::connected();
+    media.install(&mut agent);
+    let control = &media.control;
+    let generation = control.generation;
+    assert_only_data_timers(&mut agent);
     agent
         .command(AgentCommand::RenewAuthorization("new-secret".into()))
         .unwrap();
@@ -3667,58 +3620,32 @@ fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
         panic!("PATCH")
     };
     assert_eq!(request.method, HttpMethod::Patch);
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![native_connection::grant(2)],
-    );
     let before = agent.snapshot().clone();
-    assert_eq!(before.participants.len(), 1);
-    assert_eq!(before.publications.len(), 1);
+    assert_eq!(before.video_mapping[&4].id, "video-track");
     assert_eq!(before.accepted_credential_revision, Some(0));
-    let malformed = state::ServerStateBatch {
-        records: {
-            let participant = state::Participant {
-                participant_id: "prospective".into(),
-                room_id: "room".into(),
-            };
-            let other_room_track = state::Track {
-                room_id: "other-room".into(),
-                ..native_media::track("video-track", "remote", "camera", MediaKind::Video)
-            };
-            vec![
-                native_connection::confirmed(
-                    state::resource_key::Key::Participant(participant.clone()),
-                    0,
-                    state::confirmed_state::Value::Participant(participant),
-                ),
-                native_connection::confirmed(
-                    state::resource_key::Key::Publication("video-track".into()),
-                    0,
-                    state::confirmed_state::Value::Track(other_room_track),
-                ),
-            ]
+    let mut invalid = state::datagram::encode_ownership_result(
+        &state::ControlOwnershipResult {
+            request: 0,
+            authorization: Some(state::Authorization {
+                revision: 2,
+                expires_at_unix_seconds: 10002,
+            }),
+            closed: Some(state::CloseReason::ParticipantReplaced.into()),
+            successor: None,
         },
-        initial_complete: false,
-    }
-    .encode_to_vec();
-    assert!(matches!(
-        agent.handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel: control,
-            binary: true,
-            payload: malformed,
-        })),
-        Err(AgentError::InvalidSignaling(SignalingError::Invalid(
-            "track identity"
-        )))
-    ));
-    assert_eq!(agent.snapshot().participants, before.participants);
-    assert_eq!(agent.snapshot().publications, before.publications);
-    assert_eq!(agent.snapshot().remote_tracks, before.remote_tracks);
+        state::datagram::MAX_CONTROL_BYTES,
+    )
+    .unwrap();
+    invalid.push(0xff);
+    control.reply(&mut agent, invalid);
+    assert_eq!(agent.snapshot(), &before);
+    agent
+        .host_failed(Failure {
+            class: FailureClass::Protocol,
+            message: "host stopped".into(),
+        })
+        .unwrap();
     assert_eq!(agent.snapshot().video_mapping, before.video_mapping);
-    assert_eq!(agent.snapshot().audio_mapping, before.audio_mapping);
     assert_eq!(
         agent.snapshot().authorization_expires_at,
         before.authorization_expires_at
@@ -3736,10 +3663,10 @@ fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
         Some(FailureClass::Protocol)
     );
     assert_eq!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Http(HttpEffect::Cancel { operation })
     );
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
     let terminal = agent.snapshot().clone();
     drain_notifications(&mut agent);
     agent
@@ -3756,12 +3683,7 @@ fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
             },
         }))
         .unwrap();
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![native_connection::grant(3)],
-    );
+    control.ownership(&mut agent, 1, 3, None);
     agent
         .handle(HostEvent::Rtc(RtcEvent::Connected { generation }))
         .unwrap();

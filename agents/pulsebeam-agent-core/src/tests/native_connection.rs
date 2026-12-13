@@ -280,11 +280,12 @@ pub(crate) fn connected(topics: crate::TopicRegistrations) -> (Agent, Generation
 
 #[test]
 fn renewal_failure_tracks_credential_and_room_without_releasing_the_session() {
-    let (mut agent, _, _) = connected(Default::default());
+    let (mut agent, _) = control::connected();
+    assert_only_data_timers(&mut agent);
     let patch = |agent: &mut Agent| {
         let Effect::Http(HttpEffect::Request {
             operation, request, ..
-        }) = next_effect(agent)
+        }) = next_without_data_timer(agent)
         else {
             panic!("expected credential PATCH");
         };
