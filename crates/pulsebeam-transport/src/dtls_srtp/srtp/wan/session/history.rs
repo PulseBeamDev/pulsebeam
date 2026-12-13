@@ -119,11 +119,21 @@ impl History {
         let feedback_at = self.last_feedback?;
         let age = now.checked_duration_since(feedback_at)?;
         let snapshot = self.controller.snapshot();
+        // Downshifting needs a control round trip and a fresh picture. Once
+        // a full report interval is queued, limit new demand to observed
+        // delivery. Below that, application-limited senders can probe upward.
+        let payload_bps = if snapshot.queue_delay >= REPORT_INTERVAL {
+            snapshot
+                .target_media_payload_rate
+                .min(snapshot.delivered_rtp_transport_rate)
+        } else {
+            snapshot.target_media_payload_rate
+        };
         (self.lease == Some(lease) && age < BUDGET_FRESHNESS && !snapshot.feedback_stale).then_some(
             super::SendBudget {
                 feedback_at,
                 valid_until: feedback_at.checked_add(BUDGET_FRESHNESS)?,
-                payload_bps: snapshot.target_media_payload_rate,
+                payload_bps,
                 pacing_bps: snapshot.nominal_pacing_transport_rate,
             },
         )

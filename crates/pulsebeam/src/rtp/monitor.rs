@@ -13,6 +13,7 @@ use crate::entity::TrackKind;
 use crate::rtp::RtpPacket;
 
 mod target_rate;
+pub(crate) use target_rate::FABRIC_SAMPLE_WINDOW;
 use target_rate::TargetRates;
 
 const SIMULCAST_LAYER_PAUSE_TIMEOUT: Duration = Duration::from_millis(1000);

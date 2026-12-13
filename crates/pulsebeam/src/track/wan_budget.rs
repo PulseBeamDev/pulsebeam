@@ -1,9 +1,7 @@
-use std::time::Duration;
-
 use pulsebeam_link::BindingCutoff;
 use pulsebeam_runtime::time::Instant;
 
-use crate::rtp::monitor::{MAX_LADDER_TARGETS, MeasuredTargetLadder};
+use crate::rtp::monitor::{FABRIC_SAMPLE_WINDOW, MAX_LADDER_TARGETS, MeasuredTargetLadder};
 
 #[derive(Clone, Debug)]
 pub(super) struct Lease {
@@ -40,7 +38,9 @@ impl Lease {
                 .rising
                 .filter(|_| now < self.fresh_until)
                 .map_or((now, bps), |(since, floor)| (since, floor.min(bps)));
-            if now.saturating_duration_since(since) >= Duration::from_millis(400) {
+            // A downshift can empty the queue before the measured target
+            // costs catch up. Require headroom for one complete cost window.
+            if now.saturating_duration_since(since) >= FABRIC_SAMPLE_WINDOW {
                 next.bps = floor;
                 next.rising = None;
             } else {

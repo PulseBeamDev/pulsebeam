@@ -3,7 +3,7 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 // Fabric has explicit structure and active-mask epochs. Sample those epochs
 // promptly while retaining the same asymmetric smoothing for mature rates.
-const FABRIC_SAMPLE_WINDOW: Duration = Duration::from_millis(1500);
+pub(crate) const FABRIC_SAMPLE_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Payload costs, in the same units as the stream estimator. A complete reactive
 /// fall interval avoids treating an individual keyframe as a sustained rate.
