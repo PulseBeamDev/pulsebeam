@@ -427,8 +427,10 @@ impl crate::SrtpPreference {
         ffi::srtp_profiles(self)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PeerConfiguration {
+    /// Replaces the factory's trials for this peer only.
+    pub field_trials: Option<crate::FieldTrials>,
     pub srtp: crate::SrtpPreference,
     pub enable_ipv6: bool,
     pub always_negotiate_data_channels: bool,
@@ -443,6 +445,7 @@ pub struct PeerConfiguration {
 impl Default for PeerConfiguration {
     fn default() -> Self {
         Self {
+            field_trials: None,
             srtp: crate::SrtpPreference::Stock,
             enable_ipv6: false,
             always_negotiate_data_channels: true,
@@ -773,9 +776,6 @@ impl PeerConnectionFactory {
     pub(crate) fn requires_deferred_teardown(&self) -> bool {
         ffi::factory_requires_deferred_teardown(self.native())
     }
-    pub(crate) fn codec_environment(&self) -> &Environment {
-        &self.0._environment
-    }
     pub(crate) fn check_control_call(&self) -> Result<(), PeerError> {
         self.0.check_control_call()
     }
@@ -785,7 +785,7 @@ impl PeerConnectionFactory {
     }
 
     /// Owned native field-trial view retained by this factory's environment.
-    pub fn field_trials(&self) -> crate::FieldTrialsSnapshot {
+    pub fn field_trials(&self) -> crate::FieldTrials {
         self.0._environment.field_trials()
     }
 
@@ -881,12 +881,9 @@ impl PeerConnectionFactory {
         }
         Ok(AudioTrack::microphone(native, self.0.clone()))
     }
-    /// Create a peer with owned executable dependencies. Per-peer field trials
-    /// override only this peer's environment; factory defaults remain intact.
-    pub fn create_peer_connection_with_dependencies(
+    pub fn create_peer_connection(
         &self,
         configuration: PeerConfiguration,
-        dependencies: crate::PeerConnectionDependencies,
     ) -> Result<PeerConnection, PeerError> {
         let _turn = self
             .0
@@ -920,7 +917,7 @@ impl PeerConnectionFactory {
         let native = ffi::create_peer_connection(
             self.0.native.as_ref().expect("validated peer factory"),
             &config,
-            Box::new(crate::RustFieldTrials(dependencies.field_trials)),
+            crate::FieldTrials::into_native(configuration.field_trials),
             &mut native_error_kind,
             &mut message,
         );

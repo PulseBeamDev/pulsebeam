@@ -9,7 +9,7 @@ pub const MAX_CONTROLLED_TIME: Duration =
 
 // Non-Send closures enter native code only through creator-thread cooperative
 // queues. Threaded posting methods continue to require Send closures.
-pub(crate) struct RustTask(Option<Box<dyn FnOnce() + 'static>>, bool);
+pub(crate) struct RustTask(Option<Box<dyn FnOnce() + 'static>>);
 
 // This box owns only Environment dependencies, never the Rc driver. The native
 // creator table retains it until all SDK copies release their scope ticket.
@@ -34,24 +34,13 @@ impl Drop for RustTask {
     reason = "CXX transfers ownership through this fixed Box ABI."
 )]
 pub(crate) fn run_task(mut task: Box<RustTask>) {
-    let task_context = task.1;
     if let Some(task) = task.0.take() {
-        if task_context {
-            let _ = crate::provider_panic::catch_provider(task);
-        } else {
-            let _ = crate::provider_panic::catch_task(task);
-        }
+        let _ = crate::provider_panic::catch_task(task);
     }
 }
 
 pub(crate) fn boxed_task(task: impl FnOnce() + Send + 'static) -> Box<RustTask> {
-    Box::new(RustTask(Some(Box::new(task)), false))
-}
-
-// A Current() snapshot grants posting, not an owning control-plane loan. It
-// may be an SDK-internal encoder queue whose deletion would wait on this task.
-pub(crate) fn boxed_context_task(task: impl FnOnce() + Send + 'static) -> Box<RustTask> {
-    Box::new(RustTask(Some(Box::new(task)), true))
+    Box::new(RustTask(Some(Box::new(task))))
 }
 
 fn duration_micros(duration: Duration) -> Option<i64> {
@@ -100,16 +89,6 @@ impl ManualClock {
         Duration::from_micros(ffi::manual_clock_time_us(self.native()) as u64)
     }
 
-    /// Durable inclusive range enforced by native construction and advances.
-    pub fn time_bounds(&self) -> crate::ClockTimeBounds {
-        crate::ClockTimeBounds::new(
-            crate::FiniteTimestamp::from_microseconds(0).expect("finite zero"),
-            crate::FiniteTimestamp::from_microseconds(MAX_CONTROLLED_TIME.as_micros() as i64)
-                .expect("finite controlled upper bound"),
-        )
-        .expect("ordered controlled bounds")
-    }
-
     pub fn advance(&self, delta: Duration) -> Result<(), BuildEnvironmentError> {
         let delta_us = duration_micros(delta).ok_or(BuildEnvironmentError::TimestampOutOfRange)?;
         if ffi::advance_manual_clock(self.native(), delta_us) {
@@ -143,7 +122,6 @@ pub struct TaskQueueFactory(Arc<TaskQueueFactoryInner>);
 struct TaskQueueFactoryInner {
     native: cxx::UniquePtr<ffi::NativeTaskQueueFactory>,
     clock: Option<ManualClock>,
-    provider: Option<Arc<crate::task_queue_provider::FactoryState>>,
     _environment: Option<Box<Environment>>,
 }
 
@@ -157,38 +135,14 @@ unsafe impl Sync for TaskQueueFactoryInner {}
 
 impl TaskQueueFactory {
     pub fn default_threaded() -> Result<Self, BuildEnvironmentError> {
-        Self::from_native(ffi::new_default_task_queue_factory(), None, None)
+        Self::from_native(ffi::new_default_task_queue_factory(), None)
     }
 
     pub fn cooperative(clock: &ManualClock) -> Result<Self, BuildEnvironmentError> {
         Self::from_native(
             ffi::new_cooperative_task_queue_factory(clock.native()),
             Some(clock.clone()),
-            None,
         )
-    }
-
-    /// Shared by public products and engine queues in environments using this
-    /// factory. This is a production runtime, not a controlled world.
-    pub fn from_provider(
-        provider: impl crate::TaskQueueFactoryProvider,
-    ) -> Result<Self, BuildEnvironmentError> {
-        let (state, bridge) = crate::task_queue_provider::FactoryState::register(provider);
-        Self::from_native(
-            ffi::new_provider_task_queue_factory(bridge),
-            None,
-            Some(state),
-        )
-    }
-
-    pub fn is_provider_backed(&self) -> bool {
-        self.0.provider.is_some()
-    }
-    pub fn has_failed(&self) -> bool {
-        self.0
-            .provider
-            .as_ref()
-            .is_some_and(|state| state.has_failed())
     }
 
     fn from_environment(
@@ -206,7 +160,6 @@ impl TaskQueueFactory {
         Ok(Self(Arc::new(TaskQueueFactoryInner {
             native,
             clock: selected.0.clock.clone(),
-            provider: selected.0.provider.clone(),
             _environment: Some(Box::new(environment.clone())),
         })))
     }
@@ -214,7 +167,6 @@ impl TaskQueueFactory {
     fn from_native(
         native: cxx::UniquePtr<ffi::NativeTaskQueueFactory>,
         clock: Option<ManualClock>,
-        provider: Option<Arc<crate::task_queue_provider::FactoryState>>,
     ) -> Result<Self, BuildEnvironmentError> {
         if native.is_null() {
             Err(BuildEnvironmentError::NativeConstructionFailed)
@@ -222,7 +174,6 @@ impl TaskQueueFactory {
             Ok(Self(Arc::new(TaskQueueFactoryInner {
                 native,
                 clock,
-                provider,
                 _environment: None,
             })))
         }
@@ -339,11 +290,6 @@ pub struct TaskQueue {
 }
 
 impl TaskQueue {
-    pub fn identity(&self) -> Option<crate::TaskQueueIdentity> {
-        self.native
-            .as_ref()
-            .map(|native| crate::TaskQueueIdentity(ffi::task_queue_identity(native)))
-    }
     pub fn name_bytes(&self) -> Vec<u8> {
         self.native
             .as_ref()
@@ -352,36 +298,6 @@ impl TaskQueue {
     pub fn is_current(&self) -> bool {
         self.native.as_ref().is_some_and(ffi::task_queue_is_current)
     }
-    pub fn has_failed(&self) -> bool {
-        self.native.as_ref().is_some_and(ffi::task_queue_has_failed)
-    }
-
-    /// Exact native delays and both precision modes. Custom providers and SDK
-    /// backends receive native values unchanged; backend arithmetic/rounding is
-    /// SDK-owned. Cooperative queues require finite signed values; negatives
-    /// become immediately due and out-of-domain deadlines are discarded by the
-    /// caller-owned scheduler.
-    /// Success indicates native posting, not an execution acknowledgement.
-    /// Location is the pinned standalone SDK's empty value.
-    pub fn post_delayed_native(
-        &self,
-        delay: crate::TimeDelta,
-        precision: crate::TaskDelayPrecision,
-        _location: crate::TaskQueueLocation,
-        task: impl FnOnce() + Send + 'static,
-    ) -> Result<bool, BuildEnvironmentError> {
-        self.factory.check_current()?;
-        let Some(native) = self.native.as_ref() else {
-            return Ok(false);
-        };
-        native_delay_result(ffi::post_native_delayed_task(
-            native,
-            delay.native_microsecond_bits(),
-            precision == crate::TaskDelayPrecision::High,
-            boxed_task(task),
-        ))
-    }
-
     /// Post caller-thread work. Reject threaded factories before retaining the
     /// closure; the native cooperative queue only runs/destroys it on this
     /// queue's creator thread. This permits cooperative self-reposting work.
@@ -390,9 +306,10 @@ impl TaskQueue {
             return Err(BuildEnvironmentError::NotCooperative);
         }
         self.factory.check_current()?;
-        Ok(self.native.as_ref().is_some_and(|native| {
-            ffi::post_task(native, Box::new(RustTask(Some(Box::new(task)), false)))
-        }))
+        Ok(self
+            .native
+            .as_ref()
+            .is_some_and(|native| ffi::post_task(native, Box::new(RustTask(Some(Box::new(task)))))))
     }
 
     pub fn post(&self, task: impl FnOnce() + Send + 'static) -> bool {
@@ -415,13 +332,11 @@ impl TaskQueue {
         }) {
             return Err(BuildEnvironmentError::TimestampOutOfRange);
         }
-        self.post_delayed_native(
-            crate::TimeDelta::from_microseconds(delay_us)
-                .map_err(|_| BuildEnvironmentError::UnsupportedNativeDelay)?,
-            crate::TaskDelayPrecision::Low,
-            crate::TaskQueueLocation,
-            task,
-        )
+        self.factory.check_current()?;
+        Ok(self
+            .native
+            .as_ref()
+            .is_some_and(|native| ffi::post_delayed_task(native, delay_us, boxed_task(task))))
     }
 
     pub fn close(&mut self) {
@@ -444,9 +359,6 @@ pub(crate) use environment_factory::RustEnvironmentFactoryRetention;
 pub struct Environment {
     native: cxx::UniquePtr<ffi::NativeEnvironment>,
     _clock: Option<ManualClock>,
-    _custom_clock: bool,
-    _clock_handle: Option<crate::Clock>,
-    clock_bounds: crate::ClockTimeBounds,
     // SDK creation contexts own queues through the native Environment itself.
     // They must not fabricate a Rust factory handle for a different selection.
     _task_queue_factory: Option<TaskQueueFactory>,
@@ -464,9 +376,6 @@ impl Clone for Environment {
         Self {
             native,
             _clock: self._clock.clone(),
-            _custom_clock: self._custom_clock,
-            _clock_handle: self._clock_handle.clone(),
-            clock_bounds: self.clock_bounds,
             _task_queue_factory: self._task_queue_factory.clone(),
             _randomness: self._randomness.clone(),
         }
@@ -502,24 +411,9 @@ impl Environment {
         crate::Timestamp::from_native_microsecond_bits(ffi::environment_timestamp(self.native()))
     }
 
-    /// Identity-checked evidence that the native clock is nondecreasing.
-    /// Arbitrary providers, rewindable simulated clocks and the default SDK
-    /// singleton without a production lease do not carry this guarantee.
-    pub fn clock_is_monotonic(&self) -> bool {
-        ffi::environment_clock_time_bounds(self.native()).monotonic
-    }
-
     /// Owned copy of the actual native environment's immutable trial view.
-    pub fn field_trials(&self) -> crate::FieldTrialsSnapshot {
-        crate::FieldTrialsSnapshot::from_native(ffi::environment_field_trials(self.native()))
-    }
-
-    /// Conservative bounds on every current-time result, not a clock sample.
-    /// Installed clock handles retain their enforced bounds in native copies.
-    /// The default SDK singleton divides signed nanoseconds by 1000, including
-    /// when process testing time is selected. Its range needs no clock sample.
-    pub fn clock_time_bounds(&self) -> crate::ClockTimeBounds {
-        self.clock_bounds
+    pub fn field_trials(&self) -> crate::FieldTrials {
+        crate::FieldTrials::from_native(ffi::environment_field_trials(self.native()))
     }
 
     pub(crate) fn cooperative_queues(&self) -> Option<bool> {
@@ -529,27 +423,7 @@ impl Environment {
     }
 
     pub(crate) fn uses_system_clock(&self) -> bool {
-        self._clock.is_none() && !self._custom_clock
-    }
-
-    /// Own a delegate to this exact SDK clock, with its environment and Rust
-    /// leases retained independently. This does not echo the builder's clock.
-    /// A default system clock needs a production lease for safe NTP conversion.
-    pub fn clock(&self) -> Result<crate::Clock, EnvironmentClockError> {
-        let environment = self.native.as_ref().ok_or(EnvironmentClockError::Closed)?;
-        let selected = self
-            ._clock_handle
-            .as_ref()
-            .map_or(std::ptr::null(), |clock| clock.native() as *const _);
-        // SAFETY: the optional pointer is either null or a live selected clock
-        // retained by this environment. Identity-bound metadata is propagated
-        // only by constructors and from_sdk's exact native pointer comparison.
-        let native =
-            unsafe { ffi::environment_clock(environment, selected, self._clock.is_some()) };
-        if native.is_null() {
-            return Err(EnvironmentClockError::RealTimeClockUnavailable);
-        }
-        Ok(crate::Clock::from_environment(native, self))
+        ffi::environment_uses_system_clock(self.native())
     }
 
     /// Own the exact SDK task-queue factory and its environment. Created public
@@ -568,10 +442,6 @@ impl Environment {
         self._clock.as_ref()
     }
 
-    pub(crate) fn selected_clock_handle(&self) -> Option<&crate::Clock> {
-        self._clock_handle.as_ref()
-    }
-
     pub fn close(&mut self) {
         // Destroy the native environment before releasing this handle's Rust
         // dependency leases. Independent environment/product owners keep theirs.
@@ -579,7 +449,6 @@ impl Environment {
         // Native teardown precedes the Rust capability owners it can call.
         self._task_queue_factory = None;
         self._clock = None;
-        self._clock_handle = None;
         self._randomness = None;
     }
 
@@ -620,19 +489,6 @@ impl Environment {
             Some(selected) => ffi::bind_environment_selection(native, selected.native()),
             None => native,
         };
-        let bounds =
-            ffi::environment_clock_time_bounds(native.as_ref().expect("retained SDK environment"));
-        let clock_bounds = if bounds.known {
-            crate::ClockTimeBounds::new(
-                crate::FiniteTimestamp::from_microseconds(bounds.minimum_us)
-                    .expect("finite enforced lower bound"),
-                crate::FiniteTimestamp::from_microseconds(bounds.maximum_us)
-                    .expect("finite enforced upper bound"),
-            )
-            .expect("ordered enforced clock bounds")
-        } else {
-            crate::ClockTimeBounds::all_finite()
-        };
         let actual = native.as_ref().expect("retained SDK environment");
         let selected_clock = retention
             .filter(|selected| ffi::environment_clock_identity_matches(actual, selected.native()));
@@ -642,9 +498,6 @@ impl Environment {
         Self {
             native,
             _clock: selected_clock.and_then(|selected| selected._clock.clone()),
-            _custom_clock: selected_clock.is_none_or(|selected| selected._custom_clock),
-            _clock_handle: selected_clock.and_then(|selected| selected._clock_handle.clone()),
-            clock_bounds,
             _task_queue_factory: selected_queue
                 .and_then(|selected| selected._task_queue_factory.clone()),
             // The process randomness lease is Rust-owned, not an SDK component.
@@ -657,29 +510,11 @@ impl Environment {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EnvironmentClockError {
-    Closed,
-    RealTimeClockUnavailable,
-}
-impl fmt::Display for EnvironmentClockError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Closed => "environment is closed",
-            Self::RealTimeClockUnavailable => {
-                "system clock cannot retain a production lease while testing time is active"
-            }
-        })
-    }
-}
-impl std::error::Error for EnvironmentClockError {}
-
 #[derive(Default)]
 pub struct EnvironmentBuilder {
-    field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
+    field_trials: Option<crate::FieldTrials>,
     event_log: Option<Box<dyn crate::RtcEventLogger>>,
     clock: Option<ManualClock>,
-    custom_clock: Option<crate::Clock>,
     task_queue_factory: Option<TaskQueueFactory>,
     randomness: Option<Arc<RandomnessState>>,
 }
@@ -692,31 +527,13 @@ impl EnvironmentBuilder {
         self
     }
 
-    /// Install owned immutable values or a thread-safe caller provider. With
-    /// no override, the native environment retains its default trial source.
-    pub fn field_trials(mut self, view: impl crate::FieldTrialsView) -> Self {
-        self.field_trials = Some(Arc::new(view));
+    pub fn field_trials(mut self, view: crate::FieldTrials) -> Self {
+        self.field_trials = Some(view);
         self
     }
 
-    /// Select the cooperative/manual clock, replacing a custom registration.
     pub fn clock(mut self, clock: &ManualClock) -> Self {
         self.clock = Some(clock.clone());
-        self.custom_clock = None;
-        self
-    }
-
-    /// Install both virtual clock methods without changing process-global time.
-    pub fn clock_provider(self, provider: impl crate::ClockProvider) -> Self {
-        self.clock_handle(&crate::Clock::from_provider(provider))
-    }
-
-    /// Install a shared owning clock handle. A retained manual-clock utility
-    /// preserves its scheduler identity; other custom clocks cannot drive a
-    /// cooperative scheduler registered for a different clock.
-    pub fn clock_handle(mut self, clock: &crate::Clock) -> Self {
-        self.custom_clock = Some(clock.clone());
-        self.clock = clock.manual_source().cloned();
         self
     }
 
@@ -736,14 +553,6 @@ impl EnvironmentBuilder {
             None => TaskQueueFactory::default_threaded()?,
         };
         factory.check_current()?;
-        if self
-            .custom_clock
-            .as_ref()
-            .is_some_and(|clock| clock.manual_source().is_none())
-            && factory.0.clock.is_some()
-        {
-            return Err(BuildEnvironmentError::MismatchedCooperativeClock);
-        }
         let clock = match (&self.clock, &factory.0.clock) {
             (None, Some(factory_clock)) => Some(factory_clock.clone()),
             (Some(clock), Some(_))
@@ -756,30 +565,13 @@ impl EnvironmentBuilder {
         let clock_ptr = clock
             .as_ref()
             .map_or(std::ptr::null(), |clock| clock.native() as *const _);
-        let custom_clock_ptr = self
-            .custom_clock
-            .as_ref()
-            .map_or(std::ptr::null(), |clock| clock.native() as *const _);
-        let clock_bounds = self
-            .custom_clock
-            .as_ref()
-            .map(crate::Clock::time_bounds)
-            .or_else(|| clock.as_ref().map(ManualClock::time_bounds))
-            .unwrap_or_else(crate::ClockTimeBounds::system_time);
-        // SAFETY: null clock pointers select upstream system time; otherwise
-        // the selected clock is retained in the returned Environment. A
-        // custom handle may also carry its proven manual scheduling anchor.
-        // All selected values are valid and retained for this call. Bounds
-        // are enforced by this exact selected adapter, not supplied by a caller.
+        // SAFETY: null selects system time. Otherwise the environment retains the manual clock.
         let native = unsafe {
             ffi::create_environment(
                 clock_ptr,
-                custom_clock_ptr,
                 factory.native(),
-                Box::new(crate::RustFieldTrials(self.field_trials)),
+                crate::FieldTrials::into_native(self.field_trials),
                 crate::RustRtcEventLog::from_logger(self.event_log),
-                clock_bounds.minimum().microseconds(),
-                clock_bounds.maximum().microseconds(),
             )
         };
         if native.is_null() {
@@ -788,9 +580,6 @@ impl EnvironmentBuilder {
         Ok(Environment {
             native,
             _clock: clock,
-            _custom_clock: self.custom_clock.is_some(),
-            _clock_handle: self.custom_clock,
-            clock_bounds,
             _task_queue_factory: Some(factory),
             _randomness: self.randomness,
         })
@@ -808,7 +597,6 @@ pub enum BuildEnvironmentError {
     TimestampOutOfRange,
     WrongThread,
     NotCooperative,
-    UnsupportedNativeDelay,
 }
 
 impl fmt::Display for BuildEnvironmentError {
@@ -831,22 +619,11 @@ impl fmt::Display for BuildEnvironmentError {
             }
             Self::WrongThread => "cooperative execution requires the factory's creator thread",
             Self::NotCooperative => "local tasks require a cooperative queue",
-            Self::UnsupportedNativeDelay => {
-                "delay cannot be safely converted by this native scheduling backend"
-            }
         })
     }
 }
 
 impl std::error::Error for BuildEnvironmentError {}
-
-fn native_delay_result(code: u8) -> Result<bool, BuildEnvironmentError> {
-    match code {
-        0 => Ok(true),
-        2 => Err(BuildEnvironmentError::UnsupportedNativeDelay),
-        _ => Ok(false),
-    }
-}
 
 /// Exclusive process-global installation of deterministic WebRTC randomness.
 /// Clones retain the same installation without reseeding the generator.
@@ -1293,38 +1070,13 @@ mod tests {
         let copied = Environment::from_sdk(native_copy, Some(&selected));
         assert!(copied.uses_controlled_clock(&clock));
         assert!(copied.task_queue_factory().unwrap().is_cooperative());
-        // An SDK snapshot without selected Rust origin still owns the exact
-        // clock, but cannot use Rust metadata to preflight its conversion kind.
+        // The SDK copy retains the clock, not Rust scheduling authority.
         let unqualified = Environment::from_sdk(ffi::clone_environment(selected.native()), None);
         assert!(matches!(
             unqualified.task_queue_factory(),
             Err(BuildEnvironmentError::UnqualifiedEnvironment)
         ));
-        let utility = unqualified.clock().unwrap();
-        assert_eq!(utility.time_in_microseconds(), 100);
-        for timestamp in [
-            crate::Timestamp::plus_infinity(),
-            crate::Timestamp::minus_infinity(),
-        ] {
-            assert!(
-                !utility
-                    .convert_timestamp_to_ntp_time(timestamp)
-                    .unwrap()
-                    .is_valid()
-            );
-        }
-        // SharedClock rejects infinite unit queries but delegates every finite
-        // conversion, including negative subsecond input, to the pinned SDK.
-        for micros in [-1, -1_000_000] {
-            assert!(
-                utility
-                    .convert_timestamp_to_ntp_time(
-                        crate::Timestamp::from_microseconds(micros).unwrap()
-                    )
-                    .unwrap()
-                    .is_valid()
-            );
-        }
+        assert_eq!(unqualified.now(), Duration::from_micros(100));
         // Matching clock identity alone cannot grant cooperative scheduling.
         assert!(!other.uses_controlled_clock(&clock));
         let mismatched =
@@ -1340,27 +1092,14 @@ mod tests {
     }
 
     #[test]
-    fn copied_sdk_context_keeps_exact_dependencies_and_only_matching_clock_bounds() {
-        let minimum = crate::FiniteTimestamp::from_microseconds(-100).unwrap();
-        let maximum = crate::FiniteTimestamp::from_microseconds(200).unwrap();
-        let bounds = crate::ClockTimeBounds::new(minimum, maximum).unwrap();
-        let clock =
-            crate::SimulatedClock::bounded(crate::Timestamp::from_microseconds(0).unwrap(), bounds)
-                .unwrap();
-        let environment = Environment::builder()
-            .clock_handle(clock.clock())
-            .build()
-            .unwrap();
+    fn copied_sdk_context_keeps_only_identity_matched_clock_evidence() {
+        let clock = ManualClock::new(Duration::ZERO).unwrap();
+        let environment = Environment::builder().clock(&clock).build().unwrap();
         let other = Environment::builder().build().unwrap();
         assert!(ffi::environment_context_retention_contract(
             environment.native(),
             other.native()
         ));
-        let copied = environment.clone();
-        let native = ffi::environment_clock_time_bounds(copied.native());
-        assert!(native.known);
-        assert_eq!((native.minimum_us, native.maximum_us), (-100, 200));
-        assert_eq!(copied.clock_time_bounds(), bounds);
     }
 
     #[test]

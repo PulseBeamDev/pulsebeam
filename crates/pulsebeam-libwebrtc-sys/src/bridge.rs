@@ -552,32 +552,6 @@ pub(super) mod ffi {
         fn notify_readiness(readiness: &RustReadiness);
         type RustTask;
         type RustRuntimeEnvironmentRetention;
-        type RustTaskQueueFactory;
-        type RustTaskQueueProvider;
-        fn task_queue_provider_create(
-            factory: &RustTaskQueueFactory,
-            name: &[u8],
-            priority: u8,
-        ) -> Box<RustTaskQueueProvider>;
-        fn task_queue_provider_present(provider: &RustTaskQueueProvider) -> bool;
-        fn task_queue_provider_failed(provider: &RustTaskQueueProvider) -> bool;
-        fn task_queue_provider_mark_failed(provider: &RustTaskQueueProvider);
-        fn task_queue_provider_name(provider: &RustTaskQueueProvider) -> Vec<u8>;
-        fn task_queue_provider_post(
-            provider: &RustTaskQueueProvider,
-            task: UniquePtr<NativeTaskQueueTicket>,
-            delayed: bool,
-            delay: i64,
-            high_precision: bool,
-        );
-        fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustClockProvider;
-        fn clock_provider_current_time(provider: &RustClockProvider) -> i64;
-        fn clock_provider_convert_ntp(provider: &RustClockProvider, timestamp: i64) -> u64;
-        type RustFieldTrials;
-        fn field_trials_present(view: &RustFieldTrials) -> bool;
-        fn rust_field_trials_lookup(view: &RustFieldTrials, key: &str) -> String;
-        fn rust_field_trials_copy(view: &RustFieldTrials) -> Box<RustFieldTrials>;
         type RustVideoEncoderFactory;
         type Environment;
         type RustVideoEncoder;
@@ -666,89 +640,9 @@ pub(super) mod ffi {
         receive_time_us: i64,
     }
 
-    struct FfiClockValue {
-        valid: bool,
-        value: i64,
-    }
-    struct FfiClockNtpValue {
-        error: u8,
-        value: u64,
-    }
-    struct FfiClockNtpSample {
-        timestamp_us: i64,
-        ntp: u64,
-    }
-    struct FfiClockTimeBounds {
-        known: bool,
-        minimum_us: i64,
-        maximum_us: i64,
-        monotonic: bool,
-    }
-
     unsafe extern "C++" {
         include!("pulsebeam-webrtc-sys/native/probe.h");
         include!("pulsebeam-webrtc-sys/native/execution.h");
-        include!("pulsebeam-webrtc-sys/native/task_queue_provider.h");
-        type NativeTaskQueueTicket;
-        fn task_queue_ticket_submit(ticket: UniquePtr<NativeTaskQueueTicket>) -> bool;
-        fn task_queue_current_name() -> Vec<u8>;
-        fn task_queue_current_identity() -> usize;
-        fn task_queue_current_post(identity: usize, task: Box<RustTask>) -> u8;
-        fn task_queue_current_post_delayed(
-            identity: usize,
-            delay: i64,
-            high_precision: bool,
-            task: Box<RustTask>,
-        ) -> u8;
-        fn new_provider_task_queue_factory(
-            provider: Box<RustTaskQueueFactory>,
-        ) -> UniquePtr<NativeTaskQueueFactory>;
-        include!("pulsebeam-webrtc-sys/native/clock.h");
-        type NativeClock;
-        fn new_provider_clock(
-            provider: Box<RustClockProvider>,
-            monotonic: bool,
-        ) -> UniquePtr<NativeClock>;
-        fn new_simulated_clock(
-            initial_time_us: i64,
-            minimum_time_us: i64,
-            maximum_time_us: i64,
-        ) -> UniquePtr<NativeClock>;
-        fn new_real_time_clock() -> UniquePtr<NativeClock>;
-        unsafe fn environment_clock(
-            environment: &NativeEnvironment,
-            selected: *const NativeClock,
-            manual: bool,
-        ) -> UniquePtr<NativeClock>;
-        fn clock_is_monotonic(clock: &NativeClock) -> bool;
-        fn real_time_clock_native_sample(clock: &NativeClock) -> FfiClockNtpSample;
-        fn advance_simulated_clock(clock: &NativeClock, delta_us: i64) -> bool;
-        fn provider_clock_timestamp(clock: &NativeClock) -> i64;
-        fn provider_clock_current_ntp(clock: &NativeClock) -> FfiClockNtpValue;
-        fn provider_clock_convert_ntp(clock: &NativeClock, timestamp: i64) -> FfiClockNtpValue;
-        fn clock_timestamp_operation(left: i64, right: i64, operation: u8) -> i64;
-        fn clock_delta_operation(left: i64, right: i64, operation: u8) -> i64;
-        fn clock_delta_size_scalar(value: i64, scalar: usize, divide: bool) -> i64;
-        fn clock_delta_float_scalar(value: i64, scalar: f64, divide: bool) -> i64;
-        fn clock_delta_div_float32(value: i64, scalar: f32) -> i64;
-        fn clock_delta_negate(value: i64) -> i64;
-        fn clock_delta_ratio(left: i64, right: i64) -> f64;
-        fn clock_delta_string(value: i64) -> String;
-        fn clock_timestamp_from_int(value: i64, unit: u8) -> FfiClockValue;
-        fn clock_timestamp_from_float(value: f64, unit: u8) -> FfiClockValue;
-        fn clock_timestamp_from_float32(value: f32, unit: u8) -> FfiClockValue;
-        fn clock_timestamp_convert(value: i64, unit: u8) -> FfiClockValue;
-        fn clock_timestamp_float(value: i64, unit: u8) -> f64;
-        fn clock_timestamp_float32(value: i64, unit: u8) -> f32;
-        fn clock_timestamp_string(value: i64) -> String;
-        fn ntp_time_to_ms(value: u64) -> i64;
-        fn ntp_time_to_utc_us(value: u64) -> i64;
-        fn clock_ms_to_q32x32(value: i64) -> i64;
-        fn clock_ms_to_uq32x32(value: i64) -> u64;
-        fn clock_q32x32_to_ms(value: i64) -> i64;
-        fn clock_uq32x32_to_ms(value: u64) -> i64;
-        fn clock_q32x32_to_us(value: i64) -> i64;
-        fn clock_uq32x32_to_us(value: u64) -> i64;
         include!("pulsebeam-webrtc-sys/native/event_log.h");
         include!("pulsebeam-webrtc-sys/native/network.h");
         include!("pulsebeam-webrtc-sys/native/codec.h");
@@ -1023,33 +917,20 @@ pub(super) mod ffi {
         fn new_readiness(readiness: Box<RustReadiness>) -> UniquePtr<NativeReadiness>;
         fn post_task(queue: &NativeTaskQueue, task: Box<RustTask>) -> bool;
         fn post_delayed_task(queue: &NativeTaskQueue, delay_us: i64, task: Box<RustTask>) -> bool;
-        fn task_queue_identity(queue: &NativeTaskQueue) -> usize;
         fn task_queue_is_current(queue: &NativeTaskQueue) -> bool;
         fn task_queue_name(queue: &NativeTaskQueue) -> Vec<u8>;
-        fn task_queue_has_failed(queue: &NativeTaskQueue) -> bool;
-        fn post_native_delayed_task(
-            queue: &NativeTaskQueue,
-            delay: i64,
-            high_precision: bool,
-            task: Box<RustTask>,
-        ) -> u8;
         fn run_ready_tasks(factory: &NativeTaskQueueFactory) -> usize;
         fn pump_ready_tasks(factory: &NativeTaskQueueFactory, budget: usize) -> usize;
         fn next_task_deadline_us(factory: &NativeTaskQueueFactory) -> i64;
 
         unsafe fn create_environment(
             clock: *const NativeManualClock,
-            custom_clock: *const NativeClock,
             factory: &NativeTaskQueueFactory,
-            field_trials: Box<RustFieldTrials>,
+            field_trials: UniquePtr<NativeFieldTrials>,
             event_log: Box<RustRtcEventLog>,
-            clock_minimum_us: i64,
-            clock_maximum_us: i64,
         ) -> UniquePtr<NativeEnvironment>;
         type NativeEnvironmentFactory;
-        fn new_environment_factory(
-            bounds: FfiClockTimeBounds,
-        ) -> UniquePtr<NativeEnvironmentFactory>;
+        fn new_environment_factory() -> UniquePtr<NativeEnvironmentFactory>;
         fn environment_factory_from_environment(
             environment: &NativeEnvironment,
         ) -> UniquePtr<NativeEnvironmentFactory>;
@@ -1058,17 +939,11 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeEnvironmentFactory>;
         fn environment_factory_set_trials(
             factory: Pin<&mut NativeEnvironmentFactory>,
-            trials: Box<RustFieldTrials>,
+            trials: UniquePtr<NativeFieldTrials>,
         );
         fn environment_factory_set_manual_clock(
             factory: Pin<&mut NativeEnvironmentFactory>,
             clock: &NativeManualClock,
-            bounds: FfiClockTimeBounds,
-        );
-        fn environment_factory_set_clock(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            clock: &NativeClock,
-            bounds: FfiClockTimeBounds,
         );
         fn environment_factory_set_queues(
             factory: Pin<&mut NativeEnvironmentFactory>,
@@ -1086,14 +961,16 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
         ) -> UniquePtr<NativeTaskQueueFactory>;
         type NativeFieldTrials;
-        fn field_trials_validate(configuration: &str) -> bool;
+        fn parse_field_trials(configuration: &str) -> UniquePtr<NativeFieldTrials>;
+        fn h264_receiver_trials(
+            inherited: UniquePtr<NativeFieldTrials>,
+        ) -> UniquePtr<NativeFieldTrials>;
         fn environment_field_trials(
             environment: &NativeEnvironment,
         ) -> UniquePtr<NativeFieldTrials>;
         fn field_trials_copy(view: &NativeFieldTrials) -> UniquePtr<NativeFieldTrials>;
         fn field_trials_lookup(view: &NativeFieldTrials, key: &str) -> String;
         fn field_trials_is_enabled(view: &NativeFieldTrials, key: &str) -> bool;
-        fn field_trials_is_disabled(view: &NativeFieldTrials, key: &str) -> bool;
         fn bind_driver_environment(
             driver: &NativeDriverThread,
             environment: &NativeEnvironment,
@@ -1104,9 +981,8 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             selected: &NativeTaskQueueFactory,
         ) -> UniquePtr<NativeTaskQueueFactory>;
-        fn environment_time_us(environment: &NativeEnvironment) -> i64;
         fn environment_timestamp(environment: &NativeEnvironment) -> i64;
-        fn environment_clock_time_bounds(environment: &NativeEnvironment) -> FfiClockTimeBounds;
+        fn environment_uses_system_clock(environment: &NativeEnvironment) -> bool;
         fn bind_environment_selection(
             environment: UniquePtr<NativeEnvironment>,
             selected: &NativeEnvironment,
@@ -1351,7 +1227,7 @@ pub(super) mod ffi {
         fn create_peer_connection(
             factory: &NativePeerConnectionFactory,
             config: &FfiPeerConfiguration,
-            field_trials: Box<RustFieldTrials>,
+            field_trials: UniquePtr<NativeFieldTrials>,
             error_kind: &mut u8,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnection>;

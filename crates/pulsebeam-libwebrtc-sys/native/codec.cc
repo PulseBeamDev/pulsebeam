@@ -1174,14 +1174,6 @@ FfiAudioEncoderQuery audio_encoder_query(const NativeAudioEncoderFactory& factor
 }
 
 namespace {
-bool PacketLossClockSafe(const FfiClockTimeBounds& bounds) {
-  if (!bounds.known || (!bounds.monotonic && bounds.minimum_us != bounds.maximum_us) ||
-      bounds.minimum_us > bounds.maximum_us ||
-      bounds.minimum_us == INT64_MIN || bounds.maximum_us == INT64_MAX) return false;
-  const auto span = static_cast<std::uint64_t>(bounds.maximum_us) -
-      static_cast<std::uint64_t>(bounds.minimum_us);
-  return span < static_cast<std::uint64_t>(INT64_MAX);
-}
 }  // namespace
 
 struct NativeAudioEncoderFailureObserver::State {
@@ -1189,10 +1181,10 @@ struct NativeAudioEncoderFailureObserver::State {
 };
 struct NativeAudioEncoder::State {
   State(webrtc::Environment env, std::unique_ptr<webrtc::AudioEncoder> value,
-      bool is_opus, std::vector<float> multipliers, FfiClockTimeBounds bounds)
+      bool is_opus, std::vector<float> multipliers, bool safe_clock)
       : environment(std::move(env)), encoder(std::move(value)), opus(is_opus),
         bitrate_multipliers(std::move(multipliers)),
-        packet_loss_clock_safe(PacketLossClockSafe(bounds)) {}
+        packet_loss_clock_safe(safe_clock) {}
   ~State() { encoder.reset(); }  // Runtime/dependencies remain alive through SDK destruction.
   mutable std::mutex mutex;
   webrtc::Environment environment;
@@ -1219,7 +1211,7 @@ std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_clo
 static FfiAudioEncoderCreation CreateAudioEncoderWithOptions(const NativeAudioEncoderFactory& factory,
     const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
     const webrtc::AudioEncoderFactory::Options& options,
-    std::optional<FfiClockTimeBounds> clock_bounds = std::nullopt) noexcept {
+    bool leased_system_clock = false) noexcept {
   FfiAudioEncoderCreation result{};
   const auto query = audio_encoder_query(factory, format);
   result.valid = query.valid;
@@ -1243,7 +1235,7 @@ static FfiAudioEncoderCreation CreateAudioEncoderWithOptions(const NativeAudioEn
   const bool opus = factory.state().selected_builtin && !factory.opus_transformer() && absl::EqualsIgnoreCase(native.name, "opus");
   auto multipliers = opus ? SelectedOpusBitrateMultipliers(env.field_trials()) : std::vector<float>();
   auto state = std::make_unique<NativeAudioEncoder::State>(std::move(env), nullptr, opus,
-      std::move(multipliers), clock_bounds.value_or(environment_clock_time_bounds(environment)));
+      std::move(multipliers), leased_system_clock || environment_uses_manual_clock(environment));
   state->encoder = factory.factory()->Create(state->environment, native, options);
   if (state->encoder) result.encoder = std::make_unique<NativeAudioEncoder>(std::move(state));
   return result;
@@ -1483,16 +1475,12 @@ class InstalledAudioEncoderFactory : public webrtc::AudioEncoderFactory {
   std::unique_ptr<webrtc::AudioEncoder> Create(const webrtc::Environment& env,
       const webrtc::SdpAudioFormat& format, Options options) override {
     auto environment = retain_environment_from_sdk(env, context_->environment.get());
-    auto bounds = environment_clock_time_bounds(*environment);
-    // A separate retaining production lease proves the actual SDK singleton's
-    // monotonic domain through final product/dependency destruction. Caller
-    // clocks retain their own identity-checked evidence without another read.
-    if (context_->production_clock_lease && bounds.known &&
-        &env.clock() == &context_->environment->environment().clock() &&
-        &env.clock() == webrtc::Clock::GetRealTimeClock())
-      bounds.monotonic = true;
+    // Only a matching production lease excludes process-wide clock overrides.
+    const bool leased_system_clock = context_->production_clock_lease &&
+        environment_clock_identity_matches(*environment, *context_->environment) &&
+        environment_uses_system_clock(*environment);
     auto created = CreateAudioEncoderWithOptions(*context_->selected, *environment,
-        FromNative(format), options, bounds);
+        FromNative(format), options, leased_system_clock);
     if (!created.valid) { Observe(9, 1); return nullptr; }
     if (!created.encoder) return nullptr;
     return std::make_unique<RetainedAudioEncoder>(std::move(created.encoder), context_);

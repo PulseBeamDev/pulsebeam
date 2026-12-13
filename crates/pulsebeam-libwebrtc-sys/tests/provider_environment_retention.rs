@@ -65,10 +65,7 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
     std::thread::spawn(move || {
         assert_eq!(alias.timestamp().microseconds().unwrap(), 10_000_007);
         assert!(alias.field_trials().is_enabled("Provider-Context"));
-        assert_eq!(
-            alias.environment().clock_time_bounds(),
-            environment.clock_time_bounds()
-        );
+        assert_eq!(environment.timestamp().microseconds().unwrap(), 10_000_007);
         drop(alias);
         assert_eq!(
             RandomnessLease::acquire(seed).err(),

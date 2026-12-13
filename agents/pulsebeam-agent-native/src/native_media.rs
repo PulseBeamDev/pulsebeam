@@ -422,23 +422,6 @@ pub(crate) fn h264_format() -> rtc::VideoCodecFormat {
         .with_parameter("profile-level-id", "42e01f")
 }
 
-#[derive(Clone)]
-struct ReceiverFieldTrials(rtc::FieldTrialsSnapshot);
-
-impl rtc::FieldTrialsView for ReceiverFieldTrials {
-    fn lookup(&self, key: &str) -> String {
-        if key == "WebRTC-SpsPpsIdrIsH264Keyframe" {
-            "Enabled".into()
-        } else {
-            self.0.lookup(key)
-        }
-    }
-
-    fn create_copy(&self) -> std::sync::Arc<dyn rtc::FieldTrialsView> {
-        std::sync::Arc::new(self.clone())
-    }
-}
-
 pub(crate) fn directional_codec_preferences<R: rtc::SessionRuntime>(
     session: &mut rtc::Session<R>,
     kind: rtc::MediaType,
@@ -511,7 +494,7 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
         .map_err(configure_error)?
         .field_trials();
     environment
-        .set_field_trials(ReceiverFieldTrials(inherited))
+        .set_field_trials(inherited.with_h264_parameter_sets())
         .map_err(configure_error)?;
     let mut builder = rtc::Session::with_runtime(
         runtime,

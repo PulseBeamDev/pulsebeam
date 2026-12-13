@@ -1,7 +1,7 @@
 #[path = "support/isolated.rs"]
 mod isolated;
 
-use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
+use native_test_support::{CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -10,152 +10,6 @@ use std::{sync::atomic::Ordering, time::Duration};
     reason = "serialize tests that exercise process-wide runtime admission and randomness"
 )]
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[derive(Default)]
-struct Observed {
-    requests: CallbackState<Vec<(Vec<u8>, QueuePriority)>>,
-    tasks: CallbackState<Vec<TaskQueueTask>>,
-    deleted: CallbackCount,
-    dropped: CallbackCount,
-    fail: CallbackFlag,
-}
-struct Provider(Shared<Observed>);
-impl TaskQueueFactoryProvider for Provider {
-    fn create_task_queue(
-        &self,
-        name: &[u8],
-        priority: QueuePriority,
-    ) -> Box<dyn TaskQueueProvider> {
-        assert!(
-            !self.0.fail.get(Ordering::SeqCst),
-            "selected factory failed"
-        );
-        self.0
-            .requests
-            .update(|requests| requests.push((name.to_vec(), priority)));
-        Box::new(Queue(self.0.clone(), name.to_vec()))
-    }
-}
-impl Drop for Provider {
-    fn drop(&mut self) {
-        self.0.dropped.increment(Ordering::SeqCst);
-    }
-}
-struct Queue(Shared<Observed>, Vec<u8>);
-impl TaskQueueProvider for Queue {
-    fn queue_name(&self) -> Vec<u8> {
-        self.1.clone()
-    }
-    fn post_task(&self, task: TaskQueueTask, _: TaskQueueLocation) {
-        self.0.tasks.update(|tasks| tasks.push(task));
-    }
-    fn post_delayed_task(
-        &self,
-        task: TaskQueueTask,
-        _: TimeDelta,
-        _: TaskDelayPrecision,
-        location: TaskQueueLocation,
-    ) {
-        self.post_task(task, location);
-    }
-    fn delete(&self) {
-        self.0.deleted.increment(Ordering::SeqCst);
-    }
-}
-
-#[test]
-fn utility_and_products_retain_native_provider_and_rust_only_resources() {
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let lease = RandomnessLease::acquire(0x7400).unwrap();
-    let observed = Shared::<Observed>::default();
-    let source = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
-    let mut environment = Environment::builder()
-        .task_queue_factory(&source)
-        .randomness(&lease)
-        .build()
-        .unwrap();
-    let utility = environment.task_queue_factory().unwrap();
-    assert!(utility.is_provider_backed());
-    assert!(!utility.is_cooperative());
-    drop(source);
-    drop(lease);
-    environment.close();
-    assert!(matches!(
-        environment.task_queue_factory(),
-        Err(BuildEnvironmentError::Closed)
-    ));
-    let mut queue = utility
-        .create_queue_bytes(b"owned\0\xff", QueuePriority::Audio)
-        .unwrap();
-    assert_eq!(queue.name_bytes(), b"owned\0\xff");
-    observed.requests.read(|requests| {
-        assert_eq!(requests, &[(b"owned\0\xff".to_vec(), QueuePriority::Audio)]);
-    });
-    drop(utility);
-    let completed = Shared::<CallbackFlag>::default();
-    let result = completed.clone();
-    assert!(queue.post(move || result.set(true, Ordering::SeqCst)));
-    assert!(!completed.get(Ordering::SeqCst));
-    let task = observed.tasks.update(Vec::pop).unwrap();
-    assert!(task.execute());
-    assert!(completed.get(Ordering::SeqCst));
-    assert_eq!(observed.dropped.get(Ordering::SeqCst), 0);
-    assert!(matches!(
-        RandomnessLease::acquire(0x7401),
-        Err(RandomnessLeaseError::AlreadyAcquired)
-    ));
-    queue.close();
-    assert_eq!(observed.deleted.get(Ordering::SeqCst), 1);
-    drop(queue);
-    assert_eq!(observed.dropped.get(Ordering::SeqCst), 1);
-    drop(RandomnessLease::acquire(0x7401).unwrap());
-}
-
-#[test]
-fn provider_utility_reinstalls_exact_names_priorities_and_failure_diagnostics() {
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let observed = Shared::<Observed>::default();
-    let source = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
-    let mut environment = Environment::builder()
-        .task_queue_factory(&source)
-        .build()
-        .unwrap();
-    let utility = environment.task_queue_factory().unwrap();
-    let mut rebound = Environment::builder()
-        .task_queue_factory(&utility)
-        .build()
-        .unwrap();
-    let second = rebound.task_queue_factory().unwrap();
-    environment.close();
-    rebound.close();
-    drop(utility);
-    drop(source);
-    for priority in [
-        QueuePriority::Normal,
-        QueuePriority::High,
-        QueuePriority::Video,
-        QueuePriority::Audio,
-        QueuePriority::Low,
-    ] {
-        for name in [&[][..], &b"native\0\xff"[..]] {
-            let mut queue = second.create_queue_bytes(name, priority).unwrap();
-            assert_eq!(queue.name_bytes(), name);
-            observed.requests.read(|requests| {
-                assert_eq!(requests.last(), Some(&(name.to_vec(), priority)));
-            });
-            queue.close();
-        }
-    }
-    assert!(!second.has_failed());
-    observed.fail.set(true, Ordering::SeqCst);
-    assert!(matches!(
-        second.create_queue("failure", QueuePriority::Normal),
-        Err(BuildEnvironmentError::NativeConstructionFailed)
-    ));
-    assert!(second.has_failed());
-    drop(second);
-    assert_eq!(observed.dropped.get(Ordering::SeqCst), 1);
-}
 
 #[test]
 fn cooperative_utility_keeps_original_creator_scheduler_deadlines_and_identity() {
@@ -187,16 +41,12 @@ fn cooperative_utility_keeps_original_creator_scheduler_deadlines_and_identity()
     let queue = second
         .create_queue_bytes(b"cooperative\0\xff", QueuePriority::High)
         .unwrap();
-    let identity = queue.identity().unwrap();
+    assert_eq!(queue.name_bytes(), b"cooperative\0\xff");
     let observed = Shared::<CallbackState<Vec<_>>>::default();
     let result = observed.clone();
     assert!(
         queue
             .post_delayed(Duration::from_millis(10), move || {
-                let current = TaskQueueContext::current().unwrap();
-                assert_eq!(current.identity(), identity);
-                assert!(current.is_current());
-                assert_eq!(current.name_bytes(), b"cooperative\0\xff");
                 result.update(|values| values.push(1));
             })
             .unwrap()
@@ -265,7 +115,6 @@ fn default_utility_retains_system_clock_admission_and_executes_real_queues() {
     let mut environment = Environment::builder().build().unwrap();
     let utility = environment.task_queue_factory().unwrap();
     assert!(!utility.is_cooperative());
-    assert!(!utility.is_provider_backed());
     assert!(ControlledWorld::acquire(0x7402, Duration::from_secs(1)).is_err());
     let mut queue = utility
         .create_queue("native-default", QueuePriority::Normal)
@@ -296,14 +145,6 @@ fn controlled_world_rejects_production_utilities_and_public_queue_creation() {
         stock.create_queue("forbidden", QueuePriority::Normal),
         Err(BuildEnvironmentError::NativeConstructionFailed)
     ));
-    let observed = Shared::<Observed>::default();
-    let provider = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
-    assert!(matches!(
-        provider.create_queue("forbidden-provider", QueuePriority::Normal),
-        Err(BuildEnvironmentError::NativeConstructionFailed)
-    ));
-    assert!(observed.requests.read(Vec::is_empty));
-    assert!(!provider.has_failed());
     assert_eq!(world.now(), Duration::from_secs(1));
 }
 
@@ -348,11 +189,10 @@ fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
         .build()
         .unwrap();
     let peer = session
-        .create_peer_with_dependencies(
-            PeerConfiguration::default(),
-            PeerConnectionDependencies::default()
-                .field_trials(FieldTrials::parse("Queue-Context/EnabledPeer/").unwrap()),
-        )
+        .create_peer(PeerConfiguration {
+            field_trials: Some(FieldTrials::parse("Queue-Context/EnabledPeer/").unwrap()),
+            ..Default::default()
+        })
         .unwrap();
     let utility = contexts
         .update(Vec::pop)

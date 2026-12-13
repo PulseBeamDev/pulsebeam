@@ -1394,7 +1394,7 @@ class TurnCaVerifier final : public webrtc::SSLCertificateVerifier {
 std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory& factory,
     const FfiPeerConfiguration& config,
-    rust::Box<RustFieldTrials> field_trials,
+    std::unique_ptr<webrtc::FieldTrialsView> field_trials,
     std::uint8_t& error_kind,
     rust::String& error) noexcept {
   webrtc::PeerConnectionInterface::RTCConfiguration configuration;
@@ -1413,7 +1413,7 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   auto events = std::make_shared<EventState>(factory.readiness());
   auto observer = std::make_unique<PeerObserver>(events);
   webrtc::PeerConnectionDependencies dependencies(observer.get());
-  dependencies.trials = field_trials_adapter(std::move(field_trials));
+  dependencies.trials = std::move(field_trials);
   if (!turn_tls_ca_pem.empty()) {
     if (turn_tls_ca_pem.size() > INT_MAX) {
       error = "invalid TURN TLS CA certificate";

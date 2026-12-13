@@ -1,6 +1,6 @@
 //! Actual graph-role dispatch and reservation error/ordinary Drop regressions.
 use super::*;
-use crate::{ControlledWorld, FieldTrialsView, PeerConfiguration};
+use crate::{ControlledWorld, PeerConfiguration, RtcEvent, RtcEventLogFactory, RtcEventLogger};
 use native_test_support::poll_native_until;
 use std::{
     sync::{
@@ -21,15 +21,13 @@ impl Drop for Marker {
         self.released.store(true, Ordering::SeqCst);
     }
 }
-#[derive(Clone)]
-struct Trials(Arc<Marker>);
-impl FieldTrialsView for Trials {
-    fn lookup(&self, _: &str) -> String {
-        let _ = &self.0;
-        String::new()
-    }
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
-        Arc::new(self.clone())
+struct Quiet;
+impl RtcEventLogger for Quiet {
+    fn log(&self, _: RtcEvent) {}
+}
+impl RtcEventLogFactory for Marker {
+    fn create(&self, _: crate::EventLogEnvironment) -> Box<dyn RtcEventLogger> {
+        Box::new(Quiet)
     }
 }
 fn new_marker() -> (Arc<Marker>, Arc<AtomicBool>, Arc<Mutex<Option<ThreadId>>>) {
@@ -64,7 +62,7 @@ fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_l
             let (marker, released, _) = new_marker();
             let weak = Arc::downgrade(&marker);
             let actor = Session::builder(Default::default())
-                .field_trials(Trials(marker))
+                .event_log_factory(marker)
                 .build()
                 .unwrap();
             let mut actor = std::thread::spawn(move || {
@@ -124,7 +122,7 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
     let weak = Arc::downgrade(&marker);
     FAIL_NEXT_RESERVATION.with(|flag| flag.set(true));
     let error = Session::builder(Default::default())
-        .field_trials(Trials(marker))
+        .event_log_factory(marker)
         .build()
         .err()
         .expect("injected reservation failure must reject the actor");
@@ -139,7 +137,7 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
         let (marker, released, _) = new_marker();
         let weak = Arc::downgrade(&marker);
         let mut actor = Session::builder(Default::default())
-            .field_trials(Trials(marker))
+            .event_log_factory(marker)
             .build()
             .unwrap();
         let retirement = actor.retirement.as_ref().unwrap();
@@ -161,9 +159,6 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
         }
         drop(actor);
         assert!(released.load(Ordering::SeqCst) && weak.upgrade().is_none());
-        // The last SDK Environment copy can release the thread-safe trial
-        // provider on an SDK role during synchronous teardown. Its destructor
-        // thread is not evidence of using the actor retirement worker.
         assert!(
             !handoff_used.load(Ordering::SeqCst),
             "ordinary caller destruction must not use the retirement handoff"
@@ -186,7 +181,7 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
     let weak = Arc::downgrade(&marker);
     let mut actor = Session::builder(Default::default())
         .task_queue_factory(&factory)
-        .field_trials(Trials(marker))
+        .event_log_factory(marker)
         .build()
         .unwrap();
     actor.create_raw_video_source().unwrap();
@@ -194,10 +189,6 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
     let (dropped_tx, dropped_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     assert!(queue.post(move || {
-        assert_eq!(
-            crate::TaskQueueContext::current().unwrap().name_bytes(),
-            b"caller-owned-retirement"
-        );
         drop(actor);
         dropped_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -226,22 +217,16 @@ struct NestedOwner {
 }
 impl Drop for NestedOwner {
     fn drop(&mut self) {
-        // This is the selected native field-trial provider's actual final
+        // This is the native logging factory's actual final
         // destruction, not a synthetic callback-scope probe. It must safely
         // drop a different actor even when inside the outer teardown loan.
         drop(self.child.get_mut().unwrap().take());
         self.callback_finished.store(true, Ordering::SeqCst);
     }
 }
-#[derive(Clone)]
-struct NestedTrials(Arc<NestedOwner>);
-impl FieldTrialsView for NestedTrials {
-    fn lookup(&self, _: &str) -> String {
-        let _ = &self.0;
-        String::new()
-    }
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
-        Arc::new(self.clone())
+impl RtcEventLogFactory for NestedOwner {
+    fn create(&self, _: crate::EventLogEnvironment) -> Box<dyn RtcEventLogger> {
+        Box::new(Quiet)
     }
 }
 
@@ -250,7 +235,7 @@ fn selected_native_provider_final_drop_can_retire_a_nested_migrated_actor() {
     let (marker, released, _) = new_marker();
     let weak = Arc::downgrade(&marker);
     let child = Session::builder(Default::default())
-        .field_trials(Trials(marker))
+        .event_log_factory(marker)
         .build()
         .unwrap();
     let finished = Arc::new(AtomicBool::new(false));
@@ -260,7 +245,7 @@ fn selected_native_provider_final_drop_can_retire_a_nested_migrated_actor() {
     });
     let nested_weak = Arc::downgrade(&nested);
     let parent = Session::builder(Default::default())
-        .field_trials(NestedTrials(nested))
+        .event_log_factory(nested)
         .build()
         .unwrap();
     let unused_worker = Arc::downgrade(&parent.retirement.as_ref().unwrap().state);

@@ -91,14 +91,10 @@ impl EventLogEnvironment {
         &self.environment
     }
 
-    pub fn time_us(&self) -> i64 {
-        ffi::environment_time_us(self.environment.native())
-    }
-    /// Exact native CurrentTime, independent of the legacy microsecond query.
     pub fn timestamp(&self) -> crate::Timestamp {
         self.environment.timestamp()
     }
-    pub fn field_trials(&self) -> crate::FieldTrialsSnapshot {
+    pub fn field_trials(&self) -> crate::FieldTrials {
         self.environment.field_trials()
     }
 }

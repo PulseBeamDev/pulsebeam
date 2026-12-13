@@ -628,7 +628,6 @@ fn run_codec_case(
                         result.borrow_mut().take()
                     {
                         assert!(!queue.is_current());
-                        assert!(!queue.has_failed());
                         queue_teardown = Some(QueueTeardown {
                             queue_name: queue.name_bytes(),
                             started_at_us,

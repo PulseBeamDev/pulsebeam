@@ -345,8 +345,7 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     pcm_audio: bool,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
-    field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
-    clock: Option<crate::Clock>,
+    field_trials: Option<crate::FieldTrials>,
     task_queue_factory: Option<crate::TaskQueueFactory>,
     randomness: Option<crate::RandomnessLease>,
     environment_factory: Option<crate::EnvironmentFactory>,
@@ -397,23 +396,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    pub fn task_queue_provider(
-        self,
-        provider: impl crate::TaskQueueFactoryProvider,
-    ) -> Result<Self, crate::BuildEnvironmentError> {
-        Ok(self.task_queue_factory(&crate::TaskQueueFactory::from_provider(provider)?))
-    }
-
-    /// Select an owned clock without replacing WebRTC's process time hooks.
-    pub fn clock_handle(mut self, clock: &crate::Clock) -> Self {
-        self.clock = Some(clock.clone());
-        self
-    }
-
-    pub fn clock_provider(self, provider: impl crate::ClockProvider) -> Self {
-        self.clock_handle(&crate::Clock::from_provider(provider))
-    }
-
     /// Retain the selected process-global installation through native creation,
     /// actor migration and final dependent-resource release. This does not
     /// reseed randomness or install a controlled clock/scheduler.
@@ -440,8 +422,8 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    pub fn field_trials(mut self, view: impl crate::FieldTrialsView) -> Self {
-        self.field_trials = Some(Arc::new(view));
+    pub fn field_trials(mut self, view: crate::FieldTrials) -> Self {
+        self.field_trials = Some(view);
         self
     }
 
@@ -548,7 +530,6 @@ impl<R: SessionRuntime> Session<R> {
             temporal_fps: None,
             simulcast: false,
             field_trials: None,
-            clock: None,
             task_queue_factory: None,
         }
     }
@@ -570,18 +551,13 @@ impl<R: SessionRuntime> Session<R> {
     }
 
     /// Copy the actual factory environment's view, including after migration.
-    pub fn field_trials(&self) -> Result<crate::FieldTrialsSnapshot, PeerError> {
+    pub fn field_trials(&self) -> Result<crate::FieldTrials, PeerError> {
         self.check_open()?;
         Ok(self.factory.field_trials())
     }
 
     /// Owned reading from the factory's effective native clock, including
     /// signed values. No local engine handle is returned to the actor caller.
-    #[doc(hidden)]
-    pub fn has_monotonic_capture_clock(&self) -> bool {
-        self.factory.codec_environment().clock_is_monotonic()
-    }
-
     pub fn clock_timestamp(&self) -> Result<crate::Timestamp, PeerError> {
         self.check_open()?;
         Ok(self.factory.clock_timestamp())
@@ -599,7 +575,6 @@ impl<R: SessionRuntime> Session<R> {
             temporal_fps,
             simulcast,
             field_trials,
-            clock,
             task_queue_factory,
         } = options;
         if config
@@ -641,7 +616,6 @@ impl<R: SessionRuntime> Session<R> {
         }
         if environment_factory.is_some()
             || field_trials.is_some()
-            || clock.is_some()
             || task_queue_factory.is_some()
             || randomness.is_some()
         {
@@ -652,9 +626,6 @@ impl<R: SessionRuntime> Session<R> {
             let configure = || -> Result<crate::Environment, crate::BuildEnvironmentError> {
                 if let Some(factory) = task_queue_factory {
                     environment.set_task_queue_factory(&factory)?;
-                }
-                if let Some(clock) = clock {
-                    environment.set_clock_handle(&clock)?;
                 }
                 if let Some(view) = field_trials {
                     environment.set_field_trials(view)?;
@@ -703,20 +674,9 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         config: crate::PeerConfiguration,
     ) -> Result<SessionPeerId, PeerError> {
-        self.create_peer_with_dependencies(config, crate::PeerConnectionDependencies::default())
-    }
-
-    /// Actor-safe creation with owned per-peer executable providers.
-    pub fn create_peer_with_dependencies(
-        &mut self,
-        config: crate::PeerConfiguration,
-        dependencies: crate::PeerConnectionDependencies,
-    ) -> Result<SessionPeerId, PeerError> {
         self.check_open()?;
         let id = SessionPeerId(next_id()?);
-        let value = self
-            .factory
-            .create_peer_connection_with_dependencies(config, dependencies)?;
+        let value = self.factory.create_peer_connection(config)?;
         self.peers.insert(id, value);
         Ok(id)
     }

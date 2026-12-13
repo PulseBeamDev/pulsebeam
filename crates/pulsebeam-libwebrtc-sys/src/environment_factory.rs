@@ -1,20 +1,10 @@
 //! Reusable owning SDK environment composition.
 use super::*;
 
-fn bounds(value: crate::ClockTimeBounds, monotonic: bool) -> ffi::FfiClockTimeBounds {
-    ffi::FfiClockTimeBounds {
-        known: true,
-        minimum_us: value.minimum().microseconds(),
-        maximum_us: value.maximum().microseconds(),
-        monotonic,
-    }
-}
-
 // Mirrors SDK storage branches: replacing an input does not release dependencies
 // of an earlier input still owned by the native factory or an environment copy.
 enum Input {
     Environment { _owner: Environment },
-    Clock { _owner: crate::Clock },
     Manual { _owner: ManualClock },
     Queues { _owner: TaskQueueFactory },
 }
@@ -36,8 +26,6 @@ pub struct EnvironmentFactory {
     native: cxx::UniquePtr<ffi::NativeEnvironmentFactory>,
     resources: Option<Arc<Resources>>,
     clock: Option<ManualClock>,
-    clock_handle: Option<crate::Clock>,
-    custom_clock: bool,
     queues: Option<TaskQueueFactory>,
     default_queues: bool,
     randomness: Option<Arc<RandomnessState>>,
@@ -61,8 +49,6 @@ impl Clone for EnvironmentFactory {
                 .map_or_else(cxx::UniquePtr::null, ffi::clone_environment_factory),
             resources: self.resources.clone(),
             clock: self.clock.clone(),
-            clock_handle: self.clock_handle.clone(),
-            custom_clock: self.custom_clock,
             queues: self.queues.clone(),
             default_queues: self.default_queues,
             randomness: self.randomness.clone(),
@@ -72,14 +58,9 @@ impl Clone for EnvironmentFactory {
 impl EnvironmentFactory {
     pub fn new() -> Self {
         Self {
-            native: ffi::new_environment_factory(bounds(
-                crate::ClockTimeBounds::system_time(),
-                false,
-            )),
+            native: ffi::new_environment_factory(),
             resources: None,
             clock: None,
-            clock_handle: None,
-            custom_clock: false,
             queues: None,
             default_queues: true,
             randomness: None,
@@ -101,8 +82,6 @@ impl EnvironmentFactory {
                 _parent: None,
             })),
             clock: environment._clock.clone(),
-            clock_handle: environment._clock_handle.clone(),
-            custom_clock: environment._custom_clock,
             queues: environment._task_queue_factory.clone(),
             default_queues: false,
             randomness: environment._randomness.clone(),
@@ -123,43 +102,19 @@ impl EnvironmentFactory {
     }
     pub fn set_field_trials(
         &mut self,
-        view: impl crate::FieldTrialsView,
+        view: crate::FieldTrials,
     ) -> Result<(), BuildEnvironmentError> {
         self.check_open()?;
-        ffi::environment_factory_set_trials(
-            self.native.pin_mut(),
-            Box::new(crate::RustFieldTrials(Some(Arc::new(view)))),
-        );
+        ffi::environment_factory_set_trials(self.native.pin_mut(), view.native);
         Ok(())
     }
     pub fn set_clock(&mut self, clock: &ManualClock) -> Result<(), BuildEnvironmentError> {
         self.check_open()?;
-        ffi::environment_factory_set_manual_clock(
-            self.native.pin_mut(),
-            clock.native(),
-            bounds(clock.time_bounds(), true),
-        );
+        ffi::environment_factory_set_manual_clock(self.native.pin_mut(), clock.native());
         self.retain(Input::Manual {
             _owner: clock.clone(),
         });
         self.clock = Some(clock.clone());
-        self.clock_handle = None;
-        self.custom_clock = false;
-        Ok(())
-    }
-    pub fn set_clock_handle(&mut self, clock: &crate::Clock) -> Result<(), BuildEnvironmentError> {
-        self.check_open()?;
-        ffi::environment_factory_set_clock(
-            self.native.pin_mut(),
-            clock.native(),
-            bounds(clock.time_bounds(), clock.is_monotonic()),
-        );
-        self.retain(Input::Clock {
-            _owner: clock.clone(),
-        });
-        self.clock = clock.manual_source().cloned();
-        self.clock_handle = Some(clock.clone());
-        self.custom_clock = true;
         Ok(())
     }
     pub fn set_task_queue_factory(
@@ -215,8 +170,6 @@ impl EnvironmentFactory {
         );
         let mut environment = Environment::from_sdk(native, None);
         environment._clock = self.clock.clone();
-        environment._clock_handle = self.clock_handle.clone();
-        environment._custom_clock = self.custom_clock;
         environment._randomness = self.randomness.clone();
         environment._task_queue_factory = self.queues.clone();
         if self.default_queues {
@@ -228,7 +181,6 @@ impl EnvironmentFactory {
                 Some(TaskQueueFactory(Arc::new(TaskQueueFactoryInner {
                     native,
                     clock: None,
-                    provider: None,
                     _environment: Some(Box::new(base)),
                 })));
         }
@@ -238,7 +190,6 @@ impl EnvironmentFactory {
         drop(std::mem::replace(&mut self.native, cxx::UniquePtr::null()));
         self.resources.take();
         self.clock.take();
-        self.clock_handle.take();
         self.queues.take();
         self.randomness.take();
     }

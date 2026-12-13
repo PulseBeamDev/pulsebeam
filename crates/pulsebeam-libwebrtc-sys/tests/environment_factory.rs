@@ -83,7 +83,7 @@ fn sdk_defaults_create_real_queues_and_closed_factories_reject_without_replacing
         Err(BuildEnvironmentError::Closed)
     ));
     assert_eq!(
-        factory.set_field_trials(FieldTrials::default()),
+        factory.set_field_trials(FieldTrials::parse("").unwrap()),
         Err(BuildEnvironmentError::Closed)
     );
     let queue = second

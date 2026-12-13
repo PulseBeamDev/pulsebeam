@@ -18,18 +18,8 @@ impl Drop for ProviderLifetime {
         assert!(!self.panic_on_drop, "injected native dependency drop panic");
     }
 }
-struct Trials(Shared<ProviderLifetime>);
-impl FieldTrialsView for Trials {
-    fn lookup(&self, _: &str) -> String {
-        String::new()
-    }
-    #[allow(
-        clippy::disallowed_types,
-        reason = "FieldTrialsView requires an Arc return"
-    )]
-    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
-        Shared::new(Self(self.0.clone())).into_arc()
-    }
+impl RtcEventLogger for ProviderLifetime {
+    fn log(&self, _: RtcEvent) {}
 }
 struct Capture(Shared<CallbackState<Option<Environment>>>);
 impl RtcEventLogFactory for Capture {
@@ -53,14 +43,19 @@ fn exercise_native_alias_teardown(panic_on_drop: bool) {
         .register_endpoint("192.0.2.2".parse::<IpAddr>().unwrap())
         .unwrap();
     let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
-    let mut session = Session::with_runtime(runtime, SessionConfig::default())
-        .field_trials(Trials(Shared::new(ProviderLifetime {
+    let mut factory = runtime.environment_factory().unwrap();
+    factory
+        .set_event_log(ProviderLifetime {
             drops: provider_drops.clone(),
             panic_on_drop,
-        })))
+        })
+        .unwrap();
+    let mut session = Session::with_runtime(runtime, SessionConfig::default())
+        .environment_factory(&factory)
         .event_log_factory(Capture(captured.clone()))
         .build()
         .unwrap();
+    drop(factory);
     session.create_peer(PeerConfiguration::default()).unwrap();
     let environment = captured
         .update(Option::take)

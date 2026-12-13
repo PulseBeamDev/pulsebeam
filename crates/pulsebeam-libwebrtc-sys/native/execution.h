@@ -12,6 +12,7 @@
 
 namespace webrtc {
 class Thread;
+class Timestamp;
 class TaskQueueBase;
 }
 
@@ -19,11 +20,8 @@ namespace pulsebeam::webrtc_sys {
 
 struct RustTask;
 struct RustRuntimeEnvironmentRetention;
-struct RustTaskQueueFactory;
-class NativeClock;
 struct RustReadiness;
-struct RustFieldTrials;
-std::unique_ptr<webrtc::FieldTrialsView> field_trials_adapter(rust::Box<RustFieldTrials> trials) noexcept;
+using NativeFieldTrials = webrtc::FieldTrialsView;
 struct RustRtcEventLog;
 
 
@@ -123,10 +121,6 @@ class NativeTaskQueue final {
   std::unique_ptr<State> state_;
 };
 
-// Only known threaded queues can guarantee progress while a synchronous SDK
-// consumer blocks waiting for a posted completion task. The owner must survive.
-webrtc::TaskQueueBase* task_queue_for_blocking_consumer(const NativeTaskQueue&) noexcept;
-
 class NativeEnvironment final {
  public:
   struct State;
@@ -172,7 +166,6 @@ class NativeBuiltinVp8Scope final {
 };
 
 struct RustEnvironmentFactoryRetention;
-struct FfiClockTimeBounds;
 class NativeEnvironmentFactory final {
  public:
   struct State;
@@ -182,12 +175,11 @@ class NativeEnvironmentFactory final {
  private:
   std::unique_ptr<State> state_;
 };
-std::unique_ptr<NativeEnvironmentFactory> new_environment_factory(FfiClockTimeBounds bounds) noexcept;
+std::unique_ptr<NativeEnvironmentFactory> new_environment_factory() noexcept;
 std::unique_ptr<NativeEnvironmentFactory> environment_factory_from_environment(const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeEnvironmentFactory> clone_environment_factory(const NativeEnvironmentFactory& factory) noexcept;
-void environment_factory_set_trials(NativeEnvironmentFactory& factory, rust::Box<RustFieldTrials> trials) noexcept;
-void environment_factory_set_manual_clock(NativeEnvironmentFactory& factory, const NativeManualClock& clock, FfiClockTimeBounds bounds) noexcept;
-void environment_factory_set_clock(NativeEnvironmentFactory& factory, const NativeClock& clock, FfiClockTimeBounds bounds) noexcept;
+void environment_factory_set_trials(NativeEnvironmentFactory& factory, std::unique_ptr<NativeFieldTrials> trials) noexcept;
+void environment_factory_set_manual_clock(NativeEnvironmentFactory& factory, const NativeManualClock& clock) noexcept;
 void environment_factory_set_queues(NativeEnvironmentFactory& factory, const NativeTaskQueueFactory& queues) noexcept;
 void environment_factory_set_log(NativeEnvironmentFactory& factory, rust::Box<RustRtcEventLog> log) noexcept;
 std::unique_ptr<NativeEnvironment> environment_factory_create(const NativeEnvironmentFactory& factory, rust::Box<RustEnvironmentFactoryRetention> retention) noexcept;
@@ -229,7 +221,6 @@ std::int64_t system_clock_time_us() noexcept;
 
 std::unique_ptr<NativeTaskQueueFactory>
 new_default_task_queue_factory() noexcept;
-std::unique_ptr<NativeTaskQueueFactory> new_provider_task_queue_factory(rust::Box<RustTaskQueueFactory> provider) noexcept;
 std::unique_ptr<NativeTaskQueueFactory> new_cooperative_task_queue_factory(
     const NativeManualClock& clock) noexcept;
 bool task_queue_factory_is_cooperative(
@@ -246,45 +237,30 @@ bool post_task(const NativeTaskQueue& queue, rust::Box<RustTask> task) noexcept;
 bool post_delayed_task(const NativeTaskQueue& queue,
                        std::int64_t delay_us,
                        rust::Box<RustTask> task) noexcept;
-std::size_t task_queue_identity(const NativeTaskQueue& queue) noexcept;
 bool task_queue_is_current(const NativeTaskQueue& queue) noexcept;
 rust::Vec<std::uint8_t> task_queue_name(const NativeTaskQueue& queue) noexcept;
-bool task_queue_has_failed(const NativeTaskQueue& queue) noexcept;
-std::uint8_t post_native_delayed_task(const NativeTaskQueue& queue, std::int64_t bits, bool high_precision,
-                              rust::Box<RustTask> task) noexcept;
 std::size_t run_ready_tasks(const NativeTaskQueueFactory& factory) noexcept;
 std::size_t pump_ready_tasks(const NativeTaskQueueFactory& factory,
                             std::size_t budget) noexcept;
 std::int64_t next_task_deadline_us(
     const NativeTaskQueueFactory& factory) noexcept;
 
-class NativeFieldTrials final {
- public:
-  explicit NativeFieldTrials(std::unique_ptr<webrtc::FieldTrialsView> view) noexcept;
-  ~NativeFieldTrials();
-  const webrtc::FieldTrialsView& view() const noexcept;
- private:
-  std::unique_ptr<webrtc::FieldTrialsView> view_;
-};
-bool field_trials_validate(rust::Str configuration) noexcept;
+std::unique_ptr<NativeFieldTrials> parse_field_trials(rust::Str configuration) noexcept;
+std::unique_ptr<NativeFieldTrials> h264_receiver_trials(std::unique_ptr<NativeFieldTrials> inherited) noexcept;
 std::unique_ptr<NativeFieldTrials> environment_field_trials(const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeFieldTrials> field_trials_copy(const NativeFieldTrials& view) noexcept;
 rust::String field_trials_lookup(const NativeFieldTrials& view, rust::Str key) noexcept;
 bool field_trials_is_enabled(const NativeFieldTrials& view, rust::Str key) noexcept;
-bool field_trials_is_disabled(const NativeFieldTrials& view, rust::Str key) noexcept;
 
 std::unique_ptr<NativeEnvironment> create_environment(
     const NativeManualClock* clock,
-    const NativeClock* custom_clock,
     const NativeTaskQueueFactory& factory,
-    rust::Box<RustFieldTrials> field_trials,
-    rust::Box<RustRtcEventLog> event_log,
-    std::int64_t clock_minimum_us, std::int64_t clock_maximum_us) noexcept;
-// Retain the actual SDK value. Transfer clock bounds only after exact clock
-// identity comparison; absent/unmatched selection evidence stays unknown.
+    std::unique_ptr<webrtc::FieldTrialsView> field_trials,
+    rust::Box<RustRtcEventLog> event_log) noexcept;
 std::unique_ptr<NativeEnvironment> retain_environment_from_sdk(
     const webrtc::Environment& environment, const NativeEnvironment* selected = nullptr) noexcept;
-FfiClockTimeBounds environment_clock_time_bounds(const NativeEnvironment& environment) noexcept;
+bool environment_uses_system_clock(const NativeEnvironment& environment) noexcept;
+bool environment_uses_manual_clock(const NativeEnvironment& environment) noexcept;
 bool environment_clock_identity_matches(const NativeEnvironment& environment,
     const NativeEnvironment& other) noexcept;
 bool environment_queue_factory_identity_matches(const NativeEnvironment& environment,
@@ -300,7 +276,7 @@ std::unique_ptr<NativeEnvironment> bind_driver_environment(
     rust::Box<RustRuntimeEnvironmentRetention> retained) noexcept;
 std::unique_ptr<NativeEnvironment> clone_environment(
     const NativeEnvironment& environment) noexcept;
-std::int64_t environment_time_us(const NativeEnvironment& environment) noexcept;
+std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept;
 std::int64_t environment_timestamp(const NativeEnvironment& environment) noexcept;
 
 std::unique_ptr<NativeRandomnessLease> new_seeded_randomness(
@@ -320,6 +296,5 @@ bool test_driver_lifecycle_yield(
     const NativeTaskQueueFactory& factory) noexcept;
 std::int64_t driver_next_deadline_us(const NativeDriverThread& driver) noexcept;
 bool driver_is_current(const NativeDriverThread& driver) noexcept;
-bool task_queue_current_delay_supported(std::int64_t bits) noexcept;
 
 }  // namespace pulsebeam::webrtc_sys

@@ -12,9 +12,8 @@ impl Drop for Marker {
         self.0.set(true, Ordering::SeqCst);
     }
 }
-#[derive(Clone)]
-struct Trials(Shared<Marker>);
-impl Trials {
+struct Capture(Shared<Marker>);
+impl Capture {
     fn tracked() -> (Self, Shared<CallbackFlag>, Weak<Marker>) {
         let released = Shared::<CallbackFlag>::default();
         let marker = Shared::new(Marker(released.clone()));
@@ -26,17 +25,12 @@ impl Trials {
         (Self(marker), released, weak)
     }
 }
-impl FieldTrialsView for Trials {
-    fn lookup(&self, _: &str) -> String {
-        let _ = &self.0;
-        String::new()
-    }
-    #[allow(
-        clippy::disallowed_types,
-        reason = "FieldTrialsView requires an Arc return"
-    )]
-    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
-        Shared::new(self.clone()).into_arc()
+impl RtcEventLogger for Marker {
+    fn log(&self, _: RtcEvent) {}
+}
+impl RtcEventLogFactory for Capture {
+    fn create(&self, _: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
+        Box::new(self.0.clone().into_arc())
     }
 }
 struct DropOwner {
@@ -63,10 +57,10 @@ impl Wake for DropOwner {
 // an actual native signaling fence, not a caller-thread notification.
 #[test]
 fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
-    let (trials, released, weak) = Trials::tracked();
+    let (capture, released, weak) = Capture::tracked();
     let mut session = Session::builder(Default::default())
         .pcm_audio()
-        .field_trials(trials)
+        .event_log_factory(capture)
         .build()
         .unwrap();
     let peer = session.create_peer(Default::default()).unwrap();

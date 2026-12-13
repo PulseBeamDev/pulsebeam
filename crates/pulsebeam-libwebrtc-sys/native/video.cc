@@ -21,7 +21,6 @@
 
 #include "api/frame_transformer_interface.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"
-#include "pulsebeam-webrtc-sys/native/clock.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"

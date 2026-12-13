@@ -1,4 +1,3 @@
-use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
     AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, CodecError, Environment,
     SdpAudioFormat,
@@ -209,56 +208,8 @@ fn opus_bitrate_trial_guard_rejects_only_the_affected_targets() {
 }
 
 #[test]
-fn native_provider_copies_memoize_the_first_field_trial_group() {
-    use std::sync::atomic::Ordering;
-    #[derive(Clone)]
-    struct ChangingTrials(Shared<CallbackCount>);
-    impl pulsebeam_webrtc_sys::FieldTrialsView for ChangingTrials {
-        fn lookup(&self, key: &str) -> String {
-            if key != "WebRTC-Audio-OpusBitrateMultipliers" {
-                return String::new();
-            }
-            if self.0.increment(Ordering::SeqCst) == 0 {
-                "Enabled-1-1".into()
-            } else {
-                "Enabled-1-1e35".into()
-            }
-        }
-        #[allow(
-            clippy::disallowed_types,
-            reason = "FieldTrialsView::create_copy requires an Arc at the SDK boundary"
-        )]
-        fn create_copy(&self) -> std::sync::Arc<dyn pulsebeam_webrtc_sys::FieldTrialsView> {
-            std::sync::Arc::new(self.clone())
-        }
-    }
-    let calls = Shared::<CallbackCount>::default();
-    let environment = Environment::builder()
-        .field_trials(ChangingTrials(calls.clone()))
-        .build()
-        .unwrap();
-    let factory = AudioEncoderFactory::builtin().unwrap();
-    let format = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
-    let payload_type = 111;
-    let encoder = factory
-        .create(&environment, &format, payload_type)
-        .unwrap()
-        .unwrap();
-    let copy = environment.field_trials().clone();
-    assert_eq!(
-        copy.lookup("WebRTC-Audio-OpusBitrateMultipliers"),
-        "Enabled-1-1"
-    );
-    assert_eq!(calls.get(Ordering::SeqCst), 1);
-    encoder.set_target_bitrate(6000).unwrap();
-    assert_eq!(encoder.target_bitrate_bps(), 6000);
-}
-
-#[test]
 fn opus_loss_requires_a_durable_native_clock_contract() {
-    use pulsebeam_webrtc_sys::{
-        Clock, ClockProvider, ClockTimeBounds, FiniteTimestamp, ManualClock, NtpTime, Timestamp,
-    };
+    use pulsebeam_webrtc_sys::ManualClock;
     let factory = AudioEncoderFactory::builtin().unwrap();
     let format = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
     let payload_type = 111;
@@ -291,28 +242,5 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
     assert_eq!(
         encoder.on_received_uplink_packet_loss_fraction(-0.1),
         Err(AudioEncoderError::InvalidControl)
-    );
-    struct Constant;
-    impl ClockProvider for Constant {
-        fn current_time(&self) -> FiniteTimestamp {
-            FiniteTimestamp::from_microseconds(0).unwrap()
-        }
-        fn convert_timestamp_to_ntp_time(&self, _: Timestamp) -> NtpTime {
-            NtpTime::from_raw(0)
-        }
-    }
-    let unbounded = Clock::from_monotonic_bounded_provider(Constant, ClockTimeBounds::all_finite());
-    let environment = Environment::builder()
-        .clock_handle(&unbounded)
-        .build()
-        .unwrap();
-    let encoder = factory
-        .create(&environment, &format, payload_type)
-        .unwrap()
-        .unwrap();
-    // A current sample cannot substitute for the clock's complete retaining range.
-    assert_eq!(
-        encoder.on_received_uplink_packet_loss_fraction(0.1),
-        Err(AudioEncoderError::UnsafeClock)
     );
 }

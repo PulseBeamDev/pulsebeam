@@ -12,18 +12,6 @@ use std::{
 )]
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct ForwardClock(Clock);
-impl ClockProvider for ForwardClock {
-    fn current_time(&self) -> FiniteTimestamp {
-        FiniteTimestamp::from_microseconds(self.0.time_in_microseconds()).unwrap()
-    }
-    fn convert_timestamp_to_ntp_time(&self, timestamp: Timestamp) -> NtpTime {
-        self.0
-            .convert_timestamp_to_ntp_time(timestamp)
-            .unwrap_or(NtpTime::from_raw(0))
-    }
-}
-
 fn pcm(timestamp: i64) -> AudioPcmFrame {
     let samples = (0..160)
         .map(|index| (1000.0 * (std::f64::consts::TAU * index as f64 / 16.0).sin()) as i16)
@@ -303,11 +291,7 @@ fn measure(
 #[test]
 fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    // Faithful current values do not manufacture durable clock evidence. The
-    // installed encoder must reject its packet-loss control before native use.
-    let clock = Clock::from_provider(ForwardClock(Clock::real_time().unwrap()));
     let mut session = Session::builder(SessionConfig::default())
-        .clock_handle(&clock)
         .pcm_audio()
         .audio_processing(AudioProcessingConfig {
             echo_cancellation: false,
@@ -317,19 +301,13 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         .build()
         .unwrap();
     let failure = session.audio_encoder_failure_observer().unwrap();
-    drop(clock);
     let peers = [
         session.create_peer(PeerConfiguration::default()).unwrap(),
         session.create_peer(PeerConfiguration::default()).unwrap(),
     ];
     let (session, source) = thread::spawn(move || {
         let source = session.create_pcm_source().unwrap();
-        assert!(session.pcm_capture_time_now(source).is_err());
-        assert!(
-            session
-                .push_pcm_at(source, &pcm(0), Duration::ZERO)
-                .is_err()
-        );
+        session.pcm_capture_time_now(source).unwrap();
         let transceiver = session
             .publish_pcm(peers[0], source, "pcm", RtpTransceiverDirection::SendOnly)
             .unwrap();
@@ -371,34 +349,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         let mut timestamp = timestamp;
         let (received, retained) = measure(&mut session, source, receiver, &mut timestamp);
         assert!(received > 20.0, "PCM did not traverse the negotiated call");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while failure.failure().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "installed RTCP packet-loss control was not observed"
-            );
-            push_at_pcm_cadence(&mut session, source, &mut timestamp);
-            session.try_pcm_frame(receiver).unwrap();
-        }
-        assert_eq!(
-            failure.failure(),
-            Some(AudioEncoderSdkFailure {
-                operation: AudioEncoderSdkOperation::PACKET_LOSS,
-                error: AudioEncoderError::UnsafeClock,
-            })
-        );
-        // Rejected SDK controls are observable, not a source-poisoning latch.
-        session.push_pcm(source, &pcm(timestamp)).unwrap();
-        timestamp += 10_000;
-        let (continued, _) = measure(&mut session, source, receiver, &mut timestamp);
-        assert!(continued > 20.0, "PCM stopped after a rejected control");
-        assert_eq!(
-            failure.failure(),
-            Some(AudioEncoderSdkFailure {
-                operation: AudioEncoderSdkOperation::PACKET_LOSS,
-                error: AudioEncoderError::UnsafeClock,
-            })
-        );
+        assert_eq!(failure.failure(), None);
         session.close_media_sink(receiver).unwrap();
         session.attach_encoded_audio(receiver).unwrap();
         assert!(session.attach_pcm(receiver).is_err());
@@ -412,10 +363,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         session.shutdown().unwrap();
         session.shutdown().unwrap();
         drop(session);
-        assert_eq!(
-            failure.failure().unwrap().error,
-            AudioEncoderError::UnsafeClock
-        );
+        assert_eq!(failure.failure(), None);
         let world = ControlledWorld::acquire(9307, Duration::from_secs(1)).unwrap();
         assert_eq!(world.pump(0).dispatched, 0);
         retained

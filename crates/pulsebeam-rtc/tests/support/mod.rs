@@ -30,12 +30,11 @@ use pulsebeam_rtc_simulation::{
     EncodedAudioFrame, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec,
     EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
     NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
-    OutboundKind, PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord,
-    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, Session,
-    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
-    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
-    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
-    stock_h264_fixture_for_encoding,
+    OutboundKind, PeerConfiguration, PeerStatsRecord, RtpHeaderExtensionDirection,
+    RtpTransceiverDirection, SdpAudioFormat, Session, SessionChannelId, SessionConfig,
+    SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket,
+    SimulationWorld, SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer,
+    explicit_offer, publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -916,11 +915,8 @@ impl<M> PeerFixture<M> {
         let rfc8888 = trials
             .as_ref()
             .is_some_and(|trials| trials.is_enabled("WebRTC-RFC8888CongestionControlFeedback"));
-        let mut dependencies = PeerConnectionDependencies::default();
-        if let Some(trials) = trials {
-            dependencies = dependencies.field_trials(trials);
-        }
         let mut config = PeerConfiguration {
+            field_trials: trials,
             always_negotiate_data_channels: datachannels.is_some(),
             ..PeerConfiguration::default()
         };
@@ -930,9 +926,7 @@ impl<M> PeerFixture<M> {
         {
             config.srtp = SrtpPreference::GcmFirst;
         }
-        let peer = session
-            .create_peer_with_dependencies(config, dependencies)
-            .expect("controlled native peer");
+        let peer = session.create_peer(config).expect("controlled native peer");
         if !matches!(media, MediaKind::Audio) {
             // Sustain VBR source bursts before PulseBeam admission and pacing.
             session

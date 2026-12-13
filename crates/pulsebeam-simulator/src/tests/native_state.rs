@@ -135,9 +135,8 @@ impl WirePeer {
                 "WebRTC-DependencyDescriptorAdvertised/Enabled/",
             ),
         };
-        let dependencies = pulsebeam_rtc_simulation::PeerConnectionDependencies::default()
-            .field_trials(pulsebeam_rtc_simulation::FieldTrials::parse(trials)?);
-        let peer = session.create_peer_with_dependencies(configuration, dependencies)?;
+        configuration.field_trials = Some(pulsebeam_rtc_simulation::FieldTrials::parse(trials)?);
+        let peer = session.create_peer(configuration)?;
         use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
         let control = session.create_channel(
             peer,

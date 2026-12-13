@@ -12,6 +12,7 @@ namespace webrtc {
 class AudioDeviceModule;
 class AudioProcessing;
 class EncodedImage;
+class FieldTrialsView;
 class FrameTransformerInterface;
 class PeerConnectionFactoryInterface;
 class PeerConnectionInterface;
@@ -22,7 +23,6 @@ namespace pulsebeam::webrtc_sys {
 
 struct EncodedFrameSelection;
 struct Environment;
-struct RustFieldTrials;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
 class NativeRtpSender;
@@ -133,7 +133,7 @@ bool factory_select_audio_device(const NativePeerConnectionFactory &factory,
 std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory &factory,
     const FfiPeerConfiguration &configuration,
-    rust::Box<RustFieldTrials> field_trials,
+    std::unique_ptr<webrtc::FieldTrialsView> field_trials,
     std::uint8_t &error_kind, rust::String &error) noexcept;
 
 std::uint8_t peer_create_offer(const NativePeerConnection &peer,
