@@ -146,7 +146,7 @@ pub(super) fn deliver(
     owner: &mut Connection,
     (mid, authority): (Mid, &Match),
     selector: &mut Selector,
-    picture: &mut Option<Picture>,
+    pictures: &mut std::collections::BTreeMap<Mid, Picture>,
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
@@ -159,11 +159,16 @@ pub(super) fn deliver(
         .and_then(DecodeTarget::new);
     let source_active = owner.direct_selected_active(mid, scope);
     let dd = proved_dd(&delivery);
-    let starts = dd.is_some_and(|dd| {
+    let starts = dd.zip(desired).is_some_and(|(dd, target)| {
         let descriptor = &dd.qualified.descriptor;
         descriptor.start_of_frame
             && descriptor.attached_structure.is_some()
             && descriptor.frame_dependencies.frame_diffs.is_empty()
+            && descriptor
+                .frame_dependencies
+                .dtis
+                .get(usize::from(target.index()))
+                .is_some_and(|dti| *dti != NotPresent)
     });
     let wants_entry = desired.is_some_and(|target| {
         !source_active
@@ -173,6 +178,7 @@ pub(super) fn deliver(
                     || dd.is_some_and(|dd| dd.qualified.structure_origin != active.origin)
             })
     });
+    let picture = pictures.get_mut(&mid);
     let belongs = picture
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
@@ -180,13 +186,13 @@ pub(super) fn deliver(
         let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
             return;
         };
-        *picture = Some(Picture::start(delivery, expires));
+        pictures.insert(mid, Picture::start(delivery, expires));
     } else if belongs {
-        let Some(entry) = picture.as_mut() else {
+        let Some(entry) = picture else {
             return;
         };
         if desired.is_none() || !entry.push(delivery) {
-            *picture = None;
+            pictures.remove(&mid);
             authority.request_refresh();
             return;
         }
@@ -199,6 +205,12 @@ pub(super) fn deliver(
         };
         let target = active.branch.selected_target().index();
         if !owner.direct_selected_allows(mid, publication, encoding, target, true) {
+            // A policy pause intentionally omits only observed positions.
+            // Never resume a dependent chain across that cut.
+            active.branch.lose_context();
+            if dd.is_some() {
+                active.omitted = active.omitted.saturating_add(1);
+            }
             return;
         }
         let Some(dd) = dd.filter(|dd| dd.qualified.structure_origin == active.origin) else {
@@ -245,10 +257,12 @@ pub(super) fn deliver(
         return;
     }
 
-    if !picture.as_ref().is_some_and(Picture::complete) {
+    if !pictures.get(&mid).is_some_and(Picture::complete) {
         return;
     }
-    let Some(entry) = picture.take() else { return };
+    let Some(entry) = pictures.remove(&mid) else {
+        return;
+    };
     let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);
     let admission = (|| {
         // A template can change allocation while this picture is in flight.

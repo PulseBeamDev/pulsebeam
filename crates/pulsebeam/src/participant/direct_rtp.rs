@@ -24,7 +24,7 @@ pub(super) struct Inbox {
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
     held: Option<Delivery>,
-    picture: Option<selected::Picture>,
+    pictures: BTreeMap<Mid, selected::Picture>,
     wake: Waker,
 }
 
@@ -59,7 +59,7 @@ impl Inbox {
             subscriber,
             bindings: BTreeMap::new(),
             held: None,
-            picture: None,
+            pictures: BTreeMap::new(),
             wake,
         }
     }
@@ -110,7 +110,14 @@ impl Inbox {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
-        self.picture.take_if(|picture| picture.authority == id);
+        if let Output::Media { mid, .. } = &binding.output
+            && self
+                .pictures
+                .get(mid)
+                .is_some_and(|picture| picture.authority == id)
+        {
+            self.pictures.remove(mid);
+        }
         Some((scope(id), binding.output))
     }
 
@@ -126,7 +133,7 @@ impl Inbox {
         unix_now: u64,
         owner: &mut super::Connection,
     ) -> Option<Instant> {
-        self.picture.take_if(|picture| now >= picture.expires);
+        self.pictures.retain(|_, picture| now < picture.expires);
         for _ in 0..8 {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
                 break;
@@ -159,7 +166,7 @@ impl Inbox {
                     owner,
                     (mid, &binding.authority),
                     selector,
-                    &mut self.picture,
+                    &mut self.pictures,
                     delivery,
                     now,
                     unix_now,
@@ -206,12 +213,12 @@ impl Inbox {
             ) {
                 self.held = Some(delivery);
                 return Some(
-                    self.picture
-                        .as_ref()
-                        .map_or(expires, |picture| expires.min(picture.expires)),
+                    self.picture_deadline()
+                        .map_or(expires, |deadline| expires.min(deadline)),
                 );
             }
         }
+        let deadline = self.picture_deadline();
         let mut ready = std::pin::pin!(self.subscriber.readable());
         use std::future::Future;
         if matches!(
@@ -220,7 +227,11 @@ impl Inbox {
         ) {
             self.wake.wake_by_ref();
         }
-        self.picture.as_ref().map(|picture| picture.expires)
+        deadline
+    }
+
+    fn picture_deadline(&self) -> Option<Instant> {
+        self.pictures.values().map(|picture| picture.expires).min()
     }
 }
 

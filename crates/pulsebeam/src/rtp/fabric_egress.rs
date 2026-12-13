@@ -240,6 +240,13 @@ impl SenderLeg {
                 },
             )?;
         }
+        // Even on the same encoding a selected entry replaces the previous
+        // target's queued suffix. Keep its sequence space, not its backlog.
+        if self.projected_epoch().is_some()
+            && let Some((_, first)) = writes.first_mut()
+        {
+            first.replace_queued = true;
+        }
         rtc.write_fabric_rtp_batch(
             at,
             self.output.mid.as_str(),
