@@ -1,5 +1,6 @@
 //! Shared application actor. Runtime selection changes services, not RTC/media policy.
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(any(test, feature = "sim"))]
 use std::future::Future;
 use std::sync::{
     Arc, Weak,
@@ -499,23 +500,9 @@ impl Agent {
         Ok(agent)
     }
 
-    /// The caller launches and drives this non-Send future on its controlled
-    /// world's OS thread. Native pumping, packet delivery and virtual deadlines
-    /// belong to that world's existing outer driver, not a second RTC backend.
-    pub fn managed<F>(
-        config: Config,
-        host: Host,
-        mut runtime: F,
-    ) -> Result<(Self, impl Future<Output = ()> + 'static), Error>
-    where
-        F: FnMut() -> Result<rtc::ManagedRuntime, Error> + 'static,
-    {
-        Self::managed_with_services(config, host, move || runtime().map(|runtime| (runtime, ())))
-    }
-
-    /// Retain external runtime services until their native graph has been
-    /// destroyed. The owner may be thread-affine, like the managed runtime.
-    /// Neither a reconnect nor constructor failure retains a retired owner.
+    /// The driver pumps the process-exclusive world and retains its thread-affine
+    /// services until the native graph is destroyed.
+    #[cfg(any(test, feature = "sim"))]
     pub fn managed_with_services<F, O>(
         config: Config,
         host: Host,

@@ -3,7 +3,15 @@
     reason = "bounded fixture-only capture shared with native encoder callbacks, never SFU shard state"
 )]
 
-use crate::*;
+use crate::SimulationWorld;
+use pulsebeam_webrtc_sys::{
+    CodecSpecificParameters, EncodedImage, EncodedImageCallbackError, EncodedImageCallbackProvider,
+    EncodedImageCallbackResult, EncodedImageCallbackSink, EncodedImageFrameType,
+    OwnedCodecSpecificInfo, OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl,
+    RawVideoFrame, SdpVideoFormat, SessionRuntime, VideoCodecFormat,
+    VideoCodecSpecificConfiguration, VideoCodecType, VideoEncoderFactoryHandle,
+    VideoEncoderSettingsValue, VideoFrame, VideoScalabilityMode,
+};
 use std::sync::{Arc, Mutex};
 
 type FixtureResult<T> = Result<T, Box<dyn std::error::Error>>;

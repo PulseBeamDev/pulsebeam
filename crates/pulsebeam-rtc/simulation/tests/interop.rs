@@ -7,7 +7,14 @@ use pulsebeam_rtc::{
     ConnectionConfig, ConnectionEntropy, Event, LocalCandidate, MediaPayloadBitrate, NetworkInput,
     Output, RtcConnection, RtpWrite, SdpOffer, TransmitTarget,
 };
-use pulsebeam_webrtc_sys::*;
+use pulsebeam_webrtc_sys::{
+    AudioDecoderFactory, AudioEncoderFactory, ConnectionState, ControlledWorld,
+    DataChannelConfiguration, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
+    DataChannelState, EncodedVideoInput, IceGatheringState, NetworkAddress, NetworkError,
+    OperationId, OpusInputFrame, OutboundKind, PeerConfiguration, PeerConnection,
+    PeerConnectionEvent, RtpTransceiverDirection, SessionDescription, SessionDescriptionType,
+    VideoCodecFormat, VideoDecoderFactoryHandle,
+};
 
 mod sdpless;
 

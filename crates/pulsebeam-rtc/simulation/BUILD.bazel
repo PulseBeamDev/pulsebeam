@@ -11,6 +11,7 @@ rust_library(
     srcs = ["src/lib.rs", "src/h264_fixture.rs"],
     edition = "2024",
     deps = ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys"],
+    visibility = ["//crates/pulsebeam:__pkg__", "//crates/pulsebeam-rtc:__pkg__", "//crates/pulsebeam-simulator:__pkg__"],
 )
 
 rust_test(

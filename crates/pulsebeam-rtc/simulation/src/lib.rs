@@ -1,6 +1,25 @@
 #![allow(clippy::expect_used, reason = "controlled test world invariants")]
 
-pub use pulsebeam_webrtc_sys::*;
+pub use pulsebeam_webrtc_sys::{
+    AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, AudioSink, ConnectionState,
+    ControlledSimulatedNetwork, CryptoOptions, DataChannel, DataChannelConfiguration,
+    DataChannelEvent, DataChannelMessage, DataChannelMessageKind, DataChannelSendResult,
+    DataChannelState, DecodedImageCallbackProvider, DecodedImageCallbackSink, DtlsSrtpCipherSuite,
+    DtlsTransportState, EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, EncodedH264Source,
+    EncodedImage, EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit,
+    EncodedVideoBuffer, EncodedVideoCodec, EncodedVideoInput, EncodedVideoMetadata,
+    EncodedVideoSink, EncodedVideoSource, Environment, FieldTrials, IceGatheringState,
+    ManagedRuntime, MediaType, NetworkAddress, NetworkEndpoint, NetworkError, OperationId,
+    OpusAudioLevel, OpusInputFrame, OutboundKind, OwnedVideoDecoder, OwnedVideoDecoderSettings,
+    PeerConfiguration, PeerConnection, PeerConnectionDependencies, PeerConnectionEvent,
+    PeerConnectionFactory, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples, RtcConfiguration,
+    RtcStatsClass, RtcStatsReport, RtcStatsValues, RtpHeaderExtensionCapability,
+    RtpHeaderExtensionDirection, RtpReceiver, RtpTransceiver, RtpTransceiverDirection,
+    RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat, SdpVideoFormat,
+    SessionDescription, SessionDescriptionType, SimulatedUdpSocket, VideoCodecFormat,
+    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoSink, VideoSource,
+};
+use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;
 pub use h264_fixture::{
     NativeH264AccessUnit, NativeH264FixtureEncoding, stock_av1_keyframe, stock_h264_fixture,

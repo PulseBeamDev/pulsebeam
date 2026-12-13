@@ -85,6 +85,7 @@ rust_library(
     crate_features = select({":native_selected": ["native"], "//conditions:default": []}),
     deps = ["@crates//:cxx"],
     link_deps = [":native_link"],
+    visibility = ["//agents/pulsebeam-agent-native:__pkg__", "//crates/pulsebeam-rtc/simulation:__pkg__"],
 )
 
 rust_test(

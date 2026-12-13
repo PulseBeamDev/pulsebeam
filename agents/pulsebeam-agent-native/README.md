@@ -291,7 +291,7 @@ Closing a receiver releases only its demand and completes its pending read. Drop
 
 ## Controlled execution
 
-`Agent::managed(config, host, runtime_factory)` returns the same agent API and a non-Send actor future. The outer driver launches that future on its controlled world's OS thread and supplies a managed runtime for each generation. It owns one process-exclusive `ControlledWorld`, native packet delivery, pumping and deadline/time advancement. Threaded libwebrtc graphs must not coexist with that controlled world. There is no alternate simulated media backend or decoder injection.
+The simulation target exposes `Agent::managed_with_services` for deterministic tests. It returns the same Agent and a non-Send actor future. The driver runs the future on the thread that owns the process-exclusive `ControlledWorld`, delivers packets and advances virtual time. Do not run threaded libwebrtc graphs in the same process as a controlled world.
 
 ## Contributor checks
 
