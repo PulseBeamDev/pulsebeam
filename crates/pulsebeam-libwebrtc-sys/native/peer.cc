@@ -930,6 +930,10 @@ std::unique_ptr<webrtc::SessionDescriptionInterface> ParseDescription(
 }  // namespace
 
 struct NativePeerConnectionFactory::State {
+  // Destroy all SDK resources before joining owned roles. Managed factories
+  // borrow their caller's single thread for both roles.
+  std::unique_ptr<webrtc::Thread> owned_signaling;
+  std::unique_ptr<webrtc::Thread> owned_network;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   std::shared_ptr<ReadinessSignal> readiness;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
@@ -941,7 +945,6 @@ struct NativePeerConnectionFactory::State {
   std::shared_ptr<PeerCallCreationContext> call_creation;
   webrtc::Thread* network_thread = nullptr;
   webrtc::Thread* signaling_thread = nullptr;
-  webrtc::Thread* worker_thread = nullptr;
 };
 
 struct NativePeerConnection::State {
@@ -959,7 +962,6 @@ struct NativePeerConnection::State {
   std::shared_ptr<EncodedFrameSelections> encoded_frames;
   webrtc::Thread* network_thread = nullptr;
   webrtc::Thread* signaling_thread = nullptr;
-  webrtc::Thread* worker_thread = nullptr;
   std::set<std::string> encoded_receiver_ids;
   std::set<std::string> audio_receiver_ids;
   bool closed = false;
@@ -972,9 +974,9 @@ NativePeerConnectionFactory::~NativePeerConnectionFactory() {
   if (state_ && state_->factory && state_->signaling_thread) {
     state_->signaling_thread->BlockingCall([this] { state_->factory = nullptr; });
   }
-  if (state_ && state_->audio_device && state_->worker_thread) {
+  if (state_ && state_->audio_device && state_->network_thread) {
     // PulseAudio's ADM must also be destroyed on its construction thread.
-    state_->worker_thread->BlockingCall([this] { state_->audio_device = nullptr; });
+    state_->network_thread->BlockingCall([this] { state_->audio_device = nullptr; });
   }
 }
 const std::unique_ptr<NativePeerConnectionFactory::State>&
@@ -984,6 +986,13 @@ NativePeerConnectionFactory::state() const noexcept {
 webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>
 NativePeerConnectionFactory::factory() const noexcept {
   return state_->factory;
+}
+bool factory_post_role_for_test(const NativePeerConnectionFactory& factory,
+                                bool signaling, rust::Box<RustTask> task) noexcept {
+  auto* role = signaling ? factory.signaling_thread() : factory.worker_thread();
+  if (!role || role->IsQuitting()) return false;
+  role->PostTask([task = std::move(task)]() mutable { run_task(std::move(task)); });
+  return true;
 }
 bool factory_requires_deferred_teardown(const NativePeerConnectionFactory& factory) noexcept {
   auto* thread = webrtc::Thread::Current();
@@ -1081,8 +1090,7 @@ void NativePeerConnection::release_audio_receiver(
 
 std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeEnvironment& environment,
-    const NativeThread& network_thread,
-    const NativeThread& signaling_thread,
+    const NativeDriverThread* driver,
     const NativeNetworkManagerProvider* network_manager,
     bool loopback_only,
     const NativePacketSocketFactoryProvider* packet_socket_factory,
@@ -1099,18 +1107,32 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const FfiAudioProcessingConfig& processing,
     rust::String& error) noexcept {
   if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
+  auto state = std::make_unique<NativePeerConnectionFactory::State>();
+  if (driver) {
+    if (!driver->thread() || !driver->thread()->IsCurrent()) {
+      error = "managed factory requires its driver thread";
+      return nullptr;
+    }
+    state->network_thread = state->signaling_thread = driver->thread();
+  } else {
+    state->owned_network = webrtc::Thread::CreateWithSocketServer();
+    state->owned_signaling = webrtc::Thread::Create();
+    if (!state->owned_network || !state->owned_network->Start() ||
+        !state->owned_signaling || !state->owned_signaling->Start()) {
+      error = "failed to start WebRTC threads";
+      return nullptr;
+    }
+    state->network_thread = state->owned_network.get();
+    state->signaling_thread = state->owned_signaling.get();
+  }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
   if (event_log_factory != nullptr) {
     dependencies.event_log_factory = event_log_factory->CreateAdapter();
   }
-  dependencies.network_thread = network_thread.thread();
-  dependencies.signaling_thread = signaling_thread.thread();
-  webrtc::Thread* worker_thread = dependencies.network_thread;
-  if (!dependencies.network_thread || !dependencies.signaling_thread) {
-    error = "a required WebRTC thread is closed";
-    return nullptr;
-  }
+  dependencies.network_thread = state->network_thread;
+  dependencies.signaling_thread = state->signaling_thread;
+  webrtc::Thread* worker_thread = state->network_thread;
   // Selected-role construction also makes synchronous calls (including manager
   // initialization on network). Reject a forbidden source-role edge before any
   // SDK BlockingCall can enter its fatal invocation-policy check.
@@ -1234,7 +1256,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   }
   if (loopback_only) {
     // The stock allocator ignores the only interface the qualification manager provides.
-    signaling_thread.thread()->BlockingCall([&] {
+    state->signaling_thread->BlockingCall([&] {
       webrtc::PeerConnectionFactoryInterface::Options options;
       options.network_ignore_mask = 0;
       factory->SetOptions(options);
@@ -1245,7 +1267,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       processing_selection->module->ApplyConfig(*requested_processing);
     });
   }
-  auto state = std::make_unique<NativePeerConnectionFactory::State>();
   state->readiness = readiness ? readiness->signal() : nullptr;
   state->headless_audio_device = std::move(headless_audio_device);
   state->audio_device = std::move(platform_audio_device);
@@ -1255,9 +1276,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->opus_transformer = audio_encoder ? audio_encoder->opus_transformer() : nullptr;
   state->factory = std::move(factory);
   state->call_creation = std::move(call_creation);
-  state->network_thread = network_thread.thread();
-  state->signaling_thread = signaling_thread.thread();
-  state->worker_thread = state->network_thread;
   return std::make_unique<NativePeerConnectionFactory>(std::move(state));
 }
 
@@ -1302,12 +1320,12 @@ bool factory_audio_devices(const NativePeerConnectionFactory& factory,
                            bool recording, rust::Vec<FfiAudioDevice>& devices,
                            rust::String& error) noexcept {
   auto adm = factory.audio_device();
-  if (!adm || !factory.state()->worker_thread) {
+  if (!adm || !factory.worker_thread()) {
     error = "device enumeration requires a native-audio factory";
     return false;
   }
   bool ok = false;
-  factory.state()->worker_thread->BlockingCall([&] {
+  factory.worker_thread()->BlockingCall([&] {
     const int count = recording ? adm->RecordingDevices() : adm->PlayoutDevices();
     if (count < 0) { error = "audio device enumeration failed"; return; }
     for (int index = 0; index < count; ++index) {
@@ -1335,12 +1353,12 @@ bool factory_select_audio_device(const NativePeerConnectionFactory& factory,
                                  bool recording, std::uint16_t index,
                                  rust::String& error) noexcept {
   auto adm = factory.audio_device();
-  if (!adm || !factory.state()->worker_thread) {
+  if (!adm || !factory.worker_thread()) {
     error = "device selection requires a native-audio factory";
     return false;
   }
   bool ok = false;
-  factory.state()->worker_thread->BlockingCall([&] {
+  factory.worker_thread()->BlockingCall([&] {
     const int count = recording ? adm->RecordingDevices() : adm->PlayoutDevices();
     if (count < 0 || index >= count) {
       error = "audio device index is not currently available";
@@ -1472,7 +1490,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   state->encoded_frames = std::move(encoded_frames);
   state->network_thread = factory.state()->network_thread;
   state->signaling_thread = factory.state()->signaling_thread;
-  state->worker_thread = state->network_thread;
   return std::make_unique<NativePeerConnection>(std::move(state));
 }
 

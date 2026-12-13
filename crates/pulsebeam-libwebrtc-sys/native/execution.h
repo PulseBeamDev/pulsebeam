@@ -220,23 +220,6 @@ class NativeDriverThread final {
   std::unique_ptr<State> state_;
 };
 
-class NativeThread final {
- public:
-  struct State;
-
-  explicit NativeThread(std::unique_ptr<State> state) noexcept;
-  ~NativeThread();
-
-  NativeThread(const NativeThread&) = delete;
-  NativeThread& operator=(const NativeThread&) = delete;
-
-  const std::unique_ptr<State>& state() const noexcept;
-  webrtc::Thread* thread() const noexcept;
-
- private:
-  std::unique_ptr<State> state_;
-};
-
 std::unique_ptr<NativeManualClock> new_manual_clock(
     std::int64_t initial_time_us) noexcept;
 std::int64_t manual_clock_time_us(const NativeManualClock& clock) noexcept;
@@ -325,33 +308,18 @@ std::unique_ptr<NativeRandomnessLease> new_seeded_randomness(
 std::uint64_t next_seeded_random_u64(
     const NativeRandomnessLease& lease) noexcept;
 
-std::unique_ptr<NativeThread> new_thread(bool network) noexcept;
 std::unique_ptr<NativeDriverThread> new_driver_thread(
     const NativeManualClock& clock) noexcept;
 std::unique_ptr<NativeDriverThread> new_seeded_driver_thread(
     const NativeManualClock& clock, std::uint64_t seed) noexcept;
 std::size_t driver_pump(const NativeDriverThread& driver,
                         std::size_t budget) noexcept;
-std::unique_ptr<NativeThread> borrow_driver_thread(
-    const NativeDriverThread& driver) noexcept;
 bool driver_run_ready(const NativeDriverThread& driver) noexcept;
 bool test_driver_lifecycle_yield(
     const NativeDriverThread& driver,
     const NativeTaskQueueFactory& factory) noexcept;
 std::int64_t driver_next_deadline_us(const NativeDriverThread& driver) noexcept;
 bool driver_is_current(const NativeDriverThread& driver) noexcept;
-bool thread_is_owned(const NativeThread& thread) noexcept;
-bool thread_is_current(const NativeThread& thread) noexcept;
-bool native_threads_same(const NativeThread& left,
-                         const NativeThread& right) noexcept;
-std::unique_ptr<NativeThread> thread_alias(const NativeThread& thread) noexcept;
-bool thread_requires_retirement(const NativeThread& thread) noexcept;
-bool thread_post_task(const NativeThread& thread,
-                      rust::Box<RustTask> task) noexcept;
 bool task_queue_current_delay_supported(std::int64_t bits) noexcept;
-std::uint8_t thread_post_native_delayed_task(const NativeThread& thread, std::int64_t bits, bool high_precision, rust::Box<RustTask> task) noexcept;
-bool thread_post_delayed_task(const NativeThread& thread,
-                              std::int64_t delay_us,
-                              rust::Box<RustTask> task) noexcept;
 
 }  // namespace pulsebeam::webrtc_sys

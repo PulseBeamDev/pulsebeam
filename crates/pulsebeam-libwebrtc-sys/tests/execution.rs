@@ -8,8 +8,7 @@ use std::{
 
 use pulsebeam_webrtc_sys::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, MAX_CONTROLLED_TIME,
-    ManualClock, NetworkThread, RandomnessLease, RandomnessLeaseError, TaskQueue, TaskQueueFactory,
-    WorkerThread,
+    ManualClock, RandomnessLease, RandomnessLeaseError, TaskQueue, TaskQueueFactory,
 };
 
 #[allow(
@@ -90,7 +89,7 @@ fn seeded_randomness_is_repeatable_exclusive_and_retained_by_roots() {
 }
 
 #[test]
-fn early_queue_and_thread_drop_cancel_pending_work() {
+fn early_queue_drop_cancels_pending_work() {
     let clock = ManualClock::new(Duration::ZERO).unwrap();
     let factory = TaskQueueFactory::cooperative(&clock).unwrap();
     let ran = Shared::<CallbackFlag>::default();
@@ -109,25 +108,6 @@ fn early_queue_and_thread_drop_cancel_pending_work() {
     clock.advance(Duration::from_secs(1)).unwrap();
     assert_eq!(factory.run_ready(), 0);
     assert!(!ran.get(Ordering::Acquire));
-
-    let ran = Shared::<CallbackFlag>::default();
-    {
-        let mut thread = WorkerThread::start().unwrap();
-        let ran = ran.clone();
-        thread
-            .post_delayed(Duration::from_secs(60), move || {
-                ran.set(true, Ordering::Release)
-            })
-            .unwrap();
-        thread.close();
-        thread.close();
-        assert!(!thread.post(|| panic!("closed thread ran work")));
-    }
-    assert!(!ran.get(Ordering::Acquire));
-
-    // Socket-server construction and idempotent Rust cleanup are covered too.
-    drop(NetworkThread::start().unwrap());
-    drop(pulsebeam_webrtc_sys::SignalingThread::start().unwrap());
 }
 
 #[test]

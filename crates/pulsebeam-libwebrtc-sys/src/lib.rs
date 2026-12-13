@@ -155,9 +155,9 @@ pub use encoded_video::{
 };
 pub use execution::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, EnvironmentBuilder,
-    EnvironmentClockError, EnvironmentFactory, MAX_CONTROLLED_TIME, ManualClock, NetworkThread,
-    PumpResult, QueuePriority, RandomnessLease, RandomnessLeaseError, SignalingThread, SystemClock,
-    TaskQueue, TaskQueueFactory, ThreadStartError, WorkerThread, WorldAcquireError,
+    EnvironmentClockError, EnvironmentFactory, MAX_CONTROLLED_TIME, ManualClock, PumpResult,
+    QueuePriority, RandomnessLease, RandomnessLeaseError, SystemClock, TaskQueue, TaskQueueFactory,
+    ThreadStartError, WorldAcquireError,
 };
 pub use execution_resources::{CodecCoreBudget, ExecutionResources, InvalidCodecCoreBudget};
 #[cfg(feature = "native")]

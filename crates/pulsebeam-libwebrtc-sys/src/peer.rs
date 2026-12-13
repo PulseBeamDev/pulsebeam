@@ -9,8 +9,8 @@ use crate::audio::{AudioSource, AudioTrack, EncodedAudioSource};
 
 use crate::{
     AudioDecoderFactory, AudioEncoderFactory, ControlledPeerDriver, Environment,
-    NetworkManagerProvider, NetworkThread, PacketSocketFactoryProvider, SignalingThread,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, WorkerThread,
+    NetworkManagerProvider, PacketSocketFactoryProvider, VideoDecoderFactoryHandle,
+    VideoEncoderFactoryHandle,
     data_channel::DataChannel,
     ffi,
     video::{
@@ -562,9 +562,6 @@ impl FactorySettings {
 pub struct PeerConnectionFactoryBuilder {
     settings: FactorySettings,
     environment: Option<Environment>,
-    network_thread: Option<NetworkThread>,
-    worker_thread: Option<WorkerThread>,
-    signaling_thread: Option<SignalingThread>,
     controlled_driver: Option<ControlledPeerDriver>,
     network_manager: Option<NetworkManagerProvider>,
     packet_socket_factory: Option<PacketSocketFactoryProvider>,
@@ -604,23 +601,6 @@ impl PeerConnectionFactoryBuilder {
     /// environment built with this driver's clock and cooperative queues.
     pub fn controlled_driver(mut self, driver: &ControlledPeerDriver) -> Self {
         self.controlled_driver = Some(driver.clone());
-        self
-    }
-
-    pub fn network_thread(mut self, thread: NetworkThread) -> Self {
-        self.network_thread = Some(thread);
-        self
-    }
-
-    /// Select an explicit SDK worker alias. The pinned SDK routes media work
-    /// on the selected network thread, so a distinct native thread is rejected.
-    pub fn worker_thread(mut self, thread: WorkerThread) -> Self {
-        self.worker_thread = Some(thread);
-        self
-    }
-
-    pub fn signaling_thread(mut self, thread: SignalingThread) -> Self {
-        self.signaling_thread = Some(thread);
         self
     }
 
@@ -740,9 +720,6 @@ impl PeerConnectionFactoryBuilder {
             if device
                 || !driver.is_current()
                 || !environment.uses_controlled_clock(driver.clock())
-                || self.network_thread.is_some()
-                || self.worker_thread.is_some()
-                || self.signaling_thread.is_some()
                 || !self
                     .network_manager
                     .as_ref()
@@ -754,7 +731,7 @@ impl PeerConnectionFactoryBuilder {
             {
                 return Err(PeerError {
                     kind: PeerErrorKind::InvalidParameter,
-                    message: "controlled peers require headless audio, their creator thread, matching cooperative clock/queues and packet providers, and no separate WebRTC threads".into(),
+                    message: "controlled peers require headless audio, their creator thread, matching cooperative clock/queues and packet providers".into(),
                 });
             }
         } else if self
@@ -778,30 +755,6 @@ impl PeerConnectionFactoryBuilder {
                 .map_err(native_build_error)?,
             None => environment,
         };
-        let network_thread = match (self.network_thread, &self.controlled_driver) {
-            (Some(thread), _) => thread,
-            (None, Some(driver)) => NetworkThread::from_native(driver.borrow_thread()),
-            (None, None) => NetworkThread::start().map_err(native_build_error)?,
-        };
-        let worker_thread = match (self.worker_thread, &self.controlled_driver) {
-            (Some(thread), Some(_)) => thread,
-            (Some(thread), None) => {
-                if !thread.aliases_network_thread(&network_thread) {
-                    return Err(PeerError {
-                        kind: PeerErrorKind::UnsupportedOperation,
-                        message: "the pinned SDK uses its network thread for media worker dispatch; an explicit worker must alias the selected network thread".into(),
-                    });
-                }
-                thread
-            }
-            (None, Some(driver)) => WorkerThread::from_native(driver.borrow_thread()),
-            (None, None) => network_thread.worker_alias(),
-        };
-        let signaling_thread = match (self.signaling_thread, &self.controlled_driver) {
-            (Some(thread), _) => thread,
-            (None, Some(driver)) => SignalingThread::from_native(driver.borrow_thread()),
-            (None, None) => SignalingThread::start().map_err(native_build_error)?,
-        };
         let readiness = self
             .readiness
             .map(|state| ffi::new_readiness(Box::new(crate::readiness::RustReadiness(state))));
@@ -818,8 +771,11 @@ impl PeerConnectionFactoryBuilder {
         let native = unsafe {
             ffi::new_peer_connection_factory(
                 environment.native(),
-                network_thread.native(),
-                signaling_thread.native(),
+                optional_ptr(
+                    self.controlled_driver
+                        .as_ref()
+                        .map(ControlledPeerDriver::native),
+                ),
                 optional_ptr(self.network_manager.as_ref().map(|value| value.native())),
                 self.settings.loopback_only,
                 optional_ptr(
@@ -886,9 +842,6 @@ impl PeerConnectionFactoryBuilder {
         let inner = Rc::new(FactoryInner {
             native,
             _environment: environment,
-            _worker_thread: worker_thread,
-            _network_thread: network_thread,
-            _signaling_thread: signaling_thread,
             _controlled_driver: self.controlled_driver,
             _network_manager: self.network_manager,
             _packet_socket_factory: self.packet_socket_factory,
@@ -908,10 +861,6 @@ impl PeerConnectionFactoryBuilder {
 pub(crate) struct FactoryInner {
     native: cxx::UniquePtr<ffi::NativePeerConnectionFactory>,
     _environment: Environment,
-    // The alias wrapper must be retired before its owning network thread.
-    _worker_thread: WorkerThread,
-    _network_thread: NetworkThread,
-    _signaling_thread: SignalingThread,
     _network_manager: Option<NetworkManagerProvider>,
     _packet_socket_factory: Option<PacketSocketFactoryProvider>,
     _audio_encoder: Option<AudioEncoderFactory>,
@@ -993,20 +942,17 @@ impl FactoryInner {
 pub struct PeerConnectionFactory(Rc<FactoryInner>);
 
 impl PeerConnectionFactory {
-    // Tests dispatch on these exact graph-owned roles, not a fresh lookalike
-    // thread or an identity registry. No production/public API is introduced.
     #[cfg(test)]
     pub(crate) fn post_owned_role_for_test(
         &self,
-        role: u8,
+        signaling: bool,
         task: impl FnOnce() + Send + 'static,
     ) -> bool {
-        match role {
-            0 => self.0._network_thread.post(task),
-            1 => self.0._worker_thread.post(task),
-            2 => self.0._signaling_thread.post(task),
-            _ => panic!("invalid test role"),
-        }
+        ffi::factory_post_role_for_test(
+            self.native(),
+            signaling,
+            crate::execution::boxed_task(task),
+        )
     }
     pub(crate) fn requires_deferred_teardown(&self) -> bool {
         ffi::factory_requires_deferred_teardown(self.native())

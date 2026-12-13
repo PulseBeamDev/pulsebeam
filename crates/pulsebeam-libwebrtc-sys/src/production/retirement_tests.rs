@@ -59,7 +59,7 @@ fn await_release(released: &AtomicBool) {
 #[test]
 fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_lease_early() {
     // Run this and other process clock/runtime tests with --test-threads=1.
-    for role in 0..3 {
+    for signaling in [false, true] {
         for with_peer in [false, true] {
             let (marker, released, _) = new_marker();
             let weak = Arc::downgrade(&marker);
@@ -88,7 +88,7 @@ fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_l
             {
                 let guard = owner.lock().unwrap();
                 assert!(guard.as_ref().unwrap().factory.post_owned_role_for_test(
-                    role,
+                    signaling,
                     move || {
                         assert_ne!(std::thread::current().id(), caller);
                         let actor = callback_owner.lock().unwrap().take().unwrap();

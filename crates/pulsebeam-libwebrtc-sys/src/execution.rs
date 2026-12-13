@@ -913,116 +913,6 @@ impl fmt::Display for ThreadStartError {
 
 impl std::error::Error for ThreadStartError {}
 
-macro_rules! thread_handle {
-    ($name:ident, $network:literal) => {
-        /// An owning, sequence-bound WebRTC execution thread.
-        ///
-        /// ```compile_fail
-        /// fn assert_send<T: Send>() {}
-        #[doc = concat!("assert_send::<pulsebeam_webrtc_sys::", stringify!($name), ">();")]
-        /// ```
-        ///
-        /// ```compile_fail
-        /// fn assert_sync<T: Sync>() {}
-        #[doc = concat!("assert_sync::<pulsebeam_webrtc_sys::", stringify!($name), ">();")]
-        /// ```
-        pub struct $name {
-            native: cxx::UniquePtr<ffi::NativeThread>,
-            _creator_sequence: PhantomData<Rc<()>>,
-        }
-
-        impl $name {
-            pub(crate) fn from_native(native: cxx::UniquePtr<ffi::NativeThread>) -> Self {
-                Self {
-                    native,
-                    _creator_sequence: PhantomData,
-                }
-            }
-
-            pub fn start() -> Result<Self, ThreadStartError> {
-                let native = ffi::new_thread($network);
-                if native.is_null() {
-                    Err(ThreadStartError)
-                } else {
-                    Ok(Self {
-                        native,
-                        _creator_sequence: PhantomData,
-                    })
-                }
-            }
-
-            pub fn post(&self, task: impl FnOnce() + Send + 'static) -> bool {
-                self.native
-                    .as_ref()
-                    .is_some_and(|native| ffi::thread_post_task(native, boxed_task(task)))
-            }
-
-            /// Native Thread delays and both precision modes are passed through
-            /// unchanged; SDK threads own their arithmetic and millisecond
-            /// rounding. Borrowed controlled threads require finite values.
-            pub fn post_delayed_native(
-                &self,
-                delay: crate::TimeDelta,
-                precision: crate::TaskDelayPrecision,
-                _location: crate::TaskQueueLocation,
-                task: impl FnOnce() + Send + 'static,
-            ) -> Result<bool, BuildEnvironmentError> {
-                let Some(native) = self.native.as_ref() else {
-                    return Ok(false);
-                };
-                native_delay_result(ffi::thread_post_native_delayed_task(
-                    native,
-                    delay.native_microsecond_bits(),
-                    precision == crate::TaskDelayPrecision::High,
-                    boxed_task(task),
-                ))
-            }
-
-            pub fn post_delayed(
-                &self,
-                delay: Duration,
-                task: impl FnOnce() + Send + 'static,
-            ) -> Result<bool, BuildEnvironmentError> {
-                let delay_us =
-                    duration_micros(delay).ok_or(BuildEnvironmentError::TimestampOutOfRange)?;
-                self.post_delayed_native(
-                    crate::TimeDelta::from_microseconds(delay_us)
-                        .map_err(|_| BuildEnvironmentError::UnsupportedNativeDelay)?,
-                    crate::TaskDelayPrecision::Low,
-                    crate::TaskQueueLocation,
-                    task,
-                )
-            }
-
-            pub fn close(&mut self) {
-                drop(std::mem::replace(&mut self.native, cxx::UniquePtr::null()));
-            }
-
-            pub(crate) fn native(&self) -> &ffi::NativeThread {
-                self.native.as_ref().expect("validated WebRTC thread")
-            }
-        }
-    };
-}
-
-thread_handle!(NetworkThread, true);
-thread_handle!(WorkerThread, false);
-thread_handle!(SignalingThread, false);
-
-impl WorkerThread {
-    pub fn aliases_network_thread(&self, network: &NetworkThread) -> bool {
-        ffi::native_threads_same(self.native(), network.native())
-    }
-}
-
-impl NetworkThread {
-    /// Construct the SDK worker-role handle for this exact native network thread.
-    /// The alias shares ownership of the native thread.
-    pub fn worker_alias(&self) -> WorkerThread {
-        WorkerThread::from_native(ffi::thread_alias(self.native()))
-    }
-}
-
 /// One caller-owned, sequence-bound WebRTC thread for peer network, worker,
 /// and signaling roles. It never starts an OS thread. Its budgeted pump also
 /// dispatches cooperative media queues sharing the manual clock. Only one such
@@ -1234,10 +1124,6 @@ impl ControlledPeerDriver {
 
     pub(crate) fn clock(&self) -> &ManualClock {
         &self.0.clock
-    }
-
-    pub(crate) fn borrow_thread(&self) -> cxx::UniquePtr<ffi::NativeThread> {
-        ffi::borrow_driver_thread(self.native())
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {

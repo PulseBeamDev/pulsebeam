@@ -492,17 +492,6 @@ struct NativeDriverThread::State : webrtc::YieldInterface {
   std::unique_ptr<webrtc::ScopedYieldPolicy> yield_policy;
 };
 
-struct NativeThread::State {
-  explicit State(std::unique_ptr<webrtc::Thread> value) noexcept
-      : owned(std::move(value)), thread(owned.get()) {}
-  explicit State(std::shared_ptr<webrtc::Thread> value) noexcept
-      : owned(std::move(value)), thread(owned.get()) {}
-  explicit State(webrtc::Thread* value) noexcept : thread(value) {}
-
-  std::shared_ptr<webrtc::Thread> owned;
-  webrtc::Thread* thread;
-};
-
 webrtc::Timestamp SharedClock::CurrentTime() {
   return state_->clock.CurrentTime();
 }
@@ -685,8 +674,6 @@ std::unique_ptr<NativeReadiness> new_readiness(
   return std::make_unique<NativeReadiness>(std::move(readiness));
 }
 
-NativeThread::NativeThread(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
 NativeDriverThread::NativeDriverThread(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
 NativeDriverThread::~NativeDriverThread() = default;
@@ -700,15 +687,6 @@ webrtc::Thread* NativeDriverThread::thread() const noexcept {
 bool NativeDriverThread::uses_clock(const NativeManualClock& clock) const noexcept {
   return state_ && state_->clock.state == clock.state();
 }
-NativeThread::~NativeThread() = default;
-const std::unique_ptr<NativeThread::State>& NativeThread::state()
-    const noexcept {
-  return state_;
-}
-webrtc::Thread* NativeThread::thread() const noexcept {
-  return state_ ? state_->thread : nullptr;
-}
-
 std::unique_ptr<NativeManualClock> new_manual_clock(
     std::int64_t initial_time_us) noexcept {
   if (initial_time_us < 0 || initial_time_us > kMaxTimeUs) return nullptr;
@@ -1286,17 +1264,6 @@ std::uint64_t next_seeded_random_u64(const NativeRandomnessLease&) noexcept {
   return webrtc::CreateRandomId64();
 }
 
-std::unique_ptr<NativeThread> new_thread(bool network) noexcept {
-  std::unique_ptr<webrtc::Thread> thread =
-      network ? webrtc::Thread::CreateWithSocketServer()
-              : webrtc::Thread::Create();
-  if (!thread || !thread->Start()) {
-    return nullptr;
-  }
-  return std::make_unique<NativeThread>(
-      std::make_unique<NativeThread::State>(std::move(thread)));
-}
-
 std::unique_ptr<NativeDriverThread> new_driver_thread(
     const NativeManualClock& clock) noexcept {
   std::lock_guard lock(hooks_mutex);
@@ -1310,13 +1277,6 @@ std::unique_ptr<NativeDriverThread> new_driver_thread(
   controlled_driver_identity = thread.get();
   return std::make_unique<NativeDriverThread>(
       std::make_unique<NativeDriverThread::State>(std::move(thread), clock.state()));
-}
-
-std::unique_ptr<NativeThread> borrow_driver_thread(
-    const NativeDriverThread& driver) noexcept {
-  if (!driver.thread() || !driver.thread()->IsCurrent()) return nullptr;
-  return std::make_unique<NativeThread>(
-      std::make_unique<NativeThread::State>(driver.thread()));
 }
 
 std::unique_ptr<NativeDriverThread> new_seeded_driver_thread(
@@ -1380,53 +1340,6 @@ std::int64_t driver_next_deadline_us(const NativeDriverThread& driver) noexcept 
 
 bool driver_is_current(const NativeDriverThread& driver) noexcept {
   return driver.thread() && driver.thread()->IsCurrent();
-}
-
-bool thread_is_owned(const NativeThread& thread) noexcept {
-  return thread.state() && thread.state()->owned && !thread.state()->thread->IsQuitting();
-}
-bool thread_is_current(const NativeThread& thread) noexcept {
-  return thread.thread() && thread.thread()->IsCurrent() && webrtc::TaskQueueBase::Current() == thread.thread();
-}
-bool native_threads_same(const NativeThread& left,
-                         const NativeThread& right) noexcept {
-  return left.thread() != nullptr && left.thread() == right.thread();
-}
-std::unique_ptr<NativeThread> thread_alias(const NativeThread& thread) noexcept {
-  if (!thread.thread() || !thread.state() || !thread.state()->owned) return nullptr;
-  return std::make_unique<NativeThread>(
-      std::make_unique<NativeThread::State>(thread.state()->owned));
-}
-bool thread_requires_retirement(const NativeThread& thread) noexcept {
-  return webrtc::TaskQueueBase::Current() || (thread.thread() && thread.thread()->IsCurrent());
-}
-bool thread_post_task(const NativeThread& thread,
-                      rust::Box<RustTask> task) noexcept {
-  if (!thread.state() || !thread.state()->thread ||
-      thread.state()->thread->IsQuitting()) {
-    return false;
-  }
-  thread.state()->thread->PostTask(
-      [task = std::move(task)]() mutable { run_task(std::move(task)); });
-  return true;
-}
-
-bool thread_post_delayed_task(const NativeThread& thread,
-                              std::int64_t delay_us,
-                              rust::Box<RustTask> task) noexcept {
-  if (!thread.state() || !thread.state()->thread || delay_us < 0 ||
-      thread.state()->thread->IsQuitting()) {
-    return false;
-  }
-  return thread_post_native_delayed_task(thread, delay_us, false, std::move(task)) == 0;
-}
-
-std::uint8_t thread_post_native_delayed_task(const NativeThread& thread, std::int64_t bits, bool high_precision, rust::Box<RustTask> task) noexcept {
-  if (!thread.thread() || thread.thread()->IsQuitting()) return 1;
-  const bool controlled = !thread.state()->owned;
-  if (controlled && (bits == INT64_MIN || bits == INT64_MAX)) return 2;
-  PostNativeDelay(*thread.thread(), bits, high_precision, std::move(task));
-  return 0;
 }
 
 }  // namespace pulsebeam::webrtc_sys

@@ -423,19 +423,19 @@ fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
         panic!("expected native unknown RID error")
     };
     assert_eq!(error.kind(), RtcErrorType::InvalidParameter);
-    sender.generate_keyframe(&[]).unwrap();
     let mut encoded_sink = receiver.attach_encoded_sink().unwrap();
     assert!(receiver.attach_encoded_sink().is_err());
+    sender.generate_keyframe(&[]).unwrap();
     let encoded = (0..20)
         .find_map(|_| {
             push(96);
-            encoded_sink.try_next_frame()
+            // An earlier delta can still be in flight when interception starts.
+            std::iter::from_fn(|| encoded_sink.try_next_frame()).find(|frame| frame.key_frame)
         })
-        .expect("encoded receive frame was not intercepted");
+        .expect("requested H.264 keyframe was not intercepted");
     assert!(encoded.data.starts_with(&[0, 0, 0, 1, 0x67]));
     assert!(encoded.mime_type.eq_ignore_ascii_case("video/H264"));
     assert_ne!(encoded.ssrc, 0);
-    assert!(encoded.key_frame);
     assert_eq!(encoded.spatial_index.is_some(), encoded.frame_id.is_some());
     assert_eq!(encoded.temporal_index.is_some(), encoded.frame_id.is_some());
     assert!(sink.try_next_frame().is_none());

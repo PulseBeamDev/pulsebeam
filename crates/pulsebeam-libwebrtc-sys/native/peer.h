@@ -42,7 +42,8 @@ class NativeEnvironment;
 class NativeRtcEventLogFactory;
 class NativeNetworkManagerProvider;
 class NativePacketSocketFactoryProvider;
-class NativeThread;
+class NativeDriverThread;
+struct RustTask;
 class NativeVideoDecoderFactory;
 class NativeVideoEncoderFactory;
 
@@ -76,6 +77,8 @@ private:
 };
 
 bool factory_requires_deferred_teardown(const NativePeerConnectionFactory&) noexcept;
+bool factory_post_role_for_test(const NativePeerConnectionFactory&, bool signaling,
+                                rust::Box<RustTask> task) noexcept;
 
 struct AudioReceiverBinding;
 class NativePeerConnection final {
@@ -107,8 +110,7 @@ private:
 };
 
 std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
-    const NativeEnvironment &environment, const NativeThread &network_thread,
-    const NativeThread &signaling_thread,
+    const NativeEnvironment &environment, const NativeDriverThread *driver,
     const NativeNetworkManagerProvider *network_manager,
     bool loopback_only,
     const NativePacketSocketFactoryProvider *packet_socket_factory,

@@ -832,7 +832,6 @@ pub(super) mod ffi {
         type NativeTaskQueue;
         type NativeTaskQueueFactory;
         type NativeDriverThread;
-        type NativeThread;
         type NativeSimulatedNetwork;
         type NativeNetworkEndpoint;
         type NativeNetworkManagerProvider;
@@ -888,6 +887,11 @@ pub(super) mod ffi {
         type NativeEncodedImageCallback;
         type NativePeerConnectionFactory;
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
+        fn factory_post_role_for_test(
+            factory: &NativePeerConnectionFactory,
+            signaling: bool,
+            task: Box<RustTask>,
+        ) -> bool;
         type NativePeerConnection;
         type NativeDataChannel;
         type NativeScreenCapture;
@@ -1177,14 +1181,12 @@ pub(super) mod ffi {
         fn new_seeded_randomness(seed: u64) -> UniquePtr<NativeRandomnessLease>;
         fn next_seeded_random_u64(lease: &NativeRandomnessLease) -> u64;
 
-        fn new_thread(network: bool) -> UniquePtr<NativeThread>;
         fn new_driver_thread(clock: &NativeManualClock) -> UniquePtr<NativeDriverThread>;
         fn new_seeded_driver_thread(
             clock: &NativeManualClock,
             seed: u64,
         ) -> UniquePtr<NativeDriverThread>;
         fn driver_pump(driver: &NativeDriverThread, budget: usize) -> usize;
-        fn borrow_driver_thread(driver: &NativeDriverThread) -> UniquePtr<NativeThread>;
         fn driver_run_ready(driver: &NativeDriverThread) -> bool;
         fn test_driver_lifecycle_yield(
             driver: &NativeDriverThread,
@@ -1192,24 +1194,6 @@ pub(super) mod ffi {
         ) -> bool;
         fn driver_next_deadline_us(driver: &NativeDriverThread) -> i64;
         fn driver_is_current(driver: &NativeDriverThread) -> bool;
-        fn thread_is_owned(thread: &NativeThread) -> bool;
-        fn thread_is_current(thread: &NativeThread) -> bool;
-        fn native_threads_same(left: &NativeThread, right: &NativeThread) -> bool;
-        fn thread_alias(thread: &NativeThread) -> UniquePtr<NativeThread>;
-        fn thread_requires_retirement(thread: &NativeThread) -> bool;
-        fn thread_post_task(thread: &NativeThread, task: Box<RustTask>) -> bool;
-        fn thread_post_native_delayed_task(
-            thread: &NativeThread,
-            delay: i64,
-            high_precision: bool,
-            task: Box<RustTask>,
-        ) -> u8;
-        fn thread_post_delayed_task(
-            thread: &NativeThread,
-            delay_us: i64,
-            task: Box<RustTask>,
-        ) -> bool;
-
         fn new_simulated_network(clock: &NativeManualClock) -> UniquePtr<NativeSimulatedNetwork>;
         fn new_controlled_simulated_network(
             clock: &NativeManualClock,
@@ -1395,8 +1379,7 @@ pub(super) mod ffi {
         ) -> bool;
         unsafe fn new_peer_connection_factory(
             environment: &NativeEnvironment,
-            network_thread: &NativeThread,
-            signaling_thread: &NativeThread,
+            driver: *const NativeDriverThread,
             network_manager: *const NativeNetworkManagerProvider,
             loopback_only: bool,
             packet_socket_factory: *const NativePacketSocketFactoryProvider,
