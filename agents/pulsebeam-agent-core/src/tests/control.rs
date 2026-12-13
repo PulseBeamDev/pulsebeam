@@ -92,13 +92,13 @@ impl Control {
         self.authorize(agent, 1);
     }
 
-    pub(super) fn authorize(&self, agent: &mut Agent, revision: u64) {
+    pub(crate) fn authorize(&self, agent: &mut Agent, revision: u64) {
         let Request::Ownership(query) = self.next(agent) else {
             panic!("missing ownership request")
         };
         self.ownership(agent, query.request, revision, None);
     }
-    pub(super) fn ownership(
+    pub(crate) fn ownership(
         &self,
         agent: &mut Agent,
         request: u64,

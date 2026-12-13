@@ -4,7 +4,8 @@ use state::codec;
 
 use crate::tests::{
     RunReconciliation,
-    native_connection::{confirmed, connected, grant, observe},
+    control::{self, Control},
+    native_connection::{confirmed, connected, observe},
 };
 
 #[test]
@@ -1089,37 +1090,75 @@ fn active_control_declares_only_prepared_payloads_and_retries_the_exact_serializ
     );
 }
 
-#[test]
-fn renewal_retries_original_precondition_and_commits_credentials_only_after_ordered_grant() {
-    use crate::CredentialStatus;
-
-    let patch = |agent: &mut Agent| {
-        let Some(Effect::Http(HttpEffect::Request {
-            operation, request, ..
-        })) = agent.next_effect_after_turn()
-        else {
-            panic!("conditional PATCH")
-        };
-        assert_eq!(request.method, HttpMethod::Patch);
-        (operation, request)
-    };
-    let retry = |agent: &mut Agent| {
-        let Some(Effect::Timer(TimerEffect::Schedule { timer, after })) =
-            agent.next_effect_after_turn()
-        else {
-            panic!("bounded authorization retry")
-        };
-        assert!(!after.is_zero());
-        agent
-            .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-            .unwrap();
-        patch(agent)
-    };
-    let (mut agent, generation, control) = connected(crate::TopicRegistrations::default());
+fn begin_renewal(token: &str) -> (Agent, Control, OperationId, HttpRequest) {
+    let (mut agent, control) = control::connected();
+    let (timer, _) = crate::tests::next_data_wake(&mut agent);
     agent
-        .command(AgentCommand::RenewAuthorization("replacement".into()))
+        .command(AgentCommand::RenewAuthorization(token.into()))
         .unwrap();
-    let (operation, original) = patch(&mut agent);
+    let (operation, request) = patch(&mut agent);
+    assert_eq!(
+        agent.next_effect_after_turn(),
+        Some(Effect::Timer(TimerEffect::Cancel { timer }))
+    );
+    (agent, control, operation, request)
+}
+
+fn patch(agent: &mut Agent) -> (OperationId, HttpRequest) {
+    let Effect::Http(HttpEffect::Request {
+        operation, request, ..
+    }) = crate::tests::next_without_data_timer(agent)
+    else {
+        panic!("conditional PATCH")
+    };
+    assert_eq!(request.method, HttpMethod::Patch);
+    (operation, request)
+}
+
+fn retry_patch(agent: &mut Agent) -> (OperationId, HttpRequest) {
+    let Some(Effect::Timer(TimerEffect::Schedule { timer, after })) =
+        agent.next_effect_after_turn()
+    else {
+        panic!("bounded authorization retry")
+    };
+    assert!(!after.is_zero());
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    patch(agent)
+}
+
+fn patch_response(
+    agent: &mut Agent,
+    operation: OperationId,
+    status: u16,
+    etags: &[&str],
+    body: Vec<u8>,
+) {
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response: HttpResponse {
+                effective_uri: None,
+                status,
+                headers: etags
+                    .iter()
+                    .map(|value| HttpHeader {
+                        name: "ETag".into(),
+                        value: (*value).into(),
+                    })
+                    .collect(),
+                body,
+            },
+        }))
+        .unwrap();
+}
+
+#[test]
+fn renewal_retries_original_precondition_and_commits_only_after_correlated_ownership() {
+    use crate::CredentialStatus;
+    let (mut agent, control, operation, original) = begin_renewal("replacement");
+    let generation = control.generation;
     assert!(
         original
             .headers
@@ -1142,7 +1181,8 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
             message: "private failure must not enter state".into(),
         }))
         .unwrap();
-    observe(&mut agent, generation, control, vec![grant(2)]);
+    control.ownership(&mut agent, 1, 2, None);
+    assert_eq!(agent.snapshot().authorization_expires_at, Some(10001));
     assert_eq!(agent.config.token, "newest");
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
     assert_eq!(
@@ -1159,25 +1199,12 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         CredentialStatus::Uncertain
     );
     assert!(!format!("{:?}", agent.snapshot()).contains("private failure"));
-    let (retry_operation, retried) = retry(&mut agent);
+    let (retry_operation, retried) = retry_patch(&mut agent);
     assert_eq!(
         retried, original,
         "transport ambiguity retains the original credential and precondition"
     );
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: retry_operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 412,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-4\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
+    patch_response(&mut agent, retry_operation, 412, &["\"auth-4\""], vec![]);
     assert_eq!(
         agent
             .snapshot()
@@ -1189,26 +1216,13 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         "old uncertainty is not attributed to unissued newest desire"
     );
     let before = agent.snapshot().clone();
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-2\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
+    patch_response(&mut agent, operation, 204, &["\"auth-2\""], vec![]);
     assert_eq!(
         agent.snapshot(),
         &before,
         "a superseded HTTP completion is fenced"
     );
-    let (fresh_operation, fresh) = retry(&mut agent);
+    let (fresh_operation, fresh) = retry_patch(&mut agent);
     assert!(
         fresh
             .headers
@@ -1221,29 +1235,18 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
             .iter()
             .any(|header| header.name == "Authorization" && header.value == "Bearer newest")
     );
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: fresh_operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-5\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
+    patch_response(&mut agent, fresh_operation, 204, &["\"auth-5\""], vec![]);
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
     agent
         .command(AgentCommand::RenewAuthorization("newer".into()))
         .unwrap();
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "HTTP acceptance still waits for its ordered grant"
-    );
-    observe(&mut agent, generation, control, vec![grant(5)]);
+    let state::datagram::Request::Ownership(query) = control.next(&mut agent) else {
+        panic!("HTTP acceptance must wait for its ownership grant")
+    };
+    assert_ne!(query.request, 1);
+    control.ownership(&mut agent, 1, 5, None);
+    assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
+    control.ownership(&mut agent, query.request, 5, None);
     assert_eq!(agent.config.token, "newer");
     assert_eq!(agent.snapshot().credential_revision, 4);
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(3));
@@ -1267,17 +1270,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
             .iter()
             .any(|header| header.name == "If-Match" && header.value == "\"auth-5\"")
     );
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: denied,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 403,
-                headers: vec![],
-                body: vec![],
-            },
-        }))
-        .unwrap();
+    patch_response(&mut agent, denied, 403, &[], vec![]);
     assert_eq!(
         agent
             .snapshot()
@@ -1292,10 +1285,8 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         CredentialStatus::Rejected
     );
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(3));
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "denied unchanged desire is not a retry loop"
-    );
+    control.authorize(&mut agent, 5);
+    crate::tests::assert_only_data_timers(&mut agent);
 
     agent.config.retry.maximum_attempts = 2;
     agent
@@ -1307,18 +1298,9 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         "explicit settled retry has a fresh revision"
     );
     let (uncertain, _) = patch(&mut agent);
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: uncertain,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![],
-                body: vec![],
-            },
-        }))
-        .unwrap();
-    let (uncertain_retry, _) = retry(&mut agent);
+    crate::tests::assert_only_data_timers(&mut agent);
+    patch_response(&mut agent, uncertain, 204, &[], vec![]);
+    let (uncertain_retry, _) = retry_patch(&mut agent);
     agent
         .handle(HostEvent::Http(HttpEvent::Failed {
             operation: uncertain_retry,
@@ -1401,21 +1383,8 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: recovery,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-6\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
-    observe(&mut agent, generation, control, vec![grant(6)]);
+    patch_response(&mut agent, recovery, 204, &["\"auth-6\""], vec![]);
+    control.ownership(&mut agent, query.request, 6, None);
     assert_eq!(agent.snapshot(), &before);
     assert!(agent.next_effect_after_turn().is_none());
 }
@@ -1437,94 +1406,32 @@ fn renewal_response_fences_preserve_issued_and_coalesce_unsent_credentials() {
         (429, vec![], vec![]),
         (500, vec![], vec![]),
     ] {
-        let (mut agent, generation, control) = connected(crate::TopicRegistrations::default());
-        agent
-            .command(AgentCommand::RenewAuthorization(
-                "credential-not-in-state".into(),
-            ))
-            .unwrap();
-        let Some(Effect::Http(HttpEffect::Request {
-            operation,
-            request: original,
-            ..
-        })) = agent.next_effect_after_turn()
-        else {
-            panic!("initial PATCH");
-        };
+        let (mut agent, control, operation, original) = begin_renewal("credential-not-in-state");
         agent
             .command(AgentCommand::RenewAuthorization(
                 "latest-not-in-state".into(),
             ))
             .unwrap();
-        agent
-            .handle(HostEvent::Http(HttpEvent::Response {
-                operation,
-                response: HttpResponse {
-                    effective_uri: None,
-                    status,
-                    headers: etags
-                        .into_iter()
-                        .map(|value| HttpHeader {
-                            name: "ETag".into(),
-                            value: value.into(),
-                        })
-                        .collect(),
-                    body,
-                },
-            }))
-            .unwrap();
-        observe(&mut agent, generation, control, vec![grant(2)]);
+        patch_response(&mut agent, operation, status, &etags, body);
+        control.ownership(&mut agent, 1, 2, None);
         assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
         let outcome = agent.snapshot().credential_outcome.as_ref().unwrap();
         assert_eq!(outcome.revision, 1);
         assert_eq!(outcome.status, CredentialStatus::Uncertain);
         assert!(!format!("{:?}", agent.snapshot()).contains("not-in-state"));
-        let Some(Effect::Timer(TimerEffect::Schedule { timer, after })) =
-            agent.next_effect_after_turn()
-        else {
-            panic!("bounded retry");
-        };
-        assert!(!after.is_zero());
-        agent
-            .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-            .unwrap();
-        let Some(Effect::Http(HttpEffect::Request { request, .. })) =
-            agent.next_effect_after_turn()
-        else {
-            panic!("retry PATCH");
-        };
+        let (_, request) = retry_patch(&mut agent);
         assert_eq!(
             request, original,
             "status {status} cannot resolve the original request's uncertainty"
         );
     }
 
-    let (mut agent, generation, control) = connected(crate::TopicRegistrations::default());
-    agent
-        .command(AgentCommand::RenewAuthorization("first".into()))
-        .unwrap();
-    let Some(Effect::Http(HttpEffect::Request { operation, .. })) = agent.next_effect_after_turn()
-    else {
-        panic!("first PATCH");
-    };
+    let (mut agent, control, operation, _) = begin_renewal("first");
     agent
         .command(AgentCommand::RenewAuthorization("second".into()))
         .unwrap();
-    observe(&mut agent, generation, control, vec![grant(5)]);
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 412,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-4\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
+    control.ownership(&mut agent, 1, 5, None);
+    patch_response(&mut agent, operation, 412, &["\"auth-4\""], vec![]);
     agent
         .command(AgentCommand::RenewAuthorization("third".into()))
         .unwrap();
@@ -1533,19 +1440,7 @@ fn renewal_response_fences_preserve_issued_and_coalesce_unsent_credentials() {
         .command(AgentCommand::RenewAuthorization("third".into()))
         .unwrap();
     assert_eq!(agent.snapshot(), &before);
-    let Some(Effect::Timer(TimerEffect::Schedule { timer, after })) =
-        agent.next_effect_after_turn()
-    else {
-        panic!("fenced retry");
-    };
-    assert!(!after.is_zero());
-    agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-        .unwrap();
-    let Some(Effect::Http(HttpEffect::Request { request, .. })) = agent.next_effect_after_turn()
-    else {
-        panic!("coalesced PATCH");
-    };
+    let (_, request) = retry_patch(&mut agent);
     assert!(
         request
             .headers
@@ -1556,7 +1451,8 @@ fn renewal_response_fences_preserve_issued_and_coalesce_unsent_credentials() {
         request
             .headers
             .iter()
-            .any(|header| header.name == "If-Match" && header.value == "\"auth-5\"")
+            .any(|header| header.name == "If-Match" && header.value == "\"auth-4\""),
+        "unmatched ownership does not change the server precondition"
     );
     assert_eq!(agent.snapshot().credential_revision, 3);
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));

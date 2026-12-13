@@ -492,7 +492,7 @@ fn assert_data_read(
     );
 }
 
-fn next_data_wake(agent: &mut Agent) -> (TimerId, Duration) {
+pub(crate) fn next_data_wake(agent: &mut Agent) -> (TimerId, Duration) {
     let mut wake = None;
     while let Some(effect) = agent.next_effect_after_turn() {
         match effect {
@@ -517,7 +517,7 @@ fn data_timer(effect: &Effect) -> bool {
     }
 }
 
-fn next_without_data_timer(agent: &mut Agent) -> Effect {
+pub(crate) fn next_without_data_timer(agent: &mut Agent) -> Effect {
     loop {
         let effect = next_effect(agent);
         if !data_timer(&effect) {
@@ -526,7 +526,7 @@ fn next_without_data_timer(agent: &mut Agent) -> Effect {
     }
 }
 
-fn assert_only_data_timers(agent: &mut Agent) {
+pub(crate) fn assert_only_data_timers(agent: &mut Agent) {
     while let Some(effect) = agent.next_effect_after_turn() {
         assert!(
             data_timer(&effect),
