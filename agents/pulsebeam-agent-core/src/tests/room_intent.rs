@@ -338,7 +338,7 @@ fn leave_fences_old_admission_and_latest_join_coalesces_while_closing() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     let Effect::Http(HttpEffect::Request { request, .. }) = next_effect(&mut agent) else {
@@ -608,7 +608,7 @@ fn unresolved_admissions_are_bounded_without_forgetting_late_cleanup() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: oldest.unwrap(),
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     let Effect::Http(HttpEffect::Request { request, .. }) = next_effect(&mut agent) else {
@@ -761,7 +761,7 @@ fn mismatched_admission_room_is_cleaned_up_without_applying_answer() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     let effects: Vec<_> = core::iter::from_fn(|| agent.next_effect()).collect();

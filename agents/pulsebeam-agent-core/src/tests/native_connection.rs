@@ -84,58 +84,11 @@ pub(crate) fn receive_control_packet(
         .unwrap();
 }
 
-pub(crate) fn confirmed(
-    key: state::resource_key::Key,
-    revision: u64,
-    value: state::confirmed_state::Value,
-) -> state::ServerStateRecord {
-    state::ServerStateRecord {
-        key: Some(state::ResourceKey { key: Some(key) }),
-        confirmed: Some(state::ConfirmedState {
-            evaluated_revision: revision,
-            rejection: None,
-            value: Some(value),
-        }),
-    }
-}
-
-pub(crate) fn grant(revision: u64) -> state::ServerStateRecord {
-    session(revision, None)
-}
-
-pub(super) fn session(
-    revision: u64,
-    closed: Option<state::CloseReason>,
-) -> state::ServerStateRecord {
-    confirmed(
-        state::resource_key::Key::Session(true),
-        0,
-        state::confirmed_state::Value::Session(state::SessionState {
-            authorization: Some(state::Authorization {
-                expires_at_unix_seconds: 10_000 + i64::try_from(revision).unwrap(),
-                revision,
-            }),
-            closed: closed.map(|reason| reason as i32),
-            diagnostic: String::new(),
-            successor_receipt: closed.is_none().then(|| state::SuccessorReceipt {
-                proof: vec![17, 29],
-                expires_at_unix_seconds: 10_000 + revision,
-            }),
-        }),
-    )
-}
-
 pub(crate) const OFFER: &str =
     "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n";
 
 pub(crate) fn joining(topics: crate::TopicRegistrations) -> (Agent, Generation, ChannelId) {
-    joining_with_response(topics, create_response("p1", "unused", PARTICIPANT_URI))
-}
-
-pub(super) fn joining_with_response(
-    topics: crate::TopicRegistrations,
-    response: HttpResponse,
-) -> (Agent, Generation, ChannelId) {
+    let response = control::response();
     let mut agent = Agent::new(AgentConfig {
         endpoint: "https://sfu.test/".into(),
         token: "private-token".into(),

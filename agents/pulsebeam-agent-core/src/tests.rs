@@ -548,7 +548,7 @@ fn next_data_record(agent: &mut Agent) -> (OperationId, ChannelId, Vec<u8>) {
     }
 }
 
-pub(crate) fn create_response(participant: &str, _etag: &str, uri: &str) -> HttpResponse {
+pub(crate) fn create_response(participant: &str, uri: &str) -> HttpResponse {
     HttpResponse {
         effective_uri: None,
         status: 201,
@@ -562,6 +562,7 @@ pub(crate) fn create_response(participant: &str, _etag: &str, uri: &str) -> Http
             "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
             "profile": "pulsebeam.media.v1",
             "rtp_capabilities": {},
+            "resources": control::bootstrap(),
             "data_delivery": ["LATEST", "LOSSY", "ORDERED"],
             "answer": "answer",
         }))
@@ -713,7 +714,7 @@ fn activate_connection(
             generation,
             answer: "answer".to_string(),
             capabilities: BootstrapCapabilities {
-                web_resources: Some(control::bootstrap()),
+                web_resources: control::bootstrap(),
                 rtp: Default::default(),
                 data_delivery: vec![
                     pulsebeam_proto::state::DataDelivery::Latest,
@@ -1485,7 +1486,7 @@ fn malformed_offer_resources_are_rejected_without_consuming_the_attempt() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     assert!(matches!(
@@ -1571,7 +1572,7 @@ fn unavailable_bootstrap_rtp_does_not_retry_or_reject_the_transport() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p1", "etag-1", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     assert!(matches!(
@@ -1596,13 +1597,15 @@ fn unavailable_bootstrap_rtp_does_not_retry_or_reject_the_transport() {
     }
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
     assert!(agent.snapshot().terminal_failure.is_none());
-    while let Some(effect) = agent.next_effect_after_turn() {
-        assert!(!matches!(
-            effect,
-            Effect::Rtc(RtcEffect::CreateOffer { .. })
-                | Effect::Timer(TimerEffect::Schedule { .. })
-        ));
+    assert!(
+        matches!(next_without_data_timer(&mut agent), Effect::Rtc(RtcEffect::RetireMedia { generation: retired, mids, .. }) if retired == generation && mids == ["lv0"])
+    );
+    control::Control {
+        generation,
+        channel: cid,
     }
+    .authorize(&mut agent, 1);
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
@@ -1613,7 +1616,7 @@ fn rejected_bootstrap_is_terminal_and_late_completion_cannot_activate() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p1", "etag-1", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     assert!(matches!(
@@ -1850,7 +1853,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: original,
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     assert_eq!(
@@ -1865,7 +1868,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         agent
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
-                response: create_response("p1", "unused", PARTICIPANT_URI),
+                response: create_response("p1", PARTICIPANT_URI),
             }))
             .unwrap();
         assert_eq!(agent.snapshot(), &accepted);
@@ -2344,7 +2347,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt(
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: original,
-            response: create_response("p1", "unused", abandoned),
+            response: create_response("p1", abandoned),
         }))
         .unwrap();
     assert!(
@@ -2688,7 +2691,7 @@ fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: retry_operation,
-            response: create_response("p1", "unused", PARTICIPANT_URI),
+            response: create_response("p1", PARTICIPANT_URI),
         }))
         .unwrap();
     assert!(
@@ -2978,10 +2981,9 @@ fn admission_denial_is_latched_across_incidental_updates() {
 }
 
 #[test]
-fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
-    use native_connection::{confirmed, grant};
-    use pulsebeam_proto::state::{self, codec};
-    let (mut agent, generation, signal) = native_connection::joining(Default::default());
+fn ownership_requires_a_request_from_an_activated_session() {
+    let (mut agent, control) = control::joining(Default::default());
+    let (generation, signal) = (control.generation, control.channel);
     agent
         .handle(HostEvent::Rtc(RtcEvent::Connected { generation }))
         .unwrap();
@@ -2991,49 +2993,7 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
             channel: signal,
         }))
         .unwrap();
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel: signal,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                initial_complete: true,
-                records: vec![
-                    grant(1),
-                    confirmed(
-                        state::resource_key::Key::Participant(state::Participant {
-                            participant_id: "publisher".into(),
-                            room_id: "room".into(),
-                        }),
-                        0,
-                        state::confirmed_state::Value::Participant(state::Participant {
-                            participant_id: "publisher".into(),
-
-                            room_id: "room".into(),
-                        }),
-                    ),
-                    confirmed(
-                        state::resource_key::Key::Publication("video-track".into()),
-                        0,
-                        state::confirmed_state::Value::Track(state::Track {
-                            publication_id: "video-track".into(),
-                            participant_id: "publisher".into(),
-                            room_id: "room".into(),
-                            track_id: "camera".into(),
-                            kind: Some(state::track::Kind::Video(state::VideoTrack {
-                                av1_whole_source: false,
-                                guarantees_video_dd: false,
-                                format: Some(state::CodecFormat::from(
-                                    state::codec_format::Codec::Vp8(state::Vp8Parameters {}),
-                                )),
-                            })),
-                        }),
-                    ),
-                ],
-            })
-            .unwrap(),
-        }))
-        .unwrap();
+    control.ownership(&mut agent, 1, 99, None);
     assert_eq!(agent.snapshot().connection, ConnectionState::ApplyingAnswer);
     assert!(agent.snapshot().participant_id.is_none());
     assert!(agent.snapshot().authorization_expires_at.is_none());
@@ -3046,16 +3006,9 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
         }))
         .unwrap();
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
+    assert!(agent.snapshot().authorization_expires_at.is_none());
+    control.authorize(&mut agent, 1);
     assert_eq!(agent.snapshot().authorization_expires_at, Some(10_001));
-    assert_eq!(agent.snapshot().participants["publisher"].id, "publisher");
-    assert_eq!(
-        agent.snapshot().publications["video-track"].track_id,
-        "camera"
-    );
-    assert_eq!(
-        agent.snapshot().remote_tracks["video-track"].participant_id,
-        "publisher"
-    );
     let activated = agent.snapshot().clone();
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Opened {
@@ -3064,7 +3017,7 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
         }))
         .unwrap();
     assert_eq!(agent.snapshot(), &activated);
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
@@ -3766,7 +3719,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: create_response("p2", "unused", ORPHAN_URI),
+            response: create_response("p2", ORPHAN_URI),
         }))
         .unwrap();
     let Effect::Http(HttpEffect::Request { request, .. }) = next_effect(&mut agent) else {

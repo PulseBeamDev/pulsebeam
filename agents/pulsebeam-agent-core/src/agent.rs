@@ -22,7 +22,6 @@ use crate::{
 const CONTENT_TYPE: &str = "Content-Type";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const SIGNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_EARLY_SIGNALING_MESSAGES: usize = 64;
 const DATA_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
 
 /// Receipt issued before an owned SDK send enters its host mailbox.
@@ -309,11 +308,7 @@ impl LegacySession {
             bootstrap_anchor: None,
             payloads: BTreeMap::new(),
             payload_resources: BTreeMap::new(),
-            next_stream: if capabilities.web_resources.is_some() {
-                u32::from(SCTP_RESOURCE_CHANNEL).saturating_add(1)
-            } else {
-                1
-            },
+            next_stream: u32::from(SCTP_RESOURCE_CHANNEL).saturating_add(1),
             reusable_streams: BTreeSet::new(),
             media_leases: BTreeMap::new(),
             media_retirement: None,
@@ -368,7 +363,7 @@ struct NativeResponse {
     room_id: Option<String>,
     participant_id: String,
     answer: String,
-    resources: Option<pulsebeam_proto::native_lite::WebResourceBootstrap>,
+    resources: pulsebeam_proto::native_lite::WebResourceBootstrap,
 }
 
 struct Attempt {
@@ -383,7 +378,6 @@ struct Attempt {
     candidate: Option<Candidate>,
     transport_connected: bool,
     signaling_open: bool,
-    early_signaling: VecDeque<Vec<u8>>,
     topic_registrations: crate::TopicRegistrations,
     open_channels: BTreeSet<ChannelId>,
     media_preparation:
@@ -1842,7 +1836,6 @@ impl Agent {
             candidate: None,
             transport_connected: false,
             signaling_open: false,
-            early_signaling: VecDeque::new(),
             topic_registrations,
             open_channels: BTreeSet::new(),
             media_preparation: None,
@@ -2956,20 +2949,7 @@ impl Agent {
                 if !binary {
                     return Ok(());
                 }
-                if let Some(attempt) = self.attempt.as_mut()
-                    && attempt.generation == generation
-                    && attempt
-                        .resources
-                        .as_ref()
-                        .is_some_and(|resources| resources.signaling_channel == channel)
-                {
-                    if attempt.early_signaling.len() == MAX_EARLY_SIGNALING_MESSAGES {
-                        self.fail_attempt(Failure::transient("early signaling buffer exhausted"));
-                        return Ok(());
-                    }
-                    attempt.early_signaling.push_back(payload);
-                    return Ok(());
-                }
+                // Only an activated session can have issued a resource request.
                 let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
                     return Ok(());
                 };
@@ -3092,45 +3072,26 @@ impl Agent {
         let Some(capabilities) = candidate.web else {
             return Err(AgentError::InvalidOffer("missing WebRTC capabilities"));
         };
-        if let Some(bootstrap) = &capabilities.web_resources {
-            use pulsebeam_proto::native_lite::Direction;
-            for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
-                bootstrap.select_byte_record(direction).map_err(|_| {
-                    crate::SignalingError::Invalid("missing Web byte-record profile")
-                })?;
-            }
-            state.enable_web(attempt.generation.get(), bootstrap.clone(), self.data_now)?;
-            state.refresh_web_session(self.data_now);
-        }
+        state.enable_web(
+            attempt.generation.get(),
+            capabilities.web_resources.clone(),
+            self.data_now,
+        )?;
+        state.refresh_web_session(self.data_now);
         let reliable_data_enabled = capabilities
             .data_delivery
             .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
         let control_channel = resources.signaling_channel;
-        let web_resource_channel = capabilities
-            .web_resources
-            .is_some()
-            .then_some(control_channel);
         let mut session = LegacySession::new(candidate.scope, state, control_channel, capabilities);
-        session.web_resource_channel = web_resource_channel;
+        session.web_resource_channel = Some(control_channel);
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
         session.bootstrap_anchor = attempt.bootstrap_anchor;
         session.reliable_data_enabled = reliable_data_enabled;
         session.data_preparations = attempt.data_preparations;
         session.media_preparation = attempt.media_preparation;
-        let web_catalog = session.web_resource_channel.is_some();
         self.activate_session(Session::Legacy(Box::new(session)), attempt.join_revision);
-        if web_catalog {
-            self.disclose_web_catalog(candidate.catalog_disclosure);
-        }
-        for payload in attempt.early_signaling {
-            self.handle_data_channel(DataChannelEvent::Message {
-                generation: attempt.generation,
-                channel: control_channel,
-                binary: true,
-                payload,
-            })?;
-        }
+        self.disclose_web_catalog(candidate.catalog_disclosure);
         self.refresh_resources()?;
         self.request_reconciliation();
         Ok(())
@@ -4213,10 +4174,14 @@ fn parse_web_answer(
     pulsebeam_proto::state::validation::validate_capabilities(&body.rtp_capabilities)
         .map_err(|_| "create response contains invalid RTP capabilities".to_string())?;
     let data_delivery = supported_data_delivery(&body.data_delivery)?;
-    if let Some(resources) = &body.resources {
-        resources
-            .applied_profiles()
-            .map_err(|_| "create response contains invalid resource profiles".to_string())?;
+    use pulsebeam_proto::native_lite::Direction;
+    body.resources
+        .applied_profiles()
+        .map_err(|_| "create response contains invalid resource profiles".to_string())?;
+    for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
+        body.resources
+            .select_byte_record(direction)
+            .map_err(|_| "missing Web byte-record profile".to_string())?;
     }
     validate_answer(&body.answer)?;
     if let Some(room) = body.room_id.as_deref() {
@@ -4225,9 +4190,6 @@ fn parse_web_answer(
     }
     crate::validate_participant_id(&body.participant_id)
         .map_err(|_| "create response contains invalid participant ID".to_string())?;
-    if !cfg!(test) && body.resources.is_none() {
-        return Err("native resource bootstrap does not match the local channel".into());
-    }
     Ok((
         SessionIdentity {
             connection_id,
@@ -4537,6 +4499,7 @@ mod response_tests {
                 "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
                 "profile": "pulsebeam.media.v1",
                 "rtp_capabilities": capabilities,
+                "resources": crate::tests::control::bootstrap(),
                 "data_delivery": ["LATEST", "LOSSY", "ORDERED"],
                 "answer": answer,
             })),
@@ -4571,6 +4534,7 @@ mod response_tests {
             "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
             "profile": "pulsebeam.media.v1",
             "rtp_capabilities": {},
+            "resources": crate::tests::control::bootstrap(),
             "data_delivery": ["LATEST", "LOSSY", "ORDERED"],
             "answer": "v=0\r\n",
             "future": {"ignored": true},
@@ -4621,6 +4585,7 @@ mod response_tests {
             "connection_id",
             "profile",
             "rtp_capabilities",
+            "resources",
             "data_delivery",
             "answer",
         ] {
@@ -4629,6 +4594,14 @@ mod response_tests {
             assert!(parse(&response(missing.into())).is_err());
         }
 
+        for omitted in 0..2 {
+            let mut incomplete = complete.clone();
+            incomplete["resources"]["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .remove(omitted);
+            assert!(parse(&response(incomplete)).is_err());
+        }
         for (field, value) in [
             ("profile", serde_json::json!(true)),
             ("participant_id", serde_json::json!("not / a name")),

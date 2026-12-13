@@ -21,7 +21,7 @@ pub enum Effect {
 pub struct BootstrapCapabilities {
     pub rtp: pulsebeam_proto::state::RtpCapabilities,
     pub data_delivery: Vec<pulsebeam_proto::state::DataDelivery>,
-    pub web_resources: Option<pulsebeam_proto::native_lite::WebResourceBootstrap>,
+    pub web_resources: pulsebeam_proto::native_lite::WebResourceBootstrap,
 }
 
 impl BootstrapCapabilities {

@@ -21,13 +21,9 @@ pub(crate) fn connected() -> (Agent, Control) {
 }
 
 pub(super) fn response() -> HttpResponse {
-    let mut response = create_response("p1", "unused", PARTICIPANT_URI);
-    let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    body["resources"] = serde_json::to_value(bootstrap()).unwrap();
-    response.body = serde_json::to_vec(&body).unwrap();
-    response
+    create_response("p1", PARTICIPANT_URI)
 }
-pub(super) fn bootstrap() -> WebResourceBootstrap {
+pub(crate) fn bootstrap() -> WebResourceBootstrap {
     WebResourceBootstrap {
         generation: NonZeroU64::MIN,
         media_packet_bytes: NonZeroU16::new(1200).unwrap(),
@@ -39,7 +35,7 @@ pub(super) fn bootstrap() -> WebResourceBootstrap {
 }
 
 pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
-    let (agent, generation, channel) = native_connection::joining_with_response(topics, response());
+    let (agent, generation, channel) = native_connection::joining(topics);
     (
         agent,
         Control {
