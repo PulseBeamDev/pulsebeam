@@ -5,9 +5,7 @@
 
 use crate::SimulationWorld;
 use pulsebeam_webrtc_sys::{
-    CodecSpecificParameters, EncodedImage, EncodedImageCallbackError, EncodedImageCallbackProvider,
-    EncodedImageCallbackResult, EncodedImageCallbackSink, EncodedImageFrameType,
-    OwnedCodecSpecificInfo, OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl,
+    EncodedPicture, OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl,
     RawVideoFrame, SdpVideoFormat, SessionRuntime, VideoCodecFormat,
     VideoCodecSpecificConfiguration, VideoCodecType, VideoEncoderFactoryHandle,
     VideoEncoderSettingsValue, VideoFrame, VideoScalabilityMode,
@@ -42,45 +40,15 @@ const LEGACY_ENCODING: NativeH264FixtureEncoding = NativeH264FixtureEncoding {
     bitrate_kbps: 500,
 };
 
-struct Capture<T> {
-    output: Arc<Mutex<Vec<T>>>,
-    map: fn(EncodedImage, Option<OwnedCodecSpecificInfo>) -> T,
-}
-
-impl<T: Send + 'static> EncodedImageCallbackProvider for Capture<T> {
-    fn encoded(
-        &self,
-        image: EncodedImage,
-        info: Option<OwnedCodecSpecificInfo>,
-    ) -> EncodedImageCallbackResult {
-        self.output.lock().unwrap().push((self.map)(image, info));
-        EncodedImageCallbackResult {
-            error: EncodedImageCallbackError::Ok,
-            frame_id: 0,
-            drop_next_frame: false,
-        }
-    }
-    fn frame_dropped(&self, _: u32, _: i32, _: bool) {}
-}
-
-fn capture_h264(image: EncodedImage, info: Option<OwnedCodecSpecificInfo>) -> NativeH264AccessUnit {
-    let metadata = image.metadata();
-    let temporal = info.and_then(|info| match info.fields().codec_specific {
-        Some(CodecSpecificParameters::H264 {
-            temporal_idx,
-            base_layer_sync,
-            ..
-        }) => Some((temporal_idx, base_layer_sync)),
-        _ => None,
-    });
+fn capture_h264(image: EncodedPicture<'_>) -> NativeH264AccessUnit {
     NativeH264AccessUnit {
-        data: image.to_vec(),
-        width: metadata.width,
-        height: metadata.height,
-        rtp_timestamp: metadata.rtp_timestamp,
-        keyframe: image.is_key(),
-        temporal_index: temporal.and_then(|(index, _)| (index != u8::MAX).then_some(index)),
-        base_layer_sync: temporal.is_some_and(|(_, sync)| sync),
+        data: image.data.to_vec(),
+        width: image.width,
+        height: image.height,
+        rtp_timestamp: image.rtp_timestamp,
+        keyframe: image.keyframe,
+        temporal_index: image.h264_temporal_index,
+        base_layer_sync: image.h264_base_layer_sync,
     }
 }
 
@@ -200,8 +168,8 @@ pub fn stock_av1_keyframe(world: &SimulationWorld) -> FixtureResult<Vec<u8>> {
         automatic_resize: false,
     });
     codec.set_fields(&fields)?;
-    encode_video(world, &format, &codec, 1, 1, false, |image, _| {
-        image.is_key().then(|| image.to_vec())
+    encode_video(world, &format, &codec, 1, 1, false, |image| {
+        image.keyframe.then(|| image.data.to_vec())
     })?
     .into_iter()
     .flatten()
@@ -216,23 +184,18 @@ fn encode_video<T: Send + 'static>(
     temporal_layers: u8,
     frames: u32,
     solid: bool,
-    map: fn(EncodedImage, Option<OwnedCodecSpecificInfo>) -> T,
+    map: fn(EncodedPicture<'_>) -> T,
 ) -> FixtureResult<Vec<T>> {
     let fields = codec.fields();
     let runtime = world.controlled.runtime()?;
     let environment_factory = runtime.environment_factory()?;
     let environment = runtime.create_environment(&environment_factory)?;
     let factory = VideoEncoderFactoryHandle::builtin()?;
-    let mut encoder = factory.create_encoder(&environment, format)?;
     let output = Arc::new(Mutex::new(Vec::new()));
-    let callback = EncodedImageCallbackSink::new(Capture {
-        output: output.clone(),
-        map,
-    });
-    check(
-        encoder.register_callback(Some(&callback)),
-        "register callback",
-    )?;
+    let capture = output.clone();
+    let mut encoder = factory.create_encoder(&environment, format, move |image| {
+        capture.lock().unwrap().push(map(image));
+    })?;
     check(
         encoder.initialize(
             codec,
@@ -281,18 +244,13 @@ fn encode_video<T: Send + 'static>(
             index * 3_000,
         )?;
         let frame = RawVideoFrame::from_legacy(&legacy)?;
-        let kind = if index == 0 || solid {
-            EncodedImageFrameType::Key
-        } else {
-            EncodedImageFrameType::Delta
-        };
         check(
-            encoder.encode(&frame, Some(&[kind])),
+            encoder.encode(&frame, index == 0 || solid),
             "encode stock picture",
         )?;
         world.pump();
     }
-    check(encoder.register_callback(None), "unregister callback")?;
+    check(encoder.release(), "release encoder")?;
     let units = std::mem::take(&mut *output.lock().unwrap());
     if units.is_empty() {
         return Err(std::io::Error::other("stock encoder produced no access units").into());

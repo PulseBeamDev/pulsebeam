@@ -145,142 +145,63 @@ impl DecodedImageCallbackSink {
         );
     }
 }
-/// Full encoder output, including nullable codec-specific metadata. Encoded
-/// byte storage is independently owned before entering this callback.
-pub trait EncodedImageCallbackProvider: Send + Sync + 'static {
-    fn encoded(
-        &self,
-        image: crate::EncodedImage,
-        info: Option<crate::OwnedCodecSpecificInfo>,
-    ) -> crate::EncodedImageCallbackResult;
-    fn frame_dropped(&self, rtp_timestamp: u32, spatial_id: i32, is_end_of_temporal_unit: bool);
+/// The stock encoder owns the bytes only for this callback.
+pub struct EncodedPicture<'a> {
+    pub data: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub rtp_timestamp: u32,
+    pub keyframe: bool,
+    pub h264_temporal_index: Option<u8>,
+    pub h264_base_layer_sync: bool,
 }
-pub struct EncodedImageCallbackSink {
-    native: cxx::UniquePtr<ffi::NativeEncodedImageSink>,
-    failures: VideoCodecCallbackFailureObserver,
-}
-// SAFETY: shared immutable native implementation holds a Send+Sync provider.
-unsafe impl Send for EncodedImageCallbackSink {}
-unsafe impl Sync for EncodedImageCallbackSink {}
-impl Clone for EncodedImageCallbackSink {
-    fn clone(&self) -> Self {
-        Self {
-            native: ffi::encoded_sink_clone(self.native()),
-            failures: self.failures.clone(),
-        }
-    }
-}
-impl fmt::Debug for EncodedImageCallbackSink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EncodedImageCallbackSink")
-            .field("failures", &self.failures)
-            .finish_non_exhaustive()
-    }
-}
-impl EncodedImageCallbackSink {
-    pub fn new(provider: impl EncodedImageCallbackProvider) -> Self {
-        Self::from_shared(Arc::new(provider))
-    }
-    pub fn from_shared(provider: Arc<dyn EncodedImageCallbackProvider>) -> Self {
-        let failures = VideoCodecCallbackFailureObserver::default();
-        Self {
-            native: ffi::encoded_sink_new(Box::new(RustEncodedImageSink {
-                provider: Some(provider),
-                failures: failures.clone(),
-                terminal: AtomicBool::new(false),
-            })),
-            failures,
-        }
-    }
-    pub(crate) fn native(&self) -> &ffi::NativeEncodedImageSink {
-        self.native.as_ref().expect("owning encoded callback")
-    }
-    pub fn same_resource(&self, other: &Self) -> bool {
-        ffi::encoded_sink_same(self.native(), other.native())
-    }
-    pub fn failure_observer(&self) -> VideoCodecCallbackFailureObserver {
-        self.failures.clone()
-    }
-    pub fn encoded(
-        &self,
-        image: &crate::EncodedImage,
-        info: Option<&crate::OwnedCodecSpecificInfo>,
-    ) -> crate::EncodedImageCallbackResult {
-        let pointer = info.map_or(std::ptr::null(), |v| v.native() as *const _);
-        // SAFETY: metadata pointer is borrowed only for this synchronous call.
-        crate::EncodedImageCallbackResult::from_native(unsafe {
-            ffi::encoded_sink_frame(self.native(), image.native(), pointer)
-        })
-    }
-    pub fn frame_dropped(&self, rtp_timestamp: u32, spatial_id: i32, end: bool) {
-        ffi::encoded_sink_dropped(self.native(), rtp_timestamp, spatial_id, end);
-    }
-}
+
+type PictureObserver = dyn Fn(EncodedPicture<'_>) + Send + Sync;
+
 pub(crate) struct RustEncodedImageSink {
-    provider: Option<Arc<dyn EncodedImageCallbackProvider>>,
-    failures: VideoCodecCallbackFailureObserver,
+    observer: Option<Box<PictureObserver>>,
     terminal: AtomicBool,
 }
+
+impl RustEncodedImageSink {
+    pub(crate) fn new(observer: impl Fn(EncodedPicture<'_>) + Send + Sync + 'static) -> Self {
+        Self {
+            observer: Some(Box::new(observer)),
+            terminal: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Drop for RustEncodedImageSink {
     fn drop(&mut self) {
-        if catch_unwind(AssertUnwindSafe(|| drop(self.provider.take()))).is_err() {
-            self.failures.record();
-        }
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(self.observer.take())));
     }
 }
+
 pub(crate) fn encoded_sink_provider_frame(
-    provider: &RustEncodedImageSink,
-    native: cxx::UniquePtr<ffi::NativeEncodedImage>,
-    info: cxx::UniquePtr<ffi::NativeCodecSpecificInfo>,
-) -> ffi::FfiEncodedCallbackResult {
-    let failed = ffi::FfiEncodedCallbackResult {
-        invoked: true,
-        error: 1,
-        frame_id: 0,
-        drop_next_frame: false,
-    };
-    if native.is_null() || provider.terminal.load(Ordering::Acquire) {
-        return failed;
+    sink: &RustEncodedImageSink,
+    data: &[u8],
+    picture: ffi::FfiEncodedPicture,
+) -> bool {
+    if sink.terminal.load(Ordering::Acquire) {
+        return false;
     }
-    match catch_unwind(AssertUnwindSafe(|| {
-        provider
-            .provider
-            .as_deref()
-            .expect("live encoded callback")
-            .encoded(
-                crate::EncodedImage::from_native(native),
-                (!info.is_null()).then(|| crate::OwnedCodecSpecificInfo::from_native(info)),
-            )
-    })) {
-        Ok(result) => result.native(),
-        Err(()) => {
-            provider.terminal.store(true, Ordering::Release);
-            provider.failures.record();
-            failed
-        }
+    let observed = catch_unwind(AssertUnwindSafe(|| {
+        sink.observer.as_deref().expect("live encoded observer")(EncodedPicture {
+            data,
+            width: picture.width,
+            height: picture.height,
+            rtp_timestamp: picture.rtp_timestamp,
+            keyframe: picture.keyframe,
+            h264_temporal_index: (picture.h264_temporal_index != u8::MAX)
+                .then_some(picture.h264_temporal_index),
+            h264_base_layer_sync: picture.h264_base_layer_sync,
+        });
+    }));
+    if observed.is_err() {
+        sink.terminal.store(true, Ordering::Release);
     }
-}
-pub(crate) fn encoded_sink_provider_dropped(
-    provider: &RustEncodedImageSink,
-    rtp_timestamp: u32,
-    spatial_id: i32,
-    end: bool,
-) {
-    if provider.terminal.load(Ordering::Acquire) {
-        return;
-    }
-    if catch_unwind(AssertUnwindSafe(|| {
-        provider
-            .provider
-            .as_deref()
-            .expect("live encoded callback")
-            .frame_dropped(rtp_timestamp, spatial_id, end)
-    }))
-    .is_err()
-    {
-        provider.terminal.store(true, Ordering::Release);
-        provider.failures.record();
-    }
+    observed.is_ok()
 }
 pub(crate) struct RustDecodedImageSink {
     provider: Option<Arc<dyn DecodedImageCallbackProvider>>,

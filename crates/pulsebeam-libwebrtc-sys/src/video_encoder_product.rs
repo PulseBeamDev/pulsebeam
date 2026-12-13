@@ -4,7 +4,7 @@ use std::{fmt, marker::PhantomData, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoEncoderCreationError {
-    /// Actual native Create returned null, without fallback or failed sentinels.
+    /// The encoder could not be created or its callback could not be installed.
     NativeNotCreated,
 }
 impl fmt::Display for VideoEncoderCreationError {
@@ -24,7 +24,7 @@ impl std::error::Error for VideoEncoderCreationError {}
 /// ```
 pub struct OwnedVideoEncoder {
     native: cxx::UniquePtr<ffi::NativeVideoEncoderProduct>,
-    factory: VideoEncoderFactoryHandle,
+    _factory: VideoEncoderFactoryHandle,
     _caller: PhantomData<Rc<()>>,
 }
 impl fmt::Debug for OwnedVideoEncoder {
@@ -33,65 +33,31 @@ impl fmt::Debug for OwnedVideoEncoder {
     }
 }
 impl VideoEncoderFactoryHandle {
-    /// Invoke this factory's native Create with the exact format/environment.
-    /// A caller product, native null or creation failure is never replaced with
-    /// a stock encoder. Native builtins retain their own adapter behavior.
+    /// Capture encoder output without retaining a borrowed SDK image.
     pub fn create_encoder(
         &self,
         environment: &Environment,
         format: &SdpVideoFormat,
+        observe: impl Fn(crate::EncodedPicture<'_>) + Send + Sync + 'static,
     ) -> Result<OwnedVideoEncoder, VideoEncoderCreationError> {
         let native = ffi::video_encoder_create_product(
             self.native(),
             environment.native(),
             Box::new(environment.clone()),
             format.native(),
+            Box::new(crate::RustEncodedImageSink::new(observe)),
         );
         if native.is_null() {
             return Err(VideoEncoderCreationError::NativeNotCreated);
         }
         Ok(OwnedVideoEncoder {
             native,
-            factory: self.clone(),
+            _factory: self.clone(),
             _caller: PhantomData,
         })
     }
 }
 impl OwnedVideoEncoder {
-    pub(crate) fn native(&self) -> &ffi::NativeVideoEncoderProduct {
-        self.native.as_ref().expect("owning native encoder")
-    }
-    /// Invoke the actual selected SDK GetEncoderInfo, including its native
-    /// simulcast aggregation and pre-init caching. This is not a direct leaf
-    /// provider query. A caller callback failure reached by this invocation
-    /// remains an error, with lasting evidence on failure_observer().
-    pub fn info(&self) -> Result<crate::OwnedVideoEncoderInfo, crate::CodecError> {
-        let value = ffi::video_encoder_product_info(self.native());
-        if value.is_null() {
-            Err(crate::CodecError::CallbackUnavailable)
-        } else {
-            Ok(crate::OwnedVideoEncoderInfo::from_native(value))
-        }
-    }
-    /// Independent fresh native info invocation, byte-preserving name projection.
-    pub fn implementation_name_bytes(&self) -> Result<Vec<u8>, crate::CodecError> {
-        let mut valid = false;
-        let value = ffi::video_encoder_product_name(self.native(), &mut valid);
-        if valid {
-            Ok(value)
-        } else {
-            Err(crate::CodecError::CallbackUnavailable)
-        }
-    }
-    /// Exact nullable registration. The actual product retains this callback
-    /// independently of the caller handle through Release and native teardown.
-    pub fn register_callback(&mut self, callback: Option<&crate::EncodedImageCallbackSink>) -> i32 {
-        let pointer = callback.map_or(std::ptr::null(), |v| v.native() as *const _);
-        // SAFETY: borrowed for this call, retained by native before returning.
-        unsafe { ffi::video_encoder_product_register_callback(self.native.pin_mut(), pointer) }
-    }
-    /// Full native InitEncode and exact status. Deprecated three-argument
-    /// dispatch is separate and intentionally has no capability/thread options.
     pub fn initialize(
         &mut self,
         codec: &crate::OwnedVideoCodec,
@@ -101,54 +67,15 @@ impl OwnedVideoEncoder {
             self.native.pin_mut(),
             codec.native(),
             settings.native(),
-            false,
         )
     }
-    pub fn initialize_legacy(
-        &mut self,
-        codec: &crate::OwnedVideoCodec,
-        number_of_cores: i32,
-        max_payload_size: usize,
-    ) -> i32 {
-        let settings = crate::VideoEncoderSettingsValue {
-            loss_notification: false,
-            number_of_cores,
-            max_payload_size,
-            encoder_thread_limit: None,
-        };
-        ffi::video_encoder_product_initialize(
-            self.native.pin_mut(),
-            codec.native(),
-            settings.native(),
-            true,
-        )
-    }
-    /// Actual native raw input. None and Some(&[]) are distinct native pointers.
-    pub fn encode(
-        &mut self,
-        frame: &crate::RawVideoFrame,
-        frame_types: Option<&[crate::EncodedImageFrameType]>,
-    ) -> i32 {
-        let types: Vec<_> = frame_types
-            .unwrap_or_default()
-            .iter()
-            .map(|v| v.native())
-            .collect();
-        ffi::video_encoder_product_encode(
-            self.native.pin_mut(),
-            frame.native(),
-            frame_types.is_some(),
-            &types,
-        )
+    pub fn encode(&mut self, frame: &crate::RawVideoFrame, keyframe: bool) -> i32 {
+        ffi::video_encoder_product_encode(self.native.pin_mut(), frame.native(), keyframe)
     }
     pub fn set_rates(&mut self, rates: &crate::OwnedVideoRateControl) {
         ffi::video_encoder_product_rates(self.native.pin_mut(), rates.native());
     }
-    /// Forward every call to the selected product's native Release.
-    pub fn release(&mut self) -> i32 {
+    pub fn release(mut self) -> i32 {
         ffi::video_encoder_product_release(self.native.pin_mut())
-    }
-    pub fn failure_observer(&self) -> Option<crate::VideoFactoryFailureObserver> {
-        self.factory.failure_observer()
     }
 }

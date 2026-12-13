@@ -11,10 +11,9 @@ use std::{
 };
 
 use crate::{
-    CodecError, CodecSupport, EncodedImageCallback, EncodedVideoCodec, EncodedVideoFrame,
-    EncodedVideoMetadata, PeerConnectionFactory, PeerError, PeerErrorKind, SdpVideoFormat,
-    VideoCodecFormat, VideoEncoderFactoryHandle, VideoEncoderInfo, VideoEncoderSettings,
-    VideoFrameType, VideoRateControl, VideoSource, VideoTrack, ffi,
+    CodecError, CodecSupport, EncodedVideoCodec, EncodedVideoMetadata, PeerConnectionFactory,
+    PeerError, PeerErrorKind, SdpVideoFormat, VideoCodecFormat, VideoEncoderFactoryHandle,
+    VideoFrameType, VideoRateControl, VideoSource, VideoTrack, codec::VideoEncoderSettings, ffi,
 };
 
 const MAX_PENDING: usize = 16;
@@ -999,7 +998,7 @@ impl InputEncoder {
         &mut self,
         context: InputFrameContext,
         frame_types: &[VideoFrameType],
-        callback: EncodedImageCallback,
+        callback: &ffi::NativeEncodedImageCallback,
     ) -> Result<(), CodecError> {
         if self.released {
             return Err(CodecError::Released);
@@ -1048,7 +1047,11 @@ impl InputEncoder {
             return Err(pending.reject(CodecError::InvalidConfiguration));
         }
         if temporal
-            && (settings.simulcast_temporal_layers != vec![3; if simulcast { 3 } else { 1 }]
+            && (settings.simulcast_streams.len() != if simulcast { 3 } else { 1 }
+                || settings
+                    .simulcast_streams
+                    .iter()
+                    .any(|stream| stream.temporal_layers != 3)
                 || !matches!(settings.h264_temporal_layers, Some(1..=3)))
         {
             return Err(pending.reject(CodecError::InvalidConfiguration));
@@ -1062,32 +1065,23 @@ impl InputEncoder {
             {
                 return Err(pending.reject(CodecError::InvalidConfiguration));
             }
-            match settings.simulcast_streams.len() {
-                3 => {
-                    for (index, stream) in settings.simulcast_streams.iter().enumerate() {
-                        let unit = &pending.frames[index];
-                        if stream.temporal_layers != if temporal { 3 } else { 1 }
-                            || (stream.active
-                                && (unit.width, unit.height) != (stream.width, stream.height))
-                        {
-                            return Err(pending.reject(CodecError::InvalidConfiguration));
-                        }
-                        // Native VideoBitrateAllocation sums unset cells as
-                        // zero. No positive cell means no allocated funding;
-                        // preserve None vs Some(0) in the exposed snapshot.
-                        selected[index] = stream.active
-                            && self.rates.is_none_or(|rates| {
-                                rates.layer_bitrates_bps[index]
-                                    .iter()
-                                    .flatten()
-                                    .any(|&bps| bps > 0)
-                            });
-                    }
+            for (index, stream) in settings.simulcast_streams.iter().enumerate() {
+                let unit = &pending.frames[index];
+                if stream.temporal_layers != if temporal { 3 } else { 1 }
+                    || (stream.active && (unit.width, unit.height) != (stream.width, stream.height))
+                {
+                    return Err(pending.reject(CodecError::InvalidConfiguration));
                 }
-                // A single-encoder SEA fallback and a collapsed sender can
-                // expose the same zero-stream configuration. Geometry does
-                // not prove original encoding identity. Never guess a rung.
-                _ => return Err(pending.reject(CodecError::InvalidConfiguration)),
+                // Native VideoBitrateAllocation sums unset cells as
+                // zero. No positive cell means no allocated funding;
+                // preserve None vs Some(0) in the exposed snapshot.
+                selected[index] = stream.active
+                    && self.rates.is_none_or(|rates| {
+                        rates.layer_bitrates_bps[index]
+                            .iter()
+                            .flatten()
+                            .any(|&bps| bps > 0)
+                    });
             }
         } else if pending.frames.len() != 1
             || (pending.frames[0].width, pending.frames[0].height)
@@ -1167,21 +1161,7 @@ impl InputEncoder {
                     unit.data.len()
                 ),
             );
-            if let Err(error) = callback.emit_with_metadata(
-                &EncodedVideoFrame {
-                    data: unit.data,
-                    width: unit.width,
-                    height: unit.height,
-                    rtp_timestamp: context.rtp_timestamp,
-                    frame_type: if unit.key_frame {
-                        VideoFrameType::Key
-                    } else {
-                        VideoFrameType::Delta
-                    },
-                    qp: unit.qp,
-                },
-                unit.metadata,
-            ) {
+            if let Err(error) = callback.emit(&unit, context.rtp_timestamp) {
                 trace_input(
                     "emit_error",
                     format_args!(
@@ -1218,7 +1198,7 @@ impl InputEncoder {
         &mut self,
         frame: crate::RawVideoFrame,
         types: Option<Vec<crate::EncodedImageFrameType>>,
-        callback: EncodedImageCallback,
+        callback: &ffi::NativeEncodedImageCallback,
     ) -> Result<i32, CodecError> {
         let context = InputFrameContext::from_native(&frame);
         trace_input("native-encode", format_args!("context={context:?}"));
@@ -1251,49 +1231,32 @@ impl InputEncoder {
         self.released = true;
         Ok(())
     }
-    pub(crate) fn info_value(&self) -> Result<crate::OwnedVideoEncoderInfo, CodecError> {
-        let mut result = self.info().into_native();
-        let mut fields = result.fields();
-        // The external encoder owns rate control. Native bitrate-based frame
-        // dropping cannot safely discard already-encoded reference pictures.
-        // Keep native queue/congestion handling and forward SetRates upstream.
-        fields.has_trusted_rate_controller = true;
-        result.set_fields(fields);
-        Ok(result)
-    }
-    fn info(&self) -> VideoEncoderInfo {
-        VideoEncoderInfo {
-            implementation_name: "direct encoded video input".into(),
-            hardware_accelerated: false,
-            supports_native_handle: false,
-            supports_simulcast: self.simulcast,
-            fps_allocation: if self
-                .configuration
-                .as_ref()
-                .is_some_and(|settings| settings.simulcast_streams.len() == 3)
-            {
-                let fps = if self.configuration.as_ref().is_some_and(|settings| {
-                    settings
-                        .simulcast_streams
-                        .iter()
-                        .all(|stream| stream.temporal_layers == 3)
-                }) {
-                    self.temporal_fps.map_or_else(Vec::new, |fps| fps.to_vec())
-                } else {
-                    vec![255]
-                };
-                Some([fps.clone(), fps.clone(), fps, vec![], vec![]])
-            } else if self.configuration.as_ref().is_some_and(|settings| {
-                settings
-                    .scalability_mode
+    pub(crate) fn info(&self) -> ffi::FfiEncodedInputInfo {
+        let settings = self.configuration.as_ref();
+        let streams = if settings.is_some_and(|s| s.simulcast_streams.len() == 3) {
+            3
+        } else {
+            1
+        };
+        let temporal = settings.is_none_or(|s| {
+            if streams == 3 {
+                s.simulcast_streams
+                    .iter()
+                    .all(|stream| stream.temporal_layers == 3)
+            } else {
+                s.scalability_mode
                     .as_ref()
                     .map(crate::VideoScalabilityMode::as_str)
-                    != Some("L1T3")
-            }) {
-                Some([vec![255], vec![], vec![], vec![], vec![]])
+                    == Some("L1T3")
+            }
+        });
+        ffi::FfiEncodedInputInfo {
+            supports_simulcast: self.simulcast,
+            streams,
+            fractions: if temporal {
+                self.temporal_fps.map_or_else(Vec::new, |fps| fps.to_vec())
             } else {
-                self.temporal_fps
-                    .map(|fps| [fps.to_vec(), vec![], vec![], vec![], vec![]])
+                vec![255]
             },
         }
     }
@@ -1331,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_passthrough_owns_rate_control_without_claiming_native_buffers() {
+    fn direct_input_advertises_only_configured_temporal_layers() {
         for (simulcast, temporal_fps) in
             [(false, None), (true, None), (false, Some([64, 128, 255]))]
         {
@@ -1345,25 +1308,11 @@ mod tests {
                 active_feedback: Weak::new(),
                 chains: ReferenceChains::default(),
             };
-            let legacy = encoder.info();
-            let fields = encoder.info_value().unwrap().fields();
-            assert!(fields.has_trusted_rate_controller);
-            assert!(!fields.supports_native_handle);
-            assert!(fields.scaling_settings.thresholds.is_none());
-            assert_eq!(fields.supports_simulcast, legacy.supports_simulcast);
-            assert_eq!(
-                fields.implementation_name,
-                legacy.implementation_name.as_bytes()
-            );
-            if let Some(fps) = legacy.fps_allocation {
-                assert_eq!(fields.fps_allocation, fps);
-            }
+            let info = encoder.info();
+            assert_eq!(info.supports_simulcast, simulcast);
+            assert_eq!(info.streams, 1);
+            assert_eq!(info.fractions, temporal_fps.as_slice().as_flattened());
         }
-        assert!(
-            !crate::OwnedVideoEncoderInfo::default()
-                .fields()
-                .has_trusted_rate_controller
-        );
     }
 
     #[test]
@@ -1662,17 +1611,8 @@ mod tests {
         encoder.chains.intact = [true; 3];
         encoder
             .initialize(VideoEncoderSettings {
-                width: 320,
-                height: 180,
-                start_bitrate_bps: 100_000,
-                max_bitrate_bps: 200_000,
-                min_bitrate_bps: 10_000,
-                max_framerate: 30,
-                cores: 1,
-                max_payload_size: 1200,
                 scalability_mode: None,
                 h264_temporal_layers: Some(1),
-                simulcast_temporal_layers: Vec::new(),
                 simulcast_streams: Vec::new(),
             })
             .unwrap();

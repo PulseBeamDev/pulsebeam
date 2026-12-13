@@ -106,38 +106,11 @@ pub(super) mod ffi {
         absolute_capture_time: FfiAbsoluteCaptureTime,
         frame_instrumentation_data: UniquePtr<NativeFrameInstrumentationData>,
     }
-    struct FfiVideoResolutionBitrateLimits {
-        frame_size_pixels: i32,
-        min_start_bitrate_bps: i32,
-        min_bitrate_bps: i32,
-        max_bitrate_bps: i32,
-    }
-    struct FfiVideoEncoderFpsAllocation {
-        fractions: Vec<u8>,
-    }
-    struct FfiOwnedVideoEncoderInfo {
-        has_thresholds: bool,
-        qp_low: i32,
-        qp_high: i32,
-        min_pixels_per_frame: i32,
-        requested_resolution_alignment: u32,
-        apply_alignment_to_all_simulcast_layers: bool,
-        supports_native_handle: bool,
-        implementation_name: Vec<u8>,
-        has_trusted_rate_controller: bool,
-        is_hardware_accelerated: bool,
-        enable_cpu_overuse_detection: bool,
-        fps_allocation: Vec<FfiVideoEncoderFpsAllocation>,
-        resolution_bitrate_limits: Vec<FfiVideoResolutionBitrateLimits>,
+    #[derive(Default)]
+    struct FfiEncodedInputInfo {
         supports_simulcast: bool,
-        preferred_pixel_formats: Vec<i32>,
-        has_is_qp_trusted: bool,
-        is_qp_trusted: bool,
-        has_min_qp: bool,
-        min_qp: i32,
-        has_mapped_resolution: bool,
-        mapped_width: i32,
-        mapped_height: i32,
+        streams: u8,
+        fractions: Vec<u8>,
     }
     struct FfiOwnedVideoDecoderSettings {
         has_buffer_pool_size: bool,
@@ -250,11 +223,6 @@ pub(super) mod ffi {
     struct FfiRtpResolutionPair {
         first: i32,
         second: i32,
-    }
-    #[derive(Default)]
-    struct FfiCodecResolution {
-        width: i32,
-        height: i32,
     }
     #[derive(Default)]
     struct FfiRtcEventPayload {
@@ -556,77 +524,13 @@ pub(super) mod ffi {
         direction: u8,
     }
 
-    #[derive(Default)]
-    struct FfiCodecDependencyTemplate {
-        spatial_id: i32,
-        temporal_id: i32,
-        indications: Vec<i32>,
-        frame_diffs: Vec<i32>,
-        chain_diffs: Vec<i32>,
-    }
-    #[derive(Default)]
-    struct FfiCodecDependencyStructure {
-        structure_id: i32,
-        decode_targets: i32,
-        chains: i32,
-        protected_by_chain: Vec<i32>,
-        resolutions: Vec<FfiCodecResolution>,
-        templates: Vec<FfiCodecDependencyTemplate>,
-    }
-    struct FfiCodecBufferUsage {
-        id: i32,
-        referenced: bool,
-        updated: bool,
-    }
-    struct FfiCodecSpecificFields {
-        codec_type: i32,
-        end_of_picture: bool,
-        vp8_non_reference: bool,
-        vp8_temporal_idx: u8,
-        vp8_layer_sync: bool,
-        vp8_key_idx: i8,
-        vp8_explicit_dependencies: bool,
-        vp8_referenced: [usize; 3],
-        vp8_referenced_count: usize,
-        vp8_updated: [usize; 3],
-        vp8_updated_count: usize,
-        vp9_first_frame: bool,
-        vp9_inter_pic: bool,
-        vp9_flexible: bool,
-        vp9_ss_available: bool,
-        vp9_non_ref_inter_layer: bool,
-        vp9_temporal_idx: u8,
-        vp9_temporal_up_switch: bool,
-        vp9_inter_layer: bool,
-        vp9_gof_idx: u8,
-        vp9_spatial_layers: usize,
-        vp9_first_active: usize,
-        vp9_has_resolution: bool,
-        vp9_width: [u16; 8],
-        vp9_height: [u16; 8],
-        vp9_gof: FfiVp9GofInfo,
-        vp9_ref_count: u8,
-        vp9_p_diff: [u8; 3],
-        h264_packetization: i32,
-        h264_temporal_idx: u8,
-        h264_base_sync: bool,
-        h264_idr: bool,
-        has_generic: bool,
-        generic: FfiCodecDependencyTemplate,
-        buffers: Vec<FfiCodecBufferUsage>,
-        part_of_chain: Vec<bool>,
-        active_targets: u32,
-        has_structure: bool,
-        structure: FfiCodecDependencyStructure,
-        has_scalability: bool,
-        scalability: u8,
-        instrumentation: UniquePtr<NativeFrameInstrumentationData>,
-    }
-    struct FfiEncodedCallbackResult {
-        invoked: bool,
-        error: i32,
-        frame_id: u32,
-        drop_next_frame: bool,
+    struct FfiEncodedPicture {
+        width: u32,
+        height: u32,
+        rtp_timestamp: u32,
+        keyframe: bool,
+        h264_temporal_index: u8,
+        h264_base_layer_sync: bool,
     }
     struct FfiOwnedEncoderSettings {
         loss_notification: bool,
@@ -974,14 +878,13 @@ pub(super) mod ffi {
         fn encoder_init_value(
             encoder: &mut RustVideoEncoder,
             codec: UniquePtr<NativeVideoCodec>,
-            settings: FfiOwnedEncoderSettings,
         ) -> i32;
         fn encoder_encode_value(
             encoder: &mut RustVideoEncoder,
             frame: UniquePtr<NativeRawVideoFrame>,
             has_types: bool,
             types: Vec<i32>,
-            callback: SharedPtr<NativeEncodedImageCallback>,
+            callback: &NativeEncodedImageCallback,
         ) -> i32;
         fn encoder_set_rates_value(
             encoder: &mut RustVideoEncoder,
@@ -989,21 +892,15 @@ pub(super) mod ffi {
         ) -> i32;
         fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoderFactory);
         fn encoder_release(encoder: &mut RustVideoEncoder) -> i32;
-        fn encoder_get_info_value(encoder: &RustVideoEncoder) -> UniquePtr<NativeVideoEncoderInfo>;
+        fn encoder_get_info_value(encoder: &RustVideoEncoder) -> FfiEncodedInputInfo;
         fn encoder_factory_report_codec_info_failure(factory: &RustVideoEncoderFactory);
 
         type RustEncodedImageSink;
         fn encoded_sink_provider_frame(
             provider: &RustEncodedImageSink,
-            image: UniquePtr<NativeEncodedImage>,
-            info: UniquePtr<NativeCodecSpecificInfo>,
-        ) -> FfiEncodedCallbackResult;
-        fn encoded_sink_provider_dropped(
-            provider: &RustEncodedImageSink,
-            timestamp: u32,
-            spatial_id: i32,
-            end: bool,
-        );
+            data: &[u8],
+            picture: FfiEncodedPicture,
+        ) -> bool;
         type RustDecodedImageSink;
         fn decoded_sink_provider_invoke(
             provider: &RustDecodedImageSink,
@@ -1357,23 +1254,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/codec.h");
         include!("pulsebeam-webrtc-sys/native/video_codec_callbacks.h");
         type NativeDecodedImageSink;
-        type NativeEncodedImageSink;
-        fn encoded_sink_new(
-            provider: Box<RustEncodedImageSink>,
-        ) -> UniquePtr<NativeEncodedImageSink>;
-        fn encoded_sink_clone(value: &NativeEncodedImageSink) -> UniquePtr<NativeEncodedImageSink>;
-        fn encoded_sink_same(a: &NativeEncodedImageSink, b: &NativeEncodedImageSink) -> bool;
-        unsafe fn encoded_sink_frame(
-            value: &NativeEncodedImageSink,
-            image: &NativeEncodedImage,
-            info: *const NativeCodecSpecificInfo,
-        ) -> FfiEncodedCallbackResult;
-        fn encoded_sink_dropped(
-            value: &NativeEncodedImageSink,
-            timestamp: u32,
-            spatial_id: i32,
-            end: bool,
-        );
         fn decoded_sink_new(
             provider: Box<RustDecodedImageSink>,
         ) -> UniquePtr<NativeDecodedImageSink>;
@@ -1502,34 +1382,22 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             retention: Box<Environment>,
             format: &NativeSdpVideoFormat,
+            sink: Box<RustEncodedImageSink>,
         ) -> UniquePtr<NativeVideoEncoderProduct>;
-        unsafe fn video_encoder_product_register_callback(
-            product: Pin<&mut NativeVideoEncoderProduct>,
-            sink: *const NativeEncodedImageSink,
-        ) -> i32;
         fn video_encoder_product_initialize(
             product: Pin<&mut NativeVideoEncoderProduct>,
             codec: &NativeVideoCodec,
             settings: FfiOwnedEncoderSettings,
-            legacy: bool,
         ) -> i32;
         fn video_encoder_product_encode(
             product: Pin<&mut NativeVideoEncoderProduct>,
             frame: &NativeRawVideoFrame,
-            has_types: bool,
-            types: &[i32],
+            keyframe: bool,
         ) -> i32;
         fn video_encoder_product_rates(
             product: Pin<&mut NativeVideoEncoderProduct>,
             rates: &NativeVideoRateControl,
         );
-        fn video_encoder_product_info(
-            product: &NativeVideoEncoderProduct,
-        ) -> UniquePtr<NativeVideoEncoderInfo>;
-        fn video_encoder_product_name(
-            product: &NativeVideoEncoderProduct,
-            valid: &mut bool,
-        ) -> Vec<u8>;
         fn video_encoder_product_release(product: Pin<&mut NativeVideoEncoderProduct>) -> i32;
         type NativeVideoDecoderProduct;
         fn video_decoder_create_product(
@@ -1695,17 +1563,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/video_metadata.h");
         include!("pulsebeam-webrtc-sys/native/video_codec_values.h");
         type NativeVideoDecoderSettings;
-        type NativeVideoEncoderInfo;
-        type NativeCodecSpecificInfo;
-        fn codec_specific_new() -> UniquePtr<NativeCodecSpecificInfo>;
-        fn codec_specific_clone(
-            value: &NativeCodecSpecificInfo,
-        ) -> UniquePtr<NativeCodecSpecificInfo>;
-        fn codec_specific_fields(value: &NativeCodecSpecificInfo) -> FfiCodecSpecificFields;
-        fn codec_specific_set_fields(
-            value: Pin<&mut NativeCodecSpecificInfo>,
-            fields: FfiCodecSpecificFields,
-        ) -> bool;
         type NativeVideoCodec;
         fn video_codec_new() -> UniquePtr<NativeVideoCodec>;
         fn video_codec_clone(value: &NativeVideoCodec) -> UniquePtr<NativeVideoCodec>;
@@ -1770,32 +1627,6 @@ pub(super) mod ffi {
             bandwidth: i64,
             kind: i8,
         ) -> UniquePtr<NativeVideoRateControl>;
-        fn video_encoder_info_new() -> UniquePtr<NativeVideoEncoderInfo>;
-        fn video_encoder_info_clone(
-            value: &NativeVideoEncoderInfo,
-        ) -> UniquePtr<NativeVideoEncoderInfo>;
-        fn video_encoder_info_assign(
-            target: Pin<&mut NativeVideoEncoderInfo>,
-            source: &NativeVideoEncoderInfo,
-        );
-        fn video_encoder_info_fields(value: &NativeVideoEncoderInfo) -> FfiOwnedVideoEncoderInfo;
-        fn video_encoder_info_set_fields(
-            target: Pin<&mut NativeVideoEncoderInfo>,
-            fields: FfiOwnedVideoEncoderInfo,
-        ) -> bool;
-        fn video_encoder_info_equal(a: &NativeVideoEncoderInfo, b: &NativeVideoEncoderInfo)
-        -> bool;
-        fn video_encoder_info_string(value: &NativeVideoEncoderInfo, valid: &mut bool) -> Vec<u8>;
-        fn video_encoder_info_limits(
-            value: &NativeVideoEncoderInfo,
-            pixels: i32,
-            valid: &mut bool,
-            found: &mut bool,
-        ) -> FfiVideoResolutionBitrateLimits;
-        fn video_resolution_bitrate_limits_equal(
-            a: FfiVideoResolutionBitrateLimits,
-            b: FfiVideoResolutionBitrateLimits,
-        ) -> bool;
         fn video_decoder_settings_new() -> UniquePtr<NativeVideoDecoderSettings>;
         fn video_decoder_settings_clone(
             source: &NativeVideoDecoderSettings,
@@ -2564,16 +2395,6 @@ pub(super) mod ffi {
         fn native_encoded_frame_key(frame: &NativeEncodedVideoFrame) -> bool;
         fn native_encoded_frame_qp(frame: &NativeEncodedVideoFrame) -> i32;
         fn native_encoded_frame_data(frame: &NativeEncodedVideoFrame) -> Vec<u8>;
-        fn encoded_callback_same(
-            a: &NativeEncodedImageCallback,
-            b: &NativeEncodedImageCallback,
-        ) -> bool;
-        fn encoded_callback_retired(callback: &NativeEncodedImageCallback) -> bool;
-        unsafe fn encoded_callback_frame(
-            callback: &NativeEncodedImageCallback,
-            image: &NativeEncodedImage,
-            info: *const NativeCodecSpecificInfo,
-        ) -> FfiEncodedCallbackResult;
         fn encoded_callback_dropped(
             callback: &NativeEncodedImageCallback,
             timestamp: u32,

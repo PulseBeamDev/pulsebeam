@@ -77,23 +77,11 @@ private:
   std::unique_ptr<State> state_;
 };
 
-class NativeEncodedImageCallback final {
-public:
-  struct State;
-  explicit NativeEncodedImageCallback(std::shared_ptr<State> state) noexcept;
-  ~NativeEncodedImageCallback();
-  const std::shared_ptr<State> &state() const noexcept;
-
-private:
-  std::shared_ptr<State> state_;
-};
+class NativeEncodedImageCallback;
 
 class NativeRawVideoFrame;
-bool encoded_callback_retired(const NativeEncodedImageCallback&) noexcept;
-bool encoded_callback_same(const NativeEncodedImageCallback&, const NativeEncodedImageCallback&) noexcept;
 
 class NativeVideoDecoderSettings;
-class NativeVideoEncoderInfo;
 class NativeSdpVideoFormat;
 class NativeVideoDecoderProduct final {
 public:
@@ -117,25 +105,18 @@ private:
 };
 class NativeVideoEncoderFactory;
 class NativeVideoDecoderFactory;
+struct RustEncodedImageSink;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const NativeSdpVideoFormat &) noexcept;
+    rust::Box<Environment>, const NativeSdpVideoFormat &, rust::Box<RustEncodedImageSink>) noexcept;
 class NativeVideoCodec;
-class NativeEncodedImageSink;
-class NativeEncodedImage;
-class NativeCodecSpecificInfo;
-struct FfiEncodedCallbackResult;
-std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct&, const NativeEncodedImageSink*) noexcept;
-FfiEncodedCallbackResult encoded_callback_frame(const NativeEncodedImageCallback&, const NativeEncodedImage&, const NativeCodecSpecificInfo*) noexcept;
 bool encoded_callback_dropped(const NativeEncodedImageCallback&, std::uint32_t, std::int32_t, bool) noexcept;
 class NativeVideoRateControl;
 class NativeRawVideoFrame;
 struct FfiOwnedEncoderSettings;
-std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct&, const NativeVideoCodec&, FfiOwnedEncoderSettings, bool) noexcept;
-std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeRawVideoFrame&, bool, rust::Slice<const std::int32_t>) noexcept;
+std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct&, const NativeVideoCodec&, FfiOwnedEncoderSettings) noexcept;
+std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeRawVideoFrame&, bool) noexcept;
 void video_encoder_product_rates(NativeVideoEncoderProduct&, const NativeVideoRateControl&) noexcept;
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_product_info(const NativeVideoEncoderProduct &) noexcept;
-rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProduct &, bool& valid) noexcept;
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct &) noexcept;
 class NativeVideoDecoderFactory;
 class NativeDecodedImageSink;

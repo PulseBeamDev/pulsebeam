@@ -13,29 +13,6 @@ impl Probe {
             .push((label, crate::provider_panic::callback_active()));
     }
 }
-struct Encoded(Probe);
-impl EncodedImageCallbackProvider for Encoded {
-    fn encoded(
-        &self,
-        _: EncodedImage,
-        _: Option<OwnedCodecSpecificInfo>,
-    ) -> EncodedImageCallbackResult {
-        self.0.record("encoded");
-        EncodedImageCallbackResult {
-            error: EncodedImageCallbackError::Ok,
-            frame_id: 0,
-            drop_next_frame: false,
-        }
-    }
-    fn frame_dropped(&self, _: u32, _: i32, _: bool) {
-        self.0.record("encoded-dropped");
-    }
-}
-impl Drop for Encoded {
-    fn drop(&mut self) {
-        self.0.record("encoded-drop");
-    }
-}
 struct Decoded(Probe);
 impl DecodedImageCallbackProvider for Decoded {
     fn decoded(&self, _: &mut RawVideoFrame) -> i32 {
@@ -49,17 +26,8 @@ impl Drop for Decoded {
     }
 }
 #[test]
-fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction() {
+fn standalone_decoder_scopes_callbacks_and_provider_destruction() {
     let probe = Probe::default();
-    let encoded = EncodedImageCallbackSink::new(Encoded(probe.clone()));
-    assert_eq!(
-        encoded.encoded(&EncodedImage::default(), None).error,
-        EncodedImageCallbackError::Ok
-    );
-    encoded.frame_dropped(0, 0, true);
-    assert_eq!(encoded.failure_observer().callback_panics(), 0);
-    drop(encoded);
-
     let decoded = DecodedImageCallbackSink::new(Decoded(probe.clone()));
     let mut pixels = WritableI420Buffer::new(2, 2).unwrap();
     pixels.set_black();
@@ -72,18 +40,7 @@ fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction(
 
     let seen = probe.0.lock().unwrap();
     let labels: Vec<_> = seen.iter().map(|(label, _)| *label).collect();
-    assert_eq!(
-        labels,
-        [
-            "encoded",
-            "encoded-dropped",
-            "encoded-drop",
-            "decoded",
-            "decoded",
-            "decoded",
-            "decoded-drop",
-        ]
-    );
+    assert_eq!(labels, ["decoded", "decoded", "decoded", "decoded-drop",]);
     assert!(seen.iter().all(|(_, active)| *active));
     assert!(!crate::provider_panic::callback_active());
 }

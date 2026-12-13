@@ -5,7 +5,6 @@
 #include "pulsebeam-webrtc-sys/native/video_codec_callbacks.h"
 #include "pulsebeam-webrtc-sys/native/raw_video_frame.h"
 #include "pulsebeam-webrtc-sys/native/video.h"
-#include <condition_variable>
 
 #include <algorithm>
 #include <atomic>
@@ -348,59 +347,13 @@ struct NativeEncodedVideoFrame::State {
   std::int32_t qp = -1;
   std::vector<std::uint8_t> data;
 };
-struct NativeEncodedImageCallback::State {
-  std::mutex mutex;
-  webrtc::EncodedImageCallback *callback = nullptr;
-  bool active = false;
-  bool engine = false;
+class NativeEncodedImageCallback final {
+ public:
+  webrtc::EncodedImageCallback *target = nullptr;
   std::size_t configured_streams = 0;
-  bool AdmitEncoded(const webrtc::EncodedImage& image, const webrtc::CodecSpecificInfo* info) const {
-    if (!engine) return true;  // Caller-owned local callback has no packetizer.
-    const auto stream = image.SimulcastIndex().value_or(0);
-    if (!configured_streams || stream < 0 || static_cast<std::size_t>(stream) >= configured_streams) return false;
-    if (image.SpatialIndex() && (*image.SpatialIndex() < 0 || *image.SpatialIndex() >= static_cast<int>(webrtc::kMaxSpatialLayers))) return false;
-    if (!info) return true;
-    if (info->codecType != codec_type) return false;
-    if (info->codecType == webrtc::kVideoCodecVP9) {
-      const auto& v = info->codecSpecific.VP9;
-      if (v.num_ref_pics > std::size(v.p_diff)) return false;
-      if (v.inter_pic_predicted && v.flexible_mode && v.num_ref_pics == 0) return false;
-      if (v.ss_data_available) {
-        if (v.num_spatial_layers == 0 || v.num_spatial_layers > std::size(v.width) ||
-            v.gof.num_frames_in_gof > std::size(v.gof.temporal_idx)) return false;
-        for (std::size_t i = 0; i < v.gof.num_frames_in_gof; ++i)
-          if (v.gof.num_ref_pics[i] > std::size(v.gof.pid_diff[i])) return false;
-      }
-      const auto spatial = v.num_spatial_layers > 1 ? image.SpatialIndex().value_or(255) : 255;
-      if (spatial >= static_cast<int>(v.num_spatial_layers) - 1 && !info->end_of_picture) return false;
-    }
-    return true;
-  }
   webrtc::VideoCodecType codec_type = webrtc::kVideoCodecGeneric;
   webrtc::H264PacketizationMode h264_packetization_mode =
       webrtc::H264PacketizationMode::NonInterleaved;
-  std::condition_variable idle;
-  std::size_t in_flight = 0;
-  void Retire() {
-    std::unique_lock lock(mutex); active = false;
-    idle.wait(lock, [&] { return in_flight == 0; });
-    callback = nullptr;
-  }
-  template <typename Operation>
-  std::optional<webrtc::EncodedImageCallback::Result> Invoke(Operation operation,
-      const webrtc::EncodedImage* image = nullptr, const webrtc::CodecSpecificInfo* info = nullptr) {
-    webrtc::EncodedImageCallback* target;
-    {
-      std::lock_guard lock(mutex);
-      if (!active || !callback || (image && !AdmitEncoded(*image, info))) return std::nullopt;
-      ++in_flight; target = callback;
-    }
-    struct Exit {
-      State& state;
-      ~Exit() { std::lock_guard lock(state.mutex); if (--state.in_flight == 0) state.idle.notify_all(); }
-    } exit{*this};
-    return operation(*target);
-  }
 };
 struct NativeAudioEncoderFactory::State {
   bool selected_builtin = false;  // Proven at creation, never inferred from SDP.
@@ -549,21 +502,17 @@ public:
   RustEncoder(rust::Box<RustVideoEncoder> encoder,
               const webrtc::SdpVideoFormat &format,
               rust::Box<RustVideoEncoderFactory> factory) noexcept
-      : factory_(std::move(factory)), encoder_(std::move(encoder)),
-        callback_(std::make_shared<NativeEncodedImageCallback>(
-            std::make_shared<NativeEncodedImageCallback::State>())),
-        failed_(!encoder_is_valid(*encoder_)) {
-    callback_->state()->engine = true;
-    if (absl::EqualsIgnoreCase(format.name, "H264")) callback_->state()->codec_type = webrtc::kVideoCodecH264;
-    else if (absl::EqualsIgnoreCase(format.name, "VP8")) callback_->state()->codec_type = webrtc::kVideoCodecVP8;
-    else if (absl::EqualsIgnoreCase(format.name, "VP9")) callback_->state()->codec_type = webrtc::kVideoCodecVP9;
-    else if (absl::EqualsIgnoreCase(format.name, "AV1")) callback_->state()->codec_type = webrtc::kVideoCodecAV1;
-    else if (absl::EqualsIgnoreCase(format.name, "H265")) callback_->state()->codec_type = webrtc::kVideoCodecH265;
+      : factory_(std::move(factory)), encoder_(std::move(encoder)) {
+    if (absl::EqualsIgnoreCase(format.name, "H264")) callback_.codec_type = webrtc::kVideoCodecH264;
+    else if (absl::EqualsIgnoreCase(format.name, "VP8")) callback_.codec_type = webrtc::kVideoCodecVP8;
+    else if (absl::EqualsIgnoreCase(format.name, "VP9")) callback_.codec_type = webrtc::kVideoCodecVP9;
+    else if (absl::EqualsIgnoreCase(format.name, "AV1")) callback_.codec_type = webrtc::kVideoCodecAV1;
+    else if (absl::EqualsIgnoreCase(format.name, "H265")) callback_.codec_type = webrtc::kVideoCodecH265;
     const auto packetization_mode =
         format.parameters.find("packetization-mode");
     if (packetization_mode != format.parameters.end() &&
         packetization_mode->second == "0") {
-      callback_->state()->h264_packetization_mode =
+      callback_.h264_packetization_mode =
           webrtc::H264PacketizationMode::SingleNalUnit;
     }
   }
@@ -571,19 +520,12 @@ public:
   int32_t InitEncode(const webrtc::VideoCodec* codec, std::int32_t cores, std::size_t payload) override {
     return InitEncode(codec, Settings(Capabilities(false), cores, payload));
   }
-  int InitEncode(const webrtc::VideoCodec *codec, const Settings &settings) override {
-    Call call(*this, true); if (!call || failed_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+  int InitEncode(const webrtc::VideoCodec *codec, const Settings &) override {
+    Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     if (!codec) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     released_ = false;
-    {
-      auto& state = *callback_->state();
-      std::lock_guard lock(state.mutex);
-      if (state.in_flight) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-      state.configured_streams = std::max<unsigned>(codec->numberOfSimulcastStreams, 1);
-    }
-    FfiOwnedEncoderSettings value{settings.capabilities.loss_notification, settings.number_of_cores,
-        settings.max_payload_size, settings.encoder_thread_limit.has_value(), settings.encoder_thread_limit.value_or(0)};
-    return encoder_init_value(*encoder_, std::make_unique<NativeVideoCodec>(*codec), value);
+    callback_.configured_streams = std::max<unsigned>(codec->numberOfSimulcastStreams, 1);
+    return encoder_init_value(*encoder_, std::make_unique<NativeVideoCodec>(*codec));
   }
 
   int32_t RegisterEncodeCompleteCallback(
@@ -593,7 +535,7 @@ public:
 
   int32_t Encode(const webrtc::VideoFrame &frame,
       const std::vector<webrtc::VideoFrameType> *frame_types) override {
-    Call call(*this); if (!call || failed_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+    Call call(*this); if (!call || !callback_.target) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     rust::Vec<std::int32_t> types;
     if (frame_types) for (auto type : *frame_types) types.push_back(static_cast<std::int32_t>(type));
     return encoder_encode_value(*encoder_, std::make_unique<NativeRawVideoFrame>(frame),
@@ -601,16 +543,32 @@ public:
   }
   void SetRates(const RateControlParameters &parameters) override {
     Call call(*this);
-    if (!call || failed_ || encoder_set_rates_value(*encoder_, std::make_unique<NativeVideoRateControl>(parameters)) != WEBRTC_VIDEO_CODEC_OK)
+    if (!call || encoder_set_rates_value(*encoder_, std::make_unique<NativeVideoRateControl>(parameters)) != WEBRTC_VIDEO_CODEC_OK)
       encoder_factory_report_feedback_failure(*factory_);
   }
 
   EncoderInfo GetEncoderInfo() const override {
     Call call(*this, true);
-    const auto info = call ? encoder_get_info_value(*encoder_) : nullptr;
-    if (info) return info->value();
-    encoder_factory_report_codec_info_failure(*factory_);
-    return EncoderInfo{};
+    if (!call) return EncoderInfo{};
+    const auto input = encoder_get_info_value(*encoder_);
+    if (input.streams == 0 || input.streams > webrtc::kMaxSpatialLayers) {
+      encoder_factory_report_codec_info_failure(*factory_);
+      return EncoderInfo{};
+    }
+    EncoderInfo info;
+    info.implementation_name = "direct encoded video input";
+    info.is_hardware_accelerated = false;
+    info.supports_native_handle = false;
+    info.supports_simulcast = input.supports_simulcast;
+    // A bitrate-driven drop here could discard an already encoded reference.
+    info.has_trusted_rate_controller = true;
+    if (!input.fractions.empty()) {
+      for (std::size_t i = 0; i < input.streams; ++i) {
+        info.fps_allocation[i].clear();
+        for (auto fraction : input.fractions) info.fps_allocation[i].push_back(fraction);
+      }
+    }
+    return info;
   }
 
 private:
@@ -618,9 +576,9 @@ private:
   mutable bool call_active_ = false;
   rust::Box<RustVideoEncoderFactory> factory_;
   rust::Box<RustVideoEncoder> encoder_;
-  std::shared_ptr<NativeEncodedImageCallback> callback_;
+  // Call serializes registration and release with the synchronous Encode borrow.
+  NativeEncodedImageCallback callback_;
   bool released_ = false;
-  const bool failed_;
 };
 
 class RustPlainEncoderFactory final : public webrtc::VideoEncoderFactory {
@@ -755,30 +713,17 @@ const NativeEncodedVideoFrame::State &
 NativeEncodedVideoFrame::state() const noexcept {
   return *state_;
 }
-NativeEncodedImageCallback::NativeEncodedImageCallback(
-    std::shared_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeEncodedImageCallback::~NativeEncodedImageCallback() = default;
-const std::shared_ptr<NativeEncodedImageCallback::State> &
-NativeEncodedImageCallback::state() const noexcept {
-  return state_;
-}
 int32_t RustEncoder::RegisterEncodeCompleteCallback(
     webrtc::EncodedImageCallback *callback) {
   Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  auto old = callback_->state(); old->Retire();
-  auto state = std::make_shared<NativeEncodedImageCallback::State>();
-  state->codec_type = old->codec_type; state->h264_packetization_mode = old->h264_packetization_mode;
-  state->engine = old->engine; state->configured_streams = old->configured_streams;
-  state->callback = callback; state->active = callback != nullptr;
-  callback_ = std::make_shared<NativeEncodedImageCallback>(std::move(state));
-  return failed_ ? WEBRTC_VIDEO_CODEC_UNINITIALIZED : WEBRTC_VIDEO_CODEC_OK;
+  callback_.target = callback;
+  return WEBRTC_VIDEO_CODEC_OK;
 }
 int32_t RustEncoder::Release() {
   Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  callback_->state()->Retire();
+  callback_.target = nullptr;
   released_ = true;
-  return failed_ ? WEBRTC_VIDEO_CODEC_OK : encoder_release(*encoder_);
+  return encoder_release(*encoder_);
 }
 namespace {
 // A lifecycle/context delegate, not an encoder implementation. Native codec
@@ -878,15 +823,41 @@ std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
   return std::make_unique<ScopedBuiltinVp8Encoder>(std::move(encoder), std::move(execution));
 }
 
-struct NativeVideoEncoderProduct::State {
+struct NativeVideoEncoderProduct::State final : webrtc::EncodedImageCallback {
   VideoCreationRetention retention;
   std::unique_ptr<NativeEnvironment> environment_owner;
   webrtc::Environment environment;
-  std::unique_ptr<NativeEncodedImageSink> output_callback;
+  rust::Box<RustEncodedImageSink> observer;
   std::unique_ptr<webrtc::VideoEncoder> encoder;
-  State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner)
+  bool registered = false;
+  State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner,
+        rust::Box<RustEncodedImageSink> sink)
       : retention(std::move(retained)), environment_owner(std::move(owner)),
-        environment(environment_owner->environment()) {}
+        environment(environment_owner->environment()), observer(std::move(sink)) {}
+  ~State() override { if (registered) Release(); }
+
+  int32_t Release() {
+    registered = false;
+    const auto status = encoder->RegisterEncodeCompleteCallback(nullptr);
+    const auto released = encoder->Release();
+    return status != WEBRTC_VIDEO_CODEC_OK ? status : released;
+  }
+
+  Result OnEncodedImage(const webrtc::EncodedImage& image,
+                        const webrtc::CodecSpecificInfo* info) override {
+    const auto data = image.GetEncodedData();
+    if (!data || !image.data() || image.size() > data->size())
+      return Result(Result::ERROR_SEND_FAILED);
+    FfiEncodedPicture picture{image._encodedWidth, image._encodedHeight,
+                              image.RtpTimestamp(), image.IsKey(), UINT8_MAX, false};
+    if (info && info->codecType == webrtc::kVideoCodecH264) {
+      picture.h264_temporal_index = info->codecSpecific.H264.temporal_idx;
+      picture.h264_base_layer_sync = info->codecSpecific.H264.base_layer_sync;
+    }
+    const auto accepted = encoded_sink_provider_frame(*observer, {image.data(), image.size()}, picture);
+    return Result(accepted ? Result::OK : Result::ERROR_SEND_FAILED);
+  }
+  void OnFrameDropped(std::uint32_t, int, bool) override {}
 };
 NativeVideoEncoderProduct::NativeVideoEncoderProduct(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
 NativeVideoEncoderProduct::~NativeVideoEncoderProduct() = default;
@@ -894,61 +865,37 @@ const NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() const
 NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<Environment> retained, const NativeSdpVideoFormat& format) noexcept {
+    rust::Box<Environment> retained, const NativeSdpVideoFormat& format,
+    rust::Box<RustEncodedImageSink> sink) noexcept {
   auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
-  auto state = std::make_unique<NativeVideoEncoderProduct::State>(retention, clone_environment(environment));
+  auto state = std::make_unique<NativeVideoEncoderProduct::State>(
+      std::move(retention), clone_environment(environment), std::move(sink));
   // The builtin Create checks codec membership and constructs its adapter.
   // Unlike Query/Init, it does not invoke FuzzyMatch's format diagnostics.
   state->encoder = retain_builtin_encoder_execution(factory, *state->environment_owner,
       state->environment, format.value(), factory.factory().Create(state->environment, format.value()));
-  if (!state->encoder) return nullptr;
+  if (!state->encoder || state->encoder->RegisterEncodeCompleteCallback(state.get()) != WEBRTC_VIDEO_CODEC_OK)
+    return nullptr;
+  state->registered = true;
   return std::make_unique<NativeVideoEncoderProduct>(std::move(state));
 }
-std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct& product, const NativeEncodedImageSink* sink) noexcept {
-
-  auto candidate = sink ? encoded_sink_clone(*sink) : nullptr;
-  auto& state = product.state();
-  const auto status = state.encoder->RegisterEncodeCompleteCallback(candidate ? candidate->callback() : nullptr);
-  // Keep the caller's pointer alive independently of leaf callback statuses.
-  // Native adapters and the builtin context delegate retain this callback.
-  state.output_callback = std::move(candidate);
-  return status;
-}
-std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct& product, const NativeVideoCodec& codec, FfiOwnedEncoderSettings fields, bool legacy) noexcept {
-
+std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct& product, const NativeVideoCodec& codec, FfiOwnedEncoderSettings fields) noexcept {
   const auto& value = codec.value();
   // The selected SDK simulcast adapter traverses this prefix during InitEncode.
   if (value.numberOfSimulcastStreams > webrtc::kMaxSimulcastStreams) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(fields.loss_notification), fields.number_of_cores, fields.max_payload_size);
   if (fields.has_thread_limit) settings.encoder_thread_limit = fields.thread_limit;
-  return legacy ? product.state().encoder->InitEncode(&value, fields.number_of_cores, fields.max_payload_size)
-                : product.state().encoder->InitEncode(&value, settings);
+  return product.state().encoder->InitEncode(&value, settings);
 }
-std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, const NativeRawVideoFrame& frame, bool has_types, rust::Slice<const std::int32_t> input) noexcept {
-
-  std::vector<webrtc::VideoFrameType> types;
-  for (auto type : input) {
-    // VideoFrameType is a non-fixed enum. Preserve all representable values.
-    if (type < 0 || type > 7) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-    types.push_back(static_cast<webrtc::VideoFrameType>(type));
-  }
-  return product.state().encoder->Encode(frame.value(), has_types ? &types : nullptr);
+std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, const NativeRawVideoFrame& frame, bool keyframe) noexcept {
+  const std::vector<webrtc::VideoFrameType> types{keyframe ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta};
+  return product.state().encoder->Encode(frame.value(), &types);
 }
 void video_encoder_product_rates(NativeVideoEncoderProduct& product, const NativeVideoRateControl& rates) noexcept {
  product.state().encoder->SetRates(rates.value()); }
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_product_info(const NativeVideoEncoderProduct& product) noexcept {
-
-  auto info = product.state().encoder->GetEncoderInfo();
-  return std::make_unique<NativeVideoEncoderInfo>(std::move(info));
-}
-rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProduct& product, bool& valid) noexcept {
-  const auto info = video_encoder_product_info(product); valid = info != nullptr;
-  rust::Vec<std::uint8_t> result;
-  if (info) for (const unsigned char value : info->value().implementation_name) result.push_back(value);
-  return result;
-}
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct& product) noexcept {
- return product.state().encoder->Release(); }
+  return product.state().Release();
+}
 
 struct NativeVideoDecoderProduct::State {
   VideoCreationRetention retention;
@@ -2269,8 +2216,9 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
                            std::uint32_t rtp_timestamp, bool key_frame,
                            std::int32_t qp,
                            const FfiEncodedVideoMetadata &metadata) noexcept {
-  if (encoded_callback_retired(callback)) return false;
-  auto state = callback.state();
+  if (!callback.target || metadata.simulcast_index < -1 ||
+      static_cast<std::size_t>(std::max(0, metadata.simulcast_index)) >= callback.configured_streams)
+    return false;
   webrtc::EncodedImage image;
   image.SetEncodedData(
       webrtc::EncodedImageBuffer::Create(data.data(), data.size()));
@@ -2280,8 +2228,7 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
   image.SetFrameType(key_frame ? webrtc::VideoFrameType::kVideoFrameKey
                                : webrtc::VideoFrameType::kVideoFrameDelta);
   image.qp_ = qp;
-  if (metadata.simulcast_index < -1 ||
-      metadata.simulcast_index >= static_cast<int>(webrtc::kMaxSimulcastStreams) ||
+  if (metadata.simulcast_index >= static_cast<int>(webrtc::kMaxSimulcastStreams) ||
       metadata.spatial_index < -1 ||
       metadata.spatial_index >= static_cast<int>(webrtc::kMaxSpatialLayers) ||
       metadata.temporal_index < -1 ||
@@ -2295,9 +2242,8 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
     image.SetSpatialIndex(metadata.spatial_index);
   if (metadata.temporal_index >= 0)
     image.SetTemporalIndex(metadata.temporal_index);
-  const auto codec = state->codec_type;
-  if (metadata.codec != 0 &&
-      !((metadata.codec == 1 && codec == webrtc::kVideoCodecVP8) ||
+  const auto codec = callback.codec_type;
+  if (!((metadata.codec == 1 && codec == webrtc::kVideoCodecVP8) ||
         (metadata.codec == 2 && codec == webrtc::kVideoCodecVP9) ||
         (metadata.codec == 3 && codec == webrtc::kVideoCodecH264) ||
         (metadata.codec == 4 && codec == webrtc::kVideoCodecAV1) ||
@@ -2310,7 +2256,7 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
     codec_specific->end_of_picture = metadata.end_of_picture;
     if (codec == webrtc::kVideoCodecH264) {
       codec_specific->codecSpecific.H264.packetization_mode =
-          state->h264_packetization_mode;
+          callback.h264_packetization_mode;
       codec_specific->codecSpecific.H264.temporal_idx =
           metadata.temporal_index < 0 ? webrtc::kNoTemporalIdx : metadata.temporal_index;
       codec_specific->codecSpecific.H264.base_layer_sync = metadata.layer_sync;
@@ -2337,26 +2283,12 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
       vp9.height[0] = height;
     }
   }
-  const auto result = state->Invoke([&](webrtc::EncodedImageCallback& target) {
-    return target.OnEncodedImage(image, codec_specific ? &*codec_specific : nullptr);
-  });
-  return result && result->error == webrtc::EncodedImageCallback::Result::OK;
-}
-FfiEncodedCallbackResult encoded_callback_frame(const NativeEncodedImageCallback& callback, const NativeEncodedImage& image, const NativeCodecSpecificInfo* info) noexcept {
-  const auto data = image.value().GetEncodedData();
-  if (image.value().size() && (!data || !image.value().data() || image.value().size() > data->size())) return {false, 1, 0, false};
-  const auto value = callback.state()->Invoke([&](webrtc::EncodedImageCallback& target) { return target.OnEncodedImage(image.value(), info ? &info->value() : nullptr); }, &image.value(), info ? &info->value() : nullptr);
-  if (!value) return {false, 1, 0, false};
-  return {true, static_cast<std::int32_t>(value->error), value->frame_id, value->drop_next_frame};
+  const auto result = callback.target->OnEncodedImage(image, codec_specific ? &*codec_specific : nullptr);
+  return result.error == webrtc::EncodedImageCallback::Result::OK;
 }
 bool encoded_callback_dropped(const NativeEncodedImageCallback& callback, std::uint32_t timestamp, std::int32_t spatial_id, bool end) noexcept {
-  return callback.state()->Invoke([&](webrtc::EncodedImageCallback& target) {
-    target.OnFrameDropped(timestamp, spatial_id, end);
-    return webrtc::EncodedImageCallback::Result(webrtc::EncodedImageCallback::Result::OK);
-  }).has_value();
+  if (!callback.target) return false;
+  callback.target->OnFrameDropped(timestamp, spatial_id, end);
+  return true;
 }
-bool encoded_callback_retired(const NativeEncodedImageCallback& callback) noexcept {
-  std::lock_guard lock(callback.state()->mutex); return !callback.state()->active;
-}
-bool encoded_callback_same(const NativeEncodedImageCallback& a, const NativeEncodedImageCallback& b) noexcept { return a.state() == b.state(); }
 } // namespace pulsebeam::webrtc_sys

@@ -287,16 +287,6 @@ impl VideoFrame {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EncodedVideoFrame {
-    pub data: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub rtp_timestamp: u32,
-    pub frame_type: VideoFrameType,
-    pub qp: Option<u8>,
-}
-
 /// Packetizer metadata for an externally encoded frame. The codec must match
 /// the negotiated encoder format. Layer identities are never inferred from size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -420,7 +410,7 @@ impl EncodedVideoMetadata {
 /// These are engine configuration facts, not a producer allocation or a claim
 /// that a particular encoding is currently transmitting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoSimulcastStream {
+pub(crate) struct VideoSimulcastStream {
     pub width: u32,
     pub height: u32,
     pub active: bool,
@@ -428,25 +418,13 @@ pub struct VideoSimulcastStream {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoEncoderSettings {
-    pub width: u32,
-    pub height: u32,
-    pub start_bitrate_bps: u32,
-    pub max_bitrate_bps: u32,
-    pub min_bitrate_bps: u32,
-    pub max_framerate: u32,
-    pub cores: u32,
-    pub max_payload_size: u32,
+pub(crate) struct VideoEncoderSettings {
     /// Selected mode observed through native VideoCodec::GetScalabilityMode.
     /// Missing means native configuration has not supplied a mode.
     pub scalability_mode: Option<VideoScalabilityMode>,
     /// Raw native H264-specific configuration, not inferred from the mode.
     /// Absent for other codecs. This may differ from per-stream counts.
     pub h264_temporal_layers: Option<u8>,
-    /// Raw native SimulcastStream counts, in configured stream order.
-    /// Empty when native numberOfSimulcastStreams is zero. Do not infer an
-    /// effective H264 count from only its codec-specific field.
-    pub simulcast_temporal_layers: Vec<u8>,
     /// Exact native stream geometry and activation at initialization. Empty
     /// when native numberOfSimulcastStreams is zero; do not guess a stream from
     /// the outer dimensions. Current bitrate guidance is reported separately.
@@ -471,37 +449,6 @@ pub struct VideoRateControl {
     /// Exact native target cells, independently preserving absence and zero.
     /// Native simulcast adapters may slice these before product delivery.
     pub target_layer_bitrates_bps: [[Option<u32>; 4]; 5],
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoEncoderInfo {
-    pub implementation_name: String,
-    pub hardware_accelerated: bool,
-    pub supports_native_handle: bool,
-    pub supports_simulcast: bool,
-    /// Native encoder frame-rate fractions for five spatial/simulcast slots.
-    /// Each vector describes cumulative temporal layers, with 0 meaning 0%
-    /// and 255 meaning 100%. An empty vector means unspecified frame rates.
-    /// `None` retains the engine's default single full-rate temporal layer.
-    /// These are encoder capability facts, not a producer VLA declaration;
-    /// libwebrtc computes allocation and generates negotiated VLA itself.
-    pub fps_allocation: Option<[Vec<u8>; 5]>,
-}
-
-impl VideoEncoderInfo {
-    pub(crate) fn into_native(self) -> crate::OwnedVideoEncoderInfo {
-        let mut result = crate::OwnedVideoEncoderInfo::default();
-        let mut fields = result.fields();
-        fields.implementation_name = self.implementation_name.into_bytes();
-        fields.is_hardware_accelerated = self.hardware_accelerated;
-        fields.supports_native_handle = self.supports_native_handle;
-        fields.supports_simulcast = self.supports_simulcast;
-        if let Some(fps) = self.fps_allocation {
-            fields.fps_allocation = fps;
-        }
-        result.set_fields(fields);
-        result
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -539,31 +486,13 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 impl crate::encoded_video::InputEncoder {
-    fn initialize_value(
-        &mut self,
-        codec: crate::OwnedVideoCodec,
-        settings: crate::VideoEncoderSettingsValue,
-    ) -> Result<i32, CodecError> {
+    fn initialize_value(&mut self, codec: crate::OwnedVideoCodec) -> Result<i32, CodecError> {
         let v = codec.fields();
-        let bps = |kbps: u32| {
-            kbps.checked_mul(1000)
-                .ok_or(CodecError::InvalidConfiguration)
-        };
         let streams = v
             .simulcast_streams
             .get(..usize::from(v.number_of_simulcast_streams))
             .ok_or(CodecError::InvalidConfiguration)?;
         self.initialize(VideoEncoderSettings {
-            width: u32::from(v.width),
-            height: u32::from(v.height),
-            start_bitrate_bps: bps(v.start_bitrate_kbps)?,
-            max_bitrate_bps: bps(v.max_bitrate_kbps)?,
-            min_bitrate_bps: bps(v.min_bitrate_kbps)?,
-            max_framerate: v.max_framerate,
-            cores: u32::try_from(settings.number_of_cores)
-                .map_err(|_| CodecError::InvalidConfiguration)?,
-            max_payload_size: u32::try_from(settings.max_payload_size)
-                .map_err(|_| CodecError::InvalidConfiguration)?,
             scalability_mode: v.scalability_mode,
             h264_temporal_layers: match v.codec_specific {
                 Some(crate::VideoCodecSpecificConfiguration::H264 {
@@ -571,7 +500,6 @@ impl crate::encoded_video::InputEncoder {
                 }) => Some(temporal_layers),
                 _ => None,
             },
-            simulcast_temporal_layers: streams.iter().map(|s| s.temporal_layers).collect(),
             simulcast_streams: streams
                 .iter()
                 .map(|s| {
@@ -611,112 +539,34 @@ impl crate::encoded_video::InputEncoder {
         })
     }
 }
-#[derive(Clone)]
-pub struct EncodedImageCallback {
-    native: cxx::SharedPtr<ffi::NativeEncodedImageCallback>,
-}
 
-// SAFETY: registration-specific admission counts calls and retires before the
-// SDK target is released. No bridge mutex spans SDK/user callback invocation.
-unsafe impl Send for EncodedImageCallback {}
-unsafe impl Sync for EncodedImageCallback {}
-
-impl EncodedImageCallback {
-    /// Complete owning output and exact callback result. Retirement is a bridge
-    /// error, not a fabricated native ERROR_SEND_FAILED result.
-    pub fn encoded(
-        &self,
-        image: &crate::EncodedImage,
-        info: Option<&crate::OwnedCodecSpecificInfo>,
-    ) -> Result<crate::EncodedImageCallbackResult, CodecError> {
-        let native = self
-            .native
-            .as_ref()
-            .ok_or(CodecError::CallbackUnavailable)?;
-        let pointer = info.map_or(std::ptr::null(), |v| v.native() as *const _);
-        // SAFETY: the optional metadata is borrowed only for synchronous dispatch.
-        let result = unsafe { ffi::encoded_callback_frame(native, image.native(), pointer) };
-        if result.invoked {
-            Ok(crate::EncodedImageCallbackResult::from_native(result))
-        } else {
-            Err(CodecError::CallbackUnavailable)
-        }
-    }
-    pub fn frame_dropped(
+impl ffi::NativeEncodedImageCallback {
+    pub(crate) fn frame_dropped(
         &self,
         rtp_timestamp: u32,
         spatial_id: i32,
         end_of_temporal_unit: bool,
     ) -> Result<(), CodecError> {
-        let native = self
-            .native
-            .as_ref()
-            .ok_or(CodecError::CallbackUnavailable)?;
-        if ffi::encoded_callback_dropped(native, rtp_timestamp, spatial_id, end_of_temporal_unit) {
+        if ffi::encoded_callback_dropped(self, rtp_timestamp, spatial_id, end_of_temporal_unit) {
             Ok(())
         } else {
             Err(CodecError::CallbackUnavailable)
         }
     }
-    pub fn same_registration(&self, other: &Self) -> bool {
-        match (self.native.as_ref(), other.native.as_ref()) {
-            (Some(a), Some(b)) => ffi::encoded_callback_same(a, b),
-            _ => false,
-        }
-    }
-    pub fn is_retired(&self) -> bool {
-        self.native
-            .as_ref()
-            .is_none_or(ffi::encoded_callback_retired)
-    }
-    pub fn emit(&self, frame: &EncodedVideoFrame) -> Result<(), CodecError> {
-        self.emit_inner(frame, None)
-    }
-
-    pub fn emit_with_metadata(
+    pub(crate) fn emit(
         &self,
-        frame: &EncodedVideoFrame,
-        metadata: EncodedVideoMetadata,
+        frame: &crate::EncodedVideoAccessUnit,
+        timestamp: u32,
     ) -> Result<(), CodecError> {
-        self.emit_inner(frame, Some(metadata))
-    }
-
-    fn emit_inner(
-        &self,
-        frame: &EncodedVideoFrame,
-        metadata: Option<EncodedVideoMetadata>,
-    ) -> Result<(), CodecError> {
-        let native = self
-            .native
-            .as_ref()
-            .ok_or(CodecError::CallbackUnavailable)?;
         ffi::encoded_callback_emit(
-            native,
+            self,
             &frame.data,
             frame.width,
             frame.height,
-            frame.rtp_timestamp,
-            frame.frame_type == VideoFrameType::Key,
+            timestamp,
+            frame.key_frame,
             frame.qp.map_or(-1, i32::from),
-            &metadata.map_or_else(
-                || ffi::FfiEncodedVideoMetadata {
-                    codec: 0,
-                    simulcast_index: -1,
-                    spatial_index: -1,
-                    temporal_index: -1,
-                    end_of_picture: true,
-                    non_reference: false,
-                    layer_sync: false,
-                    key_index: -1,
-                    first_frame_in_picture: false,
-                    inter_picture_predicted: false,
-                    flexible_mode: false,
-                    num_spatial_layers: 1,
-                    inter_layer_predicted: false,
-                    temporal_up_switch: false,
-                },
-                EncodedVideoMetadata::ffi,
-            ),
+            &frame.metadata.ffi(),
         )
         .then_some(())
         .ok_or(CodecError::Released)
@@ -1404,16 +1254,12 @@ fn with_encoder_status(
 pub(crate) fn encoder_init_value(
     encoder: &mut RustVideoEncoder,
     codec: cxx::UniquePtr<ffi::NativeVideoCodec>,
-    settings: ffi::FfiOwnedEncoderSettings,
 ) -> i32 {
     if codec.is_null() {
         return CODEC_PARAMETER;
     }
     with_encoder_status(encoder, |c| {
-        c.initialize_value(
-            crate::OwnedVideoCodec::from_native(codec),
-            crate::VideoEncoderSettingsValue::from_native(settings),
-        )
+        c.initialize_value(crate::OwnedVideoCodec::from_native(codec))
     })
 }
 pub(crate) fn encoder_encode_value(
@@ -1421,7 +1267,7 @@ pub(crate) fn encoder_encode_value(
     frame: cxx::UniquePtr<ffi::NativeRawVideoFrame>,
     has_types: bool,
     types: Vec<i32>,
-    callback: cxx::SharedPtr<ffi::NativeEncodedImageCallback>,
+    callback: &ffi::NativeEncodedImageCallback,
 ) -> i32 {
     if frame.is_null() {
         return CODEC_PARAMETER;
@@ -1435,7 +1281,7 @@ pub(crate) fn encoder_encode_value(
                     .map(crate::EncodedImageFrameType::from_native)
                     .collect()
             }),
-            EncodedImageCallback { native: callback },
+            callback,
         )
     })
 }
@@ -1458,24 +1304,21 @@ pub(crate) fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoder
 pub(crate) fn encoder_release(encoder: &mut RustVideoEncoder) -> i32 {
     with_encoder(encoder, |codec| codec.release())
 }
-pub(crate) fn encoder_get_info_value(
-    encoder: &RustVideoEncoder,
-) -> cxx::UniquePtr<ffi::NativeVideoEncoderInfo> {
+pub(crate) fn encoder_get_info_value(encoder: &RustVideoEncoder) -> ffi::FfiEncodedInputInfo {
     let _callback = crate::provider_panic::ProviderCallbackScope::enter();
     let Some(codec) = encoder
         .codec
         .as_ref()
         .filter(|_| !encoder.terminal.load(Ordering::Acquire))
     else {
-        return cxx::UniquePtr::null();
+        return ffi::FfiEncodedInputInfo::default();
     };
-    match catch_unwind(AssertUnwindSafe(|| codec.info_value())) {
-        Ok(Ok(value)) => value.into_native(),
-        Ok(Err(_)) => cxx::UniquePtr::null(),
+    match catch_unwind(AssertUnwindSafe(|| codec.info())) {
+        Ok(info) => info,
         Err(payload) => {
             discard_panic_payload(payload);
             encoder.terminal.store(true, Ordering::Release);
-            cxx::UniquePtr::null()
+            ffi::FfiEncodedInputInfo::default()
         }
     }
 }
@@ -1534,6 +1377,5 @@ mod tests {
         assert_send_sync::<VideoDecoderFactoryHandle>();
         assert_send_sync::<AudioEncoderFactory>();
         assert_send_sync::<AudioDecoderFactory>();
-        assert_send_sync::<EncodedImageCallback>();
     }
 }

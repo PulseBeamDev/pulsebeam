@@ -12,20 +12,6 @@
 #include <vector>
 
 namespace pulsebeam::webrtc_sys {
-struct FfiCodecSpecificFields;
-class NativeCodecSpecificInfo final {
- public:
-  NativeCodecSpecificInfo() = default;
-  explicit NativeCodecSpecificInfo(const webrtc::CodecSpecificInfo& value) : value_(value) {}
-  const webrtc::CodecSpecificInfo& value() const noexcept { return value_; }
-  webrtc::CodecSpecificInfo& value() noexcept { return value_; }
- private:
-  webrtc::CodecSpecificInfo value_;
-};
-std::unique_ptr<NativeCodecSpecificInfo> codec_specific_new() noexcept;
-std::unique_ptr<NativeCodecSpecificInfo> codec_specific_clone(const NativeCodecSpecificInfo&) noexcept;
-FfiCodecSpecificFields codec_specific_fields(const NativeCodecSpecificInfo&) noexcept;
-bool codec_specific_set_fields(NativeCodecSpecificInfo&, FfiCodecSpecificFields) noexcept;
 struct FfiVideoBitrateCodec;
 struct FfiOwnedEncoderSettings;
 class NativeVideoCodec final {
@@ -41,7 +27,6 @@ std::unique_ptr<NativeVideoCodec> video_codec_new() noexcept;
 std::unique_ptr<NativeVideoCodec> video_codec_clone(const NativeVideoCodec&) noexcept;
 FfiVideoBitrateCodec video_codec_fields(const NativeVideoCodec&) noexcept;
 bool video_codec_set_fields(NativeVideoCodec&, FfiVideoBitrateCodec) noexcept;
-struct FfiOwnedVideoEncoderInfo;
 struct FfiOwnedVideoRateControl;
 struct FfiVideoBitrateAllocation;
 class NativeVideoBitrateAllocation final {
@@ -78,25 +63,6 @@ FfiOwnedVideoRateControl video_rate_control_fields(const NativeVideoRateControl&
 bool video_rate_control_set_fields(NativeVideoRateControl&, FfiOwnedVideoRateControl) noexcept;
 bool video_rate_control_equal(const NativeVideoRateControl&, const NativeVideoRateControl&) noexcept;
 std::unique_ptr<NativeVideoRateControl> video_rate_control_construct(FfiVideoBitrateAllocation, double, bool, std::int64_t, std::int8_t) noexcept;
-struct FfiVideoResolutionBitrateLimits;
-class NativeVideoEncoderInfo final {
- public:
-  NativeVideoEncoderInfo() = default;
-  explicit NativeVideoEncoderInfo(webrtc::VideoEncoder::EncoderInfo value) : value_(std::move(value)) {}
-  const webrtc::VideoEncoder::EncoderInfo& value() const noexcept { return value_; }
-  webrtc::VideoEncoder::EncoderInfo& value() noexcept { return value_; }
- private:
-  webrtc::VideoEncoder::EncoderInfo value_;
-};
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_info_new() noexcept;
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_info_clone(const NativeVideoEncoderInfo&) noexcept;
-void video_encoder_info_assign(NativeVideoEncoderInfo&, const NativeVideoEncoderInfo&) noexcept;
-FfiOwnedVideoEncoderInfo video_encoder_info_fields(const NativeVideoEncoderInfo&) noexcept;
-bool video_encoder_info_set_fields(NativeVideoEncoderInfo&, FfiOwnedVideoEncoderInfo) noexcept;
-bool video_encoder_info_equal(const NativeVideoEncoderInfo&, const NativeVideoEncoderInfo&) noexcept;
-rust::Vec<std::uint8_t> video_encoder_info_string(const NativeVideoEncoderInfo&, bool& valid) noexcept;
-FfiVideoResolutionBitrateLimits video_encoder_info_limits(const NativeVideoEncoderInfo&, std::int32_t pixels, bool& valid, bool& found) noexcept;
-bool video_resolution_bitrate_limits_equal(FfiVideoResolutionBitrateLimits, FfiVideoResolutionBitrateLimits) noexcept;
 struct FfiOwnedVideoDecoderSettings;
 class NativeVideoDecoderSettings final {
 public:

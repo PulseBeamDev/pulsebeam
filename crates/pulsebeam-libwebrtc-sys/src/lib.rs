@@ -83,26 +83,18 @@ pub use video_encoder_product::{OwnedVideoEncoder, VideoEncoderCreationError};
 mod video_codec_callbacks;
 mod video_decoder_product;
 pub use video_codec_callbacks::{
-    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImageCallbackProvider,
-    EncodedImageCallbackSink, VideoCodecCallbackFailureObserver,
+    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedPicture,
+    VideoCodecCallbackFailureObserver,
 };
 pub(crate) use video_codec_callbacks::{
     RustDecodedImageSink, RustEncodedImageSink, decoded_sink_provider_invoke,
-    encoded_sink_provider_dropped, encoded_sink_provider_frame,
+    encoded_sink_provider_frame,
 };
 pub use video_decoder_product::{OwnedVideoDecoder, VideoDecoderCreationError};
-mod codec_specific_info;
 mod video_encoder_values;
-pub use codec_specific_info::{
-    CodecBufferUsage, CodecDependencyStructure, CodecDependencyTemplate, CodecResolution,
-    CodecSpecificInfoFields, CodecSpecificParameters, EncodedImageCallbackError,
-    EncodedImageCallbackResult, GenericCodecFrameInfo, OwnedCodecSpecificInfo,
-};
 pub use video_encoder_values::{
-    OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoEncoderInfo, OwnedVideoRateControl,
-    VideoEncoderInfoFields, VideoEncoderInfoValueError, VideoEncoderMappedResolution,
-    VideoEncoderPixelFormat, VideoEncoderQpThresholds, VideoEncoderScalingSettings,
-    VideoEncoderSettingsValue, VideoRateControlFields, VideoResolutionBitrateLimits,
+    OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl, VideoEncoderSettingsValue,
+    VideoRateControlFields,
 };
 mod video_decoder_values;
 pub use video_decoder_values::{
@@ -242,11 +234,10 @@ pub use audio::{
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
-    DecoderStatistics, EncodedImageCallback, EncodedVideoCodec, EncodedVideoFrame,
-    EncodedVideoMetadata, Nv12Planes, VideoCodecFormat, VideoDecoderFactoryHandle,
-    VideoEncoderFactoryHandle, VideoEncoderInfo, VideoEncoderSettings, VideoFrame,
-    VideoFrameBuffer, VideoFrameType, VideoPlane, VideoRateControl, VideoResolution, VideoRotation,
-    VideoScalabilityMode, VideoSimulcastStream,
+    DecoderStatistics, EncodedVideoCodec, EncodedVideoMetadata, Nv12Planes, VideoCodecFormat,
+    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer,
+    VideoFrameType, VideoPlane, VideoRateControl, VideoResolution, VideoRotation,
+    VideoScalabilityMode,
 };
 pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
 pub use data_channel::{

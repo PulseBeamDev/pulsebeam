@@ -1,6 +1,5 @@
 #include "pulsebeam-webrtc-sys/native/video_codec_values.h"
 #include "absl/strings/match.h"
-#include "pulsebeam-webrtc-sys/native/video_metadata.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 #include "modules/video_coding/svc/scalability_mode_util.h"
 #include "rtc_base/logging.h"
@@ -42,14 +41,6 @@ Modes(const Input &input) {
 }
 } // namespace
 namespace {
-webrtc::VideoEncoder::ResolutionBitrateLimits NativeLimits(const FfiVideoResolutionBitrateLimits& value) {
-  return {value.frame_size_pixels, value.min_start_bitrate_bps, value.min_bitrate_bps, value.max_bitrate_bps};
-}
-FfiVideoResolutionBitrateLimits LimitsFields(const webrtc::VideoEncoder::ResolutionBitrateLimits& value) {
-  return {value.frame_size_pixels, value.min_start_bitrate_bps, value.min_bitrate_bps, value.max_bitrate_bps};
-}
-}
-namespace {
 bool ReadAllocation(const FfiVideoBitrateAllocation& source, webrtc::VideoBitrateAllocation& target) {
   webrtc::VideoBitrateAllocation candidate;
   for (std::size_t s = 0; s < webrtc::kMaxSpatialLayers; ++s)
@@ -81,109 +72,6 @@ bool ReadBandwidth(std::int64_t bits, std::int8_t kind, webrtc::DataRate& target
   else return false;
   return true;
 }
-}
-namespace {
-FfiCodecDependencyTemplate CodecTemplateFields(const webrtc::FrameDependencyTemplate& source) {
-  FfiCodecDependencyTemplate result;
-  result.spatial_id = source.spatial_id; result.temporal_id = source.temporal_id;
-  for (auto v : source.decode_target_indications) result.indications.push_back(static_cast<std::int32_t>(v));
-  for (auto v : source.frame_diffs) result.frame_diffs.push_back(v);
-  for (auto v : source.chain_diffs) result.chain_diffs.push_back(v);
-  return result;
-}
-webrtc::FrameDependencyTemplate ReadCodecTemplate(const FfiCodecDependencyTemplate& fields) {
-  webrtc::FrameDependencyTemplate result;
-  result.spatial_id = fields.spatial_id; result.temporal_id = fields.temporal_id;
-  for (auto v : fields.indications) result.decode_target_indications.push_back(static_cast<webrtc::DecodeTargetIndication>(v));
-  for (auto v : fields.frame_diffs) result.frame_diffs.push_back(v);
-  for (auto v : fields.chain_diffs) result.chain_diffs.push_back(v);
-  return result;
-}
-}
-std::unique_ptr<NativeCodecSpecificInfo> codec_specific_new() noexcept { return std::make_unique<NativeCodecSpecificInfo>(); }
-std::unique_ptr<NativeCodecSpecificInfo> codec_specific_clone(const NativeCodecSpecificInfo& source) noexcept { return std::make_unique<NativeCodecSpecificInfo>(source.value()); }
-FfiCodecSpecificFields codec_specific_fields(const NativeCodecSpecificInfo& source) noexcept {
-  const auto& v = source.value();
-  FfiCodecSpecificFields f{};
-  f.codec_type = static_cast<std::int32_t>(v.codecType); f.end_of_picture = v.end_of_picture;
-  // Supply initialized physical GOF storage even for non-VP9 values.
-  f.vp9_gof = CodecGofFields(webrtc::GofInfoVP9{});
-  if (v.codecType == webrtc::kVideoCodecVP8) {
-    const auto& a = v.codecSpecific.VP8;
-    f.vp8_non_reference = a.nonReference; f.vp8_temporal_idx = a.temporalIdx; f.vp8_layer_sync = a.layerSync; f.vp8_key_idx = a.keyIdx;
-    f.vp8_explicit_dependencies = a.useExplicitDependencies; f.vp8_referenced_count = a.referencedBuffersCount; f.vp8_updated_count = a.updatedBuffersCount;
-    for (std::size_t i = 0; i < 3; ++i) { f.vp8_referenced[i] = a.referencedBuffers[i]; f.vp8_updated[i] = a.updatedBuffers[i]; }
-  } else if (v.codecType == webrtc::kVideoCodecVP9) {
-    const auto& a = v.codecSpecific.VP9;
-    f.vp9_first_frame = a.first_frame_in_picture; f.vp9_inter_pic = a.inter_pic_predicted; f.vp9_flexible = a.flexible_mode;
-    f.vp9_ss_available = a.ss_data_available; f.vp9_non_ref_inter_layer = a.non_ref_for_inter_layer_pred; f.vp9_temporal_idx = a.temporal_idx;
-    f.vp9_temporal_up_switch = a.temporal_up_switch; f.vp9_inter_layer = a.inter_layer_predicted; f.vp9_gof_idx = a.gof_idx;
-    f.vp9_spatial_layers = a.num_spatial_layers; f.vp9_first_active = a.first_active_layer; f.vp9_has_resolution = a.spatial_layer_resolution_present;
-    for (std::size_t i = 0; i < 8; ++i) { f.vp9_width[i] = a.width[i]; f.vp9_height[i] = a.height[i]; }
-    f.vp9_gof = CodecGofFields(a.gof); f.vp9_ref_count = a.num_ref_pics;
-    for (std::size_t i = 0; i < 3; ++i) f.vp9_p_diff[i] = a.p_diff[i];
-  } else if (v.codecType == webrtc::kVideoCodecH264) {
-    const auto& a = v.codecSpecific.H264;
-    f.h264_packetization = static_cast<std::int32_t>(a.packetization_mode); f.h264_temporal_idx = a.temporal_idx; f.h264_base_sync = a.base_layer_sync; f.h264_idr = a.idr_frame;
-  }
-  if (v.generic_frame_info) {
-    const auto& a = *v.generic_frame_info; f.has_generic = true; f.generic = CodecTemplateFields(a);
-    for (const auto& b : a.encoder_buffers) f.buffers.push_back({b.id, b.referenced, b.updated});
-    for (bool b : a.part_of_chain) f.part_of_chain.push_back(b);
-    f.active_targets = static_cast<std::uint32_t>(a.active_decode_targets.to_ulong());
-  }
-  if (v.template_structure) {
-    const auto& a = *v.template_structure; f.has_structure = true;
-    f.structure.structure_id = a.structure_id; f.structure.decode_targets = a.num_decode_targets; f.structure.chains = a.num_chains;
-    for (auto b : a.decode_target_protected_by_chain) f.structure.protected_by_chain.push_back(b);
-    for (auto b : a.resolutions) f.structure.resolutions.push_back({b.Width(), b.Height()});
-    for (const auto& b : a.templates) f.structure.templates.push_back(CodecTemplateFields(b));
-  }
-  f.has_scalability = v.scalability_mode.has_value(); f.scalability = static_cast<std::uint8_t>(v.scalability_mode.value_or(webrtc::ScalabilityMode::kL1T1));
-  if (v.frame_instrumentation_data) f.instrumentation = std::make_unique<NativeFrameInstrumentationData>(*v.frame_instrumentation_data);
-  return f;
-}
-bool codec_specific_set_fields(NativeCodecSpecificInfo& target, FfiCodecSpecificFields f) noexcept {
-  // VideoCodecType is a non-fixed enum; its storage range is 0..7.
-  if (f.codec_type < 0 || f.codec_type > 7) return false;
-  webrtc::CodecSpecificInfo v;
-  v.codecType = static_cast<webrtc::VideoCodecType>(f.codec_type); v.end_of_picture = f.end_of_picture;
-  if (v.codecType == webrtc::kVideoCodecVP8) {
-    auto& a = v.codecSpecific.VP8;
-    a.nonReference = f.vp8_non_reference; a.temporalIdx = f.vp8_temporal_idx; a.layerSync = f.vp8_layer_sync; a.keyIdx = f.vp8_key_idx;
-    a.useExplicitDependencies = f.vp8_explicit_dependencies; a.referencedBuffersCount = f.vp8_referenced_count; a.updatedBuffersCount = f.vp8_updated_count;
-    for (std::size_t i = 0; i < 3; ++i) { a.referencedBuffers[i] = f.vp8_referenced[i]; a.updatedBuffers[i] = f.vp8_updated[i]; }
-  } else if (v.codecType == webrtc::kVideoCodecVP9) {
-    auto& a = v.codecSpecific.VP9;
-    a.first_frame_in_picture = f.vp9_first_frame; a.inter_pic_predicted = f.vp9_inter_pic; a.flexible_mode = f.vp9_flexible;
-    a.ss_data_available = f.vp9_ss_available; a.non_ref_for_inter_layer_pred = f.vp9_non_ref_inter_layer; a.temporal_idx = f.vp9_temporal_idx;
-    a.temporal_up_switch = f.vp9_temporal_up_switch; a.inter_layer_predicted = f.vp9_inter_layer; a.gof_idx = f.vp9_gof_idx;
-    a.num_spatial_layers = f.vp9_spatial_layers; a.first_active_layer = f.vp9_first_active; a.spatial_layer_resolution_present = f.vp9_has_resolution;
-    for (std::size_t i = 0; i < 8; ++i) { a.width[i] = f.vp9_width[i]; a.height[i] = f.vp9_height[i]; }
-    if (!CodecGofFromFields(f.vp9_gof, a.gof)) return false;
-    a.num_ref_pics = f.vp9_ref_count;
-    for (std::size_t i = 0; i < 3; ++i) a.p_diff[i] = f.vp9_p_diff[i];
-  } else if (v.codecType == webrtc::kVideoCodecH264) {
-    auto& a = v.codecSpecific.H264;
-    a.packetization_mode = static_cast<webrtc::H264PacketizationMode>(f.h264_packetization); a.temporal_idx = f.h264_temporal_idx; a.base_layer_sync = f.h264_base_sync; a.idr_frame = f.h264_idr;
-  }
-  if (f.has_generic) {
-    auto& a = v.generic_frame_info.emplace(); static_cast<webrtc::FrameDependencyTemplate&>(a) = ReadCodecTemplate(f.generic);
-    for (const auto& b : f.buffers) a.encoder_buffers.emplace_back(b.id, b.referenced, b.updated);
-    for (bool b : f.part_of_chain) a.part_of_chain.push_back(b);
-    a.active_decode_targets = f.active_targets;
-  }
-  if (f.has_structure) {
-    auto& a = v.template_structure.emplace(); const auto& b = f.structure;
-    a.structure_id = b.structure_id; a.num_decode_targets = b.decode_targets; a.num_chains = b.chains;
-    for (auto c : b.protected_by_chain) a.decode_target_protected_by_chain.push_back(c);
-    for (auto c : b.resolutions) a.resolutions.emplace_back(c.width, c.height);
-    for (const auto& c : b.templates) a.templates.push_back(ReadCodecTemplate(c));
-  }
-  if (f.has_scalability) v.scalability_mode = static_cast<webrtc::ScalabilityMode>(f.scalability);
-  if (f.instrumentation) v.frame_instrumentation_data = f.instrumentation->value();
-  target.value() = v;
-  return true;
 }
 std::unique_ptr<NativeVideoCodec> video_codec_new() noexcept { return std::make_unique<NativeVideoCodec>(); }
 std::unique_ptr<NativeVideoCodec> video_codec_clone(const NativeVideoCodec& source) noexcept { return std::make_unique<NativeVideoCodec>(source.value()); }
@@ -363,98 +251,6 @@ std::unique_ptr<NativeVideoRateControl> video_rate_control_construct(FfiVideoBit
                        : std::make_unique<NativeVideoRateControl>(webrtc::VideoEncoder::RateControlParameters(allocation, fps));
 }
 static_assert(webrtc::kMaxSpatialLayers == 5);
-static_assert(static_cast<int>(webrtc::VideoFrameBuffer::Type::kNative) == 0 && static_cast<int>(webrtc::VideoFrameBuffer::Type::kNV12) == 8);
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_info_new() noexcept { return std::make_unique<NativeVideoEncoderInfo>(); }
-std::unique_ptr<NativeVideoEncoderInfo> video_encoder_info_clone(const NativeVideoEncoderInfo& source) noexcept { return std::make_unique<NativeVideoEncoderInfo>(source.value()); }
-void video_encoder_info_assign(NativeVideoEncoderInfo& target, const NativeVideoEncoderInfo& source) noexcept { target.value() = source.value(); }
-FfiOwnedVideoEncoderInfo video_encoder_info_fields(const NativeVideoEncoderInfo& source) noexcept {
-  const auto& value = source.value();
-  FfiOwnedVideoEncoderInfo result;
-  result.has_thresholds = value.scaling_settings.thresholds.has_value();
-  if (value.scaling_settings.thresholds) {
-    result.qp_low = value.scaling_settings.thresholds->low; result.qp_high = value.scaling_settings.thresholds->high;
-  }
-  result.min_pixels_per_frame = value.scaling_settings.min_pixels_per_frame;
-  result.requested_resolution_alignment = value.requested_resolution_alignment;
-  result.apply_alignment_to_all_simulcast_layers = value.apply_alignment_to_all_simulcast_layers;
-  result.supports_native_handle = value.supports_native_handle;
-  result.implementation_name = Bytes(value.implementation_name);
-  result.has_trusted_rate_controller = value.has_trusted_rate_controller;
-  result.is_hardware_accelerated = value.is_hardware_accelerated;
-  result.enable_cpu_overuse_detection = value.enable_cpu_overuse_detection;
-  for (const auto& allocation : value.fps_allocation) {
-    FfiVideoEncoderFpsAllocation layer;
-    for (auto fraction : allocation) layer.fractions.push_back(fraction);
-    result.fps_allocation.push_back(std::move(layer));
-  }
-  for (const auto& limit : value.resolution_bitrate_limits) result.resolution_bitrate_limits.push_back(LimitsFields(limit));
-  result.supports_simulcast = value.supports_simulcast;
-  for (auto format : value.preferred_pixel_formats) result.preferred_pixel_formats.push_back(static_cast<std::int32_t>(format));
-  result.has_is_qp_trusted = value.is_qp_trusted.has_value(); result.is_qp_trusted = value.is_qp_trusted.value_or(false);
-  result.has_min_qp = value.min_qp.has_value(); result.min_qp = value.min_qp.value_or(0);
-  result.has_mapped_resolution = value.mapped_resolution.has_value();
-  if (value.mapped_resolution) { result.mapped_width = value.mapped_resolution->width; result.mapped_height = value.mapped_resolution->height; }
-  return result;
-}
-bool video_encoder_info_set_fields(NativeVideoEncoderInfo& target, FfiOwnedVideoEncoderInfo fields) noexcept {
-  if (fields.fps_allocation.size() != webrtc::kMaxSpatialLayers) return false;
-  auto value = target.value();
-  value.scaling_settings = webrtc::VideoEncoder::ScalingSettings::kOff;
-  if (fields.has_thresholds) value.scaling_settings = webrtc::VideoEncoder::ScalingSettings(fields.qp_low, fields.qp_high);
-  value.scaling_settings.min_pixels_per_frame = fields.min_pixels_per_frame;
-  value.requested_resolution_alignment = fields.requested_resolution_alignment;
-  value.apply_alignment_to_all_simulcast_layers = fields.apply_alignment_to_all_simulcast_layers;
-  value.supports_native_handle = fields.supports_native_handle;
-  value.implementation_name = Text(fields.implementation_name);
-  value.has_trusted_rate_controller = fields.has_trusted_rate_controller;
-  value.is_hardware_accelerated = fields.is_hardware_accelerated;
-  value.enable_cpu_overuse_detection = fields.enable_cpu_overuse_detection;
-  for (std::size_t i = 0; i < webrtc::kMaxSpatialLayers; ++i) {
-    value.fps_allocation[i].clear();
-    for (auto fraction : fields.fps_allocation[i].fractions) value.fps_allocation[i].push_back(fraction);
-  }
-  value.resolution_bitrate_limits.clear();
-  for (const auto& limit : fields.resolution_bitrate_limits) value.resolution_bitrate_limits.push_back(NativeLimits(limit));
-  value.supports_simulcast = fields.supports_simulcast;
-  value.preferred_pixel_formats.clear();
-  // Fixed-underlying scoped enum: preserve every int32 storage value here.
-  // Its fatal naming operation is checked only when ToString is reached.
-  for (auto format : fields.preferred_pixel_formats) value.preferred_pixel_formats.push_back(static_cast<webrtc::VideoFrameBuffer::Type>(format));
-  value.is_qp_trusted = fields.has_is_qp_trusted ? std::optional<bool>(fields.is_qp_trusted) : std::nullopt;
-  value.min_qp = fields.has_min_qp ? std::optional<int>(fields.min_qp) : std::nullopt;
-  value.mapped_resolution = fields.has_mapped_resolution ? std::optional<webrtc::VideoEncoder::Resolution>(webrtc::VideoEncoder::Resolution(fields.mapped_width, fields.mapped_height)) : std::nullopt;
-  target.value() = value;
-  return true;
-}
-bool video_encoder_info_equal(const NativeVideoEncoderInfo& a, const NativeVideoEncoderInfo& b) noexcept { return a.value() == b.value(); }
-rust::Vec<std::uint8_t> video_encoder_info_string(const NativeVideoEncoderInfo& source, bool& valid) noexcept {
-  valid = true;
-  for (auto format : source.value().preferred_pixel_formats) {
-    const auto raw = static_cast<std::int32_t>(format);
-    if (raw < 0 || raw > 8) { valid = false; return {}; }
-  }
-  return Bytes(source.value().ToString());
-}
-FfiVideoResolutionBitrateLimits video_encoder_info_limits(const NativeVideoEncoderInfo& source, std::int32_t pixels, bool& valid, bool& found) noexcept {
-  valid = true; found = false;
-#if RTC_DCHECK_IS_ON
-  auto limits = source.value().resolution_bitrate_limits;
-  std::sort(limits.begin(), limits.end(), [](const auto& a, const auto& b) { return a.frame_size_pixels < b.frame_size_pixels; });
-  for (std::size_t i = 0; i < limits.size(); ++i) {
-    const auto& value = limits[i];
-    if (value.min_bitrate_bps < 0 || value.min_start_bitrate_bps < 0 || value.max_bitrate_bps < value.min_bitrate_bps ||
-        (i && (value.min_bitrate_bps < limits[i-1].min_bitrate_bps || value.min_start_bitrate_bps < limits[i-1].min_start_bitrate_bps || value.max_bitrate_bps < limits[i-1].max_bitrate_bps))) {
-      valid = false; return {};
-    }
-    // Match the SDK's early return. Unconsumed suffix metadata is unrestricted.
-    if (value.frame_size_pixels >= pixels) break;
-  }
-#endif
-  const auto limit = source.value().GetEncoderBitrateLimitsForResolution(pixels);
-  found = limit.has_value();
-  return limit ? LimitsFields(*limit) : FfiVideoResolutionBitrateLimits{};
-}
-bool video_resolution_bitrate_limits_equal(FfiVideoResolutionBitrateLimits a, FfiVideoResolutionBitrateLimits b) noexcept { return NativeLimits(a) == NativeLimits(b); }
 std::unique_ptr<NativeVideoDecoderSettings> video_decoder_settings_new() noexcept {
   return std::make_unique<NativeVideoDecoderSettings>();
 }
