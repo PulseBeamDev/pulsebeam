@@ -74,16 +74,7 @@ impl NativeReceiver {
         mid: String,
         media_index: u32,
     ) -> Result<Self, rtc::PeerError> {
-        let track = session
-            .receiver_track_reference(id)?
-            .ok_or_else(|| rtc::PeerError {
-                kind: rtc::PeerErrorKind::InvalidState,
-                message: "native receiver has no track".into(),
-            })?;
-        let publication_id = session.media_track_id(track);
-        let released = session.release_media_track_reference(track);
-        let publication_id = publication_id?;
-        released?;
+        let publication_id = session.receiver_track_id(id)?;
         let publication_id = String::from_utf8(publication_id).map_err(|error| rtc::PeerError {
             kind: rtc::PeerErrorKind::InvalidParameter,
             message: format!("native track ID is not UTF-8: {error}"),

@@ -1679,8 +1679,6 @@ impl PeerConnectionFactory {
                 _factory: self.0.clone(),
                 controlled_id,
                 closed: Cell::new(false),
-                pending_legacy_selector: RefCell::new(None),
-                stream_inputs: RefCell::new(HashMap::new()),
                 sender_tracks: RefCell::new(HashMap::new()),
                 audio_sender_tracks: RefCell::new(HashMap::new()),
                 sender_observers: RefCell::new(HashMap::new()),
@@ -2276,8 +2274,6 @@ pub(crate) struct PeerInner {
     pub(crate) _factory: Rc<FactoryInner>,
     pub(crate) controlled_id: Option<u64>,
     pub(crate) closed: Cell<bool>,
-    pending_legacy_selector: RefCell<Option<(OperationId, crate::MediaTrack)>>,
-    pub(crate) stream_inputs: RefCell<HashMap<usize, SenderTrackLease<crate::MediaTrack>>>,
     pub(crate) sender_tracks: RefCell<HashMap<usize, SenderTrackLease<VideoTrack>>>,
     pub(crate) audio_sender_tracks: RefCell<HashMap<usize, SenderTrackLease<AudioTrack>>>,
     pub(crate) sender_observers:
@@ -2581,72 +2577,6 @@ impl PeerConnection {
         Ok(RtpTransceiver::from_native(native, self.inner.clone()))
     }
 
-    /// Install an owning SDK track reference, including a received track, with
-    /// the complete native initialization value. The track must share this
-    /// factory; native errors retain their full fields. Local typed sources keep
-    /// their existing admission and lifetime checks.
-    ///
-    /// Aggregate allocator arithmetic for arbitrary bitrate-priority groups and
-    /// audio allocation field-trial overrides is not yet safety-qualified. See
-    /// `docs/rtp-value-contracts.md`; successful creation is not that proof.
-    pub fn add_media_transceiver_with_init(
-        &self,
-        track: &crate::MediaTrack,
-        init: &crate::RtpTransceiverInit,
-    ) -> Result<RtpTransceiver, crate::RtpSenderOperationError> {
-        self.inner._factory.check_control_call()?;
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer connection is closed".into(),
-            }
-            .into());
-        }
-        if !Rc::ptr_eq(track.factory(), &self.inner._factory) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "track must belong to this peer factory".into(),
-            }
-            .into());
-        }
-        if let Some(video) = track.local_video() {
-            return self.add_video_transceiver_with_init(video, init);
-        }
-        if let Some(audio) = track.local_audio() {
-            return self.add_audio_transceiver_with_init(audio, init);
-        }
-        let mut valid = false;
-        let mut error = cxx::UniquePtr::null();
-        let native = ffi::peer_add_media_transceiver_value(
-            self.inner.native(),
-            track.native(),
-            init.native(),
-            &mut valid,
-            &mut error,
-        );
-        if !valid {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "unsafe native transceiver initialization or non-Unified-Plan peer".into(),
-            }
-            .into());
-        }
-        if native.is_null() {
-            return Err(crate::RtpSenderOperationError::Native(
-                crate::RtcError::from_native(error),
-            ));
-        }
-        let value = RtpTransceiver::from_native(native, self.inner.clone());
-        let sender = value.sender();
-        // MediaTrack's remote owner retains the factory, not its originating
-        // PeerInner. A forwarding sender must not create peer ownership cycles.
-        self.inner.stream_inputs.borrow_mut().insert(
-            sender.resource_key(),
-            SenderTrackLease::new(&sender, track.clone()),
-        );
-        Ok(value)
-    }
-
     /// Install the entire native initialization value in one AddTransceiver.
     /// The supplied value remains unchanged on both rejection and acceptance.
     pub fn add_video_transceiver_with_init(
@@ -2927,7 +2857,6 @@ impl PeerConnection {
                 .audio_sender_tracks
                 .borrow_mut()
                 .remove(&sender.resource_key());
-            self.inner.refresh_stream_inputs();
             Ok(())
         } else {
             Err(PeerError {
@@ -3264,42 +3193,11 @@ impl PeerConnection {
         level: crate::LegacyStatsOutputLevel,
     ) -> Result<OperationId, crate::LegacyStatsRequestError> {
         let id = self.next_operation();
-        self.request_legacy_stats_at(id, None, level)
-    }
-    /// Forward the actual optional SDK track selector. Native false means no
-    /// operation was accepted and no callback/result is fabricated. A true
-    /// request retains the selected track's own source/factory roles until
-    /// the native continuation has retired, including across close/drop.
-    pub fn request_legacy_stats_with_track(
-        &self,
-        selector: Option<&crate::MediaTrack>,
-        level: crate::LegacyStatsOutputLevel,
-    ) -> Result<OperationId, crate::LegacyStatsRequestError> {
-        self.request_legacy_stats_at(self.next_operation(), selector, level)
-    }
-    fn request_legacy_stats_at(
-        &self,
-        id: OperationId,
-        selector: Option<&crate::MediaTrack>,
-        level: crate::LegacyStatsOutputLevel,
-    ) -> Result<OperationId, crate::LegacyStatsRequestError> {
-        let status = match selector {
-            Some(track) => ffi::peer_request_legacy_stats_with_track(
-                self.native(),
-                track.native(),
-                level as u8,
-                id.0,
-            ),
-            None => ffi::peer_request_legacy_stats(self.native(), level as u8, id.0),
-        };
+        let status = ffi::peer_request_legacy_stats(self.native(), level as u8, id.0);
         if status == 5 {
             return Err(crate::LegacyStatsRequestError::NativeRejected);
         }
-        let admitted =
-            Self::operation_admission(id, status).map_err(crate::LegacyStatsRequestError::from)?;
-        *self.inner.pending_legacy_selector.borrow_mut() =
-            selector.map(|track| (admitted, track.clone()));
-        Ok(admitted)
+        Self::operation_admission(id, status).map_err(crate::LegacyStatsRequestError::from)
     }
     pub fn clear_stats_cache(&self) {
         ffi::peer_clear_stats_cache(self.native());
@@ -3395,16 +3293,6 @@ impl PeerConnection {
     /// outcomes remain available until consumed, including after close.
     pub fn try_next_event(&self) -> Option<PeerConnectionEvent> {
         let event = ffi::peer_take_event(self.native());
-        let mut selector = self.inner.pending_legacy_selector.borrow_mut();
-        if matches!(event.kind, 1 | 16)
-            && selector
-                .as_ref()
-                .is_some_and(|(id, _)| id.0 == event.operation_id)
-        {
-            // Native publishes legacy DTOs only beyond its SDK-capture fence.
-            selector.take();
-        }
-        drop(selector);
         event_from_ffi(event, &self.inner)
     }
 
@@ -3469,10 +3357,8 @@ impl PeerConnection {
         // Admit once before native Close can reenter user providers.
         self.inner.closed.set(true);
         if ffi::close_peer_connection(self.native()) {
-            self.inner.pending_legacy_selector.borrow_mut().take();
             self.inner.sender_tracks.borrow_mut().clear();
             self.inner.audio_sender_tracks.borrow_mut().clear();
-            self.inner.stream_inputs.borrow_mut().clear();
             Ok(())
         } else {
             self.inner.closed.set(false);
@@ -3496,40 +3382,6 @@ impl PeerConnection {
 }
 
 impl PeerInner {
-    pub(crate) fn refresh_stream_inputs(self: &Rc<Self>) {
-        if self.closed.get() || self.stream_inputs.borrow().is_empty() {
-            return;
-        }
-        let sources: Vec<_> = self
-            .stream_inputs
-            .borrow()
-            .values()
-            .map(|v| v.track.clone())
-            .collect();
-        let mut inputs = HashMap::new();
-        for sender in self.sender_snapshot() {
-            let native = ffi::rtp_sender_track_reference(sender.native());
-            if native.is_null() {
-                continue;
-            }
-            let actual = crate::MediaTrack::from_native(
-                native,
-                crate::media_track::MediaTrackOwner::Factory {
-                    _factory: self._factory.clone(),
-                },
-            );
-            if let Some(source) = sources.iter().find(|source| source.same_resource(&actual)) {
-                if let Some(video) = source.local_video() {
-                    video.register_encoded_sender(self);
-                }
-                inputs.insert(
-                    sender.resource_key(),
-                    SenderTrackLease::new(&sender, source.clone()),
-                );
-            }
-        }
-        *self.stream_inputs.borrow_mut() = inputs;
-    }
     pub(crate) fn controlled_time(&self) -> Option<std::time::Duration> {
         self._factory
             ._controlled_driver
@@ -3991,14 +3843,6 @@ mod retention_tests {
         // A real SDK all-track request, explicitly assigned ID 1 to collide
         // with the observer fixture's first data-channel arrival ID.
         assert_eq!(ffi::peer_request_legacy_stats(peer.native(), 0, 1), 0);
-        let source = factory.create_video_source().unwrap();
-        let video = factory
-            .create_video_track("bookkeeping-lease", &source)
-            .unwrap();
-        // Attach an extra private lease solely to test Rust's cleanup filter;
-        // no claim that the SDK accepted this unregistered track selector.
-        *peer.inner.pending_legacy_selector.borrow_mut() =
-            Some((OperationId(1), video.as_media_track()));
         assert!(ffi::test_peer_control_observations(peer.native(), 0, true));
         let mut arrival = false;
         while let Some(event) = peer.try_next_event() {
@@ -4008,11 +3852,9 @@ mod retention_tests {
             }
         }
         assert!(arrival);
-        assert!(peer.inner.pending_legacy_selector.borrow().is_some());
         assert_eq!(peer.event_observation().pending_operations, 1);
         assert_eq!(world.now(), std::time::Duration::from_secs(3));
         peer.close().unwrap();
-        assert!(peer.inner.pending_legacy_selector.borrow().is_none());
     }
     #[test]
     fn observer_control_backlog_is_bounded_and_states_are_callback_snapshots() {

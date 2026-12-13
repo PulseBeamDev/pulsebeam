@@ -1339,20 +1339,15 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
             wait_native_tick();
         }
         let replacement = session.create_opus_source(1).unwrap();
-        let track = session
-            .create_opus_track(peers[0], replacement, "after-audio")
-            .unwrap();
-        assert!(session.set_sender_track(sender, Some(track)).unwrap());
-        assert_eq!(session.sender_track_reference(sender).unwrap(), Some(track));
-        let wrong = session
-            .create_video_track(peers[0], video, "wrong-kind")
+        session
+            .replace_audio_source(sender, Some(replacement), "after-audio")
             .unwrap();
         assert!(
-            !session.set_sender_track(sender, Some(wrong)).unwrap(),
-            "SDK kind mismatch must remain a false result"
+            session
+                .replace_video_source(sender, Some(video), "wrong-kind")
+                .is_err()
         );
-        assert_eq!(session.sender_track_reference(sender).unwrap(), Some(track));
-        session.release_media_track_reference(track).unwrap();
+        assert!(session.set_sender_enabled(sender, true).unwrap());
         session.close_source(old).unwrap();
         let next = OpusInputFrame {
             data: include_bytes!("fixtures/simulation-tone-880.opus").to_vec(),
@@ -1372,8 +1367,11 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
             );
             wait_native_tick();
         }
-        assert!(session.set_sender_track(sender, None).unwrap());
-        assert!(session.sender_track_reference(sender).unwrap().is_none());
+        session.replace_audio_source(sender, None, "").unwrap();
+        assert_eq!(
+            session.set_sender_enabled(sender, true).unwrap_err().kind,
+            PeerErrorKind::Closed
+        );
         let detached = OpusInputFrame {
             rtp_timestamp: 1920,
             ..first
@@ -1393,7 +1391,10 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
         session.unregister_ice_packet_observer(ice).unwrap();
         session.close_peer(peers[0]).unwrap();
         assert_eq!(
-            session.set_sender_track(sender, None).unwrap_err().kind,
+            session
+                .replace_audio_source(sender, None, "")
+                .unwrap_err()
+                .kind,
             PeerErrorKind::Closed
         );
         assert_eq!(

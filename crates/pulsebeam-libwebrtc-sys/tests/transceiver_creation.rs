@@ -35,7 +35,7 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
         assert_eq!(transceiver.media_type(), kind);
         assert_eq!(transceiver.direction_value(), init.direction());
         let sender = transceiver.sender();
-        assert!(sender.track_reference().is_none());
+        assert!(sender.audio_track().is_none() && sender.track().is_none());
         assert_eq!(sender.stream_id_bytes(), ids);
         let installed = sender.init_send_encodings();
         // Native audio drops all but the first encoding, then removes its RID.
@@ -136,9 +136,7 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     );
     assert!(peer.transceivers().unwrap().is_empty());
     assert_eq!(rejected_init.send_encodings()[0].ssrc(), Some(123));
-    let transceiver = peer
-        .add_media_transceiver_with_init(&track.as_media_track(), &init)
-        .unwrap();
+    let transceiver = peer.add_audio_transceiver_with_init(&track, &init).unwrap();
     let sender = transceiver.sender();
     assert_eq!(sender.stream_id_bytes(), init.stream_ids());
     assert_eq!(
@@ -152,7 +150,7 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     drop(track);
     drop(source);
     drop(factory);
-    assert_eq!(sender.track_reference().unwrap().id(), b"pcm");
+    assert_eq!(sender.audio_track().unwrap().id(), "pcm");
     assert!(sender.dtmf_sender().is_some());
     assert_eq!(peer.transceivers().unwrap().len(), 1);
 }
@@ -187,9 +185,7 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
     smaller.set_max_bitrate_bps(Some(64_000));
     smaller.set_scale_resolution_down_by(Some(2.0));
     init.set_send_encodings(&[encoding, smaller]);
-    let transceiver = peer
-        .add_media_transceiver_with_init(&track.as_media_track(), &init)
-        .unwrap();
+    let transceiver = peer.add_video_transceiver_with_init(&track, &init).unwrap();
     let sender = transceiver.sender();
     assert_eq!(transceiver.media_type(), MediaType::Video);
     assert_eq!(transceiver.direction_value(), init.direction());
@@ -204,7 +200,7 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
     drop(track);
     drop(source);
     drop(factory);
-    assert_eq!(sender.track_reference().unwrap().id(), b"camera");
+    assert_eq!(sender.track().unwrap().id(), "camera");
     assert!(sender.dtmf_sender().is_none());
     assert!(
         peer.transceivers()

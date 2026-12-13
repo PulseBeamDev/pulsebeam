@@ -2704,25 +2704,20 @@ std::unique_ptr<NativeVideoTrack> create_video_track(
   return std::make_unique<NativeVideoTrack>(std::move(state));
 }
 
-NativeMediaTrack::NativeMediaTrack(webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track) noexcept : track_(std::move(track)) {}
-NativeMediaTrack::~NativeMediaTrack() = default;
-const webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>& NativeMediaTrack::track() const noexcept { return track_; }
-rust::Vec<std::uint8_t> media_track_id(const NativeMediaTrack& track) noexcept {
-  rust::Vec<std::uint8_t> out; for (unsigned char c : track.track()->id()) out.push_back(c); return out;
+bool rtp_receiver_track_id(const NativeRtpReceiver& receiver, rust::Vec<std::uint8_t>& id) noexcept {
+  auto track = receiver.state()->receiver->track();
+  if (!track) return false;
+  for (unsigned char c : track->id()) id.push_back(c);
+  return true;
 }
-rust::Vec<std::uint8_t> media_track_kind(const NativeMediaTrack& track) noexcept {
-  rust::Vec<std::uint8_t> out; for (unsigned char c : track.track()->kind()) out.push_back(c); return out;
-}
-std::int32_t media_track_state(const NativeMediaTrack& track) noexcept { return static_cast<std::int32_t>(track.track()->state()); }
-bool media_track_enabled(const NativeMediaTrack& track) noexcept { return track.track()->enabled(); }
-bool media_track_set_enabled(const NativeMediaTrack& track, bool enabled) noexcept { return track.track()->set_enabled(enabled); }
-bool media_track_same_resource(const NativeMediaTrack& a, const NativeMediaTrack& b) noexcept { return a.track().get() == b.track().get(); }
-std::unique_ptr<NativeMediaTrack> video_track_reference(const NativeVideoTrack& track) noexcept { return std::make_unique<NativeMediaTrack>(track.state()->track); }
-std::unique_ptr<NativeMediaTrack> rtp_sender_track_reference(const NativeRtpSender& sender) noexcept {
-  auto track = sender.state()->sender->track(); return track ? std::make_unique<NativeMediaTrack>(std::move(track)) : nullptr;
-}
-std::unique_ptr<NativeMediaTrack> rtp_receiver_track_reference(const NativeRtpReceiver& receiver) noexcept {
-  auto track = receiver.state()->receiver->track(); return track ? std::make_unique<NativeMediaTrack>(std::move(track)) : nullptr;
+
+bool rtp_sender_set_track_enabled(const NativeRtpSender& sender, bool& enabled) noexcept {
+  auto track = sender.state()->sender->track();
+  if (!track) return false;
+  // SetEnabled reports a change, not the resulting state.
+  track->set_enabled(enabled);
+  enabled = track->enabled();
+  return true;
 }
 rust::String video_track_id(const NativeVideoTrack& track) noexcept {
   return track.state()->track->id();
@@ -3041,16 +3036,6 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(
   if (!result.ok()) { error = std::make_unique<NativeRtcError>(result.MoveError()); return nullptr; }
   return wrap_rtp_transceiver(result.MoveValue());
 }
-std::unique_ptr<NativeRtpTransceiver> peer_add_media_transceiver_value(
-    const NativePeerConnection& peer, const NativeMediaTrack& track, const NativeRtpTransceiverInit& init,
-    bool& valid, std::unique_ptr<NativeRtcError>& error) noexcept {
-  valid = transceiver_init_consumption_safe(init,
-      track.track()->kind() == webrtc::MediaStreamTrackInterface::kVideoKind);
-  if (!valid) return nullptr;
-  auto result = peer.peer()->AddTransceiver(track.track(), init.value());
-  if (!result.ok()) { error = std::make_unique<NativeRtcError>(result.MoveError()); return nullptr; }
-  return wrap_rtp_transceiver(result.MoveValue());
-}
 std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver(
     const NativePeerConnection& peer, const NativeVideoTrack& track,
     std::uint8_t direction, rust::Slice<const rust::String> rids,
@@ -3087,9 +3072,6 @@ bool peer_remove_track(const NativePeerConnection& peer,
   return true;
 }
 
-bool rtp_sender_set_media_track(const NativeRtpSender& sender, const NativeMediaTrack& track) noexcept {
-  return sender.sender()->SetTrack(track.track().get());
-}
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept {
   auto state = std::make_unique<NativeRtpSender::State>();

@@ -340,21 +340,7 @@ impl NativeSource {
         session: &mut rtc::Session<R>,
         enabled: bool,
     ) -> Result<bool, rtc::PeerError> {
-        let track = session
-            .sender_track_reference(self.sender)?
-            .ok_or_else(|| rtc::PeerError {
-                kind: rtc::PeerErrorKind::Closed,
-                message: "source is detached".into(),
-            })?;
-        let result = (|| {
-            // The setter reports state change, not success.
-            session.set_media_track_enabled(track, enabled)?;
-            session.media_track_enabled(track)
-        })();
-        let released = session.release_media_track_reference(track);
-        let enabled = result?;
-        released?;
-        Ok(enabled)
+        session.set_sender_enabled(self.sender, enabled)
     }
 
     pub fn encoding_state<R: rtc::SessionRuntime>(

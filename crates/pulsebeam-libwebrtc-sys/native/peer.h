@@ -301,9 +301,7 @@ std::uint8_t peer_request_receiver_stats(const NativePeerConnection&, const Nati
 std::uint8_t peer_request_stats_with_empty_selector(const NativePeerConnection&, bool, std::uint64_t) noexcept;
 bool peer_reconfigure_bandwidth_estimation(const NativePeerConnection&, bool allow_probe) noexcept;
 std::uint8_t peer_observe_channel_messages(const NativePeerConnection&, bool enabled) noexcept;
-class NativeMediaTrack;
 std::uint8_t peer_request_legacy_stats(const NativePeerConnection&, std::uint8_t, std::uint64_t) noexcept;
-std::uint8_t peer_request_legacy_stats_with_track(const NativePeerConnection&, const NativeMediaTrack&, std::uint8_t, std::uint64_t) noexcept;
 void peer_clear_stats_cache(const NativePeerConnection&) noexcept;
 FfiPeerEvent peer_take_event(const NativePeerConnection &peer) noexcept;
 FfiPeerEventObservation

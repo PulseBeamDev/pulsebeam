@@ -890,18 +890,12 @@ impl VideoSource {
             };
             let mut attached = false;
             for sender in peer.sender_snapshot() {
-                let matches = sender.track_reference().is_some_and(|reference| {
-                    reference.local_video().is_some_and(|track| {
-                        track
-                            .inner
-                            ._source
-                            .as_ref()
-                            .is_some_and(|source| Rc::ptr_eq(source, &self.inner))
-                            && ffi::media_track_same_resource(
-                                reference.native(),
-                                &ffi::video_track_reference(track.native()),
-                            )
-                    })
+                let matches = sender.track().is_some_and(|track| {
+                    track
+                        .inner
+                        ._source
+                        .as_ref()
+                        .is_some_and(|source| Rc::ptr_eq(source, &self.inner))
                 });
                 if matches {
                     attached = true;
@@ -1254,44 +1248,6 @@ struct TrackInner {
 }
 
 impl VideoTrack {
-    pub(crate) fn factory_context(&self) -> &Rc<FactoryInner> {
-        self.inner
-            ._factory
-            .as_ref()
-            .unwrap_or_else(|| &self.inner._peer.as_ref().unwrap()._factory)
-    }
-    pub(crate) fn media_track_owner(&self) -> crate::media_track::MediaTrackOwner {
-        match &self.inner._peer {
-            Some(peer) => {
-                let actual = ffi::video_track_reference(self.native());
-                for lease in peer.stream_inputs.borrow().values() {
-                    if ffi::media_track_same_resource(&actual, lease.track.native()) {
-                        return lease.track.source_owner();
-                    }
-                }
-                for lease in peer.sender_tracks.borrow().values() {
-                    let candidate = ffi::video_track_reference(lease.track.native());
-                    if ffi::media_track_same_resource(&actual, &candidate) {
-                        return crate::media_track::MediaTrackOwner::Video {
-                            _track: lease.track.clone(),
-                        };
-                    }
-                }
-                crate::media_track::MediaTrackOwner::Factory {
-                    _factory: peer._factory.clone(),
-                }
-            }
-            None => crate::media_track::MediaTrackOwner::Video {
-                _track: self.clone(),
-            },
-        }
-    }
-    pub fn as_media_track(&self) -> crate::MediaTrack {
-        crate::MediaTrack::from_native(
-            ffi::video_track_reference(self.native()),
-            self.media_track_owner(),
-        )
-    }
     pub(crate) fn local(
         native: cxx::UniquePtr<ffi::NativeVideoTrack>,
         factory: Rc<FactoryInner>,
@@ -2083,28 +2039,6 @@ impl RtpSender {
         (!native.is_null()).then(|| crate::DtmfSender::from_native(native, self.peer.clone()))
     }
 
-    pub fn track_reference(&self) -> Option<crate::MediaTrack> {
-        let native = ffi::rtp_sender_track_reference(self.native());
-        if native.is_null() {
-            return None;
-        }
-        let key = self.resource_key();
-        if let Some(lease) = self.peer.stream_inputs.borrow().get(&key)
-            && ffi::media_track_same_resource(&native, lease.track.native())
-        {
-            return Some(lease.track.clone());
-        }
-        let owner = if let Some(lease) = self.peer.sender_tracks.borrow().get(&key) {
-            lease.track.media_track_owner()
-        } else if let Some(lease) = self.peer.audio_sender_tracks.borrow().get(&key) {
-            lease.track.media_track_owner()
-        } else {
-            crate::media_track::MediaTrackOwner::Factory {
-                _factory: self.peer._factory.clone(),
-            }
-        };
-        Some(crate::MediaTrack::from_native(native, owner))
-    }
     pub(crate) fn resource_key(&self) -> usize {
         ffi::rtp_sender_identity(self.native())
     }
@@ -2134,54 +2068,6 @@ impl RtpSender {
             .or_else(|| Some(VideoTrack::remote(native, self.peer.clone())))
     }
 
-    /// SDK SetTrack for an existing audio or video sender. A false return is
-    /// the SDK rejection (for example a kind mismatch or stopped sender).
-    /// Accepted tracks retain their original Rust source and factory owners.
-    pub fn set_media_track(&self, track: Option<&crate::MediaTrack>) -> Result<bool, PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if let Some(track) = track {
-            if !Rc::ptr_eq(track.factory(), &self.peer._factory) {
-                return Err(PeerError {
-                    kind: PeerErrorKind::InvalidParameter,
-                    message: "track must belong to this peer factory".into(),
-                });
-            }
-            if let Some(video) = track.local_video() {
-                self.validate_video_replacement(video)?;
-            }
-        }
-        let accepted = match track {
-            Some(track) => ffi::rtp_sender_set_media_track(self.native(), track.native()),
-            None => ffi::rtp_sender_clear_track(self.native()),
-        };
-        if !accepted {
-            return Ok(false);
-        }
-        let key = self.resource_key();
-        self.peer.sender_tracks.borrow_mut().remove(&key);
-        self.peer.audio_sender_tracks.borrow_mut().remove(&key);
-        match track {
-            Some(track) => {
-                self.peer
-                    .stream_inputs
-                    .borrow_mut()
-                    .insert(key, crate::peer::SenderTrackLease::new(self, track.clone()));
-            }
-            None => {
-                self.peer.stream_inputs.borrow_mut().remove(&key);
-            }
-        }
-        if let Some(video) = track.and_then(crate::MediaTrack::local_video) {
-            video.register_encoded_sender(&self.peer);
-        }
-        self.peer.refresh_stream_inputs();
-        Ok(true)
-    }
     fn validate_video_replacement(&self, track: &VideoTrack) -> Result<(), PeerError> {
         let encodings = self.parameters()?.encodings.len();
         if track.is_direct_encoded()
@@ -2244,7 +2130,6 @@ impl RtpSender {
         if let Some(track) = track {
             track.register_encoded_sender(&self.peer);
         }
-        self.peer.refresh_stream_inputs();
         Ok(())
     }
 
@@ -2609,17 +2494,6 @@ impl From<PeerError> for RtpReceiverOperationError {
 }
 
 impl RtpReceiver {
-    pub fn track_reference(&self) -> Option<crate::MediaTrack> {
-        let native = ffi::rtp_receiver_track_reference(self.native());
-        (!native.is_null()).then(|| {
-            crate::MediaTrack::from_native(
-                native,
-                crate::media_track::MediaTrackOwner::Factory {
-                    _factory: self.peer._factory.clone(),
-                },
-            )
-        })
-    }
     pub fn same_resource(&self, other: &Self) -> bool {
         ffi::rtp_receiver_same_resource(self.native(), other.native())
     }

@@ -654,8 +654,6 @@ pub use task_queue_provider::{
 };
 mod stats;
 pub use stats::*;
-mod media_track;
-pub use media_track::{MediaTrack, MediaTrackKind, MediaTrackState};
 mod legacy_stats;
 pub use legacy_stats::*;
 mod timestamp;
@@ -911,15 +909,14 @@ pub use production::{
     SessionDtlsTransportId, SessionDtmfError, SessionDtmfSenderId, SessionEncodedImageCallbackId,
     SessionEncodedImageId, SessionEncodedVideoBufferId, SessionEvent, SessionFecOverrideId,
     SessionFrameDecryptorId, SessionFrameEncryptorId, SessionFrameTransformerId,
-    SessionIceTransportId, SessionMediaTrackId, SessionPeerId, SessionRawVideoBufferId,
-    SessionRawVideoFrameId, SessionReceiverId, SessionRuntime, SessionSctpTransportId,
-    SessionSctpTransportInformation, SessionSenderId, SessionSenderParametersOperationId,
-    SessionSframeDecrypterId, SessionSframeEncrypterId, SessionSourceId, SessionTrackId,
-    SessionTransceiverId, SessionTransportError, SessionVideoBufferPreparationId,
-    SessionVideoDecoderId, SessionVideoEncoderId, SessionVideoEncoderSelectorId,
-    SessionVideoObserverId, SessionVideoSinkId, SessionVideoSourceEncodedSinkId,
-    SessionVideoSourceViewId, SessionWritableEncodedBufferId, SessionWritableI420BufferId,
-    ThreadedRuntime,
+    SessionIceTransportId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
+    SessionReceiverId, SessionRuntime, SessionSctpTransportId, SessionSctpTransportInformation,
+    SessionSenderId, SessionSenderParametersOperationId, SessionSframeDecrypterId,
+    SessionSframeEncrypterId, SessionSourceId, SessionTrackId, SessionTransceiverId,
+    SessionTransportError, SessionVideoBufferPreparationId, SessionVideoDecoderId,
+    SessionVideoEncoderId, SessionVideoEncoderSelectorId, SessionVideoObserverId,
+    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
+    SessionWritableEncodedBufferId, SessionWritableI420BufferId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{

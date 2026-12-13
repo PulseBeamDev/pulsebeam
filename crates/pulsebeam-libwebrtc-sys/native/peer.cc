@@ -2376,7 +2376,7 @@ std::uint8_t peer_request_stats(const NativePeerConnection& peer,
   return 0;
 }
 
-static std::uint8_t RequestLegacyStats(const NativePeerConnection& peer, const NativeMediaTrack* selector, std::uint8_t level, std::uint64_t id) noexcept {
+std::uint8_t peer_request_legacy_stats(const NativePeerConnection& peer, std::uint8_t level, std::uint64_t id) noexcept {
   const auto& state = peer.state();
   const auto status = state->events->BeginStats(id); if (status != 0) return status;
   auto observer = webrtc::make_ref_counted<LegacyStatsObserver>(state->events, id, state->signaling_thread);
@@ -2384,18 +2384,12 @@ static std::uint8_t RequestLegacyStats(const NativePeerConnection& peer, const N
   // returning true. False posts no observer continuation. Preserve any earlier
   // unrelated posts from synchronous UpdateStats; never dispatch them here.
   const bool accepted = state->legacy_continuation.Capture(state->signaling_thread, [&] {
-    return state->peer->GetStats(observer.get(), selector ? selector->track().get() : nullptr,
+    return state->peer->GetStats(observer.get(), nullptr,
         static_cast<webrtc::PeerConnectionInterface::StatsOutputLevel>(level));
   });
   if (!accepted) { state->events->RejectStats(id); return 5; }
   state->legacy_operation = id;
   return 0;
-}
-std::uint8_t peer_request_legacy_stats(const NativePeerConnection& peer, std::uint8_t level, std::uint64_t id) noexcept {
-  return RequestLegacyStats(peer, nullptr, level, id);
-}
-std::uint8_t peer_request_legacy_stats_with_track(const NativePeerConnection& peer, const NativeMediaTrack& selector, std::uint8_t level, std::uint64_t id) noexcept {
-  return RequestLegacyStats(peer, &selector, level, id);
 }
 std::uint8_t peer_request_sender_stats(const NativePeerConnection& peer, const NativeRtpSender& sender, std::uint64_t id) noexcept {
   const auto& state = peer.state();

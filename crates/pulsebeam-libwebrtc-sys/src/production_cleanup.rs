@@ -59,7 +59,6 @@ impl<R: SessionRuntime> Session<R> {
             receiver_observers: std::mem::take(&mut self.receiver_observers),
             channels: std::mem::take(&mut self.channels),
             video_sinks: std::mem::take(&mut self.video_sinks),
-            media_tracks: std::mem::take(&mut self.media_tracks),
             transceivers: std::mem::take(&mut self.transceivers),
             senders: std::mem::take(&mut self.senders),
             receivers: std::mem::take(&mut self.receivers),

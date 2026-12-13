@@ -10,7 +10,6 @@
 #include "pulsebeam-webrtc-sys/native/desktop_frame.h"
 
 namespace webrtc {
-class MediaStreamTrackInterface;
 class RtpSenderInterface;
 class RtpReceiverInterface;
 class RtpTransceiverInterface;
@@ -158,26 +157,11 @@ class NativeVideoSource final {
   std::unique_ptr<State> state_;
 };
 
-class NativeMediaTrack final {
- public:
-  explicit NativeMediaTrack(webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track) noexcept;
-  ~NativeMediaTrack();
-  const webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>& track() const noexcept;
- private:
-  webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track_;
-};
-rust::Vec<std::uint8_t> media_track_id(const NativeMediaTrack&) noexcept;
-rust::Vec<std::uint8_t> media_track_kind(const NativeMediaTrack&) noexcept;
-std::int32_t media_track_state(const NativeMediaTrack&) noexcept;
-bool media_track_enabled(const NativeMediaTrack&) noexcept;
-bool media_track_set_enabled(const NativeMediaTrack&, bool) noexcept;
-bool media_track_same_resource(const NativeMediaTrack&, const NativeMediaTrack&) noexcept;
 class NativeVideoTrack;
 class NativeRtpSender;
 class NativeRtpReceiver;
-std::unique_ptr<NativeMediaTrack> video_track_reference(const NativeVideoTrack&) noexcept;
-std::unique_ptr<NativeMediaTrack> rtp_sender_track_reference(const NativeRtpSender&) noexcept;
-std::unique_ptr<NativeMediaTrack> rtp_receiver_track_reference(const NativeRtpReceiver&) noexcept;
+bool rtp_receiver_track_id(const NativeRtpReceiver&, rust::Vec<std::uint8_t>&) noexcept;
+bool rtp_sender_set_track_enabled(const NativeRtpSender&, bool&) noexcept;
 
 class NativeVideoTrack final {
  public:
@@ -269,7 +253,6 @@ class NativeRtpTransceiver;
 bool transceiver_init_consumption_safe(const NativeRtpTransceiverInit&, bool video) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_transceiver_value(const NativePeerConnection&, std::int32_t, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(const NativePeerConnection&, const NativeVideoTrack&, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
-std::unique_ptr<NativeRtpTransceiver> peer_add_media_transceiver_value(const NativePeerConnection&, const NativeMediaTrack&, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
 class NativeSetParametersOperation final {
  public:
   struct State;
@@ -566,7 +549,6 @@ bool close_encoded_video_sink(const NativeEncodedVideoSink& sink) noexcept;
 std::unique_ptr<NativeRtpReceiver> wrap_rtp_receiver(
     webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner = nullptr) noexcept;
-bool rtp_sender_set_media_track(const NativeRtpSender&, const NativeMediaTrack&) noexcept;
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept;
 std::unique_ptr<NativeRtpReceiver> rtp_transceiver_receiver(

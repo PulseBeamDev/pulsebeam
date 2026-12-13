@@ -23,16 +23,13 @@ fn finish(
     panic!("controlled SDP callback did not complete");
 }
 #[test]
-fn selected_foreign_origin_retires_without_clock_or_caller_queue_progress() {
+fn close_retires_pending_stats_without_clock_or_caller_queue_progress() {
     let _guard = CONTROLLED.lock().unwrap_or_else(|e| e.into_inner());
     {
         let world = ControlledWorld::acquire(920, Duration::from_secs(3)).unwrap();
         let network = world.create_network().unwrap();
         let endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 91, 10, 1).into())
-            .unwrap();
-        let other = network
-            .register_endpoint(Ipv4Addr::new(10, 91, 10, 2).into())
             .unwrap();
         let input = EncodedVideoInput::new().unwrap();
         let factory = world
@@ -56,18 +53,6 @@ fn selected_foreign_origin_retires_without_clock_or_caller_queue_progress() {
             .unwrap();
         let offer = finish(&world, &peer, peer.create_offer().unwrap()).unwrap();
         finish(&world, &peer, peer.set_local_description(offer).unwrap());
-        let foreign = world
-            .peer_factory_builder()
-            .unwrap()
-            .network_manager(other.network_manager().unwrap())
-            .packet_socket_factory(other.packet_socket_factory().unwrap())
-            .build()
-            .unwrap();
-        let source = foreign.create_video_source().unwrap();
-        let video = foreign
-            .create_video_track("controlled-remembered", &source)
-            .unwrap();
-        let selected = video.as_media_track();
         let caller = world
             .create_queue("not-a-legacy-continuation", QueuePriority::Normal)
             .unwrap();
@@ -76,13 +61,9 @@ fn selected_foreign_origin_retires_without_clock_or_caller_queue_progress() {
         assert!(caller.post_local(move || flag.set(true)).unwrap());
         let now = world.now();
         let id = peer
-            .request_legacy_stats_with_track(Some(&selected), LegacyStatsOutputLevel::Debug)
+            .request_legacy_stats(LegacyStatsOutputLevel::Debug)
             .unwrap();
         assert_eq!(peer.event_observation().pending_operations, 1);
-        drop(selected);
-        drop(video);
-        drop(source);
-        drop(foreign);
         peer.close().unwrap();
         assert_eq!(world.now(), now);
         assert!(!ran.get(), "close dispatched a caller-owned queue");
@@ -94,7 +75,7 @@ fn selected_foreign_origin_retires_without_clock_or_caller_queue_progress() {
                     assert!(done.result.is_err());
                 }
                 PeerConnectionEvent::LegacyStats(value) if value.operation_id == id => {
-                    panic!("close secretly completed selected legacy work")
+                    panic!("close secretly completed legacy work")
                 }
                 _ => {}
             }

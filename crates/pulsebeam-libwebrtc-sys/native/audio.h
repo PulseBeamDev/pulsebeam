@@ -79,8 +79,6 @@ std::uint64_t audio_observer_take_dropped(const NativeAudioObserver& observer) n
 void audio_observer_close(const NativeAudioObserver& observer) noexcept;
 
 class NativeAudioTrack;
-class NativeMediaTrack;
-std::unique_ptr<NativeMediaTrack> audio_track_reference(const NativeAudioTrack&) noexcept;
 class NativeAudioSource final {
  public:
   struct State;

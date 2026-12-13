@@ -358,7 +358,7 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
         let installed = session.sender_audio_source_view(sender).unwrap().unwrap();
         assert!(session.audio_source_views_same(local, installed).unwrap());
         assert!(!session.audio_source_views_same(local, remote).unwrap());
-        let retained_track = session.receiver_track_reference(receiver).unwrap().unwrap();
+        let track_id = session.receiver_track_id(receiver).unwrap();
         let cap = std::num::NonZeroUsize::new(2).unwrap();
         let volume = session.observe_audio_source_volume(remote, cap).unwrap();
         let state = session.observe_audio_source_changes(remote, cap).unwrap();
@@ -370,27 +370,17 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
             session,
             call,
             (
-                alias,
-                installed,
-                volume,
-                state,
-                track,
-                producer,
-                receiver,
-                retained_track,
+                alias, installed, volume, state, track, producer, receiver, track_id,
             ),
             warm,
         )
     })
     .join()
     .unwrap();
-    let (session, later) = thread::spawn(move || {
+    let (session, later, retained) = thread::spawn(move || {
         let mut session = session;
-        let (alias, installed, volume, _, track, producer, receiver, retained_track) = retained;
-        assert_eq!(
-            session.receiver_track_reference(receiver).unwrap(),
-            Some(retained_track)
-        );
+        let (alias, installed, volume, _, track, producer, receiver, ref track_id) = retained;
+        assert_eq!(&session.receiver_track_id(receiver).unwrap(), track_id);
         assert_eq!(session.sender_audio_processor(sender).unwrap(), None);
         assert_eq!(session.receiver_audio_processor(receiver).unwrap(), None);
         for value in [0.0, 0.25, 0.5] {
@@ -430,16 +420,16 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
         session.close_audio_observer(producer).unwrap();
         session.release_audio_source_view(alias);
         session.release_audio_source_view(installed);
-        (session, later)
+        (session, later, retained)
     })
     .join()
     .unwrap();
     thread::spawn(move || {
         let mut session = session;
-        let (_, _, volume, state, track, producer, _, retained_track) = retained;
+        let (_, _, volume, state, track, producer, receiver, track_id) = retained;
         assert_eq!(
-            session.media_track_kind(retained_track).unwrap(),
-            MediaTrackKind::Audio
+            session.receiver_media_type(receiver).unwrap(),
+            MediaType::Audio
         );
         assert_eq!(
             session.try_audio_observer_event(volume).unwrap(),
@@ -466,10 +456,7 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
         assert_eq!(session.try_audio_observer_event(producer).unwrap(), None);
         session.close_peer(peers[0]).unwrap();
         session.close_peer(peers[1]).unwrap();
-        assert!(!session.media_track_id(retained_track).unwrap().is_empty());
-        session
-            .release_media_track_reference(retained_track)
-            .unwrap();
+        assert_eq!(session.receiver_track_id(receiver).unwrap(), track_id);
         session.close_audio_observer(state).unwrap();
         assert_eq!(
             session.try_audio_observer_event(state).unwrap(),
@@ -1070,9 +1057,8 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         session
             .replace_video_source(sender, Some(replacement), "replacement")
             .unwrap();
-        let installed = session.sender_track_reference(sender).unwrap().unwrap();
-        assert_eq!(session.media_track_id(installed).unwrap(), b"replacement");
-        session.release_media_track_reference(installed).unwrap();
+        assert!(!session.set_sender_enabled(sender, false).unwrap());
+        assert!(session.set_sender_enabled(sender, true).unwrap());
         let replacement_pcm = session.create_pcm_source().unwrap();
         session
             .replace_audio_source(audio_sender, Some(replacement_pcm), "replacement-pcm")

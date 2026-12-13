@@ -802,29 +802,6 @@ struct TrackInner {
 }
 
 impl AudioTrack {
-    pub(crate) fn factory_context(&self) -> &Rc<FactoryInner> {
-        &self.inner._factory
-    }
-    pub(crate) fn media_track_owner(&self) -> crate::media_track::MediaTrackOwner {
-        // General SDK track references retain source/factory roles, never a
-        // received PeerInner that could create a selecting/sending peer cycle.
-        // Typed AudioTrack aliases continue to retain their received origin.
-        if self.inner._peer.is_some() {
-            crate::media_track::MediaTrackOwner::Factory {
-                _factory: self.inner._factory.clone(),
-            }
-        } else {
-            crate::media_track::MediaTrackOwner::Audio {
-                _track: self.clone(),
-            }
-        }
-    }
-    pub fn as_media_track(&self) -> crate::MediaTrack {
-        crate::MediaTrack::from_native(
-            ffi::audio_track_reference(self.native()),
-            self.media_track_owner(),
-        )
-    }
     pub(crate) fn local(
         native: cxx::UniquePtr<ffi::NativeAudioTrack>,
         factory: Rc<FactoryInner>,
@@ -1008,12 +985,6 @@ impl crate::RtpSender {
         {
             return Some(track.track.clone());
         }
-        if let Some(lease) = self.peer.stream_inputs.borrow().get(&self.resource_key())
-            && let Some(track) = lease.track.local_audio()
-            && ffi::audio_tracks_same(track.native(), native.as_ref().expect("native audio track"))
-        {
-            return Some(track.clone());
-        }
         Some(AudioTrack::received(native, self.peer.clone()))
     }
     /// Replace or detach the actual native audio track without rebuilding its
@@ -1064,7 +1035,6 @@ impl crate::RtpSender {
             }
         }
         drop(retained);
-        self.peer.refresh_stream_inputs();
         Ok(())
     }
 }

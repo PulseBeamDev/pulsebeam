@@ -903,9 +903,6 @@ std::unique_ptr<NativeAudioTrack> create_audio_track(
   state->opus_frames = source.state()->encoded_channels != 0;
   return std::make_unique<NativeAudioTrack>(std::move(state));
 }
-std::unique_ptr<NativeMediaTrack> audio_track_reference(const NativeAudioTrack& track) noexcept {
-  return std::make_unique<NativeMediaTrack>(track.state()->track);
-}
 std::unique_ptr<NativeAudioSink> audio_track_attach_sink(const NativeAudioTrack& track) noexcept {
   if (track.state()->opus_frames || !track.state()->signaling_thread || !track.state()->track ||
       track.state()->track->state() != webrtc::MediaStreamTrackInterface::kLive)

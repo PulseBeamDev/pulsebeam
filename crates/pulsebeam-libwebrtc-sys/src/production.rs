@@ -97,8 +97,7 @@ resource_id!(
     SessionDtmfSenderId,
     SessionDtlsTransportId,
     SessionSctpTransportId,
-    SessionIceTransportId,
-    SessionMediaTrackId
+    SessionIceTransportId
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
@@ -420,7 +419,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     receiver_observers: HashMap<SessionReceiverId, Resource<crate::RtpReceiverObserver>>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
     media_sinks: HashMap<SessionReceiverId, MediaSink>,
-    media_tracks: HashMap<SessionMediaTrackId, Resource<crate::MediaTrack>>,
     transceivers: HashMap<SessionTransceiverId, Resource<Transceiver>>,
     senders: HashMap<SessionSenderId, Resource<RtpSender>>,
     receivers: HashMap<SessionReceiverId, Resource<RtpReceiver>>,
@@ -1226,7 +1224,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             audio_track_processors: HashMap::new(),
-            media_tracks: HashMap::new(),
             sources: HashMap::new(),
             #[cfg(feature = "native")]
             desktop_options: HashMap::new(),
@@ -1391,25 +1388,6 @@ impl<R: SessionRuntime> Session<R> {
         self.check_open()?;
         self.peer(peer)?.reconfigure_bandwidth_estimation(settings)
     }
-    /// Generic SDK SetTrack for existing audio/video senders. None detaches.
-    /// The boolean is the native acceptance result, not a fabricated RTCError.
-    pub fn set_sender_track(
-        &mut self,
-        sender: SessionSenderId,
-        track: Option<SessionMediaTrackId>,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
-        let track = track
-            .map(|id| {
-                self.media_tracks
-                    .get(&id)
-                    .map(|r| &r.value)
-                    .ok_or_else(missing)
-            })
-            .transpose()?;
-        sender.set_media_track(track)
-    }
     pub fn set_data_channel_message_observation(
         &mut self,
         peer: SessionPeerId,
@@ -1513,26 +1491,6 @@ impl<R: SessionRuntime> Session<R> {
         self.check_open()?;
         let peer = self.peer(peer)?;
         Self::submit_operation(peer, |p| p.request_legacy_stats(level))
-    }
-    pub fn request_legacy_stats_with_track(
-        &mut self,
-        peer: SessionPeerId,
-        selector: Option<SessionMediaTrackId>,
-        level: crate::LegacyStatsOutputLevel,
-    ) -> Result<OperationId, crate::LegacyStatsRequestError> {
-        self.check_open()?;
-        let selector = selector
-            .map(|id| {
-                self.media_tracks
-                    .get(&id)
-                    .map(|r| r.value.clone())
-                    .ok_or_else(missing)
-            })
-            .transpose()?;
-        let peer = self.peer(peer)?;
-        Self::submit_operation(peer, |p| {
-            p.request_legacy_stats_with_track(selector.as_ref(), level)
-        })
     }
     pub fn request_sender_stats(
         &mut self,
@@ -4051,35 +4009,6 @@ impl<R: SessionRuntime> Session<R> {
         Ok(source.take_encoder_error())
     }
 
-    /// Construct a baseline owning track without implicitly adding a transceiver.
-    pub fn create_opus_track(
-        &mut self,
-        peer: SessionPeerId,
-        source: SessionSourceId,
-        track_id: &str,
-    ) -> Result<SessionMediaTrackId, PeerError> {
-        self.check_open()?;
-        self.peers.get(&peer).ok_or_else(missing)?;
-        let Some(Source::Opus(source)) = self.sources.get(&source) else {
-            return Err(missing());
-        };
-        let track = self.factory.create_encoded_audio_track(track_id, source)?;
-        self.insert_media_track(peer, track.as_media_track())
-    }
-    pub fn create_video_track(
-        &mut self,
-        peer: SessionPeerId,
-        source: SessionSourceId,
-        track_id: &str,
-    ) -> Result<SessionMediaTrackId, PeerError> {
-        self.check_open()?;
-        self.peers.get(&peer).ok_or_else(missing)?;
-        let Some(Source::Video(source)) = self.sources.get(&source) else {
-            return Err(missing());
-        };
-        let track = source.create_track(&self.factory, track_id)?;
-        self.insert_media_track(peer, track.as_media_track())
-    }
     pub fn publish_pcm(
         &mut self,
         peer: SessionPeerId,
@@ -4155,24 +4084,6 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<SessionTransceiverId, crate::RtpSenderOperationError> {
         self.check_open()?;
         let value = self.peer(peer)?.add_transceiver(kind, init)?;
-        Ok(self.insert_transceiver(peer, value)?)
-    }
-
-    /// Install an existing owning SDK track, including a receiver's track, into
-    /// another transceiver in this session without rebuilding its source.
-    /// The unresolved allocator-priority qualification is the same as for
-    /// [`PeerConnection::add_media_transceiver_with_init`].
-    pub fn add_media_transceiver_with_init(
-        &mut self,
-        peer: SessionPeerId,
-        track: SessionMediaTrackId,
-        init: &crate::RtpTransceiverInit,
-    ) -> Result<SessionTransceiverId, crate::RtpSenderOperationError> {
-        self.check_open()?;
-        let track = &self.media_tracks.get(&track).ok_or_else(missing)?.value;
-        let value = self
-            .peer(peer)?
-            .add_media_transceiver_with_init(track, init)?;
         Ok(self.insert_transceiver(peer, value)?)
     }
 
@@ -4315,103 +4226,31 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .receiver)
     }
-    fn insert_media_track(
-        &mut self,
-        peer: SessionPeerId,
-        value: crate::MediaTrack,
-    ) -> Result<SessionMediaTrackId, PeerError> {
-        if let Some((&id, _)) = self
-            .media_tracks
-            .iter()
-            .find(|(_, r)| r.value.same_resource(&value))
-        {
-            return Ok(id);
+    pub fn receiver_track_id(&self, receiver: SessionReceiverId) -> Result<Vec<u8>, PeerError> {
+        let receiver = &self.receivers.get(&receiver).ok_or_else(missing)?.value;
+        let mut id = Vec::new();
+        if !crate::ffi::rtp_receiver_track_id(receiver.native(), &mut id) {
+            return Err(error(
+                PeerErrorKind::InvalidState,
+                "native receiver has no track",
+            ));
         }
-        let id = SessionMediaTrackId(next_id()?);
-        self.media_tracks.insert(id, Resource { peer, value });
         Ok(id)
     }
-    pub fn sender_track_reference(
+
+    pub fn set_sender_enabled(
         &mut self,
         sender: SessionSenderId,
-    ) -> Result<Option<SessionMediaTrackId>, PeerError> {
-        let sender = self.senders.get(&sender).ok_or_else(missing)?;
-        let peer = sender.peer;
-        sender
-            .value
-            .track_reference()
-            .map(|track| self.insert_media_track(peer, track))
-            .transpose()
-    }
-    pub fn receiver_track_reference(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<SessionMediaTrackId>, PeerError> {
-        let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let peer = receiver.peer;
-        receiver
-            .value
-            .track_reference()
-            .map(|track| self.insert_media_track(peer, track))
-            .transpose()
-    }
-    /// Release this actor reference. Accepted native work retains its own lease.
-    pub fn release_media_track_reference(
-        &mut self,
-        track: SessionMediaTrackId,
-    ) -> Result<(), PeerError> {
-        self.media_tracks.remove(&track).ok_or_else(missing)?;
-        Ok(())
-    }
-    pub fn media_track_id(&mut self, track: SessionMediaTrackId) -> Result<Vec<u8>, PeerError> {
-        Ok(self
-            .media_tracks
-            .get(&track)
-            .ok_or_else(missing)?
-            .value
-            .id())
-    }
-    pub fn media_track_kind(
-        &mut self,
-        track: SessionMediaTrackId,
-    ) -> Result<crate::MediaTrackKind, PeerError> {
-        Ok(self
-            .media_tracks
-            .get(&track)
-            .ok_or_else(missing)?
-            .value
-            .kind())
-    }
-    pub fn media_track_state(
-        &mut self,
-        track: SessionMediaTrackId,
-    ) -> Result<crate::MediaTrackState, PeerError> {
-        Ok(self
-            .media_tracks
-            .get(&track)
-            .ok_or_else(missing)?
-            .value
-            .state())
-    }
-    pub fn media_track_enabled(&mut self, track: SessionMediaTrackId) -> Result<bool, PeerError> {
-        Ok(self
-            .media_tracks
-            .get(&track)
-            .ok_or_else(missing)?
-            .value
-            .enabled())
-    }
-    pub fn set_media_track_enabled(
-        &mut self,
-        track: SessionMediaTrackId,
-        enabled: bool,
+        mut enabled: bool,
     ) -> Result<bool, PeerError> {
-        Ok(self
-            .media_tracks
-            .get(&track)
-            .ok_or_else(missing)?
-            .value
-            .set_enabled(enabled))
+        self.check_open()?;
+        let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
+        if sender.peer.closed.get()
+            || !crate::ffi::rtp_sender_set_track_enabled(sender.native(), &mut enabled)
+        {
+            return Err(error(PeerErrorKind::Closed, "source is detached"));
+        }
+        Ok(enabled)
     }
     /// Register the actual SDK sender slot with explicit bounded polling.
     pub fn register_sender_packet_observer(

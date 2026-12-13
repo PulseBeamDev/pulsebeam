@@ -5696,24 +5696,13 @@ pub(super) mod ffi {
         type NativeScreenCapture;
         type NativeCamera;
         type NativeVideoSource;
-        type NativeMediaTrack;
         fn peer_reconfigure_bandwidth_estimation(
             peer: &NativePeerConnection,
             allow_probe: bool,
         ) -> bool;
         fn peer_observe_channel_messages(peer: &NativePeerConnection, enabled: bool) -> u8;
-        fn media_track_id(track: &NativeMediaTrack) -> Vec<u8>;
-        fn media_track_kind(track: &NativeMediaTrack) -> Vec<u8>;
-        fn media_track_state(track: &NativeMediaTrack) -> i32;
-        fn media_track_enabled(track: &NativeMediaTrack) -> bool;
-        fn media_track_set_enabled(track: &NativeMediaTrack, enabled: bool) -> bool;
-        fn media_track_same_resource(a: &NativeMediaTrack, b: &NativeMediaTrack) -> bool;
-        fn video_track_reference(track: &NativeVideoTrack) -> UniquePtr<NativeMediaTrack>;
-        fn audio_track_reference(track: &NativeAudioTrack) -> UniquePtr<NativeMediaTrack>;
-        fn rtp_sender_track_reference(sender: &NativeRtpSender) -> UniquePtr<NativeMediaTrack>;
-        fn rtp_receiver_track_reference(
-            receiver: &NativeRtpReceiver,
-        ) -> UniquePtr<NativeMediaTrack>;
+        fn rtp_receiver_track_id(receiver: &NativeRtpReceiver, id: &mut Vec<u8>) -> bool;
+        fn rtp_sender_set_track_enabled(sender: &NativeRtpSender, enabled: &mut bool) -> bool;
         type NativeVideoSourceView;
         type NativeVideoSourceEncodedSink;
         type NativeVideoObserver;
@@ -7354,7 +7343,6 @@ pub(super) mod ffi {
             transport: &NativeIceTransport,
             field: u8,
         ) -> FfiIceInternalValue;
-        fn rtp_sender_set_media_track(sender: &NativeRtpSender, track: &NativeMediaTrack) -> bool;
         type NativeRtpSender;
         type NativeRtpSenderObserver;
         fn rtp_sender_observer(value: &NativeRtpSender) -> UniquePtr<NativeRtpSenderObserver>;
@@ -8163,12 +8151,6 @@ pub(super) mod ffi {
             level: u8,
             operation_id: u64,
         ) -> u8;
-        fn peer_request_legacy_stats_with_track(
-            peer: &NativePeerConnection,
-            selector: &NativeMediaTrack,
-            level: u8,
-            operation_id: u64,
-        ) -> u8;
         fn peer_clear_stats_cache(peer: &NativePeerConnection);
         fn peer_set_bitrate(
             peer: &NativePeerConnection,
@@ -8656,13 +8638,6 @@ pub(super) mod ffi {
         fn peer_add_video_transceiver_value(
             peer: &NativePeerConnection,
             track: &NativeVideoTrack,
-            init: &NativeRtpTransceiverInit,
-            valid: &mut bool,
-            error: &mut UniquePtr<NativeRtcError>,
-        ) -> UniquePtr<NativeRtpTransceiver>;
-        fn peer_add_media_transceiver_value(
-            peer: &NativePeerConnection,
-            track: &NativeMediaTrack,
             init: &NativeRtpTransceiverInit,
             valid: &mut bool,
             error: &mut UniquePtr<NativeRtcError>,
