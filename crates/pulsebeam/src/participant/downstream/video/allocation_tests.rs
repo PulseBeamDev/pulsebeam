@@ -44,6 +44,7 @@ fn view<'a>(track: &'a Track, key: DownstreamSlotKey, mid: &str, priority: u32) 
         mid: Mid::from(mid),
         max_height: 720,
         height_ceiling: None,
+        exact_target: None,
         min_height: 180,
         min_fps: 0,
         priority,
@@ -154,6 +155,14 @@ fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
         allocate(&slot, 1_250_000, &states),
         (DecodeTargetSelection::Target(0), Bitrate::from(700_000))
     );
+    slot.exact_target = pulsebeam_core::dd::evidence::DecodeTarget::new(2);
+    assert_eq!(
+        allocate(&slot, 1_250_000, &states).0,
+        DecodeTargetSelection::Target(2)
+    );
+    slot.exact_target = pulsebeam_core::dd::evidence::DecodeTarget::new(1);
+    assert!(engine.choices(&slot).is_empty());
+    slot.exact_target = None;
     slot.min_fps = 25;
     assert_eq!(
         allocate(&slot, 1_250_000, &states).0,

@@ -176,7 +176,11 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
                 && match (&intent.action, &request.attachment) {
                     (_, None) => true,
                     (Some(Action::Retire(_) | Action::Selector(_)), Some(_)) => false,
-                    (_, Some(Attachment::Lite(instance))) => valid_lite_instance(instance),
+                    (action, Some(Attachment::Lite(instance))) => {
+                        valid_lite_instance(instance)
+                            && (!instance.require_descriptor
+                                || matches!(action, Some(Action::Publication(value)) if value.data_delivery.is_none()))
+                    }
                     (_, Some(Attachment::Web(instance))) => valid_web_instance(instance),
                     (Some(Action::Publication(value)), Some(Attachment::WebByte(instance))) => {
                         value.binding_id.is_none()
@@ -216,6 +220,9 @@ impl TryFrom<&super::RtpParameters> for WebRtpInstance {
                 .encodings
                 .iter()
                 .map(|encoding| {
+                    if encoding.require_descriptor {
+                        return Err(Error::Structure);
+                    }
                     Ok(super::web_rtp_instance::Encoding {
                         primary: encoding.ssrc.ok_or(Error::Structure)?,
                         repair: encoding.rtx_ssrc,
@@ -968,6 +975,7 @@ mod tests {
             generation: 1,
             intent: Some(decode_intent(PUBLISH, MAX_CONTROL_BYTES).unwrap()),
             attachment: Some(Attachment::Lite(LiteRtpInstance {
+                require_descriptor: true,
                 mid: "track".into(),
                 primary: 42,
                 repair: Some(43),

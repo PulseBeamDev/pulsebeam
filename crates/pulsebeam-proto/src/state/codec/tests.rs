@@ -907,6 +907,7 @@ fn rtp() -> RtpParameters {
             },
         ],
         encodings: vec![RtpEncodingParameters {
+            require_descriptor: false,
             ssrc: Some(0),
             rtx_ssrc: None,
             rid: String::new(),

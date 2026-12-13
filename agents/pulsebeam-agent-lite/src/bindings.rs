@@ -127,9 +127,15 @@ struct Admission {
     at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forwarding {
+    Whole,
+    DescriptorRequired,
+}
+
 struct SendLeg<'a> {
     rtp: &'a RtpBinding,
-    primary: u32,
+    instance: &'a LiteRtpInstance,
     scope: MediaScope,
     next: &'a mut u64,
 }
@@ -138,6 +144,13 @@ pub use pulsebeam_rtc::{
     MediaPayloadBitrate, MediaScope, ReceiverReport, RejectedRtp, RtpExtension, RtpPacket,
     RtpPayload, SenderReport, WriteError,
 };
+
+fn has_metadata(instance: &LiteRtpInstance, extensions: &[RtpExtension]) -> bool {
+    !instance.require_descriptor
+        || extensions.iter().any(|extension| {
+            extension.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI && !extension.value.is_empty()
+        })
+}
 
 /// One normalized primary. The immutable bytes can be shared with independent consumers.
 pub struct Primary<'a> {
@@ -196,9 +209,12 @@ impl<'a> Sender<'a> {
 
     pub fn payload_budget(&self, extensions: &[RtpExtension]) -> Option<usize> {
         let installed = self.installed.as_ref()?;
+        if !has_metadata(installed.instance, extensions) {
+            return None;
+        }
         installed
             .rtp
-            .udp_payload_budget(installed.primary, extensions, self.max_udp_bytes)
+            .udp_payload_budget(installed.instance.primary, extensions, self.max_udp_bytes)
     }
 
     /// Wake the shared pump on this deadline or on new input.
@@ -215,7 +231,7 @@ impl<'a> Sender<'a> {
     ) -> Result<Ready<'a>, RejectedRtp<RtpPayload>> {
         let Some(SendLeg {
             rtp,
-            primary,
+            instance,
             scope,
             next,
         }) = self.installed
@@ -225,12 +241,18 @@ impl<'a> Sender<'a> {
                 packet,
             });
         };
+        if !has_metadata(instance, &packet.extensions) {
+            return Err(RejectedRtp {
+                reason: WriteError::InvalidRtp,
+                packet,
+            });
+        }
         let prepared = self
             .rtc
             .prepare_rtp_bounded(
                 at,
                 &rtp.mid,
-                Some(primary),
+                Some(instance.primary),
                 packet.positioned(*next),
                 BoundedRtp {
                     max_wire_bytes: self.max_udp_bytes,
@@ -547,6 +569,7 @@ impl Bindings {
         &mut self,
         preparation: &Preparation,
         cname: &str,
+        forwarding: Forwarding,
         mut entropy: impl FnMut() -> Option<u32>,
     ) -> Result<Prepared, Error> {
         let generation = preparation.generation();
@@ -582,6 +605,7 @@ impl Bindings {
             primary,
             repair,
             cname: cname.into(),
+            require_descriptor: forwarding == Forwarding::DescriptorRequired,
         };
         let initial = if preparation.direction() == Direction::ClientToEdge {
             let [a, b, ..] = entropy().ok_or(Error::Ssrc)?.to_be_bytes();
@@ -794,7 +818,7 @@ impl Bindings {
                 {
                     Some(SendLeg {
                         rtp: &installed.rtp,
-                        primary: installed.instance.primary,
+                        instance: &installed.instance,
                         scope,
                         next: &mut installed.next,
                     })

@@ -90,6 +90,7 @@ fn parameters(binding: &client::Binding) -> anyhow::Result<wire::RtpParameters> 
             .encodings
             .iter()
             .map(|encoding| wire::RtpEncodingParameters {
+                require_descriptor: false,
                 ssrc: encoding.primary,
                 rtx_ssrc: encoding.repair,
                 rid: encoding.rid.clone().unwrap_or_default(),

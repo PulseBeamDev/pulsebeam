@@ -248,6 +248,7 @@ pub(crate) fn resolve_media(
             encodings: vec![wire::RtpEncodingParameters {
                 ssrc: Some(instance.primary),
                 rtx_ssrc: instance.repair,
+                require_descriptor: instance.require_descriptor,
                 ..Default::default()
             }],
             rtcp: Some(wire::RtcpParameters {

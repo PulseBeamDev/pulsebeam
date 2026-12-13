@@ -66,7 +66,7 @@ fn spec(enabled: bool) -> wire::ResourceSpec {
                     mid: "mic".into(),
                     codec: Some(wire::RtpCodecParameters { payload_type: Some(111), rtx_payload_type: None, feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()], format: Some(opus()) }),
                     header_extensions: vec![wire::RtpHeaderExtensionParameters { id: 1, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.as_str().into() }, wire::RtpHeaderExtensionParameters { id: 2, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01.as_str().into() }],
-                    encodings: vec![wire::RtpEncodingParameters { ssrc: Some(0), rtx_ssrc: None, rid: String::new(), scalability_mode: None }],
+                    encodings: vec![wire::RtpEncodingParameters { require_descriptor: false, ssrc: Some(0), rtx_ssrc: None, rid: String::new(), scalability_mode: None }],
                     rtcp: Some(wire::RtcpParameters { cname: "component-source-cname".into(), reduced_size: false }),
                 })) }),
             })),

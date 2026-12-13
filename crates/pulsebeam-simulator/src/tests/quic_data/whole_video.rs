@@ -9,7 +9,7 @@ use pulsebeam_agent_core::media::units::{
     Access, Cause, Codec, Depacketizer, Dependency, Event, OrderedPacket,
 };
 use pulsebeam_agent_core::{DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent};
-use pulsebeam_agent_lite::bindings::RtpPayload;
+use pulsebeam_agent_lite::bindings::{Forwarding, RtpPayload};
 use pulsebeam_rtc_simulation::{
     DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImage, EncodedImageFrameType,
     EncodedVideoBuffer, Environment, OwnedVideoDecoder, OwnedVideoDecoderSettings, RawVideoFrame,
@@ -92,8 +92,15 @@ pub(in crate::tests) async fn prove_whole_video(
         }],
         ..Default::default()
     };
-    let mut publisher =
-        lite::join_at(source_edge.placement, local, publisher_token, mime, intent).await?;
+    let mut publisher = lite::join_at(
+        source_edge.placement,
+        local,
+        publisher_token,
+        mime,
+        Forwarding::Whole,
+        intent,
+    )
+    .await?;
     let target = LiteResource::MediaPublication(MediaSlot::LocalVideo(TRACK.into()));
     let (source, id, _) = lite::installed(&mut publisher, &target).await?;
     ensure!(publisher.bootstrap_peer == Some(source_edge.edge));
@@ -176,8 +183,15 @@ pub(in crate::tests) async fn prove_whole_video(
             rtp_sources: vec![stage_rtp_source(&id, mime)],
             ..Default::default()
         };
-        let mut receiver =
-            lite::join_at(viewer_edge.placement, local, viewer_token, mime, intent).await?;
+        let mut receiver = lite::join_at(
+            viewer_edge.placement,
+            local,
+            viewer_token,
+            mime,
+            Forwarding::Whole,
+            intent,
+        )
+        .await?;
         let (binding, observed, _) = lite::installed_within(
             &mut receiver,
             &LiteResource::VideoSubscription(0),

@@ -55,6 +55,7 @@ fn out_of_order_requests_and_lost_results_do_not_repeat_effects() {
     let mut changed = desired.clone();
     changed.attachment = Some(crate::state::resource_request::Attachment::Lite(
         crate::state::LiteRtpInstance {
+            require_descriptor: false,
             mid: "cold".into(),
             primary: 7,
             repair: None,

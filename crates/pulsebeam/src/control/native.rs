@@ -142,7 +142,12 @@ pub(crate) struct FabricDataReceiver<P = wire::SctpDataV1Parameters, E = Option<
 pub(crate) struct ReceiverPolicy {
     pub(crate) enabled: bool,
     pub(crate) video: Option<VideoPolicy>,
-    pub(crate) decode_target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
+}
+
+impl ReceiverPolicy {
+    pub(crate) fn decode_target(&self) -> Option<pulsebeam_core::dd::evidence::DecodeTarget> {
+        self.video?.exact_target
+    }
 }
 
 pub(crate) fn track_kind(kind: i32) -> Option<TrackKind> {
@@ -292,14 +297,13 @@ pub(crate) fn receiver(
         ReceiveTransport::Rtp(rtp) => rtp.video,
         ReceiveTransport::FabricData(_)
         | ReceiveTransport::QuicData(_)
-        | ReceiveTransport::QuicRtp(_) => None,
+        | ReceiveTransport::QuicRtp(_) => non_rtc_video(spec)?,
     };
     Ok((
         transport,
         ReceiverPolicy {
             enabled: enabled(spec),
             video,
-            decode_target: receiver_decode_target(spec)?,
         },
     ))
 }
@@ -316,28 +320,20 @@ pub(crate) fn receiver_policy(
 ) -> Result<ReceiverPolicy, wire::FailureCode> {
     let video = match rtp {
         Some(kind) => policy::receiver_settings(kind, spec)?,
-        None => None,
+        None => non_rtc_video(spec)?,
     };
     Ok(ReceiverPolicy {
         enabled: enabled(spec),
         video,
-        decode_target: receiver_decode_target(spec)?,
     })
 }
 
-fn receiver_decode_target(
-    spec: &wire::ResourceSpec,
-) -> Result<Option<pulsebeam_core::dd::evidence::DecodeTarget>, wire::FailureCode> {
-    let Some(wire::resource_settings::Receive::Video(options)) = spec
-        .settings
-        .as_ref()
-        .and_then(|settings| settings.receive.as_ref())
-    else {
+fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire::FailureCode> {
+    if !matches!(spec.settings.as_ref().and_then(|settings| settings.receive.as_ref()),
+        Some(wire::resource_settings::Receive::Video(options)) if options.decode_target.is_some())
+    {
         return Ok(None);
-    };
-    let Some(index) = options.decode_target else {
-        return Ok(None);
-    };
+    }
     let Some(wire::resource_spec::Declaration::Subscription(subscription)) = &spec.declaration
     else {
         return Err(wire::FailureCode::Unsupported);
@@ -353,11 +349,7 @@ fn receiver_decode_target(
     {
         return Err(wire::FailureCode::Unsupported);
     }
-    u8::try_from(index)
-        .ok()
-        .and_then(pulsebeam_core::dd::evidence::DecodeTarget::new)
-        .map(Some)
-        .ok_or(wire::FailureCode::InvalidConfiguration)
+    policy::receiver_settings(MediaKind::Video, spec)
 }
 
 pub(crate) struct DataPublication {
@@ -527,12 +519,11 @@ pub(crate) fn publication(
                 .and_then(|codec| codec.format.clone());
             let fabric_dd_video = kind == TrackKind::Video
                 && parameters.encodings.iter().any(|encoding| {
-                    let mode = encoding.scalability_mode.as_deref();
-                    match binding.description().codec.parameters.name.as_str() {
-                        "h264" => mode == Some(wire::RtpScalabilityMode::L1t3.as_str()),
-                        "vp9" | "av1" => policy::spatial_dd_mode(mode),
-                        _ => false,
-                    }
+                    encoding.require_descriptor
+                        || encoding
+                            .scalability_mode
+                            .as_deref()
+                            .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
                 });
             Publication::Rtp(Box::new(RtpPublication {
                 track_id,

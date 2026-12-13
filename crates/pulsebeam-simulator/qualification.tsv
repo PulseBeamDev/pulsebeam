@@ -15,7 +15,7 @@ web-rtc	receive	H264	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 web-rtc	publish	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 web-rtc	receive	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 lite	both	H264	L1T1	whole	encoded	encoded	gap	observed	gap	gap	h264-whole
-linux-quic	both	H264	L1T1+DD	whole	encoded	encoded	gap	gap	gap	gap	mixed-h264
+lite	both	H264	L1T1+DD	whole	encoded	encoded	gap	gap	gap	gap	mixed-h264
 linux-quic	publish	H264	L1T3+DD	selectable	observed	observed	gap	observed	gap	qualified-decoded	protected-regional-h264
 linux-quic	receive	H264	L1T3+DD	selectable	observed	observed	gap	observed	gap	gap	quic-h264-temporal
 lite	both	VP8	L1T1	whole	gap	gap	gap	observed	gap	gap	vp8-wan

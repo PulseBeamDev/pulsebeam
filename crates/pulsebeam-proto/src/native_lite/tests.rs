@@ -179,6 +179,7 @@ fn applied_profiles_hold_direction_carrier_format_and_packet_budget() {
             })),
         }),
         attachment: Some(Attachment::Lite(LiteRtpInstance {
+            require_descriptor: false,
             mid: "cold".into(),
             primary: 7,
             repair: Some(8),
@@ -186,6 +187,29 @@ fn applied_profiles_hold_direction_carrier_format_and_packet_budget() {
         })),
     };
     assert_eq!(profiles.resolve(&request), Ok((&upload, budget)));
+    let mut described = request.clone();
+    let Some(Attachment::Lite(instance)) = &mut described.attachment else {
+        panic!()
+    };
+    instance.require_descriptor = true;
+    assert!(profiles.resolve(&described).is_err());
+    let mut video = upload.clone();
+    video.format = PayloadFormat::Media {
+        codec: CodecFormat::stock_h264(),
+    };
+    let resolve = |profile| {
+        AppliedProfiles::new(ResourceCarrier::Lite, vec![(profile, budget)])
+            .unwrap()
+            .resolve(&described)
+            .is_ok()
+    };
+    assert!(!resolve(video.clone()));
+    video.header_extensions.push(RtpHeaderExtensionParameters {
+        id: 5,
+        uri: crate::state::RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor
+            .into(),
+    });
+    assert!(resolve(video));
     let web = AppliedProfiles::new(ResourceCarrier::Web, vec![(upload, budget)]).unwrap();
     assert!(web.resolve(&request).is_err());
     let Some(Attachment::Lite(instance)) = &mut request.attachment else {

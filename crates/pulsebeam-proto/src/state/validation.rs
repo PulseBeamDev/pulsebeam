@@ -960,7 +960,14 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
     let mut ssrcs = BTreeSet::new();
     let mut rids = BTreeSet::new();
     for encoding in &rtp.encodings {
-        if encoding.ssrc.is_some_and(|ssrc| !ssrcs.insert(ssrc))
+        if encoding.require_descriptor
+            && (!publication
+                || kind != TrackKind::Video
+                || encoding.scalability_mode.is_some()
+                || !types.contains(
+                    RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor.as_str(),
+                ))
+            || encoding.ssrc.is_some_and(|ssrc| !ssrcs.insert(ssrc))
             || encoding.rtx_ssrc.is_some() && codec.rtx_payload_type.is_none()
             || encoding.rtx_ssrc.is_some_and(|ssrc| !ssrcs.insert(ssrc))
             || encoding

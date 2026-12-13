@@ -798,6 +798,9 @@ message RtpEncodingParameters {
 
   // Negotiated spelling, e.g. L1T1. Unknown modes are not selected.
   optional string scalability_mode = 4;
+
+  // Explicit Lite forwarding contract, independent of codec scalability modes.
+  bool require_descriptor = 5;
 }
 
 // Prepared RTCP facts. Preserve publisher synchronization groups at a receiver,
@@ -938,6 +941,8 @@ message LiteRtpInstance {
   fixed32 primary = 2;
   optional fixed32 repair = 3;
   string cname = 4;
+  // Video publication only. Every non-padding primary must carry negotiated DD.
+  bool require_descriptor = 5;
 }
 
 // Shared resource wire. Generation is the authenticated physical control

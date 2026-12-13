@@ -235,6 +235,7 @@ impl RtpProfile {
                     rtx_ssrc: encoding.repair,
                     rid: encoding.rid.clone().unwrap_or_default(),
                     scalability_mode: encoding.scalability_mode.clone(),
+                    require_descriptor: false,
                 })
                 .collect(),
             rtcp: Some(RtcpParameters {
@@ -317,6 +318,18 @@ impl RtpProfile {
             return Err(InvalidProfile);
         }
         Ok(())
+    }
+
+    pub fn accepts_lite_instance(&self, instance: &crate::state::LiteRtpInstance) -> bool {
+        self.rtx_payload_type.is_some() == instance.repair.is_some()
+            && (!instance.require_descriptor
+                || self.direction == Direction::ClientToEdge
+                    && matches!(&self.format, PayloadFormat::Media { codec } if matches!(validation::validate_format(codec), Ok(false)))
+                    && self.header_extensions.iter().any(|ext| {
+                        ext.uri
+                            == RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor
+                                .as_str()
+                    }))
     }
 
     /// Format-scoped constraints for the media RTC adapter; attach live binding
@@ -547,7 +560,7 @@ impl AppliedProfiles {
         let attachment_matches = match (self.carrier, &request.attachment) {
             (_, None) => true,
             (ResourceCarrier::Lite, Some(Attachment::Lite(instance))) => {
-                instance.repair.is_some() == repair
+                profile.accepts_lite_instance(instance)
             }
             (ResourceCarrier::Web, Some(Attachment::WebByte(_))) => is_data,
             (ResourceCarrier::Web, Some(Attachment::Web(instance))) if !is_data => instance

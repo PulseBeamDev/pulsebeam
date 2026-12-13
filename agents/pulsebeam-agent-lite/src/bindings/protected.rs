@@ -27,6 +27,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     let scope = MediaScope::new(1.try_into().unwrap());
     let (mut client, mut edge, profiles) = pair(at);
     let instance = LiteRtpInstance {
+        require_descriptor: false,
         mid: "bytes".into(),
         primary: 401,
         repair: Some(402),
@@ -67,7 +68,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             rtc: client,
             installed: Some(SendLeg {
                 rtp: &binding,
-                primary: instance.primary,
+                instance: &instance,
                 scope,
                 next: &mut next,
             }),

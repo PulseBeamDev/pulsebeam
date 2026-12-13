@@ -1262,6 +1262,12 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Retired.into()));
             return;
         };
+        if policy.decode_target().is_some()
+            && !matches!(&source.track, Track::Video(video) if video.guarantees_video_dd)
+        {
+            self.complete_native_preparation(work, Err(ExecutionFailureKind::Unsupported.into()));
+            return;
+        }
         let enabled = policy.enabled;
         let handle = source.handle;
         let ready = enabled

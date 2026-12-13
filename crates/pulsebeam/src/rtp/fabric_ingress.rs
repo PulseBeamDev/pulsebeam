@@ -143,6 +143,7 @@ impl RtpIngressShadow {
         let form = binding.extension_form();
         let profile = match binding.primary_codec.name.as_ref() {
             "h264" => Profile::H264,
+            "vp8" => Profile::Vp8,
             "vp9" => Profile::Vp9,
             "av1" => Profile::Av1,
             _ => return None,

@@ -3,6 +3,7 @@ use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VideoPolicy {
+    pub exact_target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     pub height_ceiling: Option<u32>,
     pub minimum_height: u32,
     pub minimum_fps: u32,

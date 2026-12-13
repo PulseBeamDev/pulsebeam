@@ -63,7 +63,7 @@ impl NegotiatedProfiles {
     ) -> Result<RtpBinding, InvalidProfile> {
         let profile = self.0.get(id, direction).ok_or(InvalidProfile)?;
         let (kind, codec) = codec(profile)?;
-        if codec.repair_payload_type.is_some() != instance.repair.is_some() {
+        if !profile.accepts_lite_instance(instance) {
             return Err(InvalidProfile);
         }
         Ok(RtpBinding {

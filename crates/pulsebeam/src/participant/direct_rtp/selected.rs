@@ -40,7 +40,6 @@ impl Selector {
 pub(super) struct Picture {
     pub(super) authority: std::num::NonZeroU64,
     pub(super) expires: Instant,
-    target: DecodeTarget,
     packets: Vec<Delivery>,
 }
 
@@ -52,11 +51,10 @@ fn proved_dd(delivery: &Delivery) -> Option<&Dd> {
 }
 
 impl Picture {
-    fn start(delivery: Delivery, target: DecodeTarget, expires: Instant) -> Self {
+    fn start(delivery: Delivery, expires: Instant) -> Self {
         Self {
             authority: delivery.authority.id(),
             expires,
-            target,
             packets: vec![delivery],
         }
     }
@@ -96,13 +94,17 @@ impl Picture {
         })
     }
 
-    fn project(&self, omitted: u64) -> Option<(Selection, Vec<(usize, u64)>)> {
+    fn project(
+        &self,
+        target: DecodeTarget,
+        omitted: u64,
+    ) -> Option<(Selection, Vec<(usize, u64)>)> {
         let first = proved_dd(self.packets.first()?)?;
         let structure = first.qualified.descriptor.attached_structure.as_deref()?;
         let mut selection = Selection {
-            branch: FilteredBranch::new(self.target, true),
+            branch: FilteredBranch::new(target, true),
             origin: first.qualified.structure_origin,
-            final_spatial: final_spatial(structure, self.target),
+            final_spatial: final_spatial(structure, target),
             omitted,
         };
         let mut projected = Vec::with_capacity(self.packets.len());
@@ -178,13 +180,12 @@ pub(super) fn deliver(
         let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
             return;
         };
-        let Some(target) = desired else { return };
-        *picture = Some(Picture::start(delivery, target, expires));
+        *picture = Some(Picture::start(delivery, expires));
     } else if belongs {
         let Some(entry) = picture.as_mut() else {
             return;
         };
-        if desired != Some(entry.target) || !entry.push(delivery) {
+        if desired.is_none() || !entry.push(delivery) {
             *picture = None;
             authority.request_refresh();
             return;
@@ -250,8 +251,11 @@ pub(super) fn deliver(
     let Some(entry) = picture.take() else { return };
     let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);
     let admission = (|| {
-        let (next, projected) = entry.project(omitted)?;
-        let target = entry.target.index();
+        // A template can change allocation while this picture is in flight.
+        // No packets have been filtered yet. Project the complete entry once.
+        let target = desired?;
+        let (next, projected) = entry.project(target, omitted)?;
+        let target = target.index();
         if now >= entry.expires || !authority.is_live_at(unix_now) {
             return None;
         }

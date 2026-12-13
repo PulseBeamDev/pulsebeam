@@ -164,6 +164,7 @@ fn replace_topics(agent: &mut Agent, revision: u64, topics: TopicRegistrations) 
 
 fn instance(primary: u32) -> LiteRtpInstance {
     LiteRtpInstance {
+        require_descriptor: false,
         mid: "bytes".into(),
         primary,
         repair: Some(primary.checked_add(1).unwrap()),
@@ -229,12 +230,16 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(401));
     assert!(control.poll(NOW).unwrap().is_none());
     assert!(matches!(
-        bindings.prepare_allocated(target, "alice", || Some(0)),
+        bindings.prepare_allocated(target, "alice", Forwarding::Whole, || Some(0)),
         Err(Error::Ssrc)
     ));
+    let mut invalid = instance(401);
+    invalid.require_descriptor = true;
+    assert!(bindings.prepare(GEN, id, invalid, 0).is_err());
+    assert!(!bindings.session().rtc.rtp_ssrc_reserved(401));
     let mut entropy = [0, 10, 11, 12, 13, 401, 401, 402, 123 << 16].into_iter();
     let prepared = bindings
-        .prepare_allocated(target, "alice", || entropy.next())
+        .prepare_allocated(target, "alice", Forwarding::Whole, || entropy.next())
         .unwrap();
     let mid = format!("{id:x}");
     let rtp = bindings

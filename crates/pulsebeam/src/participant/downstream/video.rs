@@ -435,6 +435,7 @@ impl VideoAllocator {
                     mid: s.mid,
                     max_height: s.max_height,
                     height_ceiling: s.height_ceiling,
+                    exact_target: s.exact_target,
                     min_height: s.min_height,
                     min_fps: s.min_fps,
                     priority: s.priority,
@@ -1053,6 +1054,7 @@ struct Slot {
     rid: Option<Rid>,
     max_height: u32,
     height_ceiling: Option<u32>,
+    exact_target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     min_height: u32,
     min_fps: u32,
     priority: u32,
@@ -1105,6 +1107,7 @@ impl Slot {
             // With no signaling, we assume users are viewing with 720p playback
             max_height: 720,
             height_ceiling: None,
+            exact_target: None,
             min_height: 0,
             min_fps: 0,
             priority: 0,
@@ -1654,6 +1657,7 @@ pub struct SlotView<'a> {
     /// Preferred render height (px); the spatial floor can raise this target.
     pub max_height: u32,
     pub height_ceiling: Option<u32>,
+    pub exact_target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     /// Best-effort protected render height (px); zero disables spatial protection.
     pub min_height: u32,
     /// Higher values win minimums first, then target upgrades.
@@ -2193,6 +2197,9 @@ impl AllocationEngine {
                 });
             }
         }
+        if let Some(target) = slot.exact_target {
+            choices.retain(|choice| choice.decode_target_index == usize::from(target.index()));
+        }
         // Round up to the nearest available render height, including spatial
         // decode targets. An inactive small simulcast encoding must not mask a
         // healthy larger encoding's usable low-resolution decode target.
@@ -2587,6 +2594,7 @@ mod assignment_tests {
             mid: Mid::from("s0"),
             max_height: 720,
             height_ceiling: None,
+            exact_target: None,
             min_height: 0,
             min_fps: 0,
             priority: 0,
@@ -2668,6 +2676,7 @@ mod assignment_tests {
             mid: Mid::from("s0"),
             max_height: 720,
             height_ceiling: None,
+            exact_target: None,
             min_height: 720,
             min_fps: 0,
             priority: 10,
@@ -2721,6 +2730,7 @@ mod assignment_tests {
                 mid: Mid::from("s0"),
                 max_height: 720,
                 height_ceiling: None,
+                exact_target: None,
                 min_height: 720,
                 min_fps: 0,
                 priority: 200,
@@ -2737,6 +2747,7 @@ mod assignment_tests {
                 mid: Mid::from("s1"),
                 max_height: 720,
                 height_ceiling: None,
+                exact_target: None,
                 min_height: 720,
                 min_fps: 0,
                 priority: 10,
@@ -2823,6 +2834,7 @@ mod assignment_tests {
                 mid: Mid::from("s0"),
                 max_height: 720,
                 height_ceiling: None,
+                exact_target: None,
                 min_height: 720,
                 min_fps: 0,
                 priority: 200,
@@ -2839,6 +2851,7 @@ mod assignment_tests {
                 mid: Mid::from("s1"),
                 max_height: 720,
                 height_ceiling: None,
+                exact_target: None,
                 min_height: 720,
                 min_fps: 0,
                 priority: 10,
@@ -2901,6 +2914,7 @@ mod assignment_tests {
             mid: Mid::from("s0"),
             max_height: 720,
             height_ceiling: None,
+            exact_target: None,
             min_height: 720,
             min_fps: 0,
             priority: 0,
@@ -2948,6 +2962,7 @@ mod assignment_tests {
             mid: Mid::from("s0"),
             max_height: 360,
             height_ceiling: None,
+            exact_target: None,
             min_height: 720,
             min_fps: 0,
             priority: 0,
@@ -3472,6 +3487,7 @@ mod assignment_tests {
                 minimum_height: 1,
                 minimum_fps: 1,
                 height_ceiling: None,
+                exact_target: None,
                 priority: 0,
             },
             true,

@@ -96,6 +96,7 @@ pub(super) fn prepared_rtp_binding(
                 })
                 .transpose()?;
             Ok(wire::RtpEncodingParameters {
+                require_descriptor: false,
                 ssrc: encoding.primary,
                 rtx_ssrc: encoding.repair,
                 rid: encoding.rid.clone().unwrap_or_default(),

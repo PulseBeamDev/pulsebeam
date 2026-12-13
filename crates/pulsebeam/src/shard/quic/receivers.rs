@@ -459,7 +459,7 @@ impl Installed {
                             .map_err(|_| ExecutionFailureKind::Invalid)?;
                         if !guarantees_dd
                             && (binding.video_dd() == Some(QuicVideoDd::Require)
-                                || plan.policy.decode_target.is_some())
+                                || plan.policy.decode_target().is_some())
                         {
                             return Err(ExecutionFailureKind::Unsupported.into());
                         }
@@ -528,7 +528,7 @@ impl Installed {
                         owned: work.owned(),
                         binding,
                         source_room: plan.source_room,
-                        target: plan.policy.decode_target,
+                        target: plan.policy.decode_target(),
                         payload,
                         emission,
                         execution,
@@ -558,15 +558,15 @@ impl Installed {
                 if subscriber.sequence >= sequence {
                     return Err(ExecutionFailureKind::Conflict.into());
                 }
-                let target_changed = subscriber.target != policy.decode_target;
-                if policy.decode_target.is_some()
+                let target = policy.decode_target();
+                let target_changed = subscriber.target != target;
+                if target.is_some()
                     && !matches!(&subscriber.payload, SubscriberPayload::Rtp(output) if output.requires_source_dd)
                 {
                     return Err(ExecutionFailureKind::Unsupported.into());
                 }
-                let leaving_filtered =
-                    subscriber.target.is_some() && policy.decode_target.is_none();
-                subscriber.target = policy.decode_target;
+                let leaving_filtered = subscriber.target.is_some() && target.is_none();
+                subscriber.target = target;
                 subscriber.sequence = sequence;
                 subscriber.execution.enabled = policy.enabled;
                 if !policy.enabled || target_changed {

@@ -116,6 +116,7 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     assert_eq!(target.profile_id(), 1);
     assert!(control.poll(NOW).unwrap().is_none());
     let instance = wire::LiteRtpInstance {
+        require_descriptor: false,
         mid: "data".into(),
         primary: 10,
         repair: None,
@@ -296,6 +297,7 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
         .binding_prepared(
             &preparation,
             wire::LiteRtpInstance {
+                require_descriptor: false,
                 mid: "mic".into(),
                 primary: 10,
                 repair: None,

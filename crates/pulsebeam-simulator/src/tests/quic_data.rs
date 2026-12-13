@@ -5,10 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam::node::{IceTcpConfig, NodeBuilder};
-use pulsebeam_agent_quic::{
-    fabric::packet::MAX_PACKET_BYTES,
-    transport::{self, DatagramAdmission},
-};
+use pulsebeam_agent_quic::transport::{self, DatagramAdmission};
 use pulsebeam_core::auth::{
     DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID, KeyRegistry,
     KeyRegistryEntry,
@@ -21,7 +18,7 @@ use pulsebeam_runtime::{
 };
 
 #[test]
-fn quic_descriptor_h264_preserves_selection_and_order() {
+fn lite_descriptor_h264_preserves_selection_and_order() {
     run_media_witness(|_| Scenario::DescriptorH264);
 }
 
@@ -538,10 +535,6 @@ fn stage_rtp_source(publication_id: &str, mime: &str) -> pulsebeam_agent_core::R
         .expect("stock native codec format")
 }
 
-fn stage_h264_source(publication_id: &str) -> pulsebeam_agent_core::RtpSource {
-    stage_rtp_source(publication_id, "video/h264")
-}
-
 fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscription {
     pulsebeam_agent_core::VideoSubscription {
         decode_target: None,
@@ -553,47 +546,6 @@ fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscripti
         min_fps: 0,
         priority: 1,
     }
-}
-
-async fn descriptor_source(
-    address: SocketAddr,
-    edge: SocketAddr,
-    token: &str,
-    viewer: &str,
-) -> Result<()> {
-    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-    let (key, delta) = super::lite::video_samples()?;
-    let mut publisher = sim_quic_agent(address, edge, token)?;
-    publisher.enable_h264_dependency_descriptors("descriptor-camera")?;
-    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        publications: vec![PublicationIntent {
-            slot: "descriptor-camera".into(),
-            track_id: "descriptor-camera".into(),
-            kind: MediaKind::Video,
-            active: true,
-        }],
-        ..Default::default()
-    }))?;
-    publisher.command(AgentCommand::Join("stage".into()))?;
-    while publisher
-        .rtp_publication(MediaKind::Video, "descriptor-camera")
-        .is_none()
-    {
-        publisher
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("DD publication: {error:?}"))?;
-    }
-    let mut receiver = sim_quic_agent(address, edge, viewer)?;
-    receiver.command(AgentCommand::Join("stage".into()))?;
-    descriptor_h264_exchange(
-        &mut publisher,
-        receiver.with_raw_rtp(),
-        edge.ip(),
-        [&key.data, &delta.data],
-    )
-    .await
 }
 
 pub(super) mod dd_video;
@@ -693,70 +645,80 @@ async fn replay_screen(
     }
 }
 
-async fn descriptor_h264_exchange(
-    publisher: &mut pulsebeam_agent_quic::executor::host::Agent,
-    mut receiver: pulsebeam_agent_quic::executor::host::Agent,
-    local: std::net::IpAddr,
-    [keyframe, delta]: [&[u8]; 2],
+async fn descriptor_source(
+    address: SocketAddr,
+    edge: SocketAddr,
+    token: &str,
+    viewer: &str,
 ) -> Result<()> {
-    use pulsebeam_agent_core::media::{
-        H264, PacketBudget,
-        descriptor::{
-            DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate, Publisher,
-            TemplateDependencyStructure,
-        },
-        jitter,
-        units::{Codec, Depacketizer, Dependency, Event},
+    use super::lite;
+    use pulsebeam_agent_core::{
+        DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent,
     };
-    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind};
-    use pulsebeam_agent_quic::{
-        data_bindings::FabricOffer,
-        executor::{
-            host::H264SendError,
-            rtp::{Receive, SendPacket, SendPacketError},
+    use pulsebeam_agent_lite::{
+        bindings::{Forwarding, RtpExtension, RtpPayload, WriteError},
+        media::{
+            H264, PacketBudget,
+            descriptor::{
+                DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate, Publisher,
+                TemplateDependencyStructure, WEBRTC_URI,
+            },
+            units::{Codec, Dependency, Event},
         },
-        fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile, WireError},
     };
+    use pulsebeam_runtime::time::{Instant, timeout};
     const TRACK: &str = "descriptor-camera";
-    let source = publisher
-        .rtp_publication(MediaKind::Video, TRACK)
-        .context("DD publication")?;
-    ensure!(source.publishes_h264_dd());
-    ensure!(
-        publisher.send_h264(TRACK, 9000, keyframe.to_vec())
-            == Err(H264SendError::DescriptorRequired)
-    );
-    let id = source.publication_id();
-    receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: receiver.snapshot().desired_revision.saturating_add(1),
+    let (keyframe, delta) = lite::video_samples(640, 360)?;
+    let intent = DesiredState {
+        revision: 2,
         connected: true,
-        video: vec![pinned_video(id.to_owned())],
-        rtp_sources: vec![stage_h264_source(id)],
+        publications: vec![PublicationIntent {
+            slot: TRACK.into(),
+            track_id: TRACK.into(),
+            kind: MediaKind::Video,
+            active: true,
+        }],
         ..Default::default()
-    }))?;
-    let binding = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(binding) = receiver.rtp_subscription(MediaKind::Video, id) {
-                return anyhow::Ok(binding);
-            }
-            receiver
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("DD receiver install: {error:?}"))?;
-        }
-    })
-    .await
-    .context("DD receiver install deadline")??;
-    let mut reorder = jitter::Buffer::new(
-        binding,
-        jitter::Limits::new(Duration::from_millis(25), 16, 16, 32 * 1024)
-            .context("DD reorder budget")?,
-    );
-    let mut depacketize = Depacketizer::new(binding, Codec::H264);
-    let packetizer =
-        H264::new(PacketBudget::new(1164).context("DD RTP budget")?).context("H.264 budget")?;
-    let wire =
-        FabricOffer::CURRENT.bind_rtp_publisher(FabricOffer::CURRENT, Profile::H264, Some(true))?;
+    };
+    let mut publisher = lite::join_at(
+        address,
+        edge.ip(),
+        token,
+        "video/h264",
+        Forwarding::DescriptorRequired,
+        intent,
+    )
+    .await?;
+    let (source, id, _) = lite::installed(
+        &mut publisher,
+        &LiteResource::MediaPublication(MediaSlot::LocalVideo(TRACK.into())),
+    )
+    .await?;
+    let mut desired = DesiredState {
+        revision: 2,
+        connected: true,
+        video: vec![pulsebeam_agent_core::VideoSubscription {
+            decode_target: Some(0),
+            ..pinned_video(id.clone())
+        }],
+        rtp_sources: vec![stage_rtp_source(&id, "video/h264")],
+        ..Default::default()
+    };
+    let mut receiver = lite::join_at(
+        address,
+        edge.ip(),
+        viewer,
+        "video/h264",
+        Forwarding::Whole,
+        desired.clone(),
+    )
+    .await?;
+    let (binding, observed, _) =
+        lite::installed(&mut receiver, &LiteResource::VideoSubscription(0)).await?;
+    ensure!(observed == id);
+    let mut reader = packet_client::Encoded::new(binding, Codec::H264);
+    let mut descriptors = pulsebeam_agent_lite::media::descriptor::Reader::new();
+    let mut lossy = packet_client::Ordered::new(binding);
     let template = FrameDependencyTemplate {
         dtis: [DecodeTargetIndication::Switch; 2].into_iter().collect(),
         ..Default::default()
@@ -792,246 +754,156 @@ async fn descriptor_h264_exchange(
     dependent.frame_dependencies.frame_diffs.push(2);
     dependent.fields.set_custom_fdiffs(true);
     let mut describe = Publisher::new(0);
-    let mut sequence = 0_u32;
-    let (mut timestamp_offset, mut frame_offset) = (None, None);
-    let mut last_received: Option<(u32, u32)> = None;
-    let mut dd_reader = pulsebeam_core::dd::DependencyDescriptorReader::new();
-    let mut source_dd_reader = pulsebeam_core::dd::DependencyDescriptorReader::new();
+    let mut sequence = 0;
+    let mut last: Option<u64> = None;
+    let mut missing = None;
+    let (mut frame_offset, mut timestamp_offset) = (None, None);
     for (data, facts) in [
-        (keyframe, key),
-        (keyframe, second_key),
-        (keyframe, omitted),
-        (delta, dependent),
+        (&keyframe.data, key),
+        (&keyframe.data, second_key),
+        (&keyframe.data, omitted),
+        (&delta.data, dependent),
     ] {
         let frame = facts.frame_number;
         if frame == 1 {
-            publisher.rebind(local).await?;
-            let accepted = receiver.snapshot().accepted_intent_revision;
-            let mut video = pinned_video(id.to_owned());
-            video.decode_target = Some(1);
-            receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-                revision: receiver.snapshot().desired_revision.saturating_add(1),
-                connected: true,
-                video: vec![video],
-                rtp_sources: vec![stage_h264_source(id)],
-                ..Default::default()
-            }))?;
-            pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-                while receiver.snapshot().accepted_intent_revision <= accepted
-                    || receiver.rtp_subscription(MediaKind::Video, id) != Some(binding)
-                {
-                    receiver
-                        .turn()
-                        .await
-                        .map_err(|error| anyhow::anyhow!("DD target selection: {error:?}"))?;
-                }
-                anyhow::Ok(())
-            })
-            .await
-            .context("DD target did not apply to the existing binding")??;
-            timestamp_offset = None;
+            lite::select_video(&mut receiver, &mut desired, 1, 2).await?;
+            missing = last.and_then(|position| position.checked_add(1));
         }
-        let timestamp = 9000 + u32::from(facts.frame_number) * 3000;
-        let packets = packetizer
-            .packetize(sequence, timestamp, data.to_vec())
+        let timestamp = 9000 + u32::from(frame) * 3000;
+        let packets = H264::new(PacketBudget::new(1100).context("DD packet budget")?)
+            .context("H.264 budget")?
+            .packetize(sequence, timestamp, data.clone())
             .map_err(|error| anyhow::anyhow!("DD packetize: {error:?}"))?;
-        let mut carriage = Vec::new();
-        let mut observed = None;
+        let mut expected = Vec::new();
         for packet in packets {
-            if sequence == 0 {
-                ensure!(
-                    publisher.send_rtp(&source, SendPacket::new(&packet, &[]))
-                        == Err(SendPacketError::Invalid(WireError::RequiredFeature))
-                );
-            }
             let dd = describe
                 .write(&packet, packet.first.then_some(&facts))
                 .map_err(|error| anyhow::anyhow!("DD write: {error:?}"))?;
-            let extensions = [Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value: dd.as_bytes(),
-            }];
-            let header = Header {
-                profile: Profile::H264,
+            let mut payload = RtpPayload {
+                timestamp,
                 marker: packet.marker,
-                sequence,
-                timestamp,
+                extensions: Vec::new(),
+                payload: packet.payload.into(),
             };
-            let source_dd = source_dd_reader
-                .read(dd.as_bytes())
-                .map_err(|error| anyhow::anyhow!("source DD: {error:?}"))?;
-            let send = async {
-                loop {
-                    match publisher.send_rtp(&source, SendPacket::new(&packet, &extensions)) {
-                        Ok(()) => break,
-                        Err(SendPacketError::Datagram(
-                            DatagramAdmission::ControlTurn | DatagramAdmission::Full,
-                        )) => {}
-                        Err(error) => anyhow::bail!("DD raw send: {error:?}"),
-                    }
-                    publisher
-                        .turn()
-                        .await
-                        .map_err(|error| anyhow::anyhow!("DD send progress: {error:?}"))?;
-                }
-                if frame == 2 {
-                    return anyhow::Ok(());
-                }
-                loop {
-                    publisher
-                        .turn()
-                        .await
-                        .map_err(|error| anyhow::anyhow!("DD publisher: {error:?}"))?;
-                }
-            };
-            if frame == 2 {
-                pulsebeam_runtime::time::timeout(Duration::from_secs(2), send)
-                    .await
-                    .context("DD omitted frame send deadline")??;
-                sequence = sequence.wrapping_add(1);
-                continue;
+            if sequence == 0 {
+                let sender = publisher.bindings_mut()?.sender(source);
+                ensure!(sender.payload_budget(&[]).is_none());
+                let rejected = sender
+                    .submit(Instant::now().into(), payload.clone())
+                    .unwrap_err();
+                ensure!(rejected.reason == WriteError::InvalidRtp && rejected.packet == payload);
             }
-            let receive = async {
-                loop {
-                    if let Some(event) = receiver.next_rtp() {
-                        let Receive::Packet(packet) = event else {
-                            anyhow::bail!("DD raw receiver: {event:?}");
-                        };
-                        return Ok(packet);
-                    }
-                    receiver
-                        .turn()
-                        .await
-                        .map_err(|error| anyhow::anyhow!("DD receiver: {error:?}"))?;
-                }
-            };
-            let received = pulsebeam_runtime::select! {
-                error = send => return error,
-                result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive) => result.context("DD logical RTP delivery deadline")??,
-            };
-            let position = (received.extended_sequence(), received.timestamp());
-            let target_cut = frame == 1 && packet.first;
-            if let Some((seq, ts)) = last_received.replace(position) {
-                // A branch cut reserves one sequence number; filtering a known frame does not.
-                let expected = seq.wrapping_add(if target_cut { 2 } else { 1 });
-                ensure!(
-                    position.0 == expected,
-                    "filtered RTP sequence: expected {expected}, got {}",
-                    position.0
-                );
-                if packet.first {
-                    ensure!((1..(1 << 31)).contains(&position.1.wrapping_sub(ts)));
-                }
-            }
-            let offset = position.1.wrapping_sub(timestamp);
-            ensure!(*timestamp_offset.get_or_insert(offset) == offset);
-            ensure!(received.binding == binding && received.publication_id == id);
-            ensure!(received.marker() == packet.last && received.payload() == packet.payload);
-            let mapped_dd = received
-                .extensions()
-                .find(|extension| extension.kind == ExtensionKind::DependencyDescriptor)
-                .context("missing receiver DD")?;
-            let parsed = dd_reader
-                .read(mapped_dd.value)
-                .map_err(|error| anyhow::anyhow!("receiver DD: {error:?}"))?;
-            let offset = parsed.frame_number.wrapping_sub(facts.frame_number);
-            ensure!(*frame_offset.get_or_insert(offset) == offset);
-            ensure!(parsed.start_of_frame == packet.first && parsed.end_of_frame == packet.last);
-            ensure!(parsed.frame_dependencies == source_dd.frame_dependencies);
-            ensure!(dd_reader.active_decode_targets() == if frame == 0 { 0b11 } else { 0b10 });
-            let received_extensions: Vec<_> = received.extensions().collect();
-            let image = FabricPacket::new(header, &received_extensions, received.payload())?;
-            let mut bytes = [0; MAX_PACKET_BYTES];
-            let size = wire.agreement.write(&image, &mut bytes)?;
-            carriage.push(size > transport::framing::WHOLE_CAPACITY);
-            let now = pulsebeam_runtime::time::Instant::now().into_std();
-            ensure!(matches!(
-                reorder.push(now, received.into()),
-                jitter::Push::Queued
-            ));
-            let now = if target_cut {
-                let deadline = reorder
-                    .deadline()
-                    .context("target cut has no reorder deadline")?;
-                pulsebeam_runtime::time::sleep_until(pulsebeam_runtime::time::Instant::from_std(
-                    deadline,
-                ))
-                .await;
-                let now = pulsebeam_runtime::time::Instant::now().into_std();
-                let Some(jitter::Output::Gap {
-                    sequence: gap,
-                    reason,
-                }) = reorder
-                    .poll(now)
-                    .map_err(|error| anyhow::anyhow!("DD reorder at target cut: {error:?}"))?
-                else {
-                    anyhow::bail!("target cut did not report the reserved RTP position");
-                };
-                ensure!(
-                    gap.end.checked_sub(gap.start) == Some(1) && gap.end == u64::from(position.0)
-                );
-                depacketize
-                    .gap(binding, gap, reason)
-                    .map_err(|error| anyhow::anyhow!("DD depacketizer at target cut: {error:?}"))?;
-                now
-            } else {
-                now
-            };
-            let Some(jitter::Output::Packet {
-                input,
-                sequence: ordered,
-                timestamp,
-            }) = reorder
-                .poll(now)
-                .map_err(|error| anyhow::anyhow!("DD reorder: {error:?}"))?
-            else {
-                anyhow::bail!("DD orderer did not emit a complete RTP packet");
-            };
-            let event = depacketize
-                .push(binding, input.packet.ordered(ordered, timestamp))
-                .map_err(|error| anyhow::anyhow!("DD depacketizer: {error:?}"))?;
-            ensure!(event.is_some() == packet.last);
-            if let Some(event) = event {
-                ensure!(observed.replace(event).is_none());
-            }
-            sequence = sequence.wrapping_add(1);
+            payload.extensions.push(RtpExtension {
+                uri: WEBRTC_URI.into(),
+                value: dd.as_bytes().to_vec().into(),
+            });
+            ensure!(
+                publisher
+                    .bindings_mut()?
+                    .sender(source)
+                    .payload_budget(&payload.extensions)
+                    .is_some_and(|limit| payload.payload.len() <= limit)
+            );
+            expected.push(payload.payload.clone());
+            lite::submit(&mut publisher, source, payload).await?;
+            sequence += 1;
         }
         if frame == 2 {
             continue;
         }
-        let Some(Event::Unit(unit)) = observed else {
-            anyhow::bail!("no complete DD access unit");
+        let mut withheld = None;
+        let receive = async {
+            // The target switch preserves RTP continuity. Only the second
+            // consumer withholds one primary and should observe a gap.
+            let event = lite::encoded_with(&mut receiver, &mut reader, |primary| {
+                ensure!(primary.scope == binding);
+                if Some(primary.packet.position) == missing {
+                    ensure!(withheld.replace(primary.packet.clone()).is_none());
+                } else {
+                    ensure!(matches!(
+                        lossy.push(Instant::now().into(), primary),
+                        pulsebeam_agent_lite::jitter::Push::Queued
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
+            let Event::Unit(unit) = event else {
+                anyhow::bail!("incomplete DD frame {frame}")
+            };
+            anyhow::Ok(unit)
         };
-        ensure!(unit.data == data && unit.rtp_time.is_some());
+        let unit = pulsebeam_runtime::select! {
+            result = lite::drive(&mut publisher) => return result,
+            result = timeout(Duration::from_secs(2),receive) => result.with_context(||format!("DD delivery deadline for frame {frame}"))??,
+        };
+        ensure!(
+            unit.source == binding && unit.data == *data,
+            "wrong unit for {frame}"
+        );
+        ensure!(
+            unit.last_sequence.checked_sub(unit.first_sequence)
+                == u64::try_from(expected.len())?.checked_sub(1)
+        );
+        if frame <= 1 {
+            ensure!(expected.len() > 1);
+        }
+        if let Some(previous) = last {
+            ensure!(unit.first_sequence == previous + 1);
+        }
+        for (position, payload) in (unit.first_sequence..=unit.last_sequence).zip(expected) {
+            let released = lossy
+                .poll(Instant::now().into())
+                .map_err(|_| anyhow::anyhow!("clock regression"))?;
+            let packet = match released {
+                Some(packet_client::Released::Packet {
+                    sequence, input, ..
+                }) => {
+                    ensure!(sequence == position && missing != Some(sequence));
+                    input.packet
+                }
+                Some(packet_client::Released::Gap { sequence, .. }) => {
+                    ensure!(missing == Some(position) && sequence == (position..position + 1));
+                    withheld
+                        .take()
+                        .context("no matching packet at the healthy reader")?
+                }
+                None => anyhow::bail!("no release for position {position}"),
+            };
+            let dd = packet
+                .extensions
+                .iter()
+                .find(|ext| ext.uri.as_ref() == WEBRTC_URI)
+                .context("missing projected DD")?;
+            let parsed = descriptors
+                .read(&dd.value)
+                .map_err(|error| anyhow::anyhow!("projected DD: {error:?}"))?;
+            let first = position == unit.first_sequence;
+            let end = position == unit.last_sequence;
+            ensure!(packet.payload == payload && packet.header.marker == end);
+            ensure!(parsed.start_of_frame == first && parsed.end_of_frame == end);
+            ensure!(parsed.frame_dependencies == facts.frame_dependencies);
+            ensure!(descriptors.active_decode_targets() == if frame == 0 { 0b01 } else { 0b10 });
+            let offset = parsed.frame_number.wrapping_sub(frame);
+            ensure!(*frame_offset.get_or_insert(offset) == offset);
+        }
+        last = Some(unit.last_sequence);
+        let time = unit.rtp_time.context("RTP presentation time")?;
+        let offset = time.wrapping_sub(u64::from(timestamp)) & u64::from(u32::MAX);
+        ensure!(*timestamp_offset.get_or_insert(offset) == offset);
         let Dependency::Parsed(parsed) = unit.dependency else {
             anyhow::bail!("DD facts did not survive depacketization");
         };
-        ensure!(
-            parsed.start_of_frame
-                && Some(parsed.frame_number.wrapping_sub(facts.frame_number)) == frame_offset
-        );
+        let offset = parsed.frame_number.wrapping_sub(frame);
+        ensure!(parsed.start_of_frame && frame_offset == Some(offset));
         ensure!(
             parsed.frame_dependencies == facts.frame_dependencies
                 && parsed.attached_structure == facts.attached_structure
         );
-        if frame <= 1 {
-            ensure!(carriage.contains(&false) && carriage.contains(&true));
-            ensure!(publisher.rtp_publication(MediaKind::Video, TRACK).as_ref() == Some(&source));
-        }
+        ensure!(publisher.bindings()?.authorizes(source));
     }
-    receiver.command(AgentCommand::Disconnect)?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        while receiver.snapshot().connection != pulsebeam_agent_core::ConnectionState::Disconnected
-        {
-            receiver
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("DD receiver cleanup: {error:?}"))?;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .context("DD receiver cleanup deadline")?
+    lite::leave(&mut receiver).await?;
+    lite::leave(&mut publisher).await
 }
 
 struct SpatialVp9Bandwidth {
@@ -1171,6 +1043,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             | Scenario::MixedOpus { .. }
             | Scenario::MixedH264 { .. }
             | Scenario::Topics { .. }
+            | Scenario::DescriptorH264
             | Scenario::WholeVp9
     ) {
         builder

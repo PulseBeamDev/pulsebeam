@@ -68,7 +68,7 @@ pub(crate) fn publication(
     Ok((track_id, kind, rtp.compile(binding)?))
 }
 
-pub(crate) fn spatial_dd_mode(mode: Option<&str>) -> bool {
+fn spatial_dd_mode(mode: Option<&str>) -> bool {
     mode.is_some_and(|mode| super::spatial_dd_modes().any(|spatial| mode == spatial.as_str()))
 }
 
@@ -122,11 +122,7 @@ pub(crate) fn receiver(
     {
         return Err(wire::FailureCode::Incompatible);
     }
-    let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd)
-        && matches!(
-            binding.codec.parameters.name.as_str(),
-            "h264" | "vp9" | "av1"
-        );
+    let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd);
     if selected
         && (encoding.repair.is_none()
             || !binding
@@ -137,6 +133,9 @@ pub(crate) fn receiver(
         return Err(wire::FailureCode::Incompatible);
     }
     let video = receiver_settings(binding.kind, spec)?;
+    if !selected && video.is_some_and(|options| options.exact_target.is_some()) {
+        return Err(wire::FailureCode::Unsupported);
+    }
     if binding.codec.parameters.name == "av1"
         && (!is_stock_av1(&binding.codec.parameters)
             || !selected
@@ -185,7 +184,17 @@ pub(crate) fn receiver_settings(
         Some(wire::resource_settings::Receive::Video(video)) => *video,
         _ => wire::VideoReceiveOptions::default(),
     };
+    let exact_target = options
+        .decode_target
+        .map(|index| {
+            u8::try_from(index)
+                .ok()
+                .and_then(pulsebeam_core::dd::evidence::DecodeTarget::new)
+                .ok_or(wire::FailureCode::InvalidConfiguration)
+        })
+        .transpose()?;
     Ok(Some(VideoPolicy {
+        exact_target,
         height_ceiling: options.max_height,
         minimum_height: options.min_height.unwrap_or(0),
         minimum_fps: options.min_fps.unwrap_or(0),

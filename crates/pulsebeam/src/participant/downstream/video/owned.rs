@@ -39,8 +39,10 @@ impl VideoAllocator {
         else {
             return;
         };
-        let previous_ceiling = slot.height_ceiling;
+        let changed = slot.height_ceiling != options.height_ceiling
+            || slot.exact_target != options.exact_target;
         slot.height_ceiling = options.height_ceiling;
+        slot.exact_target = options.exact_target;
         let intent = Intent {
             publication_id: source.id(),
             target_height: options.height_ceiling.unwrap_or(u32::MAX),
@@ -49,9 +51,9 @@ impl VideoAllocator {
             priority: options.priority,
         };
         Self::configure_slot(Some(source), slot, active.then_some(&intent));
-        // Allocation must enforce a new ceiling before another packet can flow.
+        // Allocation must enforce new constraints before another packet can flow.
         if active
-            && previous_ceiling != slot.height_ceiling
+            && changed
             && let Some(layer) = slot.target().cloned()
         {
             if slot.fabric_active.is_some() {

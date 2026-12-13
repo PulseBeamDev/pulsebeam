@@ -7,7 +7,10 @@ use pulsebeam_agent_lite::media::{H264, PacketBudget, units};
 use pulsebeam_agent_native::{H264Frame, InputFrame, MediaStreamUpdate, OutputFrame, ReceiveMode};
 use pulsebeam_rtc_simulation::NativeH264AccessUnit;
 
-pub(in crate::tests) fn video_samples() -> Result<(NativeH264AccessUnit, NativeH264AccessUnit)> {
+pub(in crate::tests) fn video_samples(
+    width: u16,
+    height: u16,
+) -> Result<(NativeH264AccessUnit, NativeH264AccessUnit)> {
     let mut units = {
         use pulsebeam_rtc_simulation::{
             NativeH264FixtureEncoding, SimulationWorld, stock_h264_fixture_for_encoding,
@@ -15,8 +18,8 @@ pub(in crate::tests) fn video_samples() -> Result<(NativeH264AccessUnit, NativeH
         stock_h264_fixture_for_encoding(
             &SimulationWorld::acquire(),
             NativeH264FixtureEncoding {
-                width: 1280,
-                height: 720,
+                width,
+                height,
                 bitrate_kbps: 1_000,
             },
             1,
@@ -65,6 +68,14 @@ pub(in crate::tests) async fn encoded(
     client: &mut Client,
     reader: &mut packet_client::Encoded,
 ) -> Result<units::Event<MediaScope>> {
+    encoded_with(client, reader, |_| Ok(())).await
+}
+
+pub(in crate::tests) async fn encoded_with(
+    client: &mut Client,
+    reader: &mut packet_client::Encoded,
+    mut observe: impl FnMut(&pulsebeam_agent_lite::bindings::Primary<'_>) -> Result<()>,
+) -> Result<units::Event<MediaScope>> {
     loop {
         if let Some(event) = reader
             .poll(Instant::now().into_std())
@@ -84,6 +95,7 @@ pub(in crate::tests) async fn encoded(
             next(client).await?
         };
         if let Some(primary) = client.bindings()?.primary(&event) {
+            observe(&primary)?;
             ensure!(matches!(
                 reader.ordered.push(Instant::now().into(), &primary),
                 jitter::Push::Queued
@@ -154,7 +166,7 @@ pub(in crate::tests) async fn h264_exchange(
     rtc_token: &str,
     sibling_token: Option<&str>,
 ) -> Result<()> {
-    let (unit, delta) = video_samples()?;
+    let (unit, delta) = video_samples(1280, 720)?;
     let mut intent = DesiredState {
         revision: 2,
         connected: true,

@@ -209,6 +209,7 @@ pub(super) fn video_parameters(binding: &client::Binding) -> anyhow::Result<wire
             })
             .collect(),
         encodings: vec![wire::RtpEncodingParameters {
+            require_descriptor: false,
             ssrc: encoding.primary,
             rtx_ssrc: encoding.repair,
             rid: String::new(),

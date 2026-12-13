@@ -134,6 +134,7 @@ fn intent(resource: u64, revision: u64) -> ControlIntent {
 
 fn instance(primary: u32) -> LiteRtpInstance {
     LiteRtpInstance {
+        require_descriptor: false,
         mid: "mid".into(),
         primary,
         repair: None,

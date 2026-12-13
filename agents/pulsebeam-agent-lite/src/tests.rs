@@ -289,6 +289,7 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         mut rtc, profiles, ..
     } = session;
     let instance = wire::LiteRtpInstance {
+        require_descriptor: false,
         mid: "bytes".into(),
         primary: 401,
         repair: Some(402),

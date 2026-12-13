@@ -86,6 +86,7 @@ impl NativeSession {
             return None;
         };
         Some(wire::LiteRtpInstance {
+            require_descriptor: encoding.require_descriptor,
             mid: parameters.mid.clone(),
             primary: encoding.ssrc?,
             repair: encoding.rtx_ssrc,

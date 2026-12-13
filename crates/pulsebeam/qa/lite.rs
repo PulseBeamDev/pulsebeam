@@ -14,7 +14,7 @@ use pulsebeam_agent_core::{
 };
 use pulsebeam_agent_lite::{
     ClientAttempt, ConnectionEntropy,
-    bindings::Bindings,
+    bindings::{Bindings, Forwarding},
     pump::{CloseReason, Event, Output},
     udp,
 };
@@ -57,6 +57,7 @@ pub enum JoinCheck {
 pub struct Client {
     ip: IpAddr,
     video: wire::CodecFormat,
+    pub video_forwarding: Forwarding,
     pub agent: Agent,
     pub control: ResourceControl,
     pub carriers: BTreeMap<Generation, Carrier>,
@@ -97,6 +98,7 @@ impl Client {
         let mut peer = Box::new(Self {
             ip,
             video,
+            video_forwarding: Forwarding::Whole,
             agent: Agent::new_lite(config)?,
             control: ResourceControl::default(),
             carriers: BTreeMap::new(),
@@ -502,9 +504,15 @@ impl Client {
         self.bindings_mut()?.apply(change)?;
         let at = Instant::now();
         let mut rng = pulsebeam_runtime::rand::os_rng();
-        let prepared = self
-            .bindings_mut()?
-            .prepare_allocated(&preparation, &cname, || Some(rng.next_u32()))?;
+        let forwarding = match preparation.target() {
+            pulsebeam_agent_core::LiteResource::MediaPublication(
+                pulsebeam_agent_core::MediaSlot::LocalVideo(_),
+            ) => self.video_forwarding,
+            _ => Forwarding::Whole,
+        };
+        let prepared =
+            self.bindings_mut()?
+                .prepare_allocated(&preparation, &cname, forwarding, || Some(rng.next_u32()))?;
         ensure!(self.bindings()?.live(resource).is_none());
         let (target, instance) = prepared.into_parts();
         self.control

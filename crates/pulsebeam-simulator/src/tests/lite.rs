@@ -7,7 +7,7 @@ use pulsebeam_agent_core::{
     LiteResource, MediaKind, MediaSlot, PublicationIntent, TopicPublisher, TrackSelector,
 };
 use pulsebeam_agent_lite::{
-    bindings::{Feedback, MediaScope, RtpPayload, WriteError},
+    bindings::{Feedback, Forwarding, MediaScope, RtpPayload, WriteError},
     jitter, message,
     pump::Event,
     udp::Turn,
@@ -17,7 +17,7 @@ use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 mod topics;
 pub(super) use topics::exchange as topic_exchange;
 mod video;
-pub(super) use video::{encoded, h264_exchange, submit, video_samples};
+pub(super) use video::{encoded, encoded_with, h264_exchange, submit, video_samples};
 
 fn native(
     address: SocketAddr,
@@ -59,7 +59,15 @@ impl Signaling for Placement {
 }
 
 async fn join(address: SocketAddr, token: &str, intent: DesiredState) -> Result<Box<Client>> {
-    join_at(address, address.ip(), token, "video/h264", intent).await
+    join_at(
+        address,
+        address.ip(),
+        token,
+        "video/h264",
+        Forwarding::Whole,
+        intent,
+    )
+    .await
 }
 
 pub(super) async fn join_at(
@@ -67,6 +75,7 @@ pub(super) async fn join_at(
     local: std::net::IpAddr,
     token: &str,
     mime: &str,
+    forwarding: Forwarding,
     intent: DesiredState,
 ) -> Result<Box<Client>> {
     let mut client = Client::join_with_video(
@@ -83,6 +92,7 @@ pub(super) async fn join_at(
         pulsebeam_proto::state::CodecFormat::stock(mime).context("unsupported stock format")?,
     )
     .await?;
+    client.video_forwarding = forwarding;
     client.command(AgentCommand::ReplaceDesired(intent))?;
     client
         .lifecycle(&Placement, JoinCheck::Ordinary, false)
@@ -91,16 +101,31 @@ pub(super) async fn join_at(
 }
 
 pub(super) async fn next(client: &mut Client) -> Result<Event> {
+    Ok(step(client).await?.0)
+}
+
+async fn step(client: &mut Client) -> Result<(Event, Option<(u64, u64)>)> {
     loop {
         match client.turn(Instant::now(), |_, _, event, update| Some((event, update)))? {
             Turn::Observed((event, update)) => {
+                let applied = match &update {
+                    Some(pulsebeam_agent_core::resource_control::Update::Resource(result))
+                        if matches!(
+                            result.outcome,
+                            Some(pulsebeam_proto::state::control_result::Outcome::Live(_))
+                        ) =>
+                    {
+                        Some((result.resource, result.revision))
+                    }
+                    _ => None,
+                };
                 if let Some(update) = update {
                     client.observe(update)?;
                     client
                         .lifecycle(&Placement, JoinCheck::Ordinary, false)
                         .await?;
                 }
-                return Ok(event);
+                return Ok((event, applied));
             }
             Turn::Closed(reason) => anyhow::bail!("Lite closed: {reason:?}"),
             Turn::Yield => pulsebeam_runtime::task::yield_now().await,
@@ -116,6 +141,10 @@ pub(super) async fn next(client: &mut Client) -> Result<Event> {
             }
         }
     }
+}
+
+pub(super) async fn leave(client: &mut Client) -> Result<()> {
+    client.leave(&Placement).await
 }
 
 pub(super) async fn drive(client: &mut Client) -> Result<()> {
@@ -150,6 +179,34 @@ pub(super) async fn installed_within(
     })
     .await
     .with_context(|| format!("Lite binding not installed: {target:?}"))?
+}
+
+pub(super) async fn select_video(
+    client: &mut Client,
+    intent: &mut DesiredState,
+    target: u32,
+    revision: u64,
+) -> Result<()> {
+    let (resource, live) = client
+        .bindings()?
+        .live_target(&LiteResource::VideoSubscription(0))
+        .context("missing video binding")?;
+    let scope = live.scope;
+    let [video] = intent.video.as_mut_slice() else {
+        anyhow::bail!("expected a single video receiver")
+    };
+    video.decode_target = Some(target);
+    replace(client, intent).await?;
+    timeout(Duration::from_secs(2), async {
+        while step(client).await?.1 != Some((resource, revision)) {}
+        ensure!(
+            client.bindings()?.authorizes(scope),
+            "target change replaced the receiver"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("video target did not apply")?
 }
 
 async fn voice(

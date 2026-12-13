@@ -171,6 +171,7 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         model.apply_control_intent(
             wire::ResourceRequest {
                 attachment: Some(Attachment::Lite(wire::LiteRtpInstance {
+                    require_descriptor: false,
                     mid: "changed".into(),
                     primary: 17,
                     repair: None,
