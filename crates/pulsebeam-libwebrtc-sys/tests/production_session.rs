@@ -1195,7 +1195,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                                 && snapshot.operation_id == operation
                             {
                                 complete = true;
-                                for record in snapshot.records {
+                                for record in snapshot.records() {
                                     if let PeerStatsRecord::OutboundRtp(stats) = record
                                         && stats.packets_sent.unwrap_or(0) > 0
                                         && stats.frames_encoded.unwrap_or(0) > 0

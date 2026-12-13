@@ -938,7 +938,7 @@ fn native_channel_metadata_and_stats_retain_bytes_across_actual_exchange() {
             break;
         }
     }
-    assert!(snapshot.expect("native stats result").records.iter().any(|record| matches!(record,
+    assert!(snapshot.expect("native stats result").records().iter().any(|record| matches!(record,
         pulsebeam_webrtc_sys::PeerStatsRecord::DataChannel(value)
         if value.label.as_deref() == Some(label.as_slice()) && value.protocol.as_deref() == Some(protocol.as_slice()))));
 }

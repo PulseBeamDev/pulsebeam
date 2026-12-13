@@ -2107,7 +2107,7 @@ fn run_h264_profile_with_wire(
             }
             let snapshot = snapshot.expect("native sender stats missing");
             let outgoing: Vec<_> = snapshot
-                .records
+                .records()
                 .iter()
                 .filter_map(|record| match record {
                     PeerStatsRecord::OutboundRtp(stats)

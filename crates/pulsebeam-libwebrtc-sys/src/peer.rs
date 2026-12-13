@@ -281,16 +281,40 @@ pub struct OperationCompletion {
     pub result: Result<Option<SessionDescription>, PeerError>,
 }
 
-/// A bounded snapshot of upstream stats. Timestamps are microseconds since
-/// the Unix epoch; a missing metric is `None`, never an implicit zero.
-/// Native string fields retain their bytes, including non-UTF-8 and NUL.
-#[derive(Clone, Debug, PartialEq)]
+/// One immutable SDK report. Select a projection only when consuming it.
 pub struct PeerStatsSnapshot {
-    /// Complete retained SDK report; records below are a compatibility projection.
-    pub report: crate::RtcStatsReport,
+    report: cxx::UniquePtr<ffi::NativeRtcStatsReport>,
     pub operation_id: OperationId,
     pub timestamp_us: i64,
-    pub records: Vec<PeerStatsRecord>,
+}
+
+// The report holds only the SDK's immutable, atomically refcounted snapshot.
+unsafe impl Send for ffi::NativeRtcStatsReport {}
+
+impl fmt::Debug for PeerStatsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerStatsSnapshot")
+            .field("operation_id", &self.operation_id)
+            .field("timestamp_us", &self.timestamp_us)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerStatsSnapshot {
+    pub fn to_native_json(&self) -> Result<Vec<u8>, crate::TimeValueError> {
+        let mut bytes = Vec::new();
+        if !ffi::rtc_stats_report_json(&self.report, &mut bytes) {
+            return Err(crate::TimeValueError::InfiniteValue);
+        }
+        Ok(bytes)
+    }
+
+    pub fn records(&self) -> Vec<PeerStatsRecord> {
+        ffi::rtc_stats_records(&self.report)
+            .into_iter()
+            .map(stats_record_from_ffi)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +379,8 @@ pub struct OutboundRtpStats {
     pub timestamp_us: i64,
     pub kind: Option<Vec<u8>>,
     pub ssrc: Option<u64>,
+    pub rtx_ssrc: Option<u32>,
+    pub pli_count: Option<u32>,
     pub transport_id: Option<Vec<u8>>,
     pub mid: Option<Vec<u8>>,
     pub rid: Option<Vec<u8>>,
@@ -428,7 +454,6 @@ pub enum PeerConnectionEvent {
     DataChannelMessage(PeerDataChannelMessage),
     IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
-    LegacyStats(crate::PeerLegacyStatsSnapshot),
     OperationComplete(OperationCompletion),
     /// One successful native SDP completion whose bytes are not UTF-8. This is
     /// the same terminal operation, not an additional event or native failure.
@@ -3155,52 +3180,11 @@ impl PeerConnection {
     }
 
     pub fn request_sender_stats(&self, sender: &RtpSender) -> Result<OperationId, PeerError> {
-        self.request_stats_with_sender_selector(Some(sender))
-    }
-    /// Null and foreign selectors yield the SDK's empty report, not a binding
-    /// error or the complete peer report. Only target-peer admission is checked.
-    pub fn request_stats_with_sender_selector(
-        &self,
-        selector: Option<&RtpSender>,
-    ) -> Result<OperationId, PeerError> {
         let id = self.next_operation();
-        let status = match selector {
-            Some(sender) => ffi::peer_request_sender_stats(self.native(), sender.native(), id.0),
-            None => ffi::peer_request_stats_with_empty_selector(self.native(), false, id.0),
-        };
-        Self::operation_admission(id, status)
-    }
-    pub fn request_receiver_stats(&self, receiver: &RtpReceiver) -> Result<OperationId, PeerError> {
-        self.request_stats_with_receiver_selector(Some(receiver))
-    }
-    pub fn request_stats_with_receiver_selector(
-        &self,
-        selector: Option<&RtpReceiver>,
-    ) -> Result<OperationId, PeerError> {
-        let id = self.next_operation();
-        let status = match selector {
-            Some(receiver) => {
-                ffi::peer_request_receiver_stats(self.native(), receiver.native(), id.0)
-            }
-            None => ffi::peer_request_stats_with_empty_selector(self.native(), true, id.0),
-        };
-        Self::operation_admission(id, status)
-    }
-    /// Deprecated native all-track stats. Value references are copied on
-    /// signaling; this does not route through modern stats or reinterpret JSON.
-    pub fn request_legacy_stats(
-        &self,
-        level: crate::LegacyStatsOutputLevel,
-    ) -> Result<OperationId, crate::LegacyStatsRequestError> {
-        let id = self.next_operation();
-        let status = ffi::peer_request_legacy_stats(self.native(), level as u8, id.0);
-        if status == 5 {
-            return Err(crate::LegacyStatsRequestError::NativeRejected);
-        }
-        Self::operation_admission(id, status).map_err(crate::LegacyStatsRequestError::from)
-    }
-    pub fn clear_stats_cache(&self) {
-        ffi::peer_clear_stats_cache(self.native());
+        Self::operation_admission(
+            id,
+            ffi::peer_request_sender_stats(self.native(), sender.native(), id.0),
+        )
     }
 
     /// Start native event logging, consuming the owned output on success or
@@ -3493,6 +3477,8 @@ fn stats_record_from_ffi(record: ffi::FfiStatsRecord) -> PeerStatsRecord {
             timestamp_us,
             kind: fields.text("kind"),
             ssrc: fields.unsigned("ssrc"),
+            rtx_ssrc: fields.unsigned("rtx_ssrc").and_then(|v| v.try_into().ok()),
+            pli_count: fields.unsigned("pli_count").and_then(|v| v.try_into().ok()),
             transport_id: fields.text("transport_id"),
             mid: fields.text("mid"),
             rid: fields.text("rid"),
@@ -3524,21 +3510,10 @@ fn event_from_ffi(event: ffi::FfiPeerEvent, peer: &Rc<PeerInner>) -> Option<Peer
             crate::IceCandidatePairChange::from_native(event.pair_change),
         )),
         0 => None,
-        16 => Some(PeerConnectionEvent::LegacyStats(
-            crate::PeerLegacyStatsSnapshot::from_native(
-                OperationId(event.operation_id),
-                event.legacy_stats_reports,
-            ),
-        )),
         12 => Some(PeerConnectionEvent::Stats(PeerStatsSnapshot {
-            report: crate::RtcStatsReport::from_native(event.stats_report),
+            report: event.stats_report,
             operation_id: OperationId(event.operation_id),
             timestamp_us: event.stats_timestamp_us,
-            records: event
-                .stats_records
-                .into_iter()
-                .map(stats_record_from_ffi)
-                .collect(),
         })),
         1 => {
             let operation_id = OperationId(event.operation_id);
@@ -3823,7 +3798,7 @@ mod retention_tests {
         peer.close().unwrap();
     }
     #[test]
-    fn arrival_id_collision_does_not_retire_a_pending_legacy_operation() {
+    fn arrival_id_collision_does_not_retire_pending_stats() {
         // Narrow bookkeeping regression, not simulated data-channel delivery.
         // Arrival IDs and operation IDs deliberately occupy different spaces.
         let world =
@@ -3842,7 +3817,7 @@ mod retention_tests {
         let mut peer = factory.create_peer_connection(Default::default()).unwrap();
         // A real SDK all-track request, explicitly assigned ID 1 to collide
         // with the observer fixture's first data-channel arrival ID.
-        assert_eq!(ffi::peer_request_legacy_stats(peer.native(), 0, 1), 0);
+        assert_eq!(ffi::peer_request_stats(peer.native(), 1), 0);
         assert!(ffi::test_peer_control_observations(peer.native(), 0, true));
         let mut arrival = false;
         while let Some(event) = peer.try_next_event() {
@@ -3854,7 +3829,33 @@ mod retention_tests {
         assert!(arrival);
         assert_eq!(peer.event_observation().pending_operations, 1);
         assert_eq!(world.now(), std::time::Duration::from_secs(3));
+        let caller = world
+            .create_queue("caller", crate::QueuePriority::Normal)
+            .unwrap();
+        let ran = Rc::new(Cell::new(false));
+        let flag = ran.clone();
+        assert!(caller.post_local(move || flag.set(true)).unwrap());
         peer.close().unwrap();
+        assert!(!ran.get(), "close dispatched a caller-owned queue");
+        let mut terminals = 0;
+        while let Some(event) = peer.try_next_event() {
+            match event {
+                PeerConnectionEvent::OperationComplete(done)
+                    if done.operation_id == OperationId(1) =>
+                {
+                    assert!(done.result.is_err());
+                    terminals += 1;
+                }
+                PeerConnectionEvent::Stats(stats) if stats.operation_id == OperationId(1) => {
+                    terminals += 1
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(terminals, 1);
+        world.pump(256);
+        assert!(ran.get());
+        assert_eq!(world.now(), std::time::Duration::from_secs(3));
     }
     #[test]
     fn observer_control_backlog_is_bounded_and_states_are_callback_snapshots() {

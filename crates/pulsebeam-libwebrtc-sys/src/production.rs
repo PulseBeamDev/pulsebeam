@@ -314,7 +314,6 @@ pub enum SessionEvent {
     DataChannelMessage(crate::PeerDataChannelMessage),
     IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
-    LegacyStats(crate::PeerLegacyStatsSnapshot),
     OperationComplete(OperationCompletion),
     OperationCompleteBytes {
         operation_id: OperationId,
@@ -1483,15 +1482,6 @@ impl<R: SessionRuntime> Session<R> {
     pub fn request_stats(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::request_stats)
     }
-    pub fn request_legacy_stats(
-        &mut self,
-        peer: SessionPeerId,
-        level: crate::LegacyStatsOutputLevel,
-    ) -> Result<OperationId, crate::LegacyStatsRequestError> {
-        self.check_open()?;
-        let peer = self.peer(peer)?;
-        Self::submit_operation(peer, |p| p.request_legacy_stats(level))
-    }
     pub fn request_sender_stats(
         &mut self,
         sender: SessionSenderId,
@@ -1500,48 +1490,6 @@ impl<R: SessionRuntime> Session<R> {
         let sender = self.senders.get(&sender).ok_or_else(missing)?;
         let peer = self.peer(sender.peer)?;
         Self::submit_operation(peer, |p| p.request_sender_stats(&sender.value))
-    }
-    pub fn request_receiver_stats(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<OperationId, PeerError> {
-        self.check_open()?;
-        let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let peer = self.peer(receiver.peer)?;
-        Self::submit_operation(peer, |p| p.request_receiver_stats(&receiver.value))
-    }
-    /// A selector may belong to another peer in this session; native selection
-    /// then returns an empty report. None preserves the native null selector.
-    pub fn request_stats_with_sender_selector(
-        &mut self,
-        peer: SessionPeerId,
-        selector: Option<SessionSenderId>,
-    ) -> Result<OperationId, PeerError> {
-        self.check_open()?;
-        let selector = selector
-            .map(|id| self.senders.get(&id).ok_or_else(missing))
-            .transpose()?
-            .map(|r| &r.value);
-        let peer = self.peer(peer)?;
-        Self::submit_operation(peer, |p| p.request_stats_with_sender_selector(selector))
-    }
-    pub fn request_stats_with_receiver_selector(
-        &mut self,
-        peer: SessionPeerId,
-        selector: Option<SessionReceiverId>,
-    ) -> Result<OperationId, PeerError> {
-        self.check_open()?;
-        let selector = selector
-            .map(|id| self.receivers.get(&id).ok_or_else(missing))
-            .transpose()?
-            .map(|r| &r.value);
-        let peer = self.peer(peer)?;
-        Self::submit_operation(peer, |p| p.request_stats_with_receiver_selector(selector))
-    }
-    pub fn clear_stats_cache(&mut self, peer: SessionPeerId) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.clear_stats_cache();
-        Ok(())
     }
     pub fn descriptions(&self, peer: SessionPeerId) -> Result<PeerDescriptions, PeerError> {
         self.peer(peer)?.descriptions()
@@ -1625,7 +1573,6 @@ impl<R: SessionRuntime> Session<R> {
             return Ok(None);
         };
         let event = match event {
-            PeerConnectionEvent::LegacyStats(stats) => SessionEvent::LegacyStats(stats),
             PeerConnectionEvent::Stats(stats) => SessionEvent::Stats(stats),
             PeerConnectionEvent::OperationComplete(done) => SessionEvent::OperationComplete(done),
             PeerConnectionEvent::OperationCompleteBytes {

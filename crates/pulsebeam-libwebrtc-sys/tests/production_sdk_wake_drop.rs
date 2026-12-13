@@ -103,15 +103,11 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
         let desktop = session.create_desktop_options(false, true).unwrap();
         session.clone_desktop_options(desktop).unwrap();
     }
-    // Retire setup tasks and consume a real SDK result before registering the
-    // final-owner waker. The next legacy result is delivered by the SDK fence,
-    // after its synchronous initiating proxy call has returned to the caller.
-    let warmup = session
-        .request_legacy_stats(peer, LegacyStatsOutputLevel::Standard)
-        .unwrap();
+    // Drain setup before arming the final-owner waker for the SDK stats callback.
+    let warmup = session.request_stats(peer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if matches!(session.try_peer_event(peer).unwrap(),Some(SessionEvent::LegacyStats(value)) if value.operation_id == warmup)
+        if matches!(session.try_peer_event(peer).unwrap(),Some(SessionEvent::Stats(value)) if value.operation_id == warmup)
         {
             break;
         }
@@ -138,9 +134,7 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
             .poll_ready(&mut Context::from_waker(&waker))
             .is_ready()
         {}
-        session
-            .request_legacy_stats(peer, LegacyStatsOutputLevel::Debug)
-            .unwrap();
+        session.request_stats(peer).unwrap();
     });
     while !finished.get(Ordering::SeqCst) || !released.get(Ordering::SeqCst) {
         assert!(

@@ -159,7 +159,7 @@ impl Stats {
             inbound: Vec::new(),
             outbound: Vec::new(),
         };
-        for record in snapshot.records {
+        for record in snapshot.records() {
             match record {
                 PeerStatsRecord::InboundRtp(v) => result.inbound.push(Inbound {
                     id: v.id,

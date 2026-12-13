@@ -3029,8 +3029,8 @@ fn video_rids_are_validated_and_fixed_before_negotiation() {
             })
         })
         .expect("sender stats missing");
-    let outgoing = snapshot
-        .records
+    let records = snapshot.records();
+    let outgoing = records
         .iter()
         .filter_map(|record| match record {
             PeerStatsRecord::OutboundRtp(stats)

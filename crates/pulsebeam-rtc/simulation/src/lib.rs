@@ -10,13 +10,13 @@ pub use pulsebeam_webrtc_sys::{
     EncodedVideoMetadata, Environment, FieldTrials, IceGatheringState, ManagedRuntime, MediaType,
     NetworkAddress, NetworkEndpoint, NetworkError, OperationId, OpusAudioLevel, OpusInputFrame,
     OutboundKind, OwnedVideoDecoder, OwnedVideoDecoderSettings, PeerConfiguration,
-    PeerConnectionDependencies, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
-    RtcConfiguration, RtcStatsClass, RtcStatsReport, RtcStatsValues, RtpHeaderExtensionCapability,
-    RtpHeaderExtensionDirection, RtpTransceiverDirection, RtpTransceiverDirectionValue,
-    RtpTransceiverInit, SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId, SessionConfig,
-    SessionDescription, SessionDescriptionType, SessionEvent, SessionPeerId, SessionReceiverId,
-    SessionSourceId, SessionTransceiverId, SimulatedUdpSocket, VideoCodecFormat,
-    VideoDecoderFactoryHandle, VideoFrame,
+    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
+    RtcConfiguration, RtpHeaderExtensionCapability, RtpHeaderExtensionDirection,
+    RtpTransceiverDirection, RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat,
+    SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionDescription,
+    SessionDescriptionType, SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId,
+    SessionTransceiverId, SimulatedUdpSocket, VideoCodecFormat, VideoDecoderFactoryHandle,
+    VideoFrame,
 };
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;

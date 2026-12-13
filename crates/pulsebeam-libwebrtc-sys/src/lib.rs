@@ -652,10 +652,6 @@ pub use task_queue_provider::{
     TaskDelayPrecision, TaskQueueContext, TaskQueueFactoryProvider, TaskQueueIdentity,
     TaskQueueLocation, TaskQueuePostError, TaskQueueProvider, TaskQueueTask,
 };
-mod stats;
-pub use stats::*;
-mod legacy_stats;
-pub use legacy_stats::*;
 mod timestamp;
 pub use timestamp::{FiniteTimestamp, TimeValueError, Timestamp};
 mod metronome;

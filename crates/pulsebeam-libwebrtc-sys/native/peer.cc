@@ -27,7 +27,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,7 +60,6 @@
 #include "api/stats/rtc_stats_collector_callback.h"
 #include "api/stats/rtc_stats_report.h"
 #include "pulsebeam-webrtc-sys/native/stats.h"
-#include "api/stats/rtcstats_objects.h"
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
 #include "pulsebeam-webrtc-sys/native/codec.h"
@@ -107,7 +105,6 @@ enum EventKind : std::uint8_t {
   kLegacyIceConnectionState = 13,
   kStandardizedIceConnectionState = 14,
   kIceCandidateRemoved = 15,
-  kLegacyStatsReport = 16,
   kIceSelectedCandidatePairChanged = 17,
   kRenegotiationNeeded = 21, kIceReceiving = 22, kInterestingUsage = 23, kChannelMessage = 24,
 };
@@ -228,12 +225,6 @@ struct EventState {
     return status;
   }
 
-  void RejectStats(std::uint64_t id) {
-    std::lock_guard lock(mutex);
-    pending.erase(id); admitted.erase(id);
-    if (stats_operation_id == id) stats_operation_id = 0;
-  }
-
   std::uint8_t BeginLocked(std::uint64_t operation_id) {
     if (closed) return 1;
     if (admitted.size() >= 64 || !admitted.insert(operation_id).second) return 2;
@@ -248,18 +239,6 @@ struct EventState {
       if (event.operation_id == sdp_operation_id) sdp_operation_id = 0;
       events.push_back(std::move(event));
     }
-  }
-
-  void StageLegacy(FfiPeerEvent event) {
-    std::lock_guard lock(mutex);
-    if (pending.contains(event.operation_id)) staged_legacy = std::move(event);
-  }
-  void PublishLegacy(std::uint64_t id) {
-    NotifyOnExit notify{readiness};
-    std::lock_guard lock(mutex);
-    if (!staged_legacy || staged_legacy->operation_id != id) return;
-    if (pending.erase(id)) events.push_back(std::move(*staged_legacy));
-    staged_legacy.reset();
   }
 
   static bool Advisory(std::uint8_t kind) {
@@ -327,11 +306,11 @@ struct EventState {
     FfiPeerEvent event = std::move(events.front());
     events.pop_front();
     if (!Advisory(event.kind) && event.kind != kOperationComplete &&
-        event.kind != kStatsReport && event.kind != kLegacyStatsReport && event.kind != kClosed) {
+        event.kind != kStatsReport && event.kind != kClosed) {
       --retained_controls;
       retained_control_bytes -= ControlBytes(event);
     }
-    if (event.kind == kOperationComplete || event.kind == kStatsReport || event.kind == kLegacyStatsReport) {
+    if (event.kind == kOperationComplete || event.kind == kStatsReport) {
       admitted.erase(event.operation_id);
       if (event.operation_id == stats_operation_id) stats_operation_id = 0;
     }
@@ -438,17 +417,10 @@ struct EventState {
       // Arrival handles are discarded below. Do not leave events referring
       // to those handles, or expose new control deliveries through closed peer.
       std::erase_if(events, [](const auto& event) {
-        return event.kind != kOperationComplete && event.kind != kStatsReport && event.kind != kLegacyStatsReport;
+        return event.kind != kOperationComplete && event.kind != kStatsReport;
       });
       retained_controls = 0;
       retained_control_bytes = 0;
-      // Native close runs beyond the original SDK callback task (or cancels
-      // that controlled task first). Preserve a real already-copied result;
-      // the publication fence must not turn SDK success into cancellation.
-      if (staged_legacy) {
-        if (pending.erase(staged_legacy->operation_id)) events.push_back(std::move(*staged_legacy));
-        staged_legacy.reset();
-      }
       for (std::uint64_t operation_id : pending) {
         events.push_back(ClosedOperation(operation_id));
       }
@@ -466,7 +438,6 @@ struct EventState {
   const std::shared_ptr<ReadinessSignal> readiness;
   std::mutex mutex;
   std::deque<FfiPeerEvent> events;
-  std::optional<FfiPeerEvent> staged_legacy;  // At most the one admitted stats result.
   std::size_t retained_controls = 0, retained_control_bytes = 0;
   std::uint64_t dropped_controls = 0, coalesced_advisories = 0;
   std::set<std::uint64_t> pending;
@@ -729,42 +700,6 @@ class SetRemoteObserver
   std::uint64_t operation_id_;
 };
 
-template <typename T>
-void AddStatsField(rust::Vec<FfiStatsField>& fields, const char* name,
-                   const std::optional<T>& value) {
-  if (!value) {
-    return;
-  }
-  FfiStatsField field;
-  field.name = name;
-  if constexpr (std::is_same_v<T, std::string>) {
-    field.kind = 1;
-    field.text = PeerTextBytes(*value);
-  } else if constexpr (std::is_floating_point_v<T>) {
-    field.kind = 4;
-    field.decimal = *value;
-  } else if constexpr (std::is_same_v<T, bool>) {
-    field.kind = 5;
-    field.flag = *value;
-  } else if constexpr (std::is_signed_v<T>) {
-    field.kind = 3;
-    field.signed_value = *value;
-  } else {
-    field.kind = 2;
-    field.unsigned_value = *value;
-  }
-  fields.push_back(std::move(field));
-}
-
-FfiStatsRecord NewStatsRecord(const webrtc::RTCStats& stats,
-                              std::uint8_t kind) {
-  FfiStatsRecord record;
-  record.id = PeerTextBytes(stats.id());
-  record.kind = kind;
-  record.timestamp_us = stats.timestamp().us();
-  return record;
-}
-
 class StatsObserver : public webrtc::RTCStatsCollectorCallback {
  public:
   StatsObserver(std::shared_ptr<EventState> state,
@@ -779,80 +714,12 @@ class StatsObserver : public webrtc::RTCStatsCollectorCallback {
     event.operation_id = operation_id_;
     event.stats_report = std::make_unique<NativeRtcStatsReport>(report);
     event.stats_timestamp_us = report->timestamp().us_or(-1);
-    // One admitted report, including an unconsumed terminal result, per peer.
-    // The compatibility projection is not the complete report contract.
-    auto add = [&](FfiStatsRecord record) { event.stats_records.push_back(std::move(record)); };
-#define COPY(member) AddStatsField(record.fields, #member, stat->member)
-    for (const auto* stat :
-         report->GetStatsOfType<webrtc::RTCIceCandidatePairStats>()) {
-      auto record = NewStatsRecord(*stat, 1);
-      COPY(transport_id); COPY(local_candidate_id); COPY(remote_candidate_id);
-      COPY(state); COPY(nominated); COPY(packets_sent); COPY(packets_received);
-      COPY(bytes_sent); COPY(bytes_received); COPY(current_round_trip_time);
-      COPY(available_outgoing_bitrate); COPY(available_incoming_bitrate);
-      add(std::move(record));
-    }
-    for (const auto* stat : report->GetStatsOfType<webrtc::RTCTransportStats>()) {
-      auto record = NewStatsRecord(*stat, 2);
-      COPY(selected_candidate_pair_id); COPY(ice_state); COPY(dtls_state);
-      COPY(packets_sent); COPY(packets_received); COPY(bytes_sent);
-      COPY(bytes_received);
-      add(std::move(record));
-    }
-    for (const auto* stat :
-         report->GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
-      auto record = NewStatsRecord(*stat, 3);
-      COPY(kind); COPY(ssrc); COPY(transport_id); COPY(mid);
-      COPY(packets_received); COPY(packets_lost); COPY(bytes_received);
-      COPY(jitter); COPY(frames_received); COPY(frames_decoded);
-      add(std::move(record));
-    }
-    for (const auto* stat :
-         report->GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
-      auto record = NewStatsRecord(*stat, 4);
-      COPY(kind); COPY(ssrc); COPY(transport_id); COPY(mid); COPY(rid);
-      COPY(packets_sent); COPY(bytes_sent); COPY(target_bitrate);
-      COPY(frames_encoded); COPY(frames_sent);
-      add(std::move(record));
-    }
-    for (const auto* stat :
-         report->GetStatsOfType<webrtc::RTCDataChannelStats>()) {
-      auto record = NewStatsRecord(*stat, 5);
-      COPY(label); COPY(protocol); COPY(state); COPY(data_channel_identifier);
-      COPY(messages_sent); COPY(messages_received); COPY(bytes_sent);
-      COPY(bytes_received);
-      add(std::move(record));
-    }
-#undef COPY
     state_->Complete(std::move(event));
   }
 
  private:
   std::shared_ptr<EventState> state_;
   std::uint64_t operation_id_;
-};
-
-class LegacyStatsObserver : public webrtc::StatsObserver {
- public:
-  LegacyStatsObserver(std::shared_ptr<EventState> events, std::uint64_t id, webrtc::Thread* signaling) : events_(std::move(events)), id_(id), signaling_(signaling) {}
-  void OnComplete(const webrtc::StatsReports& reports) override {
-    FfiPeerEvent event; event.kind = kLegacyStatsReport; event.operation_id = id_;
-    // Legacy Value references are sequence-bound. Copy every payload here;
-    // only immutable atomic-refcounted SDK IDs survive the callback.
-    event.legacy_stats_reports = copy_legacy_stats(reports);
-    // Post a retirement fence, not a second stats request. A callback is still
-    // inside PostGetStats' track-capturing task. Publish only after that task
-    // and all its SDK captures have been destroyed. The fence retains neither
-    // track/context nor abandoned result storage after the peer is dropped.
-    events_->StageLegacy(std::move(event));
-    signaling_->PostTask([events = std::weak_ptr<EventState>(events_), id = id_] {
-      if (auto state = events.lock()) state->PublishLegacy(id);
-    });
-  }
- private:
-  std::shared_ptr<EventState> events_;
-  std::uint64_t id_;
-  webrtc::Thread* signaling_;
 };
 
 class BorrowedVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
@@ -1239,8 +1106,6 @@ struct NativePeerConnection::State {
   webrtc::Thread* worker_thread = nullptr;
   std::set<std::string> encoded_receiver_ids;
   std::set<std::string> audio_receiver_ids;
-  CapturedDriverTasks legacy_continuation;
-  std::uint64_t legacy_operation = 0;
   bool closed = false;
 };
 
@@ -2376,43 +2241,12 @@ std::uint8_t peer_request_stats(const NativePeerConnection& peer,
   return 0;
 }
 
-std::uint8_t peer_request_legacy_stats(const NativePeerConnection& peer, std::uint8_t level, std::uint64_t id) noexcept {
-  const auto& state = peer.state();
-  const auto status = state->events->BeginStats(id); if (status != 0) return status;
-  auto observer = webrtc::make_ref_counted<LegacyStatsObserver>(state->events, id, state->signaling_thread);
-  // Pinned PeerConnection::GetStats posts PostGetStats last, immediately before
-  // returning true. False posts no observer continuation. Preserve any earlier
-  // unrelated posts from synchronous UpdateStats; never dispatch them here.
-  const bool accepted = state->legacy_continuation.Capture(state->signaling_thread, [&] {
-    return state->peer->GetStats(observer.get(), nullptr,
-        static_cast<webrtc::PeerConnectionInterface::StatsOutputLevel>(level));
-  });
-  if (!accepted) { state->events->RejectStats(id); return 5; }
-  state->legacy_operation = id;
-  return 0;
-}
 std::uint8_t peer_request_sender_stats(const NativePeerConnection& peer, const NativeRtpSender& sender, std::uint64_t id) noexcept {
   const auto& state = peer.state();
   const auto status = state->events->BeginStats(id); if (status != 0) return status;
   state->peer->GetStats(sender.sender(), webrtc::make_ref_counted<StatsObserver>(state->events, id));
   return 0;
 }
-std::uint8_t peer_request_receiver_stats(const NativePeerConnection& peer, const NativeRtpReceiver& receiver, std::uint64_t id) noexcept {
-  const auto& state = peer.state();
-  const auto status = state->events->BeginStats(id); if (status != 0) return status;
-  state->peer->GetStats(receiver.receiver(), webrtc::make_ref_counted<StatsObserver>(state->events, id));
-  return 0;
-}
-std::uint8_t peer_request_stats_with_empty_selector(const NativePeerConnection& peer, bool receiver, std::uint64_t id) noexcept {
-  const auto& state = peer.state();
-  const auto status = state->events->BeginStats(id); if (status != 0) return status;
-  auto callback = webrtc::make_ref_counted<StatsObserver>(state->events, id);
-  if (receiver) state->peer->GetStats(webrtc::scoped_refptr<webrtc::RtpReceiverInterface>(), callback);
-  else state->peer->GetStats(webrtc::scoped_refptr<webrtc::RtpSenderInterface>(), callback);
-  return 0;
-}
-void peer_clear_stats_cache(const NativePeerConnection& peer) noexcept { peer.peer()->ClearStatsCache(); }
-
 bool peer_set_bitrate(const NativePeerConnection& peer, std::int32_t minimum,
                       std::int32_t start, std::int32_t maximum,
                       std::uint8_t& error_type, rust::String& message) noexcept {
@@ -2670,14 +2504,7 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection& peer,
 }
 
 FfiPeerEvent peer_take_event(const NativePeerConnection& peer) noexcept {
-  auto event = peer.state()->events->Take();
-  if ((event.kind == kLegacyStatsReport || event.kind == kOperationComplete) &&
-      event.operation_id && event.operation_id == peer.state()->legacy_operation) {
-    RTC_CHECK(peer.state()->legacy_continuation.retired());
-    peer.state()->legacy_continuation.Cancel();
-    peer.state()->legacy_operation = 0;
-  }
-  return event;
+  return peer.state()->events->Take();
 }
 FfiPeerEventObservation peer_event_observation(const NativePeerConnection& peer) noexcept {
   return peer.state()->events->Observation();
@@ -2800,11 +2627,6 @@ bool close_peer_connection(const NativePeerConnection& peer) noexcept {
   state->signaling_thread->BlockingCall([&] {
     if (!state->closed) {
       state->closed = true;
-      // Production Close marshals behind prior signaling work. Controlled
-      // Close first destroys the retained continuation, before SDK teardown
-      // could require any unrelated native lifecycle work.
-      state->legacy_continuation.Cancel();
-      state->legacy_operation = 0;
       state->frame_transformer_hosts->Retire();
       state->peer->Close();
       state->events->Close();

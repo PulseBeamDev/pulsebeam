@@ -4,8 +4,8 @@ use super::*;
 use crate::tests::common::media_claims;
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata, MediaType, RtcStatsClass,
-    RtcStatsValues, RtpHeaderExtensionDirection, RtpTransceiverDirection, VideoFrame,
+    EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata, MediaType, PeerStatsRecord,
+    RtpHeaderExtensionDirection, RtpTransceiverDirection, VideoFrame,
 };
 
 const ROOM: &str = "native-state-av1";
@@ -321,12 +321,11 @@ async fn publisher_pli_count(peer: &mut WirePeer, ssrc: u32) -> anyhow::Result<u
                     && snapshot.operation_id == request
                 {
                     return snapshot
-                        .report
-                        .of_class(RtcStatsClass::OutboundRtpStreamStats)
+                        .records()
                         .into_iter()
-                        .find_map(|entry| match entry.values() {
-                            RtcStatsValues::OutboundRtpStreamStats(value)
-                                if value.ssrc == Some(ssrc) =>
+                        .find_map(|entry| match entry {
+                            PeerStatsRecord::OutboundRtp(value)
+                                if value.ssrc == Some(u64::from(ssrc)) =>
                             {
                                 Some(value.pli_count.unwrap_or(0))
                             }

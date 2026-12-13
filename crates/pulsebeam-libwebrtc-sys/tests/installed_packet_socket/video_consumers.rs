@@ -414,7 +414,7 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
     }
     let stats = stats.expect("real outbound video stats");
     let primary_ssrcs: Vec<u32> = stats
-        .records
+        .records()
         .iter()
         .filter_map(|record| match record {
             PeerStatsRecord::OutboundRtp(record)

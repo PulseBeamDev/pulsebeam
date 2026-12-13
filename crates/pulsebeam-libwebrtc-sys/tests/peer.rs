@@ -185,9 +185,9 @@ fn two_peers_negotiate_gathered_sdp_without_trickled_candidates() {
         thread::yield_now();
     }
     let snapshot = snapshot.expect("stats snapshot did not arrive");
-    assert!(snapshot.records.len() <= 256);
-    let pairs: Vec<_> = snapshot
-        .records
+    let records = snapshot.records();
+    assert!(records.len() <= 256);
+    let pairs: Vec<_> = records
         .iter()
         .filter_map(|record| {
             if let PeerStatsRecord::CandidatePair(pair) = record {
@@ -197,7 +197,7 @@ fn two_peers_negotiate_gathered_sdp_without_trickled_candidates() {
             }
         })
         .collect();
-    assert!(snapshot.records.iter().any(|record| {
+    assert!(records.iter().any(|record| {
         matches!(record, PeerStatsRecord::Transport(transport)
             if transport.selected_candidate_pair_id.as_ref().is_some_and(|id| pairs.contains(&id.as_slice())))
     }));

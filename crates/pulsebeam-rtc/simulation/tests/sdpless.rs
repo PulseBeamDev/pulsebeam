@@ -11,9 +11,9 @@ use pulsebeam_rtc_simulation::{apply_answer, gathered_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
     ControlledSimulatedNetwork, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
     DataChannelMessage, DataChannelSendResult, DataChannelState, MediaType, NetworkAddress,
-    NetworkError, OpusInputFrame, RtcStatsClass, RtcStatsValues, RtpTransceiverDirection,
-    SessionDescription, SessionEvent, SessionPeerId, SessionReceiverId, SessionSenderId,
-    SessionSourceId, SessionTransceiverId, SimulatedUdpSocket, VideoFrame,
+    NetworkError, OpusInputFrame, PeerStatsRecord, RtpTransceiverDirection, SessionDescription,
+    SessionEvent, SessionPeerId, SessionReceiverId, SessionSenderId, SessionSourceId,
+    SessionTransceiverId, SimulatedUdpSocket, VideoFrame,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -937,11 +937,10 @@ fn observed_encodings(
             if let SessionEvent::Stats(snapshot) = event {
                 assert_eq!(snapshot.operation_id, request);
                 let values: Vec<_> = snapshot
-                    .report
-                    .of_class(RtcStatsClass::OutboundRtpStreamStats)
+                    .records()
                     .into_iter()
-                    .filter_map(|entry| match entry.values() {
-                        RtcStatsValues::OutboundRtpStreamStats(value) => Some(value),
+                    .filter_map(|entry| match entry {
+                        PeerStatsRecord::OutboundRtp(value) => Some(value),
                         _ => None,
                     })
                     .collect();
@@ -966,7 +965,7 @@ fn observed_encodings(
                             })
                             .unwrap();
                         let mut observed = encoding.clone();
-                        observed.primary = stats.ssrc;
+                        observed.primary = stats.ssrc.map(|ssrc| u32::try_from(ssrc).unwrap());
                         observed.repair = if binding.codec.repair.is_some() {
                             stats.rtx_ssrc
                         } else {

@@ -830,7 +830,6 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                             generation: self.generation.get(),
                             timestamp_us: stats.timestamp_us,
                             report_json: stats
-                                .report
                                 .to_native_json()
                                 .map_err(|e| error(e.to_string()))?,
                         }));

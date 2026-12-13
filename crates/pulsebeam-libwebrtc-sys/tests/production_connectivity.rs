@@ -211,7 +211,7 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
     let id = session.create_offer(peers[0]).unwrap();
     let offer = events.finish(&mut session, peers, peers[0], id).unwrap();
     let offer = events.gather(&mut session, peers, peers[0], offer);
-    let (report, legacy) = thread::spawn(move || {
+    let snapshot = thread::spawn(move || {
         let mut session = session;
         let id = session.set_remote_description(peers[1], offer).unwrap();
         events.finish(&mut session, peers, peers[1], id);
@@ -280,30 +280,14 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         }
         assert!(events.renegotiation.contains(&peers[0]));
         let operation = session.request_stats(peers[1]).unwrap();
+        assert!(session.request_stats(peers[1]).is_err());
         let snapshot = loop {
             if let Some(SessionEvent::Stats(value)) = session.try_peer_event(peers[1]).unwrap() {
                 if value.operation_id == operation { break value; }
             } else { wait(&mut session); }
         };
-        assert!(snapshot.records.iter().any(|record| matches!(record, PeerStatsRecord::DataChannel(value)
-            if value.label.as_deref() == Some(expected_label.as_slice()) && value.protocol.as_deref() == Some(protocol.as_slice()))));
-        assert!(snapshot.report.len() > snapshot.records.len(), "full report includes the other native families");
-        let native_channel = snapshot.report.of_class(RtcStatsClass::DataChannelStats).into_iter().find(|v| matches!(v.values(), RtcStatsValues::DataChannelStats(value) if value.label.as_deref() == Some(expected_label.as_slice()))).unwrap();
-        let RtcStatsValues::DataChannelStats(values) = native_channel.values() else { panic!() };
-        assert_eq!(values.protocol.as_deref(), Some(protocol.as_slice()));
-        assert_eq!(values.bytes_received, Some(3));
-        let operation = session.request_legacy_stats(peers[1], LegacyStatsOutputLevel::Debug).unwrap();
-        assert!(session.request_stats(peers[1]).is_err());
-        let legacy = loop {
-            match session.try_peer_event(peers[1]).unwrap() {
-                Some(SessionEvent::LegacyStats(value)) if value.operation_id == operation => break value,
-                Some(SessionEvent::OperationComplete(value)) if value.operation_id == operation => panic!("legacy request failed: {value:?}"),
-                _ => wait(&mut session),
-            }
-        };
-        let channel = legacy.reports.iter().find(|r| r.id.kind() == LegacyStatsType::DataChannel).unwrap();
-        assert_eq!(channel.find(LegacyStatsName::Label).unwrap().value, LegacyStatsValueData::String(expected_label.clone()));
-        assert!(legacy.reports.iter().flat_map(|r| &r.values).any(|v| matches!(&v.value, LegacyStatsValueData::Id(_))), "negotiated native transport links use retained SDK IDs");
+        assert!(snapshot.records().iter().any(|record| matches!(record, PeerStatsRecord::DataChannel(value)
+            if value.label.as_deref() == Some(expected_label.as_slice()) && value.protocol.as_deref() == Some(protocol.as_slice()) && value.bytes_received == Some(3))));
         // Both directions/kinds, independent channel delivery and bounded log
         // overflow. Disable fences callbacks but retains already-copied values.
         let reverse = DataChannelMessage::binary([0x80, 0, 0xff, 4]);
@@ -395,16 +379,14 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
                 }
             }
         }
-        (snapshot.report, legacy)
+        snapshot
     }).join().unwrap();
     assert!(
-        legacy
-            .reports
+        snapshot
+            .records()
             .iter()
-            .all(|r| !r.id.to_native_string().is_empty())
+            .any(|record| matches!(record, PeerStatsRecord::DataChannel(_)))
     );
-    assert!(!report.is_empty());
-    assert!(!report.of_class(RtcStatsClass::DataChannelStats).is_empty());
 }
 
 #[test]
@@ -979,69 +961,23 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
             wait(&mut session);
         }
         assert_eq!(session.dtmf_comma_delay_ms(dtmf).unwrap(), 2000);
-        session.clear_stats_cache(peers[0]).unwrap();
         let stats_id = session.request_sender_stats(sender).unwrap();
         assert!(
             session.request_sender_stats(sender).is_err(),
             "native report result retains admission"
         );
         let sender_stats = events.stats(&mut session, peers, peers[0], stats_id);
+        let records = sender_stats.records();
         assert!(
-            sender_stats
-                .report
-                .of_class(RtcStatsClass::DataChannelStats)
-                .is_empty(),
+            records
+                .iter()
+                .any(|record| matches!(record, PeerStatsRecord::OutboundRtp(_)))
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|record| matches!(record, PeerStatsRecord::DataChannel(_))),
             "sender selection is not the complete peer report"
-        );
-        assert!(
-            !sender_stats
-                .report
-                .of_class(RtcStatsClass::OutboundRtpStreamStats)
-                .is_empty()
-        );
-        let stats_id = session.request_receiver_stats(receiver).unwrap();
-        let receiver_stats = events.stats(&mut session, peers, peers[0], stats_id);
-        assert!(
-            receiver_stats
-                .report
-                .of_class(RtcStatsClass::DataChannelStats)
-                .is_empty()
-        );
-        let id = session
-            .request_stats_with_sender_selector(peers[0], None)
-            .unwrap();
-        assert!(
-            events
-                .stats(&mut session, peers, peers[0], id)
-                .report
-                .is_empty()
-        );
-        let id = session
-            .request_stats_with_receiver_selector(peers[0], None)
-            .unwrap();
-        assert!(
-            events
-                .stats(&mut session, peers, peers[0], id)
-                .report
-                .is_empty()
-        );
-        let id = session
-            .request_stats_with_sender_selector(peers[1], Some(sender))
-            .unwrap();
-        assert!(
-            events
-                .stats(&mut session, peers, peers[1], id)
-                .report
-                .is_empty()
-        );
-        let id = session
-            .request_stats_with_receiver_selector(peers[1], Some(receiver))
-            .unwrap();
-        assert!(
-            events
-                .stats(&mut session, peers, peers[1], id)
-                .report
-                .is_empty()
         );
         // Keep this native notification and transport transitions unconsumed
         // across migration and peer close.
