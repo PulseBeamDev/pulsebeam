@@ -15,6 +15,12 @@ pub(crate) struct Control {
 }
 
 pub(crate) fn connected() -> (Agent, Control) {
+    let (mut agent, control) = joining(Default::default());
+    control.activate(&mut agent);
+    (agent, control)
+}
+
+pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
     let mut response = create_response("p1", "unused", PARTICIPANT_URI);
     let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     body["resources"] = serde_json::to_value(WebResourceBootstrap {
@@ -27,53 +33,178 @@ pub(crate) fn connected() -> (Agent, Control) {
     })
     .unwrap();
     response.body = serde_json::to_vec(&body).unwrap();
-    let (mut agent, generation, channel) =
-        native_connection::joining_with_response(Default::default(), response);
-    native_connection::activate(&mut agent, generation, channel);
-    let control = Control {
-        generation,
-        channel,
+    let (agent, generation, channel) = native_connection::joining_with_response(topics, response);
+    (
+        agent,
+        Control {
+            generation,
+            channel,
+        },
+    )
+}
+
+pub(super) fn publisher(mode: DataDelivery) -> (Agent, Control, state::ResourceRequest) {
+    let (mut agent, control) = joining(TopicRegistrations {
+        publishers: vec![super::publisher("state", mode)],
+        ..Default::default()
+    });
+    control.activate(&mut agent);
+    let request = control.prepare_data(&mut agent);
+    control.install_publication(&mut agent, &request, native_connection::SOURCE);
+    assert_only_data_timers(&mut agent);
+    (agent, control, request)
+}
+
+pub(super) fn data_binding(request: &state::ResourceRequest) -> &state::WebByteInstance {
+    let Some(state::resource_request::Attachment::WebByte(binding)) = &request.attachment else {
+        panic!("missing channel binding")
     };
-    let Request::Ownership(query) = control.next(&mut agent) else {
-        panic!("missing ownership request")
-    };
-    control.reply(
-        &mut agent,
-        datagram::encode_ownership_result(
-            &state::ControlOwnershipResult {
-                request: query.request,
-                authorization: Some(state::Authorization {
-                    revision: 1,
-                    expires_at_unix_seconds: 10_001,
-                }),
-                ..Default::default()
-            },
-            MAX_CONTROL_BYTES,
-        )
-        .unwrap(),
-    );
-    (agent, control)
+    binding
+}
+
+pub(super) fn data_channel(request: &state::ResourceRequest) -> ChannelId {
+    ChannelId::new(u64::from(data_binding(request).primary)).unwrap()
+}
+
+fn data_track(name: &str, participant: &str, source: &str, delivery: i32) -> state::Track {
+    state::Track {
+        publication_id: source.into(),
+        participant_id: participant.into(),
+        room_id: "room".into(),
+        track_id: name.into(),
+        kind: Some(state::track::Kind::Data(state::DataTrack {
+            byte_record: true,
+            delivery,
+            ..Default::default()
+        })),
+    }
 }
 
 impl Control {
-    pub(crate) fn prepare_data(&self, agent: &mut Agent) -> state::ResourceRequest {
-        let prepare = |agent: &mut Agent, channel, stream_id| {
-            agent
-                .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
-                    generation: self.generation,
-                    channel,
-                    preparation: Ok(PreparedDataChannel {
-                        stream_id,
-                        negotiated: true,
-                        ordered: false,
-                        reliability: DataChannelReliability::MaxRetransmits(0),
-                        association_max_channels: Some(8),
-                    }),
-                }))
-                .unwrap();
+    pub(super) fn activate(&self, agent: &mut Agent) {
+        native_connection::activate(agent, self.generation, self.channel);
+        self.authorize(agent, 1);
+    }
+
+    pub(super) fn authorize(&self, agent: &mut Agent, revision: u64) {
+        let Request::Ownership(query) = self.next(agent) else {
+            panic!("missing ownership request")
         };
+        self.reply(
+            agent,
+            datagram::encode_ownership_result(
+                &state::ControlOwnershipResult {
+                    request: query.request,
+                    authorization: Some(state::Authorization {
+                        revision,
+                        expires_at_unix_seconds: 10_001,
+                    }),
+                    ..Default::default()
+                },
+                MAX_CONTROL_BYTES,
+            )
+            .unwrap(),
+        );
+    }
+
+    pub(super) fn retirement(&self, agent: &mut Agent) -> state::ResourceRequest {
+        let Request::Resource(request) = self.next(agent) else {
+            panic!("expected resource retirement")
+        };
+        assert!(matches!(
+            request.intent.as_ref().unwrap().action,
+            Some(state::control_intent::Action::Retire(_))
+        ));
+        assert!(request.attachment.is_none());
+        request
+    }
+    pub(super) fn retire(&self, agent: &mut Agent, request: &state::ResourceRequest) {
+        self.observe(
+            agent,
+            request,
+            2,
+            state::control_result::Outcome::Retired(Default::default()),
+        );
+    }
+    pub(super) fn install_publication(
+        &self,
+        agent: &mut Agent,
+        request: &state::ResourceRequest,
+        source: &str,
+    ) {
+        let Some(state::control_intent::Action::Publication(publication)) =
+            &request.intent.as_ref().unwrap().action
+        else {
+            panic!("expected publication")
+        };
+        self.install(
+            agent,
+            request,
+            1,
+            data_track(
+                &publication.name,
+                "p1",
+                source,
+                publication.data_delivery.unwrap(),
+            ),
+        );
+    }
+    pub(super) fn lookup_data(
+        &self,
+        agent: &mut Agent,
+        subscriber: &TopicSubscriber,
+        source: &str,
+    ) -> state::Track {
+        let Request::SourceLookup(query) = self.next(agent) else {
+            panic!("expected lookup")
+        };
+        let address = query.source.as_ref().unwrap();
+        assert_eq!(address.room, subscriber.room);
+        assert_eq!(address.participant_id, subscriber.participant_id);
+        assert_eq!(address.track_id, subscriber.topic);
+        let track = data_track(
+            &subscriber.topic,
+            &subscriber.participant_id,
+            source,
+            subscriber.mode.delivery().into(),
+        );
+        self.lookup(
+            agent,
+            query,
+            state::control_source_lookup_result::Outcome::Track(track.clone()),
+        );
+        track
+    }
+    pub(super) fn subscribe(
+        &self,
+        agent: &mut Agent,
+        subscriber: &TopicSubscriber,
+        source: &str,
+    ) -> state::ResourceRequest {
+        let track = self.lookup_data(agent, subscriber, source);
+        let request = self.prepare_data(agent);
+        self.install(agent, &request, 1, track);
+        assert_only_data_timers(agent);
+        request
+    }
+    fn prepared(&self, agent: &mut Agent, channel: ChannelId, stream_id: u16) {
+        agent
+            .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
+                generation: self.generation,
+                channel,
+                preparation: Ok(PreparedDataChannel {
+                    stream_id,
+                    negotiated: true,
+                    ordered: false,
+                    reliability: DataChannelReliability::MaxRetransmits(0),
+                    association_max_channels: Some(8),
+                }),
+            }))
+            .unwrap();
+    }
+    pub(super) fn prepare_channel(&self, agent: &mut Agent) -> (ChannelId, u16) {
         let control_sid = pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL;
-        prepare(agent, self.channel, control_sid);
+        self.prepared(agent, self.channel, control_sid);
         let (channel, stream_id) = loop {
             match next_effect(agent) {
                 Effect::Timer(_) => continue,
@@ -96,16 +227,25 @@ impl Control {
                 effect => panic!("expected payload channel, got {effect:?}"),
             }
         };
-        prepare(agent, channel, stream_id);
+        self.prepared(agent, channel, stream_id);
+        (channel, stream_id)
+    }
+
+    pub(crate) fn prepare_data(&self, agent: &mut Agent) -> state::ResourceRequest {
+        let channel = self.prepare_channel(agent);
+        self.installation(agent, channel)
+    }
+
+    pub(super) fn installation(
+        &self,
+        agent: &mut Agent,
+        (channel, stream_id): (ChannelId, u16),
+    ) -> state::ResourceRequest {
         let Request::Resource(request) = self.next(agent) else {
             panic!("expected channel installation")
         };
-        let Some(state::resource_request::Attachment::WebByte(binding)) = &request.attachment
-        else {
-            panic!("missing channel binding")
-        };
-        assert_eq!(binding.stream_id, u32::from(stream_id));
-        assert_eq!(u64::from(binding.primary), channel.get());
+        assert_eq!(data_channel(&request), channel);
+        assert_eq!(data_binding(&request).stream_id, u32::from(stream_id));
         request
     }
 

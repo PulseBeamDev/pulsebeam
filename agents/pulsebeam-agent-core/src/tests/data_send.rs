@@ -113,8 +113,8 @@ fn only_current_owned_send_timeout_is_projected() {
 
 #[test]
 fn older_success_cannot_clear_a_newer_owned_queue_failure() {
-    let (mut agent, generation, _, _) =
-        native_connection::connected_publisher(DataDelivery::Latest);
+    let (mut agent, control, _) = control::publisher(DataDelivery::Latest);
+    let generation = control.generation;
     let owner = claim(&mut agent, DataDelivery::Latest);
     let old = agent.begin_owned_data_send(owner, 1).unwrap();
     let newer = agent.begin_owned_data_send(owner, 1).unwrap();
@@ -164,14 +164,14 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
 
 #[test]
 fn browser_send_settles_locally_without_promising_host_acceptance() {
-    let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(DataDelivery::Latest);
+    let (mut agent, control, publication) = control::publisher(DataDelivery::Latest);
+    let generation = control.generation;
     let send = agent
         .send_data(spec(DataDelivery::Latest), vec![5; 1037])
         .unwrap();
     assert_eq!(finished(&mut agent), vec![(send, None)]);
     let (operation, channel, payload) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     assert!(!decode_data_payload(&payload).0.marker());
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
@@ -188,15 +188,15 @@ fn browser_send_settles_locally_without_promising_host_acceptance() {
 
 #[test]
 fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
-    let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(DataDelivery::Unreliable);
+    let (mut agent, control, publication) = control::publisher(DataDelivery::Unreliable);
+    let generation = control.generation;
     let spec = spec(DataDelivery::Unreliable);
-    let now = Duration::from_secs(7);
+    let now = Duration::from_secs(1);
     agent
         .send_data_at(spec.clone(), vec![5; 1037], now)
         .unwrap();
     let (operation, channel, payload) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     assert!(!decode_data_payload(&payload).0.marker());
     let settled = HostEvent::DataChannel(DataChannelEvent::Sent {
         operation,
@@ -222,8 +222,8 @@ fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
 }
 
 #[test]
-fn data_v1_send_does_not_bypass_an_owned_declaration_or_binding() {
-    let (mut agent, _, _) = native_connection::connected(TopicRegistrations::default());
+fn send_does_not_bypass_an_owned_declaration_or_binding() {
+    let (mut agent, _) = control::connected();
     let declaration = spec(DataDelivery::Unreliable);
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
@@ -250,60 +250,31 @@ fn data_v1_send_does_not_bypass_an_owned_declaration_or_binding() {
 }
 
 #[test]
-fn owned_send_requires_authoritative_installation_not_discovery() {
-    let (mut agent, generation, signal) = native_connection::connected(TopicRegistrations {
+fn owned_send_requires_authoritative_installation_not_just_preparation() {
+    let (mut agent, control) = control::joining(TopicRegistrations {
         publishers: vec![publisher("state", DataDelivery::Unreliable)],
         subscribers: vec![],
     });
+    control.activate(&mut agent);
+    let generation = control.generation;
     assert!(
         agent
             .send_data(spec(DataDelivery::Unreliable), vec![255])
             .is_err()
     );
-    let publication = native_connection::prepare_data(&mut agent, generation, signal);
-    native_connection::observe(
-        &mut agent,
-        generation,
-        signal,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Publication(native_connection::SOURCE.into()),
-            0,
-            state::confirmed_state::Value::Track(state::Track {
-                publication_id: native_connection::SOURCE.into(),
-                participant_id: "p1".into(),
-                room_id: "room".into(),
-                track_id: "state".into(),
-                kind: Some(state::track::Kind::Data(state::DataTrack {
-                    byte_record: false,
-                    capture_clock: None,
-                    delivery: state::DataDelivery::Lossy as i32,
-                    record_dd: false,
-                })),
-            }),
-        )],
-    );
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "discovery does not admit a publication"
-    );
+    let publication = control.prepare_data(&mut agent);
     assert!(
         agent
             .send_data(spec(DataDelivery::Unreliable), vec![255])
             .is_err()
     );
     assert!(finished(&mut agent).is_empty());
-    native_connection::confirm_publication(
-        &mut agent,
-        generation,
-        signal,
-        &publication,
-        native_connection::SOURCE,
-    );
+    control.install_publication(&mut agent, &publication, native_connection::SOURCE);
     let ticket = agent
         .send_data(spec(DataDelivery::Unreliable), vec![255])
         .unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     assert_eq!(decode_data_payload(&bytes).3, [255]);
     acknowledge_send(&mut agent, generation, channel, operation);
     assert_eq!(finished(&mut agent), vec![(ticket, None)]);
@@ -389,8 +360,8 @@ fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() 
 }
 
 #[test]
-fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
-    let (mut agent, generation, signal) = native_connection::joining(TopicRegistrations {
+fn send_queued_during_join_enters_only_the_verified_binding() {
+    let (mut agent, control) = control::joining(TopicRegistrations {
         publishers: vec![publisher("state", DataDelivery::Unreliable)],
         subscribers: vec![],
     });
@@ -399,53 +370,47 @@ fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
         .unwrap();
     let timer = deadline(&mut agent);
     assert!(finished(&mut agent).is_empty());
-    native_connection::complete_initial_state(&mut agent, generation, signal);
-    let publication = native_connection::prepare_data(&mut agent, generation, signal);
+    control.activate(&mut agent);
+    let publication = control.prepare_data(&mut agent);
     assert!(finished(&mut agent).is_empty());
-    native_connection::confirm_publication(
-        &mut agent,
-        generation,
-        signal,
-        &publication,
-        native_connection::SOURCE,
-    );
+    control.install_publication(&mut agent, &publication, native_connection::SOURCE);
     assert_eq!(finished(&mut agent), vec![(send, None)]);
-    assert_eq!(
-        next_effect(&mut agent),
-        Effect::Timer(TimerEffect::Cancel { timer })
-    );
+    loop {
+        match next_effect(&mut agent) {
+            Effect::Timer(TimerEffect::Cancel { timer: cancelled }) if cancelled == timer => break,
+            Effect::Timer(_) => continue,
+            effect => panic!("expected admission deadline cancellation before send: {effect:?}"),
+        }
+    }
     let (_, channel, bytes) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     assert_eq!(decode_data_payload(&bytes).3, [0, 255]);
 }
 
 #[test]
 fn owned_source_end_fences_pending_data_records() {
-    let (mut agent, generation, signal, publication) =
-        native_connection::connected_publisher(DataDelivery::Unreliable);
+    let (mut agent, control, publication) = control::publisher(DataDelivery::Unreliable);
+    let generation = control.generation;
     let send = agent
         .send_data(spec(DataDelivery::Unreliable), vec![1; 1037])
         .unwrap();
     let (old_operation, channel, _) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     assert_eq!(finished(&mut agent), vec![(send, None)]);
-    native_connection::observe(
+    control.observe(
         &mut agent,
-        generation,
-        signal,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Owned(publication.reference),
-            publication.revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::SourceEnded as i32,
-            }),
-        )],
+        &publication,
+        2,
+        state::control_result::Outcome::Gone(state::Failure {
+            code: state::FailureCode::ResourceGone.into(),
+            ..Default::default()
+        }),
     );
     assert!(finished(&mut agent).is_empty());
     let mut closed = false;
     while let Some(effect) = agent.next_effect_after_turn() {
         match effect {
-            Effect::Timer(TimerEffect::Cancel { .. }) => {}
+            effect if data_timer(&effect) => {}
             Effect::Rtc(RtcEffect::CloseDataChannel {
                 generation: actual,
                 channel: actual_channel,

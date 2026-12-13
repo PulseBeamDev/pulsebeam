@@ -301,15 +301,15 @@ fn released_preparation_cannot_install_or_serialize_its_late_success() {
 }
 #[test]
 fn registration_churn_does_not_reduce_admitted_units() {
-    let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(DataDelivery::Unreliable);
+    let (mut agent, control, publication) = control::publisher(DataDelivery::Unreliable);
+    let generation = control.generation;
     let spec = TrackSpec::Data {
         track_id: "state".into(),
         delivery: DataDelivery::Unreliable,
     };
     agent.send_data(spec, vec![7; 1037]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     let (_, first, offset, bytes) = decode_data_payload(&bytes);
     assert_eq!(offset, 0);
     assert_eq!(bytes, [7; 1036]);

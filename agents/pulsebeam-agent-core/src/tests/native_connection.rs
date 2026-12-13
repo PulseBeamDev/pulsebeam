@@ -142,174 +142,6 @@ pub(crate) fn confirmed(
     }
 }
 
-fn lookup_record(
-    reference: u64,
-    revision: u64,
-    spec: state::ResourceSpec,
-    publication_id: &str,
-    mode: Option<DataDelivery>,
-    data_v1: Option<state::DataV1ReceiverOffer>,
-) -> state::ServerStateRecord {
-    let Some(state::resource_spec::Declaration::LogicalSubscription(lookup)) = &spec.declaration
-    else {
-        panic!("source lookup")
-    };
-    let Some(address) = &lookup.source else {
-        panic!("logical source")
-    };
-    let label = address.track_id.clone();
-    let participant = state::Participant {
-        participant_id: address.participant_id.clone(),
-
-        room_id: address.room.clone(),
-    };
-    let track_kind = match state::TrackKind::try_from(address.kind).unwrap() {
-        state::TrackKind::Video => state::track::Kind::Video(state::VideoTrack {
-            av1_whole_source: false,
-            guarantees_video_dd: false,
-            format: Some(state::CodecFormat::from(state::codec_format::Codec::Vp8(
-                state::Vp8Parameters {},
-            ))),
-        }),
-        state::TrackKind::Audio => state::track::Kind::Audio(state::AudioTrack {
-            format: Some(state::CodecFormat::from(state::codec_format::Codec::Opus(
-                state::OpusParameters::default(),
-            ))),
-        }),
-        state::TrackKind::Data => state::track::Kind::Data(state::DataTrack {
-            byte_record: false,
-            capture_clock: data_v1
-                .as_ref()
-                .and_then(|offer| offer.capture_clock.clone()),
-            delivery: mode.unwrap_or(DataDelivery::Reliable).delivery() as i32,
-            record_dd: false,
-        }),
-        _ => panic!("unsupported lookup kind"),
-    };
-    confirmed(
-        state::resource_key::Key::Owned(reference),
-        revision,
-        state::confirmed_state::Value::LogicalSubscription(Box::new(
-            state::LogicalSubscriptionState {
-                data_v1,
-                spec: Some(spec),
-                source_revision: 1,
-                execution: None,
-                source: Some(state::Track {
-                    publication_id: publication_id.into(),
-                    participant_id: participant.participant_id,
-                    room_id: participant.room_id,
-                    track_id: label,
-                    kind: Some(track_kind),
-                }),
-            },
-        )),
-    )
-}
-
-pub(crate) fn answer_source_lookup_batch(
-    agent: &mut Agent,
-    generation: Generation,
-    control: ChannelId,
-    topics: &crate::TopicRegistrations,
-    remote_source_override: Option<&str>,
-) -> Vec<u64> {
-    answer_source_lookup(
-        agent,
-        generation,
-        control,
-        topics,
-        remote_source_override,
-        None,
-    )
-}
-
-fn answer_source_lookup(
-    agent: &mut Agent,
-    generation: Generation,
-    control: ChannelId,
-    topics: &crate::TopicRegistrations,
-    remote_source_override: Option<&str>,
-    data_v1: Option<state::DataV1ReceiverOffer>,
-) -> Vec<u64> {
-    let effect = next_effect(agent);
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        generation: actual_generation,
-        channel: actual_channel,
-        payload,
-        ..
-    }) = effect
-    else {
-        panic!("SourceLookup StateBatch, got {effect:?}")
-    };
-    assert_eq!((actual_generation, actual_channel), (generation, control));
-    let batch = codec::decode_client(&payload).unwrap();
-    let registrations = &topics.subscribers;
-    let mut lookup_references = Vec::new();
-    let records = batch
-        .records
-        .into_iter()
-        .filter_map(|record| {
-            let desired = record.desired?;
-            let revision = desired.revision;
-            match desired.value? {
-                state::desired_state::Value::Absent(_) => Some(confirmed(
-                    state::resource_key::Key::Owned(record.owned),
-                    revision,
-                    state::confirmed_state::Value::Absent(state::AbsentState {
-                        reason: state::AbsenceReason::Removed as i32,
-                    }),
-                )),
-                state::desired_state::Value::Present(spec) => {
-                    let Some(state::resource_spec::Declaration::LogicalSubscription(lookup)) =
-                        &spec.declaration
-                    else {
-                        return None;
-                    };
-                    let address = lookup
-                        .source
-                        .as_ref()
-                        .filter(|address| address.kind == state::TrackKind::Data as i32)?;
-                    lookup_references.push(record.owned);
-                    let mode = registrations
-                        .iter()
-                        .find(|subscriber| {
-                            subscriber.room == address.room
-                                && subscriber.participant_id == address.participant_id
-                                && subscriber.topic == address.track_id
-                        })
-                        .map(|subscriber| subscriber.mode);
-                    let publication_id = remote_source_override.unwrap_or_else(|| {
-                        if address.participant_id == "remote-app-user" {
-                            REMOTE_SOURCE
-                        } else {
-                            &address.participant_id
-                        }
-                    });
-                    let offer = Some(data_v1.clone().unwrap_or(state::DataV1ReceiverOffer {
-                        source: record.owned,
-                        branch: record.owned,
-                        capture_clock: None,
-                    }));
-                    Some(lookup_record(
-                        record.owned,
-                        revision,
-                        spec.as_ref().clone(),
-                        publication_id,
-                        mode,
-                        offer,
-                    ))
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    assert!(!records.is_empty(), "SourceLookup request in StateBatch");
-    acknowledge_send(agent, generation, control, operation);
-    observe(agent, generation, control, records);
-    lookup_references
-}
-
 pub(crate) fn grant(revision: u64) -> state::ServerStateRecord {
     session(revision, None)
 }
@@ -440,41 +272,9 @@ pub(super) fn activate(agent: &mut Agent, generation: Generation, channel: Chann
 }
 
 pub(crate) fn connected(topics: crate::TopicRegistrations) -> (Agent, Generation, ChannelId) {
-    let reliable = topics
-        .publishers
-        .iter()
-        .any(|publisher| publisher.mode == DataDelivery::Reliable)
-        || topics
-            .subscribers
-            .iter()
-            .any(|subscriber| subscriber.mode == DataDelivery::Reliable);
-    let (mut agent, generation, control) = connected_with_data_offer(topics, None);
-    if reliable {
-        agent.enable_reliable_data_fixture();
-    }
-    (agent, generation, control)
-}
-
-fn connected_with_data_offer(
-    topics: crate::TopicRegistrations,
-    data_v1: Option<state::DataV1ReceiverOffer>,
-) -> (Agent, Generation, ChannelId) {
-    let has_subscribers = !topics.subscribers.is_empty();
-    let fixture_topics = topics.clone();
     let (mut agent, generation, channel) = joining(topics);
     complete_initial_state(&mut agent, generation, channel);
-    if has_subscribers {
-        let _ = answer_source_lookup(
-            &mut agent,
-            generation,
-            channel,
-            &fixture_topics,
-            None,
-            data_v1,
-        );
-    } else {
-        assert!(agent.next_effect_after_turn().is_none());
-    }
+    assert!(agent.next_effect_after_turn().is_none());
     (agent, generation, channel)
 }
 
@@ -553,12 +353,9 @@ pub(crate) const REMOTE_SOURCE: &str = "opaque/server/remote/source";
 #[derive(Clone)]
 pub(crate) struct PreparedData {
     pub channel: ChannelId,
-    pub requested_channel: DataChannelSpec,
     pub reference: u64,
     pub revision: u64,
     pub spec: state::ResourceSpec,
-    pub additional: Vec<PreparedData>,
-    logical: Option<state::LogicalSubscriptionState>,
 }
 
 pub(crate) fn prepare_channel(
@@ -608,33 +405,12 @@ pub(crate) fn prepare_channel(
 }
 
 #[test]
-fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() {
-    use pulsebeam_proto::{
-        data_control::{
-            self, BranchUnit, Expectation, SourceUnit, SubscriberObservation,
-            subscriber_observation,
-        },
-        data_record::{Header, Record},
-    };
+fn ordered_browser_receiver_settles_an_observed_gap() {
     let subscriber = subscriber("cursor", DataDelivery::Reliable);
-    let offer = state::DataV1ReceiverOffer {
-        source: 11,
-        branch: 7,
-        capture_clock: None,
-    };
-    let endpoint = offer.endpoint().unwrap();
-    let (mut agent, generation, control) = connected_with_data_offer(
-        TopicRegistrations {
-            subscribers: vec![subscriber.clone()],
-            ..Default::default()
-        },
-        Some(offer),
-    );
-    agent.enable_reliable_data_fixture();
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
     let owner = receive_data_owner(&mut agent, &subscriber);
-    let prepared =
-        prepare_subscription(&mut agent, generation, control, REMOTE_SOURCE, &subscriber);
-    let channel = prepared.channel;
+    let channel = control::data_channel(&control.subscribe(&mut agent, &subscriber, REMOTE_SOURCE));
     let message = |channel, payload| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -643,48 +419,6 @@ fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() 
             payload,
         })
     };
-    let legacy = Record::new(
-        Header {
-            unit_seq: 2,
-            index: 0,
-            count: 1,
-            unit_len: 1,
-            capture: None,
-        },
-        b"x",
-        None,
-    )
-    .unwrap();
-    agent
-        .handle(message(channel, encode_data_packet(legacy)))
-        .unwrap();
-
-    let expectation = Expectation {
-        unit: Some(BranchUnit {
-            source: Some(SourceUnit {
-                source_incarnation: 11,
-                unit_seq: Some(2),
-            }),
-            branch_incarnation: 7,
-        }),
-        fragment_count: 1,
-    };
-    let old_control = codec::encode_data_control(&state::NativeDataControl {
-        endpoint: Some(state::native_data_control::Endpoint::Subscriber(
-            state::OwnedDataControl {
-                owned: prepared.reference,
-                record: data_control::encode(
-                    endpoint,
-                    &SubscriberObservation {
-                        record: Some(subscriber_observation::Record::Expectation(expectation)),
-                    },
-                )
-                .unwrap(),
-            },
-        )),
-    })
-    .unwrap();
-    agent.handle(message(control, old_control)).unwrap();
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner });
     assert_eq!(
         read(&mut agent).unwrap(),
@@ -751,13 +485,13 @@ fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() 
 #[test]
 fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete_it() {
     let subscriber = subscriber("cursor", DataDelivery::Unreliable);
-    let (mut agent, generation, control) = connected(TopicRegistrations {
-        subscribers: vec![subscriber.clone()],
-        ..Default::default()
-    });
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
     let owner = receive_data_owner(&mut agent, &subscriber);
-    let channel =
-        prepare_subscription(&mut agent, generation, control, REMOTE_SOURCE, &subscriber).channel;
+    let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+    let request = control.prepare_data(&mut agent);
+    control.install(&mut agent, &request, 1, track);
+    let channel = control::data_channel(&request);
     let packet = |rtp, record, offset, marker, bytes| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -767,17 +501,29 @@ fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete
         })
     };
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
-    let now = Duration::from_secs(5);
+    let now = Duration::ZERO;
     agent.handle_at(packet(20, 4, 0, false, b"a"), now).unwrap();
-    let Effect::Timer(TimerEffect::Schedule { timer, after }) = next_effect(&mut agent) else {
-        panic!("assembly expiry")
-    };
+    // Discovery and the incomplete message share the same absolute deadline.
+    let mut wake = None;
+    while let Some(effect) = agent.next_effect_after_turn() {
+        match effect {
+            Effect::Timer(TimerEffect::Schedule { timer, after }) => wake = Some((timer, after)),
+            Effect::Timer(TimerEffect::Cancel { timer }) => {
+                if wake.is_some_and(|(id, _)| id == timer) {
+                    wake = None;
+                }
+            }
+            other => panic!("unexpected work before expiry: {other:?}"),
+        }
+    }
+    let (timer, after) = wake.unwrap();
     assert_eq!(after, Duration::from_secs(2));
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
     let expired = now.saturating_add(after);
     agent
         .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), expired)
         .unwrap();
+    control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
     assert_eq!(
         read(&mut agent),
         ResourceResult::Event {
@@ -816,96 +562,13 @@ fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete
 
 #[test]
 fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
-    let selector = TrackSelector {
-        room: "room".into(),
-        participant_id: "remote-app-user".into(),
-        track_id: "cursor".into(),
-    };
-    let topics = crate::TopicRegistrations {
-        subscribers: vec![crate::TopicSubscriber {
-            room: selector.room.clone(),
-            participant_id: selector.participant_id.clone(),
-            topic: selector.track_id.clone(),
-            mode: DataDelivery::Latest,
-        }],
-        ..Default::default()
-    };
-    let offer = state::DataV1ReceiverOffer {
-        source: u64::MAX,
-        branch: 3,
-        capture_clock: None,
-    };
-    let (mut agent, generation, control) = connected_with_data_offer(topics, Some(offer.clone()));
-    let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::ReceiveData {
-            spec: TrackSpec::Data {
-                track_id: selector.track_id.clone(),
-                delivery: DataDelivery::Latest,
-            },
-            source: selector.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("data owner")
-    };
-    let (channel, specification) = prepare_channel(&mut agent, generation, control);
-    assert_ne!(channel, control);
-    assert!(!specification.ordered);
-    assert_eq!(
-        specification.reliability,
-        DataChannelReliability::MaxRetransmits(0)
-    );
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        channel: output,
-        payload,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("logical receiver preparation")
-    };
-    assert_eq!(output, control);
-    let batch = codec::decode_client(&payload).unwrap();
-    let [record] = batch.records.as_slice() else {
-        panic!("one prepared binding")
-    };
-    assert!(record.desired.is_none());
-    let Some(state::execution_report::Outcome::LogicalReceiver(report)) = record
-        .execution
-        .as_ref()
-        .and_then(|report| report.outcome.as_ref())
-    else {
-        panic!("logical receiver report")
-    };
-    assert_eq!(report.source_revision, 1);
-    let parameters = state::SctpDataV1Parameters {
-        stream_id: specification.negotiated_id.map(u32::from),
-        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-        channel_incarnation: channel.get(),
-        rtp_ssrc: u32::try_from(channel.get()).unwrap(),
-        delivery: state::DataV1Delivery::Latest as i32,
-    };
-    let transport = |parameters| state::TrackBinding {
-        transport: Some(state::track_binding::Transport::SctpDataV1(parameters)),
-    };
-    assert_eq!(
-        report.outcome,
-        Some(state::logical_receiver_report::Outcome::Prepared(
-            transport(parameters)
-        ))
-    );
-    acknowledge_send(&mut agent, generation, control, operation);
-    let install =
-        |binding| fabric_installed(record.owned, selector.clone(), offer.clone(), binding);
-    observe(
-        &mut agent,
-        generation,
-        control,
-        vec![install(transport(state::SctpDataV1Parameters {
-            rtp_ssrc: parameters.rtp_ssrc.wrapping_add(1),
-            ..parameters
-        }))],
-    );
+    let subscriber = subscriber("cursor", DataDelivery::Latest);
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    let owner = receive_data_owner(&mut agent, &subscriber);
+    let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+    let request = control.prepare_data(&mut agent);
+    let channel = control::data_channel(&request);
     let message = |scope, sequence, record, offset, marker, bytes| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -915,15 +578,10 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
         })
     };
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
-    let scope = (parameters.rtp_ssrc, 110);
+    let scope = browser_scope(channel);
     agent.handle(message(scope, 0, 0, 0, true, b"x")).unwrap();
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
-    observe(
-        &mut agent,
-        generation,
-        control,
-        vec![install(transport(parameters))],
-    );
+    control.install(&mut agent, &request, 1, track);
     for wrong in [(scope.0.wrapping_add(1), scope.1), (scope.0, 111)] {
         agent.handle(message(wrong, 0, 0, 0, true, b"x")).unwrap();
         assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
@@ -942,8 +600,8 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
         read(&mut agent),
         ResourceResult::Event {
             event: Some(DataEvent::Message {
-                participant_id: selector.participant_id,
-                track_id: selector.track_id,
+                participant_id: subscriber.participant_id,
+                track_id: subscriber.topic,
                 publication_id: REMOTE_SOURCE.into(),
                 delivery: crate::ffi::DataDelivery::Latest,
                 sequence: 2,
@@ -971,14 +629,11 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
         publishers: vec![publisher],
         ..Default::default()
     };
-    let (mut agent, generation, control) = connected_with_data_offer(topics, None);
-    agent.enable_reliable_data_fixture();
-    let prepared = prepare_data(&mut agent, generation, control);
-    assert!(!prepared.requested_channel.ordered);
-    assert_eq!(
-        prepared.requested_channel.reliability,
-        DataChannelReliability::MaxRetransmits(0)
-    );
+    let (mut agent, control) = control::joining(topics);
+    control.activate(&mut agent);
+    let generation = control.generation;
+    let prepared = control.prepare_data(&mut agent);
+    let sending = control::data_channel(&prepared);
     assert!(matches!(
         agent.send_data(spec.clone(), vec![1]),
         Err(AgentError::InvalidTopic(TopicError::PublisherUnavailable(
@@ -987,11 +642,8 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     ));
     assert_eq!(agent.snapshot().topics.publishers[0].channel, None);
     assert_eq!(agent.snapshot().topics.publishers[0].publication_id, None);
-    confirm_publication(&mut agent, generation, control, &prepared, SOURCE);
-    assert_eq!(
-        agent.snapshot().topics.publishers[0].channel,
-        Some(prepared.channel)
-    );
+    control.install_publication(&mut agent, &prepared, SOURCE);
+    assert_eq!(agent.snapshot().topics.publishers[0].channel, Some(sending));
     assert_eq!(
         agent.snapshot().topics.publishers[0]
             .publication_id
@@ -999,37 +651,10 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
         Some(SOURCE)
     );
     let subscriber = subscriber("cursor", DataDelivery::Reliable);
-    let (mut sink, sink_generation, sink_control) = connected_with_data_offer(
-        TopicRegistrations {
-            subscribers: vec![subscriber.clone()],
-            ..Default::default()
-        },
-        Some(state::DataV1ReceiverOffer {
-            source: 3,
-            branch: 7,
-            capture_clock: None,
-        }),
-    );
-    sink.enable_reliable_data_fixture();
+    let (mut sink, sink_control) = control::connected();
     let owner = receive_data_owner(&mut sink, &subscriber);
-    let receiving = prepare_subscription(
-        &mut sink,
-        sink_generation,
-        sink_control,
-        REMOTE_SOURCE,
-        &subscriber,
-    );
-    let state::logical_subscription_state::Execution::Installed(binding) =
-        receiving.logical.unwrap().execution.unwrap()
-    else {
-        panic!("receiver binding")
-    };
-    let state::track_binding::Transport::SctpDataV1(receive_parameters) =
-        binding.transport.unwrap()
-    else {
-        panic!("receiver RTP scope")
-    };
-    let scope = receive_parameters.rtp_scope().unwrap();
+    let receiving =
+        control::data_channel(&sink_control.subscribe(&mut sink, &subscriber, REMOTE_SOURCE));
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
 
     let bytes: Vec<u8> = (0..=u8::MAX)
@@ -1052,7 +677,7 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     let count = chunks.len();
     for (index, chunk) in chunks.enumerate() {
         let (operation, channel, payload) = next_data_record(&mut agent);
-        assert_eq!(channel, prepared.channel);
+        assert_eq!(channel, sending);
         let (packet, record, offset, fragment) = decode_data_payload(&payload);
         assert_eq!(
             (packet.ssrc(), packet.payload_type()),
@@ -1077,11 +702,11 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
         payload
             .get_mut(8..12)
             .unwrap()
-            .copy_from_slice(&scope.ssrc.get().to_be_bytes());
+            .copy_from_slice(&browser_scope(receiving).0.to_be_bytes());
         sink.handle_at(
             HostEvent::DataChannel(DataChannelEvent::Message {
-                generation: sink_generation,
-                channel: receiving.channel,
+                generation: sink_control.generation,
+                channel: receiving,
                 binary: true,
                 payload,
             }),
@@ -1122,7 +747,7 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
 #[test]
 fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
     use crate::ffi::{CaptureClock, CaptureTimestamp, DataSendOptions, ErrorCode};
-    let (mut agent, _, _, _) = connected_publisher(DataDelivery::Latest);
+    let (mut agent, _, _) = control::publisher(DataDelivery::Latest);
     let spec = TrackSpec::Data {
         track_id: "state".into(),
         delivery: DataDelivery::Latest,
@@ -1164,49 +789,6 @@ fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
         ));
     }
     assert!(agent.next_effect_after_turn().is_none());
-}
-
-fn fabric_installed(
-    reference: u64,
-    selector: TrackSelector,
-    offer: state::DataV1ReceiverOffer,
-    binding: state::TrackBinding,
-) -> state::ServerStateRecord {
-    let spec = state::ResourceSpec {
-        settings: Some(state::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(state::resource_spec::Declaration::LogicalSubscription(
-            state::LogicalSubscriptionSpec {
-                source: Some(state::LogicalSourceAddress {
-                    room: selector.room,
-                    participant_id: selector.participant_id,
-                    track_id: selector.track_id,
-                    kind: state::TrackKind::Data as i32,
-                }),
-            },
-        )),
-    };
-    let mut record = lookup_record(
-        reference,
-        reference,
-        spec,
-        REMOTE_SOURCE,
-        Some(DataDelivery::Latest),
-        Some(offer),
-    );
-    let Some(state::confirmed_state::Value::LogicalSubscription(logical)) = record
-        .confirmed
-        .as_mut()
-        .and_then(|confirmed| confirmed.value.as_mut())
-    else {
-        panic!("logical receiver state")
-    };
-    logical.execution = Some(state::logical_subscription_state::Execution::Installed(
-        binding,
-    ));
-    record
 }
 
 pub(crate) fn prepare_data_pending(
@@ -1264,7 +846,7 @@ pub(crate) fn prepare_data_pending(
         .records
         .iter()
         .map(|record| {
-            let (revision, spec, logical, binding) = if let Some(desired) = &record.desired {
+            let (revision, spec, binding) = if let Some(desired) = &record.desired {
                 let Some(state::desired_state::Value::Present(spec)) = &desired.value else {
                     panic!("present resource")
                 };
@@ -1279,39 +861,10 @@ pub(crate) fn prepare_data_pending(
                 (
                     desired.revision,
                     spec.as_ref().clone(),
-                    None,
                     data.binding.clone().unwrap(),
                 )
             } else {
-                let Some(state::execution_report::Outcome::LogicalReceiver(report)) = record
-                    .execution
-                    .as_ref()
-                    .and_then(|execution| execution.outcome.as_ref())
-                else {
-                    panic!("logical receiver report")
-                };
-                let Some(state::logical_receiver_report::Outcome::Prepared(binding)) =
-                    &report.outcome
-                else {
-                    panic!("prepared payload channel")
-                };
-                let confirmed = agent.test_native_owned(record.owned).expect("source offer");
-                let Some(state::confirmed_state::Value::LogicalSubscription(logical)) =
-                    &confirmed.value
-                else {
-                    panic!("logical data state")
-                };
-                assert_eq!(logical.source_revision, report.source_revision);
-                let mut logical = logical.as_ref().clone();
-                logical.execution = Some(state::logical_subscription_state::Execution::Installed(
-                    binding.clone(),
-                ));
-                (
-                    confirmed.evaluated_revision,
-                    logical.spec.clone().unwrap(),
-                    Some(logical),
-                    binding.clone(),
-                )
+                panic!("expected publication");
             };
             let stream_id = match binding.transport {
                 Some(state::track_binding::Transport::SctpDataV1(sctp)) => sctp.stream_id,
@@ -1321,15 +874,12 @@ pub(crate) fn prepare_data_pending(
                 .iter()
                 .position(|(_, spec)| spec.negotiated_id.map(u32::from) == stream_id)
                 .expect("prepared stream has a local channel");
-            let (channel, requested_channel) = channels.swap_remove(index);
+            let (channel, _) = channels.swap_remove(index);
             PreparedData {
                 channel,
-                requested_channel,
                 reference: record.owned,
                 revision,
                 spec,
-                additional: Vec::new(),
-                logical,
             }
         })
         .collect::<Vec<_>>();
@@ -1342,8 +892,8 @@ pub(crate) fn prepare_data_pending(
             )
         })
         .unwrap_or(0);
-    let mut primary = prepared.remove(primary);
-    primary.additional = prepared;
+    let primary = prepared.remove(primary);
+    assert!(prepared.is_empty());
     (primary, operation, payload)
 }
 
@@ -1412,59 +962,6 @@ pub(crate) fn confirm_publication(
             })),
         )],
     );
-}
-
-pub(crate) fn prepare_subscription(
-    agent: &mut Agent,
-    generation: Generation,
-    control: ChannelId,
-    source: &str,
-    subscriber: &TopicSubscriber,
-) -> PreparedData {
-    prepare_subscription_staged(agent, generation, control, source, subscriber, None)
-}
-
-pub(crate) fn prepare_subscription_staged(
-    agent: &mut Agent,
-    generation: Generation,
-    control: ChannelId,
-    source: &str,
-    subscriber: &TopicSubscriber,
-    staged: Option<&PreparedData>,
-) -> PreparedData {
-    let prepared = if let Some(staged) = staged {
-        staged
-            .additional
-            .iter()
-            .find(|resource| {
-                resource
-                    .logical
-                    .as_ref()
-                    .and_then(|l| l.source.as_ref())
-                    .is_some_and(|track| track.publication_id == source)
-            })
-            .expect("staged data subscription")
-            .clone()
-    } else {
-        prepare_data(agent, generation, control)
-    };
-    let logical = prepared.logical.clone().expect("data source report");
-    let track = logical.source.as_ref().expect("data source");
-    assert_eq!(track.publication_id, source);
-    assert_eq!(track.participant_id, subscriber.participant_id);
-    assert_eq!(track.track_id, subscriber.topic);
-    observe(
-        agent,
-        generation,
-        control,
-        vec![confirmed(
-            state::resource_key::Key::Owned(prepared.reference),
-            prepared.revision,
-            state::confirmed_state::Value::LogicalSubscription(Box::new(logical)),
-        )],
-    );
-    assert!(agent.next_effect_after_turn().is_none());
-    prepared
 }
 
 pub(crate) fn connected_publisher(

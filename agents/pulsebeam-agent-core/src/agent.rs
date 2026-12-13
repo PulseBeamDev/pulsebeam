@@ -1257,18 +1257,6 @@ impl Agent {
         None
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_native_owned(
-        &self,
-        reference: u64,
-    ) -> Option<&pulsebeam_proto::state::ConfirmedState> {
-        let state = &self.active.as_ref().and_then(Session::legacy)?.state;
-        state
-            .resources()
-            .find(|resource| state.reference(resource) == Some(reference))
-            .and_then(|resource| state.confirmed(resource))
-    }
-
     /// True until both transport retirement and the physical DELETEs settle.
     /// A newer join can start in the same turn that clears this barrier.
     pub fn close_pending(&self) -> bool {
@@ -3771,15 +3759,6 @@ impl Agent {
             retrying: false,
         });
         self.schedule_data_expiry();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enable_reliable_data_fixture(&mut self) {
-        if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
-            active.reliable_data_enabled = true;
-            self.intent_dirty = true;
-            self.request_reconciliation();
-        }
     }
 
     fn schedule_signal_retry(&mut self) {

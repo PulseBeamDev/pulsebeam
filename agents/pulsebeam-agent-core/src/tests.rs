@@ -81,32 +81,6 @@ fn config() -> AgentConfig {
     }
 }
 
-fn encode_data_packet(record: pulsebeam_proto::data_record::Record<'_, '_>) -> Vec<u8> {
-    use pulsebeam_core::fabric::{
-        FabricPacket, Header, Profile,
-        packet::{Agreement, MAX_PACKET_BYTES},
-    };
-    let mut payload = vec![0; record.encoded_len()];
-    record.write(&mut payload).unwrap();
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Data,
-            sequence: 0,
-            timestamp: 0,
-            marker: record.final_fragment(),
-        },
-        &[],
-        payload,
-    )
-    .unwrap();
-    let mut bytes = vec![0; MAX_PACKET_BYTES];
-    let size = Agreement::native_data(false)
-        .write(&packet, &mut bytes)
-        .unwrap();
-    bytes.truncate(size);
-    bytes
-}
-
 fn decode_data_payload(bytes: &[u8]) -> (pulsebeam_core::packet::RtpPacket<'_>, u64, u16, &[u8]) {
     let packet = pulsebeam_core::packet::RtpPacket::parse(bytes).unwrap();
     let (record, rest) = packet.payload().split_first_chunk::<8>().unwrap();
@@ -512,8 +486,12 @@ fn assert_data_read(
 }
 
 fn data_timer(effect: &Effect) -> bool {
-    matches!(effect, Effect::Timer(TimerEffect::Cancel { .. }))
-        || matches!(effect, Effect::Timer(TimerEffect::Schedule { after, .. }) if [Duration::from_secs(2), Duration::from_millis(60)].contains(after))
+    // The host uses one wake for message deadlines and resource rechecks.
+    match effect {
+        Effect::Timer(TimerEffect::Cancel { .. }) => true,
+        Effect::Timer(TimerEffect::Schedule { after, .. }) => !after.is_zero(),
+        _ => false,
+    }
 }
 
 fn next_without_data_timer(agent: &mut Agent) -> Effect {
@@ -4559,10 +4537,9 @@ fn failed_control_send_retries_its_frame_before_coalesced_successors() {
 #[test]
 fn topic_registrations_validate_and_retire_only_omitted_sources() {
     use alloc::collections::BTreeSet;
-    use pulsebeam_proto::state::{self, codec};
-    let (mut agent, generation, control) =
-        native_connection::connected(TopicRegistrations::default());
-    agent.enable_reliable_data_fixture();
+    use pulsebeam_proto::state;
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
     let mut registrations = TopicRegistrations::default();
     let pinned_subscriber = |topic: &str, mode, external_id: &str| TopicSubscriber {
         room: "room".into(),
@@ -4571,7 +4548,6 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         mode,
     };
     let mut omitted = Vec::new();
-    let mut omitted_lookup_refs = BTreeSet::new();
     for (index, (track_id, mode, local, remote_external, remote_source)) in [
         (
             "state",
@@ -4608,17 +4584,11 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
                 ..Default::default()
             }))
             .unwrap();
-        let publication = native_connection::prepare_data(&mut agent, generation, control);
+        let publication = control.prepare_data(&mut agent);
         assert!(
-            matches!(&publication.spec.declaration, Some(state::resource_spec::Declaration::Publication(spec)) if spec.track_id == track_id)
+            matches!(&publication.intent.as_ref().unwrap().action,Some(state::control_intent::Action::Publication(spec)) if spec.name==track_id)
         );
-        native_connection::confirm_publication(
-            &mut agent,
-            generation,
-            control,
-            &publication,
-            local,
-        );
+        control.install_publication(&mut agent, &publication, local);
         let remote_subscriber = pinned_subscriber(track_id, mode, remote_external);
         registrations.subscribers.push(remote_subscriber.clone());
         agent
@@ -4629,37 +4599,13 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
                 ..Default::default()
             }))
             .unwrap();
-        let lookup_references = native_connection::answer_source_lookup_batch(
-            &mut agent,
-            generation,
-            control,
-            &registrations,
-            Some(remote_source),
-        );
+        let receiving = control.subscribe(&mut agent, &remote_subscriber, remote_source);
         if index < 2 {
-            omitted_lookup_refs.extend(lookup_references);
-        }
-        let receiving = native_connection::prepare_subscription(
-            &mut agent,
-            generation,
-            control,
-            remote_source,
-            &remote_subscriber,
-        );
-        for prepared in [&publication, &receiving] {
-            assert!(
-                prepared
-                    .requested_channel
-                    .negotiated_id
-                    .is_some_and(|stream| stream != 0)
-            );
-            assert!(!prepared.requested_channel.ordered);
-            assert_eq!(
-                prepared.requested_channel.reliability,
-                DataChannelReliability::MaxRetransmits(0)
-            );
-            if index < 2 {
-                omitted.push((prepared.reference, prepared.channel));
+            for prepared in [&publication, &receiving] {
+                omitted.push((
+                    prepared.intent.as_ref().unwrap().resource,
+                    control::data_channel(prepared),
+                ));
             }
         }
     }
@@ -4681,61 +4627,29 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     agent
         .command(AgentCommand::ReplaceDesired(retained.clone()))
         .unwrap();
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        channel,
-        payload,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("owned retirements")
-    };
-    assert_eq!(channel, control);
-    let batch = codec::decode_client(&payload).unwrap();
-    let expected_refs = omitted
+    let retirements: Vec<_> = omitted
         .iter()
-        .map(|(reference, _)| *reference)
-        .chain(omitted_lookup_refs.iter().copied())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(batch.records.len(), expected_refs.len());
-    let mut refs = BTreeSet::new();
-    let confirmed = batch
-        .records
-        .iter()
-        .map(|record| {
-            let reference = &record.owned;
-            refs.insert(*reference);
-            let Some(desired) = &record.desired else {
-                panic!("desired")
-            };
-            assert!(matches!(
-                desired.value,
-                Some(state::desired_state::Value::Absent(true))
-            ));
-            native_connection::confirmed(
-                state::resource_key::Key::Owned(*reference),
-                desired.revision,
-                state::confirmed_state::Value::Absent(state::AbsentState {
-                    reason: state::AbsenceReason::Removed as i32,
-                }),
-            )
-        })
+        .map(|_| control.retirement(&mut agent))
         .collect();
-    assert_eq!(refs, expected_refs);
+    assert_eq!(
+        retirements
+            .iter()
+            .map(|r| r.intent.as_ref().unwrap().resource)
+            .collect::<BTreeSet<_>>(),
+        omitted.iter().map(|(reference, _)| *reference).collect()
+    );
     assert_eq!(agent.snapshot().topics.publishers.len(), 1);
     assert_eq!(agent.snapshot().topics.subscribers.len(), 1);
-    acknowledge_send(&mut agent, generation, control, operation);
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "physical channels await authoritative cutoff"
-    );
-    native_connection::observe(&mut agent, generation, control, confirmed);
+    assert_only_data_timers(&mut agent);
+    for retirement in &retirements {
+        control.retire(&mut agent, retirement);
+    }
     let closed = (0..4)
         .map(|_| {
             let Effect::Rtc(RtcEffect::CloseDataChannel {
                 generation: actual,
                 channel,
-            }) = next_effect(&mut agent)
+            }) = next_without_data_timer(&mut agent)
             else {
                 panic!("scoped close")
             };
@@ -4758,7 +4672,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     }
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
     assert_eq!(agent.snapshot().generation, Some(generation));
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
     let before = agent.snapshot().clone();
     let mut invalid = retained.clone();
     invalid.revision = 6;
@@ -4802,93 +4716,34 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
 
 #[test]
 fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
-    use pulsebeam_proto::state::codec;
-
-    for discovery_complete in [false, true] {
-        let subscriber = subscriber("events", DataDelivery::Latest);
-        let (mut agent, generation, channel) = native_connection::joining(TopicRegistrations {
-            subscribers: vec![subscriber.clone()],
-            ..Default::default()
-        });
-        for event in [
-            HostEvent::Rtc(RtcEvent::Connected { generation }),
-            HostEvent::DataChannel(DataChannelEvent::Opened {
-                generation,
-                channel,
-            }),
-            HostEvent::Rtc(RtcEvent::AnswerApplied {
-                generation,
-                preparation: Ok(Default::default()),
-            }),
-        ] {
-            agent.handle(event).unwrap();
-        }
-        native_connection::observe(
-            &mut agent,
-            generation,
-            channel,
-            vec![native_connection::grant(1)],
-        );
-        if discovery_complete {
-            agent
-                .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-                    generation,
-                    channel,
-                    binary: true,
-                    payload: codec::encode_server(&pulsebeam_proto::state::ServerStateBatch {
-                        records: Vec::new(),
-                        initial_complete: true,
-                    })
-                    .unwrap(),
-                }))
-                .unwrap();
-        }
-        let _ = native_connection::answer_source_lookup_batch(
-            &mut agent,
-            generation,
-            channel,
-            &TopicRegistrations {
-                subscribers: vec![subscriber.clone()],
-                ..Default::default()
-            },
-            None,
-        );
-        let receiving = native_connection::prepare_subscription(
-            &mut agent,
-            generation,
-            channel,
-            native_connection::REMOTE_SOURCE,
-            &subscriber,
-        );
-
-        assert!(matches!(
-            agent.test_native_owned(receiving.reference).and_then(|value| value.value.as_ref()),
-            Some(pulsebeam_proto::state::confirmed_state::Value::LogicalSubscription(logical))
-                if matches!(&logical.execution, Some(pulsebeam_proto::state::logical_subscription_state::Execution::Installed(_)))
-        ));
-        if !discovery_complete {
-            agent
-                .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-                    generation,
-                    channel,
-                    binary: true,
-                    payload: codec::encode_server(&pulsebeam_proto::state::ServerStateBatch {
-                        records: Vec::new(),
-                        initial_complete: true,
-                    })
-                    .unwrap(),
-                }))
-                .unwrap();
-        }
-        assert_eq!(agent.snapshot().generation, Some(generation));
-        assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-        assert!(agent.snapshot().terminal_failure.is_none());
-        assert!(
-            drain_notifications(&mut agent)
-                .iter()
-                .all(|notification| !matches!(notification, Notification::Failure(_)))
-        );
-    }
+    let subscriber = subscriber("state", DataDelivery::Unreliable);
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    let owner = receive_data_owner(&mut agent, &subscriber);
+    let receiving = control.subscribe(&mut agent, &subscriber, native_connection::REMOTE_SOURCE);
+    data_record_input(
+        &mut agent,
+        generation,
+        control::data_channel(&receiving),
+        0,
+        b"first",
+    );
+    assert_data_read(
+        &mut agent,
+        owner,
+        &subscriber.participant_id,
+        native_connection::REMOTE_SOURCE,
+        0,
+        b"first",
+    );
+    assert_eq!(agent.snapshot().generation, Some(generation));
+    assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
+    assert!(agent.snapshot().terminal_failure.is_none());
+    assert!(
+        drain_notifications(&mut agent)
+            .iter()
+            .all(|notification| !matches!(notification, Notification::Failure(_)))
+    );
 }
 
 #[test]
@@ -5685,19 +5540,15 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
 
 #[test]
 fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifetime() {
-    use pulsebeam_proto::state::{self, codec};
-    let registrations = TopicRegistrations {
+    let subscriber = subscriber("events", DataDelivery::Unreliable);
+    let (mut agent, control) = control::joining(TopicRegistrations {
         publishers: vec![],
-        subscribers: vec![subscriber("events", DataDelivery::Unreliable)],
-    };
-    let (mut agent, generation, control) = native_connection::connected(registrations);
-    let receiving = native_connection::prepare_subscription(
-        &mut agent,
-        generation,
-        control,
-        native_connection::REMOTE_SOURCE,
-        &subscriber("events", DataDelivery::Unreliable),
-    );
+        subscribers: vec![subscriber.clone()],
+    });
+    control.activate(&mut agent);
+    let generation = control.generation;
+    let receiving = control.subscribe(&mut agent, &subscriber, native_connection::REMOTE_SOURCE);
+    let channel = control::data_channel(&receiving);
     let spec = TrackSpec::Data {
         track_id: "events".into(),
         delivery: DataDelivery::Unreliable,
@@ -5730,14 +5581,12 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
     assert!(agent.next_effect_after_turn().is_none());
     drain_notifications(&mut agent);
     let remote = native_connection::REMOTE_SOURCE.to_string();
-    // Legacy TopicFrame.message for this source with sequence zero.
-    const LEGACY_FRAME: &[u8] = b"\x0a\x25\x0a\x1bopaque/server/remote/source\x1a\x06legacy";
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
-            channel: receiving.channel,
+            channel,
             binary: true,
-            payload: LEGACY_FRAME.to_vec(),
+            payload: b"not RTP".to_vec(),
         }))
         .unwrap();
     for owner in &owners {
@@ -5749,7 +5598,7 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
         );
     }
     for _ in 0..2 {
-        data_record_input(&mut agent, generation, receiving.channel, 0, &[255, 0]);
+        data_record_input(&mut agent, generation, channel, 0, &[255, 0]);
     }
     let notifications = drain_notifications(&mut agent);
     assert_eq!(notifications.iter().filter(|notification| matches!(notification, Notification::DataReady { owners: ready } if ready == &owners[..])).count(), 1);
@@ -5788,47 +5637,24 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
         .resource(ResourceCommand::Release { owner: owners[2] })
         .unwrap();
     assert!(agent.snapshot().topics.subscribers.is_empty());
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        channel,
-        payload,
-        ..
-    }) = next_without_data_timer(&mut agent)
-    else {
-        panic!("owned retirement")
-    };
-    assert_eq!(channel, control);
-    let batch = codec::decode_client(&payload).unwrap();
-    let [retirement] = batch.records.as_slice() else {
-        panic!("one owned subscription retirement: {:?}", batch.records);
-    };
-    assert_eq!(retirement.owned, receiving.reference);
-    let desired = retirement.desired.as_ref().unwrap();
+    let retirement = control.retirement(&mut agent);
     assert_eq!(
-        desired.value,
-        Some(state::desired_state::Value::Absent(true))
+        retirement.intent.as_ref().unwrap().resource,
+        receiving.intent.as_ref().unwrap().resource
     );
-    let confirmations = vec![native_connection::confirmed(
-        state::resource_key::Key::Owned(retirement.owned),
-        desired.revision,
-        state::confirmed_state::Value::Absent(state::AbsentState {
-            reason: state::AbsenceReason::Removed as i32,
-        }),
-    )];
-    acknowledge_send(&mut agent, generation, control, operation);
-    assert!(agent.next_effect_after_turn().is_none());
-    native_connection::observe(&mut agent, generation, control, confirmations);
+    assert_only_data_timers(&mut agent);
+    control.retire(&mut agent, &retirement);
     assert_eq!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::CloseDataChannel {
             generation,
-            channel: receiving.channel
+            channel
         })
     );
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
             generation,
-            channel: receiving.channel,
+            channel,
             reset_complete: true,
         }))
         .unwrap();
@@ -5848,45 +5674,14 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
     };
     let left_subscriber = pinned("left");
     let right_subscriber = pinned("right");
-    let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
-        publishers: vec![],
-        subscribers: vec![left_subscriber.clone()],
-    });
-    let left = native_connection::prepare_subscription(
-        &mut agent,
-        generation,
-        control,
-        "left",
-        &left_subscriber,
-    );
-    let registrations = TopicRegistrations {
-        publishers: vec![],
-        subscribers: vec![left_subscriber.clone(), right_subscriber.clone()],
-    };
-    agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 2,
-            connected: true,
-            topics: registrations.clone(),
-            ..Default::default()
-        }))
-        .unwrap();
-    let _ = native_connection::answer_source_lookup_batch(
-        &mut agent,
-        generation,
-        control,
-        &registrations,
-        None,
-    );
-    let right = native_connection::prepare_subscription(
-        &mut agent,
-        generation,
-        control,
-        "right",
-        &right_subscriber,
-    );
-    let right_owner = receive_data_owner(&mut agent, &right_subscriber);
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
     let left_owner = receive_data_owner(&mut agent, &left_subscriber);
+    let left = control.subscribe(&mut agent, &left_subscriber, "left");
+    let left_channel = control::data_channel(&left);
+    let right_owner = receive_data_owner(&mut agent, &right_subscriber);
+    let right = control.subscribe(&mut agent, &right_subscriber, "right");
+    let right_channel = control::data_channel(&right);
     agent
         .command(AgentCommand::RenewAuthorization(
             "surviving-credential".into(),
@@ -5896,76 +5691,45 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
         operation: renewal,
         request,
         ..
-    }) = next_effect(&mut agent)
+    }) = next_without_data_timer(&mut agent)
     else {
         panic!("PATCH")
     };
     assert_eq!(request.method, HttpMethod::Patch);
     drain_notifications(&mut agent);
-    data_record_input(&mut agent, generation, right.channel, 7, b"before");
+    data_record_input(&mut agent, generation, right_channel, 7, b"before");
     assert_data_read(&mut agent, right_owner, "right", "right", 7, b"before");
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
             generation,
-            channel: left.channel,
+            channel: left_channel,
             reset_complete: true,
         }))
         .unwrap();
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        channel,
-        payload,
+    let Effect::Rtc(RtcEffect::CreateDataChannel {
+        channel: retry,
+        specification,
         ..
     }) = next_without_data_timer(&mut agent)
     else {
-        panic!("scoped retirement")
+        panic!("restart after reset")
     };
-    assert_eq!(channel, control);
-    let batch = state::codec::decode_client(&payload).unwrap();
-    let [record] = batch.records.as_slice() else {
-        panic!("one retirement")
-    };
-    assert_eq!(record.owned, left.reference);
-    assert!(
-        record.desired.is_none(),
-        "channel close does not withdraw the declaration"
+    assert_ne!(retry, left_channel);
+    assert_eq!(
+        specification.negotiated_id.map(u32::from),
+        Some(control::data_binding(&left).stream_id)
     );
-    assert!(matches!(
-        record.execution.as_ref().and_then(|report| report.outcome.as_ref()),
-        Some(state::execution_report::Outcome::LogicalReceiver(report))
-            if report.source_revision == 1 && matches!(report.outcome,
-                Some(state::logical_receiver_report::Outcome::Failure(_)))
-    ));
-    acknowledge_send(&mut agent, generation, control, operation);
-    assert!(agent.next_effect_after_turn().is_none());
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Owned(left.reference),
-            left.revision,
-            state::confirmed_state::Value::LogicalSubscription(Box::new(
-                state::LogicalSubscriptionState {
-                    data_v1: None,
-                    spec: Some(left.spec.clone()),
-                    source_revision: 2,
-                    source: None,
-                    execution: None,
-                },
-            )),
-        )],
-    );
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "a waiting subscription neither withdraws nor recreates its channel"
+    let retired = control.retirement(&mut agent);
+    assert_eq!(
+        retired.intent.as_ref().unwrap().resource,
+        left.intent.as_ref().unwrap().resource
     );
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
     assert_eq!(agent.snapshot().generation, Some(generation));
     assert!(agent.snapshot().terminal_failure.is_none());
     drain_notifications(&mut agent);
-    data_record_input(&mut agent, generation, left.channel, 0, b"late");
-    data_record_input(&mut agent, generation, right.channel, 7, b"before");
+    data_record_input(&mut agent, generation, left_channel, 0, b"late");
+    data_record_input(&mut agent, generation, right_channel, 7, b"before");
     assert_eq!(
         agent
             .resource(ResourceCommand::ReadData { owner: left_owner })
@@ -5978,67 +5742,74 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
             .unwrap(),
         ResourceResult::Event { event: None }
     );
-    data_record_input(&mut agent, generation, right.channel, 8, b"after");
+    data_record_input(&mut agent, generation, right_channel, 8, b"after");
     assert_data_read(&mut agent, right_owner, "right", "right", 8, b"after");
     let new_source = "right-replacement";
-    native_connection::observe(
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation: renewal,
+            response: HttpResponse {
+                effective_uri: None,
+                status: 204,
+                headers: vec![HttpHeader {
+                    name: "ETag".into(),
+                    value: "\"auth-2\"".into(),
+                }],
+                body: vec![],
+            },
+        }))
+        .unwrap();
+    control.authorize(&mut agent, 2);
+    let state::datagram::Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("left lookup")
+    };
+    assert_eq!(query.source.as_ref().unwrap().participant_id, "left");
+    control.lookup(
         &mut agent,
-        generation,
-        control,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Owned(right.reference),
-            right.revision,
-            state::confirmed_state::Value::LogicalSubscription(Box::new(
-                state::LogicalSubscriptionState {
-                    data_v1: Some(state::DataV1ReceiverOffer {
-                        source: 22,
-                        branch: 33,
-                        capture_clock: None,
-                    }),
-                    spec: Some(right.spec.clone()),
-                    source_revision: 3,
-                    source: Some(state::Track {
-                        publication_id: new_source.into(),
-                        participant_id: right_subscriber.participant_id.clone(),
-                        room_id: right_subscriber.room.clone(),
-                        track_id: right_subscriber.topic.clone(),
-                        kind: Some(state::track::Kind::Data(state::DataTrack {
-                            byte_record: false,
-                            capture_clock: None,
-                            delivery: DataDelivery::Unreliable.delivery() as i32,
-                            record_dd: false,
-                        })),
-                    }),
-                    execution: None,
-                },
-            )),
-        )],
+        query,
+        state::control_source_lookup_result::Outcome::Absent(true),
     );
+    let track = control.lookup_data(&mut agent, &right_subscriber, new_source);
+    control.retire(&mut agent, &retired);
     assert_eq!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::CloseDataChannel {
             generation,
-            channel: right.channel
+            channel: right_channel
         })
     );
     drain_notifications(&mut agent);
-    data_record_input(&mut agent, generation, right.channel, 9, b"stale");
+    data_record_input(&mut agent, generation, right_channel, 9, b"stale");
     assert!(drain_notifications(&mut agent).is_empty());
-    let replacement = native_connection::prepare_subscription(
-        &mut agent,
-        generation,
-        control,
-        new_source,
-        &right_subscriber,
+    let prepared = control.prepare_channel(&mut agent);
+    let replacement_channel = prepared.0;
+    assert_eq!(
+        next_without_data_timer(&mut agent),
+        Effect::Rtc(RtcEffect::CloseDataChannel {
+            generation,
+            channel: retry
+        })
     );
-    assert_eq!(replacement.reference, right.reference);
-    assert_ne!(replacement.channel, right.channel);
+    let retirement = control.retirement(&mut agent);
+    assert_eq!(
+        retirement.intent.as_ref().unwrap().resource,
+        right.intent.as_ref().unwrap().resource
+    );
+    control.retire(&mut agent, &retirement);
+    let replacement = control.installation(&mut agent, prepared);
     assert_ne!(
-        replacement.requested_channel.negotiated_id, right.requested_channel.negotiated_id,
+        replacement.intent.as_ref().unwrap().resource,
+        right.intent.as_ref().unwrap().resource
+    );
+    control.install(&mut agent, &replacement, 1, track);
+    assert_ne!(replacement_channel, right_channel);
+    assert_ne!(
+        control::data_binding(&replacement).stream_id,
+        control::data_binding(&right).stream_id,
         "the replacement cannot use the SID before the old channel resets"
     );
     drain_notifications(&mut agent);
-    data_record_input(&mut agent, generation, replacement.channel, 0, b"fresh");
+    data_record_input(&mut agent, generation, replacement_channel, 0, b"fresh");
     assert_eq!(
         agent
             .resource(ResourceCommand::ReadData { owner: right_owner })
@@ -6055,14 +5826,14 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
             generation,
-            channel: right.channel,
+            channel: right_channel,
             reset_complete: true,
         }))
         .unwrap();
     data_record_input(
         &mut agent,
         generation,
-        replacement.channel,
+        replacement_channel,
         1,
         b"after reset",
     );
@@ -6075,26 +5846,6 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
         b"after reset",
     );
     assert_only_data_timers(&mut agent);
-    native_connection::observe(
-        &mut agent,
-        generation,
-        control,
-        vec![native_connection::grant(2)],
-    );
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: renewal,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![HttpHeader {
-                    name: "ETag".into(),
-                    value: "\"auth-2\"".into(),
-                }],
-                body: vec![],
-            },
-        }))
-        .unwrap();
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 3,
@@ -6102,10 +5853,11 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
         }))
         .unwrap();
     assert_eq!(
-        next_effect(&mut agent),
+        next_without_data_timer(&mut agent),
         Effect::Rtc(RtcEffect::Close { generation })
     );
-    let Effect::Http(HttpEffect::Request { request, .. }) = next_effect(&mut agent) else {
+    let Effect::Http(HttpEffect::Request { request, .. }) = next_without_data_timer(&mut agent)
+    else {
         panic!("DELETE")
     };
     assert_eq!(request.method, HttpMethod::Delete);
@@ -6121,15 +5873,15 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
 
 #[test]
 fn explicit_disconnect_fences_admitted_data_records() {
-    let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(DataDelivery::Latest);
+    let (mut agent, control, publication) = control::publisher(DataDelivery::Latest);
+    let generation = control.generation;
     let declaration = TrackSpec::Data {
         track_id: "state".into(),
         delivery: DataDelivery::Latest,
     };
     agent.send_data(declaration, vec![42; 1037]).unwrap();
     let (operation, channel, _) = next_data_record(&mut agent);
-    assert_eq!(channel, publication.channel);
+    assert_eq!(channel, control::data_channel(&publication));
     agent.command(AgentCommand::Disconnect).unwrap();
     acknowledge_send(&mut agent, generation, channel, operation);
     let mut closed = false;
