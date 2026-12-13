@@ -41,9 +41,7 @@ impl StreamFacts {
         Self {
             decode_targets: Some(structure.decode_target_count),
             decode_target_heights: Some(decode_target_heights(structure)),
-            temporal_only: Some(
-                structure.spatial_layer_count() == 1 && structure.resolutions.is_empty(),
-            ),
+            temporal_only: Some(structure.spatial_layer_count() == 1),
         }
     }
 }

@@ -556,11 +556,10 @@ fn dd_structure(
         return None;
     }
     let facts = StreamFacts::from_structure(structure);
-    if matches!(emission.profile(), Profile::Vp9 | Profile::Av1) {
+    if structure.spatial_layer_count() > 1 {
         let count = usize::from(structure.decode_target_count);
         let heights = facts.decode_target_heights?;
         if !(2..=MAX_LADDER_TARGETS).contains(&count)
-            || structure.spatial_layer_count() < 2
             || structure
                 .templates
                 .iter()

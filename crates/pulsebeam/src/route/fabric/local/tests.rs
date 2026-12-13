@@ -2115,6 +2115,35 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
         );
         assert_eq!(report.enqueued, 0);
     }
+
+    // A replacement structure can retain its render size while changing
+    // from spatial layers to multiple temporal targets in one layer.
+    let mut temporal = structure;
+    temporal.resolutions.truncate(1);
+    temporal.templates[1].spatial_id = 0;
+    temporal.templates[1].temporal_id = 1;
+    let packet = write_dd_test_packet(
+        &mut writer,
+        Profile::Vp9,
+        102,
+        12000,
+        &DependencyDescriptor {
+            start_of_frame: true,
+            end_of_frame: true,
+            frame_number: 12,
+            frame_dependencies: temporal.templates[0].clone(),
+            attached_structure: Some(Box::new(temporal)),
+            ..Default::default()
+        },
+    );
+    let facts = fanout
+        .offer(now, now, 102, packet)
+        .unwrap()
+        .dd_structure
+        .unwrap();
+    assert_eq!(facts.temporal_only, Some(true));
+    assert_eq!(facts.decode_targets, Some(2));
+    assert_eq!(facts.decode_target_heights, Some([180, 180, 0]));
 }
 
 #[test]

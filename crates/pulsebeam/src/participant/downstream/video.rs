@@ -1572,7 +1572,7 @@ impl AllocationEngine {
                         temporal_only: state.temporal_only,
                         decode_target_bps,
                         full_fps: state.full_fps(),
-                        spatial_dd: spatial_dd || state.spatial_dd,
+                        spatial_dd: state.spatial_dd || (spatial_dd && !state.temporal_only),
                         spatial_ladder: state.spatial_ladder,
                     }
                 }
