@@ -451,12 +451,11 @@ pub(crate) fn directional_codec_preferences<R: rtc::SessionRuntime>(
     receiving: bool,
     preferred_video_codec: Option<&[u8]>,
 ) -> Result<Vec<rtc::RtpCodecCapability>, rtc::PeerError> {
-    let capabilities = if receiving {
+    let codecs = if receiving {
         session.get_rtp_receiver_capabilities(kind)?
     } else {
         session.get_rtp_sender_capabilities(kind)?
     };
-    let codecs = capabilities.codecs();
     let usable = |codec: &rtc::RtpCodecCapability| {
         let name = codec.name_bytes();
         match kind {

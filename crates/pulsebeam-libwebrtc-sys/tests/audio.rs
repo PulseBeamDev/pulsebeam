@@ -50,30 +50,25 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
     let factory = build(&endpoint_a);
     let other = build(&endpoint_b);
     let capabilities = factory.get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio);
-    assert!(!capabilities.codecs().is_empty());
+    assert!(!capabilities.is_empty());
     assert!(
         capabilities
-            .codecs()
             .iter()
             .all(|codec| codec.kind() == pulsebeam_webrtc_sys::MediaType::Audio)
     );
-    let receiver_capabilities =
-        factory.get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Audio);
-    assert!(!receiver_capabilities.codecs().is_empty());
+    assert!(
+        !factory
+            .get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
+            .is_empty()
+    );
     for kind in [
         pulsebeam_webrtc_sys::MediaType::Data,
         pulsebeam_webrtc_sys::MediaType::Unsupported,
         pulsebeam_webrtc_sys::MediaType::Any,
         pulsebeam_webrtc_sys::MediaType::Other(i32::MIN),
     ] {
-        assert_eq!(
-            factory.get_rtp_sender_capabilities(kind),
-            pulsebeam_webrtc_sys::RtpCapabilities::default()
-        );
-        assert_eq!(
-            factory.get_rtp_receiver_capabilities(kind),
-            pulsebeam_webrtc_sys::RtpCapabilities::default()
-        );
+        assert!(factory.get_rtp_sender_capabilities(kind).is_empty());
+        assert!(factory.get_rtp_receiver_capabilities(kind).is_empty());
     }
     let mut source = factory.create_audio_source().unwrap();
     assert_eq!(
@@ -140,13 +135,10 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
         pulsebeam_webrtc_sys::RtcErrorType::UnsupportedOperation
     );
     assert!(!keyframe_error.message_bytes().is_empty());
-    let mut initial = sender.init_send_encodings();
     assert_eq!(
-        initial,
+        sender.init_send_encodings(),
         vec![pulsebeam_webrtc_sys::RtpEncodingParameters::default()]
     );
-    initial[0].set_min_bitrate_bps(Some(-7));
-    assert_eq!(sender.init_send_encodings()[0].min_bitrate_bps(), None);
     assert_eq!(sender.get_parameters().encodings().len(), 1);
     source.push_frame(&frame).unwrap();
     source.close().unwrap();

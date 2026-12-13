@@ -93,7 +93,6 @@ fn codec_preferences_survive_refused_replacement_and_migration() {
     let codec = session
         .get_rtp_sender_capabilities(MediaType::Audio)
         .unwrap()
-        .codecs()
         .into_iter()
         .find(|codec| codec.name_bytes() == b"opus")
         .unwrap();
@@ -102,8 +101,7 @@ fn codec_preferences_survive_refused_replacement_and_migration() {
         .unwrap();
     let video = session
         .get_rtp_sender_capabilities(MediaType::Video)
-        .unwrap()
-        .codecs();
+        .unwrap();
     assert!(!video.is_empty());
     let RtpCapabilityInstallError::Native(error) = session
         .set_rtp_codec_preferences(transceiver, &video)

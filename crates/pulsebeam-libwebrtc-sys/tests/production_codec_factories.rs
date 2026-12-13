@@ -57,7 +57,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
         let capabilities = session
             .get_rtp_sender_capabilities(MediaType::Video)
             .unwrap();
-        assert!(capabilities.codecs().iter().any(|codec| {
+        assert!(capabilities.iter().any(|codec| {
             codec
                 .parameters()
                 .iter()
@@ -66,12 +66,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
         let receive = session
             .get_rtp_receiver_capabilities(MediaType::Video)
             .unwrap();
-        assert!(
-            receive
-                .codecs()
-                .iter()
-                .any(|codec| codec.name_bytes() == b"VP8")
-        );
+        assert!(receive.iter().any(|codec| codec.name_bytes() == b"VP8"));
         // Explicit stock audio selection must not silently substitute the Opus
         // carrier required by this separate compressed-input convenience.
         assert_eq!(
@@ -81,7 +76,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
         session.close_peer(peer).unwrap();
         session.shutdown().unwrap();
         drop(session);
-        assert!(!capabilities.codecs().is_empty());
+        assert!(!capabilities.is_empty());
     })
     .join()
     .unwrap();

@@ -217,12 +217,8 @@ pub(super) mod ffi {
     struct FfiRtpEncodingFields {
         has_ssrc: bool,
         ssrc: u32,
-        bitrate_priority: f64,
-        network_priority: i32,
         has_max_bitrate_bps: bool,
         max_bitrate_bps: i32,
-        has_min_bitrate_bps: bool,
-        min_bitrate_bps: i32,
         has_max_framerate: bool,
         max_framerate: f64,
         has_num_temporal_layers: bool,
@@ -230,16 +226,16 @@ pub(super) mod ffi {
         has_scale_resolution_down_by: bool,
         scale_resolution_down_by: f64,
         active: bool,
-        request_key_frame: bool,
-        adaptive_ptime: bool,
-        has_csrcs: bool,
-        csrcs: Vec<u32>,
         has_scalability_mode: bool,
         scalability_mode: Vec<u8>,
         rid: Vec<u8>,
     }
 
+    struct FfiRtpCodecRef<'a> {
+        codec: &'a NativeRtpCodecCapability,
+    }
     struct FfiRtpCodecCapabilityFields {
+        native: UniquePtr<NativeRtpCodecCapability>,
         has_payload_type: bool,
         payload_type: i32,
         name: Vec<u8>,
@@ -744,19 +740,6 @@ pub(super) mod ffi {
         bandwidth_limited: bool,
     }
 
-    struct FfiVideoCodecCapability {
-        format: UniquePtr<NativeSdpVideoFormat>,
-        clock_rate: i32,
-        preferred_payload_type: i32,
-        rtcp_feedback: Vec<String>,
-    }
-
-    struct FfiAudioCodecCapability {
-        format: FfiCodecFormat,
-        clock_rate: i32,
-        channels: i32,
-    }
-
     struct FfiCodecSupport {
         supported: bool,
         power_efficient: bool,
@@ -944,27 +927,6 @@ pub(super) mod ffi {
     struct FfiDecoderInfo {
         implementation_name: String,
         hardware_accelerated: bool,
-    }
-
-    struct FfiSenderEncoding {
-        rid: String,
-        active: bool,
-        has_max_bitrate: bool,
-        max_bitrate_bps: i32,
-        has_max_framerate: bool,
-        max_framerate: f64,
-        has_scale_by: bool,
-        scale_by: f64,
-        has_scale_to: bool,
-        scale_to_width: i32,
-        scale_to_height: i32,
-        has_scalability_mode: bool,
-        scalability_mode: String,
-    }
-
-    struct FfiSenderParameters {
-        transaction_id: String,
-        encodings: Vec<FfiSenderEncoding>,
     }
 
     struct FfiScreenSource {
@@ -4340,38 +4302,14 @@ pub(super) mod ffi {
         fn is_sync_only(self: &NativeFrameInstrumentationData) -> bool;
 
         type NativeRtpCodecCapability;
-        type NativeRtpCapabilities;
-        fn rtp_capabilities_default() -> UniquePtr<NativeRtpCapabilities>;
-        fn rtp_capabilities_clone(
-            value: &NativeRtpCapabilities,
-        ) -> UniquePtr<NativeRtpCapabilities>;
-        fn rtp_capabilities_assign(
-            target: Pin<&mut NativeRtpCapabilities>,
-            source: &NativeRtpCapabilities,
-        );
-        fn rtp_capabilities_equal(lhs: &NativeRtpCapabilities, rhs: &NativeRtpCapabilities)
-        -> bool;
-        fn rtp_codec_capability_fields(
-            value: &NativeRtpCodecCapability,
-        ) -> FfiRtpCodecCapabilityFields;
         fn factory_rtp_capabilities_value(
             factory: &NativePeerConnectionFactory,
             kind: i32,
             sender: bool,
-        ) -> UniquePtr<NativeRtpCapabilities>;
+        ) -> Vec<FfiRtpCodecCapabilityFields>;
         fn rtp_direction_string(direction: i32) -> Vec<u8>;
         fn rtp_scalability_modes_all() -> Vec<u8>;
         fn rtp_scalability_mode_string(present: bool, mode: u8, valid: &mut bool) -> Vec<u8>;
-        fn rtp_capabilities_codecs_len(value: &NativeRtpCapabilities) -> usize;
-        fn rtp_capabilities_codecs_get(
-            value: &NativeRtpCapabilities,
-            index: usize,
-        ) -> UniquePtr<NativeRtpCodecCapability>;
-        fn rtp_capabilities_codecs_clear(value: Pin<&mut NativeRtpCapabilities>);
-        fn rtp_capabilities_codecs_add(
-            value: Pin<&mut NativeRtpCapabilities>,
-            element: &NativeRtpCodecCapability,
-        );
         type NativeRtpTransceiverInit;
         fn rtp_transceiver_init_default() -> UniquePtr<NativeRtpTransceiverInit>;
         fn rtp_transceiver_init_clone(
@@ -4398,21 +4336,12 @@ pub(super) mod ffi {
         );
 
         type NativeRtpParameters;
-        type NativeSetParametersOperation;
-        fn rtp_sender_set_parameters_value(
+        fn rtp_sender_set_parameters(
             sender: &NativeRtpSender,
             parameters: &NativeRtpParameters,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeRtcError>;
-        fn rtp_sender_set_parameters_async(
-            sender: &NativeRtpSender,
-            parameters: &NativeRtpParameters,
-            valid: &mut bool,
-        ) -> SharedPtr<NativeSetParametersOperation>;
-        fn set_parameters_operation_ready(operation: &NativeSetParametersOperation) -> bool;
-        fn set_parameters_operation_take(
-            operation: &NativeSetParametersOperation,
-        ) -> UniquePtr<NativeRtcError>;
+            error_type: &mut u8,
+            error: &mut String,
+        ) -> bool;
         fn rtp_sender_parameters_value(sender: &NativeRtpSender) -> UniquePtr<NativeRtpParameters>;
         fn rtp_receiver_set_jitter_buffer_minimum_delay(
             receiver: &NativeRtpReceiver,
@@ -4438,14 +4367,7 @@ pub(super) mod ffi {
         fn rtp_encoding_equal(lhs: &NativeRtpEncoding, rhs: &NativeRtpEncoding) -> bool;
         fn rtp_encoding_fields(value: &NativeRtpEncoding) -> FfiRtpEncodingFields;
         fn rtp_encoding_set_ssrc(value: Pin<&mut NativeRtpEncoding>, present: bool, input: u32);
-        fn rtp_encoding_set_bitrate_priority(value: Pin<&mut NativeRtpEncoding>, input: f64);
-        fn rtp_encoding_set_network_priority(value: Pin<&mut NativeRtpEncoding>, input: i32);
         fn rtp_encoding_set_max_bitrate_bps(
-            value: Pin<&mut NativeRtpEncoding>,
-            present: bool,
-            input: i32,
-        );
-        fn rtp_encoding_set_min_bitrate_bps(
             value: Pin<&mut NativeRtpEncoding>,
             present: bool,
             input: i32,
@@ -4466,9 +4388,6 @@ pub(super) mod ffi {
             input: f64,
         );
         fn rtp_encoding_set_active(value: Pin<&mut NativeRtpEncoding>, input: bool);
-        fn rtp_encoding_set_request_key_frame(value: Pin<&mut NativeRtpEncoding>, input: bool);
-        fn rtp_encoding_set_adaptive_ptime(value: Pin<&mut NativeRtpEncoding>, input: bool);
-        fn rtp_encoding_set_csrcs(value: Pin<&mut NativeRtpEncoding>, present: bool, csrcs: &[u32]);
         fn rtp_encoding_set_rid(value: Pin<&mut NativeRtpEncoding>, rid: &[u8]);
         fn rtp_encoding_set_scalability_mode(
             value: Pin<&mut NativeRtpEncoding>,
@@ -5322,17 +5241,6 @@ pub(super) mod ffi {
             factory: &NativePeerConnectionFactory,
             channels: u8,
         ) -> UniquePtr<NativeAudioSource>;
-        fn peer_audio_codec_capabilities(
-            factory: &NativePeerConnectionFactory,
-            sender: bool,
-        ) -> Vec<FfiAudioCodecCapability>;
-        fn rtp_transceiver_set_audio_codec_preferences(
-            transceiver: &NativeRtpTransceiver,
-            factory: &NativePeerConnectionFactory,
-            formats: &[FfiCodecFormat],
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
         fn audio_source_capture_active(source: &NativeAudioSource) -> bool;
         fn close_audio_source(source: &NativeAudioSource) -> bool;
         fn audio_source_push_pcm(
@@ -5662,10 +5570,6 @@ pub(super) mod ffi {
         fn close_video_sink(sink: &NativeVideoSink) -> bool;
         fn peer_transceivers(peer: &NativePeerConnection) -> UniquePtr<NativeTransceiverList>;
         fn rtp_sender_sends_dependency_descriptor(sender: &NativeRtpSender) -> bool;
-        fn peer_video_codec_capabilities(
-            factory: &NativePeerConnectionFactory,
-            sender: bool,
-        ) -> Vec<FfiVideoCodecCapability>;
         fn transceiver_list_len(list: &NativeTransceiverList) -> usize;
         fn transceiver_list_at(
             list: &NativeTransceiverList,
@@ -5728,7 +5632,7 @@ pub(super) mod ffi {
         ) -> bool;
         fn rtp_transceiver_set_codec_preferences_value(
             transceiver: &NativeRtpTransceiver,
-            values: &NativeRtpCapabilities,
+            values: &[FfiRtpCodecRef<'_>],
         ) -> UniquePtr<NativeRtcError>;
         fn rtp_transceiver_header_extensions(
             transceiver: &NativeRtpTransceiver,
@@ -5761,13 +5665,6 @@ pub(super) mod ffi {
             peer: &NativePeerConnection,
             transceiver: &NativeRtpTransceiver,
             cname: &mut Vec<u8>,
-        ) -> bool;
-        fn rtp_transceiver_set_video_codec_preferences(
-            transceiver: &NativeRtpTransceiver,
-            factory: &NativePeerConnectionFactory,
-            formats: &[FfiCodecFormat],
-            error_type: &mut u8,
-            error: &mut String,
         ) -> bool;
         fn rtp_transceiver_stop(
             transceiver: &NativeRtpTransceiver,
@@ -5804,16 +5701,6 @@ pub(super) mod ffi {
             sender: &NativeRtpSender,
             peer: &NativePeerConnection,
             rids: &[String],
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
-        fn rtp_sender_get_parameters(
-            sender: &NativeRtpSender,
-            parameters: &mut FfiSenderParameters,
-        ) -> bool;
-        fn rtp_sender_set_parameters(
-            sender: &NativeRtpSender,
-            parameters: &FfiSenderParameters,
             error_type: &mut u8,
             error: &mut String,
         ) -> bool;

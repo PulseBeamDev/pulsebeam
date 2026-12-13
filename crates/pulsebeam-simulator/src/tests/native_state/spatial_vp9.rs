@@ -84,9 +84,7 @@ async fn connect_viewer(
         MediaBootstrap::Vp9Receiver,
         |session, peer| {
             let source = session.create_raw_video_source()?;
-            let codecs = session
-                .get_rtp_sender_capabilities(MediaType::Video)?
-                .codecs();
+            let codecs = session.get_rtp_sender_capabilities(MediaType::Video)?;
             let codec = |name: &[u8]| {
                 codecs
                     .iter()

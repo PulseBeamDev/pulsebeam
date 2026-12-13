@@ -114,9 +114,11 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     observations.negotiate_with_layers(&world, &network, &peers, 0, true);
     for (i, sender) in senders.iter().enumerate() {
         if profiles[i] == H264SourceProfile::L1T3 {
-            let mut parameters = sender.parameters().unwrap();
-            parameters.encodings[0].scalability_mode = Some("L1T3".into());
-            sender.set_parameters(parameters).unwrap();
+            let mut parameters = sender.get_parameters();
+            let mut encodings = parameters.encodings();
+            encodings[0].set_scalability_mode(Some(b"L1T3"));
+            parameters.set_encodings(&encodings);
+            sender.set_parameters(&parameters).unwrap();
         }
     }
     for round in 0..3 {
@@ -208,10 +210,12 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
         .create_track(&factories[0], "mixed-replacement")
         .unwrap();
     senders[0].set_track(Some(&track)).unwrap();
-    let mut parameters = senders[0].parameters().unwrap();
-    parameters.encodings[0].scalability_mode =
-        (replacement_profile == H264SourceProfile::L1T3).then(|| "L1T3".into());
-    senders[0].set_parameters(parameters).unwrap();
+    let mut parameters = senders[0].get_parameters();
+    let mut encodings = parameters.encodings();
+    encodings[0]
+        .set_scalability_mode((replacement_profile == H264SourceProfile::L1T3).then_some(b"L1T3"));
+    parameters.set_encodings(&encodings);
+    senders[0].set_parameters(&parameters).unwrap();
     // Caller-driven reconfiguration progress, not an implicit SetTrack ack.
     for _ in 0..20 {
         observations.step(&world, &network, &peers, true);

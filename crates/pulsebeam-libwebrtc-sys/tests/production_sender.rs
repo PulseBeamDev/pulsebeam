@@ -39,9 +39,9 @@ fn migrated_sender_observations_use_native_state() {
     .join()
     .unwrap();
 
-    initial[0].set_min_bitrate_bps(Some(-7));
+    initial[0].set_max_bitrate_bps(Some(64_000));
     assert_eq!(
-        session.sender_initial_encodings(sender).unwrap()[0].min_bitrate_bps(),
+        session.sender_initial_encodings(sender).unwrap()[0].max_bitrate_bps(),
         None
     );
     std::thread::spawn(move || {
@@ -50,10 +50,8 @@ fn migrated_sender_observations_use_native_state() {
             session.sender_ssrc(sender).unwrap_err().kind,
             PeerErrorKind::Closed
         );
-        assert_eq!(initial[0].min_bitrate_bps(), Some(-7));
         drop(session);
-        // The actual SDK value copy remains usable after actor/factory release.
-        assert_eq!(initial[0].min_bitrate_bps(), Some(-7));
+        assert_eq!(initial[0].max_bitrate_bps(), Some(64_000));
     })
     .join()
     .unwrap();

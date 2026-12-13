@@ -26,8 +26,8 @@ use crate::{
     EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoSink, EncodedVideoSource, IceCandidate,
     OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
     PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot, RtpHeaderExtensionCapability,
-    RtpReceiver, RtpSender, RtpSenderParameters, RtpTransceiver, RtpTransceiverDirection,
-    SessionDescription, VideoCodecFormat, VideoRateControl, readiness::Readiness,
+    RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverDirection, SessionDescription,
+    VideoCodecFormat, VideoRateControl, readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -84,7 +84,6 @@ resource_id!(
     SessionEncodedImageCallbackId,
     SessionDecodedImageCallbackId,
     SessionVideoEncoderSelectorId,
-    SessionSenderParametersOperationId,
     SessionPeerId,
     SessionChannelId,
     SessionSourceId,
@@ -388,8 +387,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     encoded_callbacks: HashMap<SessionEncodedImageCallbackId, crate::EncodedImageCallbackSink>,
     decoded_callbacks: HashMap<SessionDecodedImageCallbackId, crate::DecodedImageCallbackSink>,
     video_selectors: HashMap<SessionVideoEncoderSelectorId, crate::VideoEncoderSelector>,
-    sender_parameter_operations:
-        HashMap<SessionSenderParametersOperationId, crate::SenderParametersOperation>,
     video_buffer_preparations:
         HashMap<SessionVideoBufferPreparationId, crate::VideoBufferPreparation>,
     raw_video_frames: HashMap<SessionRawVideoFrameId, crate::RawVideoFrame>,
@@ -718,21 +715,18 @@ impl<R: SessionRuntime> Session<R> {
         }
     }
 
-    /// Full owning SDK capability metadata from this actor's selected factory.
-    /// Safe after caller migration; no local engine handle escapes.
     pub fn get_rtp_sender_capabilities(
         &self,
         kind: crate::MediaType,
-    ) -> Result<crate::RtpCapabilities, PeerError> {
+    ) -> Result<Vec<crate::RtpCodecCapability>, PeerError> {
         self.check_open()?;
         Ok(self.factory.get_rtp_sender_capabilities(kind))
     }
 
-    /// Full owning SDK receiver capability metadata through the retained factory.
     pub fn get_rtp_receiver_capabilities(
         &self,
         kind: crate::MediaType,
-    ) -> Result<crate::RtpCapabilities, PeerError> {
+    ) -> Result<Vec<crate::RtpCodecCapability>, PeerError> {
         self.check_open()?;
         Ok(self.factory.get_rtp_receiver_capabilities(kind))
     }
@@ -862,7 +856,6 @@ impl<R: SessionRuntime> Session<R> {
             encoded_callbacks: HashMap::new(),
             decoded_callbacks: HashMap::new(),
             video_selectors: HashMap::new(),
-            sender_parameter_operations: HashMap::new(),
             frame_transformers: HashMap::new(),
             channels: HashMap::new(),
             media_sinks: HashMap::new(),
@@ -3855,65 +3848,17 @@ impl<R: SessionRuntime> Session<R> {
             .get_parameters())
     }
 
-    pub fn set_sender_parameters_value(
+    pub fn set_sender_parameters(
         &mut self,
         sender: SessionSenderId,
         parameters: &crate::RtpParameters,
-    ) -> Result<crate::RtcError, PeerError> {
+    ) -> Result<(), PeerError> {
         self.check_open()?;
         self.senders
             .get(&sender)
             .ok_or_else(missing)?
             .value
-            .set_parameters_value(parameters)
-    }
-    pub fn set_sender_parameters_async(
-        &mut self,
-        sender: SessionSenderId,
-        parameters: &crate::RtpParameters,
-    ) -> Result<SessionSenderParametersOperationId, PeerError> {
-        self.check_open()?;
-        let value = self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .set_parameters_async(parameters)?;
-        let id = SessionSenderParametersOperationId(next_id()?);
-        self.sender_parameter_operations.insert(id, value);
-        Ok(id)
-    }
-    pub fn sender_parameters_operation_ready(
-        &mut self,
-        operation: SessionSenderParametersOperationId,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sender_parameter_operations
-            .get(&operation)
-            .ok_or_else(missing)?
-            .is_ready())
-    }
-    pub fn take_sender_parameters_result(
-        &mut self,
-        operation: SessionSenderParametersOperationId,
-    ) -> Result<Option<crate::RtcError>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sender_parameter_operations
-            .get(&operation)
-            .ok_or_else(missing)?
-            .take_result())
-    }
-    pub fn release_sender_parameters_operation(
-        &mut self,
-        operation: SessionSenderParametersOperationId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.sender_parameter_operations
-            .remove(&operation)
-            .ok_or_else(missing)?;
-        Ok(())
+            .set_parameters(parameters)
     }
     pub fn set_receiver_jitter_buffer_minimum_delay(
         &mut self,
@@ -3928,28 +3873,6 @@ impl<R: SessionRuntime> Session<R> {
             .set_jitter_buffer_minimum_delay(seconds)
     }
 
-    pub fn sender_parameters(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<RtpSenderParameters, PeerError> {
-        self.senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .parameters()
-    }
-    pub fn set_sender_parameters(
-        &mut self,
-        sender: SessionSenderId,
-        parameters: RtpSenderParameters,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .set_parameters(parameters)
-    }
     pub fn transceiver_applied_local_cname(
         &mut self,
         transceiver: SessionTransceiverId,
@@ -4566,7 +4489,6 @@ impl<R: SessionRuntime> Session<R> {
         for observer in self.audio_observers.values() {
             observer.close();
         }
-        self.sender_parameter_operations.clear();
         self.audio_observers.clear();
         self.audio_source_views.clear();
         self.sources.clear();

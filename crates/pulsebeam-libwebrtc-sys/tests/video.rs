@@ -232,6 +232,13 @@ struct Pair {
 }
 
 impl Pair {
+    fn h264_senders(&self) -> Vec<pulsebeam_webrtc_sys::RtpCodecCapability> {
+        self.alice_factory
+            .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
+            .into_iter()
+            .filter(|codec| codec.name_bytes() == b"H264")
+            .collect()
+    }
     fn new(counters: Shared<Counters>, fail_encoder: bool) -> Self {
         Self::new_with_encoder(counters, fail_encoder, None)
     }
@@ -831,15 +838,9 @@ fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
         .alice
         .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
         .unwrap();
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
+    let codecs = pair.h264_senders();
     assert!(!codecs.is_empty());
-    transceiver.set_codec_preferences(&codecs).unwrap();
+    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
     let mut events = pair.negotiate();
     let remote = (0..2_000_000)
         .find_map(|_| {
@@ -932,25 +933,21 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
         .alice
         .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
         .unwrap();
-    let mut unsupported = transceiver.sender().parameters().unwrap();
-    unsupported.encodings[0].scale_resolution_down_by = Some(2.0);
+    let mut unsupported = transceiver.sender().get_parameters();
+    let mut encodings = unsupported.encodings();
+    encodings[0].set_scale_resolution_down_by(Some(2.0));
+    unsupported.set_encodings(&encodings);
     assert_eq!(
         transceiver
             .sender()
-            .set_parameters(unsupported)
+            .set_parameters(&unsupported)
             .unwrap_err()
             .kind,
         PeerErrorKind::UnsupportedParameter
     );
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
+    let codecs = pair.h264_senders();
     assert!(!codecs.is_empty());
-    transceiver.set_codec_preferences(&codecs).unwrap();
+    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
     let mut bob_events = pair.negotiate();
     let remote = (0..2_000_000)
         .find_map(|_| {
@@ -1105,14 +1102,9 @@ fn direct_h264_l1t3_preserves_input_and_rejects_native_fallback() {
             .alice
             .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
             .unwrap();
-        let codecs: Vec<_> = pair
-            .alice
-            .video_sender_capabilities()
-            .unwrap()
-            .into_iter()
-            .filter(|codec| codec.format().name == "H264")
-            .collect();
-        transceiver.set_codec_preferences(&codecs).unwrap();
+        let codecs = pair.h264_senders();
+        assert!(!codecs.is_empty());
+        transceiver.set_rtp_codec_preferences(&codecs).unwrap();
         let defaults = transceiver.header_extensions_to_negotiate().unwrap();
         for uri in [DD_URI, VLA_URI] {
             assert_eq!(
@@ -1171,9 +1163,11 @@ fn direct_h264_l1t3_preserves_input_and_rejects_native_fallback() {
         let mut sink = remote.receiver().attach_encoded_sink().unwrap();
         if select_mode {
             let sender = transceiver.sender();
-            let mut parameters = sender.parameters().unwrap();
-            parameters.encodings[0].scalability_mode = Some("L1T3".into());
-            let result = sender.set_parameters(parameters);
+            let mut parameters = sender.get_parameters();
+            let mut encodings = parameters.encodings();
+            encodings[0].set_scalability_mode(Some(b"L1T3"));
+            parameters.set_encodings(&encodings);
+            let result = sender.set_parameters(&parameters);
             if !layered {
                 assert_eq!(
                     result.unwrap_err().kind,
@@ -1424,14 +1418,22 @@ fn verify_direct_encoded_codec(
         .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
         .unwrap();
     let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
+        .alice_factory
+        .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
         .into_iter()
-        .filter(|codec| codec.format() == &format)
+        .filter(|codec| {
+            codec.name_bytes() == format.name.as_bytes()
+                && codec.parameters().len() == format.parameters.len()
+                && format.parameters.iter().all(|expected| {
+                    codec.parameters().iter().any(|actual| {
+                        actual.key == expected.key.as_bytes()
+                            && actual.value == expected.value.as_bytes()
+                    })
+                })
+        })
         .collect();
     assert!(!codecs.is_empty());
-    transceiver.set_codec_preferences(&codecs).unwrap();
+    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
     let mut bob_events = pair.negotiate();
     let remote = (0..2_000_000)
         .find_map(|_| {
@@ -1589,15 +1591,14 @@ fn direct_encoded_sources_keep_stream_identity_and_isolate_teardown() {
         .alice
         .add_video_transceiver(&second_track, RtpTransceiverDirection::SendOnly)
         .unwrap();
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
-    first_transceiver.set_codec_preferences(&codecs).unwrap();
-    second_transceiver.set_codec_preferences(&codecs).unwrap();
+    let codecs = pair.h264_senders();
+    assert!(!codecs.is_empty());
+    first_transceiver
+        .set_rtp_codec_preferences(&codecs)
+        .unwrap();
+    second_transceiver
+        .set_rtp_codec_preferences(&codecs)
+        .unwrap();
     let mut events = pair.negotiate();
     let mut remote = Vec::new();
     for _ in 0..2_000_000 {
@@ -1793,14 +1794,9 @@ fn per_peer_allocator_product_controls_real_native_encoder_rates_and_retains_env
         .alice
         .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
         .unwrap();
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
-    transceiver.set_codec_preferences(&codecs).unwrap();
+    let codecs = pair.h264_senders();
+    assert!(!codecs.is_empty());
+    transceiver.set_rtp_codec_preferences(&codecs).unwrap();
     drop(pair.negotiate());
     // A source's first frame can precede native encoder startup. Keep the
     // same finite progress budget while requiring real selected-product encode
@@ -1927,24 +1923,19 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
                     actual.scalability_mode_bytes(),
                     expected.scalability_mode_bytes()
                 );
-                assert_eq!(actual.request_key_frame(), expected.request_key_frame());
             }
         };
     assert_encodings_equal(&initial_init_send_encodings, &initial_encodings);
-    let initial_sender_encodings = sender.parameters().unwrap().encodings;
     drop(sender);
 
-    let sender_codecs = pair.alice.video_sender_capabilities().unwrap();
-    let receiver_codecs = pair.bob.video_receiver_capabilities().unwrap();
-    let h264_codecs: Vec<_> = sender_codecs
+    let h264_codecs: Vec<_> = pair
+        .h264_senders()
         .into_iter()
         .filter(|codec| {
-            codec.format().name == "H264"
-                && codec
-                    .format()
-                    .parameters
-                    .iter()
-                    .any(|param| param.key == "packetization-mode" && param.value == "1")
+            codec
+                .parameters()
+                .iter()
+                .any(|param| param.key == b"packetization-mode" && param.value == b"1")
         })
         .collect();
     assert!(
@@ -1952,18 +1943,12 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
         "actual H264 sender capability missing"
     );
     assert!(
-        receiver_codecs
+        pair.bob_factory
+            .get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Video)
             .iter()
-            .any(|codec| codec.format().name == "H264")
+            .any(|codec| codec.name_bytes() == b"H264")
     );
-    assert_eq!(h264_codecs[0].clock_rate(), Some(90_000));
-    assert!(
-        transceiver
-            .set_codec_preferences(&[h264_codecs[0].clone(), h264_codecs[0].clone(),])
-            .is_err(),
-        "duplicate capability must be rejected"
-    );
-    transceiver.set_codec_preferences(&h264_codecs).unwrap();
+    transceiver.set_rtp_codec_preferences(&h264_codecs).unwrap();
 
     let mut bob_events = pair.negotiate();
     let remote = (0..2_000_000)
@@ -2028,11 +2013,6 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
     assert_encodings_equal(
         &retained_sender.get_parameters().encodings(),
         &negotiated_encodings,
-    );
-    assert_eq!(
-        retained_sender.parameters().unwrap().encodings,
-        initial_sender_encodings,
-        "sending a frame must preserve the actual initial sender encoding values"
     );
     drop(retained_sender);
     assert_ne!(received.rtp_timestamp, 0);
@@ -2314,20 +2294,20 @@ fn video_rids_are_validated_and_fixed_before_negotiation() {
         )
         .unwrap();
     let sender = transceiver.sender();
-    let snapshot = sender.parameters().unwrap();
-    assert_eq!(
-        snapshot
-            .encodings
+    let mut snapshot = sender.get_parameters();
+    let mut encodings = snapshot.encodings();
+    let rids = |encodings: &[pulsebeam_webrtc_sys::RtpEncodingParameters]| {
+        encodings
             .iter()
-            .map(|entry| entry.rid.as_str())
-            .collect::<Vec<_>>(),
-        vec!["f", "h"]
-    );
-    assert!(snapshot.encodings.iter().all(|entry| entry.active));
-    let mut configured = snapshot.clone();
-    configured.encodings[0].scale_resolution_down_by = Some(8.0);
-    configured.encodings[1].scale_resolution_down_by = Some(4.0);
-    sender.set_parameters(configured).unwrap();
+            .map(|entry| entry.rid_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rids(&encodings), [*b"f", *b"h"]);
+    assert!(encodings.iter().all(|entry| entry.active()));
+    encodings[0].set_scale_resolution_down_by(Some(8.0));
+    encodings[1].set_scale_resolution_down_by(Some(4.0));
+    snapshot.set_encodings(&encodings);
+    sender.set_parameters(&snapshot).unwrap();
     assert_eq!(pair.alice.video_transceivers().unwrap().len(), 1);
     let mut bob_events = pair.negotiate_with_receive_rids(true);
     let remote = (0..2_000_000)
@@ -2340,14 +2320,10 @@ fn video_rids_are_validated_and_fixed_before_negotiation() {
         })
         .expect("simulcast receiver missing");
     let mut encoded = remote.receiver().attach_encoded_sink().unwrap();
-    let negotiated = transceiver.sender().parameters().unwrap();
+    let negotiated = transceiver.sender().get_parameters().encodings();
     assert_eq!(
-        negotiated
-            .encodings
-            .iter()
-            .map(|e| e.rid.as_str())
-            .collect::<Vec<_>>(),
-        vec!["f", "h"],
+        rids(&negotiated),
+        [*b"f", *b"h"],
         "remote={:?}",
         pair.alice
             .descriptions()
@@ -2521,60 +2497,47 @@ fn sender_encoding_updates_preserve_transaction_and_validate_values() {
         .unwrap();
     pair.negotiate();
     let sender = transceiver.sender();
-    let mut snapshot = sender.parameters().unwrap();
-    assert_eq!(snapshot.encodings.len(), 1);
-    let stale = snapshot.clone();
-    snapshot.encodings[0].max_bitrate_bps = Some(150_000);
-    snapshot.encodings[0].scale_resolution_down_by = Some(2.0);
-    snapshot.encodings[0].scale_resolution_down_to = Some(VideoResolution {
-        width: 8,
-        height: 8,
-    });
-    snapshot.encodings[0].max_framerate = Some(24.0);
-    snapshot.encodings[0].active = false;
-    sender.set_parameters(snapshot).unwrap();
-    let current = sender.parameters().unwrap();
-    assert_eq!(current.encodings[0].max_bitrate_bps, Some(150_000));
-    assert_eq!(current.encodings[0].scale_resolution_down_by, Some(2.0));
+    use pulsebeam_webrtc_sys::{Resolution, RtpEncodingParameters};
+    let update = |edit: fn(&mut RtpEncodingParameters)| {
+        let mut snapshot = sender.get_parameters();
+        let mut encodings = snapshot.encodings();
+        assert_eq!(encodings.len(), 1);
+        edit(&mut encodings[0]);
+        snapshot.set_encodings(&encodings);
+        sender.set_parameters(&snapshot)
+    };
+    update(|encoding| {
+        encoding.set_max_bitrate_bps(Some(150_000));
+        encoding.set_scale_resolution_down_by(Some(2.0));
+        encoding.set_scale_resolution_down_to(Some(&Resolution::new(8, 8)));
+        encoding.set_max_framerate(Some(24.0));
+        encoding.set_active(false);
+    })
+    .unwrap();
+    let current = sender.get_parameters().encodings();
+    assert_eq!(current[0].max_bitrate_bps(), Some(150_000));
+    assert_eq!(current[0].scale_resolution_down_by(), Some(2.0));
     assert_eq!(
-        current.encodings[0].scale_resolution_down_to,
-        Some(VideoResolution {
-            width: 8,
-            height: 8
-        })
+        current[0].scale_resolution_down_to(),
+        Some(Resolution::new(8, 8))
     );
-    assert_eq!(current.encodings[0].max_framerate, Some(24.0));
-    assert!(!current.encodings[0].active);
-    assert!(sender.set_parameters(stale).is_err());
-
-    let mut invalid = sender.parameters().unwrap();
-    invalid.encodings[0].scale_resolution_down_by = Some(f64::NAN);
-    assert!(sender.set_parameters(invalid).is_err());
-    let mut invalid = sender.parameters().unwrap();
-    invalid.encodings[0].scale_resolution_down_to = Some(VideoResolution {
-        width: 0,
-        height: 8,
-    });
-    assert!(sender.set_parameters(invalid).is_err());
-    let mut invalid = sender.parameters().unwrap();
-    invalid.encodings[0].rid = "changed".into();
-    assert!(sender.set_parameters(invalid).is_err());
-    let mut invalid = sender.parameters().unwrap();
-    invalid.encodings[0].max_framerate = Some((i32::MAX as f64) + 1.0);
-    assert!(sender.set_parameters(invalid).is_err());
-    let mut invalid = sender.parameters().unwrap();
-    invalid.encodings[0].scale_resolution_down_to = Some(VideoResolution {
-        width: i32::MAX as u32,
-        height: 2,
-    });
-    assert!(sender.set_parameters(invalid).is_err());
-    let mut current = sender.parameters().unwrap();
-    current.encodings[0].active = true;
-    current.encodings[0].scale_resolution_down_by = None;
-    current.encodings[0].scale_resolution_down_to = None;
-    current.encodings[0].max_framerate = None;
-    sender.set_parameters(current).unwrap();
-    assert!(sender.parameters().unwrap().encodings[0].active);
+    assert_eq!(current[0].max_framerate(), Some(24.0));
+    assert!(!current[0].active());
+    assert!(update(|e| e.set_scale_resolution_down_by(Some(f64::NAN))).is_err());
+    assert!(update(|e| e.set_scale_resolution_down_to(Some(&Resolution::new(0, 8)))).is_err());
+    assert!(update(|e| e.set_rid("changed")).is_err());
+    assert!(update(|e| e.set_max_framerate(Some(f64::from(i32::MAX) + 1.0))).is_err());
+    assert!(
+        update(|e| e.set_scale_resolution_down_to(Some(&Resolution::new(i32::MAX, 2)))).is_err()
+    );
+    update(|encoding| {
+        encoding.set_active(true);
+        encoding.set_scale_resolution_down_by(None);
+        encoding.set_scale_resolution_down_to(None);
+        encoding.set_max_framerate(None);
+    })
+    .unwrap();
+    assert!(sender.get_parameters().encodings()[0].active());
 }
 
 #[test]

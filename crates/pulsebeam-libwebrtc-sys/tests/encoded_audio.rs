@@ -99,13 +99,12 @@ fn received_audio_extension_profile(include_level: bool) {
         .unwrap();
     // The observed real decoder deliberately supports only Opus; do not offer
     // the builtin encoder's other codecs to an Opus-only receive factory.
-    let opus = alice
-        .audio_sender_capabilities()
-        .unwrap()
+    let opus = alice_factory
+        .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
         .into_iter()
-        .find(|codec| codec.name().eq_ignore_ascii_case("opus"))
+        .find(|codec| codec.name_bytes().eq_ignore_ascii_case(b"opus"))
         .expect("native Opus encoder capability");
-    transceiver.set_audio_codec_preferences(&[opus]).unwrap();
+    transceiver.set_rtp_codec_preferences(&[opus]).unwrap();
     if !include_level {
         let mut extensions = transceiver.header_extensions_to_negotiate().unwrap();
         let level = extensions
@@ -410,25 +409,25 @@ fn run_mono_and_stereo_opus_sources(receiver_stereo: bool) {
     let track_b = alice_factory
         .create_encoded_audio_track("opus-b", &second)
         .unwrap();
-    let capabilities = alice.audio_sender_capabilities().unwrap();
+    let capabilities =
+        alice_factory.get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio);
     // Mono/stereo share one RFC 7587 RTP codec identity. Stereo is a
     // receiver preference, not a second codec/payload type advertisement.
     let opus: Vec<_> = capabilities
-        .iter()
-        .filter(|codec| codec.name().eq_ignore_ascii_case("opus"))
-        .cloned()
+        .into_iter()
+        .filter(|codec| codec.name_bytes().eq_ignore_ascii_case(b"opus"))
         .collect();
     assert_eq!(opus.len(), 1, "duplicate Opus RTP advertisements");
     let opus = &opus[0];
     alice
         .add_audio_transceiver(&track_a, RtpTransceiverDirection::SendOnly)
         .unwrap()
-        .set_audio_codec_preferences(std::slice::from_ref(opus))
+        .set_rtp_codec_preferences([opus])
         .unwrap();
     alice
         .add_audio_transceiver(&track_b, RtpTransceiverDirection::SendOnly)
         .unwrap()
-        .set_audio_codec_preferences(std::slice::from_ref(opus))
+        .set_rtp_codec_preferences([opus])
         .unwrap();
 
     let offer = finish(&alice, alice.create_offer().unwrap()).unwrap();

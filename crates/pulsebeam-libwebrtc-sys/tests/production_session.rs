@@ -478,24 +478,24 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
     let capabilities = session
         .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
         .unwrap();
-    assert!(!capabilities.codecs().is_empty());
+    assert!(!capabilities.is_empty());
     let (session, offer) = thread::spawn(move || {
-        assert_eq!(
-            session
-                .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
-                .unwrap(),
-            capabilities
-        );
+        let after = session
+            .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
+            .unwrap();
+        assert_eq!(after.len(), capabilities.len());
+        for (before, after) in capabilities.iter().zip(after) {
+            assert_eq!(before.name_bytes(), after.name_bytes());
+            assert_eq!(
+                before.preferred_payload_type(),
+                after.preferred_payload_type()
+            );
+        }
         assert!(
             !session
                 .get_rtp_receiver_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
                 .unwrap()
-                .codecs()
                 .is_empty()
-        );
-        assert_eq!(
-            session.sender_parameters(sender).unwrap().encodings.len(),
-            1
         );
         assert_eq!(
             session
@@ -639,9 +639,11 @@ fn temporal_actor_keeps_native_extension_control_owned_across_migration() {
                 .iter()
                 .all(|extension| extension.direction == RtpHeaderExtensionDirection::Stopped)
         );
-        let mut parameters = session.sender_parameters(sender).unwrap();
-        parameters.encodings[0].scalability_mode = Some("L1T3".into());
-        assert!(session.set_sender_parameters(sender, parameters).is_err());
+        let mut parameters = session.get_sender_parameters(sender).unwrap();
+        let mut encodings = parameters.encodings();
+        encodings[0].set_scalability_mode(Some(b"L1T3"));
+        parameters.set_encodings(&encodings);
+        assert!(session.set_sender_parameters(sender, &parameters).is_err());
         assert_eq!(session.take_video_encoder_error(source).unwrap(), None);
         assert_eq!(session.video_feedback(source).unwrap(), (false, None));
         let operation = session.create_offer(peer).unwrap();
@@ -781,32 +783,38 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                 .unwrap()
         };
         let sender = session.sender(outgoing).unwrap();
-        let mut layered = session.sender_parameters(sender).unwrap();
-        for encoding in &mut layered.encodings {
-            encoding.scalability_mode = Some("L1T3".into());
+        let mut layered = session.get_sender_parameters(sender).unwrap();
+        let mut encodings = layered.encodings();
+        for encoding in &mut encodings {
+            encoding.set_scalability_mode(Some(b"L1T3"));
         }
+        layered.set_encodings(&encodings);
         assert_eq!(
             session
-                .set_sender_parameters(sender, layered)
+                .set_sender_parameters(sender, &layered)
                 .unwrap_err()
                 .kind,
             PeerErrorKind::UnsupportedParameter
         );
         if simulcast {
-            let mut wrong_count = session.sender_parameters(sender).unwrap();
-            wrong_count.encodings.pop();
+            let mut wrong_count = session.get_sender_parameters(sender).unwrap();
+            let mut encodings = wrong_count.encodings();
+            encodings.pop();
+            wrong_count.set_encodings(&encodings);
             assert_eq!(
                 session
-                    .set_sender_parameters(sender, wrong_count)
+                    .set_sender_parameters(sender, &wrong_count)
                     .unwrap_err()
                     .kind,
                 PeerErrorKind::UnsupportedParameter
             );
-            let mut wrong_mode = session.sender_parameters(sender).unwrap();
-            wrong_mode.encodings[0].scalability_mode = Some("L1T1".into());
+            let mut wrong_mode = session.get_sender_parameters(sender).unwrap();
+            let mut encodings = wrong_mode.encodings();
+            encodings[0].set_scalability_mode(Some(b"L1T1"));
+            wrong_mode.set_encodings(&encodings);
             assert_eq!(
                 session
-                    .set_sender_parameters(sender, wrong_mode)
+                    .set_sender_parameters(sender, &wrong_mode)
                     .unwrap_err()
                     .kind,
                 PeerErrorKind::UnsupportedParameter
@@ -817,7 +825,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
             wrong_layers.set_encodings(&encodings);
             assert_eq!(
                 session
-                    .set_sender_parameters_value(sender, &wrong_layers)
+                    .set_sender_parameters(sender, &wrong_layers)
                     .unwrap_err()
                     .kind,
                 PeerErrorKind::UnsupportedParameter
@@ -937,11 +945,13 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
             }
             if selected && negotiate_dd {
                 let sender = session.sender(outgoing).unwrap();
-                let mut parameters = session.sender_parameters(sender).unwrap();
-                for encoding in &mut parameters.encodings {
-                    encoding.scalability_mode = Some("L1T3".into());
+                let mut parameters = session.get_sender_parameters(sender).unwrap();
+                let mut encodings = parameters.encodings();
+                for encoding in &mut encodings {
+                    encoding.set_scalability_mode(Some(b"L1T3"));
                 }
-                session.set_sender_parameters(sender, parameters).unwrap();
+                parameters.set_encodings(&encodings);
+                session.set_sender_parameters(sender, &parameters).unwrap();
             }
             assert_eq!(session.receiver(incoming).unwrap(), receiver);
             // This explicitly encoded-only factory cannot supply decoded

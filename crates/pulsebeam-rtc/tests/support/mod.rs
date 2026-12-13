@@ -1081,11 +1081,13 @@ impl<M> PeerFixture<M> {
         if video_dd && loopback.is_none() {
             let sender = session.sender(transceivers[0]).expect("native sender");
             let mut parameters = session
-                .sender_parameters(sender)
+                .get_sender_parameters(sender)
                 .expect("native sender parameters");
-            parameters.encodings[0].scalability_mode = Some("L1T3".into());
+            let mut encodings = parameters.encodings();
+            encodings[0].set_scalability_mode(Some(b"L1T3"));
+            parameters.set_encodings(&encodings);
             session
-                .set_sender_parameters(sender, parameters)
+                .set_sender_parameters(sender, &parameters)
                 .expect("native L1T3 configuration");
         }
         let audio_sink = (audio_source.is_some()

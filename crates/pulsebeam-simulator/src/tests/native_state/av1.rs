@@ -68,9 +68,7 @@ async fn connect_in_room(
             };
             let transceiver = session.publish_video(peer, id, "av1", direction, &[])?;
             if dd {
-                let capabilities = session
-                    .get_rtp_sender_capabilities(MediaType::Video)?
-                    .codecs();
+                let capabilities = session.get_rtp_sender_capabilities(MediaType::Video)?;
                 let codec = |name: &[u8]| {
                     capabilities
                         .iter()

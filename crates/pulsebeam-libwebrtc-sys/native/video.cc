@@ -533,29 +533,6 @@ void SetError(const webrtc::RTCError& rtc_error, std::uint8_t& error_type,
   error = rtc_error.message();
 }
 
-rust::String FeedbackName(const webrtc::RtcpFeedback& feedback) {
-  std::string name;
-  switch (feedback.type) {
-    case webrtc::RtcpFeedbackType::NONE: name = "none"; break;
-    case webrtc::RtcpFeedbackType::CCM: name = "ccm"; break;
-    case webrtc::RtcpFeedbackType::LNTF: name = "goog-lntf"; break;
-    case webrtc::RtcpFeedbackType::NACK: name = "nack"; break;
-    case webrtc::RtcpFeedbackType::REMB: name = "goog-remb"; break;
-    case webrtc::RtcpFeedbackType::TRANSPORT_CC: name = "transport-cc"; break;
-    case webrtc::RtcpFeedbackType::CCFB: name = "ccfb"; break;
-    default: name = "unknown:" + std::to_string(static_cast<int>(feedback.type)); break;
-  }
-  if (feedback.message_type) {
-    switch (*feedback.message_type) {
-      case webrtc::RtcpFeedbackMessageType::GENERIC_NACK: name += "/generic"; break;
-      case webrtc::RtcpFeedbackMessageType::PLI: name += "/pli"; break;
-      case webrtc::RtcpFeedbackMessageType::FIR: name += "/fir"; break;
-      default: name += "/unknown:" + std::to_string(static_cast<int>(*feedback.message_type)); break;
-    }
-  }
-  return name;
-}
-
 webrtc::scoped_refptr<webrtc::VideoTrackInterface> VideoTrack(
     const webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>& track) {
   if (!track || track->kind() != webrtc::MediaStreamTrackInterface::kVideoKind) {
@@ -1361,7 +1338,6 @@ struct NativeVideoSink::State {
 struct NativeRtpSender::State {
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender;
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
-  std::optional<webrtc::RtpParameters> parameters;
 };
 
 struct NativeRtpReceiver::State {
@@ -2511,32 +2487,6 @@ bool rtp_sender_sends_dependency_descriptor(const NativeRtpSender& sender) noexc
   return false;
 }
 
-rust::Vec<FfiVideoCodecCapability> peer_video_codec_capabilities(
-    const NativePeerConnectionFactory& factory, bool sender) noexcept {
-  rust::Vec<FfiVideoCodecCapability> result;
-  if (!factory.factory() || !factory.signaling_thread()) {
-    return result;
-  }
-  const auto capabilities = factory.signaling_thread()->BlockingCall([&] {
-    return sender
-        ? factory.factory()->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO)
-        : factory.factory()->GetRtpReceiverCapabilities(webrtc::MediaType::VIDEO);
-  });
-  for (const auto& codec : capabilities.codecs) {
-    FfiVideoCodecCapability item;
-    webrtc::SdpVideoFormat format(codec.name, codec.parameters);
-    format.scalability_modes.assign(codec.scalability_modes.begin(), codec.scalability_modes.end());
-    item.format = std::make_unique<NativeSdpVideoFormat>(std::move(format));
-    item.clock_rate = codec.clock_rate.value_or(-1);
-    item.preferred_payload_type = codec.preferred_payload_type.value_or(-1);
-    for (const auto& feedback : codec.rtcp_feedback) {
-      item.rtcp_feedback.push_back(FeedbackName(feedback));
-    }
-    result.push_back(std::move(item));
-  }
-  return result;
-}
-
 std::size_t transceiver_list_len(const NativeTransceiverList& list) noexcept {
   return list.state()->transceivers.size();
 }
@@ -2773,11 +2723,11 @@ bool rtp_transceiver_fired_direction(
 }
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
     const NativeRtpTransceiver& transceiver,
-    const NativeRtpCapabilities& values) noexcept {
-  // The SDK consumes a mutable span, and retains its own preference copies.
-  // Preserve all caller metadata, leaving semantic validation/deduplication to
-  // the SDK. No factory lookup, format reconstruction or enum stringification.
-  auto requested = values.value().codecs;
+    rust::Slice<const FfiRtpCodecRef> values) noexcept {
+  // The SDK takes a mutable span and retains its own preferences.
+  std::vector<webrtc::RtpCodecCapability> requested;
+  requested.reserve(values.size());
+  for (const auto& value : values) requested.push_back(value.codec.value());
   auto result = transceiver.state()->transceiver->SetCodecPreferences(requested);
   return std::make_unique<NativeRtcError>(std::move(result));
 }
@@ -2859,99 +2809,6 @@ bool rtp_transceiver_mid(const NativeRtpTransceiver& transceiver,
   return true;
 }
 
-bool rtp_transceiver_set_video_codec_preferences(
-    const NativeRtpTransceiver& transceiver, const NativePeerConnectionFactory& factory,
-    rust::Slice<const FfiCodecFormat> formats, std::uint8_t& error_type,
-    rust::String& error) noexcept {
-  if (!factory.factory() || !factory.signaling_thread()) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_STATE);
-    error = "peer is unavailable";
-    return false;
-  }
-  const auto capabilities = factory.signaling_thread()->BlockingCall([&] {
-    return factory.factory()->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO);
-  });
-  std::vector<webrtc::RtpCodecCapability> selected;
-  for (const auto& format : formats) {
-    webrtc::CodecParameterMap parameters;
-    for (const auto& item : format.parameters) {
-      if (!parameters.emplace(std::string(item.key), std::string(item.value)).second) {
-        error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
-        error = "duplicate codec parameter";
-        return false;
-      }
-    }
-    const auto it = std::find_if(capabilities.codecs.begin(), capabilities.codecs.end(),
-        [&](const auto& codec) {
-          return codec.name == std::string(format.name) && codec.parameters == parameters;
-        });
-    if (it == capabilities.codecs.end() ||
-        std::find(selected.begin(), selected.end(), *it) != selected.end()) {
-      error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
-      error = "unknown or repeated video codec capability";
-      return false;
-    }
-    selected.push_back(*it);
-  }
-  auto result = factory.signaling_thread()->BlockingCall([&] {
-    return transceiver.state()->transceiver->SetCodecPreferences(selected);
-  });
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  return true;
-}
-
-bool rtp_transceiver_set_audio_codec_preferences(
-    const NativeRtpTransceiver& transceiver,
-    const NativePeerConnectionFactory& factory,
-    rust::Slice<const FfiCodecFormat> formats, std::uint8_t& error_type,
-    rust::String& error) noexcept {
-  if (!factory.factory() || !factory.signaling_thread()) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_STATE);
-    error = "peer is unavailable";
-    return false;
-  }
-  const auto capabilities = factory.signaling_thread()->BlockingCall([&] {
-    auto capabilities = factory.factory()->GetRtpSenderCapabilities(webrtc::MediaType::AUDIO);
-    const auto receiver = factory.factory()->GetRtpReceiverCapabilities(webrtc::MediaType::AUDIO);
-    capabilities.codecs.insert(capabilities.codecs.end(), receiver.codecs.begin(),
-                               receiver.codecs.end());
-    return capabilities;
-  });
-  std::vector<webrtc::RtpCodecCapability> selected;
-  for (const auto& format : formats) {
-    webrtc::CodecParameterMap parameters;
-    for (const auto& item : format.parameters) {
-      if (!parameters.emplace(std::string(item.key), std::string(item.value)).second) {
-        error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
-        error = "duplicate codec parameter";
-        return false;
-      }
-    }
-    const auto it = std::find_if(capabilities.codecs.begin(), capabilities.codecs.end(),
-        [&](const auto& codec) {
-          return codec.name == std::string(format.name) && codec.parameters == parameters;
-        });
-    if (it == capabilities.codecs.end() ||
-        std::find(selected.begin(), selected.end(), *it) != selected.end()) {
-      error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
-      error = "unknown or repeated audio codec capability";
-      return false;
-    }
-    selected.push_back(*it);
-  }
-  auto outcome = factory.signaling_thread()->BlockingCall([&] {
-    return transceiver.state()->transceiver->SetCodecPreferences(selected);
-  });
-  if (!outcome.ok()) {
-    SetError(outcome, error_type, error);
-    return false;
-  }
-  return true;
-}
-
 bool rtp_transceiver_stop(const NativeRtpTransceiver& transceiver,
                           std::uint8_t& error_type,
                           rust::String& error) noexcept {
@@ -3015,45 +2872,33 @@ std::unique_ptr<NativeRtpEncodingList> rtp_sender_initial_encodings(const Native
 namespace {
 bool VideoParameterConsumptionSafe(const std::vector<webrtc::RtpEncodingParameters>& encodings) {
   for (const auto& encoding : encodings) {
-    if (encoding.max_framerate && (!std::isfinite(*encoding.max_framerate) || *encoding.max_framerate >= static_cast<double>(INT_MAX) + 1.0)) return false;
+    if (encoding.max_framerate &&
+        (!std::isfinite(*encoding.max_framerate) || *encoding.max_framerate < 0 ||
+         *encoding.max_framerate >= static_cast<double>(INT_MAX) + 1.0)) return false;
     if (encoding.scale_resolution_down_by && !std::isfinite(*encoding.scale_resolution_down_by)) return false;
     if (encoding.scale_resolution_down_to) {
       const auto resolution = *encoding.scale_resolution_down_to;
       const auto pixels = static_cast<std::int64_t>(resolution.width) * resolution.height;
-      if (pixels > INT_MAX || pixels < INT_MIN) return false;
+      if (resolution.width <= 0 || resolution.height <= 0 || pixels > INT_MAX) return false;
     }
   }
   return true;
 }
-bool SenderParameterConsumptionSafe(const NativeRtpSender& sender, const webrtc::RtpParameters& value) {
-  return sender.sender()->media_type() != webrtc::MediaType::VIDEO || VideoParameterConsumptionSafe(value.encodings);
-}
 }  // namespace
-struct NativeSetParametersOperation::State {
-  std::mutex mutex;
-  bool completed = false;
-  std::unique_ptr<NativeRtcError> result;
-};
-bool set_parameters_operation_ready(const NativeSetParametersOperation& operation) noexcept {
-  std::lock_guard lock(operation.state()->mutex); return operation.state()->completed;
-}
-std::unique_ptr<NativeRtcError> set_parameters_operation_take(const NativeSetParametersOperation& operation) noexcept {
-  std::lock_guard lock(operation.state()->mutex); return std::move(operation.state()->result);
-}
-std::unique_ptr<NativeRtcError> rtp_sender_set_parameters_value(const NativeRtpSender& sender, const NativeRtpParameters& parameters, bool& valid) noexcept {
-  valid = SenderParameterConsumptionSafe(sender, parameters.value());
-  if (!valid) return nullptr;
-  return std::make_unique<NativeRtcError>(sender.sender()->SetParameters(parameters.value()));
-}
-std::shared_ptr<NativeSetParametersOperation> rtp_sender_set_parameters_async(const NativeRtpSender& sender, const NativeRtpParameters& parameters, bool& valid) noexcept {
-  valid = SenderParameterConsumptionSafe(sender, parameters.value());
-  if (!valid) return nullptr;
-  auto state = std::make_shared<NativeSetParametersOperation::State>();
-  sender.sender()->SetParametersAsync(parameters.value(), [state](webrtc::RTCError error) {
-    std::lock_guard lock(state->mutex);
-    state->result = std::make_unique<NativeRtcError>(std::move(error)); state->completed = true;
-  });
-  return std::make_shared<NativeSetParametersOperation>(std::move(state));
+
+bool rtp_sender_set_parameters(const NativeRtpSender& sender,
+                               const NativeRtpParameters& parameters,
+                               std::uint8_t& error_type,
+                               rust::String& error) noexcept {
+  if (sender.sender()->media_type() == webrtc::MediaType::VIDEO &&
+      !VideoParameterConsumptionSafe(parameters.value().encodings)) {
+    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
+    error = "unsafe native sender parameter arithmetic";
+    return false;
+  }
+  const auto result = sender.sender()->SetParameters(parameters.value());
+  if (!result.ok()) SetError(result, error_type, error);
+  return result.ok();
 }
 std::unique_ptr<NativeRtpParameters> rtp_sender_parameters_value(const NativeRtpSender& sender) noexcept {
   // NativeRtpSender holds the stock signaling-thread proxy; the blocking
@@ -3108,84 +2953,6 @@ bool rtp_sender_request_keyframe(const NativeRtpSender& sender,
   return true;
 }
 
-bool rtp_sender_get_parameters(const NativeRtpSender& sender,
-                               FfiSenderParameters& output) noexcept {
-  auto& state = *sender.state();
-  if (!state.sender) {
-    return false;
-  }
-  state.parameters = state.sender->GetParameters();
-  output.transaction_id = state.parameters->transaction_id;
-  output.encodings.clear();
-  for (const auto& encoding : state.parameters->encodings) {
-    FfiSenderEncoding copied;
-    copied.rid = encoding.rid;
-    copied.active = encoding.active;
-    copied.has_max_bitrate = encoding.max_bitrate_bps.has_value();
-    copied.max_bitrate_bps = encoding.max_bitrate_bps.value_or(0);
-    copied.has_max_framerate = encoding.max_framerate.has_value();
-    copied.max_framerate = encoding.max_framerate.value_or(0);
-    copied.has_scale_by = encoding.scale_resolution_down_by.has_value();
-    copied.scale_by = encoding.scale_resolution_down_by.value_or(0);
-    copied.has_scale_to = encoding.scale_resolution_down_to.has_value();
-    copied.scale_to_width = encoding.scale_resolution_down_to
-                                ? encoding.scale_resolution_down_to->width : 0;
-    copied.scale_to_height = encoding.scale_resolution_down_to
-                                 ? encoding.scale_resolution_down_to->height : 0;
-    copied.has_scalability_mode = encoding.scalability_mode.has_value();
-    copied.scalability_mode = encoding.scalability_mode.value_or("");
-    output.encodings.push_back(std::move(copied));
-  }
-  return true;
-}
-
-bool rtp_sender_set_parameters(const NativeRtpSender& sender,
-                               const FfiSenderParameters& input,
-                               std::uint8_t& error_type,
-                               rust::String& error) noexcept {
-  auto& state = *sender.state();
-  if (!state.sender || !state.parameters ||
-      input.transaction_id != state.parameters->transaction_id) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_STATE);
-    error = "get current sender parameters before updating";
-    return false;
-  }
-  if (input.encodings.size() != state.parameters->encodings.size()) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_MODIFICATION);
-    error = "encoding count cannot change without renegotiation";
-    return false;
-  }
-  auto updated = *state.parameters;
-  for (std::size_t i = 0; i < input.encodings.size(); ++i) {
-    const auto& source = input.encodings[i];
-    auto& target = updated.encodings[i];
-    if (std::string(source.rid) != target.rid) {
-      error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_MODIFICATION);
-      error = "encoding RID cannot change without renegotiation";
-      return false;
-    }
-    target.active = source.active;
-    target.max_bitrate_bps = source.has_max_bitrate
-                                 ? std::optional<int>(source.max_bitrate_bps) : std::nullopt;
-    target.max_framerate = source.has_max_framerate
-                               ? std::optional<double>(source.max_framerate) : std::nullopt;
-    target.scale_resolution_down_by = source.has_scale_by
-                                           ? std::optional<double>(source.scale_by) : std::nullopt;
-    target.scale_resolution_down_to = source.has_scale_to
-        ? std::optional<webrtc::Resolution>(webrtc::Resolution{
-              source.scale_to_width, source.scale_to_height}) : std::nullopt;
-    target.scalability_mode = source.has_scalability_mode
-                                  ? std::optional<std::string>(std::string(source.scalability_mode))
-                                  : std::nullopt;
-  }
-  auto result = state.sender->SetParameters(updated);
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  state.parameters.reset();  // A successful update consumes the transaction.
-  return true;
-}
 std::unique_ptr<NativeVideoTrack> rtp_sender_track(
     const NativeRtpSender& sender) noexcept {
   auto track = VideoTrack(sender.state()->sender->track());

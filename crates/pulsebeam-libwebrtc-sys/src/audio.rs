@@ -7,64 +7,9 @@
 use std::{cell::Cell, fmt, rc::Rc};
 
 use crate::{
-    CodecParameter, ffi,
+    ffi,
     peer::{FactoryInner, PeerError, PeerErrorKind, PeerInner},
 };
-
-/// An audio RTP capability reported by the selected peer factory. Opus uses
-/// SDP channel count 2 even for mono; its `stereo` fmtp selects send channels.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AudioCodecCapability {
-    name: String,
-    parameters: Vec<CodecParameter>,
-    clock_rate: Option<u32>,
-    channels: Option<u8>,
-}
-
-impl AudioCodecCapability {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    pub fn parameters(&self) -> &[CodecParameter] {
-        &self.parameters
-    }
-    pub fn clock_rate(&self) -> Option<u32> {
-        self.clock_rate
-    }
-    pub fn channels(&self) -> Option<u8> {
-        self.channels
-    }
-    pub(crate) fn from_ffi(value: ffi::FfiAudioCodecCapability) -> Self {
-        Self {
-            name: value.format.name,
-            parameters: value
-                .format
-                .parameters
-                .into_iter()
-                .map(|item| CodecParameter {
-                    key: item.key,
-                    value: item.value,
-                })
-                .collect(),
-            clock_rate: u32::try_from(value.clock_rate).ok(),
-            channels: u8::try_from(value.channels).ok(),
-        }
-    }
-    pub(crate) fn ffi_format(&self) -> ffi::FfiCodecFormat {
-        ffi::FfiCodecFormat {
-            name: self.name.clone(),
-            scalability_modes: Vec::new(),
-            parameters: self
-                .parameters
-                .iter()
-                .map(|item| ffi::FfiCodecParameter {
-                    key: item.key.clone(),
-                    value: item.value.clone(),
-                })
-                .collect(),
-        }
-    }
-}
 
 /// A platform audio device reported by the native artifact. Device lists can
 /// change; re-enumerate before using an index, and handle selection failure.

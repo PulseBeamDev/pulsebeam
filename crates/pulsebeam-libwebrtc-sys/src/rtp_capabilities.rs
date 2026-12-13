@@ -152,76 +152,29 @@ impl std::hash::Hash for RtpTransceiverDirectionValue {
 }
 
 /// The SDK capability remains intact for installation.
-pub struct RtpCodecCapability {
-    native: cxx::UniquePtr<ffi::NativeRtpCodecCapability>,
-    fields: ffi::FfiRtpCodecCapabilityFields,
-}
-// SAFETY: owned primitive/string/vector/map metadata only. Shared access reads;
-// all writes are exclusively borrowed and destruction has no engine affinity.
+pub struct RtpCodecCapability(pub(crate) ffi::FfiRtpCodecCapabilityFields);
+
+// SAFETY: only owned SDK values without engine affinity, exposed read-only.
 unsafe impl Send for RtpCodecCapability {}
 unsafe impl Sync for RtpCodecCapability {}
-impl RtpCodecCapability {
-    pub(crate) fn from_native(native: cxx::UniquePtr<ffi::NativeRtpCodecCapability>) -> Self {
-        let fields =
-            ffi::rtp_codec_capability_fields(native.as_ref().expect("native codec capability"));
-        Self { native, fields }
-    }
-    pub(crate) fn native(&self) -> &ffi::NativeRtpCodecCapability {
-        self.native.as_ref().unwrap()
-    }
-}
-
-/// Entire owned SDK RtpCapabilities. Child snapshots are independent copies.
-pub struct RtpCapabilities {
-    native: cxx::UniquePtr<ffi::NativeRtpCapabilities>,
-}
-// SAFETY: owned primitive/string/vector/map metadata only. Shared access reads;
-// all writes are exclusively borrowed and destruction has no engine affinity.
-unsafe impl Send for RtpCapabilities {}
-unsafe impl Sync for RtpCapabilities {}
-impl Default for RtpCapabilities {
-    fn default() -> Self {
-        Self::from_native(ffi::rtp_capabilities_default())
-    }
-}
-impl Clone for RtpCapabilities {
-    fn clone(&self) -> Self {
-        Self::from_native(ffi::rtp_capabilities_clone(self.native()))
-    }
-    fn clone_from(&mut self, source: &Self) {
-        ffi::rtp_capabilities_assign(self.native.pin_mut(), source.native());
-    }
-}
-impl PartialEq for RtpCapabilities {
-    fn eq(&self, other: &Self) -> bool {
-        ffi::rtp_capabilities_equal(self.native(), other.native())
-    }
-}
-impl Eq for RtpCapabilities {}
-impl RtpCapabilities {
-    pub(crate) fn from_native(native: cxx::UniquePtr<ffi::NativeRtpCapabilities>) -> Self {
-        assert!(!native.is_null());
-        Self { native }
-    }
-    pub(crate) fn native(&self) -> &ffi::NativeRtpCapabilities {
-        self.native.as_ref().unwrap()
-    }
-}
 
 impl RtpCodecCapability {
+    pub(crate) fn as_ref(&self) -> ffi::FfiRtpCodecRef<'_> {
+        ffi::FfiRtpCodecRef {
+            codec: self.0.native.as_ref().expect("native codec capability"),
+        }
+    }
     pub fn name_bytes(&self) -> &[u8] {
-        &self.fields.name
+        &self.0.name
     }
     pub fn kind(&self) -> crate::MediaType {
-        crate::MediaType::from_native(self.fields.kind)
+        crate::MediaType::from_native(self.0.kind)
     }
     pub fn parameters(&self) -> &[ffi::FfiRtpCodecParameter] {
-        &self.fields.parameters
+        &self.0.parameters
     }
     pub fn preferred_payload_type(&self) -> Option<i32> {
-        self.fields
-            .has_payload_type
-            .then_some(self.fields.payload_type)
+        self.0.has_payload_type.then_some(self.0.payload_type)
     }
 }
 impl std::fmt::Debug for RtpCodecCapability {
@@ -229,35 +182,6 @@ impl std::fmt::Debug for RtpCodecCapability {
         f.debug_struct("RtpCodecCapability")
             .field("name", &self.name_bytes())
             .field("preferred_payload_type", &self.preferred_payload_type())
-            .finish()
-    }
-}
-
-impl RtpCapabilities {
-    pub fn codecs(&self) -> Vec<RtpCodecCapability> {
-        (0..ffi::rtp_capabilities_codecs_len(self.native()))
-            .map(|index| {
-                RtpCodecCapability::from_native(ffi::rtp_capabilities_codecs_get(
-                    self.native(),
-                    index,
-                ))
-            })
-            .collect()
-    }
-    pub(crate) fn set_codecs<'a>(
-        &mut self,
-        values: impl IntoIterator<Item = &'a RtpCodecCapability>,
-    ) {
-        ffi::rtp_capabilities_codecs_clear(self.native.pin_mut());
-        for value in values {
-            ffi::rtp_capabilities_codecs_add(self.native.pin_mut(), value.native());
-        }
-    }
-}
-impl std::fmt::Debug for RtpCapabilities {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RtpCapabilities")
-            .field("codecs", &self.codecs())
             .finish()
     }
 }

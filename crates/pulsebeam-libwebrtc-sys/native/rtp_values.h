@@ -3,7 +3,6 @@
 #include <memory>
 #include <optional>
 #include <utility>
-#include "api/priority.h"
 #include "api/rtp_parameters.h"
 #include <vector>
 #include "api/rtp_transceiver_interface.h"
@@ -56,17 +55,11 @@ void rtp_encoding_assign(NativeRtpEncoding& target, const NativeRtpEncoding& sou
 bool rtp_encoding_equal(const NativeRtpEncoding& lhs, const NativeRtpEncoding& rhs) noexcept;
 FfiRtpEncodingFields rtp_encoding_fields(const NativeRtpEncoding& value) noexcept;
 void rtp_encoding_set_ssrc(NativeRtpEncoding& value, bool present, std::uint32_t input) noexcept;
-void rtp_encoding_set_bitrate_priority(NativeRtpEncoding& value, double input) noexcept;
-void rtp_encoding_set_network_priority(NativeRtpEncoding& value, std::int32_t input) noexcept;
 void rtp_encoding_set_max_bitrate_bps(NativeRtpEncoding& value, bool present, int input) noexcept;
-void rtp_encoding_set_min_bitrate_bps(NativeRtpEncoding& value, bool present, int input) noexcept;
 void rtp_encoding_set_max_framerate(NativeRtpEncoding& value, bool present, double input) noexcept;
 void rtp_encoding_set_num_temporal_layers(NativeRtpEncoding& value, bool present, int input) noexcept;
 void rtp_encoding_set_scale_resolution_down_by(NativeRtpEncoding& value, bool present, double input) noexcept;
 void rtp_encoding_set_active(NativeRtpEncoding& value, bool input) noexcept;
-void rtp_encoding_set_request_key_frame(NativeRtpEncoding& value, bool input) noexcept;
-void rtp_encoding_set_adaptive_ptime(NativeRtpEncoding& value, bool input) noexcept;
-void rtp_encoding_set_csrcs(NativeRtpEncoding& value, bool present, rust::Slice<const std::uint32_t> csrcs) noexcept;
 void rtp_encoding_set_rid(NativeRtpEncoding& value, rust::Slice<const std::uint8_t> rid) noexcept;
 void rtp_encoding_set_scalability_mode(NativeRtpEncoding& value, bool present, rust::Slice<const std::uint8_t> mode) noexcept;
 std::unique_ptr<NativeRtpResolution> rtp_encoding_scale_to(const NativeRtpEncoding& value) noexcept;
@@ -99,32 +92,16 @@ class NativeRtpCodecCapability final {
  public:
   explicit NativeRtpCodecCapability(webrtc::RtpCodecCapability value) : value_(std::move(value)) {}
   const webrtc::RtpCodecCapability& value() const noexcept { return value_; }
-  webrtc::RtpCodecCapability& value() noexcept { return value_; }
  private:
   webrtc::RtpCodecCapability value_;
 };
-class NativeRtpCapabilities final {
- public:
-  explicit NativeRtpCapabilities(webrtc::RtpCapabilities value) : value_(std::move(value)) {}
-  const webrtc::RtpCapabilities& value() const noexcept { return value_; }
-  webrtc::RtpCapabilities& value() noexcept { return value_; }
- private:
-  webrtc::RtpCapabilities value_;
-};
-std::unique_ptr<NativeRtpCapabilities> rtp_capabilities_default() noexcept;
-std::unique_ptr<NativeRtpCapabilities> rtp_capabilities_clone(const NativeRtpCapabilities& value) noexcept;
-void rtp_capabilities_assign(NativeRtpCapabilities& target, const NativeRtpCapabilities& source) noexcept;
-bool rtp_capabilities_equal(const NativeRtpCapabilities& lhs, const NativeRtpCapabilities& rhs) noexcept;
 struct FfiRtpCodecCapabilityFields;
-FfiRtpCodecCapabilityFields rtp_codec_capability_fields(const NativeRtpCodecCapability& value) noexcept;
-std::unique_ptr<NativeRtpCapabilities> factory_rtp_capabilities_value(const NativePeerConnectionFactory& factory, std::int32_t kind, bool sender) noexcept;
+FfiRtpCodecCapabilityFields rtp_codec_capability_fields(webrtc::RtpCodecCapability codec) noexcept;
+rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
+    const NativePeerConnectionFactory& factory, std::int32_t kind, bool sender) noexcept;
 rust::Vec<std::uint8_t> rtp_direction_string(std::int32_t direction) noexcept;
 rust::Vec<std::uint8_t> rtp_scalability_modes_all() noexcept;
 rust::Vec<std::uint8_t> rtp_scalability_mode_string(bool present, std::uint8_t mode, bool& valid) noexcept;
-std::size_t rtp_capabilities_codecs_len(const NativeRtpCapabilities& value) noexcept;
-std::unique_ptr<NativeRtpCodecCapability> rtp_capabilities_codecs_get(const NativeRtpCapabilities& value, std::size_t index) noexcept;
-void rtp_capabilities_codecs_clear(NativeRtpCapabilities& value) noexcept;
-void rtp_capabilities_codecs_add(NativeRtpCapabilities& value, const NativeRtpCodecCapability& element) noexcept;
 class NativeRtpParameters final {
  public:
   explicit NativeRtpParameters(webrtc::RtpParameters value) : value_(std::move(value)) {}

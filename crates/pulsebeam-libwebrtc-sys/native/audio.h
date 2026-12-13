@@ -20,8 +20,6 @@ class NativeRtpReceiver;
 class NativeRtpSender;
 struct FfiReceivedAudioFrame;
 struct FfiEncodedAudioFrame;
-struct FfiAudioCodecCapability;
-struct FfiCodecFormat;
 struct FfiAudioSourceOptions;
 struct FfiAudioTrackStatus;
 struct FfiOptionalI32;
@@ -127,13 +125,6 @@ std::unique_ptr<NativeAudioSource> create_audio_source(
     const NativePeerConnectionFactory& factory, std::uint8_t& failure) noexcept;
 std::unique_ptr<NativeAudioSource> create_encoded_audio_source(
     const NativePeerConnectionFactory& factory, std::uint8_t channels) noexcept;
-rust::Vec<FfiAudioCodecCapability> peer_audio_codec_capabilities(
-    const NativePeerConnectionFactory& factory, bool sender) noexcept;
-bool rtp_transceiver_set_audio_codec_preferences(
-    const NativeRtpTransceiver& transceiver,
-    const NativePeerConnectionFactory& factory,
-    rust::Slice<const FfiCodecFormat> formats, std::uint8_t& error_type,
-    rust::String& error) noexcept;
 bool audio_source_capture_active(const NativeAudioSource& source) noexcept;
 bool close_audio_source(const NativeAudioSource& source) noexcept;
 bool audio_source_push_pcm(const NativeAudioSource& source,

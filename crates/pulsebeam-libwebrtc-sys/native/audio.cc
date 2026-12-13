@@ -693,27 +693,6 @@ std::unique_ptr<NativeAudioSource> create_encoded_audio_source(
   if (source) source->state()->encoded_channels = channels;
   return source;
 }
-rust::Vec<FfiAudioCodecCapability> peer_audio_codec_capabilities(
-    const NativePeerConnectionFactory& factory, bool sender) noexcept {
-  rust::Vec<FfiAudioCodecCapability> result;
-  if (!factory.factory() || !factory.signaling_thread()) return result;
-  const auto capabilities = factory.signaling_thread()->BlockingCall([&] {
-    return sender
-        ? factory.factory()->GetRtpSenderCapabilities(webrtc::MediaType::AUDIO)
-        : factory.factory()->GetRtpReceiverCapabilities(webrtc::MediaType::AUDIO);
-  });
-  for (const auto& codec : capabilities.codecs) {
-    FfiAudioCodecCapability item;
-    item.format.name = codec.name;
-    for (const auto& [key, value] : codec.parameters) {
-      item.format.parameters.push_back({key, value});
-    }
-    item.clock_rate = codec.clock_rate.value_or(-1);
-    item.channels = codec.num_channels.value_or(-1);
-    result.push_back(std::move(item));
-  }
-  return result;
-}
 bool audio_source_capture_active(const NativeAudioSource& source) noexcept {
   return PcmCaptureScope::Active(source.state().get()) || installed_audio_processor_reentry(source.state()->installed_processing);
 }

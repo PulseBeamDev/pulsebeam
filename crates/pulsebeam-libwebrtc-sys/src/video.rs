@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    AudioCodecCapability, CodecError, VideoCodecFormat, VideoFrame, VideoResolution, ffi,
+    CodecError, VideoFrame, ffi,
     peer::{FactoryInner, PeerError, PeerErrorKind, PeerInner, error_kind},
 };
 
@@ -49,76 +49,6 @@ impl RtpHeaderExtensionCapability {
     }
     pub fn preferred_encrypt(&self) -> bool {
         self.preferred_encrypt
-    }
-}
-
-/// An actual video RTP capability reported by the pinned peer engine.
-/// Resiliency codecs (such as RTX) may also appear in the list.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoCodecCapability {
-    format: VideoCodecFormat,
-    clock_rate: Option<u32>,
-    preferred_payload_type: Option<u8>,
-    rtcp_feedback: Vec<String>,
-    scalability_modes: Vec<String>,
-}
-
-impl VideoCodecCapability {
-    pub fn format(&self) -> &VideoCodecFormat {
-        &self.format
-    }
-    pub fn clock_rate(&self) -> Option<u32> {
-        self.clock_rate
-    }
-    pub fn preferred_payload_type(&self) -> Option<u8> {
-        self.preferred_payload_type
-    }
-    pub fn rtcp_feedback(&self) -> &[String] {
-        &self.rtcp_feedback
-    }
-    pub fn scalability_modes(&self) -> &[String] {
-        &self.scalability_modes
-    }
-
-    pub(crate) fn from_ffi(value: ffi::FfiVideoCodecCapability) -> Result<Self, crate::PeerError> {
-        let owned = crate::SdpVideoFormat::from_native(value.format);
-        let format = VideoCodecFormat::try_from(&owned).map_err(|error| crate::PeerError {
-            kind: crate::PeerErrorKind::UnrepresentableCodecCapability,
-            message: format!("legacy capability projection failed: {error}; use get_rtp_sender_capabilities/get_rtp_receiver_capabilities"),
-        })?;
-        let scalability_modes = format
-            .scalability_modes
-            .iter()
-            .map(|mode| mode.as_str().to_owned())
-            .collect();
-        Ok(Self {
-            format,
-            clock_rate: u32::try_from(value.clock_rate).ok(),
-            preferred_payload_type: u8::try_from(value.preferred_payload_type).ok(),
-            rtcp_feedback: value.rtcp_feedback,
-            scalability_modes,
-        })
-    }
-
-    fn ffi_format(&self) -> ffi::FfiCodecFormat {
-        ffi::FfiCodecFormat {
-            name: self.format.name.clone(),
-            scalability_modes: self
-                .format
-                .scalability_modes
-                .iter()
-                .map(|mode| mode.as_str().into())
-                .collect(),
-            parameters: self
-                .format
-                .parameters
-                .iter()
-                .map(|item| ffi::FfiCodecParameter {
-                    key: item.key.clone(),
-                    value: item.value.clone(),
-                })
-                .collect(),
-        }
     }
 }
 
@@ -1460,6 +1390,21 @@ impl VideoTrack {
         }
     }
 
+    fn validate_direct_encoding_count(&self, count: usize) -> Result<(), PeerError> {
+        let supported = if self.is_direct_simulcast() {
+            count == 3
+        } else {
+            count <= 1
+        };
+        if !supported {
+            return Err(PeerError {
+                kind: PeerErrorKind::UnsupportedParameter,
+                message: "encoded input does not match the sender's encoding layout".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_direct_encoded(&self) -> bool {
         self.inner.encoded_codec.get().is_some()
     }
@@ -1861,25 +1806,6 @@ impl std::error::Error for RtpSenderOperationError {
     }
 }
 
-/// A mutable subset of an RTP sender encoding. RID is fixed by negotiation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RtpSenderEncoding {
-    pub rid: String,
-    pub active: bool,
-    pub max_bitrate_bps: Option<u32>,
-    pub max_framerate: Option<f64>,
-    pub scale_resolution_down_by: Option<f64>,
-    pub scale_resolution_down_to: Option<VideoResolution>,
-    pub scalability_mode: Option<String>,
-}
-
-/// An owned snapshot. Pass it back to the same sender; stale transactions fail.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RtpSenderParameters {
-    transaction_id: String,
-    pub encodings: Vec<RtpSenderEncoding>,
-}
-
 /// Exact pinned native media-type alternatives, including non-RTP categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
@@ -2003,24 +1929,16 @@ impl RtpSender {
     }
 
     fn validate_video_replacement(&self, track: &VideoTrack) -> Result<(), PeerError> {
-        let encodings = self.parameters()?.encodings.len();
-        if track.is_direct_encoded()
-            && if track.is_direct_simulcast() {
-                encodings != 3
-            } else {
-                encodings > 1
-            }
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedParameter,
-                message: "encoded input does not match the sender's encoding layout".into(),
-            });
-        }
         if !track.is_local_to(&self.peer._factory) || track.state() != VideoTrackState::Live {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
                 message: "sender replacement requires a live track from the same factory".into(),
             });
+        }
+        if track.is_direct_encoded() {
+            track.validate_direct_encoding_count(ffi::rtp_parameters_encodings_len(
+                self.get_parameters().native(),
+            ))?;
         }
         Ok(())
     }
@@ -2136,158 +2054,57 @@ impl RtpSender {
         crate::RtpParameters::from_native(ffi::rtp_sender_parameters_value(self.native()))
     }
 
-    /// Legacy partial overlay snapshot. This is not the full SDK value API.
-    pub fn parameters(&self) -> Result<RtpSenderParameters, PeerError> {
-        let mut snapshot = ffi::FfiSenderParameters {
-            transaction_id: String::new(),
-            encodings: Vec::new(),
-        };
-        if !ffi::rtp_sender_get_parameters(self.native(), &mut snapshot) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: "RTP sender parameters are unavailable".into(),
-            });
-        }
-        Ok(RtpSenderParameters {
-            transaction_id: snapshot.transaction_id,
-            encodings: snapshot
-                .encodings
-                .into_iter()
-                .map(|encoding| RtpSenderEncoding {
-                    rid: encoding.rid,
-                    active: encoding.active,
-                    max_bitrate_bps: encoding
-                        .max_bitrate_bps
-                        .try_into()
-                        .ok()
-                        .filter(|_| encoding.has_max_bitrate),
-                    max_framerate: encoding.has_max_framerate.then_some(encoding.max_framerate),
-                    scale_resolution_down_by: encoding.has_scale_by.then_some(encoding.scale_by),
-                    scale_resolution_down_to: encoding.has_scale_to.then_some(VideoResolution {
-                        width: encoding.scale_to_width as u32,
-                        height: encoding.scale_to_height as u32,
-                    }),
-                    scalability_mode: encoding
-                        .has_scalability_mode
-                        .then_some(encoding.scalability_mode),
-                })
-                .collect(),
-        })
-    }
-
-    /// Updates supported fields using the latest parameters snapshot. Unexposed
-    /// fields are preserved, and native validation rejects unsupported modes.
-    pub fn set_parameters(&self, parameters: RtpSenderParameters) -> Result<(), PeerError> {
-        if self.track().is_some_and(|track| track.is_direct_encoded())
-            && (if self
-                .track()
-                .is_some_and(|track| track.is_direct_simulcast())
-            {
-                parameters.encodings.len() != 3
-            } else {
-                parameters.encodings.len() > 1
-            } || parameters.encodings.iter().any(|encoding| {
-                (encoding.scalability_mode.is_some()
-                    && !(self.track().is_some_and(|track| track.is_direct_l1t3())
-                        && encoding.scalability_mode.as_deref() == Some("L1T3")))
-                    || (!self
-                        .track()
-                        .is_some_and(|track| track.is_direct_simulcast())
-                        && (encoding.scale_resolution_down_to.is_some()
-                            || encoding
-                                .scale_resolution_down_by
-                                .is_some_and(|scale| scale != 1.0)))
-            }))
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedParameter,
-                message: "direct encoded input does not support scaling, simulcast, or this scalability mode".into(),
-            });
-        }
-        if self.track().is_some_and(|track| track.is_direct_l1t3())
-            && parameters
-                .encodings
-                .iter()
-                .any(|encoding| encoding.scalability_mode.as_deref() == Some("L1T3"))
-            && !self.has_negotiated_dependency_descriptor()
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedParameter,
-                message: "direct H264 L1T3 requires a negotiated native dependency descriptor"
-                    .into(),
-            });
-        }
-        let invalid = |message: &str| PeerError {
-            kind: PeerErrorKind::InvalidParameter,
+    fn admit_parameter_value(&self, parameters: &crate::RtpParameters) -> Result<(), PeerError> {
+        let fail = |kind, message: &str| PeerError {
+            kind,
             message: message.into(),
         };
-        let mut encodings = Vec::with_capacity(parameters.encodings.len());
-        for encoding in parameters.encodings {
-            let max_bitrate = encoding
-                .max_bitrate_bps
-                .map(i32::try_from)
-                .transpose()
-                .map_err(|_| invalid("maximum bitrate exceeds i32 range"))?;
-            if max_bitrate == Some(0) {
-                return Err(invalid("maximum bitrate must be positive"));
-            }
-            if encoding
-                .max_framerate
-                .is_some_and(|v| !v.is_finite() || v < 0.0 || v >= (i32::MAX as f64) + 1.0)
-            {
-                // SDK video encoder configuration converts this double to int.
-                // Truncation is representable below the exclusive MAX + 1 bound.
-                return Err(invalid(
-                    "maximum framerate is outside safe SDK integer conversion",
-                ));
-            }
-            if encoding
-                .scale_resolution_down_by
-                .is_some_and(|v| !v.is_finite() || v < 1.0)
-            {
-                return Err(invalid("resolution scale must be finite and at least one"));
-            }
-            if encoding.scale_resolution_down_to.is_some_and(|r| {
-                r.width == 0
-                    || r.height == 0
-                    || r.width > i32::MAX as u32
-                    || r.height > i32::MAX as u32
-                    || u64::from(r.width) * u64::from(r.height) > i32::MAX as u64
-            }) {
-                // Downstream layer selection calls SDK Resolution::PixelCount,
-                // whose signed-int product must remain representable.
-                return Err(invalid(
-                    "target resolution is outside safe SDK PixelCount consumption",
-                ));
-            }
-            if encoding.scalability_mode.as_deref() == Some("") {
-                return Err(invalid("scalability mode must not be empty"));
-            }
-            let target = encoding.scale_resolution_down_to;
-            encodings.push(ffi::FfiSenderEncoding {
-                rid: encoding.rid,
-                active: encoding.active,
-                has_max_bitrate: max_bitrate.is_some(),
-                max_bitrate_bps: max_bitrate.unwrap_or_default(),
-                has_max_framerate: encoding.max_framerate.is_some(),
-                max_framerate: encoding.max_framerate.unwrap_or_default(),
-                has_scale_by: encoding.scale_resolution_down_by.is_some(),
-                scale_by: encoding.scale_resolution_down_by.unwrap_or_default(),
-                has_scale_to: target.is_some(),
-                scale_to_width: target.map(|r| r.width as i32).unwrap_or_default(),
-                scale_to_height: target.map(|r| r.height as i32).unwrap_or_default(),
-                has_scalability_mode: encoding.scalability_mode.is_some(),
-                scalability_mode: encoding.scalability_mode.unwrap_or_default(),
-            });
+        if self.peer.closed.get() {
+            return Err(fail(PeerErrorKind::Closed, "peer is closed"));
         }
+        if let Some(track) = self.track().filter(|track| track.is_direct_encoded()) {
+            let encodings = parameters.encodings();
+            let simulcast = track.is_direct_simulcast();
+            let temporal = track.is_direct_l1t3();
+            track.validate_direct_encoding_count(encodings.len())?;
+            for encoding in encodings {
+                let mode = encoding.scalability_mode_bytes();
+                if mode
+                    .as_deref()
+                    .is_some_and(|mode| !(temporal && mode == b"L1T3"))
+                    || (!simulcast
+                        && (encoding.scale_resolution_down_to().is_some()
+                            || encoding
+                                .scale_resolution_down_by()
+                                .is_some_and(|scale| scale != 1.0)))
+                    || encoding
+                        .num_temporal_layers()
+                        .is_some_and(|layers| layers != if temporal { 3 } else { 1 })
+                {
+                    return Err(fail(
+                        PeerErrorKind::UnsupportedParameter,
+                        "parameters are unsupported by the direct encoded source profile",
+                    ));
+                }
+                if mode.as_deref() == Some(b"L1T3") && !self.has_negotiated_dependency_descriptor()
+                {
+                    return Err(fail(
+                        PeerErrorKind::UnsupportedParameter,
+                        "direct L1T3 requires negotiated native dependency descriptors",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_parameters(&self, parameters: &crate::RtpParameters) -> Result<(), PeerError> {
+        self.admit_parameter_value(parameters)?;
         let mut error_type = 0;
         let mut message = String::new();
         ffi::rtp_sender_set_parameters(
             self.native(),
-            &ffi::FfiSenderParameters {
-                transaction_id: parameters.transaction_id,
-                encodings,
-            },
+            parameters.native(),
             &mut error_type,
             &mut message,
         )
@@ -2297,7 +2114,6 @@ impl RtpSender {
             message,
         })
     }
-
     /// Select caller transformation inside the host's stable SDK adapter.
     /// None retires caller requests, not the SDK adapter or required metadata.
     /// The pinned SDK cannot reliably detach/reinitialize native delegates.
@@ -2891,11 +2707,13 @@ impl RtpTransceiver {
     ) -> Result<(), crate::RtpCapabilityInstallError> {
         self.check_capability_peer_open()
             .map_err(crate::RtpCapabilityInstallError::Binding)?;
-        let mut values = crate::RtpCapabilities::default();
-        values.set_codecs(codecs);
+        let values: Vec<_> = codecs
+            .into_iter()
+            .map(crate::RtpCodecCapability::as_ref)
+            .collect();
         Self::capability_install_result(ffi::rtp_transceiver_set_codec_preferences_value(
             self.native(),
-            values.native(),
+            &values,
         ))
     }
 
@@ -3028,69 +2846,6 @@ impl RtpTransceiver {
         let mut cname = Vec::new();
         ffi::peer_rtp_transceiver_applied_local_cname(self.peer.native(), self.native(), &mut cname)
             .then_some(cname)
-    }
-
-    /// Order supported video codecs for this transceiver's next negotiation.
-    /// An empty list restores upstream defaults. Pass capabilities returned by
-    /// the peer, rather than inventing payload profiles or fmtp parameters.
-    pub fn set_codec_preferences(&self, codecs: &[VideoCodecCapability]) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        let formats: Vec<_> = codecs
-            .iter()
-            .map(VideoCodecCapability::ffi_format)
-            .collect();
-        let mut error_type = 0;
-        let mut message = String::new();
-        ffi::rtp_transceiver_set_video_codec_preferences(
-            self.native(),
-            self.peer.factory_native(),
-            &formats,
-            &mut error_type,
-            &mut message,
-        )
-        .then_some(())
-        .ok_or_else(|| PeerError {
-            kind: error_kind(error_type),
-            message,
-        })
-    }
-
-    /// Order supported audio codecs for this transceiver's next negotiation.
-    /// Stereo Opus also requires the receiver to answer with `stereo=1` on
-    /// the matching audio m-line; preferences alone do not request stereo.
-    pub fn set_audio_codec_preferences(
-        &self,
-        codecs: &[AudioCodecCapability],
-    ) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        let formats: Vec<_> = codecs
-            .iter()
-            .map(AudioCodecCapability::ffi_format)
-            .collect();
-        let mut error_type = 0;
-        let mut message = String::new();
-        ffi::rtp_transceiver_set_audio_codec_preferences(
-            self.native(),
-            self.peer.factory_native(),
-            &formats,
-            &mut error_type,
-            &mut message,
-        )
-        .then_some(())
-        .ok_or_else(|| PeerError {
-            kind: error_kind(error_type),
-            message,
-        })
     }
 
     /// Start standard transceiver stopping; negotiate again to complete it.

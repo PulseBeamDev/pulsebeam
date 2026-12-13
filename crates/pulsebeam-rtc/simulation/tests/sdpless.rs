@@ -925,12 +925,39 @@ fn isolated_frame_repair(
     *repair
 }
 
+fn runtime_encoding(
+    encodings: &[pulsebeam_webrtc_sys::RtpEncodingParameters],
+    rid: Option<&str>,
+) -> client::RuntimeEncoding {
+    let runtime = encodings
+        .iter()
+        .find(|encoding| {
+            let actual = encoding.rid_bytes();
+            (!actual.is_empty()).then_some(actual.as_slice()) == rid.map(str::as_bytes)
+        })
+        .expect("native encoding for negotiated RID");
+    client::RuntimeEncoding {
+        active: Some(runtime.active()),
+        max_bitrate: runtime
+            .max_bitrate_bps()
+            .map(|bps| u64::try_from(bps).unwrap()),
+        max_framerate: runtime.max_framerate(),
+        scalability_mode: runtime
+            .scalability_mode_bytes()
+            .map(|mode| String::from_utf8(mode).unwrap()),
+    }
+}
+
 fn observed_encodings(
     pump: &mut Pump<'_>,
     sender: SessionSenderId,
     binding: &client::Binding,
 ) -> Vec<client::Encoding> {
-    let parameters = pump.session.sender_parameters(sender).unwrap();
+    let encodings = pump
+        .session
+        .get_sender_parameters(sender)
+        .unwrap()
+        .encodings();
     let request = pump.session.request_sender_stats(sender).unwrap();
     for _ in 0..2_000 {
         pump.drive(1);
@@ -957,14 +984,6 @@ fn observed_encodings(
                                         == encoding.rid.as_deref().map(str::as_bytes)
                             })
                             .expect("actual native MID/RID outbound stats, not inferred SSRCs");
-                        let runtime = parameters
-                            .encodings
-                            .iter()
-                            .find(|value| {
-                                (!value.rid.is_empty()).then_some(value.rid.as_str())
-                                    == encoding.rid.as_deref()
-                            })
-                            .unwrap();
                         let mut observed = encoding.clone();
                         observed.primary = stats.ssrc.map(|ssrc| u32::try_from(ssrc).unwrap());
                         observed.repair = if binding.codec.repair.is_some() {
@@ -972,12 +991,7 @@ fn observed_encodings(
                         } else {
                             None
                         };
-                        observed.runtime = client::RuntimeEncoding {
-                            active: Some(runtime.active),
-                            max_bitrate: runtime.max_bitrate_bps.map(u64::from),
-                            max_framerate: runtime.max_framerate,
-                            scalability_mode: runtime.scalability_mode.clone(),
-                        };
+                        observed.runtime = runtime_encoding(&encodings, encoding.rid.as_deref());
                         assert!(observed.primary.is_some());
                         assert_eq!(
                             observed.repair.is_some(),
@@ -1266,11 +1280,13 @@ fn encoding_cycles(
     assert_reference_audio_passage(pump, start, audio_sink, &reference.inbound[0]);
 
     for active in [false, true] {
-        let mut parameters = pump.session.sender_parameters(sender).unwrap();
-        parameters.encodings[0].active = active;
-        parameters.encodings[0].max_bitrate_bps = Some(400_000);
+        let mut parameters = pump.session.get_sender_parameters(sender).unwrap();
+        let mut encodings = parameters.encodings();
+        encodings[0].set_active(active);
+        encodings[0].set_max_bitrate_bps(Some(400_000));
+        parameters.set_encodings(&encodings);
         pump.session
-            .set_sender_parameters(sender, parameters)
+            .set_sender_parameters(sender, &parameters)
             .unwrap();
         let current = context
             .bindings()
@@ -1280,16 +1296,16 @@ fn encoding_cycles(
             .find(|binding| binding.mid == rid_mid)
             .unwrap()
             .clone();
-        let parameters = pump.session.sender_parameters(sender).unwrap();
+        let encodings = pump
+            .session
+            .get_sender_parameters(sender)
+            .unwrap()
+            .encodings();
         let mut observed = current.encodings.clone();
         for encoding in &mut observed {
-            let runtime = parameters
-                .encodings
-                .iter()
-                .find(|runtime| Some(runtime.rid.as_str()) == encoding.rid.as_deref())
-                .unwrap();
-            encoding.runtime.active = Some(runtime.active);
-            encoding.runtime.max_bitrate = runtime.max_bitrate_bps.map(u64::from);
+            let runtime = runtime_encoding(&encodings, encoding.rid.as_deref());
+            encoding.runtime.active = runtime.active;
+            encoding.runtime.max_bitrate = runtime.max_bitrate;
         }
         context
             .observe_sender(
@@ -1347,7 +1363,6 @@ fn video_codecs(session: &Native, name: &str) -> Vec<pulsebeam_webrtc_sys::RtpCo
     session
         .get_rtp_sender_capabilities(MediaType::Video)
         .unwrap()
-        .codecs()
         .into_iter()
         .filter(|codec| {
             let actual = codec.name_bytes();

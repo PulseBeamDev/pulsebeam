@@ -251,7 +251,6 @@ pub(in crate::tests) fn camera(
 ) -> anyhow::Result<(SessionPeerId, SessionSourceId, SessionTransceiverId)> {
     let capability = session
         .get_rtp_sender_capabilities(MediaType::Video)?
-        .codecs()
         .into_iter()
         .find(|codec| {
             let parameters = codec.parameters();

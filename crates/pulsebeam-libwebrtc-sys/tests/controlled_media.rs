@@ -747,20 +747,19 @@ fn run_media_with_logs(
             let audio_transceiver = peers[who]
                 .add_audio_transceiver(&audio_track, RtpTransceiverDirection::SendReceive)
                 .unwrap();
-            let mono = peers[who]
-                .audio_sender_capabilities()
-                .unwrap()
+            let mono = factories[who]
+                .get_rtp_sender_capabilities(pulsebeam_webrtc_sys::MediaType::Audio)
                 .into_iter()
                 .find(|codec| {
-                    codec.name().eq_ignore_ascii_case("opus")
+                    codec.name_bytes().eq_ignore_ascii_case(b"opus")
                         && codec
                             .parameters()
                             .iter()
-                            .any(|parameter| parameter.key == "stereo" && parameter.value == "0")
+                            .any(|parameter| parameter.key == b"stereo" && parameter.value == b"0")
                 })
                 .expect("mono Opus capability");
             audio_transceiver
-                .set_audio_codec_preferences(&[mono])
+                .set_rtp_codec_preferences(&[mono])
                 .unwrap();
             transceivers.push(audio_transceiver);
             tracks.push(track);
@@ -1780,17 +1779,21 @@ fn run_h264_profile_with_wire(
                 .unwrap();
         }
         if temporal {
-            let mut parameters = sender.parameters().unwrap();
-            parameters.encodings[0].scalability_mode = Some("L1T3".into());
-            sender.set_parameters(parameters).unwrap();
+            let mut parameters = sender.get_parameters();
+            let mut encodings = parameters.encodings();
+            encodings[0].set_scalability_mode(Some(b"L1T3"));
+            parameters.set_encodings(&encodings);
+            sender.set_parameters(&parameters).unwrap();
         }
         if simulcast_mode == 3 {
-            let mut parameters = sender.parameters().unwrap();
-            assert_eq!(parameters.encodings.len(), 3);
-            for (index, encoding) in parameters.encodings.iter_mut().enumerate() {
-                encoding.active = index == 1;
+            let mut parameters = sender.get_parameters();
+            let mut encodings = parameters.encodings();
+            assert_eq!(encodings.len(), 3);
+            for (index, encoding) in encodings.iter_mut().enumerate() {
+                encoding.set_active(index == 1);
             }
-            sender.set_parameters(parameters).unwrap();
+            parameters.set_encodings(&encodings);
+            sender.set_parameters(&parameters).unwrap();
         }
         assert_eq!(observations.encoded_video.len(), 1);
         let mut unit = EncodedVideoAccessUnit {

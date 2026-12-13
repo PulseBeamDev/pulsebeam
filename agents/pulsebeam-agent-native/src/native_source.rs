@@ -378,13 +378,7 @@ impl NativeSource {
             encoding.set_max_framerate(limits.max_framerate);
         }
         parameters.set_encodings(&encodings);
-        let result = session.set_sender_parameters_value(self.sender, &parameters)?;
-        if !result.is_ok() {
-            return Err(rtc::PeerError {
-                kind: rtc::PeerErrorKind::Operation,
-                message: format!("native sender parameter error: {result}"),
-            });
-        }
+        session.set_sender_parameters(self.sender, &parameters)?;
         self.encoding_state(session)
     }
 }

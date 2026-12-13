@@ -395,7 +395,7 @@ pub use frame_transformer::{
 };
 mod rtp_capabilities;
 pub use rtp_capabilities::{
-    RtpCapabilities, RtpCapabilityInstallError, RtpCodecCapability, RtpTransceiverDirectionValue,
+    RtpCapabilityInstallError, RtpCodecCapability, RtpTransceiverDirectionValue,
     RtpTransceiverOperationError, ScalabilityMode,
 };
 mod rtp_transceiver_init;
@@ -403,7 +403,7 @@ pub use rtp_transceiver_init::RtpTransceiverInit;
 mod rtp_parameters;
 pub use rtp_parameters::{RtcpParameters, RtpParameters};
 mod rtp_values;
-pub use rtp_values::{Priority, Resolution, RtpEncodingParameters};
+pub use rtp_values::{Resolution, RtpEncodingParameters};
 mod rtc_error;
 pub use rtc_error::{RtcError, RtcErrorDetailType, RtcErrorType};
 mod encoded_video;
@@ -443,10 +443,8 @@ pub(crate) use clock::{
 mod peer;
 mod peer_dependencies;
 pub use peer_dependencies::PeerConnectionDependencies;
-mod production;
-mod sender_parameters;
-pub use sender_parameters::SenderParametersOperation;
 mod encoded_image;
+mod production;
 mod raw_video_frame;
 mod readiness;
 mod source_encoded_video;
@@ -560,10 +558,9 @@ pub(crate) use readiness::{RustReadiness, notify_readiness};
 #[cfg(feature = "native")]
 pub use audio::AudioDevice;
 pub use audio::{
-    AudioCodecCapability, AudioFrameError, AudioPcmFrame, AudioSampleFormat, AudioSink,
-    AudioSource, AudioTrack, AudioTrackSink, DecodedAudioFrame, EncodedAudioFrame,
-    EncodedAudioSink, EncodedAudioSource, OpusAudioLevel, OpusInputError, OpusInputFrame,
-    ReceivedAudioFrame,
+    AudioFrameError, AudioPcmFrame, AudioSampleFormat, AudioSink, AudioSource, AudioTrack,
+    AudioTrackSink, DecodedAudioFrame, EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource,
+    OpusAudioLevel, OpusInputError, OpusInputFrame, ReceivedAudioFrame,
 };
 pub use audio_processing::{
     AudioProcessingConfig, AudioProcessingOptions, GainControl, NoiseSuppression, ProcessingChoice,
@@ -618,11 +615,11 @@ pub use production::{
     SessionEncodedImageCallbackId, SessionEncodedImageId, SessionEncodedVideoBufferId,
     SessionEvent, SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId,
     SessionRawVideoFrameId, SessionReceiverId, SessionRuntime, SessionSctpAssociation,
-    SessionSenderId, SessionSenderParametersOperationId, SessionSourceId, SessionTrackId,
-    SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoDecoderId,
-    SessionVideoEncoderId, SessionVideoEncoderSelectorId, SessionVideoObserverId,
-    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
-    SessionWritableEncodedBufferId, SessionWritableI420BufferId, ThreadedRuntime,
+    SessionSenderId, SessionSourceId, SessionTrackId, SessionTransceiverId,
+    SessionVideoBufferPreparationId, SessionVideoDecoderId, SessionVideoEncoderId,
+    SessionVideoEncoderSelectorId, SessionVideoObserverId, SessionVideoSinkId,
+    SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, SessionWritableEncodedBufferId,
+    SessionWritableI420BufferId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{
@@ -633,11 +630,11 @@ pub use video::{
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, EncodedVideoSink, MediaType,
     ReceivedVideoFrame, RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpReceiver,
-    RtpReceiverOperationError, RtpSender, RtpSenderEncoding, RtpSenderOperationError,
-    RtpSenderParameters, RtpTransceiver, RtpTransceiverDirection, VideoCodecCapability,
-    VideoContentHint, VideoObserver, VideoObserverEvent, VideoSink, VideoSinkEvent, VideoSource,
-    VideoSourceConstraints, VideoSourceSink, VideoSourceState, VideoSourceStats, VideoSourceStatus,
-    VideoSourceView, VideoTrack, VideoTrackState, VideoTrackStatus,
+    RtpReceiverOperationError, RtpSender, RtpSenderOperationError, RtpTransceiver,
+    RtpTransceiverDirection, VideoContentHint, VideoObserver, VideoObserverEvent, VideoSink,
+    VideoSinkEvent, VideoSource, VideoSourceConstraints, VideoSourceSink, VideoSourceState,
+    VideoSourceStats, VideoSourceStatus, VideoSourceView, VideoTrack, VideoTrackState,
+    VideoTrackStatus,
 };
 
 mod bridge;

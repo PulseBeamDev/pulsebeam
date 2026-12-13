@@ -52,39 +52,22 @@ bool rtp_encoding_equal(const NativeRtpEncoding& lhs, const NativeRtpEncoding& r
 FfiRtpEncodingFields rtp_encoding_fields(const NativeRtpEncoding& value) noexcept {
   FfiRtpEncodingFields out; const auto& sdk = value.value();
   out.has_ssrc = sdk.ssrc.has_value(); out.ssrc = sdk.ssrc.value_or(0);
-  out.bitrate_priority = sdk.bitrate_priority;
-  out.network_priority = static_cast<std::int32_t>(sdk.network_priority);
   out.has_max_bitrate_bps = sdk.max_bitrate_bps.has_value(); out.max_bitrate_bps = sdk.max_bitrate_bps.value_or(0);
-  out.has_min_bitrate_bps = sdk.min_bitrate_bps.has_value(); out.min_bitrate_bps = sdk.min_bitrate_bps.value_or(0);
   out.has_max_framerate = sdk.max_framerate.has_value(); out.max_framerate = sdk.max_framerate.value_or(0);
   out.has_num_temporal_layers = sdk.num_temporal_layers.has_value(); out.num_temporal_layers = sdk.num_temporal_layers.value_or(0);
   out.has_scale_resolution_down_by = sdk.scale_resolution_down_by.has_value(); out.scale_resolution_down_by = sdk.scale_resolution_down_by.value_or(0);
   out.active = sdk.active;
-  out.request_key_frame = sdk.request_key_frame;
-  out.adaptive_ptime = sdk.adaptive_ptime;
-  out.has_csrcs = sdk.csrcs.has_value();
-  if (sdk.csrcs) { out.csrcs.reserve(sdk.csrcs->size()); for (auto csrc : *sdk.csrcs) out.csrcs.push_back(csrc); }
   out.has_scalability_mode = sdk.scalability_mode.has_value();
   if (sdk.scalability_mode) out.scalability_mode = RtpBytes(*sdk.scalability_mode);
   out.rid = RtpBytes(sdk.rid);
   return out;
 }
 void rtp_encoding_set_ssrc(NativeRtpEncoding& value, bool present, std::uint32_t input) noexcept { value.value().ssrc = present ? std::optional<std::uint32_t>(input) : std::nullopt; }
-void rtp_encoding_set_bitrate_priority(NativeRtpEncoding& value, double input) noexcept { value.value().bitrate_priority = input; }
-void rtp_encoding_set_network_priority(NativeRtpEncoding& value, std::int32_t input) noexcept { value.value().network_priority = static_cast<webrtc::Priority>(input); }
 void rtp_encoding_set_max_bitrate_bps(NativeRtpEncoding& value, bool present, int input) noexcept { value.value().max_bitrate_bps = present ? std::optional<int>(input) : std::nullopt; }
-void rtp_encoding_set_min_bitrate_bps(NativeRtpEncoding& value, bool present, int input) noexcept { value.value().min_bitrate_bps = present ? std::optional<int>(input) : std::nullopt; }
 void rtp_encoding_set_max_framerate(NativeRtpEncoding& value, bool present, double input) noexcept { value.value().max_framerate = present ? std::optional<double>(input) : std::nullopt; }
 void rtp_encoding_set_num_temporal_layers(NativeRtpEncoding& value, bool present, int input) noexcept { value.value().num_temporal_layers = present ? std::optional<int>(input) : std::nullopt; }
 void rtp_encoding_set_scale_resolution_down_by(NativeRtpEncoding& value, bool present, double input) noexcept { value.value().scale_resolution_down_by = present ? std::optional<double>(input) : std::nullopt; }
 void rtp_encoding_set_active(NativeRtpEncoding& value, bool input) noexcept { value.value().active = input; }
-void rtp_encoding_set_request_key_frame(NativeRtpEncoding& value, bool input) noexcept { value.value().request_key_frame = input; }
-void rtp_encoding_set_adaptive_ptime(NativeRtpEncoding& value, bool input) noexcept { value.value().adaptive_ptime = input; }
-
-void rtp_encoding_set_csrcs(NativeRtpEncoding& value, bool present, rust::Slice<const std::uint32_t> csrcs) noexcept {
-  if (!present) { value.value().csrcs.reset(); return; }
-  value.value().csrcs = std::vector<std::uint32_t>(csrcs.begin(), csrcs.end());
-}
 void rtp_encoding_set_rid(NativeRtpEncoding& value, rust::Slice<const std::uint8_t> rid) noexcept { const auto view = RtpView(rid); value.value().rid.assign(view.data(), view.size()); }
 void rtp_encoding_set_scalability_mode(NativeRtpEncoding& value, bool present, rust::Slice<const std::uint8_t> mode) noexcept {
   if (!present) { value.value().scalability_mode.reset(); return; }
@@ -106,12 +89,7 @@ std::unique_ptr<NativeRtpEncoding> rtp_transceiver_init_encoding_get(const Nativ
 void rtp_transceiver_init_encodings_clear(NativeRtpTransceiverInit& value) noexcept { value.value().send_encodings.clear(); }
 void rtp_transceiver_init_encoding_add(NativeRtpTransceiverInit& value, const NativeRtpEncoding& encoding) noexcept { value.value().send_encodings.push_back(encoding.value()); }
 
-std::unique_ptr<NativeRtpCapabilities> rtp_capabilities_default() noexcept { return std::make_unique<NativeRtpCapabilities>(webrtc::RtpCapabilities()); }
-std::unique_ptr<NativeRtpCapabilities> rtp_capabilities_clone(const NativeRtpCapabilities& value) noexcept { return std::make_unique<NativeRtpCapabilities>(value.value()); }
-void rtp_capabilities_assign(NativeRtpCapabilities& target, const NativeRtpCapabilities& source) noexcept { target.value() = source.value(); }
-bool rtp_capabilities_equal(const NativeRtpCapabilities& lhs, const NativeRtpCapabilities& rhs) noexcept { return lhs.value() == rhs.value(); }
-FfiRtpCodecCapabilityFields rtp_codec_capability_fields(const NativeRtpCodecCapability& value) noexcept {
-  const auto& codec = value.value();
+FfiRtpCodecCapabilityFields rtp_codec_capability_fields(webrtc::RtpCodecCapability codec) noexcept {
   FfiRtpCodecCapabilityFields fields;
   fields.name = RtpBytes(codec.name);
   fields.kind = static_cast<std::int32_t>(codec.kind);
@@ -121,6 +99,7 @@ FfiRtpCodecCapabilityFields rtp_codec_capability_fields(const NativeRtpCodecCapa
   for (const auto& [key, item] : codec.parameters) {
     fields.parameters.push_back(FfiRtpCodecParameter{RtpBytes(key), RtpBytes(item)});
   }
+  fields.native = std::make_unique<NativeRtpCodecCapability>(std::move(codec));
   return fields;
 }
 rust::Vec<std::uint8_t> rtp_direction_string(std::int32_t direction) noexcept { return RtpBytes(absl::StrFormat("%v", static_cast<webrtc::RtpTransceiverDirection>(direction))); }
@@ -130,10 +109,6 @@ rust::Vec<std::uint8_t> rtp_scalability_mode_string(bool present, std::uint8_t m
   if (!valid) return {};
   return RtpBytes(webrtc::ScalabilityModeToString(present ? std::optional<webrtc::ScalabilityMode>(static_cast<webrtc::ScalabilityMode>(mode)) : std::nullopt));
 }
-std::size_t rtp_capabilities_codecs_len(const NativeRtpCapabilities& value) noexcept { return value.value().codecs.size(); }
-std::unique_ptr<NativeRtpCodecCapability> rtp_capabilities_codecs_get(const NativeRtpCapabilities& value, std::size_t index) noexcept { if (index >= value.value().codecs.size()) return nullptr; return std::make_unique<NativeRtpCodecCapability>(value.value().codecs[index]); }
-void rtp_capabilities_codecs_clear(NativeRtpCapabilities& value) noexcept { value.value().codecs.clear(); }
-void rtp_capabilities_codecs_add(NativeRtpCapabilities& value, const NativeRtpCodecCapability& element) noexcept { value.value().codecs.push_back(element.value()); }
 
 FfiRtcpParametersFields rtp_parameters_rtcp(const NativeRtpParameters& value) noexcept {
   const auto& rtcp = value.value().rtcp;

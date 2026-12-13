@@ -73,37 +73,7 @@ impl std::fmt::Debug for Resolution {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Priority {
-    VeryLow,
-    Low,
-    Medium,
-    High,
-    Other(i32),
-}
-impl Priority {
-    pub(crate) fn from_native(value: i32) -> Self {
-        match value {
-            0 => Self::VeryLow,
-            1 => Self::Low,
-            2 => Self::Medium,
-            3 => Self::High,
-            value => Self::Other(value),
-        }
-    }
-    pub(crate) fn to_native(self) -> i32 {
-        match self {
-            Self::VeryLow => 0,
-            Self::Low => 1,
-            Self::Medium => 2,
-            Self::High => 3,
-            Self::Other(value) => value,
-        }
-    }
-}
-
-/// Complete owned SDK encoding value. Storage imposes no installation policy.
-/// Native equality deliberately omits scalability_mode and request_key_frame.
+/// An SDK encoding preserved intact across sender updates.
 pub struct RtpEncodingParameters {
     native: cxx::UniquePtr<ffi::NativeRtpEncoding>,
 }
@@ -149,35 +119,12 @@ impl RtpEncodingParameters {
     pub fn set_ssrc(&mut self, value: Option<u32>) {
         ffi::rtp_encoding_set_ssrc(self.native.pin_mut(), value.is_some(), value.unwrap_or(0));
     }
-    pub fn bitrate_priority(&self) -> f64 {
-        self.fields().bitrate_priority
-    }
-    pub fn set_bitrate_priority(&mut self, value: f64) {
-        ffi::rtp_encoding_set_bitrate_priority(self.native.pin_mut(), value);
-    }
-    pub fn network_priority(&self) -> Priority {
-        Priority::from_native(self.fields().network_priority)
-    }
-    pub fn set_network_priority(&mut self, value: Priority) {
-        ffi::rtp_encoding_set_network_priority(self.native.pin_mut(), value.to_native());
-    }
     pub fn max_bitrate_bps(&self) -> Option<i32> {
         let fields = self.fields();
         fields.has_max_bitrate_bps.then_some(fields.max_bitrate_bps)
     }
     pub fn set_max_bitrate_bps(&mut self, value: Option<i32>) {
         ffi::rtp_encoding_set_max_bitrate_bps(
-            self.native.pin_mut(),
-            value.is_some(),
-            value.unwrap_or(0),
-        );
-    }
-    pub fn min_bitrate_bps(&self) -> Option<i32> {
-        let fields = self.fields();
-        fields.has_min_bitrate_bps.then_some(fields.min_bitrate_bps)
-    }
-    pub fn set_min_bitrate_bps(&mut self, value: Option<i32>) {
-        ffi::rtp_encoding_set_min_bitrate_bps(
             self.native.pin_mut(),
             value.is_some(),
             value.unwrap_or(0),
@@ -226,25 +173,6 @@ impl RtpEncodingParameters {
     pub fn set_active(&mut self, value: bool) {
         ffi::rtp_encoding_set_active(self.native.pin_mut(), value);
     }
-    pub fn request_key_frame(&self) -> bool {
-        self.fields().request_key_frame
-    }
-    pub fn set_request_key_frame(&mut self, value: bool) {
-        ffi::rtp_encoding_set_request_key_frame(self.native.pin_mut(), value);
-    }
-    pub fn adaptive_ptime(&self) -> bool {
-        self.fields().adaptive_ptime
-    }
-    pub fn set_adaptive_ptime(&mut self, value: bool) {
-        ffi::rtp_encoding_set_adaptive_ptime(self.native.pin_mut(), value);
-    }
-    pub fn csrcs(&self) -> Option<Vec<u32>> {
-        let fields = self.fields();
-        fields.has_csrcs.then_some(fields.csrcs)
-    }
-    pub fn set_csrcs(&mut self, value: Option<&[u32]>) {
-        ffi::rtp_encoding_set_csrcs(self.native.pin_mut(), value.is_some(), value.unwrap_or(&[]));
-    }
     pub fn rid_bytes(&self) -> Vec<u8> {
         self.fields().rid
     }
@@ -283,11 +211,7 @@ impl std::fmt::Debug for RtpEncodingParameters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RtpEncodingParameters")
             .field("ssrc", &self.ssrc())
-            .field("csrcs", &self.csrcs())
-            .field("bitrate_priority", &self.bitrate_priority())
-            .field("network_priority", &self.network_priority())
             .field("max_bitrate_bps", &self.max_bitrate_bps())
-            .field("min_bitrate_bps", &self.min_bitrate_bps())
             .field("max_framerate", &self.max_framerate())
             .field("num_temporal_layers", &self.num_temporal_layers())
             .field("scale_resolution_down_by", &self.scale_resolution_down_by())
@@ -295,8 +219,6 @@ impl std::fmt::Debug for RtpEncodingParameters {
             .field("scalability_mode_bytes", &self.scalability_mode_bytes())
             .field("active", &self.active())
             .field("rid_bytes", &self.rid_bytes())
-            .field("request_key_frame", &self.request_key_frame())
-            .field("adaptive_ptime", &self.adaptive_ptime())
             .finish()
     }
 }

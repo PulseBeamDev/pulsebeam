@@ -19,17 +19,14 @@ namespace pulsebeam::webrtc_sys {
 
 class NativePeerConnectionFactory;
 class NativePeerConnection;
-class NativeRtpCapabilities;
+struct FfiRtpCodecRef;
 class NativeRtcError;
 class NativeVideoFrame;
 class NativeRawVideoFrame;
-struct FfiSenderParameters;
-struct FfiCodecFormat;
 struct FfiVideoSourceStats;
 struct FfiVideoSinkEvent;
 struct FfiVideoSinkWants;
 struct FfiRecordableVideoFrame;
-struct FfiVideoCodecCapability;
 struct FfiEncodedVideoFrame;
 struct FfiRtpHeaderExtension;
 
@@ -198,18 +195,8 @@ class NativeRtpTransceiver;
 bool transceiver_init_consumption_safe(const NativeRtpTransceiverInit&, bool video) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_transceiver_value(const NativePeerConnection&, std::int32_t, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver_value(const NativePeerConnection&, const NativeVideoTrack&, const NativeRtpTransceiverInit&, bool&, std::unique_ptr<NativeRtcError>&) noexcept;
-class NativeSetParametersOperation final {
- public:
-  struct State;
-  explicit NativeSetParametersOperation(std::shared_ptr<State> state) : state_(std::move(state)) {}
-  const std::shared_ptr<State>& state() const noexcept { return state_; }
- private:
-  std::shared_ptr<State> state_;
-};
-std::unique_ptr<NativeRtcError> rtp_sender_set_parameters_value(const NativeRtpSender&, const NativeRtpParameters&, bool&) noexcept;
-std::shared_ptr<NativeSetParametersOperation> rtp_sender_set_parameters_async(const NativeRtpSender&, const NativeRtpParameters&, bool&) noexcept;
-bool set_parameters_operation_ready(const NativeSetParametersOperation&) noexcept;
-std::unique_ptr<NativeRtcError> set_parameters_operation_take(const NativeSetParametersOperation&) noexcept;
+bool rtp_sender_set_parameters(const NativeRtpSender&, const NativeRtpParameters&,
+                               std::uint8_t&, rust::String&) noexcept;
 class NativeRtpReceiver;
 
 class NativeRtpReceiver final {
@@ -415,8 +402,6 @@ bool close_video_sink(const NativeVideoSink& sink) noexcept;
 std::unique_ptr<NativeTransceiverList> peer_transceivers(
     const NativePeerConnection& peer) noexcept;
 bool rtp_sender_sends_dependency_descriptor(const NativeRtpSender& sender) noexcept;
-rust::Vec<FfiVideoCodecCapability> peer_video_codec_capabilities(
-    const NativePeerConnectionFactory& factory, bool sender) noexcept;
 std::size_t transceiver_list_len(const NativeTransceiverList& list) noexcept;
 std::unique_ptr<NativeRtpTransceiver> transceiver_list_at(
     const NativeTransceiverList& list, std::size_t index) noexcept;
@@ -477,7 +462,7 @@ bool rtp_transceiver_fired_direction(
     const NativeRtpTransceiver& transceiver, std::int32_t& direction) noexcept;
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
     const NativeRtpTransceiver& transceiver,
-    const NativeRtpCapabilities& values) noexcept;
+    rust::Slice<const FfiRtpCodecRef> values) noexcept;
 rust::Vec<FfiRtpHeaderExtension> rtp_transceiver_header_extensions(
     const NativeRtpTransceiver& transceiver, bool negotiated) noexcept;
 bool rtp_transceiver_set_header_extensions(
@@ -489,10 +474,6 @@ bool peer_rtp_transceiver_applied_local_cname(
     rust::Vec<std::uint8_t>& cname) noexcept;
 bool rtp_transceiver_mid(const NativeRtpTransceiver& transceiver,
                          rust::String& mid) noexcept;
-bool rtp_transceiver_set_video_codec_preferences(
-    const NativeRtpTransceiver& transceiver, const NativePeerConnectionFactory& factory,
-    rust::Slice<const FfiCodecFormat> formats, std::uint8_t& error_type,
-    rust::String& error) noexcept;
 bool rtp_transceiver_stop(const NativeRtpTransceiver& transceiver,
                           std::uint8_t& error_type,
                           rust::String& error) noexcept;
@@ -523,12 +504,6 @@ bool rtp_sender_request_keyframe(const NativeRtpSender& sender,
                                  rust::Slice<const rust::String> rids,
                                  std::uint8_t& error_type,
                                  rust::String& error) noexcept;
-bool rtp_sender_get_parameters(const NativeRtpSender& sender,
-                               FfiSenderParameters& parameters) noexcept;
-bool rtp_sender_set_parameters(const NativeRtpSender& sender,
-                               const FfiSenderParameters& parameters,
-                               std::uint8_t& error_type,
-                               rust::String& error) noexcept;
 std::unique_ptr<NativeVideoTrack> rtp_sender_track(
     const NativeRtpSender& sender) noexcept;
 bool rtp_sender_set_video_track(const NativeRtpSender& sender,

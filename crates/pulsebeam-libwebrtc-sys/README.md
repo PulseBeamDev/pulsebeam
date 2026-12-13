@@ -59,6 +59,15 @@ poisoning unrelated source submissions.
 
 ## Prepared media facts
 
+Select codecs from the factory's directional capabilities and pass them to
+`Session::set_rtp_codec_preferences`. The bridge preserves the SDK's codec
+metadata, including the payload type associated with repair.
+
+To change encoding limits, read `Session::get_sender_parameters`, edit the
+encodings and put them back with `set_encodings`. Submit that snapshot to
+`Session::set_sender_parameters` on the same sender. Another read on that
+sender invalidates the earlier transaction.
+
 `Session::transceiver_applied_local_cname` reads the exact sender's CNAME
 from its currently applied native local description. RID-only streams retain
 this value natively even when serialized SDP and `GetParameters` omit it.

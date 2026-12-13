@@ -289,7 +289,6 @@ pub fn publish_opus(
     let mono = session
         .get_rtp_sender_capabilities(MediaType::Audio)
         .expect("native audio capabilities")
-        .codecs()
         .into_iter()
         .find(|codec| {
             codec.name_bytes().eq_ignore_ascii_case(b"opus")

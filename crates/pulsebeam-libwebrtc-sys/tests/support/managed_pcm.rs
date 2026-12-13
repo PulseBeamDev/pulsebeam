@@ -415,7 +415,6 @@ fn application<R: SessionRuntime>(
     let codec = call.sessions[0]
         .get_rtp_sender_capabilities(MediaType::Audio)
         .unwrap()
-        .codecs()
         .into_iter()
         .find(|codec| {
             codec

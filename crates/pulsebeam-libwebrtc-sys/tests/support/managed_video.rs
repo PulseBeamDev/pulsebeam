@@ -252,7 +252,6 @@ fn application<R: SessionRuntime>(
     let codec = call.sessions[0]
         .get_rtp_sender_capabilities(MediaType::Video)
         .unwrap()
-        .codecs()
         .into_iter()
         .find(|codec| {
             codec.name_bytes() == codec_name.as_bytes()
@@ -973,7 +972,6 @@ pub fn check_sender_metadata_packetizer_codec() {
     let codec = call.sessions[0]
         .get_rtp_sender_capabilities(MediaType::Video)
         .unwrap()
-        .codecs()
         .into_iter()
         .find(|codec| codec.name_bytes() == b"VP8")
         .unwrap();

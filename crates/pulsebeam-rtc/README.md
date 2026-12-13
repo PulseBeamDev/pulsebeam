@@ -753,9 +753,9 @@ opaque values. See [extension ownership](docs/design.md#rtp-extension-ownership)
 The RTC owner suite includes controlled native libwebrtc peers, public boundary
 tests, and private protocol/congestion proofs. Low-level ICE, protection/replay
 and output-queue tests live in `//crates/pulsebeam-transport:unit_tests`; RTC
-retains the private history-admission integration proof. Its Linux x86_64 client uses the
-same pinned source build and tracked WebRTC patches as the native agent. Bazel
-acquires and builds the SDK; follow the [host prerequisites](../../docs/build.md#host-prerequisites)
+retains the private history-admission integration proof. On Linux x86_64, the
+controlled peers and the native agent use the same pinned, unmodified libwebrtc
+sources. Bazel builds the SDK. See the [host prerequisites](../../docs/build.md#host-prerequisites)
 and [SDK build ownership](../pulsebeam-libwebrtc-sys/README.md#build-ownership-and-caching).
 Virtual time and packet delivery drive real protocol implementations without real
 sockets or sleeps. Stored SDP is parser evidence, not browser compatibility.

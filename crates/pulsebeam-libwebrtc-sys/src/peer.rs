@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::audio::{AudioCodecCapability, AudioSource, AudioTrack, EncodedAudioSource};
+use crate::audio::{AudioSource, AudioTrack, EncodedAudioSource};
 
 use crate::{
     AudioDecoderFactory, AudioEncoderFactory, ControlledPeerDriver, Environment,
@@ -14,8 +14,7 @@ use crate::{
     data_channel::DataChannel,
     ffi,
     video::{
-        RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverDirection, VideoCodecCapability,
-        VideoSource, VideoTrack,
+        RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverDirection, VideoSource, VideoTrack,
     },
 };
 
@@ -1230,24 +1229,24 @@ impl PeerConnectionFactory {
         self.0.native.as_ref().expect("validated peer factory")
     }
 
-    /// Entire synchronous SDK sender capabilities, with no live peer needed.
-    /// Includes codecs, complete extension capabilities and FEC metadata.
-    pub fn get_rtp_sender_capabilities(&self, kind: crate::MediaType) -> crate::RtpCapabilities {
-        crate::RtpCapabilities::from_native(ffi::factory_rtp_capabilities_value(
-            self.native(),
-            kind.to_native(),
-            true,
-        ))
+    pub fn get_rtp_sender_capabilities(
+        &self,
+        kind: crate::MediaType,
+    ) -> Vec<crate::RtpCodecCapability> {
+        ffi::factory_rtp_capabilities_value(self.native(), kind.to_native(), true)
+            .into_iter()
+            .map(crate::RtpCodecCapability)
+            .collect()
     }
 
-    /// Entire synchronous SDK receiver capabilities through the signaling thread.
-    /// Unknown/data kinds retain the concrete SDK's empty-value result.
-    pub fn get_rtp_receiver_capabilities(&self, kind: crate::MediaType) -> crate::RtpCapabilities {
-        crate::RtpCapabilities::from_native(ffi::factory_rtp_capabilities_value(
-            self.native(),
-            kind.to_native(),
-            false,
-        ))
+    pub fn get_rtp_receiver_capabilities(
+        &self,
+        kind: crate::MediaType,
+    ) -> Vec<crate::RtpCodecCapability> {
+        ffi::factory_rtp_capabilities_value(self.native(), kind.to_native(), false)
+            .into_iter()
+            .map(crate::RtpCodecCapability)
+            .collect()
     }
 
     /// First rejected installed encoder control or unsafe factory operation.
@@ -2110,66 +2109,6 @@ impl PeerConnection {
         self.inner.controlled_id
     }
 
-    /// Audio RTP codecs available for sending on this peer.
-    pub fn audio_sender_capabilities(&self) -> Result<Vec<AudioCodecCapability>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        Ok(
-            ffi::peer_audio_codec_capabilities(self.inner.factory_native(), true)
-                .into_iter()
-                .map(AudioCodecCapability::from_ffi)
-                .collect(),
-        )
-    }
-
-    /// Audio RTP codecs available for receiving on this peer.
-    pub fn audio_receiver_capabilities(&self) -> Result<Vec<AudioCodecCapability>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        Ok(
-            ffi::peer_audio_codec_capabilities(self.inner.factory_native(), false)
-                .into_iter()
-                .map(AudioCodecCapability::from_ffi)
-                .collect(),
-        )
-    }
-
-    /// Video RTP codecs available for sending on this peer (including RTX/RED when supported).
-    pub fn video_sender_capabilities(&self) -> Result<Vec<VideoCodecCapability>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        ffi::peer_video_codec_capabilities(self.inner.factory_native(), true)
-            .into_iter()
-            .map(VideoCodecCapability::from_ffi)
-            .collect()
-    }
-
-    /// Video RTP codecs available for receiving on this peer.
-    pub fn video_receiver_capabilities(&self) -> Result<Vec<VideoCodecCapability>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        ffi::peer_video_codec_capabilities(self.inner.factory_native(), false)
-            .into_iter()
-            .map(VideoCodecCapability::from_ffi)
-            .collect()
-    }
-
     /// Returns a stable snapshot of this peer's video transceivers.
     pub fn video_transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
         Ok(self
@@ -2854,13 +2793,6 @@ impl PeerInner {
             ._controlled_driver
             .as_ref()
             .map(|driver| driver.clock().now())
-    }
-
-    pub(crate) fn factory_native(&self) -> &ffi::NativePeerConnectionFactory {
-        self._factory
-            .native
-            .as_ref()
-            .expect("validated peer factory")
     }
 
     pub(crate) fn native(&self) -> &ffi::NativePeerConnection {

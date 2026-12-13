@@ -17,14 +17,12 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
             !session
                 .get_rtp_sender_capabilities(kind)
                 .unwrap()
-                .codecs()
                 .is_empty()
         );
         assert!(
             !session
                 .get_rtp_receiver_capabilities(kind)
                 .unwrap()
-                .codecs()
                 .is_empty()
         );
     }

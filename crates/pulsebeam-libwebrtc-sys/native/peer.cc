@@ -1332,14 +1332,20 @@ rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept {
   }
   return profiles;
 }
-std::unique_ptr<NativeRtpCapabilities> factory_rtp_capabilities_value(const NativePeerConnectionFactory& factory, std::int32_t kind, bool sender) noexcept {
+rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
+    const NativePeerConnectionFactory& factory, std::int32_t kind, bool sender) noexcept {
   // This concrete factory returns actual empty SDK capabilities for all other
   // MediaType values. Its default switch returns before the unreachable check.
   auto capabilities = factory.signaling_thread()->BlockingCall([&] {
     return sender ? factory.factory()->GetRtpSenderCapabilities(static_cast<webrtc::MediaType>(kind))
                   : factory.factory()->GetRtpReceiverCapabilities(static_cast<webrtc::MediaType>(kind));
   });
-  return std::make_unique<NativeRtpCapabilities>(capabilities);
+  rust::Vec<FfiRtpCodecCapabilityFields> out;
+  out.reserve(capabilities.codecs.size());
+  for (auto& codec : capabilities.codecs) {
+    out.push_back(rtp_codec_capability_fields(std::move(codec)));
+  }
+  return out;
 }
 
 void factory_set_options(const NativePeerConnectionFactory& factory,
