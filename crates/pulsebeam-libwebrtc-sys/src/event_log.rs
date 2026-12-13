@@ -68,34 +68,25 @@ impl RtcEvent<'_> {
     }
 }
 
-/// A retained, read-only native environment value for provider construction.
-/// This owns the native leaf, including clocks and task-queue factory values,
-/// and does not import a local factory or peer into the application actor.
-#[derive(Clone)]
-pub struct EventLogEnvironment {
-    environment: crate::Environment,
+/// Read-only copy of the SDK creation context, without queue or driver access.
+pub struct EventLogEnvironment(cxx::UniquePtr<ffi::NativeEnvironment>);
+
+// SAFETY: WebRTC environments are thread-safe shared values. Managed copies
+// hold a retirement ticket, not the affine driver itself.
+unsafe impl Send for EventLogEnvironment {}
+// SAFETY: only immutable SDK reads are exposed.
+unsafe impl Sync for EventLogEnvironment {}
+impl Clone for EventLogEnvironment {
+    fn clone(&self) -> Self {
+        Self(ffi::clone_environment(&self.0))
+    }
 }
 impl EventLogEnvironment {
-    pub(crate) fn from_native(
-        native: cxx::UniquePtr<ffi::NativeEnvironment>,
-        retention: Option<&crate::Environment>,
-    ) -> Self {
-        Self {
-            environment: crate::Environment::from_sdk(native, retention),
-        }
-    }
-
-    /// The exact SDK creation environment, including identity-matched
-    /// scheduling capabilities and the installation's Rust-only leases.
-    pub fn environment(&self) -> &crate::Environment {
-        &self.environment
-    }
-
     pub fn timestamp(&self) -> crate::Timestamp {
-        self.environment.timestamp()
+        crate::Timestamp::from_native_microsecond_bits(ffi::environment_timestamp(&self.0))
     }
     pub fn field_trials(&self) -> crate::FieldTrials {
-        self.environment.field_trials()
+        crate::FieldTrials::from_native(ffi::environment_field_trials(&self.0))
     }
 }
 
@@ -124,10 +115,7 @@ impl<T: RtcEventLogFactory + ?Sized> RtcEventLogFactory for Arc<T> {
     }
 }
 
-pub(crate) struct RustRtcEventLogFactory(
-    pub Option<Arc<dyn RtcEventLogFactory>>,
-    pub crate::Environment,
-);
+pub(crate) struct RustRtcEventLogFactory(pub Option<Arc<dyn RtcEventLogFactory>>);
 impl Drop for RustRtcEventLogFactory {
     fn drop(&mut self) {
         let provider = self.0.take();
@@ -159,7 +147,7 @@ pub(crate) fn rust_event_log_create(
     factory: &RustRtcEventLogFactory,
     environment: cxx::UniquePtr<ffi::NativeEnvironment>,
 ) -> Box<RustRtcEventLog> {
-    let environment = EventLogEnvironment::from_native(environment, Some(&factory.1));
+    let environment = EventLogEnvironment(environment);
     let logger = catch_provider(|| {
         factory
             .0

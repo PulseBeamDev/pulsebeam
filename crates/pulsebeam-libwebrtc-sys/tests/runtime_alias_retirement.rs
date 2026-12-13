@@ -21,11 +21,10 @@ impl Drop for ProviderLifetime {
 impl RtcEventLogger for ProviderLifetime {
     fn log(&self, _: RtcEvent) {}
 }
-struct Capture(Shared<CallbackState<Option<Environment>>>);
+struct Capture(Shared<CallbackState<Option<EventLogEnvironment>>>);
 impl RtcEventLogFactory for Capture {
     fn create(&self, context: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
-        let environment = context.environment().clone();
-        self.0.update(|slot| *slot = Some(environment));
+        self.0.update(|slot| *slot = Some(context));
         Box::new(NoOutput)
     }
 }
@@ -43,26 +42,20 @@ fn exercise_native_alias_teardown(panic_on_drop: bool) {
         .register_endpoint("192.0.2.2".parse::<IpAddr>().unwrap())
         .unwrap();
     let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
-    let mut factory = runtime.environment_factory().unwrap();
-    factory
-        .set_event_log(ProviderLifetime {
-            drops: provider_drops.clone(),
-            panic_on_drop,
-        })
-        .unwrap();
+    let environment = runtime.environment_builder().event_log(ProviderLifetime {
+        drops: provider_drops.clone(),
+        panic_on_drop,
+    });
     let mut session = Session::with_runtime(runtime, SessionConfig::default())
-        .environment_factory(&factory)
+        .environment(environment)
         .event_log_factory(Capture(captured.clone()))
         .build()
         .unwrap();
-    drop(factory);
     session.create_peer(PeerConfiguration::default()).unwrap();
     let environment = captured
         .update(Option::take)
         .expect("installed SDK factory context");
-    let factory = EnvironmentFactory::from_environment(&environment).unwrap();
-    let alias = factory.create().unwrap();
-    drop(factory);
+    let alias = environment.clone();
     drop(environment);
     session.shutdown().unwrap();
     drop(session);

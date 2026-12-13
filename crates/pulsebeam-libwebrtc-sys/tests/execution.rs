@@ -8,7 +8,7 @@ use std::{
 
 use pulsebeam_webrtc_sys::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, MAX_CONTROLLED_TIME,
-    ManualClock, RandomnessLease, RandomnessLeaseError, TaskQueue, TaskQueueFactory,
+    ManualClock, TaskQueue, TaskQueueFactory,
 };
 
 #[allow(
@@ -53,39 +53,6 @@ fn cooperative_environment_runs_ready_work_in_deadline_order() {
     assert_eq!(factory.run_ready(), 1);
     observed.read(|values| assert_eq!(*values, [1, 2, 4, 3]));
     assert_eq!(factory.next_deadline(), None);
-}
-
-#[test]
-fn seeded_randomness_is_repeatable_exclusive_and_retained_by_roots() {
-    let _exclusive = GLOBAL_HOOKS.lock().unwrap();
-    fn sequence(seed: u64) -> Vec<u64> {
-        let lease = RandomnessLease::acquire(seed).unwrap();
-        let clock = ManualClock::new(Duration::ZERO).unwrap();
-        let environment = Environment::builder()
-            .clock(&clock)
-            .randomness(&lease)
-            .build()
-            .unwrap();
-        let values = (0..4).map(|_| lease.next_u64()).collect();
-        assert_eq!(
-            std::thread::spawn(move || RandomnessLease::acquire(seed).err())
-                .join()
-                .unwrap(),
-            Some(RandomnessLeaseError::AlreadyAcquired)
-        );
-        drop(lease);
-        assert_eq!(
-            RandomnessLease::acquire(seed).err(),
-            Some(RandomnessLeaseError::AlreadyAcquired)
-        );
-        drop(environment);
-        values
-    }
-
-    let first = sequence(42);
-    let second = sequence(42);
-    assert_eq!(first, second);
-    assert_ne!(first, sequence(43));
 }
 
 #[test]
@@ -176,7 +143,7 @@ fn shared_clock_rejects_foreign_queue_creators_without_stalling_driver() {
     let _exclusive = GLOBAL_HOOKS.lock().unwrap();
     let clock = ManualClock::new(Duration::ZERO).unwrap();
     let factory = TaskQueueFactory::cooperative(&clock).unwrap();
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
+    let driver = ControlledPeerDriver::new(&clock, 731).unwrap();
     let queue = factory.create_queue("caller", Default::default()).unwrap();
     let ran = Shared::<CallbackFlag>::default();
     let observed = ran.clone();
@@ -203,9 +170,9 @@ fn shared_clock_rejects_foreign_queue_creators_without_stalling_driver() {
     let foreign = std::thread::spawn(move || TaskQueueFactory::cooperative(&other_clock).unwrap())
         .join()
         .unwrap();
-    assert!(ControlledPeerDriver::new(&clock).is_err());
+    assert!(ControlledPeerDriver::new(&clock, 732).is_err());
     drop(foreign);
-    let driver = ControlledPeerDriver::new(&clock).unwrap();
+    let driver = ControlledPeerDriver::new(&clock, 733).unwrap();
     assert_eq!(driver.pump(1).dispatched, 0);
 }
 
@@ -225,10 +192,6 @@ fn bounded_world_pump_returns_under_self_reposting_and_retains_hooks() {
     for _ in 0..2 {
         let world = ControlledWorld::acquire(42, Duration::from_secs(10)).unwrap();
         assert!(ControlledWorld::acquire(43, Duration::ZERO).is_err());
-        assert_eq!(
-            RandomnessLease::acquire(43).err(),
-            Some(RandomnessLeaseError::AlreadyAcquired)
-        );
         let queue = Rc::new(RefCell::new(
             world.create_queue("reposting", Default::default()).unwrap(),
         ));
@@ -244,7 +207,7 @@ fn bounded_world_pump_returns_under_self_reposting_and_retains_hooks() {
         assert_eq!(world.now(), Duration::from_secs(10));
         assert_eq!(world.pump(3).dispatched, 3);
         assert_eq!(count.get(), 10);
-        assert!(world.driver().run_ready());
+        assert_eq!(world.pump(1_024).dispatched, 1_024);
         assert_eq!(count.get(), 1_034);
         assert!(world.pump(0).ready);
         assert_eq!(world.now(), Duration::from_secs(10));
@@ -271,14 +234,6 @@ fn bounded_world_pump_returns_under_self_reposting_and_retains_hooks() {
         assert_eq!(clock.now(), Duration::ZERO);
         queue.borrow_mut().close();
     }
-    let randomness = RandomnessLease::acquire(9).unwrap();
-    let first = randomness.next_u64();
-    assert!(ControlledWorld::acquire(42, Duration::ZERO).is_err());
-    let second = randomness.next_u64();
-    drop(randomness);
-    let randomness = RandomnessLease::acquire(9).unwrap();
-    assert_eq!(first, randomness.next_u64());
-    assert_eq!(second, randomness.next_u64());
 }
 
 #[test]

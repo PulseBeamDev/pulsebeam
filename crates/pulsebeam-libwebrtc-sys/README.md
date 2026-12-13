@@ -50,6 +50,15 @@ feature unification and per-dependency flavor labels do not select native code.
 Tests requiring physical devices or external services are not default acceptance.
 Other target platforms are not yet supported by the Bazel integration.
 
+## Choose a session runtime
+
+Use `Session::builder` for production. For controlled tests, acquire a
+`ControlledWorld` in an isolated process and register one endpoint per peer on
+its network. Pass `world.runtime()?.with_endpoint(&endpoint)?` to
+`Session::with_runtime`. Keep the endpoint open while using the session.
+Advance time and pump work on the thread that acquired the world. Release
+sessions and retained logging contexts before dropping the world.
+
 ## Select audio input
 
 Sessions default to headless PCM. Set `SessionBuilder::audio_processing` to
@@ -64,9 +73,8 @@ device. Enumerate and select devices on the session before publishing a
 microphone track.
 
 For already encoded Opus, use `SessionBuilder::encoded_audio` instead of PCM,
-processing or device capture. Both PCM and encoded input retain the selected
-encoder's dependencies through teardown. The encoder failure observer reports
-rejected SDK controls independently of source submission.
+processing or device capture. `Session::push_opus` takes an encoded frame, not
+an RTP packet. Successful submission does not confirm delivery.
 
 ## Prepared media facts
 

@@ -155,8 +155,7 @@ fn encode_video<T: Send + 'static>(
         return Err(std::io::Error::other("stock encoder needs 1..=120 frames").into());
     }
     let runtime = world.controlled.runtime()?;
-    let environment_factory = runtime.environment_factory()?;
-    let environment = runtime.create_environment(&environment_factory)?;
+    let environment = runtime.create_environment()?;
     let factory = VideoEncoderFactoryHandle::builtin()?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let capture = output.clone();

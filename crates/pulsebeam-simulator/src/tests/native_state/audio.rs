@@ -745,21 +745,7 @@ fn assert_opus_gcm(session: &mut Native, peer: SessionPeerId, mid: &str) -> anyh
 }
 
 fn assert_decoded_opus(first: pulsebeam_rtc_simulation::EncodedAudioFrame) -> anyhow::Result<()> {
-    use pulsebeam_rtc_simulation::{AudioDecoderFactory, Environment, SdpAudioFormat};
-    let env = Environment::builder().build()?;
-    let mut format = SdpAudioFormat::new(b"opus".to_vec(), 48_000, 2);
-    format.parameters.insert(b"stereo".to_vec(), b"0".to_vec());
-    let decoder = AudioDecoderFactory::builtin()?
-        .create(&env, &format)?
-        .context("stock mono Opus decoder")?;
-    let decoded = decoder
-        .parse_payload(first.data, first.rtp_timestamp)?
-        .into_iter()
-        .next()
-        .and_then(|packet| packet.frame)
-        .context("Opus access unit")?
-        .decode()?
-        .context("fresh PCM from Opus")?;
-    anyhow::ensure!(decoded.samples.len() == 960, "whole 20 ms Opus frame");
+    let samples = pulsebeam_rtc_simulation::decode_stock_opus(&first.data, first.rtp_timestamp);
+    anyhow::ensure!(samples.len() == 960, "whole 20 ms Opus frame");
     Ok(())
 }

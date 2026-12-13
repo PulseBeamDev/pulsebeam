@@ -3,35 +3,30 @@ use std::{
     time::Duration,
 };
 
-use pulsebeam_webrtc_sys::{ManualClock, NetworkAddress, NetworkError, SimulatedNetwork};
+use pulsebeam_webrtc_sys::{ControlledWorld, NetworkAddress, NetworkError};
 
 fn ip(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 42, 0, last))
 }
 
 #[test]
-fn packets_move_only_after_explicit_ordered_delivery() {
-    let clock = ManualClock::new(Duration::from_secs(7)).unwrap();
-    let network = SimulatedNetwork::new(&clock).unwrap();
+fn controlled_network_obeys_delivery_and_endpoint_lifetimes() {
+    let world = ControlledWorld::acquire(700, Duration::from_secs(7)).unwrap();
+    packets_move_only_after_explicit_ordered_delivery(&world);
+    drops_conflicts_and_closed_destinations_are_explicit(&world);
+    repeated_create_close_and_drop_quiesces_callbacks(&world);
+}
+
+fn packets_move_only_after_explicit_ordered_delivery(world: &ControlledWorld) {
+    let network = world.create_network().unwrap();
     let alice = network.register_endpoint(ip(1)).unwrap();
     let bob = network.register_endpoint(ip(2)).unwrap();
-    assert!(alice.network_manager().unwrap().is_available());
-    let factory = alice.packet_socket_factory().unwrap();
-    assert!(factory.supports_udp());
-    assert!(!factory.supports_tcp());
-    assert!(!factory.supports_dns());
-    assert_eq!(
-        factory.require_tcp(),
-        Err(NetworkError::UnsupportedTransport)
-    );
-    assert_eq!(factory.require_dns(), Err(NetworkError::UnsupportedDns));
-
     let alice_socket = alice.bind_udp(4000).unwrap();
     let bob_socket = bob.bind_udp(5000).unwrap();
     alice_socket
         .send_to(bob_socket.local_address(), b"first".to_vec())
         .unwrap();
-    clock.advance(Duration::from_millis(3)).unwrap();
+    world.advance(Duration::from_millis(3)).unwrap();
     alice_socket
         .send_to(bob_socket.local_address(), b"second".to_vec())
         .unwrap();
@@ -55,10 +50,8 @@ fn packets_move_only_after_explicit_ordered_delivery() {
     assert!(bob_socket.try_receive().is_none());
 }
 
-#[test]
-fn drops_conflicts_and_closed_destinations_are_explicit() {
-    let clock = ManualClock::new(Duration::ZERO).unwrap();
-    let network = SimulatedNetwork::new(&clock).unwrap();
+fn drops_conflicts_and_closed_destinations_are_explicit(world: &ControlledWorld) {
+    let network = world.create_network().unwrap();
     let alice = network.register_endpoint(ip(1)).unwrap();
     assert_eq!(
         network.register_endpoint(ip(1)).err(),
@@ -84,8 +77,15 @@ fn drops_conflicts_and_closed_destinations_are_explicit() {
         .send_to(bob_socket.local_address(), vec![2])
         .unwrap();
     let queued = network.next_packet().unwrap();
+    let prepared = world.runtime().unwrap().with_endpoint(&bob).unwrap();
     bob.close();
     bob.close();
+    assert_eq!(bob.bind_udp(5000).err(), Some(NetworkError::EndpointClosed));
+    assert!(
+        pulsebeam_webrtc_sys::Session::with_runtime(prepared, Default::default())
+            .build()
+            .is_err()
+    );
     assert_eq!(
         network.deliver(queued.id),
         Err(NetworkError::PacketNotFound)
@@ -102,11 +102,9 @@ fn drops_conflicts_and_closed_destinations_are_explicit() {
     );
 }
 
-#[test]
-fn repeated_create_close_and_drop_quiesces_callbacks() {
+fn repeated_create_close_and_drop_quiesces_callbacks(world: &ControlledWorld) {
     for iteration in 1..=128_u16 {
-        let clock = ManualClock::new(Duration::ZERO).unwrap();
-        let network = SimulatedNetwork::new(&clock).unwrap();
+        let network = world.create_network().unwrap();
         let alice = network.register_endpoint(ip(1)).unwrap();
         let mut bob = network.register_endpoint(ip(2)).unwrap();
         let alice_socket = alice.bind_udp(iteration).unwrap();

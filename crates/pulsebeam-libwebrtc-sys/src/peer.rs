@@ -3,8 +3,7 @@ use std::{cell::Cell, fmt, rc::Rc};
 use crate::audio::{AudioSource, AudioTrack, EncodedAudioSource};
 
 use crate::{
-    AudioEncoderFactory, ControlledPeerDriver, Environment, NetworkManagerProvider,
-    PacketSocketFactoryProvider, SessionEvent, VideoEncoderFactoryHandle, ffi,
+    ControlledPeerDriver, Environment, SessionEvent, VideoEncoderFactoryHandle, ffi,
     video::{RtpSender, RtpTransceiver, RtpTransceiverDirection, VideoSource, VideoTrack},
 };
 
@@ -472,68 +471,23 @@ pub(crate) struct FactorySettings {
     pub(crate) execution_resources: Option<crate::ExecutionResources>,
 }
 
+pub(crate) struct ControlledBinding {
+    pub(crate) driver: ControlledPeerDriver,
+    pub(crate) endpoint: Rc<crate::network::Registration>,
+}
+
 impl FactorySettings {
-    pub(crate) fn into_builder(self) -> PeerConnectionFactoryBuilder {
-        PeerConnectionFactoryBuilder {
-            settings: self,
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct PeerConnectionFactoryBuilder {
-    settings: FactorySettings,
-    environment: Option<Environment>,
-    controlled_driver: Option<ControlledPeerDriver>,
-    network_manager: Option<NetworkManagerProvider>,
-    packet_socket_factory: Option<PacketSocketFactoryProvider>,
-    readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
-}
-
-impl PeerConnectionFactoryBuilder {
-    pub(crate) fn readiness(
-        mut self,
-        readiness: std::sync::Arc<crate::readiness::Readiness>,
-    ) -> Self {
-        self.readiness = Some(readiness);
-        self
-    }
-
-    pub fn environment(mut self, environment: Environment) -> Self {
-        self.environment = Some(environment);
-        self
-    }
-
-    /// Use one caller-pumped WebRTC thread for all peer roles. Requires an
-    /// environment built with this driver's clock and cooperative queues.
-    pub fn controlled_driver(mut self, driver: &ControlledPeerDriver) -> Self {
-        self.controlled_driver = Some(driver.clone());
-        self
-    }
-
-    pub fn network_manager(mut self, provider: NetworkManagerProvider) -> Self {
-        self.network_manager = Some(provider);
-        self
-    }
-
-    pub fn packet_socket_factory(mut self, provider: PacketSocketFactoryProvider) -> Self {
-        self.packet_socket_factory = Some(provider);
-        self
-    }
-
     pub(crate) fn build(
         self,
-        audio_encoder: AudioEncoderFactory,
+        controlled: Option<ControlledBinding>,
+        environment: crate::EnvironmentBuilder,
+        readiness: std::sync::Arc<crate::readiness::Readiness>,
+        pcm_audio: bool,
         video_encoder: VideoEncoderFactoryHandle,
     ) -> Result<PeerConnectionFactory, PeerError> {
-        let _turn = self
-            .controlled_driver
-            .as_ref()
-            .map(ControlledPeerDriver::owner_turn);
-        if self.settings.loopback_only
-            && (self.network_manager.is_some() || self.packet_socket_factory.is_some())
-        {
+        let driver = controlled.as_ref().map(|binding| &binding.driver);
+        let _turn = driver.map(ControlledPeerDriver::owner_turn);
+        if self.loopback_only && driver.is_some() {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
                 message: "loopback ICE requires real sockets".into(),
@@ -541,7 +495,7 @@ impl PeerConnectionFactoryBuilder {
         }
         // Reserve before constructing any production queues or threads. This
         // also prevents a controlled world from being acquired concurrently.
-        let production_lease = if self.controlled_driver.is_none() {
+        let production_lease = if driver.is_none() {
             let lease = ffi::new_production_lease();
             if lease.is_null() {
                 return Err(PeerError {
@@ -553,114 +507,65 @@ impl PeerConnectionFactoryBuilder {
         } else {
             None
         };
-        if self.controlled_driver.is_some()
-            && let (Some(manager), Some(sockets)) =
-                (&self.network_manager, &self.packet_socket_factory)
-            && (!manager.same_endpoint(sockets) || !sockets.supports_udp())
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "controlled network and packet providers must share an open endpoint"
-                    .into(),
-            });
-        }
-        let device = self.settings.audio_layer != ffi::AudioDeviceLayer::Headless;
-        if (device || self.settings.audio_processing.is_some())
-            && audio_encoder.supports_opus_frames()
-        {
+        let device = self.audio_layer != ffi::AudioDeviceLayer::Headless;
+        if (device || self.audio_processing.is_some()) && !pcm_audio {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
                 message: "Opus-frame factories cannot share a platform microphone or PCM audio processing module".into(),
             });
         }
-        let environment = match self.environment {
-            Some(environment) => environment,
-            None => Environment::builder().build().map_err(native_build_error)?,
-        };
-        if let Some(driver) = &self.controlled_driver {
-            if device
-                || !driver.is_current()
-                || !environment.uses_controlled_clock(driver.clock())
-                || !self
-                    .network_manager
-                    .as_ref()
-                    .is_some_and(|provider| provider.is_controlled_by(driver))
-                || !self
-                    .packet_socket_factory
-                    .as_ref()
-                    .is_some_and(|provider| provider.is_controlled_by(driver))
+        let environment = environment.build().map_err(native_build_error)?;
+        let environment = if let Some(driver) = driver {
+            if device || !driver.is_current() || !environment.uses_controlled_clock(driver.clock())
             {
                 return Err(PeerError {
                     kind: PeerErrorKind::InvalidParameter,
-                    message: "controlled peers require headless audio, their creator thread, matching cooperative clock/queues and packet providers".into(),
+                    message: "controlled peers require headless audio, their creator thread and matching cooperative clock/queues".into(),
                 });
             }
-        } else if self
-            .network_manager
-            .as_ref()
-            .is_some_and(NetworkManagerProvider::is_controlled)
-            || self
-                .packet_socket_factory
-                .as_ref()
-                .is_some_and(PacketSocketFactoryProvider::is_controlled)
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "controlled packet providers require a matching controlled peer driver"
-                    .into(),
-            });
-        }
-        let environment = match &self.controlled_driver {
-            Some(driver) => environment
+            environment
                 .bind_driver(driver)
-                .map_err(native_build_error)?,
-            None => environment,
+                .map_err(native_build_error)?
+        } else {
+            if environment.cooperative_queues() {
+                return Err(PeerError {
+                    kind: PeerErrorKind::UnsupportedParameter,
+                    message: "movable sessions require qualified non-cooperative task queues"
+                        .into(),
+                });
+            }
+            environment
         };
-        let readiness = self
-            .readiness
-            .map(|state| ffi::new_readiness(Box::new(crate::readiness::RustReadiness(state))));
+        let readiness = ffi::new_readiness(Box::new(crate::readiness::RustReadiness(readiness)));
         let mut message = String::new();
-        // SAFETY: native construction copies the readiness shared owner. Every
-        // other non-null pointer is retained in FactoryInner and its
-        // native factory is destroyed before those dependencies are dropped.
-        let event_log_factory = self.settings.event_log_factory.map(|factory| {
-            ffi::new_rtc_event_log_factory(Box::new(crate::RustRtcEventLogFactory(
-                Some(factory),
-                environment.clone(),
-            )))
+        let event_log_factory = self.event_log_factory.map(|factory| {
+            ffi::new_rtc_event_log_factory(Box::new(crate::RustRtcEventLogFactory(Some(factory))))
         });
+        // SAFETY: construction borrows live inputs, copies callback owners and
+        // creates its network dependencies from the endpoint's shared state.
+        // FactoryInner retains the driver, environment and video factory.
         let native = unsafe {
             ffi::new_peer_connection_factory(
                 environment.native(),
+                optional_ptr(driver.map(ControlledPeerDriver::native)),
                 optional_ptr(
-                    self.controlled_driver
+                    controlled
                         .as_ref()
-                        .map(ControlledPeerDriver::native),
+                        .and_then(|binding| binding.endpoint.native.as_ref()),
                 ),
-                optional_ptr(self.network_manager.as_ref().map(|value| value.native())),
-                self.settings.loopback_only,
-                optional_ptr(
-                    self.packet_socket_factory
-                        .as_ref()
-                        .map(|value| value.native()),
-                ),
-                audio_encoder.native(),
+                self.loopback_only,
+                pcm_audio,
                 video_encoder.native(),
-                Box::new(environment.clone()),
-                environment.uses_system_clock() && production_lease.is_some(),
-                self.settings.audio_layer,
+                self.audio_layer,
                 optional_ptr(
                     event_log_factory
                         .as_ref()
                         .and_then(|factory| factory.as_ref()),
                 ),
-                optional_ptr(readiness.as_ref().and_then(|value| value.as_ref())),
-                crate::ExecutionResources::resolve(
-                    self.settings.execution_resources,
-                    self.controlled_driver.is_some(),
-                )
-                .codec_core_budget_bits(),
-                &self.settings.audio_processing.map_or(
+                optional_ptr(readiness.as_ref()),
+                crate::ExecutionResources::resolve(self.execution_resources, driver.is_some())
+                    .codec_core_budget_bits(),
+                &self.audio_processing.map_or(
                     ffi::FfiAudioProcessingConfig {
                         enabled: false,
                         echo_cancellation: false,
@@ -681,10 +586,8 @@ impl PeerConnectionFactoryBuilder {
         let inner = Rc::new(FactoryInner {
             native,
             _environment: environment,
-            _controlled_driver: self.controlled_driver,
-            _network_manager: self.network_manager,
-            _packet_socket_factory: self.packet_socket_factory,
-            audio_encoder,
+            _controlled_driver: driver.cloned(),
+            pcm_audio,
             video_encoder,
             _production_lease: production_lease,
         });
@@ -698,9 +601,7 @@ impl PeerConnectionFactoryBuilder {
 pub(crate) struct FactoryInner {
     native: cxx::UniquePtr<ffi::NativePeerConnectionFactory>,
     _environment: Environment,
-    _network_manager: Option<NetworkManagerProvider>,
-    _packet_socket_factory: Option<PacketSocketFactoryProvider>,
-    audio_encoder: AudioEncoderFactory,
+    pcm_audio: bool,
     video_encoder: VideoEncoderFactoryHandle,
     // Keep the actual controlled role alive through retained provider drops.
     _controlled_driver: Option<ControlledPeerDriver>,
@@ -741,7 +642,7 @@ impl FactoryInner {
     pub(crate) fn media_capture_time(&self) -> Option<std::time::Duration> {
         if self._controlled_driver.is_some() {
             self.controlled_time()
-        } else if self._controlled_driver.is_none() && self._environment.uses_system_clock() {
+        } else if self._environment.uses_system_clock() {
             Some(self._environment.now())
         } else {
             // A custom non-controlled clock does not establish the required
@@ -811,14 +712,6 @@ impl PeerConnectionFactory {
             .into_iter()
             .map(crate::RtpCodecCapability)
             .collect()
-    }
-
-    /// First rejected installed encoder control or unsafe factory operation.
-    /// The observer retains only the shared failure record and survives retirement.
-    pub fn audio_encoder_failure_observer(&self) -> crate::AudioEncoderSdkFailureObserver {
-        crate::AudioEncoderSdkFailureObserver::from_native(
-            ffi::factory_audio_encoder_failure_observer(self.native()),
-        )
     }
 
     /// Enumerate input or output devices for this native-audio factory.
@@ -1012,7 +905,7 @@ impl PeerConnectionFactory {
     }
 
     fn uses_opus_frames(&self) -> bool {
-        self.0.audio_encoder.supports_opus_frames()
+        !self.0.pcm_audio
     }
 
     pub fn create_encoded_audio_track(

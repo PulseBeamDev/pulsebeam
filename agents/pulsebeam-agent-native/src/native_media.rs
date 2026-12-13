@@ -484,25 +484,21 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
 ) -> Result<rtc::Session<R>, rtc::PeerError> {
     // A forwarded H264 lane can change SPS/PPS under the same SSRC. Do not
     // release an IDR ahead of reordered parameter sets using the previous lane.
-    let configure_error = |error: rtc::BuildEnvironmentError| rtc::PeerError {
-        kind: rtc::PeerErrorKind::NativeConstruction,
-        message: error.to_string(),
-    };
-    let mut environment = runtime.environment_factory().map_err(configure_error)?;
-    let inherited = runtime
-        .create_environment(&environment)
-        .map_err(configure_error)?
-        .field_trials();
-    environment
-        .set_field_trials(inherited.with_h264_parameter_sets())
-        .map_err(configure_error)?;
+    let environment = runtime.environment_builder().field_trials(
+        rtc::FieldTrials::parse("WebRTC-SpsPpsIdrIsH264Keyframe/Enabled/").map_err(|error| {
+            rtc::PeerError {
+                kind: rtc::PeerErrorKind::NativeConstruction,
+                message: error.to_string(),
+            }
+        })?,
+    );
     let mut builder = rtc::Session::with_runtime(
         runtime,
         rtc::SessionConfig {
             video_format: (video == VideoInput::EncodedH264).then(h264_format),
         },
     )
-    .environment_factory(&environment);
+    .environment(environment);
     if matches!(audio, AudioInput::EncodedOpus { .. }) {
         builder = builder.encoded_audio();
     }

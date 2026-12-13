@@ -37,7 +37,6 @@ namespace {
 constexpr std::int64_t kNoDeadline = std::numeric_limits<std::int64_t>::min();
 std::atomic_bool driver_active{false};
 std::mutex hooks_mutex;
-bool randomness_active = false;
 std::size_t production_leases = 0;
 thread_local std::vector<webrtc::TaskQueueBase*> suspended_queues;
 // Stay within NTP era zero as well as the signed nanosecond clock. Native
@@ -83,8 +82,6 @@ class CooperativeTaskQueue final : public webrtc::TaskQueueBase {
 
   webrtc::TaskQueueBase* identity() const { return identity_; }
   bool lifecycle() const { return lifecycle_; }
-  // Called only on a newly created, unpublished public queue.
-  void MarkCallerOwned() { lifecycle_ = false; }
 
   absl::string_view queue_name() const override { return name_; }
   void Delete() override;
@@ -129,20 +126,6 @@ class SharedTaskQueueFactory final : public webrtc::TaskQueueFactory {
   CreateTaskQueue(absl::string_view name, Priority priority) const override;
  private:
   std::shared_ptr<NativeTaskQueueFactory::State> state_;
-};
-
-class EnvironmentTaskQueueFactory final : public webrtc::TaskQueueFactory {
- public:
-  EnvironmentTaskQueueFactory(webrtc::Environment environment,
-      std::shared_ptr<NativeProductionLease> production)
-      : production_(std::move(production)), environment_(std::move(environment)) {}
-  std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter>
-  CreateTaskQueue(absl::string_view name, Priority priority) const override {
-    return environment_.task_queue_factory().CreateTaskQueue(name, priority);
-  }
- private:
-  std::shared_ptr<NativeProductionLease> production_;
-  webrtc::Environment environment_;
 };
 
 class SeededRandom final : public webrtc::RandomGenerator {
@@ -237,26 +220,23 @@ struct NativeTaskQueueFactory::State {
 struct NativeTaskQueue::State {
   explicit State(std::unique_ptr<webrtc::TaskQueueBase,
                                  webrtc::TaskQueueDeleter> queue,
-                 std::optional<webrtc::Environment> environment = std::nullopt,
-                 std::shared_ptr<NativeProductionLease> production = nullptr) noexcept
-      : production(std::move(production)), environment(std::move(environment)), queue(std::move(queue)) {}
+                 std::unique_ptr<NativeProductionLease> production) noexcept
+      : production(std::move(production)), queue(std::move(queue)) {}
 
   // Outlive queue deletion and task retirement.
-  std::shared_ptr<NativeProductionLease> production;
-  std::optional<webrtc::Environment> environment;
+  std::unique_ptr<NativeProductionLease> production;
   std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter> queue;
 };
 
 struct NativeEnvironment::State {
-  explicit State(webrtc::Environment value, bool manual_clock = false,
+  explicit State(webrtc::Environment value,
       std::shared_ptr<NativeTaskQueueFactory::State> queues = nullptr) noexcept
-      : queues(std::move(queues)), environment(std::move(value)), manual_clock(manual_clock) {}
+      : queues(std::move(queues)), environment(std::move(value)) {}
 
   // Exact selected scheduler metadata, not inferred from a clock or queue name.
   // The SDK Environment (including a bound scope ticket) dies before this alias.
   std::shared_ptr<NativeTaskQueueFactory::State> queues;
   webrtc::Environment environment;
-  bool manual_clock;
 };
 
 struct NativeBuiltinVp8Execution::State {
@@ -394,9 +374,8 @@ struct NativeDriverThread::State : webrtc::YieldInterface {
   };
 
   State(std::unique_ptr<webrtc::Thread> value,
-        std::shared_ptr<NativeManualClock::State> clock_state,
-        bool seeded = false)
-      : thread(std::move(value)), clock(std::move(clock_state)), seeded(seeded) {
+        std::shared_ptr<NativeManualClock::State> clock_state)
+      : thread(std::move(value)), clock(std::move(clock_state)) {
     webrtc::SetClockForTesting(&clock);
     // Controlled drivers exclusively own native test hooks. This public switch
     // makes BoringSSL use each adapter's Environment clock for DTLS timers too.
@@ -441,16 +420,12 @@ struct NativeDriverThread::State : webrtc::YieldInterface {
     yield_policy.reset();
     std::lock_guard lock(hooks_mutex);
     webrtc::SetClockForTesting(nullptr);
-    if (seeded) {
-      webrtc::SetDefaultRandomGenerator();
-      randomness_active = false;
-    }
+    webrtc::SetDefaultRandomGenerator();
     driver_active.store(false);
   }
 
   std::unique_ptr<webrtc::Thread> thread;
   Clock clock;
-  bool seeded;
   std::shared_ptr<NativeRuntimeRetirement> retirement =
       std::make_shared<NativeRuntimeRetirement>();
   std::unique_ptr<webrtc::ScopedYieldPolicy> yield_policy;
@@ -567,22 +542,12 @@ const std::shared_ptr<NativeManualClock::State>& NativeManualClock::state()
   return state_;
 }
 
-NativeTaskQueueFactory::NativeTaskQueueFactory(
-    std::shared_ptr<State> state, std::optional<webrtc::Environment> environment,
-    std::shared_ptr<NativeProductionLease> production) noexcept
-    : production_lease_(std::move(production)), environment_(std::move(environment)), state_(std::move(state)) {}
+NativeTaskQueueFactory::NativeTaskQueueFactory(std::shared_ptr<State> state) noexcept
+    : state_(std::move(state)) {}
 NativeTaskQueueFactory::~NativeTaskQueueFactory() = default;
 const std::shared_ptr<NativeTaskQueueFactory::State>&
 NativeTaskQueueFactory::state() const noexcept {
   return state_;
-}
-
-const std::optional<webrtc::Environment>& NativeTaskQueueFactory::environment() const noexcept {
-  return environment_;
-}
-
-const std::shared_ptr<NativeProductionLease>& NativeTaskQueueFactory::production_lease() const noexcept {
-  return production_lease_;
 }
 
 NativeTaskQueue::NativeTaskQueue(std::unique_ptr<State> state) noexcept
@@ -602,12 +567,6 @@ const std::unique_ptr<NativeEnvironment::State>& NativeEnvironment::state()
 }
 webrtc::Environment NativeEnvironment::environment() const noexcept {
   return state_->environment;
-}
-
-NativeRandomnessLease::~NativeRandomnessLease() {
-  std::lock_guard lock(hooks_mutex);
-  webrtc::SetDefaultRandomGenerator();
-  randomness_active = false;
 }
 
 NativeProductionLease::~NativeProductionLease() {
@@ -672,10 +631,6 @@ bool advance_manual_clock(const NativeManualClock& clock,
   return true;
 }
 
-std::int64_t system_clock_time_us() noexcept {
-  return webrtc::Clock::GetRealTimeClock()->TimeInMicroseconds();
-}
-
 std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter>
 SharedTaskQueueFactory::CreateTaskQueue(absl::string_view name, Priority priority) const {
   return state_->default_factory->CreateTaskQueue(name, priority);
@@ -709,21 +664,14 @@ std::unique_ptr<NativeTaskQueue> create_task_queue(
     rust::Slice<const std::uint8_t> name,
     std::uint8_t priority) noexcept {
   if (!task_queue_factory_is_current(factory)) return nullptr;
-  auto production = factory.production_lease();
-  if (!factory.state()->cooperative() && !production) {
+  std::unique_ptr<NativeProductionLease> production;
+  if (!factory.state()->cooperative()) {
     production = new_production_lease();
     if (!production) return nullptr;
   }
   const absl::string_view queue_name(reinterpret_cast<const char*>(name.data()), name.size());
   std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter> queue;
-  if (factory.environment()) {
-    queue = factory.environment()->task_queue_factory().CreateTaskQueue(queue_name, ToPriority(priority));
-    if (queue && factory.state()->cooperative()) {
-      // Identity-bound cooperative metadata proves the returned concrete
-      // adapter. Keep its scheduler state, but public work is not lifecycle work.
-      static_cast<CooperativeTaskQueue&>(*queue).MarkCallerOwned();
-    }
-  } else if (factory.state()->cooperative()) {
+  if (factory.state()->cooperative()) {
     // This entry point creates public caller queues, unlike the factory
     // installed into a native Environment for engine-owned media work.
     queue.reset(new CooperativeTaskQueue(
@@ -736,7 +684,7 @@ std::unique_ptr<NativeTaskQueue> create_task_queue(
     return nullptr;
   }
   return std::make_unique<NativeTaskQueue>(
-      std::make_unique<NativeTaskQueue::State>(std::move(queue), factory.environment(), std::move(production)));
+      std::make_unique<NativeTaskQueue::State>(std::move(queue), std::move(production)));
 }
 
 bool post_task(const NativeTaskQueue& queue,
@@ -888,26 +836,6 @@ std::int64_t next_task_deadline_us(
   return state->tasks.empty() ? kNoDeadline : state->tasks.begin()->first.first;
 }
 
-namespace {
-class H264ReceiverTrials final : public webrtc::FieldTrialsView {
- public:
-  explicit H264ReceiverTrials(std::unique_ptr<webrtc::FieldTrialsView> inherited)
-      : inherited_(std::move(inherited)) {}
-  std::string Lookup(absl::string_view key) const override {
-    if (key == "WebRTC-SpsPpsIdrIsH264Keyframe") return "Enabled";
-    return inherited_->Lookup(key);
-  }
-  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
-    return std::make_unique<H264ReceiverTrials>(inherited_->CreateCopy());
-  }
- private:
-  std::unique_ptr<webrtc::FieldTrialsView> inherited_;
-};
-}  // namespace
-
-std::unique_ptr<NativeFieldTrials> h264_receiver_trials(std::unique_ptr<NativeFieldTrials> inherited) noexcept {
-  return std::make_unique<H264ReceiverTrials>(std::move(inherited));
-}
 std::unique_ptr<NativeFieldTrials> parse_field_trials(rust::Str configuration) noexcept {
   return webrtc::FieldTrials::Create(absl::string_view(configuration.data(), configuration.size()));
 }
@@ -940,9 +868,7 @@ std::unique_ptr<NativeEnvironment> create_environment(
   if (clock != nullptr) {
     SetManualClock(environment_factory, clock->state());
   }
-  if (factory.environment()) {
-    environment_factory.Set(std::make_unique<EnvironmentTaskQueueFactory>(*factory.environment(), factory.production_lease()));
-  } else if (factory.state()->cooperative()) {
+  if (factory.state()->cooperative()) {
     environment_factory.Set(
         std::make_unique<CooperativeTaskQueueFactory>(factory.state()));
   } else {
@@ -950,120 +876,11 @@ std::unique_ptr<NativeEnvironment> create_environment(
   }
   return std::make_unique<NativeEnvironment>(
       std::make_unique<NativeEnvironment::State>(environment_factory.Create(),
-          clock != nullptr, factory.state()));
+          factory.state()));
 }
 
-struct NativeEnvironmentFactory::State {
-  webrtc::EnvironmentFactory factory;
-  bool manual_clock;
-  std::shared_ptr<NativeTaskQueueFactory::State> queues;
-};
-NativeEnvironmentFactory::NativeEnvironmentFactory(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeEnvironmentFactory::~NativeEnvironmentFactory() = default;
-const std::unique_ptr<NativeEnvironmentFactory::State>& NativeEnvironmentFactory::state() const noexcept { return state_; }
-std::unique_ptr<NativeEnvironmentFactory> new_environment_factory() noexcept {
-  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory{}, false, nullptr));
-}
-std::unique_ptr<NativeEnvironmentFactory> environment_factory_from_environment(const NativeEnvironment& environment) noexcept {
-  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory(environment.environment()), environment.state()->manual_clock, environment.state()->queues));
-}
-std::unique_ptr<NativeEnvironmentFactory> clone_environment_factory(const NativeEnvironmentFactory& factory) noexcept {
-  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(*factory.state()));
-}
-void environment_factory_set_trials(NativeEnvironmentFactory& factory, std::unique_ptr<NativeFieldTrials> trials) noexcept {
-  factory.state()->factory.Set(std::move(trials));
-}
-void environment_factory_set_manual_clock(NativeEnvironmentFactory& factory, const NativeManualClock& clock) noexcept {
-  SetManualClock(factory.state()->factory, clock.state());
-  factory.state()->manual_clock = true;
-}
-void environment_factory_set_queues(NativeEnvironmentFactory& factory, const NativeTaskQueueFactory& queues) noexcept {
-  factory.state()->queues = queues.state();
-  if (queues.environment()) {
-    factory.state()->factory.Set(std::make_unique<EnvironmentTaskQueueFactory>(*queues.environment(), queues.production_lease()));
-  } else if (queues.state()->cooperative()) {
-    factory.state()->factory.Set(std::make_unique<CooperativeTaskQueueFactory>(queues.state()));
-  } else {
-    factory.state()->factory.Set(std::make_unique<SharedTaskQueueFactory>(queues.state()));
-  }
-}
-void environment_factory_set_log(NativeEnvironmentFactory& factory, rust::Box<RustRtcEventLog> log) noexcept {
-  factory.state()->factory.Set(rtc_event_log_adapter(std::move(log)));
-}
-namespace {
-// An owning field-trial delegate is the storage root for the complete SDK
-// environment and its Rust input branch. Clock, queue and logger pointers stay
-// exact. The SDK is destroyed before Rust leases, including on final SDK aliases.
-struct FactoryDependencies {
-  rust::Box<RustEnvironmentFactoryRetention> rust;
-  webrtc::Environment environment;
-};
-class RetainedFactoryTrials final : public webrtc::FieldTrialsView {
- public:
-  explicit RetainedFactoryTrials(std::shared_ptr<FactoryDependencies> dependencies,
-      std::unique_ptr<webrtc::FieldTrialsView> copy = nullptr)
-      : dependencies_(std::move(dependencies)), copy_(std::move(copy)) {}
-  std::string Lookup(absl::string_view key) const override { return view().Lookup(key); }
-  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
-    return std::make_unique<RetainedFactoryTrials>(dependencies_, view().CreateCopy());
-  }
- private:
-  const webrtc::FieldTrialsView& view() const { return copy_ ? *copy_ : dependencies_->environment.field_trials(); }
-  std::shared_ptr<FactoryDependencies> dependencies_;
-  std::unique_ptr<webrtc::FieldTrialsView> copy_;
-};
-}
-std::unique_ptr<NativeEnvironment> environment_factory_create(const NativeEnvironmentFactory& factory,
-    rust::Box<RustEnvironmentFactoryRetention> retention) noexcept {
-  auto environment = factory.state()->factory.Create();
-  auto dependencies = std::make_shared<FactoryDependencies>(std::move(retention), std::move(environment));
-  webrtc::EnvironmentFactory retained;
-  retained.Set(std::make_unique<RetainedFactoryTrials>(dependencies));
-  retained.Set(&dependencies->environment.clock());
-  retained.Set(&dependencies->environment.task_queue_factory());
-  retained.Set(&dependencies->environment.event_log());
-  return std::make_unique<NativeEnvironment>(std::make_unique<NativeEnvironment::State>(retained.Create(), factory.state()->manual_clock, factory.state()->queues));
-}
-std::unique_ptr<NativeTaskQueueFactory> environment_default_queue_metadata(const NativeEnvironment& environment) noexcept {
-  return std::make_unique<NativeTaskQueueFactory>(std::make_shared<NativeTaskQueueFactory::State>(nullptr), environment.environment());
-}
-
-std::unique_ptr<NativeEnvironment> retain_environment_from_sdk(
-    const webrtc::Environment& environment, const NativeEnvironment* selected) noexcept {
-  const bool manual_clock = selected && selected->state()->manual_clock &&
-      &environment.clock() == &selected->environment().clock();
-  auto queues = selected && &environment.task_queue_factory() ==
-          &selected->environment().task_queue_factory()
-      ? selected->state()->queues : nullptr;
-  return std::make_unique<NativeEnvironment>(std::make_unique<NativeEnvironment::State>(environment, manual_clock, std::move(queues)));
-}
 std::unique_ptr<NativeEnvironment> rtc_event_log_factory_environment(const webrtc::Environment& environment) noexcept {
-  return retain_environment_from_sdk(environment);
-}
-
-std::unique_ptr<NativeTaskQueueFactory> environment_task_queue_factory(
-    const NativeEnvironment& environment, const NativeTaskQueueFactory& selected) noexcept {
-  // Rust supplies metadata only from the environment's selected registration or
-  // an exact SDK utility identity match. Reuse that scheduler, never fork it.
-  std::shared_ptr<NativeProductionLease> production;
-  if (!selected.state()->cooperative()) {
-    production = new_production_lease();
-    if (!production) return nullptr;
-  }
-  return std::make_unique<NativeTaskQueueFactory>(selected.state(), environment.environment(), std::move(production));
-}
-
-std::unique_ptr<NativeEnvironment> bind_environment_selection(
-    std::unique_ptr<NativeEnvironment> environment, const NativeEnvironment& selected) noexcept {
-  if (environment && selected.state()->manual_clock &&
-      environment_clock_identity_matches(*environment, selected)) {
-    environment->state()->manual_clock = true;
-  }
-  if (environment && !environment->state()->queues &&
-      environment_queue_factory_identity_matches(*environment, selected)) {
-    environment->state()->queues = selected.state()->queues;
-  }
-  return environment;
+  return std::make_unique<NativeEnvironment>(std::make_unique<NativeEnvironment::State>(environment));
 }
 
 std::unique_ptr<NativeEnvironment> bind_driver_environment(
@@ -1090,7 +907,7 @@ std::unique_ptr<NativeEnvironment> bind_driver_environment(
   scoped.Set(std::make_unique<RuntimeBoundTaskQueueFactory>(
       original.task_queue_factory(), owner, id));
   return std::make_unique<NativeEnvironment>(
-      std::make_unique<NativeEnvironment::State>(scoped.Create(), environment.state()->manual_clock, environment.state()->queues));
+      std::make_unique<NativeEnvironment::State>(scoped.Create(), environment.state()->queues));
 }
 
 std::unique_ptr<NativeEnvironment> clone_environment(
@@ -1101,33 +918,6 @@ std::unique_ptr<NativeEnvironment> clone_environment(
 bool environment_uses_system_clock(const NativeEnvironment& environment) noexcept {
   return &environment.environment().clock() == webrtc::Clock::GetRealTimeClock();
 }
-bool environment_uses_manual_clock(const NativeEnvironment& environment) noexcept {
-  return environment.state()->manual_clock;
-}
-bool environment_clock_identity_matches(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept {
-  return &environment.environment().clock() == &other.environment().clock();
-}
-bool environment_queue_factory_identity_matches(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept {
-  return &environment.environment().task_queue_factory() == &other.environment().task_queue_factory();
-}
-bool environment_context_retention_contract(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept {
-  const auto original = environment.environment();
-  if (!environment_uses_manual_clock(environment) || &original.clock() == &other.environment().clock()) return false;
-  const auto retained = retain_environment_from_sdk(original, &environment);
-  const auto unknown = retain_environment_from_sdk(original);
-  const auto mismatch = retain_environment_from_sdk(original, &other);
-  const auto copy = clone_environment(*retained);
-  const auto actual = copy->environment();
-  return &actual.clock() == &original.clock() &&
-      &actual.task_queue_factory() == &original.task_queue_factory() &&
-      &actual.field_trials() == &original.field_trials() &&
-      &actual.event_log() == &original.event_log() &&
-      environment_uses_manual_clock(*copy) && !environment_uses_manual_clock(*unknown) &&
-      !environment_uses_manual_clock(*mismatch);
-}
 
 std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept {
   return value.IsPlusInfinity() ? INT64_MAX : value.us_or(INT64_MIN);
@@ -1137,37 +927,10 @@ std::int64_t environment_timestamp(const NativeEnvironment& environment) noexcep
   return MediaTimestampBits(environment.environment().clock().CurrentTime());
 }
 
-std::unique_ptr<NativeRandomnessLease> new_seeded_randomness(
-    std::uint64_t seed) noexcept {
-  std::lock_guard lock(hooks_mutex);
-  if (randomness_active) return nullptr;
-  randomness_active = true;
-  webrtc::SetRandomGenerator(std::make_unique<SeededRandom>(seed));
-  return std::make_unique<NativeRandomnessLease>();
-}
-
-std::uint64_t next_seeded_random_u64(const NativeRandomnessLease&) noexcept {
-  return webrtc::CreateRandomId64();
-}
-
-std::unique_ptr<NativeDriverThread> new_driver_thread(
-    const NativeManualClock& clock) noexcept {
-  std::lock_guard lock(hooks_mutex);
-  if (driver_active.load() || production_leases != 0 ||
-      webrtc::Thread::Current() || webrtc::GetClockForTesting()) return nullptr;
-  auto queues = MakeCooperativeState(clock.state());
-  if (!queues) return nullptr;
-  auto thread = std::make_unique<ControlledThread>(std::move(queues));
-  if (!thread->WrapCurrent()) return nullptr;
-  driver_active.store(true);
-  return std::make_unique<NativeDriverThread>(
-      std::make_unique<NativeDriverThread::State>(std::move(thread), clock.state()));
-}
-
 std::unique_ptr<NativeDriverThread> new_seeded_driver_thread(
     const NativeManualClock& clock, std::uint64_t seed) noexcept {
   std::lock_guard lock(hooks_mutex);
-  if (driver_active.load() || production_leases != 0 || randomness_active || webrtc::Thread::Current() ||
+  if (driver_active.load() || production_leases != 0 || webrtc::Thread::Current() ||
       webrtc::GetClockForTesting()) return nullptr;
   auto queues = MakeCooperativeState(clock.state());
   if (!queues) return nullptr;
@@ -1179,10 +942,9 @@ std::unique_ptr<NativeDriverThread> new_seeded_driver_thread(
   webrtc::Candidate candidate;
   candidate.ComputeFoundation(webrtc::SocketAddress(), 0);
   driver_active.store(true);
-  randomness_active = true;
   webrtc::SetRandomGenerator(std::make_unique<SeededRandom>(seed));
   return std::make_unique<NativeDriverThread>(
-      std::make_unique<NativeDriverThread::State>(std::move(thread), clock.state(), true));
+      std::make_unique<NativeDriverThread::State>(std::move(thread), clock.state()));
 }
 
 std::size_t driver_pump(const NativeDriverThread& driver,
@@ -1193,28 +955,6 @@ std::size_t driver_pump(const NativeDriverThread& driver,
   const auto dispatched = PumpClock(driver.state()->clock.state, budget);
   driver.state()->retirement->Drain();
   return dispatched;
-}
-
-bool driver_run_ready(const NativeDriverThread& driver) noexcept {
-  if (!driver.thread() || !driver.thread()->IsCurrent()) return false;
-  driver_pump(driver, 1024);
-  return true;
-}
-
-bool test_driver_lifecycle_yield(
-    const NativeDriverThread& driver,
-    const NativeTaskQueueFactory& factory) noexcept {
-  if (!driver_is_current(driver) ||
-      factory.state()->clock != driver.state()->clock.state ||
-      !task_queue_factory_is_current(factory)) return false;
-  const auto before = driver.state()->clock.state->clock.TimeInMicroseconds();
-  webrtc::Event event;
-  CooperativeTaskQueueFactory implementation(factory.state());
-  auto queue = implementation.CreateTaskQueue(
-      "lifecycle-probe", webrtc::TaskQueueFactory::Priority::kNormal);
-  queue->PostTask([&event] { event.Set(); });
-  return event.Wait(webrtc::TimeDelta::PlusInfinity()) &&
-         driver.state()->clock.state->clock.TimeInMicroseconds() == before;
 }
 
 std::int64_t driver_next_deadline_us(const NativeDriverThread& driver) noexcept {

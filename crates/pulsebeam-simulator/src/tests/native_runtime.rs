@@ -157,7 +157,6 @@ struct ExchangeReport {
 pub(super) fn stock_opus_fixture() -> &'static [OpusFrame] {
     static FIXTURE: OnceLock<Vec<OpusFrame>> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        use pulsebeam_rtc_simulation::{AudioEncoderFactory, Environment, SdpAudioFormat};
         use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 
         let reference = [QualityAudioSource::Zero, QualityAudioSource::One].map(|source| {
@@ -165,45 +164,26 @@ pub(super) fn stock_opus_fixture() -> &'static [OpusFrame] {
                 .decode_reference()
                 .expect("signed little-endian PCM reference")
         });
-        let environment = Environment::builder().build().expect("encoder environment");
-        let factory = AudioEncoderFactory::builtin().expect("stock audio encoder factory");
-        let mut format = SdpAudioFormat::new(b"opus".to_vec(), 48_000, 2);
-        format.parameters.insert(b"stereo".to_vec(), b"1".to_vec());
-        let encoder = factory
-            .create(&environment, &format, 111)
-            .expect("native Opus encoder creation")
-            .expect("stock Opus support");
-        assert_eq!(encoder.channels(), 2);
-        assert_eq!(encoder.sample_rate_hz(), 48_000);
-        assert_eq!(encoder.frames_in_next_packet(), 2);
-        encoder.set_target_bitrate(128_000).expect("stereo bitrate");
-        assert!(encoder.set_dtx(false));
-        let mut packets = Vec::new();
-        for block in 0..100_u32 {
-            let offset = usize::try_from(block).unwrap() * 480 * 2;
-            let left = reference[0][offset..offset + 960].as_chunks::<2>().0;
-            let right = reference[1][offset..offset + 960].as_chunks::<2>().0;
-            let pcm: Vec<_> = left
-                .iter()
-                .zip(right)
-                .flat_map(|(left, right)| [i16::from_le_bytes(*left), i16::from_le_bytes(*right)])
-                .collect();
-            let output = encoder
-                .encode(block * 480, &pcm)
-                .expect("stock Opus encode");
-            if !output.bytes.is_empty() {
-                assert_eq!(output.info.primary.encoded_bytes, output.bytes.len());
-                packets.push(OpusFrame {
-                    timestamp: output.info.primary.encoded_timestamp,
-                    samples_per_channel: 960,
-                    payload: output.bytes,
-                    // Explicit producer declaration for this active reference interval,
-                    // not inferred from native encoder speech/CNG metadata.
-                    audio_level: Some(30),
-                    voice_activity: true,
-                });
-            }
-        }
+        let [left, right] = &reference;
+        let pcm: Vec<_> = left
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<2>().0)
+            .take(48_000)
+            .flat_map(|(left, right)| [i16::from_le_bytes(*left), i16::from_le_bytes(*right)])
+            .collect();
+        let packets: Vec<_> = pulsebeam_rtc_simulation::encode_stock_opus(&pcm, true)
+            .into_iter()
+            .map(|packet| OpusFrame {
+                timestamp: packet.timestamp,
+                samples_per_channel: 960,
+                payload: packet.payload,
+                // Producer-declared activity, not inferred from native speech or CNG metadata.
+                audio_level: Some(30),
+                voice_activity: true,
+            })
+            .collect();
         assert_eq!(packets.len(), 50);
         packets
     })

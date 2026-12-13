@@ -17,9 +17,6 @@ fn native_parser_preserves_open_values() {
     .unwrap();
     assert!(trials.is_enabled("Unregistered-Open-Token"));
     assert_eq!(trials.lookup("missing"), "");
-    let receiver = trials.with_h264_parameter_sets();
-    assert!(receiver.is_enabled("WebRTC-SpsPpsIdrIsH264Keyframe"));
-    assert!(receiver.clone().is_enabled("Unregistered-Open-Token"));
 }
 
 #[test]
@@ -55,7 +52,10 @@ fn native_view_outlives_environment_and_is_concurrently_readable() {
 fn actor_field_trials_survive_migration_and_snapshot_retirement() {
     use pulsebeam_webrtc_sys::{PeerErrorKind, Session, SessionConfig};
     let session = Session::builder(SessionConfig::default())
-        .field_trials(FieldTrials::parse("Actor-Open/EnabledOwned/").unwrap())
+        .environment(
+            Environment::builder()
+                .field_trials(FieldTrials::parse("Actor-Open/EnabledOwned/").unwrap()),
+        )
         .build()
         .unwrap();
     let mut session = std::thread::spawn(move || {

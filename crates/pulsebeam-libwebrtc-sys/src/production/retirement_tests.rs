@@ -180,7 +180,7 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
     let (marker, released, _) = new_marker();
     let weak = Arc::downgrade(&marker);
     let mut actor = Session::builder(Default::default())
-        .task_queue_factory(&factory)
+        .environment(crate::Environment::builder().task_queue_factory(&factory))
         .event_log_factory(marker)
         .build()
         .unwrap();

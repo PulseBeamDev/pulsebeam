@@ -46,7 +46,6 @@ enum Error : std::uint8_t {
   kPacketNotFound = 6,
   kDestinationUnavailable = 7,
   kUnsupportedTransport = 8,
-  kUnsupportedDns = 9,
   kNativeConstructionFailed = 10,
 };
 
@@ -131,14 +130,10 @@ void CloseRegistration(const std::shared_ptr<SocketRegistration>& registration);
 }  // namespace
 
 struct NativeSimulatedNetwork::State {
-  explicit State(const NativeManualClock* clock_value) noexcept
-      : clock(clock_value), owned_thread(webrtc::Thread::Create()),
-        thread(owned_thread.get()) {}
   State(const NativeManualClock* clock_value, webrtc::Thread* borrowed) noexcept
       : clock(clock_value), thread(borrowed) {}
 
   const NativeManualClock* clock;
-  std::unique_ptr<webrtc::Thread> owned_thread;
   webrtc::Thread* thread;
   std::mutex mutex;
   std::map<webrtc::IPAddress, std::weak_ptr<NativeNetworkEndpoint::State>>
@@ -720,7 +715,6 @@ class SimulatedPacketSocketFactory final
       const webrtc::SocketAddress& local,
       const webrtc::SocketAddress& remote,
       const webrtc::PacketSocketTcpOptions& options) override {
-    if (endpoint_->network->owned_thread) return nullptr;
     auto socket = ConnectTcpSocket(endpoint_, local, remote);
     if (!socket) return nullptr;
     const int tls = options.opts & (OPT_TLS | OPT_TLS_FAKE | OPT_TLS_INSECURE);
@@ -748,7 +742,6 @@ class SimulatedPacketSocketFactory final
   }
   std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAsyncDnsResolver()
       override {
-    if (endpoint_->network->owned_thread) return nullptr;
     return std::make_unique<SimulatedDnsResolver>(endpoint_->network);
   }
   std::unique_ptr<webrtc::AsyncPacketSocket> CreateClientUdpSocket(
@@ -905,35 +898,13 @@ const std::shared_ptr<NativeNetworkEndpoint::State>& NativeNetworkEndpoint::stat
   return state_;
 }
 
-NativeNetworkManagerProvider::NativeNetworkManagerProvider(
-    std::shared_ptr<NativeNetworkEndpoint::State> endpoint) noexcept
-    : endpoint_(std::move(endpoint)) {}
-NativeNetworkManagerProvider::~NativeNetworkManagerProvider() = default;
-std::unique_ptr<webrtc::NetworkManager> NativeNetworkManagerProvider::Create()
-    const noexcept {
-  return EndpointClosed(endpoint_)
-             ? nullptr
-             : std::make_unique<FixedNetworkManager>(endpoint_->ip);
+std::unique_ptr<webrtc::NetworkManager> NativeNetworkEndpoint::CreateManager() const noexcept {
+  if (EndpointClosed(state_)) return nullptr;
+  return std::make_unique<FixedNetworkManager>(state_->ip);
 }
-const std::shared_ptr<NativeNetworkEndpoint::State>&
-NativeNetworkManagerProvider::endpoint() const noexcept {
-  return endpoint_;
-}
-
-NativePacketSocketFactoryProvider::NativePacketSocketFactoryProvider(
-    std::shared_ptr<NativeNetworkEndpoint::State> endpoint) noexcept
-    : endpoint_(std::move(endpoint)) {}
-NativePacketSocketFactoryProvider::~NativePacketSocketFactoryProvider() =
-    default;
-std::unique_ptr<webrtc::PacketSocketFactory>
-NativePacketSocketFactoryProvider::Create() const noexcept {
-  return EndpointClosed(endpoint_)
-             ? nullptr
-             : std::make_unique<SimulatedPacketSocketFactory>(endpoint_);
-}
-const std::shared_ptr<NativeNetworkEndpoint::State>&
-NativePacketSocketFactoryProvider::endpoint() const noexcept {
-  return endpoint_;
+std::unique_ptr<webrtc::PacketSocketFactory> NativeNetworkEndpoint::CreateSockets() const noexcept {
+  if (EndpointClosed(state_)) return nullptr;
+  return std::make_unique<SimulatedPacketSocketFactory>(state_);
 }
 
 NativeSimulatedUdpSocket::NativeSimulatedUdpSocket(
@@ -967,15 +938,6 @@ const std::unique_ptr<NativeReceivedPacket::State>& NativeReceivedPacket::state(
   return state_;
 }
 
-std::unique_ptr<NativeSimulatedNetwork> new_simulated_network(
-    const NativeManualClock& clock) noexcept {
-  auto state = std::make_shared<NativeSimulatedNetwork::State>(&clock);
-  if (!state->thread || !state->thread->Start()) {
-    return nullptr;
-  }
-  return std::make_unique<NativeSimulatedNetwork>(std::move(state));
-}
-
 std::unique_ptr<NativeSimulatedNetwork> new_controlled_simulated_network(
     const NativeManualClock& clock,
     const NativeDriverThread& driver) noexcept {
@@ -991,7 +953,7 @@ bool add_simulated_dns_record(const NativeSimulatedNetwork& network,
   const auto ip = ToIp(ip_bytes);
   if (!ip || ip->IsNil() || hostname.empty()) return false;
   const auto& state = network.state();
-  if (state->owned_thread || !state->thread->IsCurrent()) return false;
+  if (!state->thread->IsCurrent()) return false;
   std::lock_guard lock(state->mutex);
   auto& records = state->dns_records[std::string(hostname)];
   if (std::find(records.begin(), records.end(), *ip) == records.end()) {
@@ -1023,63 +985,11 @@ std::unique_ptr<NativeNetworkEndpoint> register_network_endpoint(
   return std::make_unique<NativeNetworkEndpoint>(std::move(endpoint));
 }
 
-void close_network_endpoint(NativeNetworkEndpoint& endpoint) noexcept {
-  CloseEndpoint(endpoint.state());
-}
-
-std::unique_ptr<NativeNetworkManagerProvider> new_network_manager_provider(
-    const NativeNetworkEndpoint& endpoint) noexcept {
-  if (EndpointClosed(endpoint.state())) {
-    return nullptr;
-  }
-  return std::make_unique<NativeNetworkManagerProvider>(endpoint.state());
-}
-
-bool network_manager_provider_is_valid(
-    const NativeNetworkManagerProvider& provider) noexcept {
-  const auto& endpoint = provider.endpoint();
-  if (EndpointClosed(endpoint)) {
-    return false;
-  }
-  bool valid = false;
-  endpoint->network->thread->BlockingCall([&] {
-    auto manager = provider.Create();
-    manager->StartUpdating();
-    valid = manager->GetNetworks().size() == 1;
-    manager->StopUpdating();
-  });
-  return valid;
-}
-
-std::unique_ptr<NativePacketSocketFactoryProvider>
-new_packet_socket_factory_provider(
-    const NativeNetworkEndpoint& endpoint) noexcept {
-  if (EndpointClosed(endpoint.state())) {
-    return nullptr;
-  }
-  return std::make_unique<NativePacketSocketFactoryProvider>(endpoint.state());
-}
-
-bool packet_socket_factory_supports_udp(
-    const NativePacketSocketFactoryProvider& provider) noexcept {
-  return !EndpointClosed(provider.endpoint());
-}
-bool packet_socket_factory_supports_tcp(
-    const NativePacketSocketFactoryProvider& provider) noexcept {
-  const auto& endpoint = provider.endpoint();
-  return !EndpointClosed(endpoint) && !endpoint->network->owned_thread;
-}
-bool packet_socket_factory_supports_dns(
-    const NativePacketSocketFactoryProvider& provider) noexcept {
-  const auto& endpoint = provider.endpoint();
-  return !EndpointClosed(endpoint) && !endpoint->network->owned_thread;
-}
-
 std::unique_ptr<NativeSimulatedUdpSocket> create_simulated_udp_socket(
-    const NativePacketSocketFactoryProvider& provider,
+    const NativeNetworkEndpoint& local,
     std::uint16_t port,
     std::uint8_t& error) noexcept {
-  const auto& endpoint = provider.endpoint();
+  const auto& endpoint = local.state();
   if (EndpointClosed(endpoint)) {
     error = kEndpointClosed;
     return nullptr;
@@ -1087,7 +997,7 @@ std::unique_ptr<NativeSimulatedUdpSocket> create_simulated_udp_socket(
   auto state = std::make_unique<NativeSimulatedUdpSocket::State>();
   state->thread = endpoint->network->thread;
   state->thread->BlockingCall([&] {
-    auto factory = provider.Create();
+    auto factory = local.CreateSockets();
     webrtc::Environment environment = webrtc::CreateEnvironment();
     state->socket = factory->CreateUdpSocket(
         environment, webrtc::SocketAddress(endpoint->ip, port), 0, 0);

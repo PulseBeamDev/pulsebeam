@@ -448,8 +448,7 @@ impl OpusAudioLevel {
     }
 }
 
-/// A sequence-bound Opus input source. Create its factory with
-/// [`crate::AudioEncoderFactory::with_opus_frames`]. Frames bypass Opus
+/// A sequence-bound Opus input source. Frames bypass Opus
 /// encoding; each source preserves its configured mono or stereo Opus bytes.
 /// Source and passthrough encoder share fixed, private 48 kHz two-channel
 /// input blocks, independently of the Opus payload's channel count or the

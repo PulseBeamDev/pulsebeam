@@ -300,7 +300,6 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         })
         .build()
         .unwrap();
-    let failure = session.audio_encoder_failure_observer().unwrap();
     let peers = [
         session.create_peer(PeerConfiguration::default()).unwrap(),
         session.create_peer(PeerConfiguration::default()).unwrap(),
@@ -349,7 +348,6 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         let mut timestamp = timestamp;
         let (received, retained) = measure(&mut session, source, receiver, &mut timestamp);
         assert!(received > 20.0, "PCM did not traverse the negotiated call");
-        assert_eq!(failure.failure(), None);
         session.close_media_sink(receiver).unwrap();
         session.attach_encoded_audio(receiver).unwrap();
         assert!(session.attach_pcm(receiver).is_err());
@@ -363,7 +361,6 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
         session.shutdown().unwrap();
         session.shutdown().unwrap();
         drop(session);
-        assert_eq!(failure.failure(), None);
         let world = ControlledWorld::acquire(9307, Duration::from_secs(1)).unwrap();
         assert_eq!(world.pump(0).dispatched, 0);
         retained

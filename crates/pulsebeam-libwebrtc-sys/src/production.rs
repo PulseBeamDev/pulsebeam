@@ -345,10 +345,7 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     pcm_audio: bool,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
-    field_trials: Option<crate::FieldTrials>,
-    task_queue_factory: Option<crate::TaskQueueFactory>,
-    randomness: Option<crate::RandomnessLease>,
-    environment_factory: Option<crate::EnvironmentFactory>,
+    environment: crate::EnvironmentBuilder,
 }
 
 impl<R: SessionRuntime> SessionBuilder<R> {
@@ -389,25 +386,8 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self.factory.audio_layer = layer;
         self
     }
-    /// Select a thread-safe production scheduler. Controlled factories remain
-    /// excluded from the actor resource graph.
-    pub fn task_queue_factory(mut self, factory: &crate::TaskQueueFactory) -> Self {
-        self.task_queue_factory = Some(factory.clone());
-        self
-    }
-
-    /// Retain the selected process-global installation through native creation,
-    /// actor migration and final dependent-resource release. This does not
-    /// reseed randomness or install a controlled clock/scheduler.
-    pub fn randomness(mut self, lease: &crate::RandomnessLease) -> Self {
-        self.randomness = Some(lease.clone());
-        self
-    }
-
-    /// Snapshot a reusable owning environment factory. No local peer/thread
-    /// handles are imported. Individual environment selections override it.
-    pub fn environment_factory(mut self, factory: &crate::EnvironmentFactory) -> Self {
-        self.environment_factory = Some(factory.clone());
+    pub fn environment(mut self, environment: crate::EnvironmentBuilder) -> Self {
+        self.environment = environment;
         self
     }
 
@@ -419,11 +399,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
 
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
         self.factory.event_log_factory = Some(Arc::new(factory));
-        self
-    }
-
-    pub fn field_trials(mut self, view: crate::FieldTrials) -> Self {
-        self.field_trials = Some(view);
         self
     }
 
@@ -521,16 +496,13 @@ impl<R: SessionRuntime> Session<R> {
     /// supplies dependencies; all session operations use this same graph.
     pub fn with_runtime(runtime: R, config: SessionConfig) -> SessionBuilder<R> {
         SessionBuilder {
+            environment: runtime.environment_builder(),
             runtime,
             config,
-            randomness: None,
-            environment_factory: None,
             factory: Default::default(),
             pcm_audio: true,
             temporal_fps: None,
             simulcast: false,
-            field_trials: None,
-            task_queue_factory: None,
         }
     }
 
@@ -566,16 +538,13 @@ impl<R: SessionRuntime> Session<R> {
     fn build(options: SessionBuilder<R>) -> Result<Self, PeerError> {
         // Keep the runtime until error-path provider cleanup has finished.
         let SessionBuilder {
-            mut runtime,
+            runtime,
             factory,
-            randomness,
-            environment_factory,
+            environment,
             config,
             pcm_audio,
             temporal_fps,
             simulcast,
-            field_trials,
-            task_queue_factory,
         } = options;
         if config
             .video_format
@@ -598,49 +567,18 @@ impl<R: SessionRuntime> Session<R> {
             })
             .transpose()
             .map_err(codec_error)?;
-        let audio_encoder = if pcm_audio {
-            crate::AudioEncoderFactory::builtin()
-        } else {
-            crate::AudioEncoderFactory::with_opus_frames()
-        }
-        .map_err(codec_error)?;
         let video_encoder = match &input {
             Some(input) => input.encoder_factory(),
             None => crate::VideoEncoderFactoryHandle::builtin().map_err(codec_error)?,
         };
         let readiness = Arc::new(Readiness::default());
-        let mut builder =
-            runtime::configure(&mut runtime, factory.into_builder()).readiness(readiness.clone());
-        if let Some(factory) = &task_queue_factory {
-            runtime::validate_queues(&runtime, Some(factory.is_cooperative()))?;
-        }
-        if environment_factory.is_some()
-            || field_trials.is_some()
-            || task_queue_factory.is_some()
-            || randomness.is_some()
-        {
-            let mut environment = match environment_factory {
-                Some(factory) => factory,
-                None => runtime::environment_factory(&runtime)?,
-            };
-            let configure = || -> Result<crate::Environment, crate::BuildEnvironmentError> {
-                if let Some(factory) = task_queue_factory {
-                    environment.set_task_queue_factory(&factory)?;
-                }
-                if let Some(view) = field_trials {
-                    environment.set_field_trials(view)?;
-                }
-                if let Some(lease) = randomness {
-                    environment.set_randomness(&lease)?;
-                }
-                environment.create()
-            };
-            let environment = configure()
-                .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?;
-            runtime::validate_queues(&runtime, environment.cooperative_queues())?;
-            builder = builder.environment(environment);
-        }
-        let factory = builder.build(audio_encoder, video_encoder)?;
+        let factory = factory.build(
+            runtime::controlled(&runtime)?,
+            environment,
+            readiness.clone(),
+            pcm_audio,
+            video_encoder,
+        )?;
         // Only the threaded runtime reserves a cleanup worker. Managed
         // construction and final teardown never start that background role.
         let retirement = runtime::reserve(&runtime)?;
@@ -1091,13 +1029,6 @@ impl<R: SessionRuntime> Session<R> {
             )
         })?;
         self.create_video_source_with_profile(input.default_profile())
-    }
-
-    pub fn audio_encoder_failure_observer(
-        &mut self,
-    ) -> Result<crate::AudioEncoderSdkFailureObserver, PeerError> {
-        self.check_open()?;
-        Ok(self.factory.audio_encoder_failure_observer())
     }
 
     #[cfg(feature = "native")]

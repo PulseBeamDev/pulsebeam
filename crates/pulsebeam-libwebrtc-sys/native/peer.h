@@ -22,7 +22,6 @@ class Thread;
 namespace pulsebeam::webrtc_sys {
 
 struct EncodedFrameSelection;
-struct Environment;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
 class NativeRtpSender;
@@ -31,16 +30,13 @@ enum class SrtpPreference : std::uint8_t;
 struct FfiAudioDevice;
 enum class AudioDeviceLayer : std::uint8_t;
 struct FfiAudioProcessingConfig;
-class NativeAudioEncoderFailureObserver;
 struct FfiDescriptionSnapshot;
 struct FfiPeerEvent;
 struct FfiPeerEventObservation;
-class NativeAudioEncoderFactory;
 class NativeDataChannel;
 class NativeEnvironment;
 class NativeRtcEventLogFactory;
-class NativeNetworkManagerProvider;
-class NativePacketSocketFactoryProvider;
+class NativeNetworkEndpoint;
 class NativeDriverThread;
 struct RustTask;
 class NativeVideoEncoderFactory;
@@ -109,19 +105,15 @@ private:
 
 std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeEnvironment &environment, const NativeDriverThread *driver,
-    const NativeNetworkManagerProvider *network_manager,
+    const NativeNetworkEndpoint *endpoint,
     bool loopback_only,
-    const NativePacketSocketFactoryProvider *packet_socket_factory,
-    const NativeAudioEncoderFactory &audio_encoder,
+    bool pcm_audio,
     const NativeVideoEncoderFactory &video_encoder,
-    rust::Box<Environment> video_creation_environment,
-    bool production_system_clock, AudioDeviceLayer audio_layer,
+    AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
     const NativeReadiness *readiness,
     std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing,
     rust::String &error) noexcept;
-std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(
-    const NativePeerConnectionFactory&) noexcept;
 rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
 bool factory_audio_devices(const NativePeerConnectionFactory &factory,
                            bool recording, rust::Vec<FfiAudioDevice> &devices,

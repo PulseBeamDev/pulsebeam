@@ -917,7 +917,6 @@ struct NativePeerConnectionFactory::State {
   webrtc::scoped_refptr<webrtc::AudioDeviceModule> audio_device;
   webrtc::scoped_refptr<webrtc::AudioProcessing> audio_processing;
   FfiAudioProcessingConfig processing_config{};
-  std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_encoder;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
   std::shared_ptr<PeerCallCreationContext> call_creation;
   webrtc::Thread* network_thread = nullptr;
@@ -1068,13 +1067,10 @@ void NativePeerConnection::release_audio_receiver(
 std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeEnvironment& environment,
     const NativeDriverThread* driver,
-    const NativeNetworkManagerProvider* network_manager,
+    const NativeNetworkEndpoint* endpoint,
     bool loopback_only,
-    const NativePacketSocketFactoryProvider* packet_socket_factory,
-    const NativeAudioEncoderFactory& audio_encoder,
+    bool pcm_audio,
     const NativeVideoEncoderFactory& video_encoder,
-    rust::Box<Environment> video_creation_environment,
-    bool production_system_clock,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
     const NativeReadiness* readiness,
@@ -1122,17 +1118,11 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   }
   if (loopback_only) {
     dependencies.network_manager = loopback_network_manager();
-  } else if (network_manager) {
-    dependencies.network_manager = network_manager->Create();
-    if (!dependencies.network_manager) {
-      error = "failed to create the network manager";
-      return nullptr;
-    }
-  }
-  if (packet_socket_factory) {
-    dependencies.packet_socket_factory = packet_socket_factory->Create();
-    if (!dependencies.packet_socket_factory) {
-      error = "failed to create the packet socket factory";
+  } else if (endpoint) {
+    dependencies.network_manager = endpoint->CreateManager();
+    dependencies.packet_socket_factory = endpoint->CreateSockets();
+    if (!dependencies.network_manager || !dependencies.packet_socket_factory) {
+      error = "failed to attach controlled network endpoint";
       return nullptr;
     }
   }
@@ -1181,15 +1171,13 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     headless_audio_device = webrtc::make_ref_counted<HeadlessAudioDevice>();
     dependencies.adm = headless_audio_device;
   }
-  auto video_retention = std::make_shared<rust::Box<Environment>>(
-      std::move(video_creation_environment));
-  auto installed_audio_encoder = audio_installed_encoder_factory(
-      audio_encoder, environment, video_retention, production_system_clock);
-  if (!installed_audio_encoder) { error = "audio encoder clock retention failed"; return nullptr; }
-  dependencies.audio_encoder_factory = installed_audio_encoder->factory();
-  dependencies.audio_decoder_factory = audio_encoder.opus_transformer()
-      ? webrtc::CreateAudioDecoderFactory<webrtc::AudioDecoderOpus>()
-      : webrtc::CreateBuiltinAudioDecoderFactory();
+  if (pcm_audio) {
+    dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+    dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+  } else {
+    dependencies.audio_encoder_factory = opus_carrier_factory(state->opus_transformer);
+    dependencies.audio_decoder_factory = webrtc::CreateAudioDecoderFactory<webrtc::AudioDecoderOpus>();
+  }
   dependencies.video_encoder_factory =
       std::make_unique<BorrowedVideoEncoderFactory>(video_encoder, environment);
   dependencies.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
@@ -1240,8 +1228,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->audio_device = std::move(platform_audio_device);
   state->audio_processing = std::move(processing_selection->module);
   state->processing_config = processing;
-  state->audio_encoder = std::move(installed_audio_encoder);
-  state->opus_transformer = audio_encoder.opus_transformer();
   state->factory = std::move(factory);
   state->call_creation = std::move(call_creation);
   return std::make_unique<NativePeerConnectionFactory>(std::move(state));
@@ -1277,11 +1263,6 @@ rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
     out.push_back(rtp_codec_capability_fields(std::move(codec)));
   }
   return out;
-}
-
-std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(
-    const NativePeerConnectionFactory& factory) noexcept {
-  return audio_installed_encoder_failure_observer(*factory.state()->audio_encoder);
 }
 
 bool factory_audio_devices(const NativePeerConnectionFactory& factory,

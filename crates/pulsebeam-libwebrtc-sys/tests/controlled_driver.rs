@@ -45,11 +45,6 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     let remote_ip = Ipv4Addr::new(10, 30, 0, 2).into();
     assert!(network.add_dns_record("", remote_ip).is_err());
     network.add_dns_record("relay.test", remote_ip).unwrap();
-    endpoint
-        .packet_socket_factory()
-        .unwrap()
-        .require_dns()
-        .unwrap();
     let mut sender = endpoint.bind_udp(4100).unwrap();
     let mut receiver = remote.bind_udp(4200).unwrap();
     sender
@@ -82,7 +77,7 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     let wrong = TaskQueueFactory::cooperative(&mismatched).unwrap();
     assert!(
         Session::with_runtime(runtime(), Default::default())
-            .task_queue_factory(&wrong)
+            .environment(Environment::builder().task_queue_factory(&wrong))
             .build()
             .is_err()
     );

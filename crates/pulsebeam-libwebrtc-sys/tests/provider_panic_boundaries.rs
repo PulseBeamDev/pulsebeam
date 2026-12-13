@@ -5,25 +5,6 @@ use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::sync::atomic::Ordering;
 
-#[test]
-fn explicit_environment_close_releases_its_leases_but_not_retained_aliases() {
-    let lease = RandomnessLease::acquire(0x404).unwrap();
-    let mut environment = Environment::builder().randomness(&lease).build().unwrap();
-    let mut retained = environment.clone();
-    drop(lease);
-    environment.close();
-    assert!(matches!(
-        RandomnessLease::acquire(0x405),
-        Err(RandomnessLeaseError::AlreadyAcquired)
-    ));
-    retained.close();
-    let replacement = RandomnessLease::acquire(0x405)
-        .expect("closed environment handles must release their own Rust-only leases");
-    environment.close();
-    retained.close();
-    drop(replacement);
-}
-
 struct PanicFactory {
     created: Shared<CallbackCount>,
     dropped: Shared<CallbackCount>,

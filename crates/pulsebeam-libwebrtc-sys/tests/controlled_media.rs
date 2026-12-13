@@ -1198,16 +1198,6 @@ fn run_media_with_logs(
                     .is_none()
             );
         }
-        for endpoint in &mut peers {
-            assert!(
-                endpoint
-                    .session
-                    .audio_encoder_failure_observer()
-                    .unwrap()
-                    .failure()
-                    .is_none()
-            );
-        }
         observations.trace
     };
     // All native roots have gone away; only passive owned outputs survive.

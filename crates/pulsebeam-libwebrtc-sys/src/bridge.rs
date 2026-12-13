@@ -135,90 +135,9 @@ pub(super) mod ffi {
         template_id: i32,
     }
 
-    struct FfiAudioCodecParameter {
-        key: Vec<u8>,
-        value: Vec<u8>,
-    }
-    struct FfiSdpAudioFormat {
-        name: Vec<u8>,
-        clockrate_hz: i32,
-        num_channels: usize,
-        parameters: Vec<FfiAudioCodecParameter>,
-    }
-    struct FfiAudioCodecInfo {
-        sample_rate_hz: i32,
-        num_channels: usize,
-        default_bitrate_bps: i32,
-        min_bitrate_bps: i32,
-        max_bitrate_bps: i32,
-        allow_comfort_noise: bool,
-        supports_network_adaption: bool,
-    }
-    struct FfiAudioCodecSpec {
-        format: FfiSdpAudioFormat,
-        info: FfiAudioCodecInfo,
-    }
-
-    struct FfiAudioEncoderQuery {
-        valid: bool,
-        present: bool,
-        info: FfiAudioCodecInfo,
-    }
-    struct FfiAudioEncoderCreation {
-        valid: bool,
-        encoder: UniquePtr<NativeAudioEncoder>,
-    }
-    struct FfiAudioEncodedInfoLeaf {
-        encoded_bytes: usize,
-        encoded_timestamp: u32,
-        payload_type: i32,
-        send_even_if_empty: bool,
-        speech: bool,
-        encoder_type: i32,
-    }
-    struct FfiAudioEncoderOutput {
-        status: u8,
-        bytes: Vec<u8>,
-        primary: FfiAudioEncodedInfoLeaf,
-        redundant: Vec<FfiAudioEncodedInfoLeaf>,
-    }
-    struct FfiAudioEncoderInfo {
-        sample_rate_hz: i32,
-        num_channels: usize,
-        rtp_timestamp_rate_hz: i32,
-        next_packet_frames: usize,
-        maximum_packet_frames: usize,
-        target_bitrate_bps: i32,
-        dtx: bool,
-    }
-
-    struct FfiAudioDecoderCreation {
-        valid: bool,
-        decoder: UniquePtr<NativeAudioDecoder>,
-    }
-    struct FfiParsedAudioFrame {
+    struct StockOpusPacket {
         timestamp: u32,
-        priority: i32,
-        frame: UniquePtr<NativeDecodableAudioFrame>,
-    }
-    struct FfiParsedAudioFrames {
-        valid: bool,
-        frames: Vec<FfiParsedAudioFrame>,
-    }
-    struct FfiDecodedAudio {
-        status: u8,
-        speech_type: i32,
-        samples: Vec<i16>,
-    }
-    struct FfiAudioPacketInfo {
-        valid: bool,
-        duration: i32,
-        redundant_duration: i32,
-        has_fec: bool,
-    }
-    struct FfiAudioPlc {
-        valid: bool,
-        samples: Vec<i16>,
+        payload: Vec<u8>,
     }
 
     struct FfiCodecParameter {
@@ -539,7 +458,6 @@ pub(super) mod ffi {
             payload_type: u8,
             data: &[u8],
         );
-        type RustEnvironmentFactoryRetention;
         type RustRtcEventLogFactory;
         type RustRtcEventLog;
         fn rust_event_log_create(
@@ -668,14 +586,11 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeRtcEventLogFactory>;
         type NativeEnvironment;
         type NativeManualClock;
-        type NativeRandomnessLease;
         type NativeTaskQueue;
         type NativeTaskQueueFactory;
         type NativeDriverThread;
         type NativeSimulatedNetwork;
         type NativeNetworkEndpoint;
-        type NativeNetworkManagerProvider;
-        type NativePacketSocketFactoryProvider;
         type NativeSimulatedUdpSocket;
         type NativeOutboundPacket;
         type NativeReceivedPacket;
@@ -711,11 +626,6 @@ pub(super) mod ffi {
             status: &mut i32,
         ) -> UniquePtr<NativeVideoFrame>;
         fn video_decoder_product_release(product: Pin<&mut NativeVideoDecoderProduct>) -> i32;
-        type NativeAudioEncoderFactory;
-        type NativeAudioEncoder;
-        type NativeAudioDecoderFactory;
-        type NativeAudioDecoder;
-        type NativeDecodableAudioFrame;
         fn video_frame_from_i420(
             info: FfiVideoFrameInfo,
             data: &[u8],
@@ -894,7 +804,6 @@ pub(super) mod ffi {
         fn new_manual_clock(initial_time_us: i64) -> UniquePtr<NativeManualClock>;
         fn manual_clock_time_us(clock: &NativeManualClock) -> i64;
         fn advance_manual_clock(clock: &NativeManualClock, delta_us: i64) -> bool;
-        fn system_clock_time_us() -> i64;
 
         fn new_default_task_queue_factory() -> UniquePtr<NativeTaskQueueFactory>;
         fn new_cooperative_task_queue_factory(
@@ -929,42 +838,8 @@ pub(super) mod ffi {
             field_trials: UniquePtr<NativeFieldTrials>,
             event_log: Box<RustRtcEventLog>,
         ) -> UniquePtr<NativeEnvironment>;
-        type NativeEnvironmentFactory;
-        fn new_environment_factory() -> UniquePtr<NativeEnvironmentFactory>;
-        fn environment_factory_from_environment(
-            environment: &NativeEnvironment,
-        ) -> UniquePtr<NativeEnvironmentFactory>;
-        fn clone_environment_factory(
-            factory: &NativeEnvironmentFactory,
-        ) -> UniquePtr<NativeEnvironmentFactory>;
-        fn environment_factory_set_trials(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            trials: UniquePtr<NativeFieldTrials>,
-        );
-        fn environment_factory_set_manual_clock(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            clock: &NativeManualClock,
-        );
-        fn environment_factory_set_queues(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            queues: &NativeTaskQueueFactory,
-        );
-        fn environment_factory_set_log(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            log: Box<RustRtcEventLog>,
-        );
-        fn environment_factory_create(
-            factory: &NativeEnvironmentFactory,
-            retention: Box<RustEnvironmentFactoryRetention>,
-        ) -> UniquePtr<NativeEnvironment>;
-        fn environment_default_queue_metadata(
-            environment: &NativeEnvironment,
-        ) -> UniquePtr<NativeTaskQueueFactory>;
         type NativeFieldTrials;
         fn parse_field_trials(configuration: &str) -> UniquePtr<NativeFieldTrials>;
-        fn h264_receiver_trials(
-            inherited: UniquePtr<NativeFieldTrials>,
-        ) -> UniquePtr<NativeFieldTrials>;
         fn environment_field_trials(
             environment: &NativeEnvironment,
         ) -> UniquePtr<NativeFieldTrials>;
@@ -977,46 +852,15 @@ pub(super) mod ffi {
             retained: Box<RustRuntimeEnvironmentRetention>,
         ) -> UniquePtr<NativeEnvironment>;
         fn clone_environment(environment: &NativeEnvironment) -> UniquePtr<NativeEnvironment>;
-        fn environment_task_queue_factory(
-            environment: &NativeEnvironment,
-            selected: &NativeTaskQueueFactory,
-        ) -> UniquePtr<NativeTaskQueueFactory>;
         fn environment_timestamp(environment: &NativeEnvironment) -> i64;
         fn environment_uses_system_clock(environment: &NativeEnvironment) -> bool;
-        fn bind_environment_selection(
-            environment: UniquePtr<NativeEnvironment>,
-            selected: &NativeEnvironment,
-        ) -> UniquePtr<NativeEnvironment>;
-        fn environment_clock_identity_matches(
-            environment: &NativeEnvironment,
-            other: &NativeEnvironment,
-        ) -> bool;
-        fn environment_queue_factory_identity_matches(
-            environment: &NativeEnvironment,
-            other: &NativeEnvironment,
-        ) -> bool;
-        fn environment_context_retention_contract(
-            environment: &NativeEnvironment,
-            other: &NativeEnvironment,
-        ) -> bool;
-
-        fn new_seeded_randomness(seed: u64) -> UniquePtr<NativeRandomnessLease>;
-        fn next_seeded_random_u64(lease: &NativeRandomnessLease) -> u64;
-
-        fn new_driver_thread(clock: &NativeManualClock) -> UniquePtr<NativeDriverThread>;
         fn new_seeded_driver_thread(
             clock: &NativeManualClock,
             seed: u64,
         ) -> UniquePtr<NativeDriverThread>;
         fn driver_pump(driver: &NativeDriverThread, budget: usize) -> usize;
-        fn driver_run_ready(driver: &NativeDriverThread) -> bool;
-        fn test_driver_lifecycle_yield(
-            driver: &NativeDriverThread,
-            factory: &NativeTaskQueueFactory,
-        ) -> bool;
         fn driver_next_deadline_us(driver: &NativeDriverThread) -> i64;
         fn driver_is_current(driver: &NativeDriverThread) -> bool;
-        fn new_simulated_network(clock: &NativeManualClock) -> UniquePtr<NativeSimulatedNetwork>;
         fn new_controlled_simulated_network(
             clock: &NativeManualClock,
             driver: &NativeDriverThread,
@@ -1031,22 +875,8 @@ pub(super) mod ffi {
             ip: &[u8],
             error: &mut u8,
         ) -> UniquePtr<NativeNetworkEndpoint>;
-        fn close_network_endpoint(endpoint: Pin<&mut NativeNetworkEndpoint>);
-        fn new_network_manager_provider(
-            endpoint: &NativeNetworkEndpoint,
-        ) -> UniquePtr<NativeNetworkManagerProvider>;
-        fn network_manager_provider_is_valid(provider: &NativeNetworkManagerProvider) -> bool;
-        fn new_packet_socket_factory_provider(
-            endpoint: &NativeNetworkEndpoint,
-        ) -> UniquePtr<NativePacketSocketFactoryProvider>;
-        fn packet_socket_factory_supports_udp(provider: &NativePacketSocketFactoryProvider)
-        -> bool;
-        fn packet_socket_factory_supports_tcp(provider: &NativePacketSocketFactoryProvider)
-        -> bool;
-        fn packet_socket_factory_supports_dns(provider: &NativePacketSocketFactoryProvider)
-        -> bool;
         fn create_simulated_udp_socket(
-            provider: &NativePacketSocketFactoryProvider,
+            endpoint: &NativeNetworkEndpoint,
             port: u16,
             error: &mut u8,
         ) -> UniquePtr<NativeSimulatedUdpSocket>;
@@ -1103,70 +933,10 @@ pub(super) mod ffi {
             format: &FfiCodecFormat,
             temporal: bool,
         ) -> UniquePtr<NativeVideoEncoderFactory>;
-        fn new_builtin_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
-        fn new_opus_carrier_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
-        fn audio_encoder_opus_handoff_failures(factory: &NativeAudioEncoderFactory) -> u64;
-        fn new_builtin_audio_decoder_factory() -> UniquePtr<NativeAudioDecoderFactory>;
+        fn encode_stock_opus(pcm: &[i16], stereo: bool) -> Vec<StockOpusPacket>;
+        fn decode_stock_opus(payload: &[u8], timestamp: u32) -> Vec<i16>;
         fn new_builtin_video_encoder_factory() -> UniquePtr<NativeVideoEncoderFactory>;
         fn new_builtin_video_decoder_factory() -> UniquePtr<NativeVideoDecoderFactory>;
-        fn audio_encoder_formats(factory: &NativeAudioEncoderFactory) -> Vec<FfiAudioCodecSpec>;
-        fn audio_encoder_query(
-            factory: &NativeAudioEncoderFactory,
-            format: &FfiSdpAudioFormat,
-        ) -> FfiAudioEncoderQuery;
-        fn audio_encoder_create(
-            factory: &NativeAudioEncoderFactory,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            payload_type: i32,
-        ) -> FfiAudioEncoderCreation;
-        type NativeAudioEncoderFailureObserver;
-        fn audio_encoder_sdk_failure(source: &NativeAudioEncoderFailureObserver) -> u32;
-        fn audio_encoder_sdk_failure_clone(
-            source: &NativeAudioEncoderFailureObserver,
-        ) -> UniquePtr<NativeAudioEncoderFailureObserver>;
-        fn audio_encoder_info(encoder: &NativeAudioEncoder) -> FfiAudioEncoderInfo;
-        fn audio_encoder_encode(
-            encoder: &NativeAudioEncoder,
-            timestamp: u32,
-            audio: &[i16],
-        ) -> FfiAudioEncoderOutput;
-        fn audio_encoder_reset(encoder: &NativeAudioEncoder);
-        fn audio_encoder_set_dtx(encoder: &NativeAudioEncoder, enable: bool) -> bool;
-        fn audio_encoder_set_target_bitrate(encoder: &NativeAudioEncoder, bitrate: i32) -> bool;
-        fn audio_encoder_on_target_bitrate(encoder: &NativeAudioEncoder, bitrate: i32) -> bool;
-        fn audio_encoder_on_packet_loss(encoder: &NativeAudioEncoder, fraction: f32) -> u8;
-        fn audio_decoder_formats(factory: &NativeAudioDecoderFactory) -> Vec<FfiAudioCodecSpec>;
-        fn audio_decoder_supported(
-            factory: &NativeAudioDecoderFactory,
-            format: &FfiSdpAudioFormat,
-        ) -> i8;
-        fn audio_decoder_create(
-            factory: &NativeAudioDecoderFactory,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-        ) -> FfiAudioDecoderCreation;
-        fn audio_decoder_sample_rate(decoder: &NativeAudioDecoder) -> i32;
-        fn audio_decoder_channels(decoder: &NativeAudioDecoder) -> usize;
-        fn audio_decoder_reset(decoder: &NativeAudioDecoder);
-        fn audio_decoder_error_code(decoder: &NativeAudioDecoder) -> i32;
-        fn audio_decoder_packet_info(
-            decoder: &NativeAudioDecoder,
-            encoded: &[u8],
-        ) -> FfiAudioPacketInfo;
-        fn audio_decoder_parse(
-            decoder: &NativeAudioDecoder,
-            encoded: &[u8],
-            timestamp: u32,
-        ) -> FfiParsedAudioFrames;
-        fn audio_decoder_generate_plc(
-            decoder: &NativeAudioDecoder,
-            requested_samples: usize,
-            prefix: &[i16],
-        ) -> FfiAudioPlc;
-        fn audio_frame_duration(frame: &NativeDecodableAudioFrame) -> usize;
-        fn audio_frame_is_dtx(frame: &NativeDecodableAudioFrame) -> bool;
-        fn audio_frame_decode(frame: &NativeDecodableAudioFrame) -> FfiDecodedAudio;
         fn video_scalability_mode_valid(name: &str) -> bool;
         fn same_video_codec(offer: &FfiCodecFormat, requested: &FfiCodecFormat) -> bool;
         fn native_encoded_frame_width(frame: &NativeEncodedVideoFrame) -> u32;
@@ -1194,13 +964,10 @@ pub(super) mod ffi {
         unsafe fn new_peer_connection_factory(
             environment: &NativeEnvironment,
             driver: *const NativeDriverThread,
-            network_manager: *const NativeNetworkManagerProvider,
+            endpoint: *const NativeNetworkEndpoint,
             loopback_only: bool,
-            packet_socket_factory: *const NativePacketSocketFactoryProvider,
-            audio_encoder: &NativeAudioEncoderFactory,
+            pcm_audio: bool,
             video_encoder: &NativeVideoEncoderFactory,
-            video_creation_environment: Box<Environment>,
-            production_system_clock: bool,
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
             readiness: *const NativeReadiness,
@@ -1209,9 +976,6 @@ pub(super) mod ffi {
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;
         fn srtp_profiles(preference: SrtpPreference) -> Vec<u16>;
-        fn factory_audio_encoder_failure_observer(
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeAudioEncoderFailureObserver>;
         fn factory_audio_devices(
             factory: &NativePeerConnectionFactory,
             recording: bool,

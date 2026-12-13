@@ -18,7 +18,10 @@ impl RtcEventLogFactory for Observe {
 fn peer_field_trials_override_native_environment_without_changing_factory_defaults() {
     let views = ObservedViews::default();
     let mut session = Session::builder(SessionConfig::default())
-        .field_trials(FieldTrials::parse("Factory-Owned/EnabledDefault/").unwrap())
+        .environment(
+            Environment::builder()
+                .field_trials(FieldTrials::parse("Factory-Owned/EnabledDefault/").unwrap()),
+        )
         .event_log_factory(Observe(views.clone()))
         .build()
         .unwrap();

@@ -5,12 +5,7 @@
 #include "pulsebeam-webrtc-sys/native/video.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cfloat>
-#include <cmath>
-#if defined(__linux__) && defined(__x86_64__)
-#endif
-#include <cstring>
+#include <array>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -25,15 +20,9 @@
 #include "api/audio/audio_frame.h"
 #include "api/audio_codecs/audio_decoder.h"
 #include "api/audio_codecs/audio_decoder_factory.h"
-#include "system_wrappers/include/clock.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
-#include "api/audio_codecs/opus/audio_decoder_opus.h"
-#include "api/audio_codecs/opus/audio_decoder_multi_channel_opus.h"
-#include "api/audio_codecs/opus/audio_encoder_multi_channel_opus_config.h"
-#include "common_audio/smoothing_filter.h"
-#include "rtc_base/string_encode.h"
 #include "api/environment/environment_factory.h"
 #include "api/rtp_headers.h"
 #include "api/make_ref_counted.h"
@@ -56,8 +45,6 @@
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder.h"
 #include "api/video_codecs/video_encoder_factory.h"
-#include "modules/audio_coding/codecs/opus/audio_coder_opus_common.h"
-#include "modules/audio_coding/codecs/opus/audio_encoder_opus.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "media/engine/simulcast_encoder_adapter.h"
@@ -81,64 +68,7 @@ class NativeEncodedImageCallback final {
   webrtc::H264PacketizationMode h264_packetization_mode =
       webrtc::H264PacketizationMode::NonInterleaved;
 };
-struct NativeAudioEncoderFactory::State {
-  bool selected_builtin = false;  // Proven at creation, never inferred from SDP.
-  webrtc::scoped_refptr<webrtc::AudioEncoderFactory> factory;
-  webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
-  std::shared_ptr<std::atomic<std::uint64_t>> handoff_failures;
-};
-struct NativeAudioDecoderFactory::State {
-  webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory;
-};
-
 namespace {
-
-std::string AudioString(const rust::Vec<std::uint8_t>& bytes) {
-  if (bytes.empty()) return {};
-  return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-}
-rust::Vec<std::uint8_t> AudioBytes(const std::string& value) {
-  rust::Vec<std::uint8_t> result;
-  result.reserve(value.size());
-  for (const unsigned char byte : value) result.push_back(byte);
-  return result;
-}
-webrtc::SdpAudioFormat ToNative(const FfiSdpAudioFormat& format) {
-  webrtc::CodecParameterMap parameters;
-  for (const auto& entry : format.parameters) {
-    parameters.emplace(AudioString(entry.key), AudioString(entry.value));
-  }
-  return webrtc::SdpAudioFormat(AudioString(format.name), format.clockrate_hz,
-                              format.num_channels, std::move(parameters));
-}
-FfiSdpAudioFormat FromNative(const webrtc::SdpAudioFormat& format) {
-  FfiSdpAudioFormat result;
-  result.name = AudioBytes(format.name);
-  result.clockrate_hz = format.clockrate_hz;
-  result.num_channels = format.num_channels;
-  for (const auto& [key, value] : format.parameters) {
-    result.parameters.push_back(FfiAudioCodecParameter{AudioBytes(key), AudioBytes(value)});
-  }
-  return result;
-}
-FfiAudioCodecInfo FromNative(const webrtc::AudioCodecInfo& info) {
-  return FfiAudioCodecInfo{info.sample_rate_hz, info.num_channels,
-      info.default_bitrate_bps, info.min_bitrate_bps, info.max_bitrate_bps,
-      info.allow_comfort_noise, info.supports_network_adaption};
-}
-webrtc::AudioCodecInfo AudioInfo(const FfiAudioCodecInfo& info) {
-  // Serialization does not consume codec capabilities. Start with a valid
-  // constructor, then preserve even externally observed invalid metadata.
-  webrtc::AudioCodecInfo result(8000, 1, 0);
-  result.sample_rate_hz = info.sample_rate_hz;
-  result.num_channels = info.num_channels;
-  result.default_bitrate_bps = info.default_bitrate_bps;
-  result.min_bitrate_bps = info.min_bitrate_bps;
-  result.max_bitrate_bps = info.max_bitrate_bps;
-  result.allow_comfort_noise = info.allow_comfort_noise;
-  result.supports_network_adaption = info.supports_network_adaption;
-  return result;
-}
 
 webrtc::SdpVideoFormat ToNative(const FfiCodecFormat &format) {
   std::map<std::string, std::string> parameters;
@@ -662,40 +592,6 @@ NativeVideoDecoderFactory::factory() const noexcept {
   return *factory_;
 }
 
-NativeAudioEncoderFactory::NativeAudioEncoderFactory(
-    std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeAudioEncoderFactory::~NativeAudioEncoderFactory() = default;
-const NativeAudioEncoderFactory::State &
-NativeAudioEncoderFactory::state() const noexcept {
-  return *state_;
-}
-webrtc::scoped_refptr<webrtc::AudioEncoderFactory>
-NativeAudioEncoderFactory::factory() const noexcept {
-  return state_->factory;
-}
-webrtc::scoped_refptr<webrtc::FrameTransformerInterface>
-NativeAudioEncoderFactory::opus_transformer() const noexcept {
-  return state_->opus_transformer;
-}
-std::uint64_t audio_encoder_opus_handoff_failures(
-    const NativeAudioEncoderFactory& factory) noexcept {
-  const auto& counter = factory.state().handoff_failures;
-  return counter ? counter->load() : 0;
-}
-NativeAudioDecoderFactory::NativeAudioDecoderFactory(
-    std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeAudioDecoderFactory::~NativeAudioDecoderFactory() = default;
-const NativeAudioDecoderFactory::State &
-NativeAudioDecoderFactory::state() const noexcept {
-  return *state_;
-}
-webrtc::scoped_refptr<webrtc::AudioDecoderFactory>
-NativeAudioDecoderFactory::factory() const noexcept {
-  return state_->factory;
-}
-
 std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
                           const FfiCodecFormat& format, bool temporal) noexcept {
@@ -721,11 +617,6 @@ struct OpusEmissionSlot {
 // construction with a non-null transformer does NOT satisfy this invariant.
 class OpusMetadataTransformer : public webrtc::FrameTransformerInterface {
  public:
-  OpusMetadataTransformer()
-      : failures_(std::make_shared<std::atomic<std::uint64_t>>(0)) {}
-  std::shared_ptr<std::atomic<std::uint64_t>> failures() const {
-    return failures_;
-  }
   void Begin(webrtc::TaskQueueBase* queue,
              const std::shared_ptr<OpusEmissionSlot>& slot) {
     { std::lock_guard lock(slot->mutex); slot->pending.reset(); }
@@ -751,7 +642,7 @@ class OpusMetadataTransformer : public webrtc::FrameTransformerInterface {
   void RegisterTransformedFrameCallback(
       webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback) override {
     auto* queue = webrtc::TaskQueueBase::Current();
-    if (!queue || !callback) { ++*failures_; return; }
+    if (!queue || !callback) return;
     auto replacement = std::make_shared<StockFrameCallbackSlot>(std::move(callback));
     std::shared_ptr<StockFrameCallbackSlot> retired;
     {
@@ -791,7 +682,6 @@ class OpusMetadataTransformer : public webrtc::FrameTransformerInterface {
     }
     if (!emission || !callback || !frame ||
         frame->GetDirection() != webrtc::TransformableFrameInterface::Direction::kSender) {
-      ++*failures_;
       return;
     }
     if (emission->has_level) {
@@ -799,17 +689,15 @@ class OpusMetadataTransformer : public webrtc::FrameTransformerInterface {
       const bool voice = audio->Type() ==
           webrtc::TransformableAudioFrameInterface::FrameType::kAudioFrameSpeech;
       if (!audio->CanSetAudioLevel() || voice != emission->voice) {
-        ++*failures_;
         return;
       }
       audio->SetAudioLevel(emission->level);
     }
     // The slot admits only a live generation and pins unregister until the
-    // native call returns, without a lock across an injected scheduler post.
+    // native call returns without holding a lock across task posting.
     callback->OnTransformedFrame(std::move(frame));
   }
  private:
-  std::shared_ptr<std::atomic<std::uint64_t>> failures_;
   std::mutex mutex_;
   std::unordered_map<const webrtc::TaskQueueBase*, std::weak_ptr<OpusEmissionSlot>>
       emissions_;
@@ -1010,32 +898,11 @@ class OpusCarrierFactory : public webrtc::AudioEncoderFactory {
 };
 } // namespace
 
-std::unique_ptr<NativeAudioEncoderFactory>
-new_opus_carrier_audio_encoder_factory() noexcept {
-  auto state = std::make_unique<NativeAudioEncoderFactory::State>();
-  auto transformer = webrtc::make_ref_counted<OpusMetadataTransformer>();
-  state->handoff_failures = transformer->failures();
-  state->opus_transformer = transformer;
-  state->factory = webrtc::make_ref_counted<OpusCarrierFactory>(std::move(transformer));
-  return std::make_unique<NativeAudioEncoderFactory>(std::move(state));
-}
-
-std::unique_ptr<NativeAudioEncoderFactory>
-new_builtin_audio_encoder_factory() noexcept {
-  auto state = std::make_unique<NativeAudioEncoderFactory::State>();
-  state->factory = webrtc::CreateBuiltinAudioEncoderFactory();
-  state->selected_builtin = true;
-  return state->factory
-             ? std::make_unique<NativeAudioEncoderFactory>(std::move(state))
-             : nullptr;
-}
-std::unique_ptr<NativeAudioDecoderFactory>
-new_builtin_audio_decoder_factory() noexcept {
-  auto state = std::make_unique<NativeAudioDecoderFactory::State>();
-  state->factory = webrtc::CreateBuiltinAudioDecoderFactory();
-  return state->factory
-             ? std::make_unique<NativeAudioDecoderFactory>(std::move(state))
-             : nullptr;
+webrtc::scoped_refptr<webrtc::AudioEncoderFactory> opus_carrier_factory(
+    webrtc::scoped_refptr<webrtc::FrameTransformerInterface>& transformer) noexcept {
+  auto metadata = webrtc::make_ref_counted<OpusMetadataTransformer>();
+  transformer = metadata;
+  return webrtc::make_ref_counted<OpusCarrierFactory>(std::move(metadata));
 }
 
 std::unique_ptr<NativeVideoEncoderFactory>
@@ -1050,673 +917,54 @@ new_builtin_video_decoder_factory() noexcept {
   return factory ? std::make_unique<NativeVideoDecoderFactory>(std::move(factory)) : nullptr;
 }
 
-rust::Vec<FfiAudioCodecSpec> audio_encoder_formats(
-    const NativeAudioEncoderFactory& factory) noexcept {
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& spec : factory.factory()->GetSupportedEncoders()) {
-    result.push_back(FfiAudioCodecSpec{FromNative(spec.format), FromNative(spec.info)});
-  }
-  return result;
-}
-rust::Vec<FfiAudioCodecSpec> audio_decoder_formats(
-    const NativeAudioDecoderFactory& factory) noexcept {
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& spec : factory.factory()->GetSupportedDecoders()) {
-    result.push_back(FfiAudioCodecSpec{FromNative(spec.format), FromNative(spec.info)});
-  }
-  return result;
-}
-std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory& factory,
-    const FfiSdpAudioFormat& format) noexcept {
-  const auto native = ToNative(format);
-  // Stock L16 narrows channels before checking the codec name; G711 DCHECKs
-  // invalid matching configurations rather than simply returning unsupported.
-  if (native.num_channels > static_cast<std::size_t>(std::numeric_limits<int>::max())) return -1;
-  if (native.clockrate_hz == 8000 &&
-      (absl::EqualsIgnoreCase(native.name, "PCMU") || absl::EqualsIgnoreCase(native.name, "PCMA")) &&
-      native.num_channels > webrtc::AudioDecoder::kMaxNumberOfChannels) return -1;
-  // Opus precedes multiopus in the stock template. Do not reject irrelevant
-  // malformed multiopus parameters when ordinary Opus already accepts a format.
-  const auto stereo = native.parameters.find("stereo");
-  const bool ordinary_opus = absl::EqualsIgnoreCase(native.name, "opus") &&
-      native.clockrate_hz == 48000 && native.num_channels == 2 &&
-      (stereo == native.parameters.end() || stereo->second == "0" || stereo->second == "1");
-  if (!ordinary_opus && native.num_channels >= 1 &&
-      native.num_channels <= webrtc::AudioDecoder::kMaxNumberOfChannels) {
-    // Multiopus IsOk adds these signed integers after validating the mapping.
-    // Its parser intentionally does not first filter the format's name/rate.
-    const auto streams = webrtc::GetFormatParameter<int>(native, "num_streams");
-    const auto coupled = webrtc::GetFormatParameter<int>(native, "coupled_streams");
-    const auto mapping = webrtc::GetFormatParameter<std::vector<unsigned char>>(native, "channel_mapping");
-    if (streams && coupled && mapping && *coupled >= 0 && *streams >= *coupled &&
-        mapping->size() == native.num_channels &&
-        *streams > std::numeric_limits<int>::max() - *coupled) return -1;
-  }
-  return factory.factory()->IsSupportedDecoder(native) ? 1 : 0;
-}
-namespace {
-enum class OwnedAudioDecoderKind { Opus, G722, G711, L16 };
-}
-
-namespace {
-std::vector<float> SelectedOpusBitrateMultipliers(const webrtc::FieldTrialsView& trials) {
-  constexpr char key[] = "WebRTC-Audio-OpusBitrateMultipliers";
-  if (!trials.IsEnabled(key)) return {};
-  std::vector<std::string> pieces;
-  webrtc::tokenize(trials.Lookup(key), '-', &pieces);
-  if (pieces.size() < 2 || pieces[0] != "Enabled") return {};
-  std::vector<float> result(pieces.size() - 1);
-  for (std::size_t i = 1; i < pieces.size(); ++i) {
-    if (!webrtc::FromString(pieces[i], &result[i - 1])) return {};
-  }
-  return result;
-}
-
-// This preflight belongs only to the two selected encoder factories. Unknown
-// names and native parser rejection retain their ordinary unsupported result.
-int SelectedAudioEncoderFormatAdmission(const NativeAudioEncoderFactory& factory,
-    const webrtc::SdpAudioFormat& format) {
-  if (factory.opus_transformer()) return 1;  // Carrier has an exact format gate.
-  const bool multiopus = absl::EqualsIgnoreCase(format.name, "multiopus") && format.clockrate_hz == 48000;
-  if (multiopus) {
-    // Default bitrate is calculated even when maxaveragebitrate is supplied,
-    // and before IsOk's much smaller supported-channel bound is checked.
-    const auto playback = webrtc::GetFormatParameter<int>(format, "maxplaybackrate");
-    const int rate = playback && *playback >= 8000 ? std::min(*playback, 48000) : 48000;
-    const int per_channel = rate <= 8000 ? 12000 : rate <= 16000 ? 20000 : 32000;
-    if (format.num_channels == 0 || format.num_channels >
-        static_cast<std::size_t>(std::numeric_limits<int>::max() / per_channel)) return -1;
-    // Preserve earlier IsOk rejection before investigating its stream addition.
-    if (format.num_channels <= webrtc::AudioEncoder::kMaxNumberOfChannels) {
-      const auto average = webrtc::GetFormatParameter<int>(format, "maxaveragebitrate");
-      const int bitrate = average ? std::clamp(*average, 6000, 510000)
-          : static_cast<int>(format.num_channels) * per_channel;
-      if (bitrate <= webrtc::AudioEncoderMultiChannelOpusConfig::kMaxBitrateBps) {
-        const auto streams = webrtc::GetFormatParameter<int>(format, "num_streams");
-        const auto coupled = webrtc::GetFormatParameter<int>(format, "coupled_streams");
-        const auto mapping = webrtc::GetFormatParameter<std::vector<unsigned char>>(format, "channel_mapping");
-        if (streams && coupled && mapping && *coupled >= 0 && *streams >= *coupled &&
-            mapping->size() == format.num_channels) {
-          if (*streams > std::numeric_limits<int>::max() - *coupled) return -1;
-          // Native IsOk eventually rejects this sum, but allocates an inverse
-          // map first. Return that same unsupported result without allocation.
-          if (*streams + *coupled >= 255) return 0;
-        }
-      }
-    }
-  }
-  if (format.clockrate_hz == 8000) {
-    const bool g722 = absl::EqualsIgnoreCase(format.name, "G722");
-    const bool g711 = absl::EqualsIgnoreCase(format.name, "PCMU") || absl::EqualsIgnoreCase(format.name, "PCMA");
-    if ((g722 || (g711 && format.num_channels >= 1)) &&
-        (format.num_channels == 0 || format.num_channels > webrtc::AudioEncoder::kMaxNumberOfChannels)) return -1;
-  }
-  // L16 is the final stock fallback. Its parser checks the channel narrowing
-  // before the codec name, and DCHECKs even for an otherwise unknown format.
-  // Earlier stock parsers cannot accept this width; preserve the unsupported
-  // result that L16 returns after its range check in non-DCHECK builds.
-  if (format.num_channels > static_cast<std::size_t>(std::numeric_limits<int>::max())) return 0;
-  return 1;
-}
-}  // namespace
-
-FfiAudioEncoderQuery audio_encoder_query(const NativeAudioEncoderFactory& factory,
-    const FfiSdpAudioFormat& format) noexcept {
-  FfiAudioEncoderQuery result{};
-  const auto native = ToNative(format);
-  const int admission = SelectedAudioEncoderFormatAdmission(factory, native);
-  result.valid = admission >= 0;
-  if (admission != 1) return result;
-  const auto info = factory.factory()->QueryAudioEncoder(native);
-  result.present = info.has_value();
-  if (info) result.info = FromNative(*info);
-  return result;
-}
-
-namespace {
-}  // namespace
-
-struct NativeAudioEncoderFailureObserver::State {
-  std::atomic<std::uint32_t> first{0};
-};
-struct NativeAudioEncoder::State {
-  State(webrtc::Environment env, std::unique_ptr<webrtc::AudioEncoder> value,
-      bool is_opus, std::vector<float> multipliers, bool safe_clock)
-      : environment(std::move(env)), encoder(std::move(value)), opus(is_opus),
-        bitrate_multipliers(std::move(multipliers)),
-        packet_loss_clock_safe(safe_clock) {}
-  ~State() { encoder.reset(); }  // Runtime/dependencies remain alive through SDK destruction.
-  mutable std::mutex mutex;
-  webrtc::Environment environment;
-  std::unique_ptr<webrtc::AudioEncoder> encoder;
-  const bool opus;
-  // The SDK caches the same immutable trial at creation, not at each update.
-  const std::vector<float> bitrate_multipliers;
-  const bool packet_loss_clock_safe;
-  std::optional<std::size_t> overhead_bytes;
-};
-NativeAudioEncoder::NativeAudioEncoder(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeAudioEncoder::~NativeAudioEncoder() = default;
-NativeAudioEncoder::State& NativeAudioEncoder::state() const noexcept {
-  return *state_;
-}
-std::uint32_t audio_encoder_sdk_failure(const NativeAudioEncoderFailureObserver& source) noexcept {
-  return source.state()->first.load(std::memory_order_acquire);
-}
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_clone(
-    const NativeAudioEncoderFailureObserver& source) noexcept {
-  return std::make_unique<NativeAudioEncoderFailureObserver>(source.state());
-}
-
-static FfiAudioEncoderCreation CreateAudioEncoderWithOptions(const NativeAudioEncoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    const webrtc::AudioEncoderFactory::Options& options,
-    bool leased_system_clock = false) noexcept {
-  FfiAudioEncoderCreation result{};
-  const auto query = audio_encoder_query(factory, format);
-  result.valid = query.valid;
-  if (!query.valid || !query.present) return result;
-  const auto native = ToNative(format);
-  if (!factory.opus_transformer()) {
-    const bool opus = absl::EqualsIgnoreCase(native.name, "opus");
-    const bool multiopus = absl::EqualsIgnoreCase(native.name, "multiopus");
-    if ((opus || multiopus) && (options.payload_type < 0 || options.payload_type > 127)) {
-      result.valid = false;
-      return result;
-    }
-    // Query permits ignored input channels with zero coded streams. Libopus
-    // rejects that layout and this SDK constructor would abort, not return null.
-    if (multiopus && webrtc::GetFormatParameter<int>(native, "num_streams") == 0) {
-      result.valid = false;
-      return result;
-    }
-  }
-  auto env = environment.environment();
-  const bool opus = factory.state().selected_builtin && !factory.opus_transformer() && absl::EqualsIgnoreCase(native.name, "opus");
-  auto multipliers = opus ? SelectedOpusBitrateMultipliers(env.field_trials()) : std::vector<float>();
-  auto state = std::make_unique<NativeAudioEncoder::State>(std::move(env), nullptr, opus,
-      std::move(multipliers), leased_system_clock || environment_uses_manual_clock(environment));
-  state->encoder = factory.factory()->Create(state->environment, native, options);
-  if (state->encoder) result.encoder = std::make_unique<NativeAudioEncoder>(std::move(state));
-  return result;
-}
-FfiAudioEncoderCreation audio_encoder_create(const NativeAudioEncoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    std::int32_t payload_type) noexcept {
+rust::Vec<StockOpusPacket> encode_stock_opus(rust::Slice<const std::int16_t> pcm, bool stereo) noexcept {
+  const std::size_t channels = stereo ? 2 : 1;
+  const auto block = channels * 480;
+  if (pcm.size() == 0 || pcm.size() % (2 * block) != 0) return {};
+  auto env = webrtc::CreateEnvironment();
+  auto factory = webrtc::CreateBuiltinAudioEncoderFactory();
   webrtc::AudioEncoderFactory::Options options;
-  options.payload_type = payload_type;
-  return CreateAudioEncoderWithOptions(factory, environment, format, options);
-}
-FfiAudioEncoderInfo audio_encoder_info(const NativeAudioEncoder& encoder) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  const auto& value = *state.encoder;
-  return {value.SampleRateHz(), value.NumChannels(), value.RtpTimestampRateHz(),
-      value.Num10MsFramesInNextPacket(), value.Max10MsFramesInAPacket(),
-      value.GetTargetBitrate(), value.GetDtx()};
-}
-
-namespace {
-bool AudioEncoderTargetBitrateSafe(const NativeAudioEncoder::State& state, int target) {
-  if (!state.opus) return true;
-  const int bitrate = std::clamp(target, 6000, 510000);
-  if (bitrate == state.encoder->GetTargetBitrate()) return true;
-  const std::size_t index = bitrate / 1000 - 5;
-  if (index >= state.bitrate_multipliers.size()) return true;
-  const float multiplied = state.bitrate_multipliers[index] * bitrate;
-  // float(INT_MAX) rounds up; use the exclusive upper endpoint before casting.
-  if (!std::isfinite(multiplied) || multiplied < -2147483648.0f || multiplied >= 2147483648.0f) return false;
-  const int native = static_cast<int>(multiplied);
-  return native > 0 || native == -1 || native == -1000;  // Libopus MAX/AUTO.
-}
-bool AudioEncoderBandwidthSafe(const NativeAudioEncoder::State& state, int bitrate) {
-  if (!state.opus || !state.overhead_bytes) return true;
-  // Match native size_t promotion/wrapping and the selected compiler's cast.
-  // Only the following signed subtraction needs a representability guard.
-  const auto frames = state.encoder->Num10MsFramesInNextPacket();
-  if (frames == 0) return false;
-  const int overhead = static_cast<int>(*state.overhead_bytes * 8 * 100 / frames);
-  const auto target = static_cast<std::int64_t>(bitrate) - overhead;
-  return target >= INT32_MIN && target <= INT32_MAX &&
-      AudioEncoderTargetBitrateSafe(state, static_cast<int>(target));
-}
-FfiAudioEncodedInfoLeaf FromNative(const webrtc::AudioEncoder::EncodedInfoLeaf& value) {
-  return {value.encoded_bytes, value.encoded_timestamp, value.payload_type,
-      value.send_even_if_empty, value.speech, static_cast<std::int32_t>(value.encoder_type)};
-}
-}  // namespace
-FfiAudioEncoderOutput audio_encoder_encode(const NativeAudioEncoder& encoder, std::uint32_t timestamp,
-    rust::Slice<const std::int16_t> audio) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  FfiAudioEncoderOutput result{};
-  result.status = 1;
-  const int sample_rate = state.encoder->SampleRateHz();
-  const auto channels = state.encoder->NumChannels();
-  if (sample_rate <= 0 || channels == 0 || channels > std::numeric_limits<std::size_t>::max() /
-      static_cast<std::size_t>(sample_rate) || audio.size() != channels * sample_rate / 100) return result;
-  webrtc::Buffer encoded;
-  const auto info = state.encoder->Encode(timestamp, std::span<const std::int16_t>(audio.data(), audio.size()), &encoded);
-  result.status = 2;
-  if (info.encoded_bytes != encoded.size()) return result;
-  if (!info.redundant.empty()) {
-    std::size_t total = 0;
-    for (const auto& leaf : info.redundant) {
-      if (leaf.encoded_bytes > encoded.size() - total) return result;
-      total += leaf.encoded_bytes;
-    }
-    if (total != info.encoded_bytes) return result;
+  options.payload_type = 111;
+  auto encoder = factory->Create(env, webrtc::SdpAudioFormat("opus", 48000, 2,
+      {{"stereo", stereo ? "1" : "0"}}), options);
+  if (!encoder || encoder->NumChannels() != channels || encoder->SampleRateHz() != 48000 ||
+      encoder->Num10MsFramesInNextPacket() != 2) return {};
+  if (stereo) {
+    encoder->SetTargetBitrate(128000);
+    if (!encoder->SetDtx(false)) return {};
   }
-  result.bytes.reserve(encoded.size());
-  for (std::size_t i = 0; i < encoded.size(); ++i) result.bytes.push_back(encoded.data()[i]);
-  result.primary = FromNative(static_cast<const webrtc::AudioEncoder::EncodedInfoLeaf&>(info));
-  result.redundant.reserve(info.redundant.size());
-  for (const auto& leaf : info.redundant) result.redundant.push_back(FromNative(leaf));
-  result.status = 0;
-  return result;
-}
-void audio_encoder_reset(const NativeAudioEncoder& encoder) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  state.encoder->Reset();
-}
-bool audio_encoder_set_dtx(const NativeAudioEncoder& encoder, bool enable) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  return state.encoder->SetDtx(enable);
-}
-bool audio_encoder_set_target_bitrate(const NativeAudioEncoder& encoder, std::int32_t bitrate) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  if (!AudioEncoderTargetBitrateSafe(state, bitrate)) return false;
-  state.encoder->SetTargetBitrate(bitrate);
-  return true;
-}
-bool audio_encoder_on_target_bitrate(const NativeAudioEncoder& encoder, std::int32_t bitrate) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  if (!AudioEncoderTargetBitrateSafe(state, bitrate)) return false;
-  state.encoder->OnReceivedTargetAudioBitrate(bitrate);
-  return true;
-}
-std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder& encoder, float fraction) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  if (state.opus) {
-    if (!std::isfinite(fraction) || fraction < 0 || fraction > 1) return 1;
-    // The stock packet-loss smoother subtracts finite microsecond timestamps.
-    if (!state.packet_loss_clock_safe) return 2;
+  rust::Vec<StockOpusPacket> packets;
+  std::span<const std::int16_t> samples(pcm.data(), pcm.size());
+  for (std::size_t offset = 0; offset < samples.size(); offset += block) {
+    webrtc::Buffer bytes;
+    auto info = encoder->Encode(static_cast<std::uint32_t>(offset / channels), samples.subspan(offset, block), &bytes);
+    if (info.encoded_bytes != bytes.size() || !info.redundant.empty()) return {};
+    if (bytes.empty()) continue;
+    StockOpusPacket packet{};
+    packet.timestamp = info.encoded_timestamp;
+    packet.payload.reserve(bytes.size());
+    for (auto byte : bytes) packet.payload.push_back(byte);
+    packets.push_back(std::move(packet));
   }
-  state.encoder->OnReceivedUplinkPacketLossFraction(fraction);
-  return 0;
-}
-namespace {
-struct InstalledAudioEncoderContext {
-  std::shared_ptr<NativeProductionLease> production_clock_lease;
-  std::shared_ptr<rust::Box<Environment>> rust_dependencies;
-  std::unique_ptr<NativeEnvironment> environment;
-  std::unique_ptr<NativeAudioEncoderFactory> selected;
-  std::shared_ptr<NativeAudioEncoderFailureObserver::State> failure =
-      std::make_shared<NativeAudioEncoderFailureObserver::State>();
-};
-class RetainedAudioEncoder final : public webrtc::AudioEncoder {
- public:
-  RetainedAudioEncoder(std::unique_ptr<NativeAudioEncoder> owner,
-      std::shared_ptr<InstalledAudioEncoderContext> context)
-      : installed_context_(std::move(context)), installed_owner_(std::move(owner)) {}
-  const NativeAudioEncoder& original() const {
-    return *installed_owner_;
-  }
-  int SampleRateHz() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->SampleRateHz(); }
-  std::size_t NumChannels() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->NumChannels(); }
-  int RtpTimestampRateHz() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->RtpTimestampRateHz(); }
-  std::size_t Num10MsFramesInNextPacket() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->Num10MsFramesInNextPacket(); }
-  std::size_t Max10MsFramesInAPacket() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->Max10MsFramesInAPacket(); }
-  int GetTargetBitrate() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetTargetBitrate(); }
-  bool GetDtx() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetDtx(); }
-  void Reset() override { audio_encoder_reset(original()); }
-  bool SetFec(bool enabled) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    return state.encoder->SetFec(enabled);
-  }
-  bool SetDtx(bool enabled) override { return audio_encoder_set_dtx(original(), enabled); }
-  bool SetApplication(Application application) override {
-    auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->SetApplication(application);
-  }
-  void SetMaxPlaybackRate(int frequency) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    state.encoder->SetMaxPlaybackRate(frequency);
-  }
-  void SetTargetBitrate(int bitrate) override {
-    if (!audio_encoder_set_target_bitrate(original(), bitrate)) Reject(1, 1);
-  }
-  void OnReceivedTargetAudioBitrate(int bitrate) override {
-    if (!audio_encoder_on_target_bitrate(original(), bitrate)) Reject(2, 1);
-  }
-  void OnReceivedUplinkAllocation(webrtc::BitrateAllocationUpdate update) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    // Opus narrows the target to int before subtracting packet overhead.
-    const auto bitrate = update.target_bitrate.bps_or(-1);
-    if (bitrate < 0 || bitrate > INT32_MAX ||
-        !AudioEncoderBandwidthSafe(state, static_cast<int>(bitrate))) {
-      Reject(4, 1);
-      return;
-    }
-    state.encoder->OnReceivedUplinkAllocation(update);
-  }
-  void OnReceivedUplinkPacketLossFraction(float fraction) override {
-    const auto status = audio_encoder_on_packet_loss(original(), fraction);
-    if (status != 0) Reject(5, status == 2 ? 2 : status == 3 ? 4 : 1);
-  }
-  void OnReceivedUplinkRecoverablePacketLossFraction(float) override {
-    // No currently constructible selected backend overrides the aborting SDK
-    // default. Do not invoke it or pretend an unimplemented control succeeded.
-    Reject(6, 3);
-  }
-  void OnReceivedRtt(int rtt) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    state.encoder->OnReceivedRtt(rtt);
-  }
-  void OnReceivedOverhead(std::size_t bytes) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    state.encoder->OnReceivedOverhead(bytes);
-    if (state.opus) state.overhead_bytes = bytes;
-  }
-  void SetReceiverFrameLengthRange(int minimum, int maximum) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    state.encoder->SetReceiverFrameLengthRange(minimum, maximum);
-  }
-  webrtc::ANAStats GetANAStats() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetANAStats(); }
-  std::optional<std::pair<webrtc::TimeDelta, webrtc::TimeDelta>> GetFrameLengthRange() const override {
-    auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetFrameLengthRange();
-  }
-  std::optional<std::pair<webrtc::DataRate, webrtc::DataRate>> GetBitrateRange() const override {
-    auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetBitrateRange();
-  }
-  // ReclaimContainedEncoders is explicitly forbidden by the pinned header.
-  // Neither call nor override it in this adapter.
- protected:
-  EncodedInfo EncodeImpl(std::uint32_t timestamp, std::span<const std::int16_t> audio,
-      webrtc::Buffer* encoded) override {
-    auto& state = original().state();
-    std::lock_guard lock(state.mutex);
-    // Preserve the actual caller Buffer append and original EncodedInfo,
-    // including redundant leaves. Do not reconstruct it through FFI values.
-    return state.encoder->Encode(timestamp, audio, encoded);
-  }
- private:
-  void Reject(std::uint8_t operation, std::uint8_t error) const {
-    std::uint32_t empty = 0;
-    installed_context_->failure->first.compare_exchange_strong(empty,
-        (std::uint32_t{operation} << 8) | error, std::memory_order_acq_rel);
-  }
-  // Destroy the exact mutable product before its native/Rust dependency leases.
-  const std::shared_ptr<InstalledAudioEncoderContext> installed_context_;
-  const std::unique_ptr<NativeAudioEncoder> installed_owner_;
-};
-class InstalledAudioEncoderFactory : public webrtc::AudioEncoderFactory {
- public:
-  explicit InstalledAudioEncoderFactory(std::shared_ptr<InstalledAudioEncoderContext> context)
-      : context_(std::move(context)) {}
-  std::vector<webrtc::AudioCodecSpec> GetSupportedEncoders() override {
-    return context_->selected->factory()->GetSupportedEncoders();
-  }
-  std::optional<webrtc::AudioCodecInfo> QueryAudioEncoder(const webrtc::SdpAudioFormat& format) override {
-    const auto query = audio_encoder_query(*context_->selected, FromNative(format));
-    if (!query.valid) Observe(8, 1);
-    return query.present ? std::optional(AudioInfo(query.info)) : std::nullopt;
-  }
-  std::unique_ptr<webrtc::AudioEncoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format, Options options) override {
-    auto environment = retain_environment_from_sdk(env, context_->environment.get());
-    // Only a matching production lease excludes process-wide clock overrides.
-    const bool leased_system_clock = context_->production_clock_lease &&
-        environment_clock_identity_matches(*environment, *context_->environment) &&
-        environment_uses_system_clock(*environment);
-    auto created = CreateAudioEncoderWithOptions(*context_->selected, *environment,
-        FromNative(format), options, leased_system_clock);
-    if (!created.valid) { Observe(9, 1); return nullptr; }
-    if (!created.encoder) return nullptr;
-    return std::make_unique<RetainedAudioEncoder>(std::move(created.encoder), context_);
-  }
- private:
-  void Observe(std::uint32_t operation, std::uint32_t error) {
-    std::uint32_t empty = 0;
-    context_->failure->first.compare_exchange_strong(empty, operation << 8 | error);
-  }
-  const std::shared_ptr<InstalledAudioEncoderContext> context_;
-};
-}  // namespace
-
-struct NativeInstalledAudioEncoderFactory::State {
-  std::shared_ptr<NativeAudioEncoderFailureObserver::State> failure;
-  webrtc::scoped_refptr<webrtc::AudioEncoderFactory> factory;
-};
-NativeInstalledAudioEncoderFactory::NativeInstalledAudioEncoderFactory(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeInstalledAudioEncoderFactory::~NativeInstalledAudioEncoderFactory() = default;
-webrtc::scoped_refptr<webrtc::AudioEncoderFactory>
-NativeInstalledAudioEncoderFactory::factory() const noexcept { return state_->factory; }
-
-std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
-    const NativeAudioEncoderFactory& selected, const NativeEnvironment& environment,
-    std::shared_ptr<rust::Box<Environment>> dependencies,
-    bool production_system_clock) noexcept {
-  auto context = std::make_shared<InstalledAudioEncoderContext>();
-  context->rust_dependencies = std::move(dependencies);
-  context->environment = clone_environment(environment);
-  context->selected = std::make_unique<NativeAudioEncoderFactory>(
-      std::make_unique<NativeAudioEncoderFactory::State>(selected.state()));
-  if (production_system_clock) {
-    context->production_clock_lease = new_production_lease();
-    if (!context->production_clock_lease) return nullptr;
-  }
-  auto state = std::make_unique<NativeInstalledAudioEncoderFactory::State>();
-  state->failure = context->failure;
-  state->factory = webrtc::make_ref_counted<InstalledAudioEncoderFactory>(std::move(context));
-  return std::make_unique<NativeInstalledAudioEncoderFactory>(std::move(state));
-}
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failure_observer(
-    const NativeInstalledAudioEncoderFactory& factory) noexcept {
-  return std::make_unique<NativeAudioEncoderFailureObserver>(factory.state()->failure);
+  return packets;
 }
 
-struct NativeAudioDecoder::State {
-  State(webrtc::Environment env, std::unique_ptr<webrtc::AudioDecoder> value,
-        OwnedAudioDecoderKind selected)
-      : environment(std::move(env)), decoder(std::move(value)), kind(selected),
-        channels(decoder->Channels()), sample_rate(decoder->SampleRateHz()) {}
-  // Mutex survives destruction of both the product and its environment.
-  mutable std::mutex mutex;
-  webrtc::Environment environment;
-  std::unique_ptr<webrtc::AudioDecoder> decoder;
-  OwnedAudioDecoderKind kind;
-  const std::size_t channels;
-  const int sample_rate;
-};
-struct NativeDecodableAudioFrame::State {
-  std::shared_ptr<NativeAudioDecoder::State> decoder;
-  std::unique_ptr<webrtc::AudioDecoder::EncodedAudioFrame> frame;
-  mutable bool decoded = false;
-};
-NativeAudioDecoder::NativeAudioDecoder(std::shared_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeAudioDecoder::~NativeAudioDecoder() = default;
-const std::shared_ptr<NativeAudioDecoder::State>& NativeAudioDecoder::state() const noexcept {
-  return state_;
-}
-NativeDecodableAudioFrame::NativeDecodableAudioFrame(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeDecodableAudioFrame::~NativeDecodableAudioFrame() {
-  // Frame destruction is serialized too; destroy it before its decoder owner.
-  std::lock_guard lock(state_->decoder->mutex);
-  state_->frame.reset();
-}
-const NativeDecodableAudioFrame::State& NativeDecodableAudioFrame::state() const noexcept {
-  return *state_;
-}
-
-FfiAudioDecoderCreation audio_decoder_create(const NativeAudioDecoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format) noexcept {
-  FfiAudioDecoderCreation result{};
-  const auto supported = audio_decoder_supported(factory, format);
-  if (supported < 0) return result;
-  result.valid = true;
-  if (supported == 0) return result;
-  const auto native = ToNative(format);
-  // These are the stock template's actual first two selectors. Multiopus can
-  // accept an unrelated SDP name/rate; never infer its backend from that name.
-  auto kind = OwnedAudioDecoderKind::L16;
-  if (webrtc::AudioDecoderOpus::SdpToConfig(native) ||
-      webrtc::AudioDecoderMultiChannelOpus::SdpToConfig(native)) {
-    kind = OwnedAudioDecoderKind::Opus;
-  } else if (absl::EqualsIgnoreCase(native.name, "G722")) {
-    kind = OwnedAudioDecoderKind::G722;
-  } else if (absl::EqualsIgnoreCase(native.name, "PCMU") ||
-             absl::EqualsIgnoreCase(native.name, "PCMA")) {
-    kind = OwnedAudioDecoderKind::G711;
-  }
-  auto env = environment.environment();
-  auto decoder = factory.factory()->Create(env, native);
-  // Preserve every native null result, including zero-stream multiopus and
-  // allocation failure. A supported description need not construct a decoder.
-  if (!decoder) return result;
-  const auto channels = decoder->Channels();
-  if (channels == 0 || channels > webrtc::AudioDecoder::kMaxNumberOfChannels ||
-      decoder->SampleRateHz() <= 0 || decoder->SampleRateHz() > 48000) {
-    result.valid = false;
-    return result;
-  }
-  result.decoder = std::make_unique<NativeAudioDecoder>(
-      std::make_shared<NativeAudioDecoder::State>(std::move(env), std::move(decoder), kind));
-  return result;
-}
-std::int32_t audio_decoder_sample_rate(const NativeAudioDecoder& decoder) noexcept {
-  return decoder.state()->sample_rate;
-}
-std::size_t audio_decoder_channels(const NativeAudioDecoder& decoder) noexcept {
-  return decoder.state()->channels;
-}
-void audio_decoder_reset(const NativeAudioDecoder& decoder) noexcept {
-  const auto& state = *decoder.state();
-  std::lock_guard lock(state.mutex);
-  state.decoder->Reset();
-}
-std::int32_t audio_decoder_error_code(const NativeAudioDecoder& decoder) noexcept {
-  const auto& state = *decoder.state();
-  std::lock_guard lock(state.mutex);
-  return state.decoder->ErrorCode();
-}
-FfiAudioPacketInfo audio_decoder_packet_info(const NativeAudioDecoder& decoder,
-    rust::Slice<const std::uint8_t> encoded) noexcept {
-  const auto& state = *decoder.state();
-  FfiAudioPacketInfo result{};
-  const auto maximum = static_cast<std::size_t>(std::numeric_limits<int>::max());
-  // Whole-payload duration queries narrow signed counts. Use the selected
-  // implementation's exact scale instead of a curated common packet-size cap.
-  switch (state.kind) {
-    case OwnedAudioDecoderKind::Opus:
-      if (encoded.size() > maximum) return result;
-      break;
-    case OwnedAudioDecoderKind::G722:
-      if (encoded.size() / state.channels > maximum / 2) return result;
-      break;
-    case OwnedAudioDecoderKind::G711:
-      if (encoded.size() / state.channels > maximum) return result;
-      break;
-    case OwnedAudioDecoderKind::L16:
-      if (encoded.size() / (2 * state.channels) > maximum) return result;
-      break;
-  }
-  std::lock_guard lock(state.mutex);
-  result.duration = state.decoder->PacketDuration(encoded.data(), encoded.size());
-  result.redundant_duration = state.decoder->PacketDurationRedundant(encoded.data(), encoded.size());
-  result.has_fec = state.decoder->PacketHasFec(encoded.data(), encoded.size());
-  result.valid = true;
-  return result;
-}
-FfiParsedAudioFrames audio_decoder_parse(const NativeAudioDecoder& decoder,
-    rust::Slice<const std::uint8_t> encoded, std::uint32_t timestamp) noexcept {
-  const auto& owner = decoder.state();
-  FfiParsedAudioFrames result{};
-  if (owner->kind == OwnedAudioDecoderKind::Opus &&
-      encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return result;
-  std::lock_guard lock(owner->mutex);
-  // SplitBySamples DCHECKs data() even for empty payloads. Allocate one byte
-  // of capacity without changing the size/content of the input buffer.
-  webrtc::Buffer payload(encoded.data(), encoded.size(), std::max<std::size_t>(1, encoded.size()));
-  auto parsed = owner->decoder->ParsePayload(std::move(payload), timestamp);
-  result.valid = true;
-  result.frames.reserve(parsed.size());
-  for (auto& value : parsed) {
-    FfiParsedAudioFrame frame{};
-    frame.timestamp = value.timestamp;
-    frame.priority = value.priority;
-    if (value.frame) {
-      auto state = std::make_unique<NativeDecodableAudioFrame::State>();
-      state->decoder = owner;
-      state->frame = std::move(value.frame);
-      frame.frame = std::make_unique<NativeDecodableAudioFrame>(std::move(state));
-    }
-    result.frames.push_back(std::move(frame));
-  }
-  return result;
-}
-FfiAudioPlc audio_decoder_generate_plc(const NativeAudioDecoder& decoder,
-    std::size_t requested_samples, rust::Slice<const std::int16_t> prefix) noexcept {
-  const auto& state = *decoder.state();
-  FfiAudioPlc result{};
-  const auto bound = std::size_t{5760} * state.channels;
-  const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(std::int16_t);
-  if (prefix.size() > maximum - bound) return result;
-  std::lock_guard lock(state.mutex);
-  webrtc::BufferT<std::int16_t> buffer(prefix.data(), prefix.size());
-  state.decoder->GeneratePlc(requested_samples, &buffer);
-  if (buffer.size() < prefix.size() || buffer.size() - prefix.size() > bound) return result;
-  result.samples.reserve(buffer.size());
-  for (const auto sample : buffer) result.samples.push_back(sample);
-  result.valid = true;
-  return result;
-}
-std::size_t audio_frame_duration(const NativeDecodableAudioFrame& frame) noexcept {
-  const auto& state = frame.state();
-  std::lock_guard lock(state.decoder->mutex);
-  return state.frame->Duration();
-}
-bool audio_frame_is_dtx(const NativeDecodableAudioFrame& frame) noexcept {
-  const auto& state = frame.state();
-  std::lock_guard lock(state.decoder->mutex);
-  return state.frame->IsDtxPacket();
-}
-FfiDecodedAudio audio_frame_decode(const NativeDecodableAudioFrame& frame) noexcept {
-  const auto& state = frame.state();
-  std::lock_guard lock(state.decoder->mutex);
-  FfiDecodedAudio result{};
-  if (state.decoded) { result.status = 2; return result; }
-  state.decoded = true;
-  // Stock PCM/G722 SplitBySamples emits chunks shorter than 40 ms. Stock
-  // Opus/multiopus primary/FEC/PLC output is at most 120 ms at <=48 kHz.
-  // This proof is backend-specific, not a promise for future custom decoders.
-  const auto bound = std::size_t{5760} * state.decoder->channels;
-  if (state.frame->Duration() > bound / state.decoder->channels) {
-    result.status = 3;
-    return result;
-  }
-  std::vector<std::int16_t> output(bound);
-  const auto decoded = state.frame->Decode(std::span<std::int16_t>(output));
-  if (!decoded) return result;
-  if (decoded->num_decoded_samples > output.size()) { result.status = 3; return result; }
-  result.samples.reserve(decoded->num_decoded_samples);
-  for (std::size_t i = 0; i < decoded->num_decoded_samples; ++i) result.samples.push_back(output[i]);
-  result.speech_type = static_cast<std::int32_t>(decoded->speech_type);
-  result.status = 1;
-  return result;
+rust::Vec<std::int16_t> decode_stock_opus(rust::Slice<const std::uint8_t> payload, std::uint32_t timestamp) noexcept {
+  if (payload.size() == 0 || payload.size() > INT32_MAX) return {};
+  auto env = webrtc::CreateEnvironment();
+  auto factory = webrtc::CreateBuiltinAudioDecoderFactory();
+  auto decoder = factory->Create(env, webrtc::SdpAudioFormat("opus", 48000, 2, {{"stereo", "0"}}));
+  if (!decoder || decoder->SampleRateHz() != 48000 || decoder->Channels() != 1) return {};
+  auto frames = decoder->ParsePayload(webrtc::Buffer(payload.data(), payload.size()), timestamp);
+  if (frames.size() != 1 || !frames.front().frame || frames.front().timestamp != timestamp) return {};
+  std::array<std::int16_t, 5760> pcm;  // Maximum Opus duration at 48 kHz.
+  if (frames.front().frame->Duration() > pcm.size()) return {};
+  auto result = frames.front().frame->Decode(pcm);
+  if (!result || result->num_decoded_samples > pcm.size()) return {};
+  rust::Vec<std::int16_t> samples;
+  samples.reserve(result->num_decoded_samples);
+  for (auto sample : std::span(pcm).first(result->num_decoded_samples)) samples.push_back(sample);
+  return samples;
 }
 
 bool video_scalability_mode_valid(rust::Str name) noexcept {

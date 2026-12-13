@@ -1,9 +1,7 @@
 use std::{
     fmt,
-    marker::PhantomData,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     rc::Rc,
-    sync::Arc,
     time::Duration,
 };
 
@@ -60,17 +58,7 @@ pub struct ReceivedPacket {
     pub payload: Vec<u8>,
 }
 
-/// A deterministic packet network with no delay, loss, or ordering policy.
-#[derive(Clone)]
-pub struct SimulatedNetwork(Arc<NetworkInner>);
-
-struct NetworkInner {
-    native: cxx::UniquePtr<ffi::NativeSimulatedNetwork>,
-    _clock: ManualClock,
-}
-
-/// A packet network on the caller-pumped peer thread. Unlike
-/// `SimulatedNetwork`, it never starts an OS thread and is sequence-bound.
+/// A sequence-bound packet network on the caller-pumped peer thread.
 /// UDP delivery, client-side TCP connections and DNS answers are driven by
 /// caller decisions. TURN/TLS uses the same simulated TCP byte stream;
 /// TCP listeners are unsupported.
@@ -86,84 +74,6 @@ struct ControlledNetworkInner {
     native: cxx::UniquePtr<ffi::NativeSimulatedNetwork>,
     _clock: ManualClock,
     driver: ControlledPeerDriver,
-}
-
-#[derive(Clone)]
-enum NetworkRoot {
-    Threaded { _owner: SimulatedNetwork },
-    Controlled(ControlledSimulatedNetwork),
-}
-
-impl NetworkRoot {
-    fn is_controlled(&self) -> bool {
-        matches!(self, Self::Controlled(_))
-    }
-
-    fn is_controlled_by(&self, driver: &ControlledPeerDriver) -> bool {
-        matches!(self, Self::Controlled(network) if network.0.driver.same_identity(driver))
-    }
-}
-
-// SAFETY: the native root protects shared packet state with a mutex and
-// marshals every socket operation onto its owned WebRTC network thread.
-unsafe impl Send for NetworkInner {}
-// SAFETY: see the `Send` rationale; all exposed native methods are serialized.
-unsafe impl Sync for NetworkInner {}
-
-impl SimulatedNetwork {
-    pub fn new(clock: &ManualClock) -> Result<Self, NetworkError> {
-        let native = ffi::new_simulated_network(clock.native());
-        if native.is_null() {
-            Err(NetworkError::NativeConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(NetworkInner {
-                native,
-                _clock: clock.clone(),
-            })))
-        }
-    }
-
-    pub fn register_endpoint(&self, ip: IpAddr) -> Result<NetworkEndpoint, NetworkError> {
-        validate_ip(ip)?;
-        let mut error = 0;
-        let native = ffi::register_network_endpoint(self.native(), &ip_bytes(ip), &mut error);
-        if native.is_null() {
-            Err(native_error(error))
-        } else {
-            Ok(NetworkEndpoint {
-                native,
-                network: NetworkRoot::Threaded {
-                    _owner: self.clone(),
-                },
-                identity: Rc::new(()),
-                _creator_sequence: PhantomData,
-            })
-        }
-    }
-
-    pub fn next_packet(&self) -> Option<OutboundPacket> {
-        take_packet(self.native())
-    }
-
-    pub fn deliver(&self, packet_id: u64) -> Result<(), NetworkError> {
-        deliver(self.native(), packet_id, false)
-    }
-
-    /// Delivers one copy while retaining the packet for another decision.
-    pub fn deliver_copy(&self, packet_id: u64) -> Result<(), NetworkError> {
-        deliver(self.native(), packet_id, true)
-    }
-
-    pub fn drop_packet(&self, packet_id: u64) -> Result<(), NetworkError> {
-        let mut error = 0;
-        ffi::drop_outbound_packet(self.native(), packet_id, &mut error)
-            .then_some(())
-            .ok_or_else(|| native_error(error))
-    }
-
-    fn native(&self) -> &ffi::NativeSimulatedNetwork {
-        self.0.native.as_ref().expect("validated simulated network")
-    }
 }
 
 impl ControlledSimulatedNetwork {
@@ -188,10 +98,10 @@ impl ControlledSimulatedNetwork {
             Err(native_error(error))
         } else {
             Ok(NetworkEndpoint {
-                native,
-                network: NetworkRoot::Controlled(self.clone()),
-                identity: Rc::new(()),
-                _creator_sequence: PhantomData,
+                registration: Some(Rc::new(Registration {
+                    native,
+                    network: self.clone(),
+                })),
             })
         }
     }
@@ -282,7 +192,7 @@ fn take_packet(network: &ffi::NativeSimulatedNetwork) -> Option<OutboundPacket> 
     })
 }
 
-/// A registered local IP and its provider recipes.
+/// A registered local IP on the controlled network.
 ///
 /// The endpoint is sequence-bound; close it before dropping creator-sequence
 /// state when deterministic shutdown ordering matters.
@@ -297,170 +207,48 @@ fn take_packet(network: &ffi::NativeSimulatedNetwork) -> Option<OutboundPacket> 
 /// assert_sync::<pulsebeam_webrtc_sys::NetworkEndpoint>();
 /// ```
 pub struct NetworkEndpoint {
-    native: cxx::UniquePtr<ffi::NativeNetworkEndpoint>,
-    network: NetworkRoot,
-    identity: Rc<()>,
-    _creator_sequence: PhantomData<Rc<()>>,
+    registration: Option<Rc<Registration>>,
+}
+
+pub(crate) struct Registration {
+    pub(crate) native: cxx::UniquePtr<ffi::NativeNetworkEndpoint>,
+    network: ControlledSimulatedNetwork,
 }
 
 impl NetworkEndpoint {
-    pub fn network_manager(&self) -> Result<NetworkManagerProvider, NetworkError> {
-        let native = ffi::new_network_manager_provider(self.native());
-        if native.is_null() {
-            Err(NetworkError::EndpointClosed)
-        } else {
-            Ok(NetworkManagerProvider {
-                native,
-                endpoint_identity: self.identity.clone(),
-                _network: self.network.clone(),
-                _creator_sequence: PhantomData,
-            })
-        }
-    }
-
-    pub fn packet_socket_factory(&self) -> Result<PacketSocketFactoryProvider, NetworkError> {
-        let native = ffi::new_packet_socket_factory_provider(self.native());
-        if native.is_null() {
-            Err(NetworkError::EndpointClosed)
-        } else {
-            Ok(PacketSocketFactoryProvider {
-                native,
-                endpoint_identity: self.identity.clone(),
-                _network: self.network.clone(),
-                _creator_sequence: PhantomData,
-            })
-        }
-    }
-
-    pub fn bind_udp(&self, port: u16) -> Result<SimulatedUdpSocket, NetworkError> {
-        self.packet_socket_factory()?.bind_udp(port)
-    }
-
-    pub fn close(&mut self) {
-        if let Some(native) = self.native.as_mut() {
-            ffi::close_network_endpoint(native);
-        }
-    }
-
-    fn native(&self) -> &ffi::NativeNetworkEndpoint {
-        self.native.as_ref().expect("validated network endpoint")
-    }
-}
-
-/// A recipe for constructing the native production `NetworkManager` adapter.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::NetworkManagerProvider>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::NetworkManagerProvider>();
-/// ```
-pub struct NetworkManagerProvider {
-    native: cxx::UniquePtr<ffi::NativeNetworkManagerProvider>,
-    endpoint_identity: Rc<()>,
-    _network: NetworkRoot,
-    _creator_sequence: PhantomData<Rc<()>>,
-}
-
-impl NetworkManagerProvider {
-    pub(crate) fn same_endpoint(&self, sockets: &PacketSocketFactoryProvider) -> bool {
-        Rc::ptr_eq(&self.endpoint_identity, &sockets.endpoint_identity)
-    }
-
-    pub(crate) fn is_controlled(&self) -> bool {
-        self._network.is_controlled()
-    }
-
-    pub(crate) fn is_controlled_by(&self, driver: &ControlledPeerDriver) -> bool {
-        self._network.is_controlled_by(driver)
-    }
-
-    pub fn is_available(&self) -> bool {
-        ffi::network_manager_provider_is_valid(self.native())
-    }
-
-    pub(crate) fn native(&self) -> &ffi::NativeNetworkManagerProvider {
-        self.native
+    pub(crate) fn bind(
+        &self,
+        driver: &ControlledPeerDriver,
+    ) -> Result<std::rc::Weak<Registration>, NetworkError> {
+        let registration = self
+            .registration
             .as_ref()
-            .expect("validated network manager provider")
-    }
-}
-
-/// A recipe for constructing the native production `PacketSocketFactory` adapter.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::PacketSocketFactoryProvider>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::PacketSocketFactoryProvider>();
-/// ```
-pub struct PacketSocketFactoryProvider {
-    native: cxx::UniquePtr<ffi::NativePacketSocketFactoryProvider>,
-    endpoint_identity: Rc<()>,
-    _network: NetworkRoot,
-    _creator_sequence: PhantomData<Rc<()>>,
-}
-
-impl PacketSocketFactoryProvider {
-    pub(crate) fn is_controlled(&self) -> bool {
-        self._network.is_controlled()
-    }
-
-    pub(crate) fn is_controlled_by(&self, driver: &ControlledPeerDriver) -> bool {
-        self._network.is_controlled_by(driver)
-    }
-
-    pub fn supports_udp(&self) -> bool {
-        ffi::packet_socket_factory_supports_udp(self.native())
-    }
-
-    /// Whether client-side TCP connection attempts can be externally driven.
-    /// TCP listening and TLS are not implied.
-    pub fn supports_tcp(&self) -> bool {
-        ffi::packet_socket_factory_supports_tcp(self.native())
-    }
-
-    pub fn supports_dns(&self) -> bool {
-        ffi::packet_socket_factory_supports_dns(self.native())
+            .ok_or(NetworkError::EndpointClosed)?;
+        if !registration.network.0.driver.same_identity(driver) {
+            return Err(NetworkError::NativeConstructionFailed);
+        }
+        Ok(Rc::downgrade(registration))
     }
 
     pub fn bind_udp(&self, port: u16) -> Result<SimulatedUdpSocket, NetworkError> {
+        let registration = self
+            .registration
+            .as_ref()
+            .ok_or(NetworkError::EndpointClosed)?;
         let mut error = 0;
-        let native = ffi::create_simulated_udp_socket(self.native(), port, &mut error);
+        let native = ffi::create_simulated_udp_socket(&registration.native, port, &mut error);
         if native.is_null() {
             Err(native_error(error))
         } else {
             Ok(SimulatedUdpSocket {
                 native,
-                _network: self._network.clone(),
-                _creator_sequence: PhantomData,
+                _network: registration.network.clone(),
             })
         }
     }
 
-    /// Require client-side TCP; this does not assert TLS or listener support.
-    pub fn require_tcp(&self) -> Result<(), NetworkError> {
-        self.supports_tcp()
-            .then_some(())
-            .ok_or(NetworkError::UnsupportedTransport)
-    }
-
-    pub fn require_dns(&self) -> Result<(), NetworkError> {
-        self.supports_dns()
-            .then_some(())
-            .ok_or(NetworkError::UnsupportedDns)
-    }
-
-    pub(crate) fn native(&self) -> &ffi::NativePacketSocketFactoryProvider {
-        self.native
-            .as_ref()
-            .expect("validated packet socket factory provider")
+    pub fn close(&mut self) {
+        self.registration = None;
     }
 }
 
@@ -477,8 +265,7 @@ impl PacketSocketFactoryProvider {
 /// ```
 pub struct SimulatedUdpSocket {
     native: cxx::UniquePtr<ffi::NativeSimulatedUdpSocket>,
-    _network: NetworkRoot,
-    _creator_sequence: PhantomData<Rc<()>>,
+    _network: ControlledSimulatedNetwork,
 }
 
 impl SimulatedUdpSocket {
@@ -543,7 +330,6 @@ pub enum NetworkError {
     PacketNotFound,
     DestinationUnavailable,
     UnsupportedTransport,
-    UnsupportedDns,
     NativeConstructionFailed,
 }
 
@@ -558,7 +344,6 @@ impl fmt::Display for NetworkError {
             Self::PacketNotFound => "the outbound packet is not awaiting a decision",
             Self::DestinationUnavailable => "the packet destination is unavailable",
             Self::UnsupportedTransport => "TCP packet sockets are unsupported",
-            Self::UnsupportedDns => "DNS resolution is unsupported",
             Self::NativeConstructionFailed => "native network construction failed",
         })
     }
@@ -621,7 +406,6 @@ fn native_error(error: u8) -> NetworkError {
         6 => NetworkError::PacketNotFound,
         7 => NetworkError::DestinationUnavailable,
         8 => NetworkError::UnsupportedTransport,
-        9 => NetworkError::UnsupportedDns,
         _ => NetworkError::NativeConstructionFailed,
     }
 }
@@ -629,13 +413,6 @@ fn native_error(error: u8) -> NetworkError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    #[test]
-    fn shared_network_has_only_justified_positive_traits() {
-        assert_send_sync::<SimulatedNetwork>();
-    }
 
     #[test]
     fn address_validation_is_explicit() {

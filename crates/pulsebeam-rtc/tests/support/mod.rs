@@ -25,16 +25,16 @@ use pulsebeam_rtc::{
     RtcConnection, RtpPacket, RtpWrite, SdpOffer, TransmitTarget, WriteError,
 };
 use pulsebeam_rtc_simulation::{
-    AudioDecoderFactory, AudioEncoderFactory, ControlledSimulatedNetwork, DataChannelConfiguration,
-    DataChannelMessage, DataChannelMessageKind, DataChannelSendResult, DataChannelState,
-    EncodedAudioFrame, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec,
-    EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
-    NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
-    OutboundKind, PeerConfiguration, PeerStatsRecord, RtpHeaderExtensionDirection,
-    RtpTransceiverDirection, SdpAudioFormat, Session, SessionChannelId, SessionConfig,
-    SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket,
-    SimulationWorld, SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer,
-    explicit_offer, publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
+    ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelMessage,
+    DataChannelMessageKind, DataChannelSendResult, DataChannelState, EncodedAudioFrame,
+    EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata,
+    Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit, NativeH264FixtureEncoding,
+    NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame, OutboundKind, PeerConfiguration,
+    PeerStatsRecord, RtpHeaderExtensionDirection, RtpTransceiverDirection, Session,
+    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
+    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
+    VideoDecoderFactoryHandle, apply_answer, decode_stock_opus, encode_stock_opus, explicit_offer,
+    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -2912,61 +2912,27 @@ impl NativeMediaEndpoint {
     }
 }
 
-fn mono_opus() -> SdpAudioFormat {
-    let mut format = SdpAudioFormat::new(b"opus".to_vec(), 48_000, 2);
-    format.parameters.insert(b"stereo".to_vec(), b"0".to_vec());
-    format
-}
-
 // Exercises SCTP fragmentation near the protected datagram limit, independent of the application protocol.
 pub fn large_binary_message() -> [u8; 1_186] {
     [0xa3; 1_186]
 }
 
 pub fn stock_opus_packet() -> Vec<u8> {
-    let env = Environment::builder().build().expect("encoder environment");
-    let factory = AudioEncoderFactory::builtin().expect("stock encoder factory");
-    let encoder = factory
-        .create(&env, &mono_opus(), 111)
-        .expect("stock Opus encoder")
-        .expect("mono Opus support");
-    let pcm: Vec<i16> = (0..480)
+    let pcm: Vec<i16> = (0..960)
         .map(|i| if i / 24 % 2 == 0 { 8192 } else { -8192 })
         .collect();
-    let first = encoder.encode(0, &pcm).expect("first 10ms");
-    assert!(first.bytes.is_empty());
-    let second = encoder.encode(480, &pcm).expect("second 10ms");
-    assert!(!second.bytes.is_empty());
-    second.bytes
+    let mut packets = encode_stock_opus(&pcm, false);
+    assert_eq!(packets.len(), 1);
+    let packet = packets.pop().expect("one 20 ms stock Opus packet");
+    assert_eq!(packet.timestamp, 0);
+    assert!(!packet.payload.is_empty());
+    packet.payload
 }
 
 pub fn assert_decoded_stock_opus(payload: Vec<u8>, timestamp: u32) {
-    let env = Environment::builder().build().expect("decoder environment");
-    let factory = AudioDecoderFactory::builtin().expect("stock decoder factory");
-    let decoder = factory
-        .create(&env, &mono_opus())
-        .expect("stock Opus decoder")
-        .expect("mono Opus support");
-    assert_eq!((decoder.sample_rate_hz(), decoder.channels()), (48_000, 1));
-    let packet = decoder
-        .parse_payload(payload, timestamp)
-        .expect("received Opus packet");
-    let [packet] = packet.as_slice() else {
-        panic!("one decoded frame for this Opus packet");
-    };
-    assert_eq!(packet.timestamp, timestamp);
-    let frame = packet.frame.as_ref().expect("decodable Opus frame");
-    let decoded = frame
-        .decode()
-        .expect("Opus decode")
-        .expect("decoded Opus PCM");
-    assert_eq!(decoded.samples.len(), 960);
-    assert!(
-        decoded
-            .samples
-            .iter()
-            .any(|sample| sample.unsigned_abs() > 512)
-    );
+    let samples = decode_stock_opus(&payload, timestamp);
+    assert_eq!(samples.len(), 960);
+    assert!(samples.iter().any(|sample| sample.unsigned_abs() > 512));
 }
 
 pub fn answer_fid(answer: &str, mid: &str) -> [u32; 2] {

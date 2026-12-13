@@ -1,17 +1,17 @@
 #![allow(clippy::expect_used, reason = "controlled test world invariants")]
 
 pub use pulsebeam_webrtc_sys::{
-    AudioDecoderFactory, AudioEncoderFactory, ConnectionState, ControlledSimulatedNetwork,
-    DataChannelConfiguration, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,
-    DataChannelSendResult, DataChannelState, EncodedAudioFrame, EncodedReceivedVideoFrame,
-    EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials,
-    IceGatheringState, ManagedRuntime, MediaType, NetworkAddress, NetworkEndpoint, NetworkError,
-    OperationId, OpusAudioLevel, OpusInputFrame, OutboundKind, OwnedVideoDecoder,
-    PeerConfiguration, PeerStatsRecord, RtpHeaderExtensionCapability, RtpHeaderExtensionDirection,
-    RtpTransceiverDirection, RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat,
-    Session, SessionChannelId, SessionConfig, SessionDescription, SessionDescriptionType,
-    SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId, SessionTransceiverId,
-    SimulatedUdpSocket, SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, VideoFrame,
+    ConnectionState, ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent,
+    DataChannelMessage, DataChannelMessageKind, DataChannelSendResult, DataChannelState,
+    EncodedAudioFrame, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec,
+    EncodedVideoMetadata, Environment, FieldTrials, IceGatheringState, ManagedRuntime, MediaType,
+    NetworkAddress, NetworkEndpoint, NetworkError, OperationId, OpusAudioLevel, OpusInputFrame,
+    OutboundKind, OwnedVideoDecoder, PeerConfiguration, PeerStatsRecord,
+    RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpTransceiverDirection,
+    RtpTransceiverDirectionValue, RtpTransceiverInit, Session, SessionChannelId, SessionConfig,
+    SessionDescription, SessionDescriptionType, SessionEvent, SessionPeerId, SessionReceiverId,
+    SessionSourceId, SessionTransceiverId, SimulatedUdpSocket, SrtpPreference, VideoCodecFormat,
+    VideoDecoderFactoryHandle, VideoFrame, decode_stock_opus, encode_stock_opus,
 };
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;

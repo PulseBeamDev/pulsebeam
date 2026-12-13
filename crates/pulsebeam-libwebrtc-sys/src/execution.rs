@@ -47,16 +47,6 @@ fn duration_micros(duration: Duration) -> Option<i64> {
     i64::try_from(duration.as_micros()).ok()
 }
 
-/// A handle to WebRTC's process system clock.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemClock;
-
-impl SystemClock {
-    pub fn now(self) -> Duration {
-        Duration::from_micros(ffi::system_clock_time_us() as u64)
-    }
-}
-
 /// A caller-advanced clock shared by environments and cooperative queues.
 #[derive(Clone)]
 pub struct ManualClock(Arc<ManualClockInner>);
@@ -122,13 +112,11 @@ pub struct TaskQueueFactory(Arc<TaskQueueFactoryInner>);
 struct TaskQueueFactoryInner {
     native: cxx::UniquePtr<ffi::NativeTaskQueueFactory>,
     clock: Option<ManualClock>,
-    _environment: Option<Box<Environment>>,
 }
 
 // SAFETY: `TaskQueueFactory` requires thread-safe implementations. The default
 // upstream factory satisfies that contract and the cooperative adapter guards
-// all shared scheduler state with a mutex. Environment delegates preserve that
-// same selected factory and retain its thread-safe environment/lease ownership.
+// all shared scheduler state with a mutex.
 unsafe impl Send for TaskQueueFactoryInner {}
 // SAFETY: see the `Send` rationale; factory methods take shared references.
 unsafe impl Sync for TaskQueueFactoryInner {}
@@ -145,25 +133,6 @@ impl TaskQueueFactory {
         )
     }
 
-    fn from_environment(
-        environment: &Environment,
-        selected: &Self,
-    ) -> Result<Self, BuildEnvironmentError> {
-        let native = ffi::environment_task_queue_factory(environment.native(), selected.native());
-        if native.is_null() {
-            return Err(if selected.is_cooperative() {
-                BuildEnvironmentError::NativeConstructionFailed
-            } else {
-                BuildEnvironmentError::ProductionRuntimeUnavailable
-            });
-        }
-        Ok(Self(Arc::new(TaskQueueFactoryInner {
-            native,
-            clock: selected.0.clock.clone(),
-            _environment: Some(Box::new(environment.clone())),
-        })))
-    }
-
     fn from_native(
         native: cxx::UniquePtr<ffi::NativeTaskQueueFactory>,
         clock: Option<ManualClock>,
@@ -171,11 +140,7 @@ impl TaskQueueFactory {
         if native.is_null() {
             Err(BuildEnvironmentError::NativeConstructionFailed)
         } else {
-            Ok(Self(Arc::new(TaskQueueFactoryInner {
-                native,
-                clock,
-                _environment: None,
-            })))
+            Ok(Self(Arc::new(TaskQueueFactoryInner { native, clock })))
         }
     }
 
@@ -344,11 +309,6 @@ impl TaskQueue {
     }
 }
 
-#[path = "environment_factory.rs"]
-mod environment_factory;
-pub use environment_factory::EnvironmentFactory;
-pub(crate) use environment_factory::RustEnvironmentFactoryRetention;
-
 /// A thread-safe, copyable WebRTC environment.
 ///
 /// SDK copies from a managed runtime retain a creator-side retirement ticket,
@@ -359,25 +319,16 @@ pub(crate) use environment_factory::RustEnvironmentFactoryRetention;
 pub struct Environment {
     native: cxx::UniquePtr<ffi::NativeEnvironment>,
     _clock: Option<ManualClock>,
-    // SDK creation contexts own queues through the native Environment itself.
-    // They must not fabricate a Rust factory handle for a different selection.
-    _task_queue_factory: Option<TaskQueueFactory>,
-    _randomness: Option<Arc<RandomnessState>>,
+    queues: TaskQueueFactory,
 }
 
 impl Clone for Environment {
     fn clone(&self) -> Self {
-        let native = self
-            .native
-            .as_ref()
-            .map_or_else(cxx::UniquePtr::null, |native| {
-                ffi::clone_environment(native)
-            });
+        let native = ffi::clone_environment(self.native());
         Self {
             native,
             _clock: self._clock.clone(),
-            _task_queue_factory: self._task_queue_factory.clone(),
-            _randomness: self._randomness.clone(),
+            queues: self.queues.clone(),
         }
     }
 }
@@ -393,7 +344,6 @@ impl Environment {
         EnvironmentBuilder::default()
     }
 
-    /// Compatibility duration query. Signed clock values require timestamp().
     /// Panics for negative or infinite time instead of silently wrapping it.
     pub fn now(&self) -> Duration {
         self.try_now()
@@ -416,40 +366,16 @@ impl Environment {
         crate::FieldTrials::from_native(ffi::environment_field_trials(self.native()))
     }
 
-    pub(crate) fn cooperative_queues(&self) -> Option<bool> {
-        self._task_queue_factory
-            .as_ref()
-            .map(TaskQueueFactory::is_cooperative)
+    pub(crate) fn cooperative_queues(&self) -> bool {
+        self.queues.is_cooperative()
     }
 
     pub(crate) fn uses_system_clock(&self) -> bool {
         ffi::environment_uses_system_clock(self.native())
     }
 
-    /// Own the exact SDK task-queue factory and its environment. Created public
-    /// queues remain caller-owned, even when the SDK factory also creates engine
-    /// lifecycle queues. Cooperative operations keep the original creator sequence.
-    pub fn task_queue_factory(&self) -> Result<TaskQueueFactory, BuildEnvironmentError> {
-        self.native.as_ref().ok_or(BuildEnvironmentError::Closed)?;
-        let selected = self
-            ._task_queue_factory
-            .as_ref()
-            .ok_or(BuildEnvironmentError::UnqualifiedEnvironment)?;
-        TaskQueueFactory::from_environment(self, selected)
-    }
-
     pub(crate) fn manual_clock_source(&self) -> Option<&ManualClock> {
         self._clock.as_ref()
-    }
-
-    pub fn close(&mut self) {
-        // Destroy the native environment before releasing this handle's Rust
-        // dependency leases. Independent environment/product owners keep theirs.
-        drop(std::mem::replace(&mut self.native, cxx::UniquePtr::null()));
-        // Native teardown precedes the Rust capability owners it can call.
-        self._task_queue_factory = None;
-        self._clock = None;
-        self._randomness = None;
     }
 
     pub(crate) fn bind_driver(
@@ -472,39 +398,10 @@ impl Environment {
     }
 
     pub(crate) fn uses_controlled_clock(&self, clock: &ManualClock) -> bool {
-        self._task_queue_factory.as_ref().is_some_and(|factory| {
-            factory.is_cooperative()
-                && factory.check_current().is_ok()
-                && ffi::task_queue_factory_uses_clock(factory.native(), clock.native())
-        })
+        self.queues.is_cooperative()
+            && self.queues.check_current().is_ok()
+            && ffi::task_queue_factory_uses_clock(self.queues.native(), clock.native())
     }
-
-    /// Own the exact SDK creation argument. Native shared owners retain its
-    /// dependencies; no queue, clock or field-trial provider is substituted.
-    pub(crate) fn from_sdk(
-        native: cxx::UniquePtr<ffi::NativeEnvironment>,
-        retention: Option<&Environment>,
-    ) -> Self {
-        let native = match retention {
-            Some(selected) => ffi::bind_environment_selection(native, selected.native()),
-            None => native,
-        };
-        let actual = native.as_ref().expect("retained SDK environment");
-        let selected_clock = retention
-            .filter(|selected| ffi::environment_clock_identity_matches(actual, selected.native()));
-        let selected_queue = retention.filter(|selected| {
-            ffi::environment_queue_factory_identity_matches(actual, selected.native())
-        });
-        Self {
-            native,
-            _clock: selected_clock.and_then(|selected| selected._clock.clone()),
-            _task_queue_factory: selected_queue
-                .and_then(|selected| selected._task_queue_factory.clone()),
-            // The process randomness lease is Rust-owned, not an SDK component.
-            _randomness: retention.and_then(|environment| environment._randomness.clone()),
-        }
-    }
-
     pub(crate) fn native(&self) -> &ffi::NativeEnvironment {
         self.native.as_ref().expect("validated environment")
     }
@@ -516,7 +413,6 @@ pub struct EnvironmentBuilder {
     event_log: Option<Box<dyn crate::RtcEventLogger>>,
     clock: Option<ManualClock>,
     task_queue_factory: Option<TaskQueueFactory>,
-    randomness: Option<Arc<RandomnessState>>,
 }
 
 impl EnvironmentBuilder {
@@ -539,11 +435,6 @@ impl EnvironmentBuilder {
 
     pub fn task_queue_factory(mut self, factory: &TaskQueueFactory) -> Self {
         self.task_queue_factory = Some(factory.clone());
-        self
-    }
-
-    pub fn randomness(mut self, lease: &RandomnessLease) -> Self {
-        self.randomness = Some(lease.0.clone());
         self
     }
 
@@ -580,17 +471,13 @@ impl EnvironmentBuilder {
         Ok(Environment {
             native,
             _clock: clock,
-            _task_queue_factory: Some(factory),
-            _randomness: self.randomness,
+            queues: factory,
         })
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildEnvironmentError {
-    Closed,
-    UnqualifiedEnvironment,
-    ProductionRuntimeUnavailable,
     InvalidQueueName,
     MismatchedCooperativeClock,
     NativeConstructionFailed,
@@ -602,13 +489,6 @@ pub enum BuildEnvironmentError {
 impl fmt::Display for BuildEnvironmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Closed => "environment is closed",
-            Self::ProductionRuntimeUnavailable => {
-                "production task queues cannot coexist with controlled execution"
-            }
-            Self::UnqualifiedEnvironment => {
-                "SDK environment has no identity-bound task queue factory registration"
-            }
             Self::InvalidQueueName => "task queue names cannot contain a NUL byte",
             Self::MismatchedCooperativeClock => {
                 "the environment clock differs from the cooperative factory clock"
@@ -624,71 +504,6 @@ impl fmt::Display for BuildEnvironmentError {
 }
 
 impl std::error::Error for BuildEnvironmentError {}
-
-/// Exclusive process-global installation of deterministic WebRTC randomness.
-/// Clones retain the same installation without reseeding the generator.
-#[derive(Clone)]
-pub struct RandomnessLease(Arc<RandomnessState>);
-
-struct RandomnessState {
-    native: Option<cxx::UniquePtr<ffi::NativeRandomnessLease>>,
-}
-
-// SAFETY: the native generator serializes its mutable PRNG state and WebRTC's
-// installation seam is process-global. Exclusivity is enforced before install.
-unsafe impl Send for RandomnessState {}
-// SAFETY: see the `Send` rationale; calls are serialized by the native mutex.
-unsafe impl Sync for RandomnessState {}
-
-impl RandomnessLease {
-    pub fn acquire(seed: u64) -> Result<Self, RandomnessLeaseError> {
-        let native = ffi::new_seeded_randomness(seed);
-        if native.is_null() {
-            return Err(RandomnessLeaseError::AlreadyAcquired);
-        }
-        Ok(Self(Arc::new(RandomnessState {
-            native: Some(native),
-        })))
-    }
-
-    pub fn next_u64(&self) -> u64 {
-        ffi::next_seeded_random_u64(self.0.native.as_ref().expect("active randomness lease"))
-    }
-}
-
-impl Drop for RandomnessState {
-    fn drop(&mut self) {
-        drop(self.native.take());
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RandomnessLeaseError {
-    AlreadyAcquired,
-    NativeConstructionFailed,
-}
-
-impl fmt::Display for RandomnessLeaseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::AlreadyAcquired => "WebRTC randomness is already leased",
-            Self::NativeConstructionFailed => "failed to install WebRTC randomness",
-        })
-    }
-}
-
-impl std::error::Error for RandomnessLeaseError {}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ThreadStartError;
-
-impl fmt::Display for ThreadStartError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("failed to initialize WebRTC thread")
-    }
-}
-
-impl std::error::Error for ThreadStartError {}
 
 /// One caller-owned, sequence-bound WebRTC thread for peer network, worker,
 /// and signaling roles. It never starts an OS thread. Its budgeted pump also
@@ -830,10 +645,10 @@ impl ControlledPeerDriver {
             owners.held_peers.push(owner.clone());
         }
     }
-    pub fn new(clock: &ManualClock) -> Result<Self, ThreadStartError> {
-        let native = ffi::new_driver_thread(clock.native());
+    pub fn new(clock: &ManualClock, seed: u64) -> Result<Self, WorldAcquireError> {
+        let native = ffi::new_seeded_driver_thread(clock.native(), seed);
         if native.is_null() {
-            Err(ThreadStartError)
+            Err(WorldAcquireError::HooksUnavailable)
         } else {
             Ok(Self::from_inner(DriverInner {
                 owners: std::cell::RefCell::new(DriverOwners::default()),
@@ -842,18 +657,6 @@ impl ControlledPeerDriver {
                 _creator_sequence: PhantomData,
             }))
         }
-    }
-
-    /// Dispatch up to 1,024 ready tasks without moving time or waiting.
-    /// Returns true on the creator thread (including when idle), false
-    /// off-thread or when provider/retirement reentry blocks dispatch.
-    /// Success does not imply a drain; use `pump` for a
-    /// caller-selected budget and a remaining-work snapshot.
-    pub fn run_ready(&self) -> bool {
-        if !self.is_current() {
-            return false;
-        }
-        !self.pump(1_024).blocked
     }
 
     /// Dispatch at most `budget` tasks across this driver's peer and media
@@ -942,16 +745,7 @@ impl ControlledWorld {
         let clock = ManualClock::new(initial_time).map_err(WorldAcquireError::Environment)?;
         let factory =
             TaskQueueFactory::cooperative(&clock).map_err(WorldAcquireError::Environment)?;
-        let native = ffi::new_seeded_driver_thread(clock.native(), seed);
-        if native.is_null() {
-            return Err(WorldAcquireError::HooksUnavailable);
-        }
-        let driver = ControlledPeerDriver::from_inner(DriverInner {
-            owners: std::cell::RefCell::new(DriverOwners::default()),
-            native,
-            clock: clock.clone(),
-            _creator_sequence: PhantomData,
-        });
+        let driver = ControlledPeerDriver::new(&clock, seed)?;
         Ok(Self {
             factory,
             clock,
@@ -1001,10 +795,11 @@ impl ControlledWorld {
     /// select a media profile or start workers; ordinary builder options select
     /// network providers, codecs, processing and explicit native devices.
     pub fn runtime(&self) -> Result<crate::ManagedRuntime, BuildEnvironmentError> {
-        let environment = Environment::builder()
-            .task_queue_factory(&self.factory)
-            .build()?;
-        Ok(crate::ManagedRuntime::new(environment, self.driver.clone()))
+        self.factory.check_current()?;
+        Ok(crate::ManagedRuntime::new(
+            self.factory.clone(),
+            self.driver.clone(),
+        ))
     }
 }
 
@@ -1036,115 +831,6 @@ mod tests {
         assert_send_sync::<ManualClock>();
         assert_send_sync::<TaskQueueFactory>();
         assert_send_sync::<Environment>();
-        assert_send_sync::<RandomnessLease>();
-    }
-
-    #[test]
-    fn sdk_environment_preserves_only_identity_matched_rust_capabilities() {
-        let clock = ManualClock::new(Duration::from_micros(100)).unwrap();
-        let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-        let selected = Environment::builder()
-            .clock(&clock)
-            .task_queue_factory(&queues)
-            .build()
-            .unwrap();
-        let other = Environment::builder().clock(&clock).build().unwrap();
-        let native_copy = ffi::clone_environment(selected.native());
-        let actual = native_copy.as_ref().unwrap();
-        assert!(
-            ffi::environment_clock_identity_matches(actual, selected.native()),
-            "SDK clock component identity"
-        );
-        assert!(
-            ffi::environment_queue_factory_identity_matches(actual, selected.native()),
-            "SDK queue component identity"
-        );
-        assert!(
-            queues.is_cooperative() && queues.check_current().is_ok(),
-            "selected cooperative queue thread"
-        );
-        assert!(
-            ffi::task_queue_factory_uses_clock(queues.native(), clock.native()),
-            "selected cooperative queue clock identity"
-        );
-        let copied = Environment::from_sdk(native_copy, Some(&selected));
-        assert!(copied.uses_controlled_clock(&clock));
-        assert!(copied.task_queue_factory().unwrap().is_cooperative());
-        // The SDK copy retains the clock, not Rust scheduling authority.
-        let unqualified = Environment::from_sdk(ffi::clone_environment(selected.native()), None);
-        assert!(matches!(
-            unqualified.task_queue_factory(),
-            Err(BuildEnvironmentError::UnqualifiedEnvironment)
-        ));
-        assert_eq!(unqualified.now(), Duration::from_micros(100));
-        // Matching clock identity alone cannot grant cooperative scheduling.
-        assert!(!other.uses_controlled_clock(&clock));
-        let mismatched =
-            Environment::from_sdk(ffi::clone_environment(other.native()), Some(&selected));
-        assert!(!mismatched.uses_controlled_clock(&clock));
-        assert!(matches!(
-            mismatched.task_queue_factory(),
-            Err(BuildEnvironmentError::UnqualifiedEnvironment)
-        ));
-        drop(selected);
-        clock.advance(Duration::from_micros(50)).unwrap();
-        assert_eq!(copied.timestamp().microseconds().unwrap(), 150);
-    }
-
-    #[test]
-    fn copied_sdk_context_keeps_only_identity_matched_clock_evidence() {
-        let clock = ManualClock::new(Duration::ZERO).unwrap();
-        let environment = Environment::builder().clock(&clock).build().unwrap();
-        let other = Environment::builder().build().unwrap();
-        assert!(ffi::environment_context_retention_contract(
-            environment.native(),
-            other.native()
-        ));
-    }
-
-    #[test]
-    fn lifecycle_yield_leaves_self_reposting_caller_work_for_the_pump() {
-        use std::cell::{Cell, RefCell};
-
-        fn repost(queue: Rc<RefCell<TaskQueue>>, count: Rc<Cell<usize>>) {
-            let next_queue = queue.clone();
-            queue
-                .borrow()
-                .post_local(move || {
-                    count.set(count.get() + 1);
-                    repost(next_queue, count);
-                })
-                .unwrap();
-        }
-
-        let world = ControlledWorld::acquire(81, Duration::from_secs(99)).unwrap();
-        let environment = Environment::builder()
-            .task_queue_factory(&world.factory)
-            .build()
-            .unwrap();
-        let utility = environment.task_queue_factory().unwrap();
-        let rebound = Environment::builder()
-            .task_queue_factory(&utility)
-            .build()
-            .unwrap();
-        let rebound_utility = rebound.task_queue_factory().unwrap();
-        let queue = Rc::new(RefCell::new(
-            rebound_utility
-                .create_queue("caller-reposting", QueuePriority::Normal)
-                .unwrap(),
-        ));
-        let count = Rc::new(Cell::new(0));
-        repost(queue.clone(), count.clone());
-        assert!(ffi::test_driver_lifecycle_yield(
-            world.driver.native(),
-            rebound_utility.native(),
-        ));
-        assert_eq!(count.get(), 0);
-        assert_eq!(world.now(), Duration::from_secs(99));
-        assert!(world.pump(0).ready);
-        assert_eq!(world.pump(3).dispatched, 3);
-        assert_eq!(count.get(), 3);
-        queue.borrow_mut().close();
     }
 
     #[test]

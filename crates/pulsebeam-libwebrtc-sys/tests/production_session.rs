@@ -971,7 +971,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                 data: KEY.to_vec(),
                 width: 16,
                 height: 16,
-                timestamp_us: i64::try_from(SystemClock.now().as_micros()).unwrap(),
+                timestamp_us: session.clock_timestamp().unwrap().microseconds().unwrap(),
                 key_frame: true,
                 qp: None,
                 metadata: EncodedVideoMetadata {

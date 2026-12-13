@@ -17,23 +17,7 @@ pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec
     let budgets = ffi::replay_bwe(environment.native(), clock.native(), steps);
     (budgets.len() == steps.len()).then_some(budgets)
 }
-mod audio_codec_values;
-pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
-mod audio_encoder_values;
-pub use audio_encoder_values::{
-    AudioEncodedInfo, AudioEncodedInfoLeaf, AudioEncoderCodecType, AudioEncoderOutput,
-};
-mod audio_encoder;
-pub use audio_encoder::{AudioEncoder, AudioEncoderError};
-mod audio_encoder_sdk_failure;
-pub use audio_encoder_sdk_failure::{
-    AudioEncoderSdkFailure, AudioEncoderSdkFailureObserver, AudioEncoderSdkOperation,
-};
-mod audio_decoder;
-pub use audio_decoder::{
-    AudioDecoder, AudioDecoderError, AudioPacketInfo, AudioSpeechType, DecodableAudioFrame,
-    DecodedAudio, ParsedAudioFrame,
-};
+pub use ffi::{StockOpusPacket, decode_stock_opus, encode_stock_opus};
 mod data_channel;
 mod video_encoder_product;
 pub use video_encoder_product::OwnedVideoEncoder;
@@ -92,9 +76,7 @@ pub(crate) use event_log::{
     RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_log,
     rust_event_log_present,
 };
-pub(crate) use execution::{
-    RustEnvironmentFactoryRetention, RustRuntimeEnvironmentRetention, RustTask, run_task,
-};
+pub(crate) use execution::{RustRuntimeEnvironmentRetention, RustTask, run_task};
 pub use field_trials::{FieldTrials, FieldTrialsError};
 pub(crate) use readiness::{RustReadiness, notify_readiness};
 
@@ -107,9 +89,9 @@ pub use audio::{
 use audio::{AudioSink, AudioSource, AudioTrack, EncodedAudioSink, EncodedAudioSource};
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
-    AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, EncodedVideoCodec,
-    EncodedVideoMetadata, VideoCodecFormat, VideoDecoderFactoryHandle, VideoEncoderFactoryHandle,
-    VideoFrame, VideoFrameBuffer, VideoRateControl, VideoRotation, VideoScalabilityMode,
+    CodecError, CodecParameter, EncodedVideoCodec, EncodedVideoMetadata, VideoCodecFormat,
+    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer,
+    VideoRateControl, VideoRotation, VideoScalabilityMode,
 };
 use data_channel::DataChannel;
 pub use data_channel::{
@@ -122,18 +104,16 @@ pub use encoded_video::{EncodedVideoAccessUnit, EncodedVideoProfile};
 use encoded_video::{EncodedVideoInput, EncodedVideoSource};
 pub use execution::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, EnvironmentBuilder,
-    EnvironmentFactory, MAX_CONTROLLED_TIME, ManualClock, PumpResult, QueuePriority,
-    RandomnessLease, RandomnessLeaseError, SystemClock, TaskQueue, TaskQueueFactory,
-    ThreadStartError, WorldAcquireError,
+    MAX_CONTROLLED_TIME, ManualClock, PumpResult, QueuePriority, TaskQueue, TaskQueueFactory,
+    WorldAcquireError,
 };
 pub use execution_resources::{CodecCoreBudget, ExecutionResources, InvalidCodecCoreBudget};
 #[cfg(feature = "native")]
 pub use ffi::AudioDeviceLayer;
 pub use ffi::SrtpPreference;
 pub use network::{
-    ControlledSimulatedNetwork, NetworkAddress, NetworkEndpoint, NetworkError,
-    NetworkManagerProvider, OutboundKind, OutboundPacket, PacketSocketFactoryProvider,
-    ReceivedPacket, SimulatedNetwork, SimulatedUdpSocket,
+    ControlledSimulatedNetwork, NetworkAddress, NetworkEndpoint, NetworkError, OutboundKind,
+    OutboundPacket, ReceivedPacket, SimulatedUdpSocket,
 };
 pub use peer::{
     CandidatePairStats, ConnectionState, DataChannelMessageDirection, DataChannelStats,
@@ -143,7 +123,7 @@ pub use peer::{
     PeerEventObservation, PeerIceConnectionState, PeerStatsRecord, PeerStatsSnapshot,
     SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
 };
-use peer::{PeerConnection, PeerConnectionFactory, PeerConnectionFactoryBuilder};
+use peer::{PeerConnection, PeerConnectionFactory};
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionBuilder, SessionChannelId,
     SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId, SessionRuntime,

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -9,17 +8,12 @@
 #include <vector>
 #include <utility>
 
-#include "api/audio_codecs/audio_codec_pair_id.h"
-#include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 
 #include "api/scoped_refptr.h"
 #include "rust/cxx.h"
 
 namespace webrtc {
-class AudioDecoder;
-class AudioDecoderFactory;
-class AudioEncoderFactory;
 class FrameTransformerInterface;
 class VideoFrame;
 class Environment;
@@ -32,18 +26,7 @@ class VideoEncoderFactory;
 namespace pulsebeam::webrtc_sys {
 
 struct FfiCodecFormat;
-struct FfiSdpAudioFormat;
-struct FfiAudioCodecInfo;
-struct FfiAudioCodecSpec;
-struct FfiAudioDecoderCreation;
-struct FfiAudioEncoderQuery;
-struct FfiAudioEncoderCreation;
-struct FfiAudioEncoderInfo;
-struct FfiAudioEncoderOutput;
-struct FfiParsedAudioFrames;
-struct FfiDecodedAudio;
-struct FfiAudioPacketInfo;
-struct FfiAudioPlc;
+struct StockOpusPacket;
 class NativeEnvironment;
 struct FfiEncodedVideoMetadata;
 struct RustVideoEncoderFactory;
@@ -135,161 +118,19 @@ private:
   std::unique_ptr<webrtc::VideoDecoderFactory> factory_;
 };
 
-class NativeAudioEncoderFactory final {
-public:
-  struct State;
-  explicit NativeAudioEncoderFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioEncoderFactory();
-  const State &state() const noexcept;
-  webrtc::scoped_refptr<webrtc::AudioEncoderFactory> factory() const noexcept;
-  webrtc::scoped_refptr<webrtc::FrameTransformerInterface>
-  opus_transformer() const noexcept;
+webrtc::scoped_refptr<webrtc::AudioEncoderFactory> opus_carrier_factory(
+    webrtc::scoped_refptr<webrtc::FrameTransformerInterface>& transformer) noexcept;
 
-private:
-  std::unique_ptr<State> state_;
-};
-
-class NativeAudioEncoder final {
-public:
-  struct State;
-  explicit NativeAudioEncoder(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioEncoder();
-  State &state() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
-
-class NativeAudioEncoderFailureObserver final {
-public:
-  struct State;
-  explicit NativeAudioEncoderFailureObserver(std::shared_ptr<State> state) : state_(std::move(state)) {}
-  const std::shared_ptr<State> &state() const noexcept { return state_; }
-private:
-  std::shared_ptr<State> state_;
-};
-std::uint32_t audio_encoder_sdk_failure(const NativeAudioEncoderFailureObserver &) noexcept;
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_clone(const NativeAudioEncoderFailureObserver &) noexcept;
-class NativeInstalledAudioEncoderFactory final {
-public:
-  struct State;
-  explicit NativeInstalledAudioEncoderFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeInstalledAudioEncoderFactory();
-  webrtc::scoped_refptr<webrtc::AudioEncoderFactory> factory() const noexcept;
-  const std::unique_ptr<State>& state() const noexcept { return state_; }
-private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
-    const NativeAudioEncoderFactory&, const NativeEnvironment&,
-    std::shared_ptr<rust::Box<Environment>>, bool production_system_clock) noexcept;
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failure_observer(
-    const NativeInstalledAudioEncoderFactory&) noexcept;
-
-class NativeAudioDecoderFactory final {
-public:
-  struct State;
-  explicit NativeAudioDecoderFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioDecoderFactory();
-  const State &state() const noexcept;
-  webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
-
-
-// Current owning decoder/frame resources, not the obsolete raw Decode/Plc API.
-class NativeAudioDecoder final {
-public:
-  struct State;
-  explicit NativeAudioDecoder(std::shared_ptr<State> state) noexcept;
-  ~NativeAudioDecoder();
-  const std::shared_ptr<State> &state() const noexcept;
-
-private:
-  std::shared_ptr<State> state_;
-};
-class NativeDecodableAudioFrame final {
-public:
-  struct State;
-  explicit NativeDecodableAudioFrame(std::unique_ptr<State> state) noexcept;
-  ~NativeDecodableAudioFrame();
-  const State &state() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
-FfiAudioDecoderCreation
-audio_decoder_create(const NativeAudioDecoderFactory &factory,
-                     const NativeEnvironment &environment,
-                     const FfiSdpAudioFormat &format) noexcept;
-std::int32_t
-audio_decoder_sample_rate(const NativeAudioDecoder &decoder) noexcept;
-std::size_t audio_decoder_channels(const NativeAudioDecoder &decoder) noexcept;
-void audio_decoder_reset(const NativeAudioDecoder &decoder) noexcept;
-std::int32_t
-audio_decoder_error_code(const NativeAudioDecoder &decoder) noexcept;
-FfiAudioPacketInfo
-audio_decoder_packet_info(const NativeAudioDecoder &decoder,
-                          rust::Slice<const std::uint8_t> encoded) noexcept;
-FfiParsedAudioFrames
-audio_decoder_parse(const NativeAudioDecoder &decoder,
-                    rust::Slice<const std::uint8_t> encoded,
-                    std::uint32_t timestamp) noexcept;
-FfiAudioPlc
-audio_decoder_generate_plc(const NativeAudioDecoder &decoder,
-                           std::size_t requested_samples,
-                           rust::Slice<const std::int16_t> prefix) noexcept;
-std::size_t
-audio_frame_duration(const NativeDecodableAudioFrame &frame) noexcept;
-bool audio_frame_is_dtx(const NativeDecodableAudioFrame &frame) noexcept;
-FfiDecodedAudio
-audio_frame_decode(const NativeDecodableAudioFrame &frame) noexcept;
+rust::Vec<StockOpusPacket> encode_stock_opus(rust::Slice<const std::int16_t> pcm, bool stereo) noexcept;
+rust::Vec<std::int16_t> decode_stock_opus(rust::Slice<const std::uint8_t> payload, std::uint32_t timestamp) noexcept;
 
 std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
                           const FfiCodecFormat&, bool temporal) noexcept;
-std::unique_ptr<NativeAudioEncoderFactory>
-new_builtin_audio_encoder_factory() noexcept;
-std::unique_ptr<NativeAudioEncoderFactory>
-new_opus_carrier_audio_encoder_factory() noexcept;
-std::uint64_t audio_encoder_opus_handoff_failures(
-    const NativeAudioEncoderFactory &factory) noexcept;
-std::unique_ptr<NativeAudioDecoderFactory>
-new_builtin_audio_decoder_factory() noexcept;
 std::unique_ptr<NativeVideoEncoderFactory>
 new_builtin_video_encoder_factory() noexcept;
 std::unique_ptr<NativeVideoDecoderFactory>
 new_builtin_video_decoder_factory() noexcept;
-rust::Vec<FfiAudioCodecSpec>
-audio_encoder_formats(const NativeAudioEncoderFactory &factory) noexcept;
-FfiAudioEncoderQuery
-audio_encoder_query(const NativeAudioEncoderFactory &factory,
-                    const FfiSdpAudioFormat &format) noexcept;
-FfiAudioEncoderCreation audio_encoder_create(
-    const NativeAudioEncoderFactory &factory,
-    const NativeEnvironment &environment, const FfiSdpAudioFormat &format,
-    std::int32_t payload_type) noexcept;
-FfiAudioEncoderInfo
-audio_encoder_info(const NativeAudioEncoder &encoder) noexcept;
-FfiAudioEncoderOutput
-audio_encoder_encode(const NativeAudioEncoder &encoder, std::uint32_t timestamp,
-                     rust::Slice<const std::int16_t> audio) noexcept;
-void audio_encoder_reset(const NativeAudioEncoder &encoder) noexcept;
-bool audio_encoder_set_dtx(const NativeAudioEncoder &encoder,
-                           bool enable) noexcept;
-bool audio_encoder_set_target_bitrate(const NativeAudioEncoder &encoder,
-                                      std::int32_t bitrate) noexcept;
-bool audio_encoder_on_target_bitrate(const NativeAudioEncoder &encoder,
-                                     std::int32_t bitrate) noexcept;
-std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder &encoder,
-                                          float fraction) noexcept;
-rust::Vec<FfiAudioCodecSpec>
-audio_decoder_formats(const NativeAudioDecoderFactory &factory) noexcept;
-std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory &factory,
-                                    const FfiSdpAudioFormat &format) noexcept;
-
 bool same_video_codec(const FfiCodecFormat&, const FfiCodecFormat&) noexcept;
 bool video_scalability_mode_valid(rust::Str name) noexcept;
 std::uint32_t

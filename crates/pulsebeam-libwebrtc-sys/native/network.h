@@ -42,37 +42,11 @@ class NativeNetworkEndpoint final {
   NativeNetworkEndpoint& operator=(const NativeNetworkEndpoint&) = delete;
 
   const std::shared_ptr<State>& state() const noexcept;
+  std::unique_ptr<webrtc::NetworkManager> CreateManager() const noexcept;
+  std::unique_ptr<webrtc::PacketSocketFactory> CreateSockets() const noexcept;
 
  private:
   std::shared_ptr<State> state_;
-};
-
-class NativeNetworkManagerProvider final {
- public:
-  explicit NativeNetworkManagerProvider(
-      std::shared_ptr<NativeNetworkEndpoint::State> endpoint) noexcept;
-  ~NativeNetworkManagerProvider();
-
-  std::unique_ptr<webrtc::NetworkManager> Create() const noexcept;
-  const std::shared_ptr<NativeNetworkEndpoint::State>& endpoint()
-      const noexcept;
-
- private:
-  std::shared_ptr<NativeNetworkEndpoint::State> endpoint_;
-};
-
-class NativePacketSocketFactoryProvider final {
- public:
-  explicit NativePacketSocketFactoryProvider(
-      std::shared_ptr<NativeNetworkEndpoint::State> endpoint) noexcept;
-  ~NativePacketSocketFactoryProvider();
-
-  std::unique_ptr<webrtc::PacketSocketFactory> Create() const noexcept;
-  const std::shared_ptr<NativeNetworkEndpoint::State>& endpoint()
-      const noexcept;
-
- private:
-  std::shared_ptr<NativeNetworkEndpoint::State> endpoint_;
 };
 
 class NativeSimulatedUdpSocket final {
@@ -112,8 +86,6 @@ class NativeReceivedPacket final {
   std::unique_ptr<State> state_;
 };
 
-std::unique_ptr<NativeSimulatedNetwork> new_simulated_network(
-    const NativeManualClock& clock) noexcept;
 std::unique_ptr<NativeSimulatedNetwork> new_controlled_simulated_network(
     const NativeManualClock& clock,
     const NativeDriverThread& driver) noexcept;
@@ -124,24 +96,8 @@ std::unique_ptr<NativeNetworkEndpoint> register_network_endpoint(
     const NativeSimulatedNetwork& network,
     rust::Slice<const std::uint8_t> ip,
     std::uint8_t& error) noexcept;
-void close_network_endpoint(NativeNetworkEndpoint& endpoint) noexcept;
-
-std::unique_ptr<NativeNetworkManagerProvider> new_network_manager_provider(
-    const NativeNetworkEndpoint& endpoint) noexcept;
-bool network_manager_provider_is_valid(
-    const NativeNetworkManagerProvider& provider) noexcept;
-std::unique_ptr<NativePacketSocketFactoryProvider>
-new_packet_socket_factory_provider(
-    const NativeNetworkEndpoint& endpoint) noexcept;
-bool packet_socket_factory_supports_udp(
-    const NativePacketSocketFactoryProvider& provider) noexcept;
-bool packet_socket_factory_supports_tcp(
-    const NativePacketSocketFactoryProvider& provider) noexcept;
-bool packet_socket_factory_supports_dns(
-    const NativePacketSocketFactoryProvider& provider) noexcept;
-
 std::unique_ptr<NativeSimulatedUdpSocket> create_simulated_udp_socket(
-    const NativePacketSocketFactoryProvider& provider,
+    const NativeNetworkEndpoint& endpoint,
     std::uint16_t port,
     std::uint8_t& error) noexcept;
 rust::Vec<std::uint8_t> simulated_udp_local_ip(

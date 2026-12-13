@@ -43,9 +43,6 @@ impl FieldTrials {
     pub(crate) fn into_native(selection: Option<Self>) -> cxx::UniquePtr<ffi::NativeFieldTrials> {
         selection.map_or_else(cxx::UniquePtr::null, |view| view.native)
     }
-    pub fn with_h264_parameter_sets(self) -> Self {
-        Self::from_native(ffi::h264_receiver_trials(self.native))
-    }
     pub fn lookup(&self, key: &str) -> String {
         ffi::field_trials_lookup(&self.native, key)
     }

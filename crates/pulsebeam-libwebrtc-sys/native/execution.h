@@ -87,21 +87,15 @@ class NativeTaskQueueFactory final {
  public:
   struct State;
 
-  explicit NativeTaskQueueFactory(std::shared_ptr<State> state,
-      std::optional<webrtc::Environment> environment = std::nullopt,
-      std::shared_ptr<NativeProductionLease> production = nullptr) noexcept;
+  explicit NativeTaskQueueFactory(std::shared_ptr<State> state) noexcept;
   ~NativeTaskQueueFactory();
 
   NativeTaskQueueFactory(const NativeTaskQueueFactory&) = delete;
   NativeTaskQueueFactory& operator=(const NativeTaskQueueFactory&) = delete;
 
   const std::shared_ptr<State>& state() const noexcept;
-  const std::optional<webrtc::Environment>& environment() const noexcept;
-  const std::shared_ptr<NativeProductionLease>& production_lease() const noexcept;
 
  private:
-  std::shared_ptr<NativeProductionLease> production_lease_;
-  std::optional<webrtc::Environment> environment_;
   std::shared_ptr<State> state_;
 };
 
@@ -165,35 +159,6 @@ class NativeBuiltinVp8Scope final {
   NativeBuiltinVp8Execution::State* previous_;
 };
 
-struct RustEnvironmentFactoryRetention;
-class NativeEnvironmentFactory final {
- public:
-  struct State;
-  explicit NativeEnvironmentFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeEnvironmentFactory();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeEnvironmentFactory> new_environment_factory() noexcept;
-std::unique_ptr<NativeEnvironmentFactory> environment_factory_from_environment(const NativeEnvironment& environment) noexcept;
-std::unique_ptr<NativeEnvironmentFactory> clone_environment_factory(const NativeEnvironmentFactory& factory) noexcept;
-void environment_factory_set_trials(NativeEnvironmentFactory& factory, std::unique_ptr<NativeFieldTrials> trials) noexcept;
-void environment_factory_set_manual_clock(NativeEnvironmentFactory& factory, const NativeManualClock& clock) noexcept;
-void environment_factory_set_queues(NativeEnvironmentFactory& factory, const NativeTaskQueueFactory& queues) noexcept;
-void environment_factory_set_log(NativeEnvironmentFactory& factory, rust::Box<RustRtcEventLog> log) noexcept;
-std::unique_ptr<NativeEnvironment> environment_factory_create(const NativeEnvironmentFactory& factory, rust::Box<RustEnvironmentFactoryRetention> retention) noexcept;
-std::unique_ptr<NativeTaskQueueFactory> environment_default_queue_metadata(const NativeEnvironment& environment) noexcept;
-
-class NativeRandomnessLease final {
- public:
-  NativeRandomnessLease() noexcept = default;
-  ~NativeRandomnessLease();
-
-  NativeRandomnessLease(const NativeRandomnessLease&) = delete;
-  NativeRandomnessLease& operator=(const NativeRandomnessLease&) = delete;
-};
-
 class NativeDriverThread final {
  public:
   struct State;
@@ -217,7 +182,6 @@ std::unique_ptr<NativeManualClock> new_manual_clock(
 std::int64_t manual_clock_time_us(const NativeManualClock& clock) noexcept;
 bool advance_manual_clock(const NativeManualClock& clock,
                           std::int64_t delta_us) noexcept;
-std::int64_t system_clock_time_us() noexcept;
 
 std::unique_ptr<NativeTaskQueueFactory>
 new_default_task_queue_factory() noexcept;
@@ -246,7 +210,6 @@ std::int64_t next_task_deadline_us(
     const NativeTaskQueueFactory& factory) noexcept;
 
 std::unique_ptr<NativeFieldTrials> parse_field_trials(rust::Str configuration) noexcept;
-std::unique_ptr<NativeFieldTrials> h264_receiver_trials(std::unique_ptr<NativeFieldTrials> inherited) noexcept;
 std::unique_ptr<NativeFieldTrials> environment_field_trials(const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeFieldTrials> field_trials_copy(const NativeFieldTrials& view) noexcept;
 rust::String field_trials_lookup(const NativeFieldTrials& view, rust::Str key) noexcept;
@@ -257,20 +220,7 @@ std::unique_ptr<NativeEnvironment> create_environment(
     const NativeTaskQueueFactory& factory,
     std::unique_ptr<webrtc::FieldTrialsView> field_trials,
     rust::Box<RustRtcEventLog> event_log) noexcept;
-std::unique_ptr<NativeEnvironment> retain_environment_from_sdk(
-    const webrtc::Environment& environment, const NativeEnvironment* selected = nullptr) noexcept;
 bool environment_uses_system_clock(const NativeEnvironment& environment) noexcept;
-bool environment_uses_manual_clock(const NativeEnvironment& environment) noexcept;
-bool environment_clock_identity_matches(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept;
-bool environment_queue_factory_identity_matches(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept;
-bool environment_context_retention_contract(const NativeEnvironment& environment,
-    const NativeEnvironment& other) noexcept;
-std::unique_ptr<NativeTaskQueueFactory> environment_task_queue_factory(
-    const NativeEnvironment& environment, const NativeTaskQueueFactory& selected) noexcept;
-std::unique_ptr<NativeEnvironment> bind_environment_selection(
-    std::unique_ptr<NativeEnvironment> environment, const NativeEnvironment& selected) noexcept;
 std::unique_ptr<NativeEnvironment> bind_driver_environment(
     const NativeDriverThread& driver, const NativeEnvironment& environment,
     rust::Box<RustRuntimeEnvironmentRetention> retained) noexcept;
@@ -279,21 +229,10 @@ std::unique_ptr<NativeEnvironment> clone_environment(
 std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept;
 std::int64_t environment_timestamp(const NativeEnvironment& environment) noexcept;
 
-std::unique_ptr<NativeRandomnessLease> new_seeded_randomness(
-    std::uint64_t seed) noexcept;
-std::uint64_t next_seeded_random_u64(
-    const NativeRandomnessLease& lease) noexcept;
-
-std::unique_ptr<NativeDriverThread> new_driver_thread(
-    const NativeManualClock& clock) noexcept;
 std::unique_ptr<NativeDriverThread> new_seeded_driver_thread(
     const NativeManualClock& clock, std::uint64_t seed) noexcept;
 std::size_t driver_pump(const NativeDriverThread& driver,
                         std::size_t budget) noexcept;
-bool driver_run_ready(const NativeDriverThread& driver) noexcept;
-bool test_driver_lifecycle_yield(
-    const NativeDriverThread& driver,
-    const NativeTaskQueueFactory& factory) noexcept;
 std::int64_t driver_next_deadline_us(const NativeDriverThread& driver) noexcept;
 bool driver_is_current(const NativeDriverThread& driver) noexcept;
 
