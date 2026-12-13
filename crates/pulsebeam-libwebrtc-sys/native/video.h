@@ -57,7 +57,6 @@ struct FfiVideoCodecCapability;
 struct FfiEncodedVideoFrame;
 struct FfiRtpHeaderExtension;
 
-class NativeAudioTrack;
 class NativeVideoTrack;
 class NativeVideoSourceView final {
  public:
@@ -105,35 +104,6 @@ class NativeVideoObserver final {
  private:
   std::unique_ptr<State> state_;
 };
-class NativeLocalMediaStream final {
- public:
-  struct State;
-  explicit NativeLocalMediaStream(std::unique_ptr<State> state) noexcept;
-  ~NativeLocalMediaStream();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-class NativeLocalMediaStreamObserver final {
- public:
-  struct State;
-  explicit NativeLocalMediaStreamObserver(std::unique_ptr<State> state) noexcept;
-  ~NativeLocalMediaStreamObserver();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeLocalMediaStream> create_media_stream(const NativePeerConnectionFactory& factory, rust::Str id) noexcept;
-rust::String local_media_stream_id(const NativeLocalMediaStream& stream) noexcept;
-rust::Vec<std::size_t> local_media_stream_track_keys(const NativeLocalMediaStream& stream, bool audio) noexcept;
-std::size_t local_media_stream_find_track(const NativeLocalMediaStream& stream, bool audio, rust::Str id) noexcept;
-std::size_t video_track_identity(const NativeVideoTrack& track) noexcept;
-bool local_media_stream_audio_track(const NativeLocalMediaStream& stream, const NativeAudioTrack& track, bool add) noexcept;
-bool local_media_stream_video_track(const NativeLocalMediaStream& stream, const NativeVideoTrack& track, bool add) noexcept;
-std::unique_ptr<NativeLocalMediaStreamObserver> local_media_stream_observe(const NativeLocalMediaStream& stream, std::size_t capacity) noexcept;
-bool local_media_stream_observer_take(const NativeLocalMediaStreamObserver& observer) noexcept;
-std::uint64_t local_media_stream_observer_take_dropped(const NativeLocalMediaStreamObserver& observer) noexcept;
-void local_media_stream_observer_close(const NativeLocalMediaStreamObserver& observer) noexcept;
 struct FfiDesktopOptions;
 std::unique_ptr<NativeDesktopOptions> desktop_options_new(
     const NativePeerConnectionFactory& factory, const NativeEnvironment& environment,
@@ -557,10 +527,9 @@ FfiVideoSinkEvent video_sink_take_event(const NativeVideoSink& sink) noexcept;
 std::uint64_t video_sink_dropped_events(const NativeVideoSink& sink) noexcept;
 bool close_video_sink(const NativeVideoSink& sink) noexcept;
 
-std::unique_ptr<NativeTransceiverList> peer_audio_transceivers(
+std::unique_ptr<NativeTransceiverList> peer_transceivers(
     const NativePeerConnection& peer) noexcept;
-std::unique_ptr<NativeTransceiverList> peer_video_transceivers(
-    const NativePeerConnection& peer) noexcept;
+bool rtp_sender_sends_dependency_descriptor(const NativeRtpSender& sender) noexcept;
 rust::Vec<FfiVideoCodecCapability> peer_video_codec_capabilities(
     const NativePeerConnectionFactory& factory, bool sender) noexcept;
 std::size_t transceiver_list_len(const NativeTransceiverList& list) noexcept;
@@ -598,19 +567,6 @@ std::unique_ptr<NativeRtpReceiver> wrap_rtp_receiver(
     webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner = nullptr) noexcept;
 bool rtp_sender_set_media_track(const NativeRtpSender&, const NativeMediaTrack&) noexcept;
-class NativeRtpEndpoints final {
- public:
-  NativeRtpEndpoints();
-  ~NativeRtpEndpoints();
-  std::vector<webrtc::scoped_refptr<webrtc::RtpSenderInterface>> senders;
-  std::vector<webrtc::scoped_refptr<webrtc::RtpReceiverInterface>> receivers;
-  std::vector<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>> transceivers;
-};
-std::unique_ptr<NativeRtpEndpoints> peer_endpoints(const NativePeerConnection&) noexcept;
-std::size_t endpoint_list_len(const NativeRtpEndpoints&, std::uint8_t kind) noexcept;
-std::unique_ptr<NativeRtpSender> endpoint_list_sender(const NativeRtpEndpoints&, std::size_t) noexcept;
-std::unique_ptr<NativeRtpReceiver> endpoint_list_receiver(const NativeRtpEndpoints&, std::size_t) noexcept;
-std::unique_ptr<NativeRtpTransceiver> endpoint_list_transceiver(const NativeRtpEndpoints&, std::size_t) noexcept;
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept;
 std::unique_ptr<NativeRtpReceiver> rtp_transceiver_receiver(

@@ -67,7 +67,6 @@ rtc_static_library("pulsebeam") {
     "pulsebeam-webrtc-sys/native/frame_transformer.cc",
     "pulsebeam-webrtc-sys/native/live_frame_transformer.cc",
     "pulsebeam-webrtc-sys/native/local_network_permission.cc",
-    "pulsebeam-webrtc-sys/native/media_stream.cc",
     "pulsebeam-webrtc-sys/native/media_values.cc",
     "pulsebeam-webrtc-sys/native/metronome.cc",
     "pulsebeam-webrtc-sys/native/network.cc",

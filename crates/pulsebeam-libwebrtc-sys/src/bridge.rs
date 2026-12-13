@@ -2029,31 +2029,6 @@ pub(super) mod ffi {
         tls_elliptic_curves: Vec<String>,
     }
 
-    struct FfiOptionalF64 {
-        present: bool,
-        value: f64,
-    }
-
-    struct FfiAudioProcessorStats {
-        typing_noise_detected: bool,
-        voice_detected: i8,
-        echo_return_loss: FfiOptionalF64,
-        echo_return_loss_enhancement: FfiOptionalF64,
-        divergent_filter_fraction: FfiOptionalF64,
-        residual_echo_likelihood: FfiOptionalF64,
-        residual_echo_likelihood_recent_max: FfiOptionalF64,
-        delay_median_ms: FfiOptionalI32,
-        delay_standard_deviation_ms: FfiOptionalI32,
-        delay_ms: FfiOptionalI32,
-    }
-    struct FfiVideoSourceInfo {
-        is_screencast: bool,
-        needs_denoising: i8,
-        supports_encoded_output: bool,
-        has_stats: bool,
-        input_width: i32,
-        input_height: i32,
-    }
     struct FfiOptionalI32 {
         present: bool,
         value: i32,
@@ -4941,7 +4916,6 @@ pub(super) mod ffi {
         fn tls_chain_stats(chain: &NativeTlsCertificateChain) -> Vec<FfiTlsCertificateStats>;
         include!("pulsebeam-webrtc-sys/native/data_channel.h");
         include!("pulsebeam-webrtc-sys/native/video.h");
-        include!("pulsebeam-webrtc-sys/native/media_stream.h");
         include!("pulsebeam-webrtc-sys/native/audio.h");
 
         type NativeRtcEvent;
@@ -5723,86 +5697,11 @@ pub(super) mod ffi {
         type NativeCamera;
         type NativeVideoSource;
         type NativeMediaTrack;
-        type NativeTrackSource;
-        type NativeAudioProcessor;
-        type NativeMediaObserver;
-        type NativeMediaStream;
-        type NativeMediaStreams;
-        type NativeMediaTracks;
-        fn media_track_source(
-            track: &NativeMediaTrack,
-            factory: &NativePeerConnectionFactory,
-            video: bool,
-        ) -> UniquePtr<NativeTrackSource>;
-        fn track_source_state(source: &NativeTrackSource) -> i32;
-        fn track_source_remote(source: &NativeTrackSource) -> bool;
-        fn track_source_same_resource(a: &NativeTrackSource, b: &NativeTrackSource) -> bool;
-        fn track_source_audio_options(source: &NativeTrackSource) -> FfiAudioSourceOptions;
-        fn track_source_video_info(source: &NativeTrackSource) -> FfiVideoSourceInfo;
-        fn media_track_set_volume(track: &NativeMediaTrack, volume: f64);
-        fn media_track_set_content_hint(track: &NativeMediaTrack, hint: i32);
-        fn media_track_signal_level(track: &NativeMediaTrack) -> FfiOptionalI32;
-        fn media_track_content_hint(track: &NativeMediaTrack) -> i32;
-        fn media_track_audio_processor(
-            track: &NativeMediaTrack,
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeAudioProcessor>;
-        fn audio_processor_stats(
-            processor: &NativeAudioProcessor,
-            has_remote_tracks: bool,
-        ) -> FfiAudioProcessorStats;
-        fn audio_processor_same_resource(
-            a: &NativeAudioProcessor,
-            b: &NativeAudioProcessor,
-        ) -> bool;
-        fn rtp_receiver_streams(receiver: &NativeRtpReceiver) -> UniquePtr<NativeMediaStreams>;
-        fn media_streams_len(streams: &NativeMediaStreams) -> usize;
-        fn media_streams_get(
-            streams: &NativeMediaStreams,
-            index: usize,
-        ) -> UniquePtr<NativeMediaStream>;
         fn peer_reconfigure_bandwidth_estimation(
             peer: &NativePeerConnection,
             allow_probe: bool,
         ) -> bool;
         fn peer_observe_channel_messages(peer: &NativePeerConnection, enabled: bool) -> u8;
-        fn peer_factory_create_stream(
-            factory: &NativePeerConnectionFactory,
-            id: &[u8],
-        ) -> UniquePtr<NativeMediaStream>;
-        fn media_stream_mutate_track(
-            stream: &NativeMediaStream,
-            track: &NativeMediaTrack,
-            remove: bool,
-        ) -> bool;
-        fn media_stream_id(stream: &NativeMediaStream) -> Vec<u8>;
-        fn media_stream_same_resource(a: &NativeMediaStream, b: &NativeMediaStream) -> bool;
-        fn media_stream_tracks(
-            stream: &NativeMediaStream,
-            video: bool,
-        ) -> UniquePtr<NativeMediaTracks>;
-        fn media_tracks_len(tracks: &NativeMediaTracks) -> usize;
-        fn media_tracks_get(
-            tracks: &NativeMediaTracks,
-            index: usize,
-        ) -> UniquePtr<NativeMediaTrack>;
-        fn media_stream_find(
-            stream: &NativeMediaStream,
-            video: bool,
-            id: &[u8],
-        ) -> UniquePtr<NativeMediaTrack>;
-        fn media_track_observe(
-            track: &NativeMediaTrack,
-            factory: &NativePeerConnectionFactory,
-            capacity: usize,
-        ) -> UniquePtr<NativeMediaObserver>;
-        fn media_stream_observe(
-            stream: &NativeMediaStream,
-            factory: &NativePeerConnectionFactory,
-            capacity: usize,
-        ) -> UniquePtr<NativeMediaObserver>;
-        fn media_observer_take(observer: &NativeMediaObserver) -> bool;
-        fn media_observer_take_dropped(observer: &NativeMediaObserver) -> u64;
         fn media_track_id(track: &NativeMediaTrack) -> Vec<u8>;
         fn media_track_kind(track: &NativeMediaTrack) -> Vec<u8>;
         fn media_track_state(track: &NativeMediaTrack) -> i32;
@@ -7456,21 +7355,6 @@ pub(super) mod ffi {
             field: u8,
         ) -> FfiIceInternalValue;
         fn rtp_sender_set_media_track(sender: &NativeRtpSender, track: &NativeMediaTrack) -> bool;
-        type NativeRtpEndpoints;
-        fn peer_endpoints(peer: &NativePeerConnection) -> UniquePtr<NativeRtpEndpoints>;
-        fn endpoint_list_len(list: &NativeRtpEndpoints, kind: u8) -> usize;
-        fn endpoint_list_sender(
-            list: &NativeRtpEndpoints,
-            index: usize,
-        ) -> UniquePtr<NativeRtpSender>;
-        fn endpoint_list_receiver(
-            list: &NativeRtpEndpoints,
-            index: usize,
-        ) -> UniquePtr<NativeRtpReceiver>;
-        fn endpoint_list_transceiver(
-            list: &NativeRtpEndpoints,
-            index: usize,
-        ) -> UniquePtr<NativeRtpTransceiver>;
         type NativeRtpSender;
         type NativeRtpSenderObserver;
         fn rtp_sender_observer(value: &NativeRtpSender) -> UniquePtr<NativeRtpSenderObserver>;
@@ -8679,43 +8563,6 @@ pub(super) mod ffi {
             timestamp_us: i64,
             token: i64,
         ) -> bool;
-        type NativeLocalMediaStream;
-        type NativeLocalMediaStreamObserver;
-        fn create_media_stream(
-            factory: &NativePeerConnectionFactory,
-            id: &str,
-        ) -> UniquePtr<NativeLocalMediaStream>;
-        fn local_media_stream_id(stream: &NativeLocalMediaStream) -> String;
-        fn local_media_stream_track_keys(
-            stream: &NativeLocalMediaStream,
-            audio: bool,
-        ) -> Vec<usize>;
-        fn local_media_stream_find_track(
-            stream: &NativeLocalMediaStream,
-            audio: bool,
-            id: &str,
-        ) -> usize;
-        fn audio_track_identity(track: &NativeAudioTrack) -> usize;
-        fn video_track_identity(track: &NativeVideoTrack) -> usize;
-        fn local_media_stream_audio_track(
-            stream: &NativeLocalMediaStream,
-            track: &NativeAudioTrack,
-            add: bool,
-        ) -> bool;
-        fn local_media_stream_video_track(
-            stream: &NativeLocalMediaStream,
-            track: &NativeVideoTrack,
-            add: bool,
-        ) -> bool;
-        fn local_media_stream_observe(
-            stream: &NativeLocalMediaStream,
-            capacity: usize,
-        ) -> UniquePtr<NativeLocalMediaStreamObserver>;
-        fn local_media_stream_observer_take(observer: &NativeLocalMediaStreamObserver) -> bool;
-        fn local_media_stream_observer_take_dropped(
-            observer: &NativeLocalMediaStreamObserver,
-        ) -> u64;
-        fn local_media_stream_observer_close(observer: &NativeLocalMediaStreamObserver);
         fn video_source_i420_allocation_size(width: u32, height: u32) -> usize;
         fn video_source_push_native_frame(
             source: &NativeVideoSource,
@@ -8781,10 +8628,8 @@ pub(super) mod ffi {
         fn video_sink_take_event(sink: &NativeVideoSink) -> FfiVideoSinkEvent;
         fn video_sink_dropped_events(sink: &NativeVideoSink) -> u64;
         fn close_video_sink(sink: &NativeVideoSink) -> bool;
-        fn peer_audio_transceivers(peer: &NativePeerConnection)
-        -> UniquePtr<NativeTransceiverList>;
-        fn peer_video_transceivers(peer: &NativePeerConnection)
-        -> UniquePtr<NativeTransceiverList>;
+        fn peer_transceivers(peer: &NativePeerConnection) -> UniquePtr<NativeTransceiverList>;
+        fn rtp_sender_sends_dependency_descriptor(sender: &NativeRtpSender) -> bool;
         fn peer_video_codec_capabilities(
             factory: &NativePeerConnectionFactory,
             sender: bool,

@@ -7,7 +7,6 @@
 #include "rust/cxx.h"
 #include "api/audio_options.h"
 
-namespace webrtc { class AudioTrackInterface; }
 
 namespace pulsebeam::webrtc_sys {
 struct FfiAudioSourceOptions;
@@ -44,10 +43,6 @@ std::unique_ptr<NativeAudioTrackProcessor> audio_track_processor(const NativeAud
 bool audio_track_processors_same(const NativeAudioTrackProcessor& a, const NativeAudioTrackProcessor& b) noexcept;
 FfiAudioProcessorStatistics audio_track_processor_stats(const NativeAudioTrackProcessor& processor, bool has_remote_tracks) noexcept;
 FfiAudioProcessorStatistics audio_track_processor_statistics_default() noexcept;
-
-// Internal synchronous SDK-handle access; never exported through CXX.
-webrtc::AudioTrackInterface* audio_track_sdk_handle(const NativeAudioTrack& track) noexcept;
-std::size_t audio_track_identity(const NativeAudioTrack& track) noexcept;
 
 class NativeAudioSourceView final {
  public:

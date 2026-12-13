@@ -90,17 +90,12 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     // drop these affine aliases on that callback stack or retain the factory.
     let pcm = session.create_pcm_source().unwrap();
     let raw = session.create_raw_video_source().unwrap();
-    let audio_track = session.create_source_track(pcm, "retiring-audio").unwrap();
     let video_track = session.create_source_track(raw, "retiring-video").unwrap();
-    let _stream = session.create_media_stream("retiring-stream").unwrap();
     let _audio_view = session.audio_source_view(pcm).unwrap();
     let video_view = session.video_source_view(raw).unwrap();
     let _source_sink = session.attach_video_source_sink(video_view).unwrap();
     let _track_sink = session.attach_video_track_sink(video_track).unwrap();
     let _buffer = session.create_writable_i420_buffer(2, 2).unwrap();
-    // Keep the audio track ID live in the actor without publishing a media leg
-    // or adding physical input/output. These are owning graph resources only.
-    let _ = audio_track;
     #[cfg(all(feature = "native", target_os = "linux"))]
     {
         let camera = session.create_camera_options().unwrap();

@@ -1,5 +1,4 @@
 #include "pulsebeam-webrtc-sys/native/video.h"
-#include "pulsebeam-webrtc-sys/native/media_stream.h"
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/video_sink_queue.h"
 #include "pulsebeam-webrtc-sys/native/video_source_controls.h"
@@ -9,7 +8,6 @@
 #include "pc/video_rtp_track_source.h"
 #include "pc/video_track_source_proxy.h"
 #include "pc/session_description.h"
-#include "pulsebeam-webrtc-sys/native/audio.h"
 #include "pulsebeam-webrtc-sys/native/video_codec_values.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/rtc_error.h"
@@ -1584,111 +1582,6 @@ void video_observer_close(const NativeVideoObserver& observer) noexcept {
   });
 }
 
-struct NativeLocalMediaStream::State {
-  webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream;
-  webrtc::Thread* signaling = nullptr;
-};
-struct NativeLocalMediaStreamObserver::State final : webrtc::ObserverInterface {
-  webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream;
-  webrtc::Thread* signaling = nullptr;
-  bool registered = false;  // signaling only
-  std::mutex mutex;
-  std::size_t capacity = 0;
-  std::size_t pending = 0;
-  std::uint64_t dropped = 0;
-  void OnChanged() override {
-    std::lock_guard lock(mutex);
-    if (pending < capacity) ++pending;
-    else if (dropped != UINT64_MAX) ++dropped;
-  }
-};
-NativeLocalMediaStream::NativeLocalMediaStream(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeLocalMediaStream::~NativeLocalMediaStream() {
-  state_->signaling->BlockingCall([&] { state_->stream = nullptr; });
-}
-const std::unique_ptr<NativeLocalMediaStream::State>& NativeLocalMediaStream::state() const noexcept { return state_; }
-std::unique_ptr<NativeLocalMediaStream> create_media_stream(const NativePeerConnectionFactory& factory, rust::Str id) noexcept {
-  auto state = std::make_unique<NativeLocalMediaStream::State>();
-  state->signaling = factory.signaling_thread();
-  if (!state->signaling) return nullptr;
-  state->signaling->BlockingCall([&] { state->stream = factory.factory()->CreateLocalMediaStream(std::string(id)); });
-  if (!state->stream) return nullptr;
-  return std::make_unique<NativeLocalMediaStream>(std::move(state));
-}
-rust::String local_media_stream_id(const NativeLocalMediaStream& stream) noexcept {
-  return stream.state()->signaling->BlockingCall([&] { return rust::String(stream.state()->stream->id()); });
-}
-rust::Vec<std::size_t> local_media_stream_track_keys(const NativeLocalMediaStream& stream, bool audio) noexcept {
-  return stream.state()->signaling->BlockingCall([&] {
-    rust::Vec<std::size_t> keys;
-    if (audio) {
-      for (const auto& track : stream.state()->stream->GetAudioTracks()) keys.push_back(reinterpret_cast<std::size_t>(track.get()));
-    } else {
-      for (const auto& track : stream.state()->stream->GetVideoTracks()) keys.push_back(reinterpret_cast<std::size_t>(track.get()));
-    }
-    return keys;
-  });
-}
-std::size_t local_media_stream_find_track(const NativeLocalMediaStream& stream, bool audio, rust::Str id) noexcept {
-  return stream.state()->signaling->BlockingCall([&] {
-    const auto name = std::string(id);
-    return audio ? reinterpret_cast<std::size_t>(stream.state()->stream->FindAudioTrack(name).get())
-                 : reinterpret_cast<std::size_t>(stream.state()->stream->FindVideoTrack(name).get());
-  });
-}
-std::size_t video_track_identity(const NativeVideoTrack& track) noexcept {
-  return reinterpret_cast<std::size_t>(track.state()->track.get());
-}
-bool local_media_stream_audio_track(const NativeLocalMediaStream& stream, const NativeAudioTrack& track, bool add) noexcept {
-  return stream.state()->signaling->BlockingCall([&] {
-    webrtc::scoped_refptr<webrtc::AudioTrackInterface> value(audio_track_sdk_handle(track));
-    return add ? stream.state()->stream->AddTrack(value) : stream.state()->stream->RemoveTrack(value);
-  });
-}
-bool local_media_stream_video_track(const NativeLocalMediaStream& stream, const NativeVideoTrack& track, bool add) noexcept {
-  return stream.state()->signaling->BlockingCall([&] {
-    return add ? stream.state()->stream->AddTrack(track.state()->track) : stream.state()->stream->RemoveTrack(track.state()->track);
-  });
-}
-NativeLocalMediaStreamObserver::NativeLocalMediaStreamObserver(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeLocalMediaStreamObserver::~NativeLocalMediaStreamObserver() {
-  local_media_stream_observer_close(*this);
-  state_->signaling->BlockingCall([&] { state_->stream = nullptr; });
-}
-const std::unique_ptr<NativeLocalMediaStreamObserver::State>& NativeLocalMediaStreamObserver::state() const noexcept { return state_; }
-std::unique_ptr<NativeLocalMediaStreamObserver> local_media_stream_observe(const NativeLocalMediaStream& stream, std::size_t capacity) noexcept {
-  if (!capacity) return nullptr;
-  auto state = std::make_unique<NativeLocalMediaStreamObserver::State>();
-  state->signaling = stream.state()->signaling;
-  state->capacity = capacity;
-  state->signaling->BlockingCall([&] {
-    state->stream = stream.state()->stream;
-    state->stream->RegisterObserver(state.get());
-    state->registered = true;
-  });
-  return std::make_unique<NativeLocalMediaStreamObserver>(std::move(state));
-}
-bool local_media_stream_observer_take(const NativeLocalMediaStreamObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  if (!state.pending) return false;
-  --state.pending;
-  return true;
-}
-std::uint64_t local_media_stream_observer_take_dropped(const NativeLocalMediaStreamObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  return std::exchange(state.dropped, 0);
-}
-void local_media_stream_observer_close(const NativeLocalMediaStreamObserver& observer) noexcept {
-  auto& state = *observer.state();
-  state.signaling->BlockingCall([&] {
-    if (!state.registered) return;
-    state.stream->UnregisterObserver(&state);
-    state.registered = false;
-  });
-}
-
 struct NativeEncodedVideoSink::State {
   webrtc::scoped_refptr<EncodedFrameCollector> collector;
   std::shared_ptr<EncodedFrameSelection> selection;
@@ -2976,30 +2869,23 @@ NativeTransceiverList::~NativeTransceiverList() = default;
 const std::unique_ptr<NativeTransceiverList::State>&
 NativeTransceiverList::state() const noexcept { return state_; }
 
-std::unique_ptr<NativeTransceiverList> peer_audio_transceivers(
+std::unique_ptr<NativeTransceiverList> peer_transceivers(
     const NativePeerConnection& peer) noexcept {
-  if (!peer.peer()) return nullptr;
   auto state = std::make_unique<NativeTransceiverList::State>();
-  for (auto& transceiver : peer.peer()->GetTransceivers()) {
-    if (transceiver && transceiver->media_type() == webrtc::MediaType::AUDIO) {
-      state->transceivers.push_back(std::move(transceiver));
-    }
-  }
+  state->transceivers = peer.peer()->GetTransceivers();
   return std::make_unique<NativeTransceiverList>(std::move(state));
 }
 
-std::unique_ptr<NativeTransceiverList> peer_video_transceivers(
-    const NativePeerConnection& peer) noexcept {
-  if (!peer.peer()) {
-    return nullptr;
-  }
-  auto state = std::make_unique<NativeTransceiverList::State>();
-  for (auto& transceiver : peer.peer()->GetTransceivers()) {
-    if (transceiver && transceiver->media_type() == webrtc::MediaType::VIDEO) {
-      state->transceivers.push_back(std::move(transceiver));
+bool rtp_sender_sends_dependency_descriptor(const NativeRtpSender& sender) noexcept {
+  const auto& owner = sender.state()->owner;
+  for (const auto& extension : owner->GetNegotiatedHeaderExtensions()) {
+    if (extension.uri == webrtc::RtpExtension::kDependencyDescriptorUri &&
+        (extension.direction == webrtc::RtpTransceiverDirection::kSendRecv ||
+         extension.direction == webrtc::RtpTransceiverDirection::kSendOnly)) {
+      return true;
     }
   }
-  return std::make_unique<NativeTransceiverList>(std::move(state));
+  return false;
 }
 
 rust::Vec<FfiVideoCodecCapability> peer_video_codec_capabilities(
@@ -3203,41 +3089,6 @@ bool peer_remove_track(const NativePeerConnection& peer,
 
 bool rtp_sender_set_media_track(const NativeRtpSender& sender, const NativeMediaTrack& track) noexcept {
   return sender.sender()->SetTrack(track.track().get());
-}
-NativeRtpEndpoints::NativeRtpEndpoints() = default;
-NativeRtpEndpoints::~NativeRtpEndpoints() = default;
-std::unique_ptr<NativeRtpEndpoints> peer_endpoints(const NativePeerConnection& peer) noexcept {
-  auto value = std::make_unique<NativeRtpEndpoints>();
-  peer.signaling_thread()->BlockingCall([&] {
-    value->senders = peer.peer()->GetSenders();
-    value->receivers = peer.peer()->GetReceivers();
-    value->transceivers = peer.peer()->GetTransceivers();
-  });
-  return value;
-}
-std::size_t endpoint_list_len(const NativeRtpEndpoints& v, std::uint8_t kind) noexcept {
-  return kind == 0 ? v.senders.size() : kind == 1 ? v.receivers.size() : v.transceivers.size();
-}
-std::unique_ptr<NativeRtpSender> endpoint_list_sender(const NativeRtpEndpoints& v, std::size_t i) noexcept {
-  if (i >= v.senders.size()) return nullptr;
-  auto state = std::make_unique<NativeRtpSender::State>();
-  state->sender = v.senders[i];
-  for (const auto& owner : v.transceivers)
-    if (owner->sender() == state->sender) { state->owner = owner; break; }
-  return std::make_unique<NativeRtpSender>(std::move(state));
-}
-std::unique_ptr<NativeRtpReceiver> endpoint_list_receiver(const NativeRtpEndpoints& v, std::size_t i) noexcept {
-  if (i >= v.receivers.size()) return nullptr;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> parent;
-  for (const auto& owner : v.transceivers)
-    if (owner->receiver() == v.receivers[i]) { parent = owner; break; }
-  return wrap_rtp_receiver(v.receivers[i], std::move(parent));
-}
-std::unique_ptr<NativeRtpTransceiver> endpoint_list_transceiver(const NativeRtpEndpoints& v, std::size_t i) noexcept {
-  if (i >= v.transceivers.size()) return nullptr;
-  auto state = std::make_unique<NativeRtpTransceiver::State>();
-  state->transceiver = v.transceivers[i];
-  return std::make_unique<NativeRtpTransceiver>(std::move(state));
 }
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept {
@@ -3930,9 +3781,6 @@ bool rtp_receiver_set_jitter_buffer_minimum_delay(
 }
 std::int32_t rtp_receiver_media_type(const NativeRtpReceiver& receiver) noexcept {
   return static_cast<std::int32_t>(receiver.state()->receiver->media_type());
-}
-std::unique_ptr<NativeMediaStreams> rtp_receiver_streams(const NativeRtpReceiver& receiver) noexcept {
-  return std::make_unique<NativeMediaStreams>(receiver.state()->receiver->streams());
 }
 rust::Vec<FfiRtpByteString> rtp_receiver_stream_id_bytes(const NativeRtpReceiver& receiver) noexcept {
   rust::Vec<FfiRtpByteString> out;

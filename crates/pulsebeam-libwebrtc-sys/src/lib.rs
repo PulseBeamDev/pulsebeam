@@ -265,8 +265,6 @@ mod rtp_sources;
 pub use rtp_sources::{RtpSource, RtpSourceExtensions, RtpSourceType};
 mod rtp_packet_values;
 pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
-mod local_media_stream;
-pub use local_media_stream::{LocalMediaStream, MediaStreamEvent, MediaStreamObserver};
 mod audio_track_processor;
 pub use audio_track_processor::{
     AudioProcessingStats, AudioProcessorStatistics, AudioTrackProcessor,
@@ -658,11 +656,6 @@ mod stats;
 pub use stats::*;
 mod media_track;
 pub use media_track::{MediaTrack, MediaTrackKind, MediaTrackState};
-mod media_stream;
-pub use media_stream::{
-    AudioProcessor, AudioProcessorStats, AudioTrackSource, MediaChange, MediaObserver,
-    MediaSourceState, MediaStream, MediaTrackSource, VideoSourceInfo, VideoTrackSource,
-};
 mod legacy_stats;
 pub use legacy_stats::*;
 mod timestamp;
@@ -912,18 +905,16 @@ pub use peer_configuration::{
 };
 pub use production::{
     ManagedRuntime, ProductionSession, ProductionSessionBuilder, ProductionSessionConfig, Session,
-    SessionAudioObserverId, SessionAudioProcessorId, SessionAudioSourceViewId,
-    SessionAudioTrackProcessorId, SessionBuilder, SessionCameraDeviceInfoId,
-    SessionCameraOptionsId, SessionChannelId, SessionConfig, SessionDecodedImageCallbackId,
-    SessionDesktopMetadataId, SessionDesktopOptionsId, SessionDtlsTransportId, SessionDtmfError,
-    SessionDtmfSenderId, SessionEncodedImageCallbackId, SessionEncodedImageId,
-    SessionEncodedVideoBufferId, SessionEvent, SessionFecOverrideId, SessionFrameDecryptorId,
-    SessionFrameEncryptorId, SessionFrameTransformerId, SessionIceTransportId,
-    SessionLocalMediaStreamId, SessionMediaStreamId, SessionMediaStreamObserverId,
-    SessionMediaTrackId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
-    SessionReceiverId, SessionRuntime, SessionSctpTransportId, SessionSctpTransportInformation,
-    SessionSenderId, SessionSenderParametersOperationId, SessionSframeDecrypterId,
-    SessionSframeEncrypterId, SessionSourceId, SessionTrackId, SessionTrackSourceId,
+    SessionAudioObserverId, SessionAudioSourceViewId, SessionAudioTrackProcessorId, SessionBuilder,
+    SessionCameraDeviceInfoId, SessionCameraOptionsId, SessionChannelId, SessionConfig,
+    SessionDecodedImageCallbackId, SessionDesktopMetadataId, SessionDesktopOptionsId,
+    SessionDtlsTransportId, SessionDtmfError, SessionDtmfSenderId, SessionEncodedImageCallbackId,
+    SessionEncodedImageId, SessionEncodedVideoBufferId, SessionEvent, SessionFecOverrideId,
+    SessionFrameDecryptorId, SessionFrameEncryptorId, SessionFrameTransformerId,
+    SessionIceTransportId, SessionMediaTrackId, SessionPeerId, SessionRawVideoBufferId,
+    SessionRawVideoFrameId, SessionReceiverId, SessionRuntime, SessionSctpTransportId,
+    SessionSctpTransportInformation, SessionSenderId, SessionSenderParametersOperationId,
+    SessionSframeDecrypterId, SessionSframeEncrypterId, SessionSourceId, SessionTrackId,
     SessionTransceiverId, SessionTransportError, SessionVideoBufferPreparationId,
     SessionVideoDecoderId, SessionVideoEncoderId, SessionVideoEncoderSelectorId,
     SessionVideoObserverId, SessionVideoSinkId, SessionVideoSourceEncodedSinkId,

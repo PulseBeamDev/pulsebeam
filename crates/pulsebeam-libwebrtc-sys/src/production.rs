@@ -70,9 +70,7 @@ resource_id!(
     SessionPeerId,
     SessionChannelId,
     SessionSourceId,
-    SessionLocalMediaStreamId,
     SessionTrackId,
-    SessionMediaStreamObserverId,
     SessionVideoSourceViewId,
     SessionVideoSinkId,
     SessionRawVideoFrameId,
@@ -100,10 +98,7 @@ resource_id!(
     SessionDtlsTransportId,
     SessionSctpTransportId,
     SessionIceTransportId,
-    SessionMediaTrackId,
-    SessionMediaStreamId,
-    SessionTrackSourceId,
-    SessionAudioProcessorId
+    SessionMediaTrackId
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
@@ -147,12 +142,6 @@ pub struct ProductionSessionConfig {
     /// Optional direct encoded-video format. H.264, VP8 and AV1 are accepted.
     /// Reception is encoded-only; this does not advertise decoded H.264 output.
     pub video_format: Option<VideoCodecFormat>,
-}
-
-#[derive(Clone)]
-enum StreamTrack {
-    Audio(crate::AudioTrack),
-    Video(crate::VideoTrack),
 }
 
 struct Resource<T> {
@@ -397,7 +386,6 @@ pub enum SessionEvent {
 pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     // Observers/transports retire before endpoints, peers and role threads.
     connectivity: connectivity::ConnectivityResources,
-    local_stream_observers: HashMap<SessionMediaStreamObserverId, crate::MediaStreamObserver>,
     video_encoders: HashMap<SessionVideoEncoderId, crate::OwnedVideoEncoder>,
     video_decoders: HashMap<SessionVideoDecoderId, crate::OwnedVideoDecoder>,
     encoded_images: HashMap<SessionEncodedImageId, crate::EncodedImage>,
@@ -419,8 +407,7 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
         HashMap<SessionVideoSourceEncodedSinkId, crate::VideoSourceEncodedSink>,
     video_observers: HashMap<SessionVideoObserverId, crate::VideoObserver>,
     video_source_views: HashMap<SessionVideoSourceViewId, crate::VideoSourceView>,
-    streams: HashMap<SessionLocalMediaStreamId, crate::LocalMediaStream>,
-    stream_tracks: HashMap<SessionTrackId, StreamTrack>,
+    video_tracks: HashMap<SessionTrackId, crate::VideoTrack>,
     audio_track_processors: HashMap<SessionAudioTrackProcessorId, crate::AudioTrackProcessor>,
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
@@ -433,11 +420,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     receiver_observers: HashMap<SessionReceiverId, Resource<crate::RtpReceiverObserver>>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
     media_sinks: HashMap<SessionReceiverId, MediaSink>,
-    track_observers: HashMap<SessionMediaTrackId, Resource<crate::MediaObserver>>,
-    stream_observers: HashMap<SessionMediaStreamId, Resource<crate::MediaObserver>>,
-    media_streams: HashMap<SessionMediaStreamId, Resource<crate::MediaStream>>,
-    track_sources: HashMap<SessionTrackSourceId, Resource<crate::MediaTrackSource>>,
-    audio_processors: HashMap<SessionAudioProcessorId, Resource<crate::AudioProcessor>>,
     media_tracks: HashMap<SessionMediaTrackId, Resource<crate::MediaTrack>>,
     transceivers: HashMap<SessionTransceiverId, Resource<Transceiver>>,
     senders: HashMap<SessionSenderId, Resource<RtpSender>>,
@@ -1243,10 +1225,6 @@ impl<R: SessionRuntime> Session<R> {
             transceivers: HashMap::new(),
             senders: HashMap::new(),
             receivers: HashMap::new(),
-            track_observers: HashMap::new(),
-            local_stream_observers: HashMap::new(),
-            media_streams: HashMap::new(),
-            track_sources: HashMap::new(),
             audio_track_processors: HashMap::new(),
             media_tracks: HashMap::new(),
             sources: HashMap::new(),
@@ -1267,10 +1245,7 @@ impl<R: SessionRuntime> Session<R> {
             writable_i420_buffers: HashMap::new(),
             video_sinks: HashMap::new(),
             video_source_encoded_sinks: HashMap::new(),
-            stream_observers: HashMap::new(),
-            streams: HashMap::new(),
-            stream_tracks: HashMap::new(),
-            audio_processors: HashMap::new(),
+            video_tracks: HashMap::new(),
             audio_observers: HashMap::new(),
             audio_source_views: HashMap::new(),
             peers: HashMap::new(),
@@ -2044,20 +2019,12 @@ impl<R: SessionRuntime> Session<R> {
         Ok(id)
     }
 
-    /// Native container creation does not change SDP or synchronize receivers.
-    pub fn create_media_stream(
+    fn retain_video_track(
         &mut self,
-        name: &str,
-    ) -> Result<SessionLocalMediaStreamId, PeerError> {
-        self.check_open()?;
-        let stream = self.factory.create_media_stream(name)?;
-        let id = SessionLocalMediaStreamId(next_id()?);
-        self.streams.insert(id, stream);
-        Ok(id)
-    }
-    fn retain_stream_track(&mut self, track: StreamTrack) -> Result<SessionTrackId, PeerError> {
+        track: crate::VideoTrack,
+    ) -> Result<SessionTrackId, PeerError> {
         let id = SessionTrackId(next_id()?);
-        self.stream_tracks.insert(id, track);
+        self.video_tracks.insert(id, track);
         Ok(id)
     }
     pub fn create_source_track(
@@ -2066,16 +2033,12 @@ impl<R: SessionRuntime> Session<R> {
         name: &str,
     ) -> Result<SessionTrackId, PeerError> {
         self.check_open()?;
-        let track = match self.sources.get(&source).ok_or_else(missing)? {
-            Source::Pcm(source) => {
-                StreamTrack::Audio(self.factory.create_audio_track(name, source)?)
-            }
-            Source::Opus(source) => {
-                StreamTrack::Audio(self.factory.create_encoded_audio_track(name, source)?)
-            }
-            source => StreamTrack::Video(source.video_track(&self.factory, name)?),
-        };
-        self.retain_stream_track(track)
+        let track = self
+            .sources
+            .get(&source)
+            .ok_or_else(missing)?
+            .video_track(&self.factory, name)?;
+        self.retain_video_track(track)
     }
     pub fn sender_track(
         &mut self,
@@ -2083,12 +2046,9 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<Option<SessionTrackId>, PeerError> {
         self.check_open()?;
         let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
-        let track = sender
-            .audio_track()
-            .map(StreamTrack::Audio)
-            .or_else(|| sender.track().map(StreamTrack::Video));
-        track
-            .map(|track| self.retain_stream_track(track))
+        sender
+            .track()
+            .map(|track| self.retain_video_track(track))
             .transpose()
     }
     pub fn receiver_track(
@@ -2097,214 +2057,16 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<Option<SessionTrackId>, PeerError> {
         self.check_open()?;
         let receiver = &self.receivers.get(&receiver).ok_or_else(missing)?.value;
-        let track = receiver
-            .audio_track()
-            .map(StreamTrack::Audio)
-            .or_else(|| receiver.track().map(StreamTrack::Video));
-        track
-            .map(|track| self.retain_stream_track(track))
+        receiver
+            .track()
+            .map(|track| self.retain_video_track(track))
             .transpose()
     }
-    pub fn local_stream_id(&mut self, id: SessionLocalMediaStreamId) -> Result<String, PeerError> {
-        Ok(self.streams.get(&id).ok_or_else(missing)?.id())
-    }
-    pub fn local_stream_audio_tracks(
-        &mut self,
-        id: SessionLocalMediaStreamId,
-    ) -> Result<Vec<SessionTrackId>, PeerError> {
-        let tracks = self.streams.get(&id).ok_or_else(missing)?.audio_tracks();
-        tracks
-            .into_iter()
-            .map(|track| self.retain_stream_track(StreamTrack::Audio(track)))
-            .collect()
-    }
-    pub fn local_stream_video_tracks(
-        &mut self,
-        id: SessionLocalMediaStreamId,
-    ) -> Result<Vec<SessionTrackId>, PeerError> {
-        let tracks = self.streams.get(&id).ok_or_else(missing)?.video_tracks();
-        tracks
-            .into_iter()
-            .map(|track| self.retain_stream_track(StreamTrack::Video(track)))
-            .collect()
-    }
-    pub fn find_media_stream_audio_track(
-        &mut self,
-        id: SessionLocalMediaStreamId,
-        name: &str,
-    ) -> Result<Option<SessionTrackId>, PeerError> {
-        let track = self
-            .streams
-            .get(&id)
-            .ok_or_else(missing)?
-            .find_audio_track(name);
-        track
-            .map(|track| self.retain_stream_track(StreamTrack::Audio(track)))
-            .transpose()
-    }
-    pub fn find_media_stream_video_track(
-        &mut self,
-        id: SessionLocalMediaStreamId,
-        name: &str,
-    ) -> Result<Option<SessionTrackId>, PeerError> {
-        let track = self
-            .streams
-            .get(&id)
-            .ok_or_else(missing)?
-            .find_video_track(name);
-        track
-            .map(|track| self.retain_stream_track(StreamTrack::Video(track)))
-            .transpose()
-    }
-    pub fn local_add_media_stream_track(
-        &mut self,
-        stream: SessionLocalMediaStreamId,
-        track: SessionTrackId,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        let stream = self.streams.get(&stream).ok_or_else(missing)?;
-        Ok(match self.stream_tracks.get(&track).ok_or_else(missing)? {
-            StreamTrack::Audio(track) => stream.add_audio_track(track),
-            StreamTrack::Video(track) => stream.add_video_track(track),
-        })
-    }
-    pub fn local_remove_media_stream_track(
-        &mut self,
-        stream: SessionLocalMediaStreamId,
-        track: SessionTrackId,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        let stream = self.streams.get(&stream).ok_or_else(missing)?;
-        Ok(match self.stream_tracks.get(&track).ok_or_else(missing)? {
-            StreamTrack::Audio(track) => stream.remove_audio_track(track),
-            StreamTrack::Video(track) => stream.remove_video_track(track),
-        })
-    }
-    pub fn media_stream_tracks_same(
-        &mut self,
-        a: SessionTrackId,
-        b: SessionTrackId,
-    ) -> Result<bool, PeerError> {
-        Ok(
-            match (
-                self.stream_tracks.get(&a).ok_or_else(missing)?,
-                self.stream_tracks.get(&b).ok_or_else(missing)?,
-            ) {
-                (StreamTrack::Audio(a), StreamTrack::Audio(b)) => a.same_resource(b),
-                (StreamTrack::Video(a), StreamTrack::Video(b)) => a.same_resource(b),
-                _ => false,
-            },
-        )
-    }
-    pub fn media_stream_track_id(&mut self, id: SessionTrackId) -> Result<String, PeerError> {
-        Ok(match self.stream_tracks.get(&id).ok_or_else(missing)? {
-            StreamTrack::Audio(track) => track.id(),
-            StreamTrack::Video(track) => track.id(),
-        })
-    }
-    pub fn media_stream_track_kind(
-        &mut self,
-        id: SessionTrackId,
-    ) -> Result<crate::MediaType, PeerError> {
-        Ok(match self.stream_tracks.get(&id).ok_or_else(missing)? {
-            StreamTrack::Audio(_) => crate::MediaType::Audio,
-            StreamTrack::Video(_) => crate::MediaType::Video,
-        })
-    }
-    pub fn media_stream_track_enabled(&mut self, id: SessionTrackId) -> Result<bool, PeerError> {
-        Ok(match self.stream_tracks.get(&id).ok_or_else(missing)? {
-            StreamTrack::Audio(track) => track.enabled(),
-            StreamTrack::Video(track) => track.enabled(),
-        })
-    }
-    pub fn set_media_stream_track_enabled(
-        &mut self,
-        id: SessionTrackId,
-        enabled: bool,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        Ok(match self.stream_tracks.get(&id).ok_or_else(missing)? {
-            StreamTrack::Audio(track) => track.set_enabled(enabled),
-            StreamTrack::Video(track) => track.set_enabled(enabled),
-        })
-    }
-    /// Replace using the actual owning track returned by a container/getter.
-    pub fn replace_sender_track(
-        &mut self,
-        sender: SessionSenderId,
-        track: Option<SessionTrackId>,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
-        match track
-            .map(|id| self.stream_tracks.get(&id).ok_or_else(missing))
-            .transpose()?
-        {
-            Some(StreamTrack::Audio(track)) => sender.set_audio_track(Some(track)),
-            Some(StreamTrack::Video(track)) => sender.set_track(Some(track)),
-            None if sender.media_type() == crate::MediaType::Audio => sender.set_audio_track(None),
-            None => sender.set_track(None),
-        }
-    }
-    pub fn observe_media_stream(
-        &mut self,
-        stream: SessionLocalMediaStreamId,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<SessionMediaStreamObserverId, PeerError> {
-        self.check_open()?;
-        let observer = self
-            .streams
-            .get(&stream)
-            .ok_or_else(missing)?
-            .observe_changes(capacity)?;
-        let id = SessionMediaStreamObserverId(next_id()?);
-        self.local_stream_observers.insert(id, observer);
-        Ok(id)
-    }
-    pub fn try_media_stream_event(
-        &mut self,
-        id: SessionMediaStreamObserverId,
-    ) -> Result<Option<crate::MediaStreamEvent>, PeerError> {
-        Ok(self
-            .local_stream_observers
-            .get(&id)
-            .ok_or_else(missing)?
-            .try_next_event())
-    }
-    pub fn take_media_stream_dropped(
-        &mut self,
-        id: SessionMediaStreamObserverId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .local_stream_observers
-            .get(&id)
-            .ok_or_else(missing)?
-            .take_dropped_events())
-    }
-    pub fn close_media_stream_observer(
-        &mut self,
-        id: SessionMediaStreamObserverId,
-    ) -> Result<(), PeerError> {
-        self.local_stream_observers
-            .get(&id)
-            .ok_or_else(missing)?
-            .close();
-        Ok(())
-    }
-    pub fn release_media_stream_observer(&mut self, id: SessionMediaStreamObserverId) {
-        self.local_stream_observers.remove(&id);
-    }
-    pub fn release_media_stream_track(&mut self, id: SessionTrackId) {
-        self.stream_tracks.remove(&id);
-    }
-    pub fn local_release_media_stream(&mut self, id: SessionLocalMediaStreamId) {
-        self.streams.remove(&id);
+    pub fn release_video_track(&mut self, id: SessionTrackId) {
+        self.video_tracks.remove(&id);
     }
     fn video_track_handle(&self, id: SessionTrackId) -> Result<&crate::VideoTrack, PeerError> {
-        match self.stream_tracks.get(&id).ok_or_else(missing)? {
-            StreamTrack::Video(track) => Ok(track),
-            _ => Err(missing()),
-        }
+        self.video_tracks.get(&id).ok_or_else(missing)
     }
     fn retain_video_source_view(
         &mut self,
@@ -4598,7 +4360,6 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         track: SessionMediaTrackId,
     ) -> Result<(), PeerError> {
-        self.track_observers.remove(&track);
         self.media_tracks.remove(&track).ok_or_else(missing)?;
         Ok(())
     }
@@ -6136,9 +5897,6 @@ impl<R: SessionRuntime> Session<R> {
             sink.close();
         }
         for observer in self.video_observers.values() {
-            observer.close();
-        }
-        for observer in self.local_stream_observers.values() {
             observer.close();
         }
         for observer in self.audio_observers.values() {

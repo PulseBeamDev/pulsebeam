@@ -1323,9 +1323,6 @@ impl VideoTrack {
     pub fn id(&self) -> String {
         ffi::video_track_id(self.native())
     }
-    pub fn same_resource(&self, other: &Self) -> bool {
-        ffi::video_track_identity(self.native()) == ffi::video_track_identity(other.native())
-    }
 
     pub fn kind(&self) -> String {
         ffi::video_track_kind(self.native())
@@ -1975,40 +1972,26 @@ impl MediaType {
     }
 }
 impl crate::PeerConnection {
-    /// A single native owning GetSenders snapshot.
-    pub fn senders(&self) -> Vec<RtpSender> {
-        self.inner.sender_snapshot()
-    }
-    /// A single native owning GetReceivers snapshot, not a transceiver-derived approximation.
-    pub fn receivers(&self) -> Vec<RtpReceiver> {
-        let list = ffi::peer_endpoints(self.inner.native());
-        (0..ffi::endpoint_list_len(&list, 1))
-            .map(|i| {
-                RtpReceiver::from_native(ffi::endpoint_list_receiver(&list, i), self.inner.clone())
-            })
-            .collect()
-    }
     pub fn transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
-        let list = ffi::peer_endpoints(self.inner.native());
-        Ok((0..ffi::endpoint_list_len(&list, 2))
-            .map(|i| {
-                RtpTransceiver::from_native(
-                    ffi::endpoint_list_transceiver(&list, i),
-                    self.inner.clone(),
-                )
-            })
-            .collect())
+        if self.inner.closed.get() {
+            return Err(PeerError {
+                kind: PeerErrorKind::Closed,
+                message: "peer is closed".into(),
+            });
+        }
+        Ok(self.inner.transceiver_snapshot().collect())
     }
 }
 impl PeerInner {
-    pub(crate) fn sender_snapshot(self: &Rc<Self>) -> Vec<RtpSender> {
-        let list = ffi::peer_endpoints(self.native());
-        (0..ffi::endpoint_list_len(&list, 0))
-            .map(|i| RtpSender {
-                native: ffi::endpoint_list_sender(&list, i),
-                peer: self.clone(),
-            })
-            .collect()
+    fn transceiver_snapshot(self: &Rc<Self>) -> impl Iterator<Item = RtpTransceiver> {
+        let list = ffi::peer_transceivers(self.native());
+        (0..ffi::transceiver_list_len(&list)).map(move |index| {
+            RtpTransceiver::from_native(ffi::transceiver_list_at(&list, index), self.clone())
+        })
+    }
+    pub(crate) fn sender_snapshot(self: &Rc<Self>) -> impl Iterator<Item = RtpSender> {
+        self.transceiver_snapshot()
+            .map(|transceiver| transceiver.sender())
     }
 }
 
@@ -2324,34 +2307,7 @@ impl RtpSender {
     }
 
     pub(crate) fn has_negotiated_dependency_descriptor(&self) -> bool {
-        const URI: &str = "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
-        let list = ffi::peer_video_transceivers(self.peer.native());
-        let Some(list) = list.as_ref() else {
-            return false;
-        };
-        let sender_id = self.id();
-        for index in 0..ffi::transceiver_list_len(list) {
-            let transceiver = ffi::transceiver_list_at(list, index);
-            let Some(transceiver) = transceiver.as_ref() else {
-                continue;
-            };
-            let sender = ffi::rtp_transceiver_sender(transceiver);
-            if sender
-                .as_ref()
-                .is_some_and(|sender| ffi::rtp_sender_id(sender) == sender_id)
-            {
-                return ffi::rtp_transceiver_header_extensions(transceiver, true)
-                    .into_iter()
-                    .any(|extension| {
-                        extension.uri == URI
-                            && (extension.direction
-                                == RtpHeaderExtensionDirection::SendReceive as u8
-                                || extension.direction
-                                    == RtpHeaderExtensionDirection::SendOnly as u8)
-                    });
-            }
-        }
-        false
+        ffi::rtp_sender_sends_dependency_descriptor(self.native())
     }
 
     /// Complete owned SDK GetParameters snapshot, via the signaling proxy.
@@ -2834,18 +2790,6 @@ impl RtpReceiver {
             .map(|id| id.bytes)
             .collect()
     }
-    pub fn streams(&self) -> Vec<crate::MediaStream> {
-        let list = ffi::rtp_receiver_streams(self.native());
-        (0..ffi::media_streams_len(&list))
-            .map(|i| {
-                crate::MediaStream::from_native(
-                    ffi::media_streams_get(&list, i),
-                    self.peer._factory.clone(),
-                )
-            })
-            .collect()
-    }
-
     pub fn track(&self) -> Option<VideoTrack> {
         let native = ffi::rtp_receiver_track(self.native());
         (!native.is_null()).then(|| VideoTrack::remote(native, self.peer.clone()))

@@ -1,5 +1,4 @@
 #include "pulsebeam-webrtc-sys/native/peer.h"
-#include "pulsebeam-webrtc-sys/native/media_stream.h"
 #include "api/data_channel_event_observer_interface.h"
 #include "api/transport/bandwidth_estimation_settings.h"
 #include "pulsebeam-webrtc-sys/native/audio_frame_values.h"
@@ -2597,12 +2596,6 @@ std::uint8_t peer_observe_channel_messages(const NativePeerConnection& peer, boo
   if (invoked && !state->network_thread->IsCurrent())
     state->network_thread->BlockingCall([] {});
   return invoked ? 0 : 1;
-}
-std::unique_ptr<NativeMediaStream> peer_factory_create_stream(
-    const NativePeerConnectionFactory& factory, rust::Slice<const std::uint8_t> id) noexcept {
-  auto stream = factory.factory()->CreateLocalMediaStream(
-      std::string(reinterpret_cast<const char*>(id.data()), id.size()));
-  return stream ? std::make_unique<NativeMediaStream>(std::move(stream)) : nullptr;
 }
 std::uint8_t peer_set_local_description_auto(const NativePeerConnection& peer,
     std::uint64_t operation_id) noexcept {

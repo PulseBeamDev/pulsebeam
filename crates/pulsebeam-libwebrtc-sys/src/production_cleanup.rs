@@ -27,7 +27,6 @@ impl<R: SessionRuntime> Session<R> {
         // Move every Rc-containing field, not clones. Construction requires all
         // fields, so future resources cannot silently be omitted from handoff.
         Self {
-            local_stream_observers: std::mem::take(&mut self.local_stream_observers),
             video_encoders: std::mem::take(&mut self.video_encoders),
             video_decoders: std::mem::take(&mut self.video_decoders),
             encoded_images: std::mem::take(&mut self.encoded_images),
@@ -45,8 +44,7 @@ impl<R: SessionRuntime> Session<R> {
             video_source_encoded_sinks: std::mem::take(&mut self.video_source_encoded_sinks),
             video_observers: std::mem::take(&mut self.video_observers),
             video_source_views: std::mem::take(&mut self.video_source_views),
-            streams: std::mem::take(&mut self.streams),
-            stream_tracks: std::mem::take(&mut self.stream_tracks),
+            video_tracks: std::mem::take(&mut self.video_tracks),
             audio_track_processors: std::mem::take(&mut self.audio_track_processors),
             audio_observers: std::mem::take(&mut self.audio_observers),
             audio_source_views: std::mem::take(&mut self.audio_source_views),
@@ -61,11 +59,6 @@ impl<R: SessionRuntime> Session<R> {
             receiver_observers: std::mem::take(&mut self.receiver_observers),
             channels: std::mem::take(&mut self.channels),
             video_sinks: std::mem::take(&mut self.video_sinks),
-            track_observers: std::mem::take(&mut self.track_observers),
-            stream_observers: std::mem::take(&mut self.stream_observers),
-            media_streams: std::mem::take(&mut self.media_streams),
-            track_sources: std::mem::take(&mut self.track_sources),
-            audio_processors: std::mem::take(&mut self.audio_processors),
             media_tracks: std::mem::take(&mut self.media_tracks),
             transceivers: std::mem::take(&mut self.transceivers),
             senders: std::mem::take(&mut self.senders),

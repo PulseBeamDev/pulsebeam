@@ -1526,18 +1526,6 @@ impl PeerConnectionFactory {
         crate::AudioProcessingModule::admission(error)?;
         Ok(crate::AudioProcessingStatus(status))
     }
-    /// Create a native owning track container, not SDP routing or media sync.
-    pub fn create_media_stream(&self, id: &str) -> Result<crate::LocalMediaStream, PeerError> {
-        let native = ffi::create_media_stream(self.native(), id);
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::NativeConstruction,
-                message: "native media stream creation failed".into(),
-            });
-        }
-        Ok(crate::LocalMediaStream::from_native(native, self.0.clone()))
-    }
-
     /// Enumerate input or output devices for this native-audio factory.
     /// No hardware is required: an empty list is a valid result.
     #[cfg(feature = "native")]
@@ -1720,15 +1708,6 @@ impl PeerConnectionFactory {
             ._video_encoder
             .as_ref()
             .is_some_and(|selected| selected.same_provider(encoder))
-    }
-
-    /// Create a real SDK stream. IDs preserve bytes, including embedded NUL.
-    pub fn create_local_media_stream(&self, id: &[u8]) -> Result<crate::MediaStream, PeerError> {
-        let native = ffi::peer_factory_create_stream(self.0.native(), id);
-        if native.is_null() {
-            return Err(native_build_error("failed to create media stream"));
-        }
-        Ok(crate::MediaStream::from_native(native, self.0.clone()))
     }
 
     pub fn create_audio_source(&self) -> Result<AudioSource, PeerError> {
@@ -2518,12 +2497,6 @@ impl PeerConnection {
 
     /// Returns a stable snapshot of this peer's video transceivers.
     pub fn video_transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
         Ok(self
             .transceivers()?
             .into_iter()
@@ -2542,12 +2515,6 @@ impl PeerConnection {
 
     /// Returns the current audio transceiver snapshot.
     pub fn audio_transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
         Ok(self
             .transceivers()?
             .into_iter()

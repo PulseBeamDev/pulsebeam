@@ -302,9 +302,6 @@ std::uint8_t peer_request_stats_with_empty_selector(const NativePeerConnection&,
 bool peer_reconfigure_bandwidth_estimation(const NativePeerConnection&, bool allow_probe) noexcept;
 std::uint8_t peer_observe_channel_messages(const NativePeerConnection&, bool enabled) noexcept;
 class NativeMediaTrack;
-class NativeMediaStream;
-class NativeMediaStreams;
-std::unique_ptr<NativeMediaStream> peer_factory_create_stream(const NativePeerConnectionFactory&, rust::Slice<const std::uint8_t>) noexcept;
 std::uint8_t peer_request_legacy_stats(const NativePeerConnection&, std::uint8_t, std::uint64_t) noexcept;
 std::uint8_t peer_request_legacy_stats_with_track(const NativePeerConnection&, const NativeMediaTrack&, std::uint8_t, std::uint64_t) noexcept;
 void peer_clear_stats_cache(const NativePeerConnection&) noexcept;

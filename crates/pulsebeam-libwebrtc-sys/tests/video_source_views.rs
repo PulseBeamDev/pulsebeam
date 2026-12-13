@@ -162,7 +162,7 @@ fn actor_video_view_and_closed_observer_survive_retired_ids_and_migration() {
         assert_eq!(status.kind, "video");
         assert_eq!(status.content_hint, VideoContentHint::Text);
         session.close_video_observer(track_events).unwrap();
-        session.release_media_stream_track(track);
+        session.release_video_track(track);
         session.release_video_source_view(view);
         session.close_source(source).unwrap();
         session.close_video_observer(source_events).unwrap();
