@@ -18,27 +18,6 @@ use std::{
 )]
 static CONTROLLED_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct UnavailableVp8;
-impl VideoDecoderFactory for UnavailableVp8 {
-    fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        vec![VideoCodecFormat::new("VP8")]
-    }
-    fn query_support(
-        &self,
-        _: &VideoCodecFormat,
-        _: bool,
-        _: Option<VideoResolution>,
-    ) -> CodecSupport {
-        CodecSupport {
-            supported: false,
-            power_efficient: false,
-        }
-    }
-    fn create(&self, _: &VideoCodecFormat) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        Err(CodecError::UnsupportedFormat)
-    }
-}
-
 const OPUS: [&[u8]; 2] = [
     include_bytes!("fixtures/simulation-tone-440.opus"),
     include_bytes!("fixtures/simulation-tone-880.opus"),
@@ -3016,8 +2995,7 @@ fn controlled_configuration_rejects_mismatched_endpoints_before_work() {
             builder().audio_encoder_factory(AudioEncoderFactory::builtin().unwrap()),
             builder().audio_decoder_factory(AudioDecoderFactory::builtin().unwrap()),
             builder().video_encoder_factory(EncodedVideoInput::new().unwrap().encoder_factory()),
-            builder()
-                .video_decoder_factory(VideoDecoderFactoryHandle::new(UnavailableVp8).unwrap()),
+            builder().video_decoder_factory(VideoDecoderFactoryHandle::builtin().unwrap()),
         ] {
             let factory = selected.build().unwrap();
             drop(factory);
