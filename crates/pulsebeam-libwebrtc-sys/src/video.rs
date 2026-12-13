@@ -1785,27 +1785,6 @@ impl RtpSender {
         self.set_frame_transformer(transformer)
     }
 
-    /// Install or clear the SDK's refcounted frame encryptor. This is additional
-    /// frame encryption, not a replacement for native SRTP authentication.
-    /// Install the actual ref-counted native sender selector. Aliases share
-    /// the same provider; the SDK owns installation and encoder switching.
-    pub fn set_encoder_selector(&self, selector: Option<&crate::VideoEncoderSelector>) {
-        let pointer = selector.map_or(std::ptr::null(), |v| v.native() as *const _);
-        // SAFETY: the SDK retains its own ref-counted copy during this call.
-        unsafe {
-            ffi::rtp_sender_set_encoder_selector(self.native(), pointer);
-        }
-    }
-    /// Deprecated unique-ownership SDK overload, distinct from shared aliasing.
-    pub fn set_owned_encoder_selector(&self, selector: Option<crate::OwnedVideoEncoderSelector>) {
-        ffi::rtp_sender_set_owned_encoder_selector(
-            self.native(),
-            selector.map_or_else(
-                cxx::UniquePtr::null,
-                crate::OwnedVideoEncoderSelector::into_native,
-            ),
-        );
-    }
     pub(crate) fn native(&self) -> &ffi::NativeRtpSender {
         self.native.as_ref().expect("validated RTP sender")
     }

@@ -63,9 +63,6 @@ impl DtlsStatus {
     }
 }
 
-#[path = "production_codec.rs"]
-mod codec;
-
 macro_rules! resource_id {
     ($($name:ident),+ $(,)?) => {$ (
         /// An opaque session-owned identity. Copying it does not share access
@@ -76,14 +73,6 @@ macro_rules! resource_id {
     )+ };
 }
 resource_id!(
-    SessionVideoEncoderId,
-    SessionVideoDecoderId,
-    SessionEncodedImageId,
-    SessionEncodedVideoBufferId,
-    SessionWritableEncodedBufferId,
-    SessionEncodedImageCallbackId,
-    SessionDecodedImageCallbackId,
-    SessionVideoEncoderSelectorId,
     SessionPeerId,
     SessionChannelId,
     SessionSourceId,
@@ -374,14 +363,6 @@ pub enum SessionEvent {
 /// assert_sync::<pulsebeam_webrtc_sys::Session>();
 /// ```
 pub struct Session<R: SessionRuntime = ThreadedRuntime> {
-    video_encoders: HashMap<SessionVideoEncoderId, crate::OwnedVideoEncoder>,
-    video_decoders: HashMap<SessionVideoDecoderId, crate::OwnedVideoDecoder>,
-    encoded_images: HashMap<SessionEncodedImageId, crate::EncodedImage>,
-    encoded_buffers: HashMap<SessionEncodedVideoBufferId, crate::EncodedVideoBuffer>,
-    encoded_writers: HashMap<SessionWritableEncodedBufferId, crate::WritableEncodedVideoBuffer>,
-    encoded_callbacks: HashMap<SessionEncodedImageCallbackId, crate::EncodedImageCallbackSink>,
-    decoded_callbacks: HashMap<SessionDecodedImageCallbackId, crate::DecodedImageCallbackSink>,
-    video_selectors: HashMap<SessionVideoEncoderSelectorId, crate::VideoEncoderSelector>,
     video_buffer_preparations:
         HashMap<SessionVideoBufferPreparationId, crate::VideoBufferPreparation>,
     raw_video_frames: HashMap<SessionRawVideoFrameId, crate::RawVideoFrame>,
@@ -784,14 +765,6 @@ impl<R: SessionRuntime> Session<R> {
         // construction and final teardown never start that background role.
         let retirement = runtime::reserve(&runtime)?;
         Ok(Self {
-            video_encoders: HashMap::new(),
-            video_decoders: HashMap::new(),
-            encoded_images: HashMap::new(),
-            encoded_buffers: HashMap::new(),
-            encoded_writers: HashMap::new(),
-            encoded_callbacks: HashMap::new(),
-            decoded_callbacks: HashMap::new(),
-            video_selectors: HashMap::new(),
             frame_transformers: HashMap::new(),
             channels: HashMap::new(),
             media_sinks: HashMap::new(),
@@ -3848,12 +3821,6 @@ impl<R: SessionRuntime> Session<R> {
             return Ok(());
         }
         self.factory.check_control_call()?;
-        for encoder in self.video_encoders.values_mut() {
-            let _ = encoder.release();
-        }
-        for decoder in self.video_decoders.values_mut() {
-            let _ = decoder.release();
-        }
         for peer in self.peers.keys().copied().collect::<Vec<_>>() {
             self.close_peer(peer)?;
         }

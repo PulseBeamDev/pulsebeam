@@ -13,25 +13,6 @@ impl Probe {
             .push((label, crate::provider_panic::callback_active()));
     }
 }
-struct Selector(Probe);
-impl VideoEncoderSelectorProvider for Selector {
-    fn on_current_encoder(&mut self, _: SdpVideoFormat) {
-        self.0.record("selector-current");
-    }
-    fn on_available_bitrate(&mut self, _: DataRate) -> Option<SdpVideoFormat> {
-        self.0.record("selector-bitrate");
-        None
-    }
-    fn on_encoder_broken(&mut self) -> Option<SdpVideoFormat> {
-        self.0.record("selector-broken");
-        None
-    }
-}
-impl Drop for Selector {
-    fn drop(&mut self) {
-        self.0.record("selector-drop");
-    }
-}
 struct Encoded(Probe);
 impl EncodedImageCallbackProvider for Encoded {
     fn encoded(
@@ -70,18 +51,6 @@ impl Drop for Decoded {
 #[test]
 fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction() {
     let probe = Probe::default();
-    let selector = VideoEncoderSelector::from_provider(Selector(probe.clone()));
-    selector.on_current_encoder(&SdpVideoFormat::new("VP8"));
-    assert!(
-        selector
-            .on_available_bitrate(DataRate::BitsPerSecond(100))
-            .unwrap()
-            .is_none()
-    );
-    assert!(selector.on_encoder_broken().is_none());
-    assert_eq!(selector.failure(), None);
-    drop(selector);
-
     let encoded = EncodedImageCallbackSink::new(Encoded(probe.clone()));
     assert_eq!(
         encoded.encoded(&EncodedImage::default(), None).error,
@@ -106,10 +75,6 @@ fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction(
     assert_eq!(
         labels,
         [
-            "selector-current",
-            "selector-bitrate",
-            "selector-broken",
-            "selector-drop",
             "encoded",
             "encoded-dropped",
             "encoded-drop",

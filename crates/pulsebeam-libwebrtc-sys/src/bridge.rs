@@ -1068,36 +1068,11 @@ pub(super) mod ffi {
         ) -> Box<RustVideoFactoryEnvironment>;
         fn encoder_factory_clone(source: &RustVideoEncoderFactory) -> Box<RustVideoEncoderFactory>;
         fn decoder_factory_clone(source: &RustVideoDecoderFactory) -> Box<RustVideoDecoderFactory>;
-        type RustVideoEncoderSelectorObserver;
-        fn video_selector_provider_observer(
-            provider: &RustVideoEncoderSelector,
-        ) -> Box<RustVideoEncoderSelectorObserver>;
-        type RustVideoEncoderSelector;
-        fn video_selector_provider_current(
-            provider: &RustVideoEncoderSelector,
-            format: UniquePtr<NativeSdpVideoFormat>,
-        );
-        fn video_selector_provider_bitrate(
-            provider: &RustVideoEncoderSelector,
-            bits: i64,
-            kind: i8,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_provider_resolution(
-            provider: &RustVideoEncoderSelector,
-            resolution: UniquePtr<NativeRenderResolution>,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_provider_broken(
-            provider: &RustVideoEncoderSelector,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
         type RustVideoEncoder;
         type RustVideoDecoder;
 
         fn run_task(task: Box<RustTask>);
 
-        fn encoder_factory_selector(
-            factory: &RustVideoEncoderFactory,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeOwnedVideoEncoderSelector>;
         fn encoder_factory_formats(
             factory: &RustVideoEncoderFactory,
         ) -> UniquePtr<NativeSdpVideoFormatList>;
@@ -1712,13 +1687,6 @@ pub(super) mod ffi {
         type NativeVideoEncoderFactory;
         type NativeVideoDecoderFactory;
         type NativeVideoEncoderProduct;
-        fn video_encoder_create_actor_product(
-            owner: &NativePeerConnectionFactory,
-            factory: &NativeVideoEncoderFactory,
-            environment: &NativeEnvironment,
-            retention: Box<RustVideoFactoryEnvironment>,
-            format: &NativeSdpVideoFormat,
-        ) -> UniquePtr<NativeVideoEncoderProduct>;
         fn video_encoder_create_product(
             factory: &NativeVideoEncoderFactory,
             environment: &NativeEnvironment,
@@ -1763,14 +1731,6 @@ pub(super) mod ffi {
         );
         fn video_encoder_product_release(product: Pin<&mut NativeVideoEncoderProduct>) -> i32;
         type NativeVideoDecoderProduct;
-        fn video_decoder_create_actor_product(
-            owner: &NativePeerConnectionFactory,
-            factory: &NativeVideoDecoderFactory,
-            environment: &NativeEnvironment,
-            retention: Box<RustVideoFactoryEnvironment>,
-            format: &NativeSdpVideoFormat,
-            status: &mut i32,
-        ) -> UniquePtr<NativeVideoDecoderProduct>;
         fn video_decoder_create_product(
             factory: &NativeVideoDecoderFactory,
             environment: &NativeEnvironment,
@@ -2081,63 +2041,6 @@ pub(super) mod ffi {
         fn video_decoder_info_string(value: &NativeVideoDecoderInfo) -> Vec<u8>;
         type NativeSdpVideoFormat;
         type NativeSdpVideoFormatList;
-        include!("pulsebeam-webrtc-sys/native/video_encoder_selector.h");
-        type NativeOwnedVideoEncoderSelector;
-        type NativeVideoEncoderSelector;
-        fn video_selector_owned_observer(
-            value: &NativeOwnedVideoEncoderSelector,
-        ) -> Box<RustVideoEncoderSelectorObserver>;
-        fn video_encoder_factory_selector(
-            factory: &NativeVideoEncoderFactory,
-            valid: &mut bool,
-        ) -> UniquePtr<NativeOwnedVideoEncoderSelector>;
-        fn video_selector_owned_new(
-            provider: Box<RustVideoEncoderSelector>,
-        ) -> UniquePtr<NativeOwnedVideoEncoderSelector>;
-        fn video_selector_into_shared(
-            owner: UniquePtr<NativeOwnedVideoEncoderSelector>,
-        ) -> UniquePtr<NativeVideoEncoderSelector>;
-        fn video_selector_owned_current(
-            value: &NativeOwnedVideoEncoderSelector,
-            format: &NativeSdpVideoFormat,
-        );
-        fn video_selector_owned_bitrate(
-            value: &NativeOwnedVideoEncoderSelector,
-            bits: i64,
-            kind: i8,
-            status: &mut i32,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_owned_resolution(
-            value: &NativeOwnedVideoEncoderSelector,
-            resolution: &NativeRenderResolution,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_owned_broken(
-            value: &NativeOwnedVideoEncoderSelector,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_clone(
-            value: &NativeVideoEncoderSelector,
-        ) -> UniquePtr<NativeVideoEncoderSelector>;
-        fn video_selector_same(
-            a: &NativeVideoEncoderSelector,
-            b: &NativeVideoEncoderSelector,
-        ) -> bool;
-        fn video_selector_current(
-            value: &NativeVideoEncoderSelector,
-            format: &NativeSdpVideoFormat,
-        );
-        fn video_selector_bitrate(
-            value: &NativeVideoEncoderSelector,
-            bits: i64,
-            kind: i8,
-            status: &mut i32,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_resolution(
-            value: &NativeVideoEncoderSelector,
-            resolution: &NativeRenderResolution,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_selector_broken(
-            value: &NativeVideoEncoderSelector,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
         fn sdp_video_format_new(name: &[u8]) -> UniquePtr<NativeSdpVideoFormat>;
         fn sdp_video_format_with_parameters(
             name: &[u8],
@@ -3573,14 +3476,6 @@ pub(super) mod ffi {
             frame: UniquePtr<NativeTransformableFrame>,
         ) -> u8;
         fn frame_transform_short_circuit(value: &NativeFrameTransformCompletion) -> bool;
-        unsafe fn rtp_sender_set_encoder_selector(
-            sender: &NativeRtpSender,
-            selector: *const NativeVideoEncoderSelector,
-        );
-        fn rtp_sender_set_owned_encoder_selector(
-            sender: &NativeRtpSender,
-            selector: UniquePtr<NativeOwnedVideoEncoderSelector>,
-        );
         fn rtp_sender_clear_track(sender: &NativeRtpSender) -> bool;
         fn rtp_receiver_media_type(receiver: &NativeRtpReceiver) -> i32;
         fn rtp_receiver_id_bytes(receiver: &NativeRtpReceiver) -> Vec<u8>;

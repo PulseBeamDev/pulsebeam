@@ -1,13 +1,10 @@
 #include "pulsebeam-webrtc-sys/native/codec.h"
 #include "pulsebeam-webrtc-sys/native/video_codec_values.h"
-#include "pulsebeam-webrtc-sys/native/video_encoder_selector.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/encoded_image.h"
 #include "pulsebeam-webrtc-sys/native/video_codec_callbacks.h"
 #include "pulsebeam-webrtc-sys/native/raw_video_frame.h"
 #include "pulsebeam-webrtc-sys/native/video.h"
-#include "pulsebeam-webrtc-sys/native/peer.h"
-#include "rtc_base/thread.h"
 #include <condition_variable>
 
 #include <algorithm>
@@ -840,11 +837,6 @@ public:
   std::shared_ptr<RustPlainEncoderFactory> WithInfoInvocation(std::shared_ptr<EncoderInfoInvocation> invocation) const {
     return std::make_shared<RustPlainEncoderFactory>(encoder_factory_clone(*factory_), retention_, std::move(invocation));
   }
-  std::unique_ptr<EncoderSelectorInterface> SelectorValue(bool& valid) const {
-    auto selected = encoder_factory_selector(*factory_, valid);
-    return selected ? selected->Take() : nullptr;
-  }
-  std::unique_ptr<EncoderSelectorInterface> GetEncoderSelector() const override { bool valid; return SelectorValue(valid); }
   std::unique_ptr<NativeSdpVideoFormatList> FormatsValue() const { return encoder_factory_formats(*factory_); }
   std::unique_ptr<NativeSdpVideoFormatList> ImplementationsValue() const { return encoder_factory_implementations(*factory_); }
   void ReportInfoFailure() const { encoder_factory_report_codec_info_failure(*factory_); }
@@ -1053,8 +1045,6 @@ public:
   std::unique_ptr<webrtc::VideoEncoderFactory> WithRetention(VideoCreationRetention retention, bool installed) const {
     return std::make_unique<RustEncoderFactory>(plain_->WithRetention(std::move(retention)), installed);
   }
-  std::unique_ptr<EncoderSelectorInterface> SelectorValue(bool& valid) const { return plain_->SelectorValue(valid); }
-  std::unique_ptr<EncoderSelectorInterface> GetEncoderSelector() const override { return plain_->GetEncoderSelector(); }
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return plain_->GetSupportedFormats();
   }
@@ -1338,7 +1328,6 @@ std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
 }
 
 struct NativeVideoEncoderProduct::State {
-  webrtc::Thread* sequence = nullptr;
   // Native encoder and private adapter must die before either environment lease.
   VideoCreationRetention retention;
   std::unique_ptr<NativeEnvironment> environment_owner;
@@ -1352,9 +1341,7 @@ struct NativeVideoEncoderProduct::State {
         environment(environment_owner->environment()) {}
 };
 NativeVideoEncoderProduct::NativeVideoEncoderProduct(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeVideoEncoderProduct::~NativeVideoEncoderProduct() {
-  if (auto* sequence = state_->sequence; sequence && !sequence->IsCurrent()) sequence->BlockingCall([&] { state_.reset(); });
-}
+NativeVideoEncoderProduct::~NativeVideoEncoderProduct() = default;
 const NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() const noexcept { return *state_; }
 NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
@@ -1375,17 +1362,7 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
   if (!state->encoder) return nullptr;
   return std::make_unique<NativeVideoEncoderProduct>(std::move(state));
 }
-std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_actor_product(const NativePeerConnectionFactory& owner,
-    const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<RustVideoFactoryEnvironment> retained, const NativeSdpVideoFormat& format) noexcept {
-  return owner.worker_thread()->BlockingCall([&] {
-    auto product = video_encoder_create_product(factory, environment, std::move(retained), format);
-    if (product) product->state().sequence = owner.worker_thread();
-    return product;
-  });
-}
 std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct& product, const NativeEncodedImageSink* sink) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_register_callback(product, sink); });
 
   auto candidate = sink ? encoded_sink_clone(*sink) : nullptr;
   auto& state = product.state();
@@ -1396,7 +1373,6 @@ std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct& 
   return status;
 }
 std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct& product, const NativeVideoCodec& codec, FfiOwnedEncoderSettings fields, bool legacy) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_initialize(product, codec, fields, legacy); });
 
   const auto& value = codec.value();
   // The selected SDK simulcast adapter traverses this prefix during InitEncode.
@@ -1407,7 +1383,6 @@ std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct& product
                 : product.state().encoder->InitEncode(&value, settings);
 }
 std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, const NativeRawVideoFrame& frame, bool has_types, rust::Slice<const std::int32_t> input) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_encode(product, frame, has_types, input); });
 
   std::vector<webrtc::VideoFrameType> types;
   for (auto type : input) {
@@ -1418,10 +1393,8 @@ std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, co
   return product.state().encoder->Encode(frame.value(), has_types ? &types : nullptr);
 }
 void video_encoder_product_rates(NativeVideoEncoderProduct& product, const NativeVideoRateControl& rates) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_rates(product, rates); });
  product.state().encoder->SetRates(rates.value()); }
 std::unique_ptr<NativeVideoEncoderInfo> video_encoder_product_info(const NativeVideoEncoderProduct& product) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_info(product); });
 
   auto info = product.state().encoder->GetEncoderInfo();
   if (product.state().rust_product && !static_cast<const RetainedSimulcastEncoder&>(*product.state().encoder).InfoSucceeded()) return nullptr;
@@ -1434,13 +1407,10 @@ rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProdu
   return result;
 }
 void video_encoder_product_packet_loss(NativeVideoEncoderProduct& product, float rate) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_packet_loss(product, rate); });
  product.state().encoder->OnPacketLossRateUpdate(rate); }
 void video_encoder_product_rtt(NativeVideoEncoderProduct& product, std::int64_t rtt) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_rtt(product, rtt); });
  product.state().encoder->OnRttUpdate(rtt); }
 void video_encoder_product_loss_notification(NativeVideoEncoderProduct& product, FfiVideoEncoderLossNotification value) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_loss_notification(product, value); });
 
   webrtc::VideoEncoder::LossNotification loss{value.last_decodable, value.last_received,
       value.has_dependencies_decodable ? std::optional<bool>(value.dependencies_decodable) : std::nullopt,
@@ -1448,11 +1418,9 @@ void video_encoder_product_loss_notification(NativeVideoEncoderProduct& product,
   product.state().encoder->OnLossNotification(loss);
 }
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct& product) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_release(product); });
  return product.state().encoder->Release(); }
 
 struct NativeVideoDecoderProduct::State {
-  webrtc::Thread* sequence = nullptr;
   // Reverse destruction order: decoder, private factory adapter, actual copied
   // SDK Environment and its independent Rust-only dependency retention.
   VideoCreationRetention retention;
@@ -1470,9 +1438,7 @@ struct NativeVideoDecoderProduct::State {
 };
 NativeVideoDecoderProduct::NativeVideoDecoderProduct(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
-NativeVideoDecoderProduct::~NativeVideoDecoderProduct() {
-  if (auto* sequence = state_->sequence; sequence && !sequence->IsCurrent()) sequence->BlockingCall([&] { state_.reset(); });
-}
+NativeVideoDecoderProduct::~NativeVideoDecoderProduct() = default;
 const NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() const noexcept { return *state_; }
 NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
@@ -1502,17 +1468,7 @@ std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
   if (!state->decoder) return nullptr;
   return std::make_unique<NativeVideoDecoderProduct>(std::move(state));
 }
-std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_actor_product(const NativePeerConnectionFactory& owner,
-    const NativeVideoDecoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<RustVideoFactoryEnvironment> retained, const NativeSdpVideoFormat& format, std::int32_t& status) noexcept {
-  return owner.worker_thread()->BlockingCall([&] {
-    auto product = video_decoder_create_product(factory, environment, std::move(retained), format, status);
-    if (product) product->state().sequence = owner.worker_thread();
-    return product;
-  });
-}
 std::int32_t video_decoder_product_register_callback(NativeVideoDecoderProduct& product, const NativeDecodedImageSink* sink) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_register_callback(product, sink); });
 
   auto candidate = sink ? decoded_sink_clone(*sink) : nullptr;
   auto* target = candidate ? candidate->callback() : nullptr;
@@ -1527,7 +1483,6 @@ std::int32_t video_decoder_product_register_callback(NativeVideoDecoderProduct& 
 }
 std::int32_t video_decoder_product_decode(NativeVideoDecoderProduct& product, const NativeEncodedImage& image,
     bool missing_overload, bool missing, std::int64_t render_time_ms, bool& valid) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_decode(product, image, missing_overload, missing, render_time_ms, valid); });
 
   const auto& value = image.value(); const auto buffer = value.GetEncodedData();
   valid = value.size() == 0 || (buffer && value.data() && value.size() <= buffer->size());
@@ -1541,14 +1496,12 @@ std::int32_t video_decoder_product_decode(NativeVideoDecoderProduct& product, co
                           : product.state().decoder->Decode(value, render_time_ms);
 }
 std::unique_ptr<NativeVideoDecoderInfo> video_decoder_product_info(const NativeVideoDecoderProduct &product) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_info(product); });
 
   auto info = product.state().decoder->GetDecoderInfo();
   if (product.state().rust_product && !static_cast<const RustDecoder&>(*product.state().decoder).InfoSucceeded()) return nullptr;
   return std::make_unique<NativeVideoDecoderInfo>(std::move(info));
 }
 rust::Vec<std::uint8_t> video_decoder_product_implementation_name(const NativeVideoDecoderProduct &product, bool& valid) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_implementation_name(product, valid); });
 
   const auto *name = product.state().decoder->ImplementationName();
   valid = name != nullptr;
@@ -1558,21 +1511,14 @@ rust::Vec<std::uint8_t> video_decoder_product_implementation_name(const NativeVi
   return bytes;
 }
 bool video_decoder_product_configure(NativeVideoDecoderProduct& product, const NativeVideoDecoderSettings& settings) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_configure(product, settings); });
 
   return product.state().decoder->Configure(settings.value());
 }
 std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &product) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_decoder_product_release(product); });
 
   return product.state().decoder->Release();
 }
 
-std::unique_ptr<NativeOwnedVideoEncoderSelector> video_encoder_factory_selector(const NativeVideoEncoderFactory& factory, bool& valid) noexcept {
-  valid = true;
-  auto value = factory.rust_factory() ? static_cast<RustEncoderFactory&>(factory.factory()).SelectorValue(valid) : factory.factory().GetEncoderSelector();
-  return value ? std::make_unique<NativeOwnedVideoEncoderSelector>(std::move(value)) : nullptr;
-}
 NativeVideoEncoderFactory::NativeVideoEncoderFactory(
     std::unique_ptr<webrtc::VideoEncoderFactory> factory, bool rust_factory, bool builtin_factory) noexcept
     : factory_(std::move(factory)), rust_factory_(rust_factory), builtin_factory_(builtin_factory) {}

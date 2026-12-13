@@ -1,23 +1,11 @@
 use native_test_support::{CallbackFlag, CallbackState, Shared, pause_for_native_callback};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{MutexGuard, Weak, atomic::Ordering},
+    sync::{Weak, atomic::Ordering},
     task::{Context, Wake, Waker},
     thread::ThreadId,
     time::{Duration, Instant},
 };
-#[path = "production_sdk_wake_drop/codec_queue.rs"]
-mod codec_queue;
-
-fn serial_guard() -> MutexGuard<'static, ()> {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "serialize tests that compete for the process-wide SDK lease"
-    )]
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SERIAL.lock().unwrap_or_else(|error| error.into_inner())
-}
-
 struct Marker(Shared<CallbackFlag>);
 impl Drop for Marker {
     fn drop(&mut self) {
@@ -75,7 +63,6 @@ impl Wake for DropOwner {
 // an actual native signaling fence, not a caller-thread notification.
 #[test]
 fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
-    let _serial = serial_guard();
     let (trials, released, weak) = Trials::tracked();
     let mut session = Session::builder(Default::default())
         .pcm_audio()

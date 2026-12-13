@@ -71,7 +71,6 @@ rtc_static_library("pulsebeam") {
     "pulsebeam-webrtc-sys/native/video.cc",
     "pulsebeam-webrtc-sys/native/video_codec_callbacks.cc",
     "pulsebeam-webrtc-sys/native/video_codec_values.cc",
-    "pulsebeam-webrtc-sys/native/video_encoder_selector.cc",
     "pulsebeam-webrtc-sys/native/video_metadata.cc",
     _implementation,
   ]

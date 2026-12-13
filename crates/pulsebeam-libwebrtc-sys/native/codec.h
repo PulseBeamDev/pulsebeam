@@ -135,12 +135,7 @@ private:
   std::unique_ptr<State> state_;
 };
 class NativeVideoEncoderFactory;
-class NativeOwnedVideoEncoderSelector;
-std::unique_ptr<NativeOwnedVideoEncoderSelector> video_encoder_factory_selector(const NativeVideoEncoderFactory&, bool&) noexcept;
 class NativeVideoDecoderFactory;
-class NativePeerConnectionFactory;
-std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_actor_product(const NativePeerConnectionFactory&, const NativeVideoEncoderFactory&, const NativeEnvironment&, rust::Box<RustVideoFactoryEnvironment>, const NativeSdpVideoFormat&) noexcept;
-std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_actor_product(const NativePeerConnectionFactory&, const NativeVideoDecoderFactory&, const NativeEnvironment&, rust::Box<RustVideoFactoryEnvironment>, const NativeSdpVideoFormat&, std::int32_t&) noexcept;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
     rust::Box<RustVideoFactoryEnvironment>, const NativeSdpVideoFormat &) noexcept;

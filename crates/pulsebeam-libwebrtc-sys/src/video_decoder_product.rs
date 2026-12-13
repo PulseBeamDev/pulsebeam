@@ -29,7 +29,6 @@ pub struct OwnedVideoDecoder {
     // Drop native product before the selected factory registration.
     native: cxx::UniquePtr<ffi::NativeVideoDecoderProduct>,
     factory: VideoDecoderFactoryHandle,
-    _execution: Option<Rc<crate::peer::FactoryInner>>,
     _caller: PhantomData<Rc<()>>,
 }
 impl fmt::Debug for OwnedVideoDecoder {
@@ -66,45 +65,11 @@ impl VideoDecoderFactoryHandle {
         Ok(OwnedVideoDecoder {
             native,
             factory: self.clone(),
-            _execution: None,
             _caller: PhantomData,
         })
     }
 }
 impl OwnedVideoDecoder {
-    pub(crate) fn on_actor(
-        owner: &crate::PeerConnectionFactory,
-        format: &SdpVideoFormat,
-    ) -> Result<Self, VideoDecoderCreationError> {
-        let factory = owner
-            .codec_decoder_factory()
-            .ok_or(VideoDecoderCreationError::NativeNotCreated)?;
-        let environment = owner.codec_environment();
-        let execution = owner.codec_owner();
-        let mut status = 0;
-        let native = ffi::video_decoder_create_actor_product(
-            execution.native(),
-            factory.native(),
-            environment.native(),
-            Box::new(crate::video_factory_values::RustVideoFactoryEnvironment(
-                environment.clone(),
-            )),
-            format.native(),
-            &mut status,
-        );
-        if status == 1 {
-            return Err(VideoDecoderCreationError::UnsafeNativeFormatFormatting);
-        }
-        if native.is_null() {
-            return Err(VideoDecoderCreationError::NativeNotCreated);
-        }
-        Ok(Self {
-            native,
-            factory: factory.clone(),
-            _execution: Some(execution),
-            _caller: PhantomData,
-        })
-    }
     fn native(&self) -> &ffi::NativeVideoDecoderProduct {
         self.native.as_ref().unwrap()
     }

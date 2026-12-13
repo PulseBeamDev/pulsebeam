@@ -29,9 +29,6 @@ pub trait VideoEncoderFactoryProvider: Send + Sync + 'static {
     ) -> Result<CodecSupport, VideoFactoryQueryError> {
         self.query_support(format, mode, None)
     }
-    fn encoder_selector(&self) -> Option<crate::OwnedVideoEncoderSelector> {
-        None
-    }
     fn supported_formats(&self) -> Vec<SdpVideoFormat>;
     fn implementations(&self) -> Vec<SdpVideoFormat> {
         self.supported_formats()
@@ -75,9 +72,6 @@ impl<T: VideoEncoderFactoryProvider> crate::VideoEncoderFactory for OwnedEncoder
         mode: Option<&[u8]>,
     ) -> Result<CodecSupport, VideoFactoryQueryError> {
         self.0.query_support_legacy(format, mode)
-    }
-    fn encoder_selector(&self) -> Option<crate::OwnedVideoEncoderSelector> {
-        self.0.encoder_selector()
     }
     fn supported_format_values(&self) -> Vec<SdpVideoFormat> {
         self.0.supported_formats()
@@ -423,18 +417,6 @@ impl VideoEncoderFactoryHandle {
     }
     pub fn try_implementation_values(&self) -> Result<Vec<SdpVideoFormat>, VideoFactoryQueryError> {
         checked_formats(ffi::video_encoder_implementations_value(self.native()))
-    }
-    /// Actual selected SDK GetEncoderSelector, preserving native null.
-    pub fn encoder_selector(
-        &self,
-    ) -> Result<Option<crate::OwnedVideoEncoderSelector>, VideoFactoryQueryError> {
-        let mut valid = false;
-        let native = ffi::video_encoder_factory_selector(self.native(), &mut valid);
-        if valid {
-            Ok(crate::OwnedVideoEncoderSelector::from_native(native))
-        } else {
-            Err(VideoFactoryQueryError::ProviderPanicked)
-        }
     }
     pub fn query_support_legacy_value(
         &self,

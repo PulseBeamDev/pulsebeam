@@ -25,7 +25,6 @@ impl std::error::Error for VideoEncoderCreationError {}
 pub struct OwnedVideoEncoder {
     native: cxx::UniquePtr<ffi::NativeVideoEncoderProduct>,
     factory: VideoEncoderFactoryHandle,
-    _execution: Option<Rc<crate::peer::FactoryInner>>,
     _caller: PhantomData<Rc<()>>,
 }
 impl fmt::Debug for OwnedVideoEncoder {
@@ -56,40 +55,11 @@ impl VideoEncoderFactoryHandle {
         Ok(OwnedVideoEncoder {
             native,
             factory: self.clone(),
-            _execution: None,
             _caller: PhantomData,
         })
     }
 }
 impl OwnedVideoEncoder {
-    pub(crate) fn on_actor(
-        owner: &crate::PeerConnectionFactory,
-        format: &SdpVideoFormat,
-    ) -> Result<Self, VideoEncoderCreationError> {
-        let factory = owner
-            .codec_encoder_factory()
-            .ok_or(VideoEncoderCreationError::NativeNotCreated)?;
-        let environment = owner.codec_environment();
-        let execution = owner.codec_owner();
-        let native = ffi::video_encoder_create_actor_product(
-            execution.native(),
-            factory.native(),
-            environment.native(),
-            Box::new(crate::video_factory_values::RustVideoFactoryEnvironment(
-                environment.clone(),
-            )),
-            format.native(),
-        );
-        if native.is_null() {
-            return Err(VideoEncoderCreationError::NativeNotCreated);
-        }
-        Ok(Self {
-            native,
-            factory: factory.clone(),
-            _execution: Some(execution),
-            _caller: PhantomData,
-        })
-    }
     pub(crate) fn native(&self) -> &ffi::NativeVideoEncoderProduct {
         self.native.as_ref().expect("owning native encoder")
     }

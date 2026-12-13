@@ -576,9 +576,6 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 pub trait VideoEncoderFactory: Send + Sync + 'static {
-    fn encoder_selector(&self) -> Option<crate::OwnedVideoEncoderSelector> {
-        None
-    }
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         Vec::new()
     }
@@ -1989,39 +1986,6 @@ fn status(result: Result<(), CodecError>) -> i32 {
     }
 }
 
-pub(crate) fn encoder_factory_selector(
-    factory: &RustVideoEncoderFactory,
-    valid: &mut bool,
-) -> cxx::UniquePtr<ffi::NativeOwnedVideoEncoderSelector> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    *valid = false;
-    if factory.terminal.load(Ordering::Acquire) {
-        return cxx::UniquePtr::null();
-    }
-    match catch_unwind(AssertUnwindSafe(|| {
-        factory
-            .provider
-            .as_ref()
-            .expect("live video factory")
-            .encoder_selector()
-    })) {
-        Ok(value) => {
-            *valid = true;
-            value.map_or_else(
-                cxx::UniquePtr::null,
-                crate::OwnedVideoEncoderSelector::into_native,
-            )
-        }
-        Err(payload) => {
-            factory.terminal.store(true, Ordering::Release);
-            factory
-                .failure
-                .report(crate::VideoFactoryQueryError::ProviderPanicked);
-            discard_panic_payload(payload);
-            cxx::UniquePtr::null()
-        }
-    }
-}
 pub(crate) fn encoder_factory_formats(
     factory: &RustVideoEncoderFactory,
 ) -> cxx::UniquePtr<ffi::NativeSdpVideoFormatList> {

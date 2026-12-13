@@ -1072,17 +1072,8 @@ impl PeerConnectionFactory {
     pub(crate) fn requires_deferred_teardown(&self) -> bool {
         ffi::factory_requires_deferred_teardown(self.native())
     }
-    pub(crate) fn codec_owner(&self) -> Rc<FactoryInner> {
-        self.0.clone()
-    }
     pub(crate) fn codec_environment(&self) -> &Environment {
         &self.0._environment
-    }
-    pub(crate) fn codec_encoder_factory(&self) -> Option<&VideoEncoderFactoryHandle> {
-        self.0._video_encoder.as_ref()
-    }
-    pub(crate) fn codec_decoder_factory(&self) -> Option<&VideoDecoderFactoryHandle> {
-        self.0._video_decoder.as_ref()
     }
     pub(crate) fn check_control_call(&self) -> Result<(), PeerError> {
         self.0.check_control_call()

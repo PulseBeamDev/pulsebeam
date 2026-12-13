@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include "pulsebeam-webrtc-sys/native/video_encoder_selector.h"
 #include "api/frame_transformer_interface.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"
 #include "pulsebeam-webrtc-sys/native/media_values.h"
@@ -67,12 +66,6 @@
 #include "rtc_base/thread.h"
 
 namespace pulsebeam::webrtc_sys {
-void rtp_sender_set_encoder_selector(const NativeRtpSender& sender, const NativeVideoEncoderSelector* selector) noexcept {
-  sender.sender()->SetEncoderSelector(selector ? selector->value() : nullptr);
-}
-void rtp_sender_set_owned_encoder_selector(const NativeRtpSender& sender, std::unique_ptr<NativeOwnedVideoEncoderSelector> selector) noexcept {
-  sender.sender()->SetEncoderSelector(selector ? selector->Take() : nullptr);
-}
 
 namespace {
 

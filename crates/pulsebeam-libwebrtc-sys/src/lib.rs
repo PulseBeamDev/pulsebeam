@@ -95,18 +95,7 @@ pub use audio_decoder::{
 };
 mod configuration;
 mod data_channel;
-mod video_encoder_selector;
 pub use codec::VideoEncoderLossNotification;
-pub use video_encoder_selector::{
-    OwnedVideoEncoderSelector, VideoEncoderSelector, VideoEncoderSelectorFailure,
-    VideoEncoderSelectorFailureObserver, VideoEncoderSelectorInputError,
-    VideoEncoderSelectorProvider,
-};
-pub(crate) use video_encoder_selector::{
-    RustVideoEncoderSelector, RustVideoEncoderSelectorObserver, video_selector_provider_bitrate,
-    video_selector_provider_broken, video_selector_provider_current,
-    video_selector_provider_observer, video_selector_provider_resolution,
-};
 mod video_encoder_product;
 pub use video_encoder_product::{OwnedVideoEncoder, VideoEncoderCreationError};
 mod video_codec_callbacks;
@@ -241,10 +230,10 @@ pub(crate) use codec::{
     decoder_register_callback_value, decoder_release, encoder_encode, encoder_encode_value,
     encoder_factory_create, encoder_factory_formats, encoder_factory_implementations,
     encoder_factory_query, encoder_factory_report_codec_info_failure,
-    encoder_factory_report_feedback_failure, encoder_factory_selector, encoder_get_info_value,
-    encoder_init, encoder_init_value, encoder_is_valid, encoder_loss_notification,
-    encoder_packet_loss, encoder_register_callback, encoder_register_callback_value,
-    encoder_release, encoder_rtt, encoder_set_rates, encoder_set_rates_value,
+    encoder_factory_report_feedback_failure, encoder_get_info_value, encoder_init,
+    encoder_init_value, encoder_is_valid, encoder_loss_notification, encoder_packet_loss,
+    encoder_register_callback, encoder_register_callback_value, encoder_release, encoder_rtt,
+    encoder_set_rates, encoder_set_rates_value,
 };
 pub use encoded_video_observer::{EncodedVideoFrameObservation, EncodedVideoFrameObserver};
 use encoded_video_observer::{
@@ -323,14 +312,11 @@ pub use peer::{
 };
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
-    SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig,
-    SessionDecodedImageCallbackId, SessionEncodedImageCallbackId, SessionEncodedImageId,
-    SessionEncodedVideoBufferId, SessionEvent, SessionFrameTransformerId, SessionPeerId,
-    SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId, SessionRuntime,
-    SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTrackId, SessionTransceiverId,
-    SessionVideoBufferPreparationId, SessionVideoDecoderId, SessionVideoEncoderId,
-    SessionVideoEncoderSelectorId, SessionVideoObserverId, SessionVideoSinkId,
-    SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, SessionWritableEncodedBufferId,
+    SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig, SessionEvent,
+    SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
+    SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSourceId,
+    SessionTrackId, SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoObserverId,
+    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
     SessionWritableI420BufferId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]

@@ -383,10 +383,6 @@ std::unique_ptr<NativeRtpSender> rtp_sender_copy(const NativeRtpSender& sender) 
 bool rtp_sender_same_resource(const NativeRtpSender& first, const NativeRtpSender& second) noexcept;
 bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpReceiver& second) noexcept;
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept;
-class NativeVideoEncoderSelector;
-class NativeOwnedVideoEncoderSelector;
-void rtp_sender_set_encoder_selector(const NativeRtpSender&, const NativeVideoEncoderSelector*) noexcept;
-void rtp_sender_set_owned_encoder_selector(const NativeRtpSender&, std::unique_ptr<NativeOwnedVideoEncoderSelector>) noexcept;
 bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept;
 std::uint32_t rtp_sender_ssrc(const NativeRtpSender& sender) noexcept;
 std::int32_t rtp_sender_media_type(const NativeRtpSender& sender) noexcept;
