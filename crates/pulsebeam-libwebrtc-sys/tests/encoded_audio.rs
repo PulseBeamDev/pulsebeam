@@ -1,9 +1,8 @@
-use std::{net::Ipv4Addr, sync::atomic::Ordering, thread, time::Duration};
+use std::{net::Ipv4Addr, thread, time::Duration};
 
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
 
-use native_test_support::{CallbackCount, CallbackPhase, Shared};
 use pulsebeam_webrtc_sys::{
     AudioDecoderFactory, AudioEncoderFactory, AudioPcmFrame, ConnectionState, Environment,
     ManualClock, OperationId, OpusAudioLevel, OpusInputError, OpusInputFrame, PeerConfiguration,
@@ -29,38 +28,6 @@ fn finish(peer: &PeerConnection, id: OperationId) -> Option<SessionDescription> 
 fn encoded_opus_receiver_gets_packets_without_decoded_sink() {
     for include_level in [false, true] {
         received_audio_extension_profile(include_level);
-    }
-}
-
-#[derive(Default)]
-struct ReceiverPayload {
-    mode: CallbackPhase,
-    empty: CallbackCount,
-    malformed: CallbackCount,
-}
-
-impl pulsebeam_webrtc_sys::FrameTransformerProvider for ReceiverPayload {
-    fn transform(
-        &self,
-        mut frame: pulsebeam_webrtc_sys::TransformableMediaFrame,
-        completion: pulsebeam_webrtc_sys::FrameTransformCompletion,
-    ) {
-        let mode = self.mode.get(Ordering::Acquire);
-        match mode {
-            0 => frame.set_data(&[]),
-            1 => frame.set_data(&[0xff]),
-            _ => {}
-        }
-        completion.complete(frame).unwrap();
-        match mode {
-            0 => {
-                self.empty.increment(Ordering::Release);
-            }
-            1 => {
-                self.malformed.increment(Ordering::Release);
-            }
-            _ => {}
-        }
     }
 }
 
@@ -129,12 +96,6 @@ fn received_audio_extension_profile(include_level: bool) {
 
     let receivers = bob.audio_receivers().unwrap();
     let mut sink = receivers[0].attach_encoded_audio_sink().unwrap();
-    let payload = Shared::<ReceiverPayload>::default();
-    let transformer =
-        pulsebeam_webrtc_sys::FrameTransformer::from_shared(payload.clone().into_arc(), 1);
-    receivers[0]
-        .set_frame_transformer(Some(&transformer))
-        .unwrap();
     assert_eq!(
         receivers[0].attach_audio_sink().err().unwrap().kind,
         PeerErrorKind::InvalidState
@@ -145,8 +106,6 @@ fn received_audio_extension_profile(include_level: bool) {
     );
     let frame = AudioPcmFrame::i16_interleaved(48_000, 1, 1_000_000, vec![1000; 480]).unwrap();
     let mut received = None;
-    let mut checked_empty = false;
-    let mut checked_malformed = false;
     for tick in 0..100_000 {
         if tick % 10 == 0 {
             source.push_frame(&frame).unwrap();
@@ -156,36 +115,13 @@ fn received_audio_extension_profile(include_level: bool) {
         }
         while alice.try_next_event().is_some() {}
         while bob.try_next_event().is_some() {}
-        if !checked_empty && payload.empty.get(Ordering::Acquire) > 0 {
-            assert!(sink.try_next_frame().is_none());
-            assert_eq!(sink.dropped_frames(), 0);
-            checked_empty = true;
-            payload.mode.set(1, Ordering::Release);
-        }
-        if !checked_malformed && payload.malformed.get(Ordering::Acquire) > 0 {
-            assert!(sink.try_next_frame().is_none());
-            assert!(sink.dropped_frames() > 0);
-            checked_malformed = true;
-            payload.mode.set(2, Ordering::Release);
-        }
-        if checked_malformed && received.is_none() {
-            received = sink.try_next_frame();
-        }
+        received = sink.try_next_frame();
         if received.is_some() {
             break;
         }
         clock.advance(Duration::from_millis(1)).unwrap();
         thread::yield_now();
     }
-    assert!(
-        checked_empty,
-        "empty actual receiver callback was not exercised"
-    );
-    assert!(
-        checked_malformed,
-        "malformed actual receiver callback was not exercised"
-    );
-    receivers[0].set_frame_transformer(None).unwrap();
     let received = received
         .unwrap_or_else(|| panic!("missing Opus packets, dropped={}", sink.dropped_frames()));
     assert!(!received.data.is_empty());
@@ -210,7 +146,6 @@ fn received_audio_extension_profile(include_level: bool) {
     assert!(sink.try_next_frame().is_none());
     let mut decoded = receivers[0].attach_audio_sink().unwrap();
     // The closed encoded handle must not release the new sink's reservation.
-    drop(sink);
     assert_eq!(
         receivers[0].attach_encoded_audio_sink().err().unwrap().kind,
         PeerErrorKind::InvalidState
@@ -265,6 +200,7 @@ fn received_audio_extension_profile(include_level: bool) {
         while alice.try_next_event().is_some() {}
         while bob.try_next_event().is_some() {}
         if replacement_encoded.try_next_frame().is_some() {
+            assert!(sink.try_next_frame().is_none());
             got_encoded = true;
             break;
         }

@@ -1,5 +1,4 @@
 #include "pulsebeam-webrtc-sys/native/audio.h"
-#include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/audio_sink_queue.h"
 
 #include <algorithm>
@@ -231,8 +230,6 @@ class PushAudioSource : public webrtc::Notifier<webrtc::AudioSourceInterface> {
   std::atomic<bool> closed_{false};
 };
 
-// Receive callbacks arrive on a WebRTC audio thread. The queue retains at
-// most eight 10 ms blocks; consumers observe loss through DroppedFrames().
 // Opus TOC (RFC 6716 section 3) determines packet duration at 48 kHz.
 std::uint32_t OpusSamples(std::span<const std::uint8_t> data) {
   if (data.empty()) return 0;
@@ -249,10 +246,56 @@ std::uint32_t OpusSamples(std::span<const std::uint8_t> data) {
   return samples <= 5760 ? samples : 0;
 }
 
-// Swallow frames before NetEq so observing Opus never invokes its decoder.
-// After close, forward through the native delegate to resume decoding. Audio
-// delegate replacement unregisters the old callback in this pinned revision.
-class EncodedAudioCollector : public webrtc::FrameTransformerInterface {
+class AudioFrameTap : public webrtc::FrameTransformerInterface {
+ public:
+  void RegisterTransformedFrameCallback(
+      webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback) override {
+    auto replacement = std::make_shared<StockFrameCallbackSlot>(std::move(callback));
+    std::shared_ptr<StockFrameCallbackSlot> retired;
+    {
+      std::lock_guard lock(mutex_);
+      retired = std::exchange(callback_, std::move(replacement));
+    }
+    if (retired) retired->Retire();
+  }
+  void UnregisterTransformedFrameCallback() override {
+    std::shared_ptr<StockFrameCallbackSlot> retired;
+    {
+      std::lock_guard lock(mutex_);
+      retired = std::move(callback_);
+    }
+    if (retired) retired->Retire();
+  }
+ protected:
+  mutable std::mutex mutex_;
+  std::shared_ptr<StockFrameCallbackSlot> callback_;
+};
+
+class PcmEncoderObserver : public AudioFrameTap {
+ public:
+  explicit PcmEncoderObserver(rust::Box<RustAudioPacketObserver> observer)
+      : observer_(std::move(observer)) {}
+
+  void Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) override {
+    std::shared_ptr<StockFrameCallbackSlot> callback;
+    {
+      std::lock_guard lock(mutex_);
+      callback = callback_;
+    }
+    if (!callback) return;
+    const auto data = frame->GetData();
+    audio_packet_observed(*observer_, frame->GetSsrc(), frame->GetTimestamp(),
+                          frame->GetPayloadType(), {data.data(), data.size()});
+    callback->OnTransformedFrame(std::move(frame));
+  }
+
+ private:
+  rust::Box<RustAudioPacketObserver> observer_;
+};
+
+// ChannelReceive requires one transformer identity across reconfiguration.
+// Intercept before NetEq only while an encoded sink owns the receiver.
+class EncodedAudioCollector : public AudioFrameTap {
  public:
   explicit EncodedAudioCollector(std::shared_ptr<ReadinessSignal> readiness)
       : readiness_(std::move(readiness)) {}
@@ -314,23 +357,10 @@ class EncodedAudioCollector : public webrtc::FrameTransformerInterface {
     bytes_ += saved.data.size();
     frames_.push_back(std::move(saved));
   }
-  void RegisterTransformedFrameCallback(
-      webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback) override {
-    auto replacement = std::make_shared<StockFrameCallbackSlot>(std::move(callback));
-    std::shared_ptr<StockFrameCallbackSlot> retired;
-    {
-      std::lock_guard lock(mutex_);
-      retired = std::exchange(callback_, std::move(replacement));
-    }
-    if (retired) retired->Retire();
-  }
-  void UnregisterTransformedFrameCallback() override {
-    std::shared_ptr<StockFrameCallbackSlot> retired;
-    {
-      std::lock_guard lock(mutex_);
-      retired = std::move(callback_);
-    }
-    if (retired) retired->Retire();
+  void Activate() {
+    std::lock_guard lock(mutex_);
+    dropped_ = 0;
+    active_ = true;
   }
   FfiEncodedAudioFrame Take() {
     std::lock_guard lock(mutex_);
@@ -385,8 +415,6 @@ class EncodedAudioCollector : public webrtc::FrameTransformerInterface {
     std::optional<std::int64_t> receive_us;
   };
   const std::shared_ptr<ReadinessSignal> readiness_;
-  mutable std::mutex mutex_;
-  std::shared_ptr<StockFrameCallbackSlot> callback_;
   std::deque<Frame> frames_;
   std::size_t bytes_ = 0;
   std::uint64_t dropped_ = 0;
@@ -422,10 +450,29 @@ void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
 webrtc::AudioOptions media_audio_options_read(const FfiAudioSourceOptions& v) noexcept { return ReadAudioOptions(v); }
 FfiAudioSourceOptions media_audio_options_write(const webrtc::AudioOptions& v) noexcept { return WriteAudioOptions(v); }
 
+bool observe_pcm_encoder(const NativePeerConnection& peer,
+                         const NativeRtpSender& sender,
+                         rust::Box<RustAudioPacketObserver> observer) noexcept {
+  auto endpoint = sender.sender();
+  if (!endpoint || peer.opus_transformer() ||
+      endpoint->media_type() != webrtc::MediaType::AUDIO) return false;
+  peer.signaling_thread()->BlockingCall([&] {
+    endpoint->SetFrameTransformer(
+        webrtc::make_ref_counted<PcmEncoderObserver>(std::move(observer)));
+  });
+  return true;
+}
+
+struct AudioReceiverBinding {
+  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
+  webrtc::scoped_refptr<EncodedAudioCollector> collector;
+};
+
 struct NativeEncodedAudioSink::State {
   const NativePeerConnection* peer = nullptr;
   std::string receiver_id;
   webrtc::scoped_refptr<EncodedAudioCollector> collector;
+  std::uint64_t final_drops = 0;
   std::atomic<bool> closed{false};
 };
 
@@ -983,24 +1030,33 @@ std::unique_ptr<NativeEncodedAudioSink> rtp_receiver_attach_encoded_audio_sink(
   auto state = std::make_unique<NativeEncodedAudioSink::State>();
   state->peer = &peer;
   state->receiver_id = remote->id();
-  state->collector = webrtc::make_ref_counted<EncodedAudioCollector>(peer.readiness());
-  peer.worker_thread()->BlockingCall([&] {
-    peer.frame_transformer_hosts().Receiver(peer, remote)->SetCollector(state->collector);
-  });
+  auto& binding = peer.audio_binding(state->receiver_id);
+  if (!binding || binding->receiver != remote) {
+    binding = std::make_shared<AudioReceiverBinding>();
+    binding->receiver = remote;
+    binding->collector = webrtc::make_ref_counted<EncodedAudioCollector>(peer.readiness());
+    peer.worker_thread()->BlockingCall([&] {
+      remote->SetFrameTransformer(binding->collector);
+    });
+  } else {
+    binding->collector->Activate();
+  }
+  state->collector = binding->collector;
   return std::make_unique<NativeEncodedAudioSink>(std::move(state));
 }
 FfiEncodedAudioFrame encoded_audio_sink_take_frame(
     const NativeEncodedAudioSink& sink) noexcept {
-  return sink.state()->collector->Take();
+  return sink.state()->closed ? FfiEncodedAudioFrame{} : sink.state()->collector->Take();
 }
 std::uint64_t encoded_audio_sink_dropped_frames(
     const NativeEncodedAudioSink& sink) noexcept {
-  return sink.state()->collector->DroppedFrames();
+  return sink.state()->closed ? sink.state()->final_drops : sink.state()->collector->DroppedFrames();
 }
 bool close_encoded_audio_sink(const NativeEncodedAudioSink& sink) noexcept {
   auto& state = *sink.state();
   if (state.closed.exchange(true)) return true;
   state.collector->Deactivate();
+  state.final_drops = state.collector->DroppedFrames();
   state.peer->release_audio_receiver(state.receiver_id);
   return true;
 }
@@ -1038,9 +1094,10 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_audio_transceiver(
   auto transceiver = result.MoveValue();
   if (track.state()->opus_frames) {
     if (auto transformer = peer.opus_transformer()) {
-      // A stable host composes factory metadata with caller transformation.
-      // ChannelSend must never initialize a second native delegate.
-      peer.frame_transformer_hosts().Sender(peer, transceiver->sender());
+      auto sender = transceiver->sender();
+      peer.signaling_thread()->BlockingCall([&] {
+        sender->SetFrameTransformer(std::move(transformer));
+      });
     }
   }
   return wrap_rtp_transceiver(std::move(transceiver));

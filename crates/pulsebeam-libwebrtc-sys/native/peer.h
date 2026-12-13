@@ -79,7 +79,7 @@ private:
 
 bool factory_requires_deferred_teardown(const NativePeerConnectionFactory&) noexcept;
 
-class NativeFrameTransformerHosts;
+struct AudioReceiverBinding;
 class NativePeerConnection final {
 public:
   struct State;
@@ -96,7 +96,7 @@ public:
   webrtc::Thread *worker_thread() const noexcept;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface>
   opus_transformer() const noexcept;
-  NativeFrameTransformerHosts& frame_transformer_hosts() const noexcept;
+  std::shared_ptr<AudioReceiverBinding>& audio_binding(const std::string& id) const;
   std::shared_ptr<ReadinessSignal> readiness() const noexcept;
   std::shared_ptr<EncodedFrameSelection> observe_encoded_frames(
       std::function<void(const webrtc::EncodedImage&, std::uint32_t)>) const;

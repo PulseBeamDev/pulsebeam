@@ -90,7 +90,6 @@ resource_id!(
     SessionTransceiverId,
     SessionSenderId,
     SessionReceiverId,
-    SessionFrameTransformerId,
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
@@ -376,7 +375,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     video_tracks: HashMap<SessionTrackId, crate::VideoTrack>,
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
-    frame_transformers: HashMap<SessionFrameTransformerId, crate::FrameTransformer>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
     media_sinks: HashMap<SessionReceiverId, MediaSink>,
     transceivers: HashMap<SessionTransceiverId, Resource<Transceiver>>,
@@ -588,6 +586,52 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     }
 }
 
+type AudioPacketObserver = dyn Fn(u32, u32, u8, &[u8]) + Send + Sync;
+
+pub(crate) struct RustAudioPacketObserver(Option<Box<AudioPacketObserver>>);
+
+impl Drop for RustAudioPacketObserver {
+    fn drop(&mut self) {
+        let _ = crate::provider_panic::catch_provider(|| drop(self.0.take()));
+    }
+}
+
+pub(crate) fn audio_packet_observed(
+    observer: &RustAudioPacketObserver,
+    ssrc: u32,
+    timestamp: u32,
+    payload_type: u8,
+    data: &[u8],
+) {
+    if let Some(observe) = &observer.0 {
+        let _ =
+            crate::provider_panic::catch_provider(|| observe(ssrc, timestamp, payload_type, data));
+    }
+}
+
+impl Session<ManagedRuntime> {
+    /// Observe stock encoder output synchronously before packetization.
+    /// The original packet always continues to the native sender.
+    pub fn observe_pcm_encoder(
+        &mut self,
+        sender: SessionSenderId,
+        observe: impl Fn(u32, u32, u8, &[u8]) + Send + Sync + 'static,
+    ) -> Result<(), PeerError> {
+        self.check_open()?;
+        let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
+        if sender.peer.closed.get()
+            || !crate::ffi::observe_pcm_encoder(
+                sender.peer.native(),
+                sender.native(),
+                Box::new(RustAudioPacketObserver(Some(Box::new(observe)))),
+            )
+        {
+            return Err(error(PeerErrorKind::InvalidState, "not a live PCM sender"));
+        }
+        Ok(())
+    }
+}
+
 impl Session<ThreadedRuntime> {
     pub fn builder(config: SessionConfig) -> SessionBuilder {
         Self::with_runtime(ThreadedRuntime, config)
@@ -731,7 +775,6 @@ impl<R: SessionRuntime> Session<R> {
         // construction and final teardown never start that background role.
         let retirement = runtime::reserve(&runtime)?;
         Ok(Self {
-            frame_transformers: HashMap::new(),
             channels: HashMap::new(),
             media_sinks: HashMap::new(),
             transceivers: HashMap::new(),
@@ -2991,107 +3034,6 @@ impl<R: SessionRuntime> Session<R> {
             return Err(error(PeerErrorKind::Closed, "source is detached"));
         }
         Ok(enabled)
-    }
-
-    pub fn create_frame_transformer(
-        &mut self,
-        provider: Arc<dyn crate::FrameTransformerProvider>,
-        maximum_in_flight: usize,
-    ) -> Result<SessionFrameTransformerId, PeerError> {
-        self.check_open()?;
-        let id = SessionFrameTransformerId(next_id()?);
-        self.frame_transformers.insert(
-            id,
-            crate::FrameTransformer::from_shared(provider, maximum_in_flight),
-        );
-        Ok(id)
-    }
-    pub fn alias_frame_transformer(
-        &mut self,
-        transformer: SessionFrameTransformerId,
-    ) -> Result<SessionFrameTransformerId, PeerError> {
-        let value = self
-            .frame_transformers
-            .get(&transformer)
-            .ok_or_else(missing)?
-            .clone();
-        let id = SessionFrameTransformerId(next_id()?);
-        self.frame_transformers.insert(id, value);
-        Ok(id)
-    }
-    pub fn set_sender_frame_transformer(
-        &mut self,
-        sender: SessionSenderId,
-        transformer: Option<SessionFrameTransformerId>,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let value = transformer
-            .map(|id| self.frame_transformers.get(&id).ok_or_else(missing))
-            .transpose()?;
-        self.senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .set_frame_transformer(value)
-    }
-    pub fn set_receiver_frame_transformer(
-        &mut self,
-        receiver: SessionReceiverId,
-        transformer: Option<SessionFrameTransformerId>,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let value = transformer
-            .map(|id| self.frame_transformers.get(&id).ok_or_else(missing))
-            .transpose()?;
-        self.receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .set_frame_transformer(value)
-    }
-    pub fn frame_transformer_statistics(
-        &mut self,
-        transformer: SessionFrameTransformerId,
-    ) -> Result<crate::FrameTransformerStatistics, PeerError> {
-        Ok(self
-            .frame_transformers
-            .get(&transformer)
-            .ok_or_else(missing)?
-            .statistics())
-    }
-    /// Counter-only evidence can outlive IDs, native hosts and callback userdata.
-    pub fn frame_transformer_failure_observer(
-        &mut self,
-        transformer: SessionFrameTransformerId,
-    ) -> Result<crate::FrameTransformerFailureObserver, PeerError> {
-        Ok(self
-            .frame_transformers
-            .get(&transformer)
-            .ok_or_else(missing)?
-            .failure_observer())
-    }
-    pub fn close_frame_transformer(
-        &mut self,
-        transformer: SessionFrameTransformerId,
-    ) -> Result<(), PeerError> {
-        self.frame_transformers
-            .get(&transformer)
-            .ok_or_else(missing)?
-            .close();
-        Ok(())
-    }
-    pub fn frame_transformer_closed(
-        &mut self,
-        transformer: SessionFrameTransformerId,
-    ) -> Result<bool, PeerError> {
-        Ok(self
-            .frame_transformers
-            .get(&transformer)
-            .ok_or_else(missing)?
-            .is_closed())
-    }
-    pub fn release_frame_transformer(&mut self, transformer: SessionFrameTransformerId) {
-        self.frame_transformers.remove(&transformer);
     }
 
     /// Actual native GenerateKeyFrame, including audio unsupported results and

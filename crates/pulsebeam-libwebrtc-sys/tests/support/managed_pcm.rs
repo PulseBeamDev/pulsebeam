@@ -15,34 +15,8 @@ struct EncodedFrameObservation {
     data: Vec<u8>,
 }
 
-#[derive(Clone, Default)]
-struct EncodedAudit {
-    frames: Shared<CallbackState<Vec<EncodedFrameObservation>>>,
-}
-
-impl FrameTransformerProvider for EncodedAudit {
-    fn transform(&self, frame: TransformableMediaFrame, completion: FrameTransformCompletion) {
-        assert!(matches!(&frame, TransformableMediaFrame::Audio(_)));
-        assert_eq!(frame.direction(), TransformableFrameDirection::Sender);
-        self.frames.update(|frames| {
-            frames.push(EncodedFrameObservation {
-                ssrc: frame.ssrc(),
-                rtp_timestamp: frame.rtp_timestamp(),
-                payload_type: frame.payload_type(),
-                data: frame.data().to_vec(),
-            });
-        });
-        // Observe the actual plaintext encoder output, then return the same
-        // owning SDK frame without changing its data, metadata or callback.
-        assert_eq!(
-            completion.complete(frame).unwrap(),
-            FrameTransformCompletionOutcome::DeliveredToNative
-        );
-    }
-}
-
-struct Call<R: SessionRuntime> {
-    sessions: [Session<R>; 2],
+struct Call {
+    sessions: [Session<ManagedRuntime>; 2],
     peers: [SessionPeerId; 2],
     operations: HashMap<(usize, OperationId), Option<SessionDescription>>,
     stats: HashMap<(usize, OperationId), PeerStatsSnapshot>,
@@ -50,14 +24,13 @@ struct Call<R: SessionRuntime> {
     connected: [bool; 2],
     receivers: [Option<SessionReceiverId>; 2],
     answer_transceiver: Option<SessionTransceiverId>,
-    encoded: [EncodedAudit; 2],
-    transformers: [Option<SessionFrameTransformerId>; 2],
+    encoded: [Shared<CallbackState<Vec<EncodedFrameObservation>>>; 2],
     events: Vec<String>,
 }
 
-impl<R: SessionRuntime> Call<R> {
+impl Call {
     fn new(
-        runtimes: [R; 2],
+        runtimes: [ManagedRuntime; 2],
         processing: Option<&AudioProcessingConfig>,
         reports: Option<&Shared<periodic::Audit>>,
     ) -> Self {
@@ -89,20 +62,24 @@ impl<R: SessionRuntime> Call<R> {
             receivers: [None; 2],
             answer_transceiver: None,
             encoded: Default::default(),
-            transformers: [None; 2],
             events: Vec::new(),
         }
     }
 
     fn observe_sender(&mut self, index: usize, sender: SessionSenderId) {
-        let audit = Shared::new(self.encoded[index].clone()).into_arc();
-        let transformer = self.sessions[index]
-            .create_frame_transformer(audit, usize::MAX)
-            .unwrap();
+        let frames = self.encoded[index].clone();
         self.sessions[index]
-            .set_sender_frame_transformer(sender, Some(transformer))
+            .observe_pcm_encoder(sender, move |ssrc, rtp_timestamp, payload_type, data| {
+                frames.update(|frames| {
+                    frames.push(EncodedFrameObservation {
+                        ssrc,
+                        rtp_timestamp,
+                        payload_type,
+                        data: data.to_vec(),
+                    })
+                });
+            })
             .unwrap();
-        assert!(self.transformers[index].replace(transformer).is_none());
     }
 
     fn drain(&mut self) {
@@ -383,11 +360,11 @@ struct PcmCase<'a> {
     capture_blocks: usize,
 }
 
-fn application<R: SessionRuntime>(
-    runtimes: [R; 2],
+fn application(
+    runtimes: [ManagedRuntime; 2],
     case: PcmCase<'_>,
     reports: Option<&Shared<periodic::Audit>>,
-    finish: impl FnOnce(Call<R>) -> Vec<String>,
+    finish: impl FnOnce(Call) -> Vec<String>,
     mut progress: impl FnMut(Duration),
     mut now: impl FnMut() -> Duration,
 ) -> Observation {
@@ -519,28 +496,9 @@ fn application<R: SessionRuntime>(
     });
     let before_close = now();
     let encoded = call.encoded.clone();
-    for (index, audit) in encoded.iter().enumerate() {
-        let stats = call.sessions[index]
-            .frame_transformer_statistics(call.transformers[index].unwrap())
-            .unwrap();
-        assert_eq!(stats.in_flight, 0);
-        assert_eq!(stats.delivered, stats.completed);
-        assert_eq!(stats.delivered as usize, audit.frames.read(Vec::len));
-        assert_eq!(
-            [
-                stats.abandoned,
-                stats.late_completions,
-                stats.capacity_drops,
-                stats.wrong_frame,
-                stats.callback_panics
-            ],
-            [0; 5],
-            "plaintext observation must not drop, bypass or corrupt encoded frames"
-        );
-    }
     let events = finish(call);
     assert_eq!(now(), before_close, "teardown advanced virtual time");
-    let encoded = encoded.map(|audit| audit.frames.read(Clone::clone));
+    let encoded = encoded.map(|audit| audit.read(Clone::clone));
     for frames in &encoded {
         assert!(frames.len() >= 3);
         assert!(
@@ -728,10 +686,22 @@ fn run_codec_case(
         }
         observation.queue_teardown = queue_teardown;
         let wire = packets.into_inner();
+        let emitted = observation.encoded.each_ref().map(|frames| {
+            frames
+                .iter()
+                .map(|frame| (frame.ssrc, frame.rtp_timestamp))
+                .collect::<std::collections::HashSet<_>>()
+        });
         for packet in &wire {
             let header = audio_rtp_header(&packet.payload, observation.payload_type);
             let rtp_packet_size = header.as_ref().map(|_| packet.payload.len());
-            if header.is_some() {
+            if let Some(bytes) = &header {
+                let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+                assert!(
+                    emitted[packet.sender].contains(&(ssrc, timestamp)),
+                    "wire packet bypassed the encoder observation"
+                );
                 observation.rtp_packets[packet.sender] += 1;
             }
             observation.packets.push(PacketObservation {

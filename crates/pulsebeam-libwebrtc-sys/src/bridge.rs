@@ -9,104 +9,6 @@ fn copy_native_bytes(data: &[u8]) -> Vec<u8> {
 #[cxx::bridge(namespace = "pulsebeam::webrtc_sys")]
 pub(super) mod ffi {
     #[derive(Default)]
-    struct FfiVideoHeaderVp8 {
-        non_reference: bool,
-        picture_id: i16,
-        tl0_pic_idx: i16,
-        temporal_idx: u8,
-        layer_sync: bool,
-        key_idx: i32,
-        partition_id: i32,
-        beginning_of_partition: bool,
-    }
-    struct FfiVp9GofInfo {
-        num_frames_in_gof: usize,
-        temporal_idx: Vec<u8>,
-        temporal_up_switch: Vec<bool>,
-        num_ref_pics: Vec<u8>,
-        pid_diff: Vec<u8>,
-        pid_start: u16,
-    }
-    struct FfiVideoHeaderVp9 {
-        inter_pic_predicted: bool,
-        flexible_mode: bool,
-        beginning_of_frame: bool,
-        end_of_frame: bool,
-        ss_data_available: bool,
-        non_ref_for_inter_layer_pred: bool,
-        picture_id: i16,
-        max_picture_id: i16,
-        tl0_pic_idx: i16,
-        temporal_idx: u8,
-        spatial_idx: u8,
-        temporal_up_switch: bool,
-        inter_layer_predicted: bool,
-        gof_idx: u8,
-        num_ref_pics: u8,
-        pid_diff: Vec<u8>,
-        ref_picture_id: Vec<i16>,
-        num_spatial_layers: usize,
-        first_active_layer: usize,
-        spatial_layer_resolution_present: bool,
-        width: Vec<u16>,
-        height: Vec<u16>,
-        gof: FfiVp9GofInfo,
-        end_of_picture: bool,
-    }
-    struct FfiH264NaluInfo {
-        type_code: u8,
-        sps_id: i32,
-        pps_id: i32,
-    }
-    struct FfiVideoHeaderH264 {
-        nalu_type: u8,
-        packetization_type: i32,
-        nalus: Vec<FfiH264NaluInfo>,
-        packetization_mode: i32,
-    }
-    struct FfiVideoHeaderCodecSpecifics {
-        tag: i32,
-        vp8: FfiVideoHeaderVp8,
-        vp9: FfiVideoHeaderVp9,
-        h264: FfiVideoHeaderH264,
-    }
-
-    struct FfiRtpVideoGenericDescriptorInfo {
-        frame_id: i64,
-        spatial_index: i32,
-        temporal_index: i32,
-        decode_target_indications: Vec<i32>,
-        dependencies: Vec<i64>,
-        chain_diffs: Vec<i32>,
-        active_decode_targets: u32,
-    }
-    struct FfiRtpVideoHeaderValues {
-        has_generic: bool,
-        generic: FfiRtpVideoGenericDescriptorInfo,
-        frame_type: i32,
-        width: u16,
-        height: u16,
-        rotation: i32,
-        content_type: u8,
-        is_first_packet_in_frame: bool,
-        is_last_packet_in_frame: bool,
-        is_last_frame_in_picture: bool,
-        simulcast_idx: u8,
-        codec: i32,
-        has_playout_delay: bool,
-        playout_delay: FfiMediaPlayoutDelay,
-        video_timing: FfiMediaVideoSendTiming,
-        has_color_space: bool,
-        color_space: FfiMediaColorSpace,
-        has_video_frame_tracking_id: bool,
-        video_frame_tracking_id: u16,
-        video_type_header: FfiVideoHeaderCodecSpecifics,
-        legacy_generic_picture_id: u16,
-        has_absolute_capture_time: bool,
-        absolute_capture_time: FfiAbsoluteCaptureTime,
-        frame_instrumentation_data: UniquePtr<NativeFrameInstrumentationData>,
-    }
-    #[derive(Default)]
     struct FfiEncodedInputInfo {
         supports_simulcast: bool,
         streams: u8,
@@ -132,40 +34,6 @@ pub(super) mod ffi {
     struct FfiRtpByteString {
         bytes: Vec<u8>,
     }
-    struct FfiTransformableFrameTime {
-        present: bool,
-        bits: i64,
-        status: i32,
-    }
-    struct FfiTransformableAudioFields {
-        frame_type: i32,
-        has_sequence: bool,
-        sequence: u16,
-        has_absolute_capture: bool,
-        absolute_capture: u64,
-        has_level: bool,
-        level: u8,
-    }
-    struct FfiVideoFrameMetadataValues {
-        frame_type: i32,
-        width: u16,
-        height: u16,
-        rotation: i32,
-        content_type: u8,
-        has_frame_id: bool,
-        frame_id: i64,
-        spatial_index: i32,
-        temporal_index: i32,
-        has_dependencies: bool,
-        dependencies: Vec<i64>,
-        decode_target_indications: Vec<i32>,
-        is_last_frame_in_picture: bool,
-        simulcast_idx: u8,
-        codec: i32,
-        ssrc: u32,
-        csrcs: Vec<u32>,
-    }
-
     struct FfiRtcEventStreamCodec {
         payload_name: String,
         payload_type: i32,
@@ -799,18 +667,14 @@ pub(super) mod ffi {
             frame: UniquePtr<NativeRawVideoFrame>,
             native_observed_at_us: i64,
         );
-        type RustFrameTransformerProvider;
-        fn frame_transformer_provider_transform(
-            provider: &RustFrameTransformerProvider,
-            frame: UniquePtr<NativeTransformableFrame>,
-            completion: UniquePtr<NativeFrameTransformCompletion>,
+        type RustAudioPacketObserver;
+        fn audio_packet_observed(
+            observer: &RustAudioPacketObserver,
+            ssrc: u32,
+            timestamp: u32,
+            payload_type: u8,
+            data: &[u8],
         );
-        fn frame_transformer_provider_binding(
-            provider: &RustFrameTransformerProvider,
-            callback: UniquePtr<NativeFrameTransformCallback>,
-            registered: bool,
-        );
-        fn frame_transformer_provider_panics(provider: &RustFrameTransformerProvider) -> u64;
         type RustEnvironmentFactoryRetention;
         type RustRtcEventLogFactory;
         type RustRtcEventLog;
@@ -953,24 +817,6 @@ pub(super) mod ffi {
         signal_level: FfiOptionalI32,
     }
 
-    struct FfiFrameTransformBinding {
-        audio: bool,
-        sender: bool,
-        has_ssrc: bool,
-        ssrc: u32,
-    }
-    struct FfiFrameTransformerStatistics {
-        in_flight: usize,
-        delivered: u64,
-        completed: u64,
-        abandoned: u64,
-        late_completions: u64,
-        capacity_drops: u64,
-        wrong_frame: u64,
-        callback_panics: u64,
-        callback_forwards: u64,
-        late_callback_forwards: u64,
-    }
     struct FfiRawUpdateRect {
         x: i32,
         y: i32,
@@ -1560,7 +1406,6 @@ pub(super) mod ffi {
         type NativeVideoSink;
         type NativeEncodedVideoSink;
         include!("pulsebeam-webrtc-sys/native/rtp_values.h");
-        include!("pulsebeam-webrtc-sys/native/video_metadata.h");
         include!("pulsebeam-webrtc-sys/native/video_codec_values.h");
         type NativeVideoDecoderSettings;
         type NativeVideoCodec;
@@ -1730,164 +1575,6 @@ pub(super) mod ffi {
             left: &NativeRenderResolution,
             right: &NativeRenderResolution,
         ) -> bool;
-        include!("pulsebeam-webrtc-sys/native/frame_transformer.h");
-        include!("pulsebeam-webrtc-sys/native/live_frame_transformer.h");
-        type NativeTransformableFrame;
-        fn transformable_frame_is_audio(value: &NativeTransformableFrame) -> bool;
-        fn transformable_frame_data(value: &NativeTransformableFrame) -> &[u8];
-        fn transformable_frame_set_data(value: Pin<&mut NativeTransformableFrame>, data: &[u8]);
-        fn transformable_frame_payload_type(value: &NativeTransformableFrame) -> u8;
-        fn transformable_frame_can_set_payload_type(value: &NativeTransformableFrame) -> bool;
-        fn transformable_frame_set_payload_type(
-            value: Pin<&mut NativeTransformableFrame>,
-            payload: u8,
-        ) -> bool;
-        fn transformable_frame_ssrc(value: &NativeTransformableFrame) -> u32;
-        fn transformable_frame_timestamp(value: &NativeTransformableFrame) -> u32;
-        fn transformable_frame_set_timestamp(
-            value: Pin<&mut NativeTransformableFrame>,
-            timestamp: u32,
-        );
-        fn transformable_frame_direction(value: &NativeTransformableFrame) -> i32;
-        fn transformable_frame_mime(value: &NativeTransformableFrame, status: &mut i32) -> Vec<u8>;
-        fn transformable_frame_time(
-            value: &NativeTransformableFrame,
-            query: u8,
-        ) -> FfiTransformableFrameTime;
-        fn transformable_frame_can_set_capture_time(value: &NativeTransformableFrame) -> bool;
-        fn transformable_frame_set_capture_time(
-            value: Pin<&mut NativeTransformableFrame>,
-            present: bool,
-            bits: i64,
-        ) -> i32;
-        fn transformable_frame_clone(
-            value: Pin<&mut NativeTransformableFrame>,
-            status: &mut i32,
-        ) -> UniquePtr<NativeTransformableFrame>;
-        fn transformable_audio_fields(
-            value: &NativeTransformableFrame,
-        ) -> FfiTransformableAudioFields;
-        fn transformable_audio_csrcs(value: &NativeTransformableFrame) -> Vec<u32>;
-        fn transformable_audio_can_set_level(value: &NativeTransformableFrame) -> bool;
-        fn transformable_audio_set_level(
-            value: Pin<&mut NativeTransformableFrame>,
-            present: bool,
-            level: u8,
-        ) -> bool;
-        fn transformable_video_is_key(value: &NativeTransformableFrame) -> bool;
-        fn transformable_video_rid(value: &NativeTransformableFrame, present: &mut bool)
-        -> Vec<u8>;
-        fn transformable_video_metadata(
-            value: &NativeTransformableFrame,
-            status: &mut i32,
-        ) -> UniquePtr<NativeVideoFrameMetadata>;
-        fn transformable_video_set_metadata(
-            value: Pin<&mut NativeTransformableFrame>,
-            metadata: &NativeVideoFrameMetadata,
-        ) -> i32;
-        type NativeVideoFrameMetadata;
-        type NativeRtpVideoHeader;
-        fn rtp_video_header_new() -> UniquePtr<NativeRtpVideoHeader>;
-        fn rtp_video_header_clone(value: &NativeRtpVideoHeader) -> UniquePtr<NativeRtpVideoHeader>;
-        fn rtp_video_header_assign(
-            target: Pin<&mut NativeRtpVideoHeader>,
-            source: &NativeRtpVideoHeader,
-        );
-        fn rtp_video_header_values(value: &NativeRtpVideoHeader) -> FfiRtpVideoHeaderValues;
-        fn rtp_video_header_set_values(
-            target: Pin<&mut NativeRtpVideoHeader>,
-            value: FfiRtpVideoHeaderValues,
-        ) -> i32;
-        fn rtp_video_header_as_metadata(
-            value: &NativeRtpVideoHeader,
-            status: &mut i32,
-        ) -> UniquePtr<NativeVideoFrameMetadata>;
-        fn rtp_video_header_set_metadata(
-            target: Pin<&mut NativeRtpVideoHeader>,
-            value: &NativeVideoFrameMetadata,
-        ) -> i32;
-        fn rtp_video_header_from_metadata(
-            value: &NativeVideoFrameMetadata,
-            status: &mut i32,
-        ) -> UniquePtr<NativeRtpVideoHeader>;
-        fn video_frame_metadata_new() -> UniquePtr<NativeVideoFrameMetadata>;
-        fn video_frame_metadata_specifics(
-            source: &NativeVideoFrameMetadata,
-        ) -> FfiVideoHeaderCodecSpecifics;
-        fn video_frame_metadata_set_specifics(
-            target: Pin<&mut NativeVideoFrameMetadata>,
-            input: FfiVideoHeaderCodecSpecifics,
-        ) -> i32;
-        fn video_header_vp8_defaults() -> FfiVideoHeaderVp8;
-        fn video_header_vp9_defaults() -> FfiVideoHeaderVp9;
-        fn video_header_h264_defaults() -> FfiVideoHeaderH264;
-        fn video_frame_metadata_equals(
-            left: &NativeVideoFrameMetadata,
-            right: &NativeVideoFrameMetadata,
-        ) -> i32;
-        fn video_header_vp8_init(value: &mut FfiVideoHeaderVp8);
-        fn video_header_vp9_init(value: &mut FfiVideoHeaderVp9) -> i32;
-        fn video_header_vp8_equals(left: FfiVideoHeaderVp8, right: FfiVideoHeaderVp8) -> i32;
-        fn video_header_vp9_equals(left: FfiVideoHeaderVp9, right: FfiVideoHeaderVp9) -> i32;
-        fn video_header_h264_equals(left: FfiVideoHeaderH264, right: FfiVideoHeaderH264) -> i32;
-        fn vp9_gof_set_structure(value: &mut FfiVp9GofInfo, mode: i32) -> i32;
-        fn vp9_gof_copy_prefix(target: &mut FfiVp9GofInfo, source: FfiVp9GofInfo) -> i32;
-        fn vp9_gof_equals(left: FfiVp9GofInfo, right: FfiVp9GofInfo) -> i32;
-        fn video_frame_metadata_clone(
-            source: &NativeVideoFrameMetadata,
-        ) -> UniquePtr<NativeVideoFrameMetadata>;
-        fn video_frame_metadata_assign(
-            target: Pin<&mut NativeVideoFrameMetadata>,
-            source: &NativeVideoFrameMetadata,
-        );
-        fn video_frame_metadata_values(
-            source: &NativeVideoFrameMetadata,
-        ) -> FfiVideoFrameMetadataValues;
-        fn video_frame_metadata_set_values(
-            target: Pin<&mut NativeVideoFrameMetadata>,
-            values: FfiVideoFrameMetadataValues,
-        ) -> i32;
-        type NativeFrameInstrumentationData;
-        fn frame_instrumentation_new() -> UniquePtr<NativeFrameInstrumentationData>;
-        fn frame_instrumentation_clone(
-            source: &NativeFrameInstrumentationData,
-        ) -> UniquePtr<NativeFrameInstrumentationData>;
-        fn frame_instrumentation_assign(
-            target: Pin<&mut NativeFrameInstrumentationData>,
-            source: &NativeFrameInstrumentationData,
-        );
-        fn frame_instrumentation_samples(source: &NativeFrameInstrumentationData) -> Vec<f64>;
-        fn frame_instrumentation_set_samples(
-            target: Pin<&mut NativeFrameInstrumentationData>,
-            samples: &[f64],
-        ) -> bool;
-        fn frame_instrumentation_set_samples_owned(
-            target: Pin<&mut NativeFrameInstrumentationData>,
-            samples: Vec<f64>,
-        ) -> bool;
-        fn sequence_index(self: &NativeFrameInstrumentationData) -> i32;
-        #[cxx_name = "SetSequenceIndex"]
-        fn set_sequence_index(self: Pin<&mut NativeFrameInstrumentationData>, index: i32) -> bool;
-        fn is_droppable(self: &NativeFrameInstrumentationData) -> bool;
-        fn set_droppable(self: Pin<&mut NativeFrameInstrumentationData>, droppable: bool);
-        fn std_dev(self: &NativeFrameInstrumentationData) -> f64;
-        #[cxx_name = "SetStdDev"]
-        fn set_std_dev(self: Pin<&mut NativeFrameInstrumentationData>, value: f64) -> bool;
-        fn luma_error_threshold(self: &NativeFrameInstrumentationData) -> i32;
-        #[cxx_name = "SetLumaErrorThreshold"]
-        fn set_luma_error_threshold(
-            self: Pin<&mut NativeFrameInstrumentationData>,
-            value: i32,
-        ) -> bool;
-        fn chroma_error_threshold(self: &NativeFrameInstrumentationData) -> i32;
-        #[cxx_name = "SetChromaErrorThreshold"]
-        fn set_chroma_error_threshold(
-            self: Pin<&mut NativeFrameInstrumentationData>,
-            value: i32,
-        ) -> bool;
-        fn holds_upper_bits(self: &NativeFrameInstrumentationData) -> bool;
-        fn is_sync_only(self: &NativeFrameInstrumentationData) -> bool;
-
         type NativeRtpCodecCapability;
         fn factory_rtp_capabilities_value(
             factory: &NativePeerConnectionFactory,
@@ -2982,59 +2669,11 @@ pub(super) mod ffi {
         ) -> bool;
         fn rtp_sender_track(sender: &NativeRtpSender) -> UniquePtr<NativeVideoTrack>;
         fn rtp_sender_set_video_track(sender: &NativeRtpSender, track: &NativeVideoTrack) -> bool;
-        type NativeFrameTransformer;
-        type NativeFrameTransformCompletion;
-        type NativeFrameTransformCallback;
-        fn frame_transform_completion_callback(
-            completion: &NativeFrameTransformCompletion,
-        ) -> UniquePtr<NativeFrameTransformCallback>;
-        fn frame_transform_callback_copy(
-            callback: &NativeFrameTransformCallback,
-        ) -> UniquePtr<NativeFrameTransformCallback>;
-        fn frame_transform_callback_same(
-            a: &NativeFrameTransformCallback,
-            b: &NativeFrameTransformCallback,
-        ) -> bool;
-        fn frame_transform_callback_binding(
-            callback: &NativeFrameTransformCallback,
-        ) -> FfiFrameTransformBinding;
-        fn frame_transform_callback_retired(callback: &NativeFrameTransformCallback) -> bool;
-        fn frame_transform_callback_short_circuit(callback: &NativeFrameTransformCallback) -> bool;
-        fn frame_transform_callback_forward(
-            callback: &NativeFrameTransformCallback,
-            frame: UniquePtr<NativeTransformableFrame>,
-        ) -> u8;
-        unsafe fn rtp_sender_select_frame_transformer(
+        fn observe_pcm_encoder(
             peer: &NativePeerConnection,
             sender: &NativeRtpSender,
-            provider: *const NativeFrameTransformer,
+            observer: Box<RustAudioPacketObserver>,
         ) -> bool;
-        unsafe fn rtp_receiver_select_frame_transformer(
-            peer: &NativePeerConnection,
-            receiver: &NativeRtpReceiver,
-            provider: *const NativeFrameTransformer,
-        ) -> bool;
-        fn frame_transformer_new(
-            provider: Box<RustFrameTransformerProvider>,
-            maximum_in_flight: usize,
-        ) -> UniquePtr<NativeFrameTransformer>;
-        fn frame_transformer_copy(
-            value: &NativeFrameTransformer,
-        ) -> UniquePtr<NativeFrameTransformer>;
-        fn frame_transformer_same(a: &NativeFrameTransformer, b: &NativeFrameTransformer) -> bool;
-        fn frame_transformer_close(value: &NativeFrameTransformer);
-        fn frame_transformer_closed(value: &NativeFrameTransformer) -> bool;
-        fn frame_transformer_statistics(
-            value: &NativeFrameTransformer,
-        ) -> FfiFrameTransformerStatistics;
-        fn frame_transform_completion_binding(
-            value: &NativeFrameTransformCompletion,
-        ) -> FfiFrameTransformBinding;
-        fn frame_transform_complete(
-            completion: UniquePtr<NativeFrameTransformCompletion>,
-            frame: UniquePtr<NativeTransformableFrame>,
-        ) -> u8;
-        fn frame_transform_short_circuit(value: &NativeFrameTransformCompletion) -> bool;
         fn rtp_sender_clear_track(sender: &NativeRtpSender) -> bool;
         fn rtp_receiver_media_type(receiver: &NativeRtpReceiver) -> i32;
         fn rtp_receiver_id_bytes(receiver: &NativeRtpReceiver) -> Vec<u8>;

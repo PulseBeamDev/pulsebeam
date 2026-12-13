@@ -1750,41 +1750,6 @@ impl RtpSender {
             message,
         })
     }
-    /// Select caller transformation inside the host's stable SDK adapter.
-    /// None retires caller requests, not the SDK adapter or required metadata.
-    /// The pinned SDK cannot reliably detach/reinitialize native delegates.
-    pub fn set_frame_transformer(
-        &self,
-        transformer: Option<&crate::FrameTransformer>,
-    ) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if transformer.is_some_and(crate::FrameTransformer::is_closed) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "caller transformer is retired".into(),
-            });
-        }
-        let value = transformer.map_or(std::ptr::null(), |value| value.native() as *const _);
-        // SAFETY: synchronous optional borrow; the host retains shared ownership.
-        unsafe {
-            ffi::rtp_sender_select_frame_transformer(self.peer.native(), self.native(), value)
-        }
-        .then_some(())
-        .ok_or_else(|| native_error("sender transformer host does not belong to this peer"))
-    }
-    #[deprecated(note = "Use set_frame_transformer")]
-    pub fn set_encoder_to_packetizer_frame_transformer(
-        &self,
-        transformer: Option<&crate::FrameTransformer>,
-    ) -> Result<(), PeerError> {
-        self.set_frame_transformer(transformer)
-    }
-
     pub(crate) fn native(&self) -> &ffi::NativeRtpSender {
         self.native.as_ref().expect("validated RTP sender")
     }
@@ -1849,40 +1814,6 @@ impl From<PeerError> for RtpReceiverOperationError {
 impl RtpReceiver {
     pub fn same_resource(&self, other: &Self) -> bool {
         ffi::rtp_receiver_same_resource(self.native(), other.native())
-    }
-
-    /// Select caller transformation before the receiver's encoded collector.
-    /// Retiring the caller preserves the stable native delegate and collector.
-    pub fn set_frame_transformer(
-        &self,
-        transformer: Option<&crate::FrameTransformer>,
-    ) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if transformer.is_some_and(crate::FrameTransformer::is_closed) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "caller transformer is retired".into(),
-            });
-        }
-        let value = transformer.map_or(std::ptr::null(), |value| value.native() as *const _);
-        // SAFETY: actual native receiver identity is checked; ownership is retained.
-        unsafe {
-            ffi::rtp_receiver_select_frame_transformer(self.peer.native(), self.native(), value)
-        }
-        .then_some(())
-        .ok_or_else(|| native_error("receiver transformer host does not belong to this peer"))
-    }
-    #[deprecated(note = "Use set_frame_transformer")]
-    pub fn set_depacketizer_to_decoder_frame_transformer(
-        &self,
-        transformer: Option<&crate::FrameTransformer>,
-    ) -> Result<(), PeerError> {
-        self.set_frame_transformer(transformer)
     }
 
     /// Sets the native minimum playout delay in seconds. None restores the

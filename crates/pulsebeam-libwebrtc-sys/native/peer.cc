@@ -4,7 +4,6 @@
 #include "api/sctp_transport_interface.h"
 #include "pulsebeam-webrtc-sys/native/audio.h"
 #include "api/audio/audio_device.h"
-#include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/metronome.h"
 
@@ -951,7 +950,7 @@ struct NativePeerConnection::State {
   // late channel close into a successful reset on its replacement.
   webrtc::scoped_refptr<webrtc::SctpTransportInterface> association;
   std::uint64_t association_generation = 0;
-  std::unique_ptr<NativeFrameTransformerHosts> frame_transformer_hosts;
+  std::unordered_map<std::string, std::shared_ptr<AudioReceiverBinding>> audio_bindings;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
   bool native_audio_enabled = false;
@@ -1022,7 +1021,7 @@ NativePeerConnectionFactory::readiness() const noexcept {
 }
 
 NativePeerConnection::NativePeerConnection(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) { state_->frame_transformer_hosts = std::make_unique<NativeFrameTransformerHosts>(); }
+    : state_(std::move(state)) {}
 NativePeerConnection::~NativePeerConnection() {
   close_peer_connection(*this);
   if (state_ && state_->peer && state_->signaling_thread) {
@@ -1056,7 +1055,10 @@ webrtc::scoped_refptr<webrtc::FrameTransformerInterface>
 NativePeerConnection::opus_transformer() const noexcept {
   return state_->opus_transformer;
 }
-NativeFrameTransformerHosts& NativePeerConnection::frame_transformer_hosts() const noexcept { return *state_->frame_transformer_hosts; }
+std::shared_ptr<AudioReceiverBinding>& NativePeerConnection::audio_binding(
+    const std::string& id) const {
+  return state_->audio_bindings[id];
+}
 std::shared_ptr<ReadinessSignal>
 NativePeerConnection::readiness() const noexcept {
   return state_->events->readiness;
@@ -1864,7 +1866,6 @@ bool close_peer_connection(const NativePeerConnection& peer) noexcept {
   state->signaling_thread->BlockingCall([&] {
     if (!state->closed) {
       state->closed = true;
-      state->frame_transformer_hosts->Retire();
       state->peer->Close();
       state->events->Close();
     }

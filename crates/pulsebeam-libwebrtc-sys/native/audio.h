@@ -20,6 +20,9 @@ class NativeRtpReceiver;
 class NativeRtpSender;
 struct FfiReceivedAudioFrame;
 struct FfiEncodedAudioFrame;
+struct RustAudioPacketObserver;
+bool observe_pcm_encoder(const NativePeerConnection&, const NativeRtpSender&,
+                         rust::Box<RustAudioPacketObserver>) noexcept;
 struct FfiAudioSourceOptions;
 struct FfiAudioTrackStatus;
 struct FfiOptionalI32;

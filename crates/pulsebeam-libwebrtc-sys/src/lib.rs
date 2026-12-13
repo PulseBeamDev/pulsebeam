@@ -29,23 +29,6 @@ pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec
 }
 mod data_rate;
 pub use data_rate::DataRate;
-mod video_metadata;
-pub use video_metadata::FrameInstrumentationData;
-mod video_frame_metadata_headers;
-pub use video_frame_metadata_headers::{
-    H264NaluInfo, H264PacketizationMode, H264PacketizationType, RtpVideoHeaderCodecSpecifics,
-    RtpVideoHeaderH264, RtpVideoHeaderVp8, RtpVideoHeaderVp9, Vp9GofInfo, Vp9TemporalStructureMode,
-};
-mod rtp_video_header;
-pub use rtp_video_header::{
-    RtpVideoGenericDescriptorInfo, RtpVideoHeader, RtpVideoHeaderValues, RtpVideoTypeHeader,
-};
-mod video_frame_metadata;
-pub use video_frame_metadata::{
-    VideoFrameMetadata, VideoFrameMetadataValues, VideoMetadataContentType,
-    VideoMetadataDecodeTargetIndication, VideoMetadataError, VideoMetadataFrameType,
-    VideoMetadataRotation,
-};
 mod video_bitrate;
 pub use video_bitrate::{
     VideoBitrateAllocation, VideoCodecConfiguration, VideoCodecLayer, VideoCodecMode,
@@ -101,25 +84,10 @@ pub use video_decoder_values::{
     OwnedVideoDecoderSettings, VideoDecoderSettingsFields, VideoDecoderSettingsValueError,
 };
 mod video_codec_values;
+use production::{RustAudioPacketObserver, audio_packet_observed};
 pub use video_codec_values::{
     RenderResolution, SdpVideoFormat, SdpVideoFormatError, SdpVideoFormatFields,
     WellKnownSdpVideoFormat,
-};
-mod live_frame_transformer;
-pub use live_frame_transformer::{
-    FrameTransformBinding, FrameTransformCallback, FrameTransformCompletion,
-    FrameTransformCompletionError, FrameTransformCompletionOutcome, FrameTransformer,
-    FrameTransformerFailureObserver, FrameTransformerProvider, FrameTransformerStatistics,
-};
-pub(crate) use live_frame_transformer::{
-    RustFrameTransformerProvider, frame_transformer_provider_binding,
-    frame_transformer_provider_panics, frame_transformer_provider_transform,
-};
-mod frame_transformer;
-pub use frame_transformer::{
-    TransformableAudioFrame, TransformableAudioFrameType, TransformableFrame,
-    TransformableFrameDirection, TransformableFrameError, TransformableMediaFrame,
-    TransformableVideoFrame,
 };
 mod rtp_capabilities;
 pub use rtp_capabilities::{
@@ -277,9 +245,9 @@ pub use peer::{
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
     SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig, SessionEvent,
-    SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
-    SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSourceId,
-    SessionTrackId, SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoObserverId,
+    SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId,
+    SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTrackId,
+    SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoObserverId,
     SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
     SessionWritableI420BufferId, ThreadedRuntime,
 };

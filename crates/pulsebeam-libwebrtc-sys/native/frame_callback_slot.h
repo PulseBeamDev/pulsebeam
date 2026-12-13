@@ -33,20 +33,6 @@ class StockFrameCallbackSlot final {
     return true;
   }
 
-  bool StartShortCircuiting() {
-    auto callback = Admit();
-    if (!callback) return false;
-    callback->StartShortCircuiting();
-    callback = nullptr;
-    Complete();
-    return true;
-  }
-
-  bool IsLive() {
-    std::lock_guard lock(mutex_);
-    return !retired_ && callback_ != nullptr;
-  }
-
   void Retire() {
     webrtc::scoped_refptr<webrtc::TransformedFrameCallback> retired;
     {

@@ -1,5 +1,4 @@
 #include "pulsebeam-webrtc-sys/native/video.h"
-#include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/video_sink_queue.h"
 #include "pulsebeam-webrtc-sys/native/video_source_controls.h"
 #include "pulsebeam-webrtc-sys/native/raw_video_source.h"
@@ -1639,7 +1638,7 @@ static std::unique_ptr<NativeEncodedVideoSink> AttachEncodedVideoSink(
     if (!state->selection) return nullptr;
   }
   peer.worker_thread()->BlockingCall([&] {
-    peer.frame_transformer_hosts().Receiver(peer, receiver.state()->receiver)->SetCollector(state->collector);
+    receiver.state()->receiver->SetFrameTransformer(state->collector);
     if (ordered) track->GetSource()->GenerateKeyFrame();
   });
   return std::make_unique<NativeEncodedVideoSink>(std::move(state));
