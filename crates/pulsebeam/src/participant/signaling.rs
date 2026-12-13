@@ -1,6 +1,5 @@
 use pulsebeam_rtc::{
     DataChannelConfig, DataChannelPriority, DataMessage, DataReliability, RtcConnection,
-    UdpRtpControlStream, WriteError,
 };
 use pulsebeam_runtime::time::Instant;
 
@@ -130,12 +129,7 @@ impl SignalingWriter {
         Ok(())
     }
 
-    pub(crate) fn poll(
-        &mut self,
-        rtc: &mut RtcConnection,
-        at: Instant,
-        lite: Option<&mut UdpRtpControlStream>,
-    ) -> SignalingWrite {
+    pub(crate) fn poll(&mut self, rtc: &mut RtcConnection, at: Instant) -> SignalingWrite {
         let Some(Pending {
             sequence,
             cid,
@@ -150,25 +144,9 @@ impl SignalingWriter {
                 .increment(1);
             return SignalingWrite::Expired;
         }
-        let message = if let Some(stream) = lite {
-            let DataMessage::Binary(bytes) = &message else {
-                return SignalingWrite::Expired;
-            };
-            match stream.write_payload(
-                rtc,
-                at.into(),
-                bytes,
-                usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
-            ) {
-                Ok(()) => return SignalingWrite::Admitted(SignalingProgress { sequence, cid, at }),
-                Err(WriteError::RtpTooLarge) => return SignalingWrite::Expired,
-                Err(_) => message,
-            }
-        } else {
-            match rtc.send_data(at.into(), cid, message) {
-                Ok(()) => return SignalingWrite::Admitted(SignalingProgress { sequence, cid, at }),
-                Err(rejected) => rejected.message,
-            }
+        let message = match rtc.send_data(at.into(), cid, message) {
+            Ok(()) => return SignalingWrite::Admitted(SignalingProgress { sequence, cid, at }),
+            Err(rejected) => rejected.message,
         };
         metrics::counter!("native_signaling_handoff_pressure", "lane" => "rtc_output").increment(1);
         self.pending = Some(Pending {

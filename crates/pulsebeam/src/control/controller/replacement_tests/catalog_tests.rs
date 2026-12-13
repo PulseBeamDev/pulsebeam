@@ -265,7 +265,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
                 actor.service_native_connections();
                 service_catalog(&mut actor);
                 assert!(!actor.catalog.has_work());
-                assert!(endpoint.output().is_none());
+                assert!(endpoint.output_datagram().is_none());
                 request.request = request.request.checked_add(1).unwrap();
                 request.query = request.request;
             }
@@ -298,11 +298,11 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
         lite::send(&endpoint, &request(id));
         actor.service_native_connections();
     }
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
     lite::send(&endpoint, &request(1));
     actor.service_native_connections();
     assert!(
-        endpoint.output().is_none(),
+        endpoint.output_datagram().is_none(),
         "an identical retry must not consume a slot"
     );
 
@@ -328,9 +328,9 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
     let mut complete = std::collections::BTreeSet::new();
     for _ in 0..8 {
         service_catalog(&mut actor);
-        while let Some(output) = endpoint.output() {
-            let reply = datagram::decode_catalog_result(&output.bytes, datagram::MAX_CONTROL_BYTES)
-                .unwrap();
+        while let Some(output) = endpoint.output_datagram() {
+            let reply =
+                datagram::decode_catalog_result(&output, datagram::MAX_CONTROL_BYTES).unwrap();
             assert_eq!(reply.query, reply.request);
             let page = lite::page(reply.outcome.unwrap());
             assert!(matches!(page.progress, Some(Progress::Complete(_))));
@@ -552,7 +552,7 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     viewer.service_native_connections();
     service_catalog(&mut viewer);
     assert!(
-        endpoint.output().is_none(),
+        endpoint.output_datagram().is_none(),
         "local rows cannot prove remote coverage"
     );
 
@@ -603,13 +603,11 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     for _ in 0..32 {
         viewer.service_native_connections();
         service_catalog(&mut viewer);
-        if let Some(output) = endpoint.output() {
+        if let Some(output) = endpoint.output_datagram() {
             use wire::{control_catalog_page::Progress, control_catalog_record::Value};
-            let result = wire::datagram::decode_catalog_result(
-                &output.bytes,
-                wire::datagram::MAX_CONTROL_BYTES,
-            )
-            .unwrap();
+            let result =
+                wire::datagram::decode_catalog_result(&output, wire::datagram::MAX_CONTROL_BYTES)
+                    .unwrap();
             if (result.query, result.request) == (request.query, request.request) {
                 let page = lite::page(result.outcome.unwrap());
                 assert_eq!(*cut.get_or_insert(page.view_revision), page.view_revision);
@@ -697,11 +695,10 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
     for _ in 0..300 {
         viewer.service_native_connections();
         service_catalog(&mut viewer);
-        if let Some(output) = endpoint.output() {
+        if let Some(output) = endpoint.output_datagram() {
             use wire::{control_catalog_page::Progress, control_catalog_record::Value, datagram};
             let result =
-                datagram::decode_catalog_result(&output.bytes, datagram::MAX_CONTROL_BYTES)
-                    .unwrap();
+                datagram::decode_catalog_result(&output, datagram::MAX_CONTROL_BYTES).unwrap();
             assert_eq!(
                 (result.query, result.request),
                 (request.query, request.request)
@@ -737,7 +734,7 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
                         viewer.service_native_connections();
                         service_catalog(&mut viewer);
                         assert!(
-                            endpoint.output().is_none(),
+                            endpoint.output_datagram().is_none(),
                             "expired owner windows cannot complete a read"
                         );
                     }
@@ -823,7 +820,7 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     lite::send(&endpoint, &request);
     actor.service_native_connections();
     service_catalog(&mut actor);
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
     pulsebeam_runtime::time::sleep(Duration::from_secs(5)).await;
     service_catalog(&mut actor);
     lite::failure(
@@ -946,12 +943,10 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
     ) -> Option<wire::control_catalog_result::Outcome> {
         viewer.service_native_connections();
         service_catalog(viewer);
-        endpoint.output().map(|output| {
-            let result = wire::datagram::decode_catalog_result(
-                &output.bytes,
-                wire::datagram::MAX_CONTROL_BYTES,
-            )
-            .unwrap();
+        endpoint.output_datagram().map(|output| {
+            let result =
+                wire::datagram::decode_catalog_result(&output, wire::datagram::MAX_CONTROL_BYTES)
+                    .unwrap();
             assert_eq!(
                 (result.query, result.request),
                 (request.query, request.request)
@@ -1067,7 +1062,7 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
     lite::send(&endpoint, &request);
     actor.service_native_connections();
     drive(&mut actor, &[]);
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
     let interest = actor.catalog.current_future_interests().next().unwrap();
     assert!(
         interest
@@ -1116,7 +1111,7 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
     lite::send(&endpoint, &next);
     actor.service_native_connections();
     drive(&mut actor, &[Ready(reply)]);
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
 
     let renewed = responders::Reply {
         declaration: responders::DeclarationId {

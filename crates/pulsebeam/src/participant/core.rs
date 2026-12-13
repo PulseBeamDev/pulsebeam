@@ -921,7 +921,7 @@ impl Connection {
                 return Some(next);
             }
             work_budget = work_budget.saturating_sub(1);
-            self.poll_web_resource();
+            self.poll_resource_datagram();
             // Offer control before media draining can exhaust this turn. Drain RTC after
             // each batch so continuous control churn cannot starve packet service either.
             let mut control_progress = false;
@@ -2297,16 +2297,20 @@ impl Connection {
         }
     }
 
-    fn poll_web_resource(&mut self) {
+    fn poll_resource_datagram(&mut self) {
         use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-        let Some(channel) = self.web_resource_channel else {
+        if self.web_resource_channel.is_none() && !self.transport.uses_lite_control() {
             return;
-        };
+        }
         let Some(payload) = self
             .native_handoff
             .as_mut()
             .and_then(EndpointHandoff::output_datagram)
         else {
+            return;
+        };
+        let Some(channel) = self.web_resource_channel else {
+            self.transport.write_lite_control(payload);
             return;
         };
         let sequence = self.web_resource_sequence;
@@ -2334,14 +2338,12 @@ impl Connection {
                 return Err(OutputError::InvalidObservation);
             }
             let result = self.transport.poll_signaling();
-            if !self.transport.uses_lite_control() {
-                match result {
-                    SignalingWrite::Admitted(progress) if !handoff.progress(progress) => {
-                        return Err(OutputError::InvalidObservation);
-                    }
-                    SignalingWrite::Expired => return Err(OutputError::ProgressExpired),
-                    _ => {}
+            match result {
+                SignalingWrite::Admitted(progress) if !handoff.progress(progress) => {
+                    return Err(OutputError::InvalidObservation);
                 }
+                SignalingWrite::Expired => return Err(OutputError::ProgressExpired),
+                _ => {}
             }
             return Ok(result);
         }

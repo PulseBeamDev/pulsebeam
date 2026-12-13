@@ -7,7 +7,6 @@ use pulsebeam_proto::{
     native_lite::{AppliedProfiles, ProfileTable, ResourceCarrier},
     state::{self as wire, datagram, resource::Refusal},
 };
-use pulsebeam_runtime::time::Instant;
 
 use super::handoff::{ControllerHandoff, Fact};
 use super::{ExecutionCommand, InputError, NativeSession, OutputError, ResolvedSource};
@@ -160,9 +159,7 @@ impl StateProtocolHandler {
                     ));
                     datagram::encode_source_lookup_result(&result, budget)
                 });
-                return Ok(
-                    bytes.is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes))
-                );
+                return Ok(bytes.is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
             }
             Request::Selector(request) if lite.carrier == ResourceCarrier::Web => {
                 return Ok(self
@@ -170,7 +167,7 @@ impl StateProtocolHandler {
                     .selector_page(request, unix_now, budget)
                     .is_some_and(|result| {
                         datagram::encode_selector_page_result(&result, budget)
-                            .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes))
+                            .is_ok_and(|bytes| self.handoff.output_datagram(bytes))
                     }));
             }
             Request::Ownership(request) => {
@@ -183,7 +180,7 @@ impl StateProtocolHandler {
                     closed: None,
                 };
                 return Ok(datagram::encode_ownership_result(&result, budget)
-                    .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes)));
+                    .is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
             }
             Request::Resource(request) => request,
             _ => return Ok(false),
@@ -303,7 +300,7 @@ impl StateProtocolHandler {
                         reason: reason.into(),
                     };
                     return Ok(datagram::encode_resource_refusal(&refusal, budget)
-                        .is_ok_and(|bytes| self.output_datagram_payload(revision, bytes)));
+                        .is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
                 }
                 Err(error) => return Err(error),
             };
@@ -326,41 +323,19 @@ impl StateProtocolHandler {
         let Ok(bytes) = datagram::encode_catalog_result(result, datagram::MAX_CONTROL_BYTES) else {
             return false;
         };
-        self.output_datagram_payload(result.request, bytes)
+        self.handoff.output_datagram(bytes)
     }
 
     fn output_resource_result(&self, result: wire::ControlResult) -> bool {
         let Some(lite) = &self.datagram_resources else {
             return false;
         };
-        let version = result.version;
         let observation = wire::ResourceObservation {
             generation: lite.generation.get(),
             result: Some(result),
         };
         datagram::encode_resource_observation(&observation, datagram::MAX_CONTROL_BYTES)
-            .is_ok_and(|bytes| self.output_datagram_payload(version, bytes))
-    }
-
-    fn output_datagram_payload(&self, sequence: u64, bytes: Vec<u8>) -> bool {
-        if self
-            .datagram_resources
-            .as_ref()
-            .is_some_and(|wire| wire.carrier == ResourceCarrier::Web)
-        {
-            return self.handoff.output_datagram(bytes);
-        }
-        let now = Instant::now();
-        self.handoff
-            .output(crate::participant::signaling::SignalingOutput {
-                sequence,
-                cid: crate::media::ChannelId::from_value(0),
-                bytes,
-                deadline: now
-                    .checked_add(std::time::Duration::from_millis(250))
-                    .unwrap_or(now),
-            })
-            .is_ok()
+            .is_ok_and(|bytes| self.handoff.output_datagram(bytes))
     }
 
     fn output_resource(&mut self, reference: u64, unix_now: u64) -> Result<bool, OutputError> {
@@ -452,7 +427,7 @@ impl StateProtocolHandler {
                 closed: session.closed,
             };
             wake = datagram::encode_ownership_result(&result, datagram::MAX_CONTROL_BYTES)
-                .is_ok_and(|bytes| self.output_datagram_payload(0, bytes));
+                .is_ok_and(|bytes| self.handoff.output_datagram(bytes));
             self.terminal_datagram_queued = wake;
         }
         if !self.uses_ordered_state() || self.model.terminal_sent() {

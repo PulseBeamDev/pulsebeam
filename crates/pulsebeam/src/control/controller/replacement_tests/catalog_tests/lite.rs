@@ -31,15 +31,16 @@ pub(super) fn receive(
     endpoint: &mut handoff::EndpointHandoff,
     request: &wire::ControlCatalogRequest,
 ) -> (Vec<u8>, Outcome) {
-    let output = endpoint.output().expect("one standalone catalog reply");
-    assert!(endpoint.output().is_none());
-    let result =
-        datagram::decode_catalog_result(&output.bytes, datagram::MAX_CONTROL_BYTES).unwrap();
+    let output = endpoint
+        .output_datagram()
+        .expect("one standalone catalog reply");
+    assert!(endpoint.output_datagram().is_none());
+    let result = datagram::decode_catalog_result(&output, datagram::MAX_CONTROL_BYTES).unwrap();
     assert_eq!(
         (result.query, result.request),
         (request.query, request.request)
     );
-    (output.bytes, result.outcome.unwrap())
+    (output, result.outcome.unwrap())
 }
 
 pub(super) fn exchange(
@@ -224,7 +225,7 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         exchange(&mut actor, &mut successor_endpoint, &first_request()).1,
         wire::FailureCode::PermissionDenied,
     );
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -263,10 +264,10 @@ async fn lite_catalog_never_completes_without_fresh_scoped_coverage() {
     let request = first_request();
     send(&endpoint, &request);
     drive(&mut actor, &[reply(Instant::now())]);
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
     send(&endpoint, &request);
     drive(&mut actor, &[]);
-    assert!(endpoint.output().is_none());
+    assert!(endpoint.output_datagram().is_none());
     sleep(Duration::from_secs(5)).await;
     drive(&mut actor, &[]);
     failure(

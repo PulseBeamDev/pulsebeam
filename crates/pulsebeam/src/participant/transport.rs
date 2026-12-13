@@ -885,10 +885,22 @@ impl RtcDriver {
             .map(AsRef::as_ref)
     }
 
+    pub(super) fn write_lite_control(&mut self, payload: Vec<u8>) {
+        if let Some(stream) = self.lite_control.as_mut() {
+            // A refused datagram is loss. Only the requester retries, with the same identity.
+            self.rtc_needs_drain |= stream
+                .write_payload(
+                    &mut self.rtc,
+                    self.rtc_clock.into(),
+                    &payload.into(),
+                    usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
+                )
+                .is_ok();
+        }
+    }
+
     pub(crate) fn poll_signaling(&mut self) -> SignalingWrite {
-        let result = self
-            .signaling
-            .poll(&mut self.rtc, self.rtc_clock, self.lite_control.as_mut());
+        let result = self.signaling.poll(&mut self.rtc, self.rtc_clock);
         self.rtc_needs_drain |= matches!(
             result,
             SignalingWrite::Admitted(_) | SignalingWrite::Blocked
