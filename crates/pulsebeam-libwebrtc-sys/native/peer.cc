@@ -34,7 +34,9 @@
 #include "api/audio/create_audio_device_module.h"
 #endif
 #include "api/audio/builtin_audio_processing_builder.h"
+#include "api/audio_codecs/audio_decoder_factory_template.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
+#include "api/audio_codecs/opus/audio_decoder_opus.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/frame_transformer_interface.h"
 #include "api/enable_media.h"
@@ -47,6 +49,7 @@
 #include "api/stats/rtc_stats_collector_callback.h"
 #include "api/stats/rtc_stats_report.h"
 #include "pulsebeam-webrtc-sys/native/stats.h"
+#include "api/video_codecs/builtin_video_decoder_factory.h"
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
 #include "pulsebeam-webrtc-sys/native/codec.h"
@@ -695,32 +698,6 @@ class BorrowedVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
   std::unique_ptr<NativeEnvironment> environment_;
 };
 
-class BorrowedVideoDecoderFactory final : public webrtc::VideoDecoderFactory {
- public:
-  explicit BorrowedVideoDecoderFactory(
-      const NativeVideoDecoderFactory& factory) noexcept
-      : factory_(factory) {}
-
-  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return factory_.factory().GetSupportedFormats();
-  }
-  CodecSupport QueryCodecSupport(
-      const webrtc::SdpVideoFormat& format,
-      bool reference_scaling,
-      std::optional<webrtc::Resolution> resolution) const override {
-    return factory_.factory().QueryCodecSupport(format, reference_scaling,
-                                                resolution);
-  }
-  std::unique_ptr<webrtc::VideoDecoder> Create(
-      const webrtc::Environment& environment,
-      const webrtc::SdpVideoFormat& format) override {
-    return factory_.factory().Create(environment, format);
-  }
-
- private:
-  const NativeVideoDecoderFactory& factory_;
-};
-
 std::optional<webrtc::SdpType> SdpType(std::uint8_t value) {
   if (value <= static_cast<std::uint8_t>(webrtc::SdpType::kRollback)) {
     return static_cast<webrtc::SdpType>(value);
@@ -1094,10 +1071,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkManagerProvider* network_manager,
     bool loopback_only,
     const NativePacketSocketFactoryProvider* packet_socket_factory,
-    const NativeAudioEncoderFactory* audio_encoder,
-    const NativeAudioDecoderFactory* audio_decoder,
-    const NativeVideoEncoderFactory* video_encoder,
-    const NativeVideoDecoderFactory* video_decoder,
+    const NativeAudioEncoderFactory& audio_encoder,
+    const NativeVideoEncoderFactory& video_encoder,
     rust::Box<Environment> video_creation_environment,
     bool production_system_clock,
     AudioDeviceLayer audio_layer,
@@ -1161,10 +1136,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       return nullptr;
     }
   }
-  if ((video_encoder == nullptr) != (video_decoder == nullptr)) {
-    error = "video encoder and decoder factories must be supplied together";
-    return nullptr;
-  }
   // Core and default peers stay headless. Native ADM construction is an
   // explicit opt-in and is never linked by the core bridge.
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
@@ -1216,15 +1187,12 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       audio_encoder, environment, video_retention, production_system_clock);
   if (!installed_audio_encoder) { error = "audio encoder clock retention failed"; return nullptr; }
   dependencies.audio_encoder_factory = installed_audio_encoder->factory();
-  dependencies.audio_decoder_factory =
-      audio_decoder ? audio_decoder->factory()
-                    : webrtc::CreateBuiltinAudioDecoderFactory();
-  if (video_encoder) {
-    dependencies.video_encoder_factory = std::make_unique<BorrowedVideoEncoderFactory>(*video_encoder, environment);
-  }
-  if (video_decoder) {
-    dependencies.video_decoder_factory = std::make_unique<BorrowedVideoDecoderFactory>(*video_decoder);
-  }
+  dependencies.audio_decoder_factory = audio_encoder.opus_transformer()
+      ? webrtc::CreateAudioDecoderFactory<webrtc::AudioDecoderOpus>()
+      : webrtc::CreateBuiltinAudioDecoderFactory();
+  dependencies.video_encoder_factory =
+      std::make_unique<BorrowedVideoEncoderFactory>(video_encoder, environment);
+  dependencies.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
   auto processing_selection = std::make_shared<AudioProcessingSelection>();
   std::optional<webrtc::AudioProcessing::Config> requested_processing;
   if (processing.enabled) {
@@ -1273,7 +1241,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->audio_processing = std::move(processing_selection->module);
   state->processing_config = processing;
   state->audio_encoder = std::move(installed_audio_encoder);
-  state->opus_transformer = audio_encoder ? audio_encoder->opus_transformer() : nullptr;
+  state->opus_transformer = audio_encoder.opus_transformer();
   state->factory = std::move(factory);
   state->call_creation = std::move(call_creation);
   return std::make_unique<NativePeerConnectionFactory>(std::move(state));

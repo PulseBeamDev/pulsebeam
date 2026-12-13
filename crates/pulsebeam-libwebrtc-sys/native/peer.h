@@ -35,7 +35,6 @@ class NativeAudioEncoderFailureObserver;
 struct FfiDescriptionSnapshot;
 struct FfiPeerEvent;
 struct FfiPeerEventObservation;
-class NativeAudioDecoderFactory;
 class NativeAudioEncoderFactory;
 class NativeDataChannel;
 class NativeEnvironment;
@@ -44,7 +43,6 @@ class NativeNetworkManagerProvider;
 class NativePacketSocketFactoryProvider;
 class NativeDriverThread;
 struct RustTask;
-class NativeVideoDecoderFactory;
 class NativeVideoEncoderFactory;
 
 class NativeReadiness;
@@ -114,10 +112,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkManagerProvider *network_manager,
     bool loopback_only,
     const NativePacketSocketFactoryProvider *packet_socket_factory,
-    const NativeAudioEncoderFactory *audio_encoder,
-    const NativeAudioDecoderFactory *audio_decoder,
-    const NativeVideoEncoderFactory *video_encoder,
-    const NativeVideoDecoderFactory *video_decoder,
+    const NativeAudioEncoderFactory &audio_encoder,
+    const NativeVideoEncoderFactory &video_encoder,
     rust::Box<Environment> video_creation_environment,
     bool production_system_clock, AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,

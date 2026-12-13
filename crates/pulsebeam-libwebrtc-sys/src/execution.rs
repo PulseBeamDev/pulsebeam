@@ -1229,19 +1229,6 @@ impl ControlledWorld {
             .build()?;
         Ok(crate::ManagedRuntime::new(environment, self.driver.clone()))
     }
-
-    /// Build a factory with matching clock, cooperative queues and driver.
-    /// Supply controlled packet providers before `build`.
-    pub fn peer_factory_builder(
-        &self,
-    ) -> Result<crate::PeerConnectionFactoryBuilder, BuildEnvironmentError> {
-        let environment = Environment::builder()
-            .task_queue_factory(&self.factory)
-            .build()?;
-        Ok(crate::PeerConnectionFactory::builder()
-            .environment(environment)
-            .controlled_driver(&self.driver))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

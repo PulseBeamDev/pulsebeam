@@ -32,16 +32,6 @@ fn owning_factory_creation_preserves_optional_native_results_and_parser_errors()
             .err(),
         Some(CodecError::InvalidConfiguration)
     );
-    let opus_only = AudioDecoderFactory::builtin_opus().unwrap();
-    assert!(
-        opus_only
-            .create(
-                &env,
-                &SdpAudioFormat::new(b"PCMU".to_vec(), 8000, usize::MAX)
-            )
-            .unwrap()
-            .is_none()
-    );
 
     // Native multiopus selection deliberately ignores the name/rate and follows
     // ordinary Opus in the stock template. Do not curate this supported input.
@@ -162,7 +152,7 @@ fn g722_stereo_split_outputs_fit_the_stock_frame_bound() {
 #[test]
 fn opus_empty_and_malformed_frames_and_plc_keep_native_outcomes() {
     let env = Environment::builder().build().unwrap();
-    let factory = AudioDecoderFactory::builtin_opus().unwrap();
+    let factory = AudioDecoderFactory::builtin().unwrap();
     let decoder = factory.create(&env, &opus(false)).unwrap().unwrap();
     assert_eq!((decoder.sample_rate_hz(), decoder.channels()), (48_000, 1));
     let empty = decoder

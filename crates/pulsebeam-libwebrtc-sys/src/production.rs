@@ -24,10 +24,10 @@ use crate::{
     DataChannelMessage, DataChannelSendResult, EncodedAudioFrame, EncodedAudioSink,
     EncodedAudioSource, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoInput,
     EncodedVideoSink, EncodedVideoSource, IceCandidate, OperationCompletion, OperationId,
-    PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerDescriptions, PeerError,
-    PeerErrorKind, PeerStatsSnapshot, RtpHeaderExtensionCapability, RtpReceiver, RtpSender,
-    RtpTransceiver, RtpTransceiverDirection, SessionDescription, VideoCodecFormat,
-    VideoRateControl, readiness::Readiness,
+    PeerConnection, PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind,
+    PeerStatsSnapshot, RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpTransceiver,
+    RtpTransceiverDirection, SessionDescription, VideoCodecFormat, VideoRateControl,
+    readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -623,9 +623,16 @@ impl<R: SessionRuntime> Session<R> {
             })
             .transpose()
             .map_err(codec_error)?;
-        let factory = factory
-            .session_codecs(pcm_audio, input.as_ref())
-            .map_err(codec_error)?;
+        let audio_encoder = if pcm_audio {
+            crate::AudioEncoderFactory::builtin()
+        } else {
+            crate::AudioEncoderFactory::with_opus_frames()
+        }
+        .map_err(codec_error)?;
+        let video_encoder = match &input {
+            Some(input) => input.encoder_factory(),
+            None => crate::VideoEncoderFactoryHandle::builtin().map_err(codec_error)?,
+        };
         let readiness = Arc::new(Readiness::default());
         let mut builder =
             runtime::configure(&mut runtime, factory.into_builder()).readiness(readiness.clone());
@@ -662,7 +669,7 @@ impl<R: SessionRuntime> Session<R> {
             runtime::validate_queues(&runtime, environment.cooperative_queues())?;
             builder = builder.environment(environment);
         }
-        let factory = builder.build()?;
+        let factory = builder.build(audio_encoder, video_encoder)?;
         // Only the threaded runtime reserves a cleanup worker. Managed
         // construction and final teardown never start that background role.
         let retirement = runtime::reserve(&runtime)?;
@@ -864,73 +871,34 @@ impl<R: SessionRuntime> Session<R> {
         std::future::poll_fn(|cx| self.poll_ready(cx)).await
     }
 
+    /// State notifications coalesce at callback time. Accepted operation
+    /// outcomes remain available until consumed, including after close.
     pub fn try_peer_event(
         &mut self,
         peer: SessionPeerId,
     ) -> Result<Option<SessionEvent>, PeerError> {
-        let Some(event) = self.peer(peer)?.try_next_event() else {
-            return Ok(None);
-        };
-        let event = match event {
-            PeerConnectionEvent::Stats(stats) => SessionEvent::Stats(stats),
-            PeerConnectionEvent::OperationComplete(done) => SessionEvent::OperationComplete(done),
-            PeerConnectionEvent::IceCandidate(v) => SessionEvent::IceCandidate(v),
-            PeerConnectionEvent::IceCandidateBytes(value) => SessionEvent::IceCandidateBytes(value),
-            PeerConnectionEvent::IceCandidateRemoved(value) => {
-                SessionEvent::IceCandidateRemoved(value)
-            }
-            PeerConnectionEvent::IceCandidateRemovedBytes(value) => {
-                SessionEvent::IceCandidateRemovedBytes(value)
-            }
-            PeerConnectionEvent::ConnectionStateChanged(v) => {
-                SessionEvent::ConnectionStateChanged(v)
-            }
-            PeerConnectionEvent::SignalingStateChanged(v) => SessionEvent::SignalingStateChanged(v),
-            PeerConnectionEvent::IceGatheringStateChanged(v) => {
-                SessionEvent::IceGatheringStateChanged(v)
-            }
-            PeerConnectionEvent::IceConnectionStateChanged(value) => {
-                SessionEvent::IceConnectionStateChanged(value)
-            }
-            PeerConnectionEvent::StandardizedIceConnectionStateChanged(value) => {
-                SessionEvent::StandardizedIceConnectionStateChanged(value)
-            }
-            PeerConnectionEvent::NegotiationNeeded { event_id } => {
-                SessionEvent::NegotiationNeeded { event_id }
-            }
-            PeerConnectionEvent::IceCandidateError {
-                address,
-                port,
-                url,
-                error_code,
-                message,
-            } => SessionEvent::IceCandidateError {
-                address,
-                port,
-                url,
-                error_code,
-                message,
-            },
-            PeerConnectionEvent::IceCandidateErrorBytes {
-                address,
-                port,
-                url,
-                error_code,
-                message,
-            } => SessionEvent::IceCandidateErrorBytes {
-                address,
-                port,
-                url,
-                error_code,
-                message,
-            },
-            PeerConnectionEvent::DataChannel(value) => {
+        let inner = &self.peer(peer)?.inner;
+        let event = crate::ffi::peer_take_event(inner.native());
+        let event = match event.kind {
+            9 => {
+                let native = crate::ffi::peer_take_data_channel(inner.native(), event.operation_id);
+                assert!(
+                    !native.is_null(),
+                    "native adapter lost a remote data channel"
+                );
+                let value = DataChannel::from_native(native, inner.clone());
                 let channel = SessionChannelId(next_id()?);
                 let label = value.label();
                 self.channels.insert(channel, Resource { peer, value });
                 SessionEvent::DataChannel { channel, label }
             }
-            PeerConnectionEvent::Track(value) => {
+            10 => {
+                let native = crate::ffi::peer_take_transceiver(inner.native(), event.operation_id);
+                assert!(
+                    !native.is_null(),
+                    "native adapter lost a remote transceiver"
+                );
+                let value = RtpTransceiver::from_native(native, inner.clone());
                 let transceiver = self.insert_transceiver(peer, value)?;
                 let receiver = self.transceivers[&transceiver].value.receiver;
                 SessionEvent::Track {
@@ -938,18 +906,14 @@ impl<R: SessionRuntime> Session<R> {
                     receiver,
                 }
             }
-            PeerConnectionEvent::TrackRemoved(value) => {
+            11 => {
+                let native = crate::ffi::peer_take_receiver(inner.native(), event.operation_id);
+                assert!(!native.is_null(), "native adapter lost a removed receiver");
+                let value = RtpReceiver::from_native(native, inner.clone());
                 let receiver = self.insert_receiver(peer, value)?;
                 SessionEvent::TrackRemoved { receiver }
             }
-            PeerConnectionEvent::RenegotiationNeeded => SessionEvent::RenegotiationNeeded,
-            PeerConnectionEvent::IceConnectionReceivingChanged(value) => {
-                SessionEvent::IceConnectionReceivingChanged(value)
-            }
-            PeerConnectionEvent::DataChannelMessage(value) => {
-                SessionEvent::DataChannelMessage(value)
-            }
-            PeerConnectionEvent::Closed => SessionEvent::Closed,
+            _ => return Ok(crate::peer::observation(event)),
         };
         Ok(Some(event))
     }
@@ -2252,5 +2216,204 @@ impl<R: SessionRuntime> Drop for Session<R> {
         let _ = self.shutdown();
         // Field order releases observers/sinks, RTP handles, sources and peers
         // before the factory releases its existing engine role threads.
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use crate::{ConnectionState, PeerIceConnectionState, SignalingState, ffi};
+    use std::rc::Rc;
+
+    fn threaded_peer() -> (Session, SessionPeerId) {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let peer = session.create_peer(Default::default()).unwrap();
+        (session, peer)
+    }
+    #[test]
+    fn candidate_arrival_and_removal_keep_native_bytes_and_index_normalization() {
+        let (mut session, peer) = threaded_peer();
+        let mid = [0xff, 0];
+        let mut sdp = b"candidate:".to_vec();
+        sdp.push(0xfe);
+        sdp.extend_from_slice(b" 1 udp 123 127.0.0.1 10000 typ host");
+        for removed in [false, true] {
+            assert!(ffi::test_peer_candidate_observation(
+                session.peer(peer).unwrap().inner.native(),
+                &mid,
+                i32::MAX,
+                &sdp,
+                removed
+            ));
+            let bytes = match session.try_peer_event(peer).unwrap().unwrap() {
+                SessionEvent::IceCandidateBytes(bytes) if !removed => bytes,
+                SessionEvent::IceCandidateRemovedBytes(bytes) if removed => bytes,
+                event => panic!("unexpected native candidate observation: {event:?}"),
+            };
+            assert_eq!(bytes.sdp_mid, mid);
+            assert_eq!(bytes.sdp_mline_index, -1); // Actual SDK constructor normalization.
+            assert!(bytes.candidate.contains(&0xfe));
+        }
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .retained_control_events,
+            0
+        );
+        session.close_peer(peer).unwrap();
+    }
+    #[test]
+    fn ice_callbacks_are_distinct_callback_time_controls_with_existing_bounds() {
+        let (mut session, peer) = threaded_peer();
+        assert!(ffi::test_peer_ice_observations(
+            session.peer(peer).unwrap().inner.native(),
+            2,
+            3,
+            200
+        ));
+        let observation = session.peer_event_observation(peer).unwrap();
+        assert_eq!(observation.retained_control_events, 128);
+        assert_eq!(observation.dropped_control_events, 272);
+        assert_eq!(
+            session.peer_connection_state(peer).unwrap(),
+            ConnectionState::New
+        );
+        for _ in 0..64 {
+            assert!(matches!(
+                session.try_peer_event(peer).unwrap(),
+                Some(SessionEvent::IceConnectionStateChanged(
+                    PeerIceConnectionState::Connected
+                ))
+            ));
+            assert!(matches!(
+                session.try_peer_event(peer).unwrap(),
+                Some(SessionEvent::StandardizedIceConnectionStateChanged(
+                    PeerIceConnectionState::Completed
+                ))
+            ));
+        }
+        assert!(session.try_peer_event(peer).unwrap().is_none());
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .retained_control_events,
+            0
+        );
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .admitted_operations,
+            0
+        );
+        session.close_peer(peer).unwrap();
+    }
+    #[test]
+    fn arrival_id_collision_does_not_retire_pending_stats() {
+        // Narrow bookkeeping regression, not simulated data-channel delivery.
+        // Arrival IDs and operation IDs deliberately occupy different spaces.
+        let world =
+            crate::ControlledWorld::acquire(919, std::time::Duration::from_secs(3)).unwrap();
+        let network = world.create_network().unwrap();
+        let endpoint = network
+            .register_endpoint(std::net::Ipv4Addr::new(10, 91, 9, 1).into())
+            .unwrap();
+        let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
+        let mut session = Session::with_runtime(runtime, SessionConfig::default())
+            .build()
+            .unwrap();
+        let peer = session.create_peer(Default::default()).unwrap();
+        // A real SDK all-track request, explicitly assigned ID 1 to collide
+        // with the observer fixture's first data-channel arrival ID.
+        assert_eq!(
+            ffi::peer_request_stats(session.peer(peer).unwrap().inner.native(), 1),
+            0
+        );
+        assert!(ffi::test_peer_control_observations(
+            session.peer(peer).unwrap().inner.native(),
+            0,
+            true
+        ));
+        let mut arrival = false;
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
+            if matches!(event, SessionEvent::DataChannel { .. }) {
+                arrival = true;
+                break;
+            }
+        }
+        assert!(arrival);
+        assert_eq!(
+            session
+                .peer_event_observation(peer)
+                .unwrap()
+                .pending_operations,
+            1
+        );
+        assert_eq!(world.now(), std::time::Duration::from_secs(3));
+        let caller = world
+            .create_queue("caller", crate::QueuePriority::Normal)
+            .unwrap();
+        let ran = Rc::new(Cell::new(false));
+        let flag = ran.clone();
+        assert!(caller.post_local(move || flag.set(true)).unwrap());
+        session.close_peer(peer).unwrap();
+        assert!(!ran.get(), "close dispatched a caller-owned queue");
+        let mut terminals = 0;
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
+            match event {
+                SessionEvent::OperationComplete(done) if done.operation_id.get() == 1 => {
+                    assert!(done.result.is_err());
+                    terminals += 1;
+                }
+                SessionEvent::Stats(stats) if stats.operation_id.get() == 1 => terminals += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(terminals, 1);
+        world.pump(256);
+        assert!(ran.get());
+        assert_eq!(world.now(), std::time::Duration::from_secs(3));
+    }
+    #[test]
+    fn observer_control_backlog_is_bounded_and_states_are_callback_snapshots() {
+        // These are binding observer-unit injections, not wire/transport proof.
+        for (bytes, arrivals) in [(32, false), (4096, false), (0, true)] {
+            let (mut session, peer) = threaded_peer();
+            assert!(ffi::test_peer_control_observations(
+                session.peer(peer).unwrap().inner.native(),
+                bytes,
+                arrivals
+            ));
+            let before = session.peer_event_observation(peer).unwrap();
+            assert!(before.retained_control_events <= 132);
+            assert!(before.coalesced_advisories >= 199);
+            assert!(before.dropped_control_events > 0);
+            if bytes == 4096 {
+                assert!(before.retained_control_events < 128);
+            }
+            // Engine signaling is still Stable: queued notification must retain
+            // the supplied callback-time HaveLocalOffer, not sample it later.
+            assert!(matches!(
+                session.try_peer_event(peer).unwrap(),
+                Some(SessionEvent::SignalingStateChanged(
+                    SignalingState::HaveLocalOffer
+                ))
+            ));
+            session.close_peer(peer).unwrap();
+            assert_eq!(
+                session
+                    .peer_event_observation(peer)
+                    .unwrap()
+                    .retained_control_events,
+                0
+            );
+            assert!(matches!(
+                session.try_peer_event(peer).unwrap(),
+                Some(SessionEvent::Closed)
+            ));
+            assert!(session.try_peer_event(peer).unwrap().is_none());
+        }
     }
 }

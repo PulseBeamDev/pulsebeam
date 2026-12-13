@@ -17,7 +17,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <thread>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -59,7 +58,6 @@
 #include "api/video_codecs/video_encoder_factory.h"
 #include "modules/audio_coding/codecs/opus/audio_coder_opus_common.h"
 #include "modules/audio_coding/codecs/opus/audio_encoder_opus.h"
-#include "modules/video_coding/codecs/vp8/include/vp8.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "media/engine/simulcast_encoder_adapter.h"
@@ -68,269 +66,6 @@
 #include "pulsebeam-webrtc-sys/native/execution.h"
 
 namespace pulsebeam::webrtc_sys {
-
-struct CodecDecoderObservations {
-  void Hit(std::uint64_t FfiDecoderStatistics::*field) {
-    std::lock_guard lock(mutex);
-    ObserveLocked();
-    ++(value.*field);
-  }
-  void Observe() {
-    std::lock_guard lock(mutex);
-    ObserveLocked();
-  }
-  void Input(const std::uint8_t* data, std::size_t size) {
-    std::lock_guard lock(mutex);
-    ObserveLocked();
-    ++value.input_packets;
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ data[i]) * 1099511628211ULL;
-    value.last_input_hash = hash;
-  }
-  FfiDecoderStatistics Snapshot() const {
-    std::lock_guard lock(mutex);
-    return value;
-  }
- private:
-  void ObserveLocked() {
-    const auto current = std::this_thread::get_id();
-    if (!thread) {
-      thread = current;
-      value.thread_token = native_codec_thread_token();
-    } else if (*thread != current) {
-      ++value.thread_mismatches;
-    }
-  }
-  mutable std::mutex mutex;
-  std::optional<std::thread::id> thread;
-  FfiDecoderStatistics value{};
-};
-
-namespace {
-class ObservedVp8Decoder final : public webrtc::VideoDecoder {
- public:
-  ObservedVp8Decoder(std::unique_ptr<webrtc::VideoDecoder> decoder,
-                    std::shared_ptr<CodecDecoderObservations> observations)
-      : callback_(observations), decoder_(std::move(decoder)),
-        observations_(std::move(observations)) {}
-  bool Configure(const Settings& settings) override {
-    observations_->Hit(&FfiDecoderStatistics::configure_calls);
-    Settings serial = settings;
-    serial.set_number_of_cores(1);
-    const bool result = decoder_->Configure(serial);
-    if (!result) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-    return result;
-  }
-  std::int32_t Decode(const webrtc::EncodedImage& image,
-                      std::int64_t render_time_ms) override {
-    observations_->Hit(&FfiDecoderStatistics::decode_calls);
-    observations_->Input(image.data(), image.size());
-    const auto result = decoder_->Decode(image, render_time_ms);
-    if (result < 0) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-    return result;
-  }
-  std::int32_t Decode(const webrtc::EncodedImage& image, bool missing,
-                      std::int64_t render_time_ms) override {
-    observations_->Hit(&FfiDecoderStatistics::decode_calls);
-    observations_->Input(image.data(), image.size());
-    const auto result = decoder_->Decode(image, missing, render_time_ms);
-    if (result < 0) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-    return result;
-  }
-  std::int32_t RegisterDecodeCompleteCallback(
-      webrtc::DecodedImageCallback* callback) override {
-    observations_->Observe();
-    callback_.target = callback;
-    return decoder_->RegisterDecodeCompleteCallback(callback ? &callback_ : nullptr);
-  }
-  std::int32_t Release() override {
-    observations_->Observe();
-    decoder_->RegisterDecodeCompleteCallback(nullptr);
-    callback_.target = nullptr;
-    return decoder_->Release();
-  }
-  DecoderInfo GetDecoderInfo() const override { return decoder_->GetDecoderInfo(); }
-  const char* ImplementationName() const override { return decoder_->ImplementationName(); }
- private:
-  class Callback final : public webrtc::DecodedImageCallback {
-   public:
-    explicit Callback(std::shared_ptr<CodecDecoderObservations> observations)
-        : observations_(std::move(observations)) {}
-    std::int32_t Decoded(webrtc::VideoFrame& frame) override {
-      observations_->Hit(&FfiDecoderStatistics::decoded_outputs);
-      if (!target) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-      const auto result = target->Decoded(frame);
-      if (result < 0) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-      return result;
-    }
-    std::int32_t Decoded(webrtc::VideoFrame& frame, std::int64_t time_ms) override {
-      observations_->Hit(&FfiDecoderStatistics::decoded_outputs);
-      if (!target) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-      const auto result = target->Decoded(frame, time_ms);
-      if (result < 0) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-      return result;
-    }
-    void Decoded(webrtc::VideoFrame& frame, std::optional<std::int32_t> time_ms,
-                 std::optional<std::uint8_t> qp) override {
-      observations_->Hit(&FfiDecoderStatistics::decoded_outputs);
-      if (target) target->Decoded(frame, time_ms, qp);
-    }
-    webrtc::DecodedImageCallback* target = nullptr;
-   private:
-    std::shared_ptr<CodecDecoderObservations> observations_;
-  };
-  // Keep the callback proxy alive while the underlying decoder is destroyed.
-  Callback callback_;
-  std::unique_ptr<webrtc::VideoDecoder> decoder_;
-  std::shared_ptr<CodecDecoderObservations> observations_;
-};
-
-class ObservedVp8Factory final : public webrtc::VideoDecoderFactory {
- public:
-  explicit ObservedVp8Factory(std::shared_ptr<CodecDecoderObservations> observations)
-      : observations_(std::move(observations)) {}
-  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return {webrtc::SdpVideoFormat("VP8")};
-  }
-  CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
-      bool reference_scaling, std::optional<webrtc::Resolution>) const override {
-    return {absl::EqualsIgnoreCase(format.name, "VP8") && !reference_scaling, false};
-  }
-  std::unique_ptr<webrtc::VideoDecoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpVideoFormat& format) override {
-    if (!absl::EqualsIgnoreCase(format.name, "VP8")) return nullptr;
-    observations_->Hit(&FfiDecoderStatistics::decoder_creations);
-    return std::make_unique<ObservedVp8Decoder>(
-        webrtc::CreateVp8Decoder(env), observations_);
-  }
- private:
-  std::shared_ptr<CodecDecoderObservations> observations_;
-};
-
-class ObservedOpusDecoder final : public webrtc::AudioDecoder {
- public:
-  ObservedOpusDecoder(std::unique_ptr<webrtc::AudioDecoder> decoder,
-                     std::shared_ptr<CodecDecoderObservations> observations)
-      : decoder_(std::move(decoder)), observations_(std::move(observations)) {}
-  std::vector<ParseResult> ParsePayload(webrtc::Buffer&& payload,
-                                        std::uint32_t timestamp) override {
-    observations_->Observe();
-    observations_->Input(payload.data(), payload.size());
-    auto frames = decoder_->ParsePayload(std::move(payload), timestamp);
-    for (auto& result : frames) {
-      if (result.frame) result.frame = std::make_unique<Frame>(
-          decoder_, std::move(result.frame), observations_);
-    }
-    return frames;
-  }
-  void Reset() override { observations_->Observe(); decoder_->Reset(); }
-  int SampleRateHz() const override { return decoder_->SampleRateHz(); }
-  std::size_t Channels() const override { return decoder_->Channels(); }
-  int ErrorCode() override { return decoder_->ErrorCode(); }
-  int PacketDuration(const std::uint8_t* data, std::size_t size) const override {
-    return decoder_->PacketDuration(data, size);
-  }
-  int PacketDurationRedundant(const std::uint8_t* data, std::size_t size) const override {
-    return decoder_->PacketDurationRedundant(data, size);
-  }
-  bool PacketHasFec(const std::uint8_t* data, std::size_t size) const override {
-    return decoder_->PacketHasFec(data, size);
-  }
-  bool HasDecodePlc() const override { return decoder_->HasDecodePlc(); }
-  std::size_t DecodePlc(std::size_t frames, std::int16_t* decoded) override {
-    observations_->Observe();
-    return decoder_->DecodePlc(frames, decoded);
-  }
-  void GeneratePlc(std::size_t samples, webrtc::BufferT<std::int16_t>* output) override {
-    observations_->Observe(); decoder_->GeneratePlc(samples, output);
-  }
- protected:
-  int DecodeInternal(const std::uint8_t* data, std::size_t size, int rate,
-                     std::int16_t* decoded, SpeechType* speech) override {
-    observations_->Hit(&FfiDecoderStatistics::decode_calls);
-    // The wrapper's nonvirtual public Decode has already checked capacity
-    // against the same delegated PacketDuration/Channels before reaching here.
-    observations_->Input(data, size);
-    const int result = decoder_->Decode(data, size, rate,
-        std::numeric_limits<std::size_t>::max(), decoded, speech);
-    CountResult(result);
-    return result;
-  }
-  int DecodeRedundantInternal(const std::uint8_t* data, std::size_t size, int rate,
-                     std::int16_t* decoded, SpeechType* speech) override {
-    observations_->Hit(&FfiDecoderStatistics::decode_calls);
-    observations_->Input(data, size);
-    const int result = decoder_->DecodeRedundant(data, size, rate,
-        std::numeric_limits<std::size_t>::max(), decoded, speech);
-    CountResult(result);
-    return result;
-  }
- private:
-  class Frame final : public EncodedAudioFrame {
-   public:
-    Frame(std::shared_ptr<webrtc::AudioDecoder> decoder,
-          std::unique_ptr<EncodedAudioFrame> frame,
-          std::shared_ptr<CodecDecoderObservations> observations)
-        : decoder_(std::move(decoder)), frame_(std::move(frame)),
-          observations_(std::move(observations)) {}
-    std::size_t Duration() const override { return frame_->Duration(); }
-    bool IsDtxPacket() const override { return frame_->IsDtxPacket(); }
-    std::optional<DecodeResult> Decode(std::span<std::int16_t> output) const override {
-      observations_->Hit(&FfiDecoderStatistics::decode_calls);
-      auto result = frame_->Decode(output);
-      if (!result) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-      else if (result->num_decoded_samples != 0)
-        observations_->Hit(&FfiDecoderStatistics::decoded_outputs);
-      return result;
-    }
-   private:
-    // Frames hold raw decoder pointers upstream. Destroy each frame before
-    // releasing its decoder even if it outlives our wrapping decoder.
-    std::shared_ptr<webrtc::AudioDecoder> decoder_;
-    std::unique_ptr<EncodedAudioFrame> frame_;
-    std::shared_ptr<CodecDecoderObservations> observations_;
-  };
-  void CountResult(int result) {
-    if (result < 0) observations_->Hit(&FfiDecoderStatistics::decode_errors);
-    else if (result > 0) observations_->Hit(&FfiDecoderStatistics::decoded_outputs);
-  }
-  std::shared_ptr<webrtc::AudioDecoder> decoder_;
-  std::shared_ptr<CodecDecoderObservations> observations_;
-};
-
-class ObservedOpusFactory : public webrtc::AudioDecoderFactory {
- public:
-  explicit ObservedOpusFactory(std::shared_ptr<CodecDecoderObservations> observations)
-      : builtin_(webrtc::CreateBuiltinAudioDecoderFactory()),
-        observations_(std::move(observations)) {}
-  std::vector<webrtc::AudioCodecSpec> GetSupportedDecoders() override {
-    auto formats = builtin_->GetSupportedDecoders();
-    std::erase_if(formats, [](const auto& spec) {
-      return !absl::EqualsIgnoreCase(spec.format.name, "opus");
-    });
-    return formats;
-  }
-  bool IsSupportedDecoder(const webrtc::SdpAudioFormat& format) override {
-    return absl::EqualsIgnoreCase(format.name, "opus") && builtin_->IsSupportedDecoder(format);
-  }
-  std::unique_ptr<webrtc::AudioDecoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format) override {
-    return Create(env, format, std::nullopt);
-  }
-  std::unique_ptr<webrtc::AudioDecoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format,
-      std::optional<webrtc::AudioCodecPairId> pair_id) override {
-    if (!IsSupportedDecoder(format)) return nullptr;
-    auto decoder = builtin_->Create(env, format, pair_id);
-    if (!decoder) return nullptr;
-    observations_->Hit(&FfiDecoderStatistics::decoder_creations);
-    return std::make_unique<ObservedOpusDecoder>(std::move(decoder), observations_);
-  }
- private:
-  webrtc::scoped_refptr<webrtc::AudioDecoderFactory> builtin_;
-  std::shared_ptr<CodecDecoderObservations> observations_;
-};
-} // namespace
 
 struct NativeEncodedVideoFrame::State {
   std::uint32_t width = 0, height = 0, rtp_timestamp = 0;
@@ -354,7 +89,6 @@ struct NativeAudioEncoderFactory::State {
 };
 struct NativeAudioDecoderFactory::State {
   webrtc::scoped_refptr<webrtc::AudioDecoderFactory> factory;
-  std::shared_ptr<CodecDecoderObservations> observations;
 };
 
 namespace {
@@ -628,47 +362,6 @@ class RustEncoderFactory final : public webrtc::VideoEncoderFactory {
   RustPlainEncoderFactory plain_;
 };
 
-// Ordered encoded output is observed after libwebrtc's frame buffer makes its
-// selection. Consume the selected frame without decoding or fabricating pixels.
-class EncodedReceiveSink final : public webrtc::VideoDecoder {
- public:
-  bool Configure(const Settings&) override { return true; }
-  std::int32_t Decode(const webrtc::EncodedImage&, std::int64_t) override {
-    return WEBRTC_VIDEO_CODEC_OK;
-  }
-  std::int32_t Decode(const webrtc::EncodedImage&, bool, std::int64_t) override {
-    return WEBRTC_VIDEO_CODEC_OK;
-  }
-  std::int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback*) override {
-    return WEBRTC_VIDEO_CODEC_OK;
-  }
-  std::int32_t Release() override { return WEBRTC_VIDEO_CODEC_OK; }
-  const char* ImplementationName() const override { return "native-ordered-encoded-sink"; }
-};
-
-class EncodedReceiveFactory final : public webrtc::VideoDecoderFactory {
- public:
-  explicit EncodedReceiveFactory(const webrtc::SdpVideoFormat& format) : format_(format) {}
-  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return {format_};
-  }
-  CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
-                                 bool reference_scaling) const override {
-    return {Matches(format_, format) && !reference_scaling, false};
-  }
-  CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
-      bool reference_scaling, std::optional<webrtc::Resolution>) const override {
-    return QueryCodecSupport(format, reference_scaling);
-  }
-  std::unique_ptr<webrtc::VideoDecoder> Create(
-      const webrtc::Environment&, const webrtc::SdpVideoFormat& format) override {
-    if (!Matches(format_, format)) return nullptr;
-    return std::make_unique<EncodedReceiveSink>();
-  }
-
- private:
-  const webrtc::SdpVideoFormat format_;
-};
 } // namespace
 
 NativeEncodedVideoFrame::NativeEncodedVideoFrame(
@@ -961,16 +654,13 @@ NativeVideoEncoderFactory::factory() const noexcept {
   return *factory_;
 }
 NativeVideoDecoderFactory::NativeVideoDecoderFactory(
-    std::unique_ptr<webrtc::VideoDecoderFactory> factory,
-    std::shared_ptr<CodecDecoderObservations> observations) noexcept
-    : factory_(std::move(factory)), observations_(std::move(observations)) {}
+    std::unique_ptr<webrtc::VideoDecoderFactory> factory) noexcept
+    : factory_(std::move(factory)) {}
 NativeVideoDecoderFactory::~NativeVideoDecoderFactory() = default;
 webrtc::VideoDecoderFactory &
 NativeVideoDecoderFactory::factory() const noexcept {
   return *factory_;
 }
-const std::shared_ptr<CodecDecoderObservations>&
-NativeVideoDecoderFactory::observations() const noexcept { return observations_; }
 
 NativeAudioEncoderFactory::NativeAudioEncoderFactory(
     std::unique_ptr<State> state) noexcept
@@ -1011,11 +701,6 @@ new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
                           const FfiCodecFormat& format, bool temporal) noexcept {
   return std::make_unique<NativeVideoEncoderFactory>(
       std::make_unique<RustEncoderFactory>(std::move(factory), ToNative(format), temporal), false);
-}
-std::unique_ptr<NativeVideoDecoderFactory>
-new_encoded_receive_factory(const FfiCodecFormat& format) noexcept {
-  return std::make_unique<NativeVideoDecoderFactory>(
-      std::make_unique<EncodedReceiveFactory>(ToNative(format)));
 }
 namespace {
 // One completed emission, including legacy emissions without a declared level.
@@ -1365,29 +1050,6 @@ new_builtin_video_decoder_factory() noexcept {
   return factory ? std::make_unique<NativeVideoDecoderFactory>(std::move(factory)) : nullptr;
 }
 
-std::unique_ptr<NativeVideoDecoderFactory>
-new_builtin_vp8_decoder_factory() noexcept {
-  auto observations = std::make_shared<CodecDecoderObservations>();
-  return std::make_unique<NativeVideoDecoderFactory>(
-      std::make_unique<ObservedVp8Factory>(observations), observations);
-}
-
-std::unique_ptr<NativeAudioDecoderFactory>
-new_builtin_opus_decoder_factory() noexcept {
-  auto state = std::make_unique<NativeAudioDecoderFactory::State>();
-  state->observations = std::make_shared<CodecDecoderObservations>();
-  state->factory = webrtc::make_ref_counted<ObservedOpusFactory>(state->observations);
-  return std::make_unique<NativeAudioDecoderFactory>(std::move(state));
-}
-
-FfiDecoderStatistics video_decoder_statistics(
-    const NativeVideoDecoderFactory& factory) noexcept {
-  return factory.observations() ? factory.observations()->Snapshot() : FfiDecoderStatistics{};
-}
-FfiDecoderStatistics audio_decoder_statistics(
-    const NativeAudioDecoderFactory& factory) noexcept {
-  return factory.state().observations ? factory.state().observations->Snapshot() : FfiDecoderStatistics{};
-}
 rust::Vec<FfiAudioCodecSpec> audio_encoder_formats(
     const NativeAudioEncoderFactory& factory) noexcept {
   rust::Vec<FfiAudioCodecSpec> result;
@@ -1407,10 +1069,6 @@ rust::Vec<FfiAudioCodecSpec> audio_decoder_formats(
 std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory& factory,
     const FfiSdpAudioFormat& format) noexcept {
   const auto native = ToNative(format);
-  // The observed factory short-circuits every non-Opus name before delegation.
-  if (factory.state().observations && !absl::EqualsIgnoreCase(native.name, "opus")) return 0;
-  // Both currently constructible factory resources use the stock template.
-  // Keep these backend-specific guards off future caller-defined factories.
   // Stock L16 narrows channels before checking the codec name; G711 DCHECKs
   // invalid matching configurations rather than simply returning unsupported.
   if (native.num_channels > static_cast<std::size_t>(std::numeric_limits<int>::max())) return -1;
@@ -1859,16 +1517,14 @@ webrtc::scoped_refptr<webrtc::AudioEncoderFactory>
 NativeInstalledAudioEncoderFactory::factory() const noexcept { return state_->factory; }
 
 std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
-    const NativeAudioEncoderFactory* selected, const NativeEnvironment& environment,
+    const NativeAudioEncoderFactory& selected, const NativeEnvironment& environment,
     std::shared_ptr<rust::Box<Environment>> dependencies,
     bool production_system_clock) noexcept {
   auto context = std::make_shared<InstalledAudioEncoderContext>();
   context->rust_dependencies = std::move(dependencies);
   context->environment = clone_environment(environment);
-  context->selected = selected
-      ? std::make_unique<NativeAudioEncoderFactory>(
-            std::make_unique<NativeAudioEncoderFactory::State>(selected->state()))
-      : new_builtin_audio_encoder_factory();
+  context->selected = std::make_unique<NativeAudioEncoderFactory>(
+      std::make_unique<NativeAudioEncoderFactory::State>(selected.state()));
   if (production_system_clock) {
     context->production_clock_lease = new_production_lease();
     if (!context->production_clock_lease) return nullptr;
@@ -2073,10 +1729,6 @@ FfiDecodedAudio audio_frame_decode(const NativeDecodableAudioFrame& frame) noexc
   result.speech_type = static_cast<std::int32_t>(decoded->speech_type);
   result.status = 1;
   return result;
-}
-
-std::uint64_t native_codec_thread_token() noexcept {
-  return static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 }
 
 bool video_scalability_mode_valid(rust::Str name) noexcept {

@@ -749,7 +749,7 @@ fn assert_decoded_opus(first: pulsebeam_rtc_simulation::EncodedAudioFrame) -> an
     let env = Environment::builder().build()?;
     let mut format = SdpAudioFormat::new(b"opus".to_vec(), 48_000, 2);
     format.parameters.insert(b"stereo".to_vec(), b"0".to_vec());
-    let decoder = AudioDecoderFactory::builtin_opus()?
+    let decoder = AudioDecoderFactory::builtin()?
         .create(&env, &format)?
         .context("stock mono Opus decoder")?;
     let decoded = decoder

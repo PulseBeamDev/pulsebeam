@@ -224,9 +224,6 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver(
     const NativePeerConnection& peer, const NativeVideoTrack& track,
     std::uint8_t direction, rust::Slice<const rust::String> rids,
     std::uint8_t& error_type, rust::String& error) noexcept;
-bool peer_remove_track(const NativePeerConnection& peer,
-                       const NativeRtpSender& sender,
-                       std::uint8_t& error_type, rust::String& error) noexcept;
 std::unique_ptr<NativeRtpTransceiver> peer_take_transceiver(
     const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept;
 std::unique_ptr<NativeRtpReceiver> peer_take_receiver(

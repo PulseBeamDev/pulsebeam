@@ -385,18 +385,6 @@ impl VideoTrack {
             crate::decoded_video_observer::ObserverStatus,
         )>,
     ) -> Result<VideoSink, PeerError> {
-        if self
-            .inner
-            ._peer
-            .as_ref()
-            .is_some_and(|peer| peer._factory.encoded_video_receive_only())
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "factory only receives encoded video; decoded sinks are unavailable"
-                    .into(),
-            });
-        }
         let factory = self.origin_factory().native();
         let (native, observer_status) = if let Some((observer, status)) = observer {
             (

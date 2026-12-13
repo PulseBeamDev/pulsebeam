@@ -508,18 +508,6 @@ pub(super) mod ffi {
         data: Vec<u8>,
     }
 
-    struct FfiDecoderStatistics {
-        decoder_creations: u64,
-        configure_calls: u64,
-        decode_calls: u64,
-        input_packets: u64,
-        last_input_hash: u64,
-        decoded_outputs: u64,
-        decode_errors: u64,
-        thread_token: u64,
-        thread_mismatches: u64,
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     enum AudioDeviceLayer {
         Headless,
@@ -1239,19 +1227,12 @@ pub(super) mod ffi {
             format: &FfiCodecFormat,
             temporal: bool,
         ) -> UniquePtr<NativeVideoEncoderFactory>;
-        fn new_encoded_receive_factory(
-            format: &FfiCodecFormat,
-        ) -> UniquePtr<NativeVideoDecoderFactory>;
         fn new_builtin_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
         fn new_opus_carrier_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
         fn audio_encoder_opus_handoff_failures(factory: &NativeAudioEncoderFactory) -> u64;
         fn new_builtin_audio_decoder_factory() -> UniquePtr<NativeAudioDecoderFactory>;
         fn new_builtin_video_encoder_factory() -> UniquePtr<NativeVideoEncoderFactory>;
         fn new_builtin_video_decoder_factory() -> UniquePtr<NativeVideoDecoderFactory>;
-        fn new_builtin_vp8_decoder_factory() -> UniquePtr<NativeVideoDecoderFactory>;
-        fn new_builtin_opus_decoder_factory() -> UniquePtr<NativeAudioDecoderFactory>;
-        fn video_decoder_statistics(factory: &NativeVideoDecoderFactory) -> FfiDecoderStatistics;
-        fn audio_decoder_statistics(factory: &NativeAudioDecoderFactory) -> FfiDecoderStatistics;
         fn audio_encoder_formats(factory: &NativeAudioEncoderFactory) -> Vec<FfiAudioCodecSpec>;
         fn audio_encoder_query(
             factory: &NativeAudioEncoderFactory,
@@ -1310,7 +1291,6 @@ pub(super) mod ffi {
         fn audio_frame_duration(frame: &NativeDecodableAudioFrame) -> usize;
         fn audio_frame_is_dtx(frame: &NativeDecodableAudioFrame) -> bool;
         fn audio_frame_decode(frame: &NativeDecodableAudioFrame) -> FfiDecodedAudio;
-        fn native_codec_thread_token() -> u64;
         fn video_scalability_mode_valid(name: &str) -> bool;
         fn same_video_codec(offer: &FfiCodecFormat, requested: &FfiCodecFormat) -> bool;
         fn native_encoded_frame_width(frame: &NativeEncodedVideoFrame) -> u32;
@@ -1341,10 +1321,8 @@ pub(super) mod ffi {
             network_manager: *const NativeNetworkManagerProvider,
             loopback_only: bool,
             packet_socket_factory: *const NativePacketSocketFactoryProvider,
-            audio_encoder: *const NativeAudioEncoderFactory,
-            audio_decoder: *const NativeAudioDecoderFactory,
-            video_encoder: *const NativeVideoEncoderFactory,
-            video_decoder: *const NativeVideoDecoderFactory,
+            audio_encoder: &NativeAudioEncoderFactory,
+            video_encoder: &NativeVideoEncoderFactory,
             video_creation_environment: Box<Environment>,
             production_system_clock: bool,
             audio_layer: AudioDeviceLayer,
@@ -1640,12 +1618,6 @@ pub(super) mod ffi {
             error_type: &mut u8,
             error: &mut String,
         ) -> UniquePtr<NativeRtpTransceiver>;
-        fn peer_remove_track(
-            peer: &NativePeerConnection,
-            sender: &NativeRtpSender,
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
         fn peer_take_transceiver(
             peer: &NativePeerConnection,
             arrival_id: u64,

@@ -1377,17 +1377,6 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver(
   return wrap_rtp_transceiver(result.MoveValue());
 }
 
-bool peer_remove_track(const NativePeerConnection& peer,
-                       const NativeRtpSender& sender,
-                       std::uint8_t& error_type, rust::String& error) noexcept {
-  auto result = peer.peer()->RemoveTrackOrError(sender.state()->sender);
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  return true;
-}
-
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept {
   auto state = std::make_unique<NativeRtpSender::State>();

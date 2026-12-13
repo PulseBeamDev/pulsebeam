@@ -2948,7 +2948,7 @@ pub fn stock_opus_packet() -> Vec<u8> {
 
 pub fn assert_decoded_stock_opus(payload: Vec<u8>, timestamp: u32) {
     let env = Environment::builder().build().expect("decoder environment");
-    let factory = AudioDecoderFactory::builtin_opus().expect("stock decoder factory");
+    let factory = AudioDecoderFactory::builtin().expect("stock decoder factory");
     let decoder = factory
         .create(&env, &mono_opus())
         .expect("stock Opus decoder")

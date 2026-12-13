@@ -393,14 +393,8 @@ pub(crate) use crate::panic_payload::discard as discard_panic_payload;
 struct EncoderFactoryInner {
     native: cxx::UniquePtr<ffi::NativeVideoEncoderFactory>,
 }
-enum DecoderSelection {
-    Stock,
-    ObservedVp8,
-    Encoded,
-}
 struct DecoderFactoryInner {
     native: cxx::UniquePtr<ffi::NativeVideoDecoderFactory>,
-    selection: DecoderSelection,
 }
 
 // SAFETY: the native factories share only immutable configuration and synchronized input state.
@@ -450,49 +444,12 @@ impl VideoEncoderFactoryHandle {
 }
 
 impl VideoDecoderFactoryHandle {
-    /// Select all built-in video decoders available in the pinned artifact.
-    /// This is not the single-thread VP8-only selection used by controlled
-    /// media. Codec discovery and support stay native and artifact-dependent.
     pub fn builtin() -> Result<Self, CodecError> {
-        Self::from_native(
-            ffi::new_builtin_video_decoder_factory(),
-            DecoderSelection::Stock,
-        )
-    }
-
-    fn from_native(
-        native: cxx::UniquePtr<ffi::NativeVideoDecoderFactory>,
-        selection: DecoderSelection,
-    ) -> Result<Self, CodecError> {
+        let native = ffi::new_builtin_video_decoder_factory();
         if native.is_null() {
             return Err(CodecError::ConstructionFailed);
         }
-        Ok(Self(Arc::new(DecoderFactoryInner { native, selection })))
-    }
-
-    pub(crate) fn encoded_receive(format: &VideoCodecFormat) -> Result<Self, CodecError> {
-        Self::from_native(
-            ffi::new_encoded_receive_factory(&to_ffi_format(format)),
-            DecoderSelection::Encoded,
-        )
-    }
-
-    pub(crate) fn is_encoded_receive_only(&self) -> bool {
-        matches!(self.0.selection, DecoderSelection::Encoded)
-    }
-
-    /// Select the pinned real libvpx VP8 software decoder, with no other codecs
-    /// or hardware fallback. The pinned decoder uses one libvpx thread.
-    pub fn builtin_vp8() -> Result<Self, CodecError> {
-        Self::from_native(
-            ffi::new_builtin_vp8_decoder_factory(),
-            DecoderSelection::ObservedVp8,
-        )
-    }
-
-    pub fn decoder_statistics(&self) -> Option<DecoderStatistics> {
-        matches!(self.0.selection, DecoderSelection::ObservedVp8)
-            .then(|| DecoderStatistics::from(ffi::video_decoder_statistics(self.native())))
+        Ok(Self(Arc::new(DecoderFactoryInner { native })))
     }
     pub(crate) fn native(&self) -> &ffi::NativeVideoDecoderFactory {
         self.0.native.as_ref().expect("validated decoder factory")
@@ -505,7 +462,6 @@ struct AudioEncoderFactoryInner {
 }
 struct AudioDecoderFactoryInner {
     native: cxx::UniquePtr<ffi::NativeAudioDecoderFactory>,
-    builtin_opus: bool,
 }
 // SAFETY: upstream audio codec factories are ref-counted, thread-safe factory interfaces.
 unsafe impl Send for AudioEncoderFactoryInner {}
@@ -620,19 +576,6 @@ impl AudioEncoderFactory {
     }
 }
 impl AudioDecoderFactory {
-    /// Select only the pinned real software Opus decoder. Parsed primary and
-    /// FEC frames retain their decoder and preserve upstream decode behavior.
-    pub fn builtin_opus() -> Result<Self, CodecError> {
-        let native = ffi::new_builtin_opus_decoder_factory();
-        if native.is_null() {
-            Err(CodecError::ConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(AudioDecoderFactoryInner {
-                native,
-                builtin_opus: true,
-            })))
-        }
-    }
     /// Complete native advertised formats and implementation metadata. This is
     /// an owned snapshot, not inferred from selected Opus configuration.
     pub fn supported_decoders(&self) -> Vec<crate::AudioCodecSpec> {
@@ -676,21 +619,12 @@ impl AudioDecoderFactory {
         })
     }
 
-    pub fn decoder_statistics(&self) -> Option<DecoderStatistics> {
-        self.0
-            .builtin_opus
-            .then(|| DecoderStatistics::from(ffi::audio_decoder_statistics(self.native())))
-    }
-
     pub fn builtin() -> Result<Self, CodecError> {
         let native = ffi::new_builtin_audio_decoder_factory();
         if native.is_null() {
             Err(CodecError::ConstructionFailed)
         } else {
-            Ok(Self(Arc::new(AudioDecoderFactoryInner {
-                native,
-                builtin_opus: false,
-            })))
+            Ok(Self(Arc::new(AudioDecoderFactoryInner { native })))
         }
     }
     pub fn is_available(&self) -> bool {
@@ -701,48 +635,6 @@ impl AudioDecoderFactory {
             .native
             .as_ref()
             .expect("validated audio decoder factory")
-    }
-}
-
-/// Owned observations from the selected real software decoder factories.
-/// Counts include parsed audio frame decoding, not only legacy decode entry
-/// points. Thread tokens are process-local diagnostic identities, not replay
-/// values; mismatches compare actual native thread identities without hashing.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DecoderStatistics {
-    pub decoder_creations: u64,
-    pub configure_calls: u64,
-    pub decode_calls: u64,
-    /// Decoder-input packet/access-unit count (audio parsing includes FEC).
-    pub input_packets: u64,
-    /// FNV-1a of the most recent compressed decoder input, for observing
-    /// byte-preserving encoded input. This is not a cryptographic checksum.
-    pub last_input_hash: u64,
-    pub decoded_outputs: u64,
-    pub decode_errors: u64,
-    pub thread_token: u64,
-    pub thread_mismatches: u64,
-}
-
-impl DecoderStatistics {
-    pub fn current_thread_token() -> u64 {
-        ffi::native_codec_thread_token()
-    }
-}
-
-impl From<ffi::FfiDecoderStatistics> for DecoderStatistics {
-    fn from(value: ffi::FfiDecoderStatistics) -> Self {
-        Self {
-            decoder_creations: value.decoder_creations,
-            configure_calls: value.configure_calls,
-            decode_calls: value.decode_calls,
-            input_packets: value.input_packets,
-            last_input_hash: value.last_input_hash,
-            decoded_outputs: value.decoded_outputs,
-            decode_errors: value.decode_errors,
-            thread_token: value.thread_token,
-            thread_mismatches: value.thread_mismatches,
-        }
     }
 }
 

@@ -46,8 +46,6 @@ struct FfiAudioPacketInfo;
 struct FfiAudioPlc;
 class NativeEnvironment;
 struct FfiEncodedVideoMetadata;
-struct FfiDecoderStatistics;
-struct CodecDecoderObservations;
 struct RustVideoEncoderFactory;
 struct Environment;
 
@@ -129,16 +127,12 @@ std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
 class NativeVideoDecoderFactory final {
 public:
   explicit NativeVideoDecoderFactory(
-      std::unique_ptr<webrtc::VideoDecoderFactory> factory,
-      std::shared_ptr<CodecDecoderObservations> observations = nullptr) noexcept;
+      std::unique_ptr<webrtc::VideoDecoderFactory> factory) noexcept;
   ~NativeVideoDecoderFactory();
   webrtc::VideoDecoderFactory &factory() const noexcept;
-  const std::shared_ptr<CodecDecoderObservations> &
-  observations() const noexcept;
 
 private:
   std::unique_ptr<webrtc::VideoDecoderFactory> factory_;
-  std::shared_ptr<CodecDecoderObservations> observations_;
 };
 
 class NativeAudioEncoderFactory final {
@@ -187,7 +181,7 @@ private:
   std::unique_ptr<State> state_;
 };
 std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
-    const NativeAudioEncoderFactory*, const NativeEnvironment&,
+    const NativeAudioEncoderFactory&, const NativeEnvironment&,
     std::shared_ptr<rust::Box<Environment>>, bool production_system_clock) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failure_observer(
     const NativeInstalledAudioEncoderFactory&) noexcept;
@@ -256,8 +250,6 @@ audio_frame_decode(const NativeDecodableAudioFrame &frame) noexcept;
 std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
                           const FfiCodecFormat&, bool temporal) noexcept;
-std::unique_ptr<NativeVideoDecoderFactory>
-new_encoded_receive_factory(const FfiCodecFormat& format) noexcept;
 std::unique_ptr<NativeAudioEncoderFactory>
 new_builtin_audio_encoder_factory() noexcept;
 std::unique_ptr<NativeAudioEncoderFactory>
@@ -270,14 +262,6 @@ std::unique_ptr<NativeVideoEncoderFactory>
 new_builtin_video_encoder_factory() noexcept;
 std::unique_ptr<NativeVideoDecoderFactory>
 new_builtin_video_decoder_factory() noexcept;
-std::unique_ptr<NativeVideoDecoderFactory>
-new_builtin_vp8_decoder_factory() noexcept;
-std::unique_ptr<NativeAudioDecoderFactory>
-new_builtin_opus_decoder_factory() noexcept;
-FfiDecoderStatistics
-video_decoder_statistics(const NativeVideoDecoderFactory &factory) noexcept;
-FfiDecoderStatistics
-audio_decoder_statistics(const NativeAudioDecoderFactory &factory) noexcept;
 rust::Vec<FfiAudioCodecSpec>
 audio_encoder_formats(const NativeAudioEncoderFactory &factory) noexcept;
 FfiAudioEncoderQuery
@@ -305,7 +289,6 @@ rust::Vec<FfiAudioCodecSpec>
 audio_decoder_formats(const NativeAudioDecoderFactory &factory) noexcept;
 std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory &factory,
                                     const FfiSdpAudioFormat &format) noexcept;
-std::uint64_t native_codec_thread_token() noexcept;
 
 bool same_video_codec(const FfiCodecFormat&, const FfiCodecFormat&) noexcept;
 bool video_scalability_mode_valid(rust::Str name) noexcept;

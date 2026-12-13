@@ -53,58 +53,47 @@ fn builtin_decoder_query_rejects_aborting_or_overflowing_configurations() {
         .parameters
         .insert(b"channel_mapping".to_vec(), b"0,1".to_vec());
     assert_eq!(factory.is_supported_decoder(&ordinary), Ok(true));
-
-    let opus_only = AudioDecoderFactory::builtin_opus().unwrap();
-    // This factory filters names before entering the builtin parser at all.
-    assert_eq!(
-        opus_only.is_supported_decoder(&SdpAudioFormat::new(b"PCMU".to_vec(), 8000, usize::MAX)),
-        Ok(false)
-    );
 }
 
 #[test]
 fn builtin_decoder_queries_return_complete_native_opus_spec() {
-    for factory in [
-        AudioDecoderFactory::builtin().unwrap(),
-        AudioDecoderFactory::builtin_opus().unwrap(),
-    ] {
-        let specs = factory.supported_decoders();
-        let opus = specs
-            .iter()
-            .find(|s| s.format.name.eq_ignore_ascii_case(b"opus"))
-            .unwrap();
-        assert_eq!(opus.format.clockrate_hz, 48_000);
-        assert_eq!(opus.format.num_channels, 2);
-        assert_eq!(
-            opus.format.parameters.get(b"minptime".as_slice()).unwrap(),
-            b"10"
-        );
-        assert_eq!(
-            opus.format
-                .parameters
-                .get(b"useinbandfec".as_slice())
-                .unwrap(),
-            b"1"
-        );
-        assert_eq!(
-            opus.info,
-            AudioCodecInfo {
-                sample_rate_hz: 48_000,
-                num_channels: 1,
-                default_bitrate_bps: 64_000,
-                min_bitrate_bps: 6_000,
-                max_bitrate_bps: 510_000,
-                allow_comfort_noise: false,
-                supports_network_adaption: true,
-            }
-        );
-        assert_eq!(factory.is_supported_decoder(&opus.format), Ok(true));
-        assert_eq!(
-            factory.is_supported_decoder(&SdpAudioFormat::new(b"not-a-codec".to_vec(), 48_000, 2)),
-            Ok(false)
-        );
-        let retained = specs.clone();
-        drop(factory);
-        assert_eq!(retained, specs);
-    }
+    let factory = AudioDecoderFactory::builtin().unwrap();
+    let specs = factory.supported_decoders();
+    let opus = specs
+        .iter()
+        .find(|s| s.format.name.eq_ignore_ascii_case(b"opus"))
+        .unwrap();
+    assert_eq!(opus.format.clockrate_hz, 48_000);
+    assert_eq!(opus.format.num_channels, 2);
+    assert_eq!(
+        opus.format.parameters.get(b"minptime".as_slice()).unwrap(),
+        b"10"
+    );
+    assert_eq!(
+        opus.format
+            .parameters
+            .get(b"useinbandfec".as_slice())
+            .unwrap(),
+        b"1"
+    );
+    assert_eq!(
+        opus.info,
+        AudioCodecInfo {
+            sample_rate_hz: 48_000,
+            num_channels: 1,
+            default_bitrate_bps: 64_000,
+            min_bitrate_bps: 6_000,
+            max_bitrate_bps: 510_000,
+            allow_comfort_noise: false,
+            supports_network_adaption: true,
+        }
+    );
+    assert_eq!(factory.is_supported_decoder(&opus.format), Ok(true));
+    assert_eq!(
+        factory.is_supported_decoder(&SdpAudioFormat::new(b"not-a-codec".to_vec(), 48_000, 2)),
+        Ok(false)
+    );
+    let retained = specs.clone();
+    drop(factory);
+    assert_eq!(retained, specs);
 }

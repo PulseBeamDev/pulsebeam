@@ -440,15 +440,6 @@ impl EncodedVideoInput {
         self.encoder.clone()
     }
 
-    /// Register this wire format for encoded-only reception. Attach an ordered
-    /// encoded sink before media. A no-output decoder lets libwebrtc perform native
-    /// reference finding and frame-buffer ordering, but never fabricates decoded
-    /// pixels; decoded sinks remain rejected. Closing interception does not
-    /// enable decoded delivery, and a closed encoded sink cannot be reattached.
-    pub fn encoded_receive_factory(&self) -> Result<crate::VideoDecoderFactoryHandle, CodecError> {
-        crate::VideoDecoderFactoryHandle::encoded_receive(&self.format)
-    }
-
     pub fn create_source_with_profile(
         &self,
         factory: &PeerConnectionFactory,
