@@ -1,5 +1,5 @@
 //! One real native peer, one RTC connection, no ongoing server SDP.
-use super::{complete, is_twcc};
+use super::{Native, apply_answer, gathered_offer, is_twcc, native_peer, publish_opus};
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc::{
     ConnectionConfig, ConnectionEntropy, Event, LocalCandidate, NetworkInput, Output,
@@ -8,13 +8,11 @@ use pulsebeam_rtc::{
     SdpOffer, TransmitTarget,
 };
 use pulsebeam_webrtc_sys::{
-    AudioDecoderFactory, AudioEncoderFactory, ControlledSimulatedNetwork, ControlledWorld,
-    DataChannelConfiguration, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
-    DataChannelState, EncodedAudioSink, EncodedAudioSource, IceGatheringState, NetworkAddress,
-    NetworkError, OpusInputFrame, PeerConfiguration, PeerConnection, PeerConnectionEvent,
-    PeerConnectionFactory, RtcStatsClass, RtcStatsValues, RtpSender, RtpTransceiver,
-    RtpTransceiverDirection, SessionDescription, SessionDescriptionType, SimulatedUdpSocket,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoSink, VideoSource,
+    ControlledSimulatedNetwork, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
+    DataChannelMessage, DataChannelSendResult, DataChannelState, MediaType, NetworkAddress,
+    NetworkError, OpusInputFrame, RtcStatsClass, RtcStatsValues, RtpTransceiverDirection,
+    SessionDescription, SessionEvent, SessionPeerId, SessionReceiverId, SessionSenderId,
+    SessionSourceId, SessionTransceiverId, SimulatedUdpSocket, VideoFrame,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -22,12 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn sender_rtcp(transceiver: &RtpTransceiver) -> client::RtcpParameters {
-    let actual = transceiver.sender().get_parameters().rtcp();
+fn sender_rtcp(session: &mut Native, transceiver: SessionTransceiverId) -> client::RtcpParameters {
+    let sender = session.sender(transceiver).unwrap();
+    let actual = session.get_sender_parameters(sender).unwrap().rtcp();
     assert!(actual.mux());
     let cname = actual.cname_bytes();
     let cname = if cname.is_empty() {
-        transceiver.applied_local_cname_bytes()
+        session
+            .transceiver_applied_local_cname(transceiver)
+            .unwrap()
     } else {
         Some(cname)
     };
@@ -208,21 +209,19 @@ fn configuration_patch(
     patch
 }
 
-fn local_offer(world: &ControlledWorld, peer: &PeerConnection) -> SessionDescription {
-    // Re-parsing serialized RID SDP loses native StreamParams CNAME. Let the
-    // SDK apply its owned description before copying the signaling snapshot.
-    complete(world, peer, peer.set_local_description_auto().unwrap());
-    for _ in 0..2000 {
-        world.pump(512);
-        if peer.ice_gathering_state() == IceGatheringState::Complete {
-            return peer.descriptions().unwrap().pending_local.unwrap();
-        }
-        world.advance(Duration::from_millis(1)).unwrap();
-    }
-    panic!("ICE gathering stalled")
+fn local_offer(
+    world: &ControlledWorld,
+    session: &mut Native,
+    peer: SessionPeerId,
+) -> SessionDescription {
+    // Re-parsing serialized RID SDP loses native StreamParams CNAME. Apply the owned description first.
+    let setting = session.set_local_description_auto(peer).unwrap();
+    gathered_offer(world, session, peer, setting)
 }
 
 struct Pump<'a> {
+    session: Native,
+    peer: SessionPeerId,
     world: &'a ControlledWorld,
     network: &'a ControlledSimulatedNetwork,
     socket: &'a SimulatedUdpSocket,
@@ -361,13 +360,14 @@ impl Pump<'_> {
             self.world.advance(Duration::from_millis(1)).unwrap();
         }
     }
-    fn audio(&mut self, source: &EncodedAudioSource, frames: u32) {
+    fn audio(&mut self, source: SessionSourceId, frames: u32) {
         for _ in 0..frames {
             let timestamp = u32::try_from(self.world.now().as_millis())
                 .unwrap()
                 .wrapping_mul(48);
-            source
+            self.session
                 .push_opus_at(
+                    source,
                     &OpusInputFrame {
                         data: vec![0xf8, 0xff, 0xfe],
                         rtp_timestamp: timestamp,
@@ -393,24 +393,11 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         .register_endpoint(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
         .unwrap();
     let socket = server_endpoint.bind_udp(41000).unwrap();
-    let factory = world
-        .peer_factory_builder()
-        .unwrap()
-        .network_manager(client_endpoint.network_manager().unwrap())
-        .packet_socket_factory(client_endpoint.packet_socket_factory().unwrap())
-        .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
-        .audio_decoder_factory(AudioDecoderFactory::builtin_opus().unwrap())
-        .video_encoder_factory(VideoEncoderFactoryHandle::builtin().unwrap())
-        .video_decoder_factory(VideoDecoderFactoryHandle::builtin().unwrap())
-        .build()
+    let (mut session, peer) = native_peer(&world, &client_endpoint, None);
+    let channel = session
+        .create_channel(peer, "continuity", DataChannelConfiguration::default())
         .unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration::default())
-        .unwrap();
-    let channel = peer
-        .create_data_channel("continuity", DataChannelConfiguration::default())
-        .unwrap();
-    let bootstrap = local_offer(&world, &peer);
+    let bootstrap = local_offer(&world, &mut session, peer);
     assert!(
         client::inspect(&bootstrap.sdp)
             .unwrap()
@@ -442,16 +429,10 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         client::Limits::default(),
     )
     .unwrap();
-    complete(
-        &world,
-        &peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: accepted.answer.as_str().into(),
-        })
-        .unwrap(),
-    );
+    apply_answer(&world, &mut session, peer, accepted.answer.as_str());
     let mut pump = Pump {
+        session,
+        peer,
         world: &world,
         network: &network,
         socket: &socket,
@@ -474,35 +455,25 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         .set_rtp_capabilities(server_profile)
         .unwrap();
     pump.drive(500);
-    assert!(pump.connected && channel.state() == DataChannelState::Open);
+    assert!(
+        pump.connected && pump.session.channel_state(channel).unwrap() == DataChannelState::Open
+    );
     assert_eq!(
-        channel.send(DataChannelMessage::text("before media")),
+        pump.session
+            .send(channel, DataChannelMessage::text("before media"))
+            .unwrap(),
         DataChannelSendResult::Sent
     );
     pump.drive(100);
     assert_eq!(pump.data.len(), 1);
-    let source = factory.create_encoded_audio_source(1).unwrap();
-    let track = factory
-        .create_encoded_audio_track("dynamic-opus", &source)
-        .unwrap();
-    let transceiver = peer
-        .add_audio_transceiver(&track, RtpTransceiverDirection::SendReceive)
-        .unwrap();
-    assert!(transceiver.applied_local_cname_bytes().is_none());
-    let mono = peer
-        .audio_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .find(|codec| {
-            codec.name().eq_ignore_ascii_case("opus")
-                && codec
-                    .parameters()
-                    .iter()
-                    .any(|p| p.key == "stereo" && p.value == "0")
-        })
-        .unwrap();
-    transceiver.set_audio_codec_preferences(&[mono]).unwrap();
-    let offer = local_offer(&world, &peer);
+    let (source, transceiver) = publish_opus(&mut pump.session, peer, "dynamic-opus");
+    assert!(
+        pump.session
+            .transceiver_applied_local_cname(transceiver)
+            .unwrap()
+            .is_none()
+    );
+    let offer = local_offer(&world, &mut pump.session, peer);
     let media = client::inspect(&offer.sdp)
         .unwrap()
         .into_iter()
@@ -531,21 +502,14 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
             }],
         )
         .unwrap();
-    complete(
-        &world,
-        &peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: candidate.answer().into(),
-        })
-        .unwrap(),
-    );
+    apply_answer(pump.world, &mut pump.session, pump.peer, candidate.answer());
     let audio_candidate = candidate.id();
     context
         .finish(audio_candidate, client::ApplyOutcome::Applied)
         .unwrap();
-    let sink = transceiver.receiver().attach_encoded_audio_sink().unwrap();
-    pump.audio(&source, 5);
+    let sink = pump.session.receiver(transceiver).unwrap();
+    pump.session.attach_encoded_audio(sink).unwrap();
+    pump.audio(source, 5);
     assert!(
         pump.received.is_empty(),
         "sender traffic before declaration is not admission"
@@ -553,9 +517,19 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     let mut observed = context.bindings().unwrap().publications[0]
         .encodings
         .clone();
-    observed[0].primary = transceiver.sender().get_parameters().encodings()[0].ssrc();
+    let sender = pump.session.sender(transceiver).unwrap();
+    observed[0].primary = pump
+        .session
+        .get_sender_parameters(sender)
+        .unwrap()
+        .encodings()[0]
+        .ssrc();
     context
-        .observe_sender(&media.mid, &observed, &sender_rtcp(&transceiver))
+        .observe_sender(
+            &media.mid,
+            &observed,
+            &sender_rtcp(&mut pump.session, transceiver),
+        )
         .unwrap();
     let configuration = configuration(context.bindings().unwrap());
     assert_eq!(configuration.outbound[0].encodings[0].primary, 1);
@@ -563,14 +537,14 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         .configure_rtp(configuration.clone())
         .unwrap();
     pump.echo_mids.insert(media.mid.clone(), media.mid.clone());
-    pump.audio(&source, 10);
+    pump.audio(source, 10);
     assert!(pump.received.len() >= 10);
     assert!(pump.received.iter().all(|(mid, p)| mid == &media.mid
         && p.header.ssrc == configuration.inbound[0].encodings[0].primary
         && p.header.payload_type == selected.payload_type
         && p.payload.as_ref() == [0xf8, 0xff, 0xfe]));
     let mut decoded = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {
         assert_eq!(frame.data, [0xf8, 0xff, 0xfe]);
         decoded += 1;
     }
@@ -604,12 +578,14 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         })
         .unwrap();
     pump.drive(100);
-    while sink.try_next_frame().is_some() {}
+    while pump.session.try_audio_frame(sink).unwrap().is_some() {}
     let before = pump.received.len();
-    pump.audio(&source, 5);
-    assert!(pump.received.len() > before && sink.try_next_frame().is_none());
+    pump.audio(source, 5);
+    assert!(pump.received.len() > before && pump.session.try_audio_frame(sink).unwrap().is_none());
     assert_eq!(
-        channel.send(DataChannelMessage::text("during pause")),
+        pump.session
+            .send(channel, DataChannelMessage::text("during pause"))
+            .unwrap(),
         DataChannelSendResult::Sent
     );
     pump.drive(100);
@@ -623,9 +599,9 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     pump.echo_mids.insert(media.mid.clone(), media.mid.clone());
     pump.output_sources
         .insert(media.mid.clone(), vec![0xf8, 0xff, 0xfe, 0]);
-    pump.audio(&source, 5);
+    pump.audio(source, 5);
     let mut switched = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {
         assert_eq!(frame.data, [0xf8, 0xff, 0xfe, 0]);
         switched += 1;
     }
@@ -647,7 +623,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     assert!(stats.connection.rtp_bytes_in_flight < stats.connection.transmitted_rtp_bytes);
     assert_eq!(pump.data.len(), 2);
     let mut echoed = Vec::new();
-    while let Some(event) = channel.try_next_event() {
+    while let Some(event) = pump.session.try_channel_event(channel).unwrap() {
         if let DataChannelEvent::Message(message) = event {
             echoed.push(message);
         }
@@ -660,33 +636,22 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         ]
     );
     let feedback_before_video = pump.feedback;
-    video_cycles(
-        &world,
-        &peer,
-        &factory,
-        &mut context,
-        &mut pump,
-        &source,
-        &configuration,
-    );
+    video_cycles(&mut context, &mut pump, source, &configuration);
     encoding_cycles(
-        &world,
-        &peer,
-        &factory,
         &mut context,
         &mut pump,
-        &source,
-        (&configuration, &sink, audio_candidate),
+        source,
+        (&configuration, sink, audio_candidate),
     );
     assert!(pump.feedback > feedback_before_video);
     let final_message = DataChannelMessage::text("after encodings and repair");
     assert_eq!(
-        channel.send(final_message.clone()),
+        pump.session.send(channel, final_message.clone()).unwrap(),
         DataChannelSendResult::Sent
     );
     pump.drive(100);
     let mut echoed = Vec::new();
-    while let Some(event) = channel.try_next_event() {
+    while let Some(event) = pump.session.try_channel_event(channel).unwrap() {
         if let DataChannelEvent::Message(message) = event {
             echoed.push(message);
         }
@@ -694,7 +659,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     assert_eq!(echoed, vec![final_message]);
     assert_eq!(pump.data.len(), 3);
     let mut reference_frames = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {
         assert_eq!(frame.data, [0xf8, 0xff, 0xfe, 0]);
         reference_frames += 1;
     }
@@ -702,28 +667,23 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         reference_frames > 0,
         "reference source continues through video and encoding updates"
     );
-    peer.close().unwrap();
-    assert!(transceiver.applied_local_cname_bytes().is_none());
+    pump.session.close_peer(peer).unwrap();
+    assert!(
+        pump.session
+            .transceiver_applied_local_cname(transceiver)
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn reconcile(
-    world: &ControlledWorld,
-    peer: &PeerConnection,
     context: &mut client::Context,
     pump: &mut Pump<'_>,
     offer: &str,
     requests: &[client::Preparation],
 ) -> client::Bindings {
     let candidate = context.prepare(offer, requests).unwrap();
-    complete(
-        world,
-        peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: candidate.answer().into(),
-        })
-        .unwrap(),
-    );
+    apply_answer(pump.world, &mut pump.session, pump.peer, candidate.answer());
     context
         .finish(candidate.id(), client::ApplyOutcome::Applied)
         .unwrap();
@@ -796,8 +756,8 @@ fn reconcile(
 }
 
 fn video_frames(
-    source: &VideoSource,
-    audio: &EncodedAudioSource,
+    source: SessionSourceId,
+    audio: SessionSourceId,
     pump: &mut Pump<'_>,
     value: u8,
     count: u32,
@@ -806,8 +766,8 @@ fn video_frames(
 }
 
 fn video_frames_sized(
-    source: &VideoSource,
-    audio: &EncodedAudioSource,
+    source: SessionSourceId,
+    audio: SessionSourceId,
     pump: &mut Pump<'_>,
     value: u8,
     count: u32,
@@ -818,8 +778,9 @@ fn video_frames_sized(
         let area = usize::try_from(width * height).unwrap();
         let mut pixels = vec![value; area];
         pixels.resize(area * 3 / 2, 128);
-        source
-            .push_frame(
+        pump.session
+            .push_raw_video(
+                source,
                 &VideoFrame::i420(
                     width,
                     height,
@@ -838,9 +799,9 @@ fn video_frames_sized(
     pump.drive(200);
 }
 
-fn assert_pixels(sink: &VideoSink, value: u8) -> usize {
+fn assert_pixels(session: &mut Native, sink: SessionReceiverId, value: u8) -> usize {
     let mut received = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = session.try_raw_video_frame(sink).unwrap() {
         let y = usize::try_from(frame.width * frame.height).unwrap();
         let pixels = frame.buffer.as_bytes();
         let mean =
@@ -874,12 +835,12 @@ fn wire_rtp(payload: &[u8]) -> Option<WireRtp> {
 }
 
 fn isolated_frame_repair(
-    source: &VideoSource,
-    audio: &EncodedAudioSource,
+    source: SessionSourceId,
+    audio: SessionSourceId,
     pump: &mut Pump<'_>,
     upstream: u32,
     output: &RtpBinding,
-    sink: &VideoSink,
+    sink: SessionReceiverId,
 ) -> WireRtp {
     let repair_ssrc = output.encodings[0].repair.unwrap();
     let repair_pt = output.codec.repair_payload_type.unwrap();
@@ -900,8 +861,9 @@ fn isolated_frame_repair(
         })
         .collect();
     pixels.resize(128 * 128 * 3 / 2, 128);
-    source
-        .push_frame(
+    pump.session
+        .push_raw_video(
+            source,
             &VideoFrame::i420(
                 128,
                 128,
@@ -920,7 +882,7 @@ fn isolated_frame_repair(
     let mut recovered = 0;
     while pump.world.now() < deadline && recovered == 0 {
         pump.audio(audio, 1);
-        recovered += assert_pixels(sink, 128);
+        recovered += assert_pixels(&mut pump.session, sink, 128);
     }
     let dropped = pump
         .dropped_primary
@@ -957,17 +919,16 @@ fn isolated_frame_repair(
 }
 
 fn observed_encodings(
-    peer: &PeerConnection,
     pump: &mut Pump<'_>,
-    sender: &RtpSender,
+    sender: SessionSenderId,
     binding: &client::Binding,
 ) -> Vec<client::Encoding> {
-    let parameters = sender.parameters().unwrap();
-    let request = peer.request_sender_stats(sender).unwrap();
+    let parameters = pump.session.sender_parameters(sender).unwrap();
+    let request = pump.session.request_sender_stats(sender).unwrap();
     for _ in 0..2_000 {
         pump.drive(1);
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::Stats(snapshot) = event {
+        while let Some(event) = pump.session.try_peer_event(pump.peer).unwrap() {
+            if let SessionEvent::Stats(snapshot) = event {
                 assert_eq!(snapshot.operation_id, request);
                 let values: Vec<_> = snapshot
                     .report
@@ -1071,14 +1032,14 @@ fn publication_passage(pump: &Pump<'_>, start: usize, binding: &RtpBinding) {
 }
 
 fn assert_reference_audio_passage(
-    pump: &Pump<'_>,
+    pump: &mut Pump<'_>,
     start: usize,
-    sink: &EncodedAudioSink,
+    sink: SessionReceiverId,
     reference: &RtpBinding,
 ) {
     publication_passage(pump, start, reference);
     let mut frames = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {
         assert_eq!(frame.data, [0xf8, 0xff, 0xfe, 0]);
         frames += 1;
     }
@@ -1089,51 +1050,48 @@ fn assert_reference_audio_passage(
 }
 
 fn encoding_cycles(
-    world: &ControlledWorld,
-    peer: &PeerConnection,
-    factory: &PeerConnectionFactory,
     context: &mut client::Context,
     pump: &mut Pump<'_>,
-    audio: &EncodedAudioSource,
-    reference: (&RtpConfiguration, &EncodedAudioSink, client::CandidateId),
+    audio: SessionSourceId,
+    reference: (&RtpConfiguration, SessionReceiverId, client::CandidateId),
 ) {
     let (reference, audio_sink, stale_candidate) = reference;
-    let codecs: Vec<_> = peer
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| {
-            codec.format().name == "VP8" || codec.format().name.eq_ignore_ascii_case("rtx")
-        })
-        .collect();
+    let codecs = video_codecs(&pump.session, "VP8");
     let mut sources = Vec::new();
     let mut transceivers = Vec::new();
     for index in 0..3 {
-        let source = factory.create_video_source().unwrap();
-        let track = factory
-            .create_video_track(&format!("encoding-{index}"), &source)
-            .unwrap();
+        let source = pump.session.create_raw_video_source().unwrap();
         let rids = if index == 2 {
             vec!["f".into(), "h".into()]
         } else {
             vec![]
         };
-        let transceiver = peer
-            .add_video_transceiver_with_rids(&track, RtpTransceiverDirection::SendOnly, &rids)
+        let transceiver = pump
+            .session
+            .publish_video(
+                pump.peer,
+                source,
+                &format!("encoding-{index}"),
+                RtpTransceiverDirection::SendOnly,
+                &rids,
+            )
             .unwrap();
-        transceiver.set_codec_preferences(&codecs).unwrap();
+        pump.session
+            .set_rtp_codec_preferences(transceiver, &codecs)
+            .unwrap();
         sources.push(source);
         transceivers.push(transceiver);
     }
-    peer.set_bitrate(Some(3_000_000), Some(3_000_000), Some(5_000_000))
+    pump.session
+        .set_peer_bitrate(pump.peer, Some(3_000_000), Some(3_000_000), Some(5_000_000))
         .unwrap();
-    let offer = local_offer(world, peer);
+    let offer = local_offer(pump.world, &mut pump.session, pump.peer);
     let sections = client::inspect(&offer.sdp).unwrap();
     let requests: Vec<_> = transceivers
         .iter()
         .enumerate()
         .map(|(index, transceiver)| {
-            let mid = transceiver.mid().unwrap();
+            let mid = pump.session.transceiver_mid(*transceiver).unwrap().unwrap();
             let section = sections.iter().find(|section| section.mid == mid).unwrap();
             client::Preparation {
                 mid,
@@ -1159,7 +1117,11 @@ fn encoding_cycles(
         })
         .collect();
     let candidate = context.prepare(&offer.sdp, &requests).unwrap();
-    let rid_mid = transceivers[2].mid().unwrap();
+    let rid_mid = pump
+        .session
+        .transceiver_mid(transceivers[2])
+        .unwrap()
+        .unwrap();
     let rid_binding = candidate
         .bindings()
         .publications
@@ -1172,15 +1134,7 @@ fn encoding_cycles(
         !rid_binding.complete(),
         "RID preparation is not sender-identity admission"
     );
-    complete(
-        world,
-        peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: candidate.answer().into(),
-        })
-        .unwrap(),
-    );
+    apply_answer(pump.world, &mut pump.session, pump.peer, candidate.answer());
     let live_audio = context.bindings().unwrap().clone();
     assert_eq!(
         context.finish(stale_candidate, client::ApplyOutcome::Applied),
@@ -1190,10 +1144,10 @@ fn encoding_cycles(
     context
         .finish(candidate.id(), client::ApplyOutcome::Applied)
         .unwrap();
-    while audio_sink.try_next_frame().is_some() {}
+    while pump.session.try_audio_frame(audio_sink).unwrap().is_some() {}
     let before_declaration = pump.received.len();
     for (index, source) in sources.iter().enumerate() {
-        video_frames_sized(source, audio, pump, 70 + index as u8 * 50, 8, 640, 360);
+        video_frames_sized(*source, audio, pump, 70 + index as u8 * 50, 8, 640, 360);
     }
     assert!(
         pump.received[before_declaration..]
@@ -1206,10 +1160,15 @@ fn encoding_cycles(
         rid_binding.rtcp.cname.is_none(),
         "RID SDP must exercise omitted CNAME"
     );
-    let native_cname = transceivers[2].applied_local_cname_bytes().unwrap();
+    let native_cname = pump
+        .session
+        .transceiver_applied_local_cname(transceivers[2])
+        .unwrap()
+        .unwrap();
     assert!(!native_cname.is_empty());
-    let observations = observed_encodings(peer, pump, &transceivers[2].sender(), &rid_binding);
-    let actual_rtcp = sender_rtcp(&transceivers[2]);
+    let sender = pump.session.sender(transceivers[2]).unwrap();
+    let observations = observed_encodings(pump, sender, &rid_binding);
+    let actual_rtcp = sender_rtcp(&mut pump.session, transceivers[2]);
     assert_eq!(
         actual_rtcp.cname.as_deref().unwrap().as_bytes(),
         native_cname
@@ -1232,8 +1191,8 @@ fn encoding_cycles(
     assert_eq!(tiers.len(), 2);
     assert_ne!(tiers[0].encodings[0].primary, tiers[1].encodings[0].primary);
     let declared = configuration(&accepted);
-    let unchanged_descriptions = peer.descriptions().unwrap();
-    while audio_sink.try_next_frame().is_some() {}
+    let unchanged_descriptions = pump.session.descriptions(pump.peer).unwrap();
+    while pump.session.try_audio_frame(audio_sink).unwrap().is_some() {}
     assert_eq!(
         pump.connection.rtp_configuration().as_ref(),
         Some(reference)
@@ -1247,7 +1206,7 @@ fn encoding_cycles(
     );
     let start = pump.received.len();
     for (index, source) in sources.iter().enumerate() {
-        video_frames_sized(source, audio, pump, 70 + index as u8 * 50, 8, 640, 360);
+        video_frames_sized(*source, audio, pump, 70 + index as u8 * 50, 8, 640, 360);
     }
     for binding in declared
         .inbound
@@ -1275,14 +1234,14 @@ fn encoding_cycles(
         );
     }
     assert_reference_audio_passage(pump, start, audio_sink, &reference.inbound[0]);
-    let tier = |transceiver: &RtpTransceiver| {
-        let mid = transceiver.mid().unwrap();
+    let mut tier = |transceiver: &SessionTransceiverId| {
+        let mid = pump.session.transceiver_mid(*transceiver).unwrap().unwrap();
         declared.inbound.iter().find(|b| b.mid == mid).unwrap()
     };
     let mut collision = tier(&transceivers[0]).clone();
     collision.encodings[0].primary = rid_config.encodings[0].repair.unwrap();
     let would_remove = tier(&transceivers[1]);
-    while audio_sink.try_next_frame().is_some() {}
+    while pump.session.try_audio_frame(audio_sink).unwrap().is_some() {}
     assert_eq!(
         pump.connection.update_rtp(RtpConfigurationPatch {
             inbound: vec![collision],
@@ -1296,16 +1255,17 @@ fn encoding_cycles(
         Some(&declared)
     );
     let start = pump.received.len();
-    video_frames_sized(&sources[1], audio, pump, 120, 4, 640, 360);
+    video_frames_sized(sources[1], audio, pump, 120, 4, 640, 360);
     publication_passage(pump, start, would_remove);
     assert_reference_audio_passage(pump, start, audio_sink, &reference.inbound[0]);
 
     for active in [false, true] {
-        let sender = transceivers[2].sender();
-        let mut parameters = sender.parameters().unwrap();
+        let mut parameters = pump.session.sender_parameters(sender).unwrap();
         parameters.encodings[0].active = active;
         parameters.encodings[0].max_bitrate_bps = Some(400_000);
-        sender.set_parameters(parameters).unwrap();
+        pump.session
+            .set_sender_parameters(sender, parameters)
+            .unwrap();
         let current = context
             .bindings()
             .unwrap()
@@ -1314,7 +1274,7 @@ fn encoding_cycles(
             .find(|binding| binding.mid == rid_mid)
             .unwrap()
             .clone();
-        let parameters = sender.parameters().unwrap();
+        let parameters = pump.session.sender_parameters(sender).unwrap();
         let mut observed = current.encodings.clone();
         for encoding in &mut observed {
             let runtime = parameters
@@ -1326,7 +1286,11 @@ fn encoding_cycles(
             encoding.runtime.max_bitrate = runtime.max_bitrate_bps.map(u64::from);
         }
         context
-            .observe_sender(&rid_mid, &observed, &sender_rtcp(&transceivers[2]))
+            .observe_sender(
+                &rid_mid,
+                &observed,
+                &sender_rtcp(&mut pump.session, transceivers[2]),
+            )
             .unwrap();
         let current = configuration(context.bindings().unwrap());
         pump.connection
@@ -1342,7 +1306,7 @@ fn encoding_cycles(
             .unwrap();
         pump.audio(audio, 2);
         let start = pump.received.len();
-        video_frames_sized(&sources[2], audio, pump, 170, 8, 640, 360);
+        video_frames_sized(sources[2], audio, pump, 170, 8, 640, 360);
         let rid = current
             .inbound
             .iter()
@@ -1355,7 +1319,7 @@ fn encoding_cycles(
                 (new.primary, new.repair, &new.rid)
             );
         }
-        let descriptions = peer.descriptions().unwrap();
+        let descriptions = pump.session.descriptions(pump.peer).unwrap();
         assert_eq!(
             descriptions.current_local,
             unchanged_descriptions.current_local
@@ -1365,58 +1329,64 @@ fn encoding_cycles(
             unchanged_descriptions.current_remote
         );
     }
-    for transceiver in &transceivers {
-        transceiver.stop().unwrap();
+    for transceiver in transceivers {
+        pump.session.stop_standard(transceiver).unwrap();
     }
-    let offer = local_offer(world, peer);
-    let retired = reconcile(world, peer, context, pump, &offer.sdp, &[]);
+    let offer = local_offer(pump.world, &mut pump.session, pump.peer);
+    let retired = reconcile(context, pump, &offer.sdp, &[]);
     assert_eq!(configuration(&retired), *reference);
 }
 
+fn video_codecs(session: &Native, name: &str) -> Vec<pulsebeam_webrtc_sys::RtpCodecCapability> {
+    session
+        .get_rtp_sender_capabilities(MediaType::Video)
+        .unwrap()
+        .codecs()
+        .into_iter()
+        .filter(|codec| {
+            let base = codec.base_codec();
+            let actual = base.name_bytes();
+            let params = base.parameters();
+            let has =
+                |key: &[u8], value: &[u8]| params.iter().any(|p| p.key == key && p.value == value);
+            actual.eq_ignore_ascii_case(b"rtx")
+                || (actual == name.as_bytes()
+                    && match name {
+                        "H264" => {
+                            has(b"packetization-mode", b"1") && has(b"profile-level-id", b"42e01f")
+                        }
+                        "VP9" => has(b"profile-id", b"0"),
+                        _ => true,
+                    })
+        })
+        .collect()
+}
+
 fn video_cycles(
-    world: &ControlledWorld,
-    peer: &PeerConnection,
-    factory: &PeerConnectionFactory,
     context: &mut client::Context,
     pump: &mut Pump<'_>,
-    audio: &EncodedAudioSource,
+    audio: SessionSourceId,
     reference: &RtpConfiguration,
 ) {
     let mut previous_primary = None;
     for (index, name) in ["VP8", "H264", "VP9"].into_iter().enumerate() {
-        let source = factory.create_video_source().unwrap();
-        let track = factory
-            .create_video_track(&format!("video-{index}"), &source)
+        let source = pump.session.create_raw_video_source().unwrap();
+        let transceiver = pump
+            .session
+            .publish_video(
+                pump.peer,
+                source,
+                &format!("video-{index}"),
+                RtpTransceiverDirection::SendReceive,
+                &[],
+            )
             .unwrap();
-        let transceiver = peer
-            .add_video_transceiver(&track, RtpTransceiverDirection::SendReceive)
-            .unwrap();
-        let codecs: Vec<_> =
-            peer.video_sender_capabilities()
-                .unwrap()
-                .into_iter()
-                .filter(|codec| {
-                    let format = codec.format();
-                    format.name.eq_ignore_ascii_case("rtx")
-                        || (format.name == name
-                            && (name != "H264"
-                                || format
-                                    .parameters
-                                    .iter()
-                                    .any(|p| p.key == "packetization-mode" && p.value == "1")
-                                    && format.parameters.iter().any(|p| {
-                                        p.key == "profile-level-id" && p.value == "42e01f"
-                                    }))
-                            && (name != "VP9"
-                                || format
-                                    .parameters
-                                    .iter()
-                                    .any(|p| p.key == "profile-id" && p.value == "0")))
-                })
-                .collect();
+        let codecs = video_codecs(&pump.session, name);
         assert!(!codecs.is_empty(), "native {name} capability");
-        transceiver.set_codec_preferences(&codecs).unwrap();
-        let offer = local_offer(world, peer);
+        pump.session
+            .set_rtp_codec_preferences(transceiver, &codecs)
+            .unwrap();
+        let offer = local_offer(pump.world, &mut pump.session, pump.peer);
         let media = client::inspect(&offer.sdp)
             .unwrap()
             .into_iter()
@@ -1434,8 +1404,6 @@ fn video_cycles(
             })
         };
         let bindings = reconcile(
-            world,
-            peer,
             context,
             pump,
             &offer.sdp,
@@ -1467,12 +1435,8 @@ fn video_cycles(
             "fresh codec section must use fresh protection identity"
         );
         previous_primary = Some(primary);
-        let video_sink = transceiver
-            .receiver()
-            .track()
-            .unwrap()
-            .attach_sink()
-            .unwrap();
+        let video_sink = pump.session.receiver(transceiver).unwrap();
+        pump.session.attach_raw_video(video_sink).unwrap();
         pump.echo_mids.insert(media.mid.clone(), media.mid.clone());
         let value = 48 + u8::try_from(index).unwrap() * 64;
         let reference_before = pump
@@ -1480,9 +1444,9 @@ fn video_cycles(
             .iter()
             .filter(|(mid, _)| mid == &reference.inbound[0].mid)
             .count();
-        video_frames(&source, audio, pump, value, 8);
+        video_frames(source, audio, pump, value, 8);
         assert!(
-            assert_pixels(&video_sink, value) > 0,
+            assert_pixels(&mut pump.session, video_sink, value) > 0,
             "real {name} primary passage through RTC and native decoding"
         );
         assert!(pump.received.iter().any(|(mid, packet)| mid == &media.mid
@@ -1503,30 +1467,47 @@ fn video_cycles(
                 .encodings[0]
                 .primary;
             let first_repair =
-                isolated_frame_repair(&source, audio, pump, upstream, output, &video_sink);
-            transceiver
-                .set_direction(RtpTransceiverDirection::Inactive)
+                isolated_frame_repair(source, audio, pump, upstream, output, video_sink);
+            pump.session
+                .set_direction(transceiver, RtpTransceiverDirection::Inactive)
                 .unwrap();
-            let offer = local_offer(world, peer);
-            reconcile(world, peer, context, pump, &offer.sdp, &[]);
+            let offer = local_offer(pump.world, &mut pump.session, pump.peer);
+            reconcile(context, pump, &offer.sdp, &[]);
             pump.echo_mids.remove(&media.mid);
             pump.drive(100);
-            while video_sink.try_next_frame().is_some() {}
+            while pump
+                .session
+                .try_raw_video_frame(video_sink)
+                .unwrap()
+                .is_some()
+            {}
             pump.audio(audio, 3);
-            assert!(video_sink.try_next_frame().is_none());
-            transceiver
-                .set_direction(RtpTransceiverDirection::SendOnly)
+            assert!(
+                pump.session
+                    .try_raw_video_frame(video_sink)
+                    .unwrap()
+                    .is_none()
+            );
+            pump.session
+                .set_direction(transceiver, RtpTransceiverDirection::SendOnly)
                 .unwrap();
-            let offer = local_offer(world, peer);
-            reconcile(world, peer, context, pump, &offer.sdp, &[]);
+            let offer = local_offer(pump.world, &mut pump.session, pump.peer);
+            reconcile(context, pump, &offer.sdp, &[]);
             let before = pump.received.len();
-            video_frames(&source, audio, pump, value, 3);
-            assert!(pump.received.len() > before && video_sink.try_next_frame().is_none());
-            transceiver
-                .set_direction(RtpTransceiverDirection::SendReceive)
+            video_frames(source, audio, pump, value, 3);
+            assert!(
+                pump.received.len() > before
+                    && pump
+                        .session
+                        .try_raw_video_frame(video_sink)
+                        .unwrap()
+                        .is_none()
+            );
+            pump.session
+                .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
                 .unwrap();
-            let offer = local_offer(world, peer);
-            let readded = reconcile(world, peer, context, pump, &offer.sdp, &[]);
+            let offer = local_offer(pump.world, &mut pump.session, pump.peer);
+            let readded = reconcile(context, pump, &offer.sdp, &[]);
             assert_eq!(
                 readded
                     .receptions
@@ -1547,22 +1528,22 @@ fn video_cycles(
                 .request_keyframe(publication.encodings[0].primary.unwrap())
                 .unwrap();
             pump.drive(20);
-            video_frames(&source, audio, pump, value, 4);
+            video_frames(source, audio, pump, value, 4);
             assert!(
-                assert_pixels(&video_sink, value) > 0,
+                assert_pixels(&mut pump.session, video_sink, value) > 0,
                 "duplex re-admission retains native receive continuity"
             );
             let next_repair =
-                isolated_frame_repair(&source, audio, pump, upstream, output, &video_sink);
+                isolated_frame_repair(source, audio, pump, upstream, output, video_sink);
             let repair_delta = next_repair.sequence.wrapping_sub(first_repair.sequence);
             assert!(
                 repair_delta > 0 && repair_delta < 32768,
                 "exact-binding re-admission retains independent RTX numbering"
             );
         }
-        transceiver.stop().unwrap();
-        let offer = local_offer(world, peer);
-        let stopped = reconcile(world, peer, context, pump, &offer.sdp, &[]);
+        pump.session.stop_standard(transceiver).unwrap();
+        let offer = local_offer(pump.world, &mut pump.session, pump.peer);
+        let stopped = reconcile(context, pump, &offer.sdp, &[]);
         assert!(
             !stopped
                 .publications
