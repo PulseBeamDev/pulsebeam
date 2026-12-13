@@ -916,10 +916,11 @@ async fn verify_video(
     let mut pending = None;
     let mut ordered = packet_client::Ordered::new(sink);
     let mut pictures = packet_client::Pictures::new(sink);
-    timeout(Duration::from_secs(4), async {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    pulsebeam_runtime::time::timeout_at(deadline, async {
         loop {
-            let now = Instant::now();
-            tx.client.drive(now, |_, _, _, _| None::<()>)?;
+            let tx_turn = tx.client.turn(Instant::now(), |_, _, _, _| None)?;
+            let mut progressed = false;
             if pending.is_none() {
                 pending = packets
                     .next()
@@ -940,19 +941,34 @@ async fn verify_video(
                         rejected.reason
                     );
                     pending = Some(rejected.packet);
+                } else {
+                    progressed = true;
                 }
             }
+            let now = Instant::now();
             let mut at = now.into();
-            if let Some(pushed) = rx.client.drive(now, |bindings, clock, event, _| {
+            let rx_turn = rx.client.turn(now, |bindings, clock, event, _| {
                 at = clock;
                 let primary = bindings.primary(&event)?;
-                (primary.scope == sink).then(|| ordered.push(at, &primary))
-            })? {
-                ensure!(matches!(pushed, jitter::Push::Queued));
+                (primary.scope == sink)
+                    .then(|| matches!(ordered.push(at, &primary), jitter::Push::Queued))
+            })?;
+            let mut wake = deadline.into_std();
+            for turn in [tx_turn, rx_turn] {
+                match turn {
+                    udp::Turn::Idle(Some(due)) => wake = wake.min(due),
+                    udp::Turn::Idle(None) => {}
+                    udp::Turn::Yield | udp::Turn::Observed(true) => progressed = true,
+                    udp::Turn::Observed(false) => {
+                        anyhow::bail!("Lite video primary rejected by jitter")
+                    }
+                    udp::Turn::Closed(reason) => anyhow::bail!("Lite video closed: {reason:?}"),
+                }
             }
             let released = ordered
                 .poll(at)
                 .map_err(|_| anyhow!("jitter clock regressed"))?;
+            progressed |= released.is_some();
             if let Some(unit) = pictures
                 .poll(at, released)
                 .map_err(|reason| anyhow!("Lite picture: {reason:?}"))?
@@ -964,7 +980,20 @@ async fn verify_video(
                 ensure!(canonical.packetize(&unit.data) == canonical.packetize(frame.encoded));
                 return Ok(());
             }
-            sleep(Duration::from_millis(1)).await;
+            if progressed {
+                pulsebeam_runtime::task::yield_now().await;
+                continue;
+            }
+            for due in ordered.deadline().into_iter().chain(pictures.deadline()) {
+                wake = wake.min(due);
+            }
+            let tx = tx.client.carrier(tx.client.active()?)?;
+            let rx = rx.client.carrier(rx.client.active()?)?;
+            pulsebeam_runtime::select! {
+                result = tx.socket.readable() => result?,
+                result = rx.socket.readable() => result?,
+                () = pulsebeam_runtime::time::sleep_until(wake.into()) => {},
+            }
         }
     })
     .await
