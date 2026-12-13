@@ -20,8 +20,6 @@ pub(crate) enum Resource {
         track_id: String,
     },
     Reception(MediaSlot),
-    #[cfg(test)]
-    DataSubscription(String),
     LogicalReception(MediaSlot),
     LogicalData(TrackSelector),
     ByteReception(TrackSelector),
@@ -33,8 +31,6 @@ impl Resource {
         match self {
             Self::Publication { .. } => "publication",
             Self::Reception(_) | Self::LogicalReception(_) => "media_subscription",
-            #[cfg(test)]
-            Self::DataSubscription(_) => "data_subscription",
             Self::LogicalData(_) | Self::ByteReception(_) => "data_subscription",
             Self::SubscriptionSelector(_) => "subscription_selector",
         }
@@ -68,14 +64,6 @@ impl Resource {
                 MediaSlot::RemoteVideo(_) => subscription.kind == wire::TrackKind::Video as i32,
                 _ => false,
             },
-            #[cfg(test)]
-            (
-                Self::DataSubscription(track),
-                Some(wire::resource_spec::Declaration::Subscription(subscription)),
-            ) => {
-                track == &subscription.publication_id
-                    && subscription.kind == wire::TrackKind::Data as i32
-            }
             (
                 Self::LogicalReception(slot),
                 Some(wire::resource_spec::Declaration::LogicalSubscription(subscription)),
@@ -119,8 +107,6 @@ impl Resource {
                 name.len()
             }
             Self::Reception(_) | Self::LogicalReception(_) | Self::SubscriptionSelector(_) => 0,
-            #[cfg(test)]
-            Self::DataSubscription(track) => track.len(),
             Self::LogicalData(selector) | Self::ByteReception(selector) => selector
                 .room
                 .len()
@@ -772,19 +758,6 @@ impl NativeState {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn apply(&mut self, frame: &[u8]) -> Result<Vec<Change>, SignalingError> {
-        if self.terminal {
-            return Ok(Vec::new());
-        }
-        let codec::NativeFrame::State(batch) =
-            codec::decode_server_frame(frame).map_err(|_| SignalingError::Malformed)?
-        else {
-            return Err(SignalingError::Malformed);
-        };
-        self.apply_batch(batch)
-    }
-
     pub(crate) fn apply_batch(
         &mut self,
         batch: wire::ServerStateBatch,
@@ -1432,11 +1405,6 @@ impl NativeState {
         &self.tracks
     }
 
-    #[cfg(test)]
-    fn initial_complete(&self) -> bool {
-        self.initial_complete
-    }
-
     pub(crate) fn terminal(&self) -> bool {
         self.terminal
     }
@@ -1574,24 +1542,6 @@ impl NativeState {
             live.spec.as_ref()?.settings.as_ref()?.enabled == Some(true),
         )
         .then_some(live)
-    }
-
-    #[cfg(test)]
-    fn converged(&self, resource: &Resource) -> bool {
-        let Some(target) = self.targets.get(resource) else {
-            return false;
-        };
-        let Some(owned) = target
-            .reference
-            .and_then(|reference| self.owned.get(&reference))
-        else {
-            return false;
-        };
-        owned.confirmed.as_ref().is_some_and(|state| {
-            session_effect::evaluation_covers(state.evaluated_revision, owned.sent_revision)
-                && state.rejection.is_none()
-                && accepted_spec(state).is_some_and(|spec| specs_equal(spec, &target.spec))
-        })
     }
 
     fn next_revision(&self) -> Result<u64, SignalingError> {
