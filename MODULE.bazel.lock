@@ -671,7 +671,7 @@
           "FILE:@@//tools/rust/wasm_crates/Cargo.toml a1a93c1f07be58784dcaa2f130e71ed64612d5489306903e81485099be728d41",
           "FILE:@@//Cargo.lock c25293edf2f5df46ff6940703ccf2e5e716a7432aca3bc9f9276213344501076",
           "FILE:@@//Cargo.toml 88e698aa227bc4e0f57b64fc340949476b2ce93a6d332dadd0cf4147347a75fe",
-          "FILE:@@//crates/pulsebeam/Cargo.toml 3b91d083e46029fe01ebf1e3138ed71230b38d86c83eaca85e3f5478c874359c",
+          "FILE:@@//crates/pulsebeam/Cargo.toml 6ce22e466b3ff6cd06fbfdb95ae1e016d091ceee5212fab572d215eb1c59d996",
           "FILE:@@//agents/pulsebeam-agent-quic/Cargo.toml c28bdf2ce47df374899737a9e30614b630f3896b7e98c3253b228373a6e542ae",
           "FILE:@@//agents/pulsebeam-agent-core/Cargo.toml 7856dce38e1dcde19cfb52615065c80206a5c801de7bb3b86bec6e205ff3d7a7",
           "FILE:@@//crates/pulsebeam-core/Cargo.toml dada6e61e69f4b2dc36eed7c9558ab2a79a6a764ea1e499d52790a2cf9ade5ec",

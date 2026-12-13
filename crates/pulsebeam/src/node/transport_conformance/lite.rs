@@ -19,14 +19,18 @@ use pulsebeam_proto::state::{
 };
 use pulsebeam_runtime::time::{Instant, sleep, timeout};
 
-use super::{DATA, Family, ROOM, config};
+use super::{Family, ROOM, config};
 
 struct Peer {
     client: Box<Client>,
     desired: DesiredState,
 }
 
-pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
+pub(super) async fn witness(
+    endpoint: &str,
+    certificate: &[u8],
+    rtc_probe: impl Future<Output = Result<()>>,
+) -> Result<()> {
     const SOURCE: &str = "lite-source";
     const SINK: &str = "lite-sink";
     let http = lite_fixture::client(certificate)?;
@@ -103,7 +107,10 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink)
         .await
         .context("qualify the installed Lite Opus route")?;
-    verify_video(&mut tx, &mut rx, camera.scope, screen.scope).await?;
+    pulsebeam_runtime::try_join!(
+        verify_video(&mut tx, &mut rx, camera.scope, screen.scope),
+        rtc_probe
+    )?;
     for change in tx.change_desired(|desired| {
         desired
             .publications
@@ -970,6 +977,7 @@ async fn verify_opus(
     source: &Installed,
     sink: &Installed,
 ) -> Result<()> {
+    const DATA: &[u8] = &[0xf8, 0xff, 0xfe];
     let payload = bytes::Bytes::from_static(DATA);
     let mut ordered = packet_client::Ordered::new(sink.scope);
     timeout(Duration::from_secs(4), async {

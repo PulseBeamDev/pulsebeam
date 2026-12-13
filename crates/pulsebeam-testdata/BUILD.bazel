@@ -15,16 +15,6 @@ exports_files(
 codec_interop()
 
 filegroup(
-    name = "worker_video_inputs",
-    srcs = [
-        "fixtures/" + codec + "-v1/L1T1/wire." + suffix
-        for codec in ["av1", "vp8", "vp9"]
-        for suffix in ["bin", "tsv"]
-    ],
-    visibility = ["//crates/pulsebeam:__pkg__"],
-)
-
-filegroup(
     name = "layered_pilot_inputs",
     srcs = glob(["fixtures/vp9-pilot/**"]),
     visibility = ["//agents/pulsebeam-agent-core:__pkg__"],

@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[path = "transport_conformance/quic.rs"]
-mod quic;
-#[path = "transport_conformance/worker.rs"]
-mod worker;
+#[path = "transport_conformance/lite.rs"]
+mod lite;
+#[path = "transport_conformance/placement.rs"]
+mod placement;
 
 const CONNECT: Duration = Duration::from_secs(30);
 const DELIVERY: Duration = Duration::from_secs(30);
@@ -623,7 +623,7 @@ async fn witness(
     port: u16,
     candidate: DataWitness,
     migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
-    native_worker: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
+    lite_endpoint: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
     let mode = candidate.topic_mode();
@@ -639,12 +639,13 @@ async fn witness(
     pulsebeam_runtime::time::timeout(DELIVERY, async {
         data.exchange().await?;
         tracing::info!("EXERCISED both recipient application payloads");
-        if let Some((endpoint, certificate)) = native_worker {
-            let rtc_probe = async |payload: &'static [u8]| {
-                data_a.sender.send(payload.to_vec()).await?;
-                received(&data_b.receiver, sender_a, payload).await
+        if let Some((endpoint, certificate)) = lite_endpoint {
+            let rtc_probe = async {
+                const PROBE: &[u8] = b"RTC DATA alongside Lite video";
+                data_a.sender.send(PROBE.to_vec()).await?;
+                received(&data_b.receiver, sender_a, PROBE).await
             };
-            worker::witness(endpoint, port, certificate, rtc_probe).await?;
+            Box::pin(lite::witness(endpoint, certificate.as_ref(), rtc_probe)).await?;
         }
         let lossy = if matches!(candidate, DataWitness::LiveUdp { .. }) {
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
@@ -890,17 +891,14 @@ async fn run(candidate: DataWitness) -> Result<()> {
         Protocol::Tcp => builder.tcp_only(),
     };
     let shutdown = CancellationToken::new();
-    let (builder, placement) = if matches!(candidate, DataWitness::LiveUdp { cross_shard: false }) {
-        let tls = worker::tls()?;
+    let placement = if matches!(candidate, DataWitness::LiveUdp { cross_shard: false }) {
+        let tls = placement::tls()?;
         let https = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://{}", https.local_addr()?);
-        let placement = worker::placement_https(https, tls.https, http_addr, shutdown.clone());
-        (
-            builder.with_native_quic(),
-            Some((origin, tls.certificate, placement)),
-        )
+        let placement = placement::placement_https(https, tls.https, http_addr, shutdown.clone());
+        Some((origin, tls.certificate, placement))
     } else {
-        (builder, None)
+        None
     };
     let advertised = builder.advertised_udp_addrs()?;
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run_bound(

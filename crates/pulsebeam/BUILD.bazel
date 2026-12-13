@@ -924,7 +924,6 @@ rust_test(
     ],
     compile_data = _COMPILE_DATA + [
         "//crates/pulsebeam-rtc:controlled_peer_fixture_source",
-        "//crates/pulsebeam-testdata:worker_video_inputs",
     ],
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
@@ -934,7 +933,7 @@ rust_test(
         "//agents/pulsebeam-agent-lite:packet_client",
         ":lite_fixture",
         "//agents/pulsebeam-agent-native",
-        "//agents/pulsebeam-agent-quic:executor-edge-test",
+        "//agents/pulsebeam-agent-quic",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
         "//crates/pulsebeam-testdata:pulsebeam-testdata",
         "//server/rust:pulsebeam-server",

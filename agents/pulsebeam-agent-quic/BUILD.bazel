@@ -60,17 +60,15 @@ rust_library(
         "@crates//:reqwest",
         "@crates//:tokio",
         "//agents/pulsebeam-agent-core:pulsebeam-agent-core" + ("-sim" if suffix == "-sim" else ""),
-        core,
-        proto,
-        "//crates/pulsebeam-udp:pulsebeam-udp" + udp_suffix,
+        "//crates/pulsebeam-core:pulsebeam-core-http",
+        "//crates/pulsebeam-proto:pulsebeam-proto-json",
+        "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,
     ],
     target_compatible_with = ["@platforms//os:linux"],
-) for suffix, features, core, proto, udp_suffix in [
-    ("", [], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", ""),
-    ("-sim", ["sim"], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", "-sim"),
-    ("-portable", ["portable-scalar"], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", "-portable"),
-    # In-process conformance shares the server's Fabric and wire type identities.
-    ("-edge-test", [], "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", ""),
+) for suffix, features in [
+    ("", []),
+    ("-sim", ["sim"]),
+    ("-portable", ["portable-scalar"]),
 ]]
 
 rust_test(
@@ -137,7 +135,7 @@ rust_binary(
     ],
 )
 
-rust_clippy_test(name = "host_clippy", targets = [":pulsebeam-agent-quic", ":pulsebeam-agent-quic-sim", ":executor", ":executor-edge-test", ":executor-sim", ":unit_tests", ":encoded_worker", ":quiche_explicit_time"])
+rust_clippy_test(name = "host_clippy", targets = [":pulsebeam-agent-quic", ":pulsebeam-agent-quic-sim", ":executor", ":executor-sim", ":unit_tests", ":encoded_worker", ":quiche_explicit_time"])
 rust_clippy_test(name = "portable_clippy", targets = [":executor-portable", ":portable_conformance"])
 test_suite(name = "clippy", tests = [":host_clippy", ":portable_clippy"])
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-quic", ":executor", ":unit_tests", ":encoded_worker", ":quiche_explicit_time"])
