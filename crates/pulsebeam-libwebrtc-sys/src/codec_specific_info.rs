@@ -31,13 +31,18 @@ impl CodecDependencyTemplate {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodecResolution {
+    pub width: i32,
+    pub height: i32,
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CodecDependencyStructure {
     pub structure_id: i32,
     pub num_decode_targets: i32,
     pub num_chains: i32,
     pub decode_target_protected_by_chain: Vec<i32>,
-    pub resolutions: Vec<crate::RtcEventRenderResolution>,
+    pub resolutions: Vec<CodecResolution>,
     pub templates: Vec<CodecDependencyTemplate>,
 }
 impl CodecDependencyStructure {
@@ -50,7 +55,7 @@ impl CodecDependencyStructure {
             resolutions: self
                 .resolutions
                 .iter()
-                .map(|r| ffi::FfiRtcEventResolution {
+                .map(|r| ffi::FfiCodecResolution {
                     width: r.width,
                     height: r.height,
                 })
@@ -71,7 +76,7 @@ impl CodecDependencyStructure {
             resolutions: v
                 .resolutions
                 .into_iter()
-                .map(|r| crate::RtcEventRenderResolution {
+                .map(|r| CodecResolution {
                     width: r.width,
                     height: r.height,
                 })

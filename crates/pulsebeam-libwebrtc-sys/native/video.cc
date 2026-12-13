@@ -1364,85 +1364,6 @@ struct NativeRtpSender::State {
   std::optional<webrtc::RtpParameters> parameters;
 };
 
-
-struct RtpPacketQueue {
-  std::mutex mutex;
-  std::size_t capacity = 0;
-  std::deque<FfiRtpPacketEvent> events;
-  std::uint64_t dropped = 0;
-  void Reset(std::size_t size) { std::lock_guard lock(mutex); capacity = size; events.clear(); dropped = 0; }
-  void Push(std::uint8_t event_type, webrtc::MediaType kind) {
-    std::lock_guard lock(mutex);
-    if (!capacity) return;
-    if (events.size() == capacity) { events.pop_front(); if (dropped != std::numeric_limits<std::uint64_t>::max()) ++dropped; }
-    FfiRtpPacketEvent event{}; event.present = true; event.event_type = event_type; event.media_type = static_cast<std::int32_t>(kind);
-    events.push_back(event);
-  }
-  FfiRtpPacketEvent Take() { std::lock_guard lock(mutex); if (events.empty()) return {}; auto event = events.front(); events.pop_front(); return event; }
-  std::uint64_t TakeDropped() { std::lock_guard lock(mutex); return std::exchange(dropped, 0); }
-};
-struct NativeRtpSenderObserver::State final : webrtc::RtpSenderObserverInterface {
-  webrtc::scoped_refptr<webrtc::RtpSenderInterface> resource;
-  bool registered = false;
-  RtpPacketQueue queue;
-  ~State() override = default;
-  void OnFirstPacketSent(webrtc::MediaType kind) override { queue.Push(0, kind); }
-};
-NativeRtpSenderObserver::NativeRtpSenderObserver(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeRtpSenderObserver::~NativeRtpSenderObserver() {
-  // Serialize removal via the stock signaling proxy before observer/vtable
-  // destruction begins. The Rust owner still retains its peer/factory lease.
-  if (state_->registered) state_->resource->SetObserver(nullptr);
-}
-const std::unique_ptr<NativeRtpSenderObserver::State>& NativeRtpSenderObserver::state() const noexcept { return state_; }
-std::unique_ptr<NativeRtpSenderObserver> rtp_sender_observer(const NativeRtpSender& value) noexcept {
-  auto state = std::make_unique<NativeRtpSenderObserver::State>(); state->resource = value.sender();
-  return std::make_unique<NativeRtpSenderObserver>(std::move(state));
-}
-std::size_t rtp_sender_observer_identity(const NativeRtpSenderObserver& value) noexcept { return reinterpret_cast<std::uintptr_t>(value.state()->resource.get()); }
-bool rtp_sender_observer_register(const NativeRtpSenderObserver& value, std::size_t capacity) noexcept {
-  auto& state = *value.state(); if (!capacity || state.registered) return false;
-  state.queue.Reset(capacity); state.registered = true;
-  // Late registration can synchronously replay; never hold the queue mutex.
-  state.resource->SetObserver(&state); return true;
-}
-void rtp_sender_observer_unregister(const NativeRtpSenderObserver& value) noexcept {
-  auto& state = *value.state(); if (state.registered) { state.resource->SetObserver(nullptr); state.registered = false; }
-}
-FfiRtpPacketEvent rtp_sender_observer_take(const NativeRtpSenderObserver& value) noexcept { return value.state()->queue.Take(); }
-std::uint64_t rtp_sender_observer_take_dropped(const NativeRtpSenderObserver& value) noexcept { return value.state()->queue.TakeDropped(); }
-struct NativeRtpReceiverObserver::State final : webrtc::RtpReceiverObserverInterface {
-  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> resource;
-  bool registered = false;
-  RtpPacketQueue queue;
-  ~State() override = default;
-  void OnFirstPacketReceived(webrtc::MediaType kind) override { queue.Push(1, kind); }
-  void OnFirstPacketReceivedAfterReceptiveChange(webrtc::MediaType kind) override { queue.Push(2, kind); }
-};
-NativeRtpReceiverObserver::NativeRtpReceiverObserver(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeRtpReceiverObserver::~NativeRtpReceiverObserver() {
-  // Serialize removal via the stock signaling proxy before observer/vtable
-  // destruction begins. The Rust owner still retains its peer/factory lease.
-  if (state_->registered) state_->resource->SetObserver(nullptr);
-}
-const std::unique_ptr<NativeRtpReceiverObserver::State>& NativeRtpReceiverObserver::state() const noexcept { return state_; }
-std::unique_ptr<NativeRtpReceiverObserver> rtp_receiver_observer(const NativeRtpReceiver& value) noexcept {
-  auto state = std::make_unique<NativeRtpReceiverObserver::State>(); state->resource = value.receiver();
-  return std::make_unique<NativeRtpReceiverObserver>(std::move(state));
-}
-std::size_t rtp_receiver_observer_identity(const NativeRtpReceiverObserver& value) noexcept { return reinterpret_cast<std::uintptr_t>(value.state()->resource.get()); }
-bool rtp_receiver_observer_register(const NativeRtpReceiverObserver& value, std::size_t capacity) noexcept {
-  auto& state = *value.state(); if (!capacity || state.registered) return false;
-  state.queue.Reset(capacity); state.registered = true;
-  // Late registration can synchronously replay; never hold the queue mutex.
-  state.resource->SetObserver(&state); return true;
-}
-void rtp_receiver_observer_unregister(const NativeRtpReceiverObserver& value) noexcept {
-  auto& state = *value.state(); if (state.registered) { state.resource->SetObserver(nullptr); state.registered = false; }
-}
-FfiRtpPacketEvent rtp_receiver_observer_take(const NativeRtpReceiverObserver& value) noexcept { return value.state()->queue.Take(); }
-std::uint64_t rtp_receiver_observer_take_dropped(const NativeRtpReceiverObserver& value) noexcept { return value.state()->queue.TakeDropped(); }
-
 struct NativeRtpReceiver::State {
   webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
 };
@@ -3309,13 +3230,6 @@ bool rtp_sender_set_video_track(const NativeRtpSender& sender,
 
 bool rtp_sender_clear_track(const NativeRtpSender& sender) noexcept {
   return sender.state()->sender->SetTrack(nullptr);
-}
-std::unique_ptr<NativeRtpSourceList> rtp_receiver_sources(
-    const NativeRtpReceiver& receiver) noexcept {
-  // The SDK receiver proxy supplies its actual SSRC/CSRC observations, without
-  // inferred track associations or guessed joins to stats/packet events.
-  return std::make_unique<NativeRtpSourceList>(
-      receiver.state()->receiver->GetSources());
 }
 std::unique_ptr<NativeRtpParameters> rtp_receiver_parameters_value(
     const NativeRtpReceiver& receiver) noexcept {

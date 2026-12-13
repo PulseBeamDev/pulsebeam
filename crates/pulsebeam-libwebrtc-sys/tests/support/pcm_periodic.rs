@@ -15,8 +15,6 @@ pub(super) struct Report {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub(super) struct Reports {
     pub created: Vec<(usize, i64)>,
-    pub started: Vec<usize>,
-    pub stopped: Vec<usize>,
     pub dropped: Vec<usize>,
     pub packets: Vec<Report>,
 }
@@ -39,7 +37,6 @@ struct Logger {
     peer: usize,
     environment: EventLogEnvironment,
     audit: Shared<Audit>,
-    output: CallbackState<Option<EventLogOutput>>,
 }
 
 impl RtcEventLogFactory for Factory {
@@ -53,69 +50,33 @@ impl RtcEventLogFactory for Factory {
             peer: self.peer,
             environment,
             audit: self.audit.clone(),
-            output: CallbackState::default(),
         })
-    }
-}
-
-pub(super) struct Output;
-impl EventLogOutputSink for Output {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn write(&mut self, _: &[u8]) -> bool {
-        true
     }
 }
 
 impl RtcEventLogger for Logger {
-    fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        self.output.update(|selected| {
-            if selected.is_some() {
-                return false;
-            }
-            *selected = Some(output);
-            self.audit
-                .0
-                .update(|reports| reports.started.push(self.peer));
-            true
-        })
-    }
-    fn stop(&self) {
-        self.output.update(|selected| {
-            if let Some(mut output) = selected.take() {
-                output.flush();
-                self.audit
-                    .0
-                    .update(|reports| reports.stopped.push(self.peer));
-            }
-        });
-    }
-    fn log(&self, event: RtcEvent) {
+    fn log(&self, event: RtcEvent<'_>) {
         let (incoming, bytes) = match event.data() {
             RtcEventData::RtcpPacketIncoming(bytes) => (true, bytes),
             RtcEventData::RtcpPacketOutgoing(bytes) => (false, bytes),
             _ => return,
         };
-        if self.output.read(Option::is_some) {
-            self.audit.0.update(|reports| {
-                reports.packets.push(Report {
-                    peer: self.peer,
-                    incoming,
-                    timestamp_us: event.timestamp_us(),
-                    // Native RtcEvent starts at zero; the SDK stock logger stamps
-                    // it on acceptance. Keep that input unchanged and observe this
-                    // caller logger's boundary using its exact creation environment.
-                    observed_at_us: self.environment.timestamp().microseconds().unwrap(),
-                    bytes,
-                });
+        self.audit.0.update(|reports| {
+            reports.packets.push(Report {
+                peer: self.peer,
+                incoming,
+                timestamp_us: event.timestamp_us(),
+                // Native RtcEvent starts at zero; the SDK stock logger stamps
+                // it on acceptance. Keep that input unchanged and observe this
+                // caller logger's boundary using its exact creation environment.
+                observed_at_us: self.environment.timestamp().microseconds().unwrap(),
+                bytes,
             });
-        }
+        });
     }
 }
 impl Drop for Logger {
     fn drop(&mut self) {
-        self.stop();
         self.audit
             .0
             .update(|reports| reports.dropped.push(self.peer));

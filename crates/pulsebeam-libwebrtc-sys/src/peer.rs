@@ -518,7 +518,6 @@ pub(crate) struct FactorySettings {
     pub(crate) video_decoder: Option<VideoDecoderFactoryHandle>,
     pub(crate) native_audio: bool,
     pub(crate) native_audio_creation: Option<ffi::FfiNativeAudioDeviceCreation>,
-    pub(crate) event_logging: bool,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
     pub(crate) encode_metronome: Option<crate::Metronome>,
     pub(crate) decode_metronome: Option<crate::Metronome>,
@@ -617,28 +616,9 @@ impl PeerConnectionFactoryBuilder {
         self.decode_metronome(&crate::Metronome::from_provider(provider))
     }
 
-    /// Supply a caller-defined native event-log factory. This supersedes the
-    /// built-in selection. Controlled factories require caller-controlled
-    /// implementations of the logger and all retained output destinations.
+    /// Observe native events on the SDK callback sequence.
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
         self.settings.event_log_factory = Some(std::sync::Arc::new(factory));
-        self
-    }
-
-    /// Select the same owning factory registration used for standalone logs.
-    /// An explicit builtin replaces a prior custom registration, and vice versa.
-    pub fn event_log_factory_handle(mut self, factory: &crate::RtcEventLogFactoryHandle) -> Self {
-        self.settings.event_log_factory = factory.registration();
-        self.settings.event_logging = self.settings.event_log_factory.is_none();
-        self
-    }
-
-    /// Supply the pinned built-in event-log factory. Disabled by default.
-    /// Native field trials can disable the implementation. Runtime-bound
-    /// managed factories retire its queues on their creator, using native-ready
-    /// lifecycle progress for the SDK's synchronous stop operation.
-    pub fn event_logging(mut self, enabled: bool) -> Self {
-        self.settings.event_logging = enabled;
         self
     }
 
@@ -1039,10 +1019,6 @@ impl PeerConnectionFactoryBuilder {
                     .native_audio_creation
                     .unwrap_or(ffi::FfiNativeAudioDeviceCreation { layer: 0 }),
                 audio_device_module,
-                self.settings.event_logging,
-                Box::new(crate::RustEventLogRetention {
-                    _environment: environment.clone(),
-                }),
                 optional_ptr(
                     event_log_factory
                         .as_ref()
@@ -1503,8 +1479,6 @@ impl PeerConnectionFactory {
                 closed: Cell::new(false),
                 sender_tracks: RefCell::new(HashMap::new()),
                 audio_sender_tracks: RefCell::new(HashMap::new()),
-                sender_observers: RefCell::new(HashMap::new()),
-                receiver_observers: RefCell::new(HashMap::new()),
             });
             if let Some(driver) = &self.0._controlled_driver {
                 driver.register_peer(&inner);
@@ -2095,10 +2069,6 @@ pub(crate) struct PeerInner {
     pub(crate) closed: Cell<bool>,
     pub(crate) sender_tracks: RefCell<HashMap<usize, SenderTrackLease<VideoTrack>>>,
     pub(crate) audio_sender_tracks: RefCell<HashMap<usize, SenderTrackLease<AudioTrack>>>,
-    pub(crate) sender_observers:
-        RefCell<HashMap<usize, std::rc::Weak<crate::rtp_observers::SenderObserverInner>>>,
-    pub(crate) receiver_observers:
-        RefCell<HashMap<usize, std::rc::Weak<crate::rtp_observers::ReceiverObserverInner>>>,
 }
 
 impl Drop for PeerInner {
@@ -2739,47 +2709,6 @@ impl PeerConnection {
             id,
             ffi::peer_request_sender_stats(self.native(), sender.native(), id.0),
         )
-    }
-
-    /// Start native event logging, consuming the owned output on success or
-    /// failure. `None` selects the engine's default period. Requires an event
-    /// log factory at construction; native kill-switch trials remain effective.
-    pub fn start_event_log(
-        &self,
-        output: crate::EventLogOutput,
-        period: Option<crate::EventLogOutputPeriod>,
-    ) -> Result<(), crate::EventLogError> {
-        if self.inner.closed.get() {
-            return Err(crate::EventLogError::Closed);
-        }
-        let milliseconds = period
-            .map(crate::EventLogOutputPeriod::milliseconds)
-            .transpose()?;
-        match ffi::peer_start_event_log(
-            self.native(),
-            output.into_native(),
-            milliseconds.is_some(),
-            milliseconds.unwrap_or(0),
-        ) {
-            0 => Ok(()),
-            1 => Err(crate::EventLogError::Closed),
-            2 => Err(crate::EventLogError::InactiveOutput),
-            error if error >= 16 => crate::event_log_product::status(error - 16),
-            _ => Err(crate::EventLogError::NativeRejected),
-        }
-    }
-
-    /// Stop and wait until native logging has released the output. Only after
-    /// return is it safe to read, replace, or modify the destination file.
-    pub fn stop_event_log(&self) -> Result<(), crate::EventLogError> {
-        if self.inner.closed.get() {
-            return Err(crate::EventLogError::Closed);
-        }
-        match ffi::peer_stop_event_log(self.native()) {
-            0 => Ok(()),
-            1 => Err(crate::EventLogError::Closed),
-            error => crate::event_log_product::status(error - 16),
-        }
     }
 
     /// Apply libwebrtc's bandwidth-estimation constraints. Values are bits per

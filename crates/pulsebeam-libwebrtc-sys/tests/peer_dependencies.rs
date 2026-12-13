@@ -34,10 +34,6 @@ type ObservedViews = Shared<CallbackState<Vec<FieldTrialsSnapshot>>>;
 struct Observe(ObservedViews);
 struct Noop;
 impl RtcEventLogger for Noop {
-    fn start(&self, _output: EventLogOutput, _period: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
     fn log(&self, _event: RtcEvent) {}
 }
 impl RtcEventLogFactory for Observe {

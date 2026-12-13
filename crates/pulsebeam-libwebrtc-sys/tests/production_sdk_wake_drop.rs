@@ -8,8 +8,6 @@ use std::{
 };
 #[path = "production_sdk_wake_drop/codec_queue.rs"]
 mod codec_queue;
-#[path = "production_sdk_wake_drop/event_queue.rs"]
-mod event_queue;
 
 fn serial_guard() -> MutexGuard<'static, ()> {
     #[allow(
@@ -164,126 +162,6 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
                 );
                 pause_for_native_callback();
             }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ForeignStop {
-    output: CallbackState<Option<EventLogOutput>>,
-    completion: CallbackState<Option<EventLogStopCompletion>>,
-}
-struct ForeignLogger(Shared<ForeignStop>);
-struct ForeignFactory(Shared<ForeignStop>);
-impl RtcEventLogFactory for ForeignFactory {
-    fn create(&self, _: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
-        Box::new(ForeignLogger(self.0.clone()))
-    }
-}
-impl RtcEventLogger for ForeignLogger {
-    fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        self.0.output.update(|slot| *slot = Some(output));
-        true
-    }
-    fn stop(&self) {
-        self.0.output.update(|slot| drop(slot.take()));
-    }
-    fn stop_async(&self, completion: EventLogStopCompletion) {
-        self.stop();
-        self.0.completion.update(|slot| *slot = Some(completion));
-    }
-    fn log(&self, _: RtcEvent) {}
-}
-struct UnwrittenOutput;
-impl EventLogOutputSink for UnwrittenOutput {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn write(&mut self, _: &[u8]) -> bool {
-        false
-    }
-}
-
-#[test]
-fn foreign_native_stop_completion_wake_retires_peerless_and_closed_actor_owners() {
-    use std::{future::Future, pin::Pin, task::Poll};
-    let _serial = serial_guard();
-    for closed in [false, true] {
-        let (trials, released, weak) = Trials::tracked();
-        let mut actor = Session::builder(Default::default())
-            .field_trials(trials)
-            .build()
-            .unwrap();
-        if closed {
-            actor.shutdown().unwrap();
-        }
-        let owner = Shared::new(CallbackState::default());
-        owner.update(|slot| *slot = Some(actor));
-        let finished = Shared::<CallbackFlag>::default();
-        let foreign_wake = Shared::<CallbackFlag>::default();
-        let waker = Waker::from(
-            Shared::new(DropOwner {
-                owner: owner.clone(),
-                caller: std::thread::current().id(),
-                sdk_wake: foreign_wake.clone(),
-                finished: finished.clone(),
-            })
-            .into_arc(),
-        );
-        // This independent selected logger supplies a real native async-stop
-        // completion. Its producer is foreign to all actor-owned SDK queues;
-        // no synthetic Readiness::notify or callback-scope probe is used.
-        let environment = Environment::builder().build().unwrap();
-        let pending = Shared::<ForeignStop>::default();
-        let factory = RtcEventLogFactoryHandle::from_provider(ForeignFactory(pending.clone()));
-        let mut logger = factory.create(&environment).unwrap();
-        logger
-            .start(
-                EventLogOutput::from_sink(UnwrittenOutput),
-                EventLogOutputPeriod::Immediate,
-            )
-            .unwrap();
-        let mut stop = logger.stop_async().unwrap();
-        assert_eq!(
-            Pin::new(&mut stop).poll(&mut Context::from_waker(&waker)),
-            Poll::Pending
-        );
-        let completion = pending
-            .completion
-            .update(Option::take)
-            .expect("native logger did not supply its actual stop completion");
-        std::thread::spawn(move || {
-            assert!(
-                TaskQueueContext::current().is_none(),
-                "not a foreign producer thread"
-            );
-            completion.complete();
-        })
-        .join()
-        .unwrap();
-        assert!(finished.get(Ordering::SeqCst) && foreign_wake.get(Ordering::SeqCst));
-        assert!(owner.read(Option::is_none));
-        assert_eq!(stop.try_take(), Some(Ok(())));
-        drop((stop, logger, factory, environment, pending, waker));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !released.get(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "foreign callback retained the retired actor environment"
-            );
-            pause_for_native_callback();
-        }
-        assert!(weak.upgrade().is_none());
-        loop {
-            if let Ok(world) = ControlledWorld::acquire(946, Duration::from_secs(4)) {
-                drop(world);
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "foreign wake retirement retained SDK role threads/production lease"
-            );
-            pause_for_native_callback();
         }
     }
 }

@@ -598,62 +598,27 @@ impl DeclaredOpusSource {
 
 #[derive(Default)]
 struct InstalledLog {
-    active_outputs: CallbackCount,
-    headers: Shared<CallbackState<Vec<Vec<u8>>>>,
-    incoming: CallbackState<Option<RtcEvent>>,
-    outgoing: CallbackState<Option<RtcEvent>>,
+    incoming: CallbackState<Option<RtcEventRtpPacket>>,
+    outgoing: CallbackState<Option<RtcEventRtpPacket>>,
     configs: CallbackState<Vec<RtcEventStreamConfig>>,
     creations: CallbackCount,
     drops: CallbackCount,
-    stops: CallbackCount,
 }
 struct InstalledLogFactory(Shared<InstalledLog>);
 struct InstalledLogger {
     audit: Shared<InstalledLog>,
-    output: CallbackState<Option<EventLogOutput>>,
 }
-struct InstalledOutput(Shared<CallbackState<Vec<Vec<u8>>>>);
 impl RtcEventLogFactory for InstalledLogFactory {
     fn create(&self, environment: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
         assert!(environment.timestamp().microseconds().unwrap() >= 10_000_000);
         self.0.creations.increment(Ordering::SeqCst);
         Box::new(InstalledLogger {
             audit: self.0.clone(),
-            output: CallbackState::default(),
         })
-    }
-}
-impl EventLogOutputSink for InstalledOutput {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn write(&mut self, bytes: &[u8]) -> bool {
-        self.0.update(|headers| headers.push(bytes.to_vec()));
-        true
     }
 }
 impl RtcEventLogger for InstalledLogger {
-    fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        let mut output = Some(output);
-        self.output.update(|selected| {
-            if selected.is_some() {
-                return false;
-            }
-            *selected = output.take();
-            self.audit.active_outputs.increment(Ordering::SeqCst);
-            true
-        })
-    }
-    fn stop(&self) {
-        self.output.update(|selected| {
-            if let Some(mut output) = selected.take() {
-                output.flush();
-                self.audit.active_outputs.decrement(Ordering::SeqCst);
-            }
-        });
-        self.audit.stops.increment(Ordering::SeqCst);
-    }
-    fn log(&self, event: RtcEvent) {
+    fn log(&self, event: RtcEvent<'_>) {
         let (packet, slot) = match event.data() {
             RtcEventData::AudioSendStreamConfig(config)
             | RtcEventData::AudioReceiveStreamConfig(config) => {
@@ -664,30 +629,15 @@ impl RtcEventLogger for InstalledLogger {
             RtcEventData::RtpPacketOutgoing { packet, .. } => (packet, &self.audit.outgoing),
             _ => return,
         };
-        if event
-            .rtp_extension(RtcEventRtpExtensionKind::AudioLevel)
-            .is_none()
-        {
-            return;
+        if packet.audio_level.is_some() {
+            slot.update(|retained| {
+                retained.get_or_insert(packet);
+            });
         }
-        let mut event = Some(event);
-        slot.update(|retained| {
-            if retained.is_none() {
-                // This caller log writes the actual native event's header bytes,
-                // not a fabricated packet or the stock logger's serialization.
-                self.output.update(|selected| {
-                    if let Some(output) = selected.as_mut() {
-                        assert!(output.write(&packet.raw_header));
-                    }
-                });
-                *retained = event.take();
-            }
-        });
     }
 }
 impl Drop for InstalledLogger {
     fn drop(&mut self) {
-        self.stop();
         self.audit.drops.increment(Ordering::SeqCst);
     }
 }
@@ -767,15 +717,6 @@ fn run_media_with_logs(
                 .create_peer_connection(PeerConfiguration::default())
                 .unwrap(),
         ];
-        if let Some(logs) = logs {
-            for (peer, log) in peers.iter().zip(logs) {
-                peer.start_event_log(
-                    EventLogOutput::from_sink(InstalledOutput(log.headers.clone())),
-                    Some(EventLogOutputPeriod::Immediate),
-                )
-                .unwrap();
-            }
-        }
         let audio_sources: Vec<_> = factories
             .iter()
             .enumerate()
@@ -1563,11 +1504,6 @@ fn run_media_with_logs(
                 .kind,
             PeerErrorKind::ResourceExhausted
         );
-        if logs.is_some() {
-            for peer in &peers {
-                peer.stop_event_log().unwrap();
-            }
-        }
         peers[0].close().unwrap();
         peers[0].close().unwrap();
         peers[1].close().unwrap();
@@ -1628,7 +1564,7 @@ fn run_media_with_logs(
 }
 
 #[test]
-fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
+fn selected_logs_receive_native_rtp_and_negotiated_audio_levels() {
     let _guard = CONTROLLED_TEST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1647,8 +1583,6 @@ fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
         let creations = 1 + usize::from(who == 0);
         assert_eq!(log.creations.get(Ordering::SeqCst), creations);
         assert_eq!(log.drops.get(Ordering::SeqCst), creations);
-        assert!(log.stops.get(Ordering::SeqCst) >= creations);
-        assert_eq!(log.active_outputs.get(Ordering::SeqCst), 0);
         log.configs.read(|configs| {
             assert!(configs.iter().any(|config| {
                 config.rtp_extensions.iter().any(|extension| {
@@ -1658,46 +1592,15 @@ fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
             }));
         });
         for (incoming, slot) in [(true, &log.incoming), (false, &log.outgoing)] {
-            let event = slot
+            let packet = slot
                 .update(|retained| retained.take().expect("native RTP event was not delivered"));
-            let copy = event.try_clone().unwrap();
-            drop(event);
-            let packet = match copy.data() {
-                RtcEventData::RtpPacketIncoming(packet) if incoming => packet,
-                RtcEventData::RtpPacketOutgoing { packet, .. } if !incoming => packet,
-                other => panic!("wrong native event: {other:?}"),
-            };
             assert_eq!(packet.raw_header.len(), packet.header_length);
             assert!(packet.payload_length > 0);
-            log.headers.read(|headers| {
-                assert!(
-                    headers.contains(&packet.raw_header),
-                    "selected output did not receive the native event bytes"
-                );
-            });
             let source = if incoming { 1 - who } else { who };
-            let extension = copy
-                .rtp_extension(RtcEventRtpExtensionKind::AudioLevel)
-                .unwrap();
             assert_eq!(
-                extension.decoded,
-                Some(RtcEventDecodedRtpExtension::AudioLevel(
-                    RtcEventAudioLevel {
-                        level: if source == 0 { 127 } else { 0 },
-                        voice_activity: source == 1
-                    }
-                ))
+                packet.audio_level,
+                Some(OpusAudioLevel::new(if source == 0 { 127 } else { 0 }, source == 1).unwrap())
             );
-            // Event bytes and the original parser map outlive all peer,
-            // logger, output, factory, endpoint and controlled-world owners.
-            std::thread::spawn(move || {
-                assert_eq!(
-                    copy.rtp_extension(RtcEventRtpExtensionKind::AudioLevel),
-                    Some(extension)
-                );
-            })
-            .join()
-            .unwrap();
         }
     }
     drop(logs);

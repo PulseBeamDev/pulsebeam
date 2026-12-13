@@ -8,7 +8,6 @@
 #include "absl/functional/any_invocable.h"
 #include "api/environment/environment.h"
 #include "api/field_trials_view.h"
-#include "api/rtc_event_log_output.h"
 #include "rust/cxx.h"
 
 namespace webrtc {
@@ -25,23 +24,8 @@ class NativeClock;
 struct RustReadiness;
 struct RustFieldTrials;
 std::unique_ptr<webrtc::FieldTrialsView> field_trials_adapter(rust::Box<RustFieldTrials> trials) noexcept;
-struct RustEventLogOutput;
 struct RustRtcEventLog;
 
-class NativeEventLogOutput final {
- public:
-  explicit NativeEventLogOutput(std::unique_ptr<webrtc::RtcEventLogOutput> output) noexcept;
-  ~NativeEventLogOutput();
-  std::unique_ptr<webrtc::RtcEventLogOutput> Take() noexcept;
-  webrtc::RtcEventLogOutput* output() const noexcept;
- private:
-  std::unique_ptr<webrtc::RtcEventLogOutput> output_;
-};
-std::unique_ptr<NativeEventLogOutput> event_log_output_from_sink(rust::Box<RustEventLogOutput> output) noexcept;
-std::unique_ptr<NativeEventLogOutput> event_log_output_file(rust::Str filename, std::size_t maximum_bytes) noexcept;
-bool event_log_output_native_active(const NativeEventLogOutput& output) noexcept;
-bool event_log_output_native_write(NativeEventLogOutput& output, rust::Slice<const std::uint8_t> bytes) noexcept;
-void event_log_output_native_flush(NativeEventLogOutput& output) noexcept;
 
 // Contains only a thread-safe Rust notification state, never engine handles.
 class ReadinessSignal final {
@@ -206,8 +190,6 @@ void environment_factory_set_manual_clock(NativeEnvironmentFactory& factory, con
 void environment_factory_set_clock(NativeEnvironmentFactory& factory, const NativeClock& clock, FfiClockTimeBounds bounds) noexcept;
 void environment_factory_set_queues(NativeEnvironmentFactory& factory, const NativeTaskQueueFactory& queues) noexcept;
 void environment_factory_set_log(NativeEnvironmentFactory& factory, rust::Box<RustRtcEventLog> log) noexcept;
-class NativeRtcEventLogProduct;
-std::uint8_t environment_factory_set_log_product(NativeEnvironmentFactory& factory, std::unique_ptr<NativeRtcEventLogProduct> log) noexcept;
 std::unique_ptr<NativeEnvironment> environment_factory_create(const NativeEnvironmentFactory& factory, rust::Box<RustEnvironmentFactoryRetention> retention) noexcept;
 std::unique_ptr<NativeTaskQueueFactory> environment_default_queue_metadata(const NativeEnvironment& environment) noexcept;
 

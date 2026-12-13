@@ -106,9 +106,6 @@ impl StringBuilder {
     pub fn append_rtp_codec_capability(&mut self, value: &crate::RtpCodecCapability) {
         ffi::string_builder_append_rtp_codec_capability(self.native.pin_mut(), value.native());
     }
-    pub fn append_rtp_source(&mut self, value: &crate::RtpSource) {
-        ffi::string_builder_append_rtp_source(self.native.pin_mut(), value.native());
-    }
     pub fn append_sdp_video_format(&mut self, value: &crate::SdpVideoFormat) -> bool {
         ffi::string_builder_append_sdp_video_format(self.native.pin_mut(), value.native())
     }

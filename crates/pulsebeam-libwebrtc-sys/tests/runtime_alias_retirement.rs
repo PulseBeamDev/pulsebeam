@@ -41,37 +41,11 @@ impl RtcEventLogFactory for Capture {
 }
 struct NoOutput;
 impl RtcEventLogger for NoOutput {
-    fn start(&self, _: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
     fn log(&self, _: RtcEvent) {}
 }
-struct Output {
-    bytes: Shared<CallbackState<Vec<u8>>>,
-    drops: Shared<CallbackState<Vec<ThreadId>>>,
-}
-impl EventLogOutputSink for Output {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn write(&mut self, bytes: &[u8]) -> bool {
-        self.bytes.update(|log| log.extend_from_slice(bytes));
-        true
-    }
-}
-impl Drop for Output {
-    fn drop(&mut self) {
-        self.drops
-            .update(|drops| drops.push(thread::current().id()));
-    }
-}
-
-fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
+fn exercise_native_alias_teardown(panic_on_drop: bool) {
     let creator = thread::current().id();
     let provider_drops = Shared::new(CallbackState::default());
-    let output_drops = Shared::new(CallbackState::default());
-    let bytes = Shared::new(CallbackState::default());
     let captured = Shared::new(CallbackState::default());
     let world = ControlledWorld::acquire(923, Duration::from_secs(7)).unwrap();
     let network = world.create_network().unwrap();
@@ -91,34 +65,8 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
     let environment = captured
         .update(Option::take)
         .expect("installed SDK factory context");
-    let mut logger = RtcEventLogFactoryHandle::builtin()
-        .create(&environment)
-        .unwrap();
-    logger
-        .start(
-            EventLogOutput::from_sink(Output {
-                bytes: bytes.clone(),
-                drops: output_drops.clone(),
-            }),
-            EventLogOutputPeriod::Immediate,
-        )
-        .unwrap();
-    logger
-        .log(RtcEvent::from_data(RtcEventData::AlrState { in_alr: true }).unwrap())
-        .unwrap();
-    let mut factory = EnvironmentFactory::from_environment(&environment).unwrap();
-    factory.set_event_log_product(logger).unwrap();
+    let factory = EnvironmentFactory::from_environment(&environment).unwrap();
     let alias = factory.create().unwrap();
-    let mut stop = if pending_stop {
-        let mut utility = alias.event_log().unwrap();
-        let completion = utility.stop_async().unwrap();
-        // The real SDK callback retains its creation context until output
-        // shutdown. Dropping this view must not cancel or fabricate completion.
-        drop(utility);
-        Some(completion)
-    } else {
-        None
-    };
     drop(factory);
     drop(environment);
     session.shutdown().unwrap();
@@ -131,21 +79,12 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
     // releases an SDK-supported Send+Sync value; it never pumps managed work.
     thread::spawn(move || drop(alias)).join().unwrap();
     assert!(provider_drops.read(Vec::is_empty));
-    assert!(output_drops.read(Vec::is_empty));
-    if pending_stop {
-        assert_eq!(stop.as_mut().unwrap().try_take(), None);
-        // No preparatory pump: the final creator scope must make finite native
-        // lifecycle progress, deliver completion and retire its dependencies.
-        drop(world);
-        assert_eq!(stop.as_mut().unwrap().try_take(), Some(Ok(())));
-    } else {
+    if !panic_on_drop {
         world.pump(1024);
         assert_eq!(world.now(), Duration::from_secs(7));
-        drop(world);
     }
+    drop(world);
     provider_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
-    output_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
-    assert!(!bytes.read(Vec::is_empty), "real SDK log output");
 
     // Final native-dependent teardown must restore the process hooks.
     let next = ControlledWorld::acquire(924, Duration::from_secs(9)).unwrap();
@@ -153,8 +92,7 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
 }
 
 #[test]
-fn last_foreign_sdk_alias_retires_stock_logger_and_dependencies_on_creator() {
-    exercise_native_alias_teardown(false, false);
-    exercise_native_alias_teardown(true, false);
-    exercise_native_alias_teardown(true, true);
+fn last_foreign_sdk_alias_retires_dependencies_on_creator() {
+    exercise_native_alias_teardown(false);
+    exercise_native_alias_teardown(true);
 }

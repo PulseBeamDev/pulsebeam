@@ -435,10 +435,7 @@ impl TaskQueue {
 #[path = "environment_factory.rs"]
 mod environment_factory;
 pub use environment_factory::EnvironmentFactory;
-pub(crate) use environment_factory::{
-    RustEnvironmentFactoryRandomness, RustEnvironmentFactoryRetention,
-    environment_factory_has_randomness, environment_factory_randomness,
-};
+pub(crate) use environment_factory::RustEnvironmentFactoryRetention;
 
 /// A thread-safe, copyable WebRTC environment.
 ///
@@ -570,13 +567,6 @@ impl Environment {
         TaskQueueFactory::from_environment(self, selected)
     }
 
-    /// Own the exact installed SDK event logger and its dependencies. This is
-    /// an alias of the installed utility, not a newly created factory product.
-    pub fn event_log(&self) -> Result<crate::RtcEventLogUtility, crate::EventLogError> {
-        self.native.as_ref().ok_or(crate::EventLogError::Closed)?;
-        crate::RtcEventLogUtility::from_environment(self)
-    }
-
     pub(crate) fn manual_clock_source(&self) -> Option<&ManualClock> {
         self._clock.as_ref()
     }
@@ -700,7 +690,6 @@ pub struct EnvironmentBuilder {
 impl EnvironmentBuilder {
     /// Install a thread-safe caller logger in the native owning environment
     /// leaf. Native environment copies retain it independently of this builder.
-    /// Controlled loggers and outputs must use only caller-controlled work.
     pub fn event_log(mut self, logger: impl crate::RtcEventLogger) -> Self {
         self.event_log = Some(Box::new(logger));
         self

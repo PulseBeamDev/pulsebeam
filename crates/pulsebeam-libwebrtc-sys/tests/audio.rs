@@ -133,27 +133,6 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
             .same_resource(&transceiver.receiver())
     );
     assert!(transceiver.same_resource(&peer.audio_transceivers().unwrap()[0]));
-    let observer = sender.packet_observer();
-    let alias = transceiver.sender().packet_observer();
-    assert!(observer.same_resource(&alias));
-    assert_eq!(
-        observer.register_observer(0),
-        Err(pulsebeam_webrtc_sys::RtpObserverError::ZeroCapacity)
-    );
-    observer.register_observer(2).unwrap();
-    assert_eq!(
-        alias.register_observer(1),
-        Err(pulsebeam_webrtc_sys::RtpObserverError::AlreadyRegistered)
-    );
-    assert!(alias.take_event().is_none());
-    alias.unregister_observer();
-    observer.register_observer(1).unwrap();
-    assert_eq!(observer.take_dropped_events(), 0);
-    observer.unregister_observer();
-    let receiver_observer = transceiver.receiver().packet_observer();
-    assert!(receiver_observer.same_resource(&transceiver.receiver().packet_observer()));
-    receiver_observer.register_observer(1).unwrap();
-    receiver_observer.unregister_observer();
     assert_eq!(sender.media_type(), pulsebeam_webrtc_sys::MediaType::Audio);
     assert_eq!(sender.ssrc(), 0);
     let keyframe_error = sender.generate_keyframe(&[vec![0xff, 0]]).unwrap_err();
@@ -336,7 +315,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
         .collect();
     let frame = AudioPcmFrame::i16_interleaved(48_000, 1, 1_000_000, samples).unwrap();
     let mut received = None;
-    let mut receiver_sources = Vec::new();
     let mut alice_connected = false;
     let mut bob_connected = false;
     for tick in 0..100_000 {
@@ -370,15 +348,7 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
         {
             received = Some(frame);
         }
-        // A playout pull may produce concealment before the first RTP packet.
-        // Wait for an actual native source observation, not merely any PCM frame.
-        receiver_sources = receivers[0].get_sources();
-        if received.is_some()
-            && receiver_sources.iter().any(|source| {
-                source.source_type() == pulsebeam_webrtc_sys::RtpSourceType::Ssrc
-                    && source.source_id() == sender.ssrc()
-            })
-        {
+        if received.is_some() {
             break;
         }
         clock.advance(Duration::from_millis(1)).unwrap();
@@ -402,9 +372,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
             sink.dropped_frames(), snapshot(&alice), snapshot(&bob)
         )
     });
-    assert!(receiver_sources.iter().any(|source| source.source_type()
-        == pulsebeam_webrtc_sys::RtpSourceType::Ssrc
-        && source.source_id() == sender.ssrc()));
     assert_eq!(received.channels, 1);
     assert_eq!(received.sample_rate_hz, 48_000);
     assert_eq!(
@@ -417,5 +384,4 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
     alice.close().unwrap();
     bob.close().unwrap();
     assert!(!receiver_snapshot.codecs().is_empty());
-    assert!(!receiver_sources.is_empty());
 }

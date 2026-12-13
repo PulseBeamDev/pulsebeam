@@ -386,9 +386,6 @@ fn migrated_actor_keeps_reused_native_sender_ids_as_distinct_resources() {
         .unwrap();
     let old_sender = session.sender(retired).unwrap();
     let old_receiver = session.receiver(retired).unwrap();
-    session
-        .register_sender_packet_observer(old_sender, 2)
-        .unwrap();
     let native_id = session.sender_native_id(old_sender).unwrap();
     let session = thread::spawn(move || {
         let mut session = session;
@@ -413,18 +410,6 @@ fn migrated_actor_keeps_reused_native_sender_ids_as_distinct_resources() {
         assert_ne!(old_sender, new_sender);
         assert_ne!(old_receiver, new_receiver);
         assert_eq!(session.sender(replacement).unwrap(), new_sender);
-        session
-            .register_sender_packet_observer(new_sender, 2)
-            .unwrap();
-        session
-            .unregister_sender_packet_observer(old_sender)
-            .unwrap();
-        assert!(
-            session
-                .register_sender_packet_observer(new_sender, 2)
-                .is_err(),
-            "old observer retirement must not unregister the new endpoint"
-        );
         session.close_peer(peers[0]).unwrap();
         session.close_peer(peers[1]).unwrap();
         assert_eq!(session.sender_native_id(old_sender).unwrap(), native_id);

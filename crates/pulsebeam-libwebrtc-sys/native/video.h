@@ -211,37 +211,6 @@ std::shared_ptr<NativeSetParametersOperation> rtp_sender_set_parameters_async(co
 bool set_parameters_operation_ready(const NativeSetParametersOperation&) noexcept;
 std::unique_ptr<NativeRtcError> set_parameters_operation_take(const NativeSetParametersOperation&) noexcept;
 class NativeRtpReceiver;
-struct FfiRtpPacketEvent;
-class NativeRtpSenderObserver final {
- public:
-  struct State;
-  explicit NativeRtpSenderObserver(std::unique_ptr<State> state) noexcept;
-  ~NativeRtpSenderObserver();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeRtpSenderObserver> rtp_sender_observer(const NativeRtpSender& value) noexcept;
-std::size_t rtp_sender_observer_identity(const NativeRtpSenderObserver& value) noexcept;
-bool rtp_sender_observer_register(const NativeRtpSenderObserver& value, std::size_t capacity) noexcept;
-void rtp_sender_observer_unregister(const NativeRtpSenderObserver& value) noexcept;
-FfiRtpPacketEvent rtp_sender_observer_take(const NativeRtpSenderObserver& value) noexcept;
-std::uint64_t rtp_sender_observer_take_dropped(const NativeRtpSenderObserver& value) noexcept;
-class NativeRtpReceiverObserver final {
- public:
-  struct State;
-  explicit NativeRtpReceiverObserver(std::unique_ptr<State> state) noexcept;
-  ~NativeRtpReceiverObserver();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeRtpReceiverObserver> rtp_receiver_observer(const NativeRtpReceiver& value) noexcept;
-std::size_t rtp_receiver_observer_identity(const NativeRtpReceiverObserver& value) noexcept;
-bool rtp_receiver_observer_register(const NativeRtpReceiverObserver& value, std::size_t capacity) noexcept;
-void rtp_receiver_observer_unregister(const NativeRtpReceiverObserver& value) noexcept;
-FfiRtpPacketEvent rtp_receiver_observer_take(const NativeRtpReceiverObserver& value) noexcept;
-std::uint64_t rtp_receiver_observer_take_dropped(const NativeRtpReceiverObserver& value) noexcept;
 
 class NativeRtpReceiver final {
  public:

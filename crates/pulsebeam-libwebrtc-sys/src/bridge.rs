@@ -214,14 +214,6 @@ pub(super) mod ffi {
         codecs: Vec<FfiRtcEventStreamCodec>,
     }
     #[derive(Default)]
-    struct FfiRtcEventDependencyTemplate {
-        spatial_id: i32,
-        temporal_id: i32,
-        decode_target_indications: Vec<u8>,
-        frame_diffs: Vec<i32>,
-        chain_diffs: Vec<i32>,
-    }
-    #[derive(Default)]
     struct FfiRtpEncodingFields {
         has_ssrc: bool,
         ssrc: u32,
@@ -295,147 +287,15 @@ pub(super) mod ffi {
         second: i32,
     }
     #[derive(Default)]
-    struct FfiRtcEventResolution {
+    struct FfiCodecResolution {
         width: i32,
         height: i32,
-    }
-    #[derive(Default)]
-    struct FfiRtcEventDependencyStructure {
-        structure_id: i32,
-        num_decode_targets: i32,
-        num_chains: i32,
-        decode_target_protected_by_chain: Vec<i32>,
-        resolutions: Vec<FfiRtcEventResolution>,
-        templates: Vec<FfiRtcEventDependencyTemplate>,
-    }
-    #[derive(Default)]
-    struct FfiRtcEventDependencyDescriptor {
-        present: bool,
-        parsed: bool,
-        raw: Vec<u8>,
-        first_packet_in_frame: bool,
-        last_packet_in_frame: bool,
-        frame_number: i32,
-        frame_dependencies: FfiRtcEventDependencyTemplate,
-        has_resolution: bool,
-        resolution: FfiRtcEventResolution,
-        has_active_decode_targets: bool,
-        active_decode_targets: u32,
-        has_attached_structure: bool,
-        attached_structure: FfiRtcEventDependencyStructure,
-    }
-    #[derive(Default)]
-    struct FfiRtcEventRate {
-        bps: i64,
-        kind: i8,
-    }
-    #[derive(Default)]
-    struct FfiRtcEventSpatialLayer {
-        rtp_stream_index: i32,
-        spatial_id: i32,
-        rates: Vec<FfiRtcEventRate>,
-        width: u16,
-        height: u16,
-        frame_rate_fps: u8,
-    }
-    #[derive(Default)]
-    struct FfiRtcEventRtpExtension {
-        present: bool,
-        parsed: bool,
-        raw: Vec<u8>,
-        signed_value: i32,
-        unsigned_value: u32,
-        sequence: u16,
-        flag: bool,
-        capture_timestamp: u64,
-        has_optional: bool,
-        capture_offset: i64,
-        feedback_include_timestamps: bool,
-        feedback_sequence_count: i32,
-        bytes: Vec<u8>,
-        text: Vec<u8>,
-        min_delay_ms: i64,
-        max_delay_ms: i64,
-        timing_flags: u8,
-        encode_start: u16,
-        encode_finish: u16,
-        packetization_finish: u16,
-        pacer_exit: u16,
-        network_timestamp: u16,
-        network2_timestamp: u16,
-        primary: u8,
-        transfer: u8,
-        matrix: u8,
-        range: u8,
-        chroma_horizontal: u8,
-        chroma_vertical: u8,
-        has_hdr: bool,
-        primary_r_x: f32,
-        primary_r_y: f32,
-        primary_g_x: f32,
-        primary_g_y: f32,
-        primary_b_x: f32,
-        primary_b_y: f32,
-        white_x: f32,
-        white_y: f32,
-        luminance_max: f32,
-        luminance_min: f32,
-        max_content_light_level: i32,
-        max_frame_average_light_level: i32,
-        first_packet: bool,
-        last_packet: bool,
-        temporal_id: i32,
-        spatial_id: i32,
-        spatial_mask: u8,
-        width: i32,
-        height: i32,
-        frame_id: u16,
-        dependency_diffs: Vec<u16>,
-        rtp_stream_index: i32,
-        has_resolution_and_frame_rate: bool,
-        allocation_layers: Vec<FfiRtcEventSpatialLayer>,
-        sequence_index: i32,
-        interpret_sequence_index_as_msb: bool,
-        std_dev: f64,
-        luma_error_threshold: i32,
-        chroma_error_threshold: i32,
-        sample_values: Vec<f64>,
-        frame_number: i32,
-        template_id: i32,
-    }
-    struct FfiEventParseStatus {
-        ok: bool,
-        message: String,
-    }
-    #[derive(Default)]
-    struct FfiLoggedEvent {
-        timestamp: i64,
-        utc_time: i64,
-        in_alr: bool,
-        ssrc: u32,
-        bitrate_bps: i32,
-        detector_state: i32,
-    }
-    struct FfiEventParseResult {
-        guard: u8,
-        status: FfiEventParseStatus,
-        rows: Vec<FfiLoggedEvent>,
     }
     #[derive(Default)]
     struct FfiRtcEventPayload {
         flag: bool,
         overhead: u32,
-        lower_rate_bps: i64,
-        lower_rate_kind: i8,
-        upper_rate_bps: i64,
-        upper_rate_kind: i8,
-        adaptation_present: u8,
         bitrate_bps: i32,
-        frame_length_ms: i32,
-        uplink_packet_loss: f32,
-        enable_fec: bool,
-        enable_dtx: bool,
-        channels: usize,
         ssrc: u32,
         stream: FfiRtcEventStreamConfig,
         detector_state: i32,
@@ -474,12 +334,14 @@ pub(super) mod ffi {
         has_rtx_sequence_number: bool,
         rtx_sequence_number: u16,
         probe_cluster_id: i32,
-        render_time_ms: i64,
-        width: i32,
-        height: i32,
-        video_codec: i32,
-        qp: u8,
-        minimum_delay_ms: i32,
+        has_audio_level: bool,
+        audio_level: u8,
+        voice_activity: bool,
+        has_descriptor: bool,
+        first_packet: bool,
+        last_packet: bool,
+        frame_number: i32,
+        template_id: i32,
     }
 
     struct FfiMediaPlayoutDelay {
@@ -563,18 +425,6 @@ pub(super) mod ffi {
         absolute_capture_timestamp: u64,
         has_estimated_capture_clock_offset: bool,
         estimated_capture_clock_offset: i64,
-    }
-    struct FfiRtpSourceFields {
-        timestamp_us: i64,
-        source_id: u32,
-        source_type: i32,
-        rtp_timestamp: u32,
-        has_audio_level: bool,
-        audio_level: u8,
-        has_absolute_capture_time: bool,
-        absolute_capture_time: FfiAbsoluteCaptureTime,
-        has_local_capture_clock_offset: bool,
-        local_capture_clock_offset_us: i64,
     }
     struct FfiRtpReceivedPacketInfo {
         sequence_number: u16,
@@ -996,7 +846,7 @@ pub(super) mod ffi {
         decode_targets: i32,
         chains: i32,
         protected_by_chain: Vec<i32>,
-        resolutions: Vec<FfiRtcEventResolution>,
+        resolutions: Vec<FfiCodecResolution>,
         templates: Vec<FfiCodecDependencyTemplate>,
     }
     struct FfiCodecBufferUsage {
@@ -1123,12 +973,6 @@ pub(super) mod ffi {
         hardware_accelerated: bool,
     }
 
-    #[derive(Default)]
-    struct FfiRtpPacketEvent {
-        present: bool,
-        event_type: u8,
-        media_type: i32,
-    }
     struct FfiSenderEncoding {
         rid: String,
         active: bool,
@@ -2250,15 +2094,7 @@ pub(super) mod ffi {
         ) -> Vec<u16>;
         fn neteq_provider_sync_buffer_size(source: &RustNetEqProvider) -> i32;
         fn neteq_receive_time_safe(minimum: i64, maximum: i64, receive: i64) -> bool;
-        type RustEventLogRetention;
         type RustEnvironmentFactoryRetention;
-        type RustEnvironmentFactoryRandomness;
-        fn environment_factory_has_randomness(retention: &RustEnvironmentFactoryRetention) -> bool;
-        fn environment_factory_randomness(
-            retention: &RustEnvironmentFactoryRetention,
-        ) -> Box<RustEnvironmentFactoryRandomness>;
-        type RustEventLogProductStop;
-        fn event_log_product_stopped(completion: &RustEventLogProductStop, failed: bool);
         type RustRtcEventLogFactory;
         type RustRtcEventLog;
         fn rust_event_log_create(
@@ -2266,22 +2102,7 @@ pub(super) mod ffi {
             environment: UniquePtr<NativeEnvironment>,
         ) -> Box<RustRtcEventLog>;
         fn rust_event_log_present(logger: &RustRtcEventLog) -> bool;
-        fn rust_event_log_failed(logger: &RustRtcEventLog) -> bool;
-        fn rust_event_log_start(
-            logger: &RustRtcEventLog,
-            output: UniquePtr<NativeEventLogOutput>,
-            period_ms: i64,
-        ) -> bool;
-        fn rust_event_log_stop(logger: &RustRtcEventLog);
-        fn rust_event_log_stop_async(
-            logger: &RustRtcEventLog,
-            completion: UniquePtr<NativeEventLogStop>,
-        );
-        fn rust_event_log_log(logger: &RustRtcEventLog, event: UniquePtr<NativeRtcEvent>);
-        type RustEventLogOutput;
-        fn event_log_output_active(output: &RustEventLogOutput) -> bool;
-        fn event_log_output_write(output: &RustEventLogOutput, bytes: &[u8]) -> bool;
-        fn event_log_output_flush(output: &RustEventLogOutput);
+        fn rust_event_log_log(logger: &RustRtcEventLog, event: &NativeRtcEvent);
         type RustReadiness;
         fn notify_readiness(readiness: &RustReadiness);
         type RustTask;
@@ -2873,7 +2694,6 @@ pub(super) mod ffi {
         fn clock_q32x32_to_us(value: i64) -> i64;
         fn clock_uq32x32_to_us(value: u64) -> i64;
         include!("pulsebeam-webrtc-sys/native/event_log.h");
-        include!("pulsebeam-webrtc-sys/native/event_log_codec.h");
         include!("pulsebeam-webrtc-sys/native/network.h");
         include!("pulsebeam-webrtc-sys/native/codec.h");
         include!("pulsebeam-webrtc-sys/native/audio_processor.h");
@@ -3512,115 +3332,13 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/audio.h");
 
         type NativeRtcEvent;
-        fn new_rtc_event(kind: u32, payload: &FfiRtcEventPayload) -> UniquePtr<NativeRtcEvent>;
-        fn new_rtc_event_boundary(
-            begin: bool,
-            timestamp_us: i64,
-            utc_start_us: i64,
-        ) -> UniquePtr<NativeRtcEvent>;
-        fn new_rtc_event_rtp(
-            incoming: bool,
-            packet: &[u8],
-            extensions: &[FfiRtpHeaderExtension],
-            probe_cluster_id: i32,
-            has_rtx_sequence: bool,
-            rtx_sequence: u16,
-        ) -> UniquePtr<NativeRtcEvent>;
-        fn rtc_event_copy(event: &NativeRtcEvent) -> UniquePtr<NativeRtcEvent>;
-        type NativeEventEncoding;
-        fn event_codec_encoder(kind: u32) -> UniquePtr<NativeEventEncoding>;
-        fn event_codec_add(batch: Pin<&mut NativeEventEncoding>, event: &NativeRtcEvent) -> bool;
-        fn event_codec_encode(batch: &NativeEventEncoding) -> Vec<u8>;
-        fn event_codec_parse(kind: u32, bytes: &[u8], batched: bool) -> FfiEventParseResult;
-        fn event_codec_status(
-            success: bool,
-            error: &str,
-            file: &str,
-            line: i32,
-        ) -> FfiEventParseStatus;
-        fn rtc_event_rtp_dependency_descriptor(
-            event: &NativeRtcEvent,
-            has_structure: bool,
-            structure: FfiRtcEventDependencyStructure,
-        ) -> FfiRtcEventDependencyDescriptor;
-        fn rtc_event_rtp_extension(event: &NativeRtcEvent, kind: u8) -> FfiRtcEventRtpExtension;
         fn rtc_event_payload(event: &NativeRtcEvent) -> FfiRtcEventPayload;
         fn rtc_event_kind(event: &NativeRtcEvent) -> u32;
-        fn rtc_event_is_config(event: &NativeRtcEvent) -> bool;
-        fn rtc_event_group_key(event: &NativeRtcEvent) -> u32;
         fn rtc_event_timestamp_us(event: &NativeRtcEvent) -> i64;
-        fn rtc_event_set_timestamp(event: Pin<&mut NativeRtcEvent>, timestamp_us: i64);
-        type NativeEventLogStop;
-        fn event_log_stop_complete(completion: UniquePtr<NativeEventLogStop>);
         type NativeRtcEventLogFactory;
         fn new_rtc_event_log_factory(
             factory: Box<RustRtcEventLogFactory>,
         ) -> UniquePtr<NativeRtcEventLogFactory>;
-        type NativeRtcEventLogProduct;
-        fn event_log_product_create(
-            factory: UniquePtr<NativeRtcEventLogFactory>,
-            environment: &NativeEnvironment,
-            retention: Box<RustEventLogRetention>,
-            controlled: bool,
-            error: &mut u8,
-        ) -> UniquePtr<NativeRtcEventLogProduct>;
-        fn event_log_product_start(
-            log: Pin<&mut NativeRtcEventLogProduct>,
-            output: UniquePtr<NativeEventLogOutput>,
-            period_ms: i64,
-        ) -> u8;
-        fn event_log_product_log(
-            log: Pin<&mut NativeRtcEventLogProduct>,
-            event: UniquePtr<NativeRtcEvent>,
-        ) -> u8;
-        fn event_log_product_stop(log: Pin<&mut NativeRtcEventLogProduct>) -> u8;
-        fn event_log_product_stop_async(
-            log: Pin<&mut NativeRtcEventLogProduct>,
-            completion: Box<RustEventLogProductStop>,
-        ) -> u8;
-        fn event_log_product_close(log: Pin<&mut NativeRtcEventLogProduct>);
-        type NativeEventLogUtility;
-        fn environment_event_log(
-            environment: &NativeEnvironment,
-        ) -> UniquePtr<NativeEventLogUtility>;
-        fn event_log_utility_start(
-            log: Pin<&mut NativeEventLogUtility>,
-            output: UniquePtr<NativeEventLogOutput>,
-            period_ms: i64,
-        ) -> u8;
-        fn event_log_utility_log(
-            log: Pin<&mut NativeEventLogUtility>,
-            event: UniquePtr<NativeRtcEvent>,
-        ) -> u8;
-        fn event_log_utility_stop(log: Pin<&mut NativeEventLogUtility>) -> u8;
-        fn event_log_utility_stop_async(
-            log: Pin<&mut NativeEventLogUtility>,
-            completion: Box<RustEventLogProductStop>,
-            retention: Box<RustEventLogRetention>,
-        ) -> u8;
-        fn event_log_utility_close(log: Pin<&mut NativeEventLogUtility>);
-        fn test_event_log_sdk_dispatch(
-            environment: &NativeEnvironment,
-            event: UniquePtr<NativeRtcEvent>,
-        );
-        fn test_stock_event_log_environment(
-            environment: &NativeEnvironment,
-            retention: Box<RustEventLogRetention>,
-        ) -> UniquePtr<NativeEnvironment>;
-        type NativeEventLogOutput;
-        fn event_log_output_native_active(output: &NativeEventLogOutput) -> bool;
-        fn event_log_output_native_write(
-            output: Pin<&mut NativeEventLogOutput>,
-            bytes: &[u8],
-        ) -> bool;
-        fn event_log_output_native_flush(output: Pin<&mut NativeEventLogOutput>);
-        fn event_log_output_from_sink(
-            output: Box<RustEventLogOutput>,
-        ) -> UniquePtr<NativeEventLogOutput>;
-        fn event_log_output_file(
-            filename: &str,
-            maximum_bytes: usize,
-        ) -> UniquePtr<NativeEventLogOutput>;
         type NativeEnvironment;
         type NativeManualClock;
         type NativeRandomnessLease;
@@ -5162,34 +4880,6 @@ pub(super) mod ffi {
             encoding: &NativeRtpEncoding,
         );
 
-        type NativeRtpSource;
-        type NativeRtpSourceList;
-        fn rtp_source_new(fields: &FfiRtpSourceFields) -> UniquePtr<NativeRtpSource>;
-        fn rtp_source_clone(value: &NativeRtpSource) -> UniquePtr<NativeRtpSource>;
-        fn rtp_source_assign(target: Pin<&mut NativeRtpSource>, source: &NativeRtpSource);
-        fn rtp_source_equal(left: &NativeRtpSource, right: &NativeRtpSource) -> bool;
-        fn rtp_source_fields(value: &NativeRtpSource) -> FfiRtpSourceFields;
-        fn rtp_source_set_audio_level(value: Pin<&mut NativeRtpSource>, present: bool, level: u8);
-        fn rtp_source_string(value: &NativeRtpSource) -> Vec<u8>;
-        fn rtp_receiver_sources(receiver: &NativeRtpReceiver) -> UniquePtr<NativeRtpSourceList>;
-        fn rtp_source_list_len(value: &NativeRtpSourceList) -> usize;
-        fn rtp_source_list_get(
-            value: &NativeRtpSourceList,
-            index: usize,
-        ) -> UniquePtr<NativeRtpSource>;
-        fn string_builder_append_rtp_source(
-            output: Pin<&mut NativeStringBuilder>,
-            value: &NativeRtpSource,
-        );
-        fn rtc_error_builder_append_rtp_source(
-            output: Pin<&mut NativeRtcError>,
-            value: &NativeRtpSource,
-        );
-        fn rtc_error_stream_rtp_source(
-            error: UniquePtr<NativeRtcError>,
-            value: &NativeRtpSource,
-        ) -> UniquePtr<NativeRtcError>;
-
         type NativeRtpParameters;
         type NativeSetParametersOperation;
         fn rtp_sender_set_parameters_value(
@@ -5567,24 +5257,6 @@ pub(super) mod ffi {
         fn rtc_error_append_f64(error: Pin<&mut NativeRtcError>, value: f64);
 
         type NativeRtpSender;
-        type NativeRtpSenderObserver;
-        fn rtp_sender_observer(value: &NativeRtpSender) -> UniquePtr<NativeRtpSenderObserver>;
-        fn rtp_sender_observer_identity(value: &NativeRtpSenderObserver) -> usize;
-        fn rtp_sender_observer_register(value: &NativeRtpSenderObserver, capacity: usize) -> bool;
-        fn rtp_sender_observer_unregister(value: &NativeRtpSenderObserver);
-        fn rtp_sender_observer_take(value: &NativeRtpSenderObserver) -> FfiRtpPacketEvent;
-        fn rtp_sender_observer_take_dropped(value: &NativeRtpSenderObserver) -> u64;
-        type NativeRtpReceiverObserver;
-        fn rtp_receiver_observer(value: &NativeRtpReceiver)
-        -> UniquePtr<NativeRtpReceiverObserver>;
-        fn rtp_receiver_observer_identity(value: &NativeRtpReceiverObserver) -> usize;
-        fn rtp_receiver_observer_register(
-            value: &NativeRtpReceiverObserver,
-            capacity: usize,
-        ) -> bool;
-        fn rtp_receiver_observer_unregister(value: &NativeRtpReceiverObserver);
-        fn rtp_receiver_observer_take(value: &NativeRtpReceiverObserver) -> FfiRtpPacketEvent;
-        fn rtp_receiver_observer_take_dropped(value: &NativeRtpReceiverObserver) -> u64;
 
         type NativeRtpReceiver;
         type NativeRtpTransceiver;
@@ -5673,10 +5345,6 @@ pub(super) mod ffi {
             factory: Pin<&mut NativeEnvironmentFactory>,
             log: Box<RustRtcEventLog>,
         );
-        fn environment_factory_set_log_product(
-            factory: Pin<&mut NativeEnvironmentFactory>,
-            log: UniquePtr<NativeRtcEventLogProduct>,
-        ) -> u8;
         fn environment_factory_create(
             factory: &NativeEnvironmentFactory,
             retention: Box<RustEnvironmentFactoryRetention>,
@@ -6211,8 +5879,6 @@ pub(super) mod ffi {
             native_audio: bool,
             native_audio_creation: &FfiNativeAudioDeviceCreation,
             audio_device_module: UniquePtr<NativeAudioDevice>,
-            event_logging: bool,
-            event_log_retention: Box<RustEventLogRetention>,
             event_log_factory: *const NativeRtcEventLogFactory,
             encode_metronome: Box<RustMetronome>,
             decode_metronome: Box<RustMetronome>,
@@ -6270,13 +5936,6 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativePeerConnection>;
         fn peer_create_offer(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_create_answer(peer: &NativePeerConnection, operation_id: u64) -> u8;
-        fn peer_start_event_log(
-            peer: &NativePeerConnection,
-            output: UniquePtr<NativeEventLogOutput>,
-            has_period: bool,
-            period_ms: i64,
-        ) -> u8;
-        fn peer_stop_event_log(peer: &NativePeerConnection) -> u8;
         fn peer_restart_ice(peer: &NativePeerConnection) -> bool;
         fn peer_should_fire_negotiation_needed(peer: &NativePeerConnection, event_id: u32) -> bool;
         fn peer_set_local_description_auto(peer: &NativePeerConnection, operation_id: u64) -> u8;

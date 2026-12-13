@@ -8,7 +8,6 @@ use std::{
 
 fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> SessionDescription {
     let mut session = Session::with_runtime(runtime, SessionConfig::default())
-        .event_logging(true)
         .audio_processing(AudioProcessingConfig::default())
         .build()
         .unwrap();

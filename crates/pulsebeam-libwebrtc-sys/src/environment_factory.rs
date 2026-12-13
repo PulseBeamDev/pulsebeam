@@ -28,28 +28,6 @@ pub(crate) struct RustEnvironmentFactoryRetention {
     _randomness: Option<Arc<RandomnessState>>,
 }
 
-// A logger can outlive its containing SDK storage when stock destruction has
-// to leave its own output queue. This guard has no Environment back-reference.
-pub(crate) struct RustEnvironmentFactoryRandomness {
-    _randomness: Arc<RandomnessState>,
-}
-pub(crate) fn environment_factory_has_randomness(
-    retention: &RustEnvironmentFactoryRetention,
-) -> bool {
-    retention._randomness.is_some()
-}
-pub(crate) fn environment_factory_randomness(
-    retention: &RustEnvironmentFactoryRetention,
-) -> Box<RustEnvironmentFactoryRandomness> {
-    Box::new(RustEnvironmentFactoryRandomness {
-        _randomness: retention
-            ._randomness
-            .as_ref()
-            .expect("selected lease")
-            .clone(),
-    })
-}
-
 /// Owning, reusable native `EnvironmentFactory`. Clones share installed utility
 /// ownership, but later setters affect only that factory. `create` invokes the
 /// SDK every time; absent utilities retain their native default semantics.
@@ -207,22 +185,6 @@ impl EnvironmentFactory {
             crate::RustRtcEventLog::from_logger(Some(Box::new(logger))),
         );
         Ok(())
-    }
-    /// Move an existing native product without stopping or reconstructing it.
-    /// Its pending stop and all SDK/utility aliases share one admission state.
-    /// Stock control affinity survives installation; moving ownership does not
-    /// authorize control on another sequence.
-    pub fn set_event_log_product(
-        &mut self,
-        logger: crate::RtcEventLogHandle,
-    ) -> Result<(), crate::EventLogError> {
-        if self.native.is_null() {
-            return Err(crate::EventLogError::Closed);
-        }
-        crate::event_log_product::status(ffi::environment_factory_set_log_product(
-            self.native.pin_mut(),
-            logger.into_native(),
-        ))
     }
     pub fn set_randomness(&mut self, lease: &RandomnessLease) -> Result<(), BuildEnvironmentError> {
         self.check_open()?;

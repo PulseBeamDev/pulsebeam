@@ -1,23 +1,10 @@
 //! One standalone application procedure, without a PeerConnectionFactory.
-use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
 
 #[path = "support/standalone_mixing.rs"]
 mod mixing;
-use std::time::{Duration, Instant};
-
-struct Output(Shared<CallbackState<Vec<u8>>>);
-impl EventLogOutputSink for Output {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn write(&mut self, bytes: &[u8]) -> bool {
-        self.0.update(|output| output.extend_from_slice(bytes));
-        true
-    }
-}
-
+use std::time::Duration;
 struct Source(Vec<i16>);
 impl AudioMixerSourceProvider for Source {
     fn preferred_sample_rate(&mut self) -> Result<i32, AudioMixerError> {
@@ -73,7 +60,7 @@ struct Observation {
     active_processing: Vec<GainObservation>,
 }
 
-fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Observation {
+fn application<R: SessionRuntime>(runtime: R) -> Observation {
     let mut factory = runtime.environment_factory().unwrap();
     factory
         .set_field_trials(FieldTrials::parse("StandaloneConstruction/Enabled/").unwrap())
@@ -115,19 +102,6 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Obs
         .create(&environment, &format)
         .unwrap()
         .expect("native PCMU decoder");
-    let bytes = Shared::<CallbackState<Vec<u8>>>::default();
-    let mut logger = RtcEventLogFactoryHandle::builtin()
-        .create(&environment)
-        .unwrap();
-    logger
-        .start(
-            EventLogOutput::from_sink(Output(bytes.clone())),
-            EventLogOutputPeriod::Immediate,
-        )
-        .unwrap();
-    logger
-        .log(RtcEvent::from_data(RtcEventData::AlrState { in_alr: true }).unwrap())
-        .unwrap();
     drop(environment);
 
     // Both processing and live replacement use the same native product after
@@ -203,16 +177,6 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Obs
     // inside the same generic native application rather than inventing an
     // environment dependency or a managed-only media procedure.
     let multi_source = mixing::run();
-    let mut stop = logger.stop_async().unwrap();
-    loop {
-        if let Some(result) = stop.try_take() {
-            result.unwrap();
-            break;
-        }
-        progress();
-    }
-    drop(logger);
-    assert!(!bytes.read(Vec::is_empty), "actual stock log output");
     Observation {
         processed,
         mixed,
@@ -225,22 +189,13 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Obs
 }
 
 #[test]
-fn same_standalone_procedure_uses_native_processing_mixing_codecs_and_logging() {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let real = application(ThreadedRuntime, || {
-        assert!(Instant::now() < deadline, "threaded native stop stalled");
-        std::thread::yield_now();
-    });
+fn same_standalone_procedure_uses_native_processing_mixing_and_codecs() {
+    let real = application(ThreadedRuntime);
     let mut observations = Vec::new();
     for _ in 0..2 {
         eprintln!("CONTROLLED_MEDIA_BEGIN");
         let world = ControlledWorld::acquire(1001, Duration::from_secs(7)).unwrap();
-        let mut turns = 0;
-        let managed = application(world.runtime().unwrap(), || {
-            turns += 1;
-            assert!(turns < 4096, "managed native stop stalled");
-            assert!(!world.pump(64).blocked);
-        });
+        let managed = application(world.runtime().unwrap());
         assert_eq!(managed, real);
         assert_eq!(world.now(), Duration::from_secs(7));
         // Retire the final context/products without advancing virtual time.

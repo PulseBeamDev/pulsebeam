@@ -286,7 +286,6 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
                 session.set_receiver_jitter_buffer_minimum_delay(*receiver, Some(f64::NAN)),
                 Err(pulsebeam_webrtc_sys::RtpReceiverOperationError::UnsafeDelayNaN)
             );
-            session.receiver_sources(*receiver).unwrap();
             session.attach_encoded_audio(*receiver).unwrap();
         }
         for transceiver in outgoing
@@ -480,11 +479,6 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
         )
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
-    let receiver = session.receiver(transceiver).unwrap();
-    session.register_sender_packet_observer(sender, 2).unwrap();
-    session
-        .register_receiver_packet_observer(receiver, 2)
-        .unwrap();
     assert!(ControlledWorld::acquire(9, Duration::from_secs(1)).is_err());
 
     let capabilities = session
@@ -516,24 +510,6 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
                 .encodings()
                 .len(),
             1
-        );
-        assert!(session.register_sender_packet_observer(sender, 1).is_err());
-        assert!(session.take_sender_packet_event(sender).unwrap().is_none());
-        assert!(
-            session
-                .take_receiver_packet_event(receiver)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            session.take_sender_dropped_packet_events(sender).unwrap(),
-            0
-        );
-        assert_eq!(
-            session
-                .take_receiver_dropped_packet_events(receiver)
-                .unwrap(),
-            0
         );
         let offer_id = session.create_offer(peer).unwrap();
         let offer = finish(&mut session, peer, offer_id).unwrap();
@@ -598,17 +574,6 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
         let mut session = session;
         session.close_channel(channel).unwrap();
         session.close_peer(peer).unwrap();
-        session.unregister_sender_packet_observer(sender).unwrap();
-        session
-            .unregister_receiver_packet_observer(receiver)
-            .unwrap();
-        assert!(session.take_sender_packet_event(sender).unwrap().is_none());
-        assert!(
-            session
-                .take_receiver_packet_event(receiver)
-                .unwrap()
-                .is_none()
-        );
         session.close_peer(peer).unwrap();
         session.shutdown().unwrap();
         session.shutdown().unwrap();

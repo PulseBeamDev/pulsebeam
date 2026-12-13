@@ -194,10 +194,6 @@ impl RtcEventLogFactory for Capture {
     }
 }
 impl RtcEventLogger for Logger {
-    fn start(&self, _: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
     fn log(&self, _: RtcEvent) {}
 }
 

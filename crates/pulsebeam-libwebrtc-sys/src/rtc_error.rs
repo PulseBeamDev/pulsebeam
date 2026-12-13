@@ -332,12 +332,6 @@ impl RtcError {
             value.native(),
         ))
     }
-    pub fn with_appended_rtp_source(self, value: &crate::RtpSource) -> Self {
-        Self::from_native(ffi::rtc_error_stream_rtp_source(
-            self.native,
-            value.native(),
-        ))
-    }
     pub fn with_appended_sdp_video_format(
         self,
         value: &crate::SdpVideoFormat,
@@ -536,9 +530,6 @@ impl RtcErrorMessageBuilder<'_> {
             self.error.native.pin_mut(),
             value.native(),
         );
-    }
-    pub fn append_rtp_source(&mut self, value: &crate::RtpSource) {
-        ffi::rtc_error_builder_append_rtp_source(self.error.native.pin_mut(), value.native());
     }
     pub fn append_sdp_video_format(&mut self, value: &crate::SdpVideoFormat) -> bool {
         ffi::rtc_error_builder_append_sdp_video_format(self.error.native.pin_mut(), value.native())

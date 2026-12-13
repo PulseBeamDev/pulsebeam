@@ -399,17 +399,6 @@ fn application<R: SessionRuntime>(
         capture_blocks,
     } = case;
     let mut call = Call::new(runtimes, processing, reports);
-    if reports.is_some() {
-        for index in 0..2 {
-            call.sessions[index]
-                .start_peer_event_log(
-                    call.peers[index],
-                    EventLogOutput::from_sink(periodic::Output),
-                    Some(EventLogOutputPeriod::Immediate),
-                )
-                .unwrap();
-        }
-    }
     let sources = call
         .sessions
         .each_mut()
@@ -532,13 +521,6 @@ fn application<R: SessionRuntime>(
         reports: periodic::Reports::default(),
     });
     let before_close = now();
-    if reports.is_some() {
-        for index in 0..2 {
-            call.sessions[index]
-                .stop_peer_event_log(call.peers[index])
-                .unwrap();
-        }
-    }
     let encoded = call.encoded.clone();
     for (index, audit) in encoded.iter().enumerate() {
         let stats = call.sessions[index]
@@ -940,8 +922,6 @@ pub fn check_codec_sustained_replay(
         assert!(v.tone_frames.iter().all(|&count| count >= 100));
         let periodic = v.periodic.as_ref().unwrap();
         assert_eq!(periodic.reports.created.len(), 2);
-        assert_eq!(periodic.reports.started.len(), 2);
-        assert_eq!(periodic.reports.stopped.len(), 2);
         assert_eq!(periodic.reports.dropped.len(), 2);
         for index in 0..2 {
             let before = &periodic.before[index];

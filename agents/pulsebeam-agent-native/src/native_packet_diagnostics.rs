@@ -100,14 +100,7 @@ struct Logger {
 }
 
 impl rtc::RtcEventLogger for Logger {
-    fn start(&self, _: rtc::EventLogOutput, _: rtc::EventLogOutputPeriod) -> bool {
-        // This observer consumes native event callbacks, not an output stream.
-        false
-    }
-
-    fn stop(&self) {}
-
-    fn log(&self, event: rtc::RtcEvent) {
+    fn log(&self, event: rtc::RtcEvent<'_>) {
         if matches!(
             event.kind(),
             rtc::RtcEventKind::DtlsTransportState
@@ -178,7 +171,7 @@ impl rtc::RtcEventLogger for Logger {
         let rtc::RtcEventData::RtpPacketIncoming(packet) = event.data() else {
             return;
         };
-        let dd = event.rtp_extension(rtc::RtcEventRtpExtensionKind::DependencyDescriptorMandatory);
+        let dd = packet.dependency_descriptor;
         tracing::trace!(
             target: TARGET,
             event_time_us = event.timestamp_us(),

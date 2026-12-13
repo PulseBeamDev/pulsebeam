@@ -5,7 +5,6 @@
 #include <utility>
 #include "api/priority.h"
 #include "api/rtp_parameters.h"
-#include "api/transport/rtp/rtp_source.h"
 #include <vector>
 #include "api/rtp_transceiver_interface.h"
 #include "api/video/resolution.h"
@@ -90,35 +89,6 @@ struct FfiRtpEncodingFields;
 class NativeRtpSender;
 class NativeRtpReceiver;
 
-class NativeRtpSource final {
- public:
-  explicit NativeRtpSource(webrtc::RtpSource value) : value_(std::move(value)) {}
-  const webrtc::RtpSource& value() const noexcept { return value_; }
-  webrtc::RtpSource& value() noexcept { return value_; }
- private:
-  webrtc::RtpSource value_;
-};
-class NativeRtpSourceList final {
- public:
-  explicit NativeRtpSourceList(std::vector<webrtc::RtpSource> value) : value_(std::move(value)) {}
-  const std::vector<webrtc::RtpSource>& value() const noexcept { return value_; }
- private:
-  std::vector<webrtc::RtpSource> value_;
-};
-struct FfiRtpSourceFields;
-std::unique_ptr<NativeRtpSource> rtp_source_new(const FfiRtpSourceFields& fields) noexcept;
-std::unique_ptr<NativeRtpSource> rtp_source_clone(const NativeRtpSource& value) noexcept;
-void rtp_source_assign(NativeRtpSource& target, const NativeRtpSource& source) noexcept;
-bool rtp_source_equal(const NativeRtpSource& left, const NativeRtpSource& right) noexcept;
-FfiRtpSourceFields rtp_source_fields(const NativeRtpSource& value) noexcept;
-void rtp_source_set_audio_level(NativeRtpSource& value, bool present, std::uint8_t level) noexcept;
-rust::Vec<std::uint8_t> rtp_source_string(const NativeRtpSource& value) noexcept;
-std::unique_ptr<NativeRtpSourceList> rtp_receiver_sources(const NativeRtpReceiver& receiver) noexcept;
-std::size_t rtp_source_list_len(const NativeRtpSourceList& value) noexcept;
-std::unique_ptr<NativeRtpSource> rtp_source_list_get(const NativeRtpSourceList& value, std::size_t index) noexcept;
-void string_builder_append_rtp_source(NativeStringBuilder& output, const NativeRtpSource& value) noexcept;
-void rtc_error_builder_append_rtp_source(NativeRtcError& output, const NativeRtpSource& value) noexcept;
-std::unique_ptr<NativeRtcError> rtc_error_stream_rtp_source(std::unique_ptr<NativeRtcError> error, const NativeRtpSource& value) noexcept;
 class NativeRtpEncoding final {
  public:
   explicit NativeRtpEncoding(webrtc::RtpEncodingParameters value) : value_(std::move(value)) {}

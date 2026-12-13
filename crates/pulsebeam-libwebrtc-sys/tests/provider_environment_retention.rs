@@ -1,8 +1,8 @@
 use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
-    Environment, EventLogEnvironment, EventLogOutput, EventLogOutputPeriod, FieldTrials,
-    ManualClock, PeerConfiguration, PeerConnectionFactory, RandomnessLease, RandomnessLeaseError,
-    RtcEvent, RtcEventLogFactory, RtcEventLogger, Session, SessionConfig,
+    Environment, EventLogEnvironment, FieldTrials, ManualClock, PeerConfiguration,
+    PeerConnectionFactory, RandomnessLease, RandomnessLeaseError, RtcEvent, RtcEventLogFactory,
+    RtcEventLogger, Session, SessionConfig,
 };
 use std::time::Duration;
 
@@ -23,10 +23,6 @@ impl RtcEventLogFactory for Factory {
     }
 }
 impl RtcEventLogger for Logger {
-    fn start(&self, _: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
     fn log(&self, _: RtcEvent) {}
 }
 
@@ -92,7 +88,7 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
 }
 
 #[test]
-fn actor_selection_retains_randomness_through_migration_and_final_utility_release() {
+fn actor_selection_retains_randomness_through_migration_and_final_context_release() {
     let _exclusive = RANDOMNESS.lock().unwrap();
     let seed = 405;
     let lease = RandomnessLease::acquire(seed).unwrap();
@@ -123,13 +119,12 @@ fn actor_selection_retains_randomness_through_migration_and_final_utility_releas
         2,
         "both peers must invoke the actual selected native factory"
     );
-    let mut utility = captured.pop().unwrap().environment().event_log().unwrap();
+    let context = captured.pop().unwrap();
     drop(captured);
     assert_eq!(
         RandomnessLease::acquire(seed).err(),
         Some(RandomnessLeaseError::AlreadyAcquired)
     );
-    utility.stop().unwrap();
-    utility.close();
+    drop(context);
     drop(RandomnessLease::acquire(seed).unwrap());
 }

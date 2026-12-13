@@ -97,11 +97,6 @@ namespace runtime_retirement_internal {
 struct Registry {
   std::mutex mutex;
   std::map<const webrtc::TaskQueueFactory*, std::weak_ptr<NativeRuntimeRetirement>> factories;
-  struct ClockEntry {
-    std::weak_ptr<NativeRuntimeRetirement> owner;
-    std::size_t references = 0;
-  };
-  std::map<const webrtc::Clock*, ClockEntry> clocks;
 };
 inline Registry& registry() {
   // Only weak associations, never a driver, environment or affine resource.
@@ -111,19 +106,6 @@ inline Registry& registry() {
 }
 }  // namespace runtime_retirement_internal
 
-inline std::shared_ptr<NativeRuntimeRetirement> runtime_retirement_for(
-    const webrtc::Environment& environment) {
-  auto& registry = runtime_retirement_internal::registry();
-  std::lock_guard lock(registry.mutex);
-  if (auto found = registry.factories.find(&environment.task_queue_factory());
-      found != registry.factories.end()) {
-    if (auto owner = found->second.lock()) return owner;
-  }
-  if (auto found = registry.clocks.find(&environment.clock());
-      found != registry.clocks.end()) return found->second.owner.lock();
-  return nullptr;
-}
-
 // SDK Environment copies retain this factory through their ordinary native
 // storage leaf. The original factory and all Rust-only dependencies stay in a
 // creator-owned table entry until the last such copy releases its ticket.
@@ -131,16 +113,11 @@ inline std::shared_ptr<NativeRuntimeRetirement> runtime_retirement_for(
 class RuntimeBoundTaskQueueFactory final : public webrtc::TaskQueueFactory {
  public:
   RuntimeBoundTaskQueueFactory(webrtc::TaskQueueFactory& delegate,
-      webrtc::Clock& clock, std::shared_ptr<NativeRuntimeRetirement> owner,
-      NativeRuntimeRetirement::Id id)
-      : delegate_(delegate), clock_(clock), owner_(std::move(owner)), id_(id) {
+      std::shared_ptr<NativeRuntimeRetirement> owner, NativeRuntimeRetirement::Id id)
+      : delegate_(delegate), owner_(std::move(owner)), id_(id) {
     auto& registry = runtime_retirement_internal::registry();
     std::lock_guard lock(registry.mutex);
     registry.factories.emplace(this, owner_);
-    auto& entry = registry.clocks[&clock_];
-    if (auto previous = entry.owner.lock()) RTC_CHECK(previous == owner_);
-    entry.owner = owner_;
-    ++entry.references;
   }
   RuntimeBoundTaskQueueFactory(const RuntimeBoundTaskQueueFactory&) = delete;
   RuntimeBoundTaskQueueFactory& operator=(const RuntimeBoundTaskQueueFactory&) = delete;
@@ -149,9 +126,6 @@ class RuntimeBoundTaskQueueFactory final : public webrtc::TaskQueueFactory {
       auto& registry = runtime_retirement_internal::registry();
       std::lock_guard lock(registry.mutex);
       registry.factories.erase(this);
-      auto clock = registry.clocks.find(&clock_);
-      RTC_CHECK(clock != registry.clocks.end());
-      if (--clock->second.references == 0) registry.clocks.erase(clock);
     }
     owner_->Release(id_);
   }
@@ -161,7 +135,6 @@ class RuntimeBoundTaskQueueFactory final : public webrtc::TaskQueueFactory {
   }
  private:
   webrtc::TaskQueueFactory& delegate_;
-  webrtc::Clock& clock_;
   std::shared_ptr<NativeRuntimeRetirement> owner_;
   NativeRuntimeRetirement::Id id_;
 };

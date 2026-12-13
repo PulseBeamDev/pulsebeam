@@ -14,11 +14,7 @@ mod native_log {
     #[derive(Default)]
     struct Events(Mutex<Vec<(sys::RtcEventKind, sys::RtcEventData)>>);
     impl sys::RtcEventLogger for Events {
-        fn start(&self, _: sys::EventLogOutput, _: sys::EventLogOutputPeriod) -> bool {
-            false
-        }
-        fn stop(&self) {}
-        fn log(&self, event: sys::RtcEvent) {
+        fn log(&self, event: sys::RtcEvent<'_>) {
             self.0.lock().unwrap().push((event.kind(), event.data()));
         }
     }

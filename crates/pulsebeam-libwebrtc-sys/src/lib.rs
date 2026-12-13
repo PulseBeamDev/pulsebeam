@@ -192,8 +192,6 @@ pub use rtp_header_values::{
     AudioLevel, ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata, RtpFeedbackRequest,
     RtpHeaderExtensionValues, RtpHeaderValues, RtpValueError, VideoPlayoutDelay, VideoSendTiming,
 };
-mod rtp_sources;
-pub use rtp_sources::{RtpSource, RtpSourceExtensions, RtpSourceType};
 mod rtp_packet_values;
 pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
 mod audio_track_processor;
@@ -359,9 +357,9 @@ pub use video_decoder_product::{OwnedVideoDecoder, VideoDecoderCreationError};
 mod codec_specific_info;
 mod video_encoder_values;
 pub use codec_specific_info::{
-    CodecBufferUsage, CodecDependencyStructure, CodecDependencyTemplate, CodecSpecificInfoFields,
-    CodecSpecificParameters, EncodedImageCallbackError, EncodedImageCallbackResult,
-    GenericCodecFrameInfo, OwnedCodecSpecificInfo,
+    CodecBufferUsage, CodecDependencyStructure, CodecDependencyTemplate, CodecResolution,
+    CodecSpecificInfoFields, CodecSpecificParameters, EncodedImageCallbackError,
+    EncodedImageCallbackResult, GenericCodecFrameInfo, OwnedCodecSpecificInfo,
 };
 pub use video_encoder_values::{
     OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoEncoderInfo, OwnedVideoRateControl,
@@ -399,8 +397,6 @@ mod rtp_extensions;
 pub use rtp_extensions::{
     RtpExtension, RtpExtensionFilter, RtpExtensionFilterRangeError, RtpExtensionRef, RtpExtensions,
 };
-mod rtp_observers;
-pub use rtp_observers::{RtpObserverError, RtpPacketEvent, RtpReceiverObserver, RtpSenderObserver};
 mod rtp_capabilities;
 pub use rtp_capabilities::{
     FecMechanism, RtpCapabilities, RtpCapabilityInstallError, RtpCodecCapability,
@@ -425,17 +421,7 @@ pub use rtc_error::{
 };
 mod encoded_video;
 mod event_log;
-mod event_log_codec;
-mod event_log_creation;
-pub use event_log_codec::{
-    LoggedAlrStateEvent, LoggedAudioPlayoutEvent, LoggedBweDelayBasedUpdate, LoggedStartEvent,
-    LoggedStopEvent, RtcEventCodecError, RtcEventLogParseStatus, RtcEventParsedRecords,
-};
-mod event_log_dependency;
-mod event_log_rtp;
 mod event_log_values;
-pub use event_log_dependency::*;
-pub use event_log_rtp::*;
 pub use event_log_values::*;
 mod execution;
 mod execution_resources;
@@ -566,32 +552,17 @@ pub(crate) use codec::{
     encoder_release, encoder_rtt, encoder_set_rates, encoder_set_rates_value,
 };
 pub use event_log::{
-    EventLogEnvironment, EventLogStopCompletion, RtcEvent, RtcEventKind, RtcEventLogFactory,
-    RtcEventLogger,
+    EventLogEnvironment, RtcEvent, RtcEventKind, RtcEventLogFactory, RtcEventLogger,
 };
-pub use event_log::{EventLogError, EventLogOutput, EventLogOutputPeriod, EventLogOutputSink};
-mod event_log_product;
 #[cfg(test)]
 mod provider_callback_admission_tests;
 mod provider_panic;
 pub(crate) use event_log::{
-    RustEventLogOutput, event_log_output_active, event_log_output_flush, event_log_output_write,
-};
-pub(crate) use event_log::{
-    RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_failed,
-    rust_event_log_log, rust_event_log_present, rust_event_log_start, rust_event_log_stop,
-    rust_event_log_stop_async,
-};
-pub use event_log_product::{
-    RtcEventLogFactoryHandle, RtcEventLogHandle, RtcEventLogStopOperation, RtcEventLogUtility,
-};
-pub(crate) use event_log_product::{
-    RustEventLogProductStop, RustEventLogRetention, event_log_product_stopped,
+    RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_log,
+    rust_event_log_present,
 };
 pub(crate) use execution::{
-    RustEnvironmentFactoryRandomness, RustEnvironmentFactoryRetention,
-    RustRuntimeEnvironmentRetention, RustTask, environment_factory_has_randomness,
-    environment_factory_randomness, run_task,
+    RustEnvironmentFactoryRetention, RustRuntimeEnvironmentRetention, RustTask, run_task,
 };
 pub use field_trials::{FieldTrials, FieldTrialsError, FieldTrialsSnapshot, FieldTrialsView};
 pub(crate) use field_trials::{

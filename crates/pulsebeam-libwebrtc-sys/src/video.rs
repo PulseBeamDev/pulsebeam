@@ -1973,14 +1973,6 @@ impl RtpSender {
         MediaType::from_native(ffi::rtp_sender_media_type(self.native()))
     }
 
-    /// Shared owning SDK first-packet-sent observer slot with a bounded queue.
-    pub fn packet_observer(&self) -> crate::RtpSenderObserver {
-        crate::RtpSenderObserver::from_native(
-            ffi::rtp_sender_observer(self.native()),
-            self.peer.clone(),
-        )
-    }
-
     pub(crate) fn resource_key(&self) -> usize {
         ffi::rtp_sender_identity(self.native())
     }
@@ -2462,17 +2454,6 @@ impl RtpReceiver {
         self.set_frame_transformer(transformer)
     }
 
-    /// Copies the SDK's current SSRC and CSRC observations, including native
-    /// timestamps and all available header extensions. No track/source join,
-    /// received VLA, or passive keyframe notification is inferred.
-    pub fn get_sources(&self) -> Vec<crate::RtpSource> {
-        let sources = ffi::rtp_receiver_sources(self.native());
-        let sources = sources.as_ref().expect("native RTP source snapshot");
-        (0..ffi::rtp_source_list_len(sources))
-            .map(|index| crate::RtpSource::from_native(ffi::rtp_source_list_get(sources, index)))
-            .collect()
-    }
-
     /// Copies the complete SDK receiver parameters through its worker proxy.
     /// The result owns its metadata independently of this receiver and peer.
     /// Unlike the sender getter, this does not start a sender transaction.
@@ -2503,16 +2484,6 @@ impl RtpReceiver {
         )
         .then_some(())
         .ok_or(RtpReceiverOperationError::UnsafeDelayNaN)
-    }
-
-    /// Shared owning SDK first-packet/receptive-change observer slot.
-    /// First-packet notification can fan out to all same-kind receivers and
-    /// does not establish delivery to this receiver's SSRC.
-    pub fn packet_observer(&self) -> crate::RtpReceiverObserver {
-        crate::RtpReceiverObserver::from_native(
-            ffi::rtp_receiver_observer(self.native()),
-            self.peer.clone(),
-        )
     }
 
     pub(crate) fn from_native(

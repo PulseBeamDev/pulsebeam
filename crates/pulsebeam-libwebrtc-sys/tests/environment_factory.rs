@@ -8,29 +8,17 @@ use std::{sync::atomic::Ordering, time::Duration};
 )]
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Logger(Shared<CallbackCount>);
+struct Logger;
 impl RtcEventLogger for Logger {
-    fn start(&self, _: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
-    fn log(&self, _: RtcEvent) {
-        self.0.increment(Ordering::SeqCst);
-    }
-}
-fn event() -> RtcEvent {
-    RtcEvent::from_data(RtcEventData::AlrState { in_alr: true }).unwrap()
+    fn log(&self, _: RtcEvent<'_>) {}
 }
 #[test]
-fn composed_factories_preserve_shared_scheduler_and_log_selection_after_original_close() {
+fn composed_factories_preserve_shared_scheduler_after_original_close() {
     let _guard = SERIAL.lock().unwrap();
     let clock = ManualClock::new(Duration::from_secs(4)).unwrap();
     let queues = TaskQueueFactory::cooperative(&clock).unwrap();
-    let a = Shared::<CallbackCount>::default();
-    let b = Shared::<CallbackCount>::default();
     let mut original = Environment::builder()
         .task_queue_factory(&queues)
-        .event_log(Logger(a.clone()))
         .field_trials(FieldTrials::parse("Original/Enabled/").unwrap())
         .build()
         .unwrap();
@@ -41,18 +29,16 @@ fn composed_factories_preserve_shared_scheduler_and_log_selection_after_original
     let first = factory.create().unwrap();
     let second = factory.create().unwrap();
     let mut branch = factory.clone();
-    branch.set_event_log(Logger(b.clone())).unwrap();
+    branch
+        .set_field_trials(FieldTrials::parse("Branch/Enabled/").unwrap())
+        .unwrap();
     let third = branch.create().unwrap();
     factory.close();
     branch.close();
     original.close();
     assert!(first.field_trials().is_enabled("Composed"));
     assert!(!first.field_trials().is_enabled("Original"));
-    first.event_log().unwrap().log(event()).unwrap();
-    second.event_log().unwrap().log(event()).unwrap();
-    third.event_log().unwrap().log(event()).unwrap();
-    assert_eq!(a.get(Ordering::SeqCst), 2);
-    assert_eq!(b.get(Ordering::SeqCst), 1);
+    assert!(third.field_trials().is_enabled("Branch"));
     let observed = Shared::<CallbackState<Vec<_>>>::default();
     let one = first
         .task_queue_factory()
@@ -116,10 +102,6 @@ fn sdk_defaults_create_real_queues_and_closed_factories_reject_without_replacing
 }
 struct DropWithLease(Shared<CallbackCount>);
 impl RtcEventLogger for DropWithLease {
-    fn start(&self, _: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        false
-    }
-    fn stop(&self) {}
     fn log(&self, _: RtcEvent) {}
 }
 impl Drop for DropWithLease {
@@ -168,20 +150,18 @@ struct Capture(Shared<CallbackState<Vec<EventLogEnvironment>>>);
 impl RtcEventLogFactory for Capture {
     fn create(&self, context: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
         self.0.update(|contexts| contexts.push(context));
-        Box::new(Logger(Shared::default()))
+        Box::new(Logger)
     }
 }
 #[test]
 fn actor_uses_factory_snapshot_overrides_and_real_sdk_creation_after_migration() {
     let _guard = SERIAL.lock().unwrap();
     let clock = ManualClock::new(Duration::from_secs(5)).unwrap();
-    let logs = Shared::<CallbackCount>::default();
     let mut factory = EnvironmentFactory::new();
     factory.set_clock(&clock).unwrap();
     factory
         .set_field_trials(FieldTrials::parse("Factory/Enabled/").unwrap())
         .unwrap();
-    factory.set_event_log(Logger(logs.clone())).unwrap();
     let contexts = Shared::<CallbackState<Vec<EventLogEnvironment>>>::default();
     let builder = Session::builder(SessionConfig::default())
         .environment_factory(&factory)
@@ -202,20 +182,12 @@ fn actor_uses_factory_snapshot_overrides_and_real_sdk_creation_after_migration()
     .unwrap();
     let captured = contexts.update(std::mem::take);
     assert_eq!(captured.len(), 2);
-    let before = logs.get(Ordering::SeqCst);
     for context in captured {
         assert_eq!(context.timestamp().microseconds().unwrap(), 5_000_001);
         assert!(context.field_trials().is_enabled("Actor"));
         assert!(!context.field_trials().is_enabled("Factory"));
         assert!(!context.field_trials().is_enabled("Later"));
-        context
-            .environment()
-            .event_log()
-            .unwrap()
-            .log(event())
-            .unwrap();
     }
-    assert_eq!(logs.get(Ordering::SeqCst), before + 2);
 }
 #[test]
 fn controlled_factory_keeps_creator_and_requires_explicit_matching_clock() {

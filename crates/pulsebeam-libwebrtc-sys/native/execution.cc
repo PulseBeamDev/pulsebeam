@@ -18,7 +18,6 @@
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
 #include "api/field_trials.h"
-#include "api/rtc_event_log_output_file.h"
 #include "api/task_queue/default_task_queue_factory.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/task_queue/task_queue_factory.h"
@@ -325,8 +324,6 @@ std::shared_ptr<NativeBuiltinVp8Execution> builtin_vp8_execution(
   {
     auto& registry = runtime_retirement_internal::registry();
     std::lock_guard lock(registry.mutex);
-    // Unlike general retirement lookup, clock association is not sufficient
-    // evidence that this exact Environment owns a runtime scope ticket.
     auto found = registry.factories.find(&selected_sdk.task_queue_factory());
     if (found != registry.factories.end()) owner = found->second.lock();
   }
@@ -980,19 +977,6 @@ std::int64_t next_task_deadline_us(
 }
 
 namespace {
-class RustEventLogOutputAdapter final : public webrtc::RtcEventLogOutput {
- public:
-  explicit RustEventLogOutputAdapter(rust::Box<RustEventLogOutput> output)
-      : output_(std::move(output)) {}
-  bool IsActive() const override { return event_log_output_active(*output_); }
-  bool Write(absl::string_view bytes) override {
-    return event_log_output_write(*output_, rust::Slice<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
-  }
-  void Flush() override { event_log_output_flush(*output_); }
- private:
-  rust::Box<RustEventLogOutput> output_;
-};
 class RustFieldTrialsView final : public webrtc::FieldTrialsView {
  public:
   explicit RustFieldTrialsView(rust::Box<RustFieldTrials> view)
@@ -1027,28 +1011,6 @@ class RustFieldTrialsView final : public webrtc::FieldTrialsView {
   rust::Box<RustFieldTrials> view_;
   std::shared_ptr<Cache> cache_;
 };
-}
-NativeEventLogOutput::NativeEventLogOutput(std::unique_ptr<webrtc::RtcEventLogOutput> output) noexcept
-    : output_(std::move(output)) {}
-NativeEventLogOutput::~NativeEventLogOutput() = default;
-webrtc::RtcEventLogOutput* NativeEventLogOutput::output() const noexcept { return output_.get(); }
-bool event_log_output_native_active(const NativeEventLogOutput& output) noexcept {
-  return output.output() && output.output()->IsActive();
-}
-bool event_log_output_native_write(NativeEventLogOutput& output, rust::Slice<const std::uint8_t> bytes) noexcept {
-  return output.output() && output.output()->Write(absl::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-}
-void event_log_output_native_flush(NativeEventLogOutput& output) noexcept {
-  if (output.output()) output.output()->Flush();
-}
-std::unique_ptr<webrtc::RtcEventLogOutput> NativeEventLogOutput::Take() noexcept { return std::move(output_); }
-std::unique_ptr<NativeEventLogOutput> event_log_output_from_sink(rust::Box<RustEventLogOutput> output) noexcept {
-  return std::make_unique<NativeEventLogOutput>(std::make_unique<RustEventLogOutputAdapter>(std::move(output)));
-}
-std::unique_ptr<NativeEventLogOutput> event_log_output_file(rust::Str filename, std::size_t maximum_bytes) noexcept {
-  auto output = std::make_unique<webrtc::RtcEventLogOutputFile>(std::string(filename), maximum_bytes);
-  if (!output->IsActive()) return nullptr;
-  return std::make_unique<NativeEventLogOutput>(std::move(output));
 }
 std::unique_ptr<webrtc::FieldTrialsView> field_trials_adapter(rust::Box<RustFieldTrials> trials) noexcept {
   if (!field_trials_present(*trials)) return nullptr;
@@ -1096,9 +1058,8 @@ std::unique_ptr<NativeEnvironment> create_environment(
   if (field_trials_present(*field_trials)) {
     environment_factory.Set(field_trials_adapter(std::move(field_trials)));
   }
-  const bool custom_log = rust_event_log_present(*event_log);
-  if (custom_log) {
-    environment_factory.Set(shared_custom_event_log(std::move(event_log)));
+  if (rust_event_log_present(*event_log)) {
+    environment_factory.Set(rtc_event_log_adapter(std::move(event_log)));
   }
   if (custom_clock != nullptr) {
     environment_factory.Set(clock_reference(*custom_clock));
@@ -1114,7 +1075,7 @@ std::unique_ptr<NativeEnvironment> create_environment(
     environment_factory.Set(std::make_unique<SharedTaskQueueFactory>(factory.state()));
   }
   return std::make_unique<NativeEnvironment>(
-      std::make_unique<NativeEnvironment::State>(custom_log ? environment_factory.Create() : shared_default_event_log(environment_factory.Create()),
+      std::make_unique<NativeEnvironment::State>(environment_factory.Create(),
           FfiClockTimeBounds{true, clock_minimum_us, clock_maximum_us,
               custom_clock ? custom_clock->monotonic() : clock != nullptr}, factory.state()));
 }
@@ -1122,17 +1083,16 @@ std::unique_ptr<NativeEnvironment> create_environment(
 struct NativeEnvironmentFactory::State {
   webrtc::EnvironmentFactory factory;
   FfiClockTimeBounds bounds;
-  bool log_selected = false;
   std::shared_ptr<NativeTaskQueueFactory::State> queues;
 };
 NativeEnvironmentFactory::NativeEnvironmentFactory(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
 NativeEnvironmentFactory::~NativeEnvironmentFactory() = default;
 const std::unique_ptr<NativeEnvironmentFactory::State>& NativeEnvironmentFactory::state() const noexcept { return state_; }
 std::unique_ptr<NativeEnvironmentFactory> new_environment_factory(FfiClockTimeBounds bounds) noexcept {
-  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory{}, bounds, false, nullptr));
+  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory{}, bounds, nullptr));
 }
 std::unique_ptr<NativeEnvironmentFactory> environment_factory_from_environment(const NativeEnvironment& environment) noexcept {
-  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory(environment.environment()), environment.state()->clock_bounds, true, environment.state()->queues));
+  return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(webrtc::EnvironmentFactory(environment.environment()), environment.state()->clock_bounds, environment.state()->queues));
 }
 std::unique_ptr<NativeEnvironmentFactory> clone_environment_factory(const NativeEnvironmentFactory& factory) noexcept {
   return std::make_unique<NativeEnvironmentFactory>(std::make_unique<NativeEnvironmentFactory::State>(*factory.state()));
@@ -1159,17 +1119,7 @@ void environment_factory_set_queues(NativeEnvironmentFactory& factory, const Nat
   }
 }
 void environment_factory_set_log(NativeEnvironmentFactory& factory, rust::Box<RustRtcEventLog> log) noexcept {
-  factory.state()->factory.Set(shared_custom_event_log(std::move(log)));
-  factory.state()->log_selected = true;
-}
-std::uint8_t environment_factory_set_log_product(NativeEnvironmentFactory& factory, std::unique_ptr<NativeRtcEventLogProduct> log) noexcept {
-  if (!log) return 1;
-  std::uint8_t error;
-  auto logger = take_event_log_product(*log, error);
-  if (error) return error;
-  factory.state()->factory.Set(std::move(logger));
-  factory.state()->log_selected = true;
-  return 0;
+  factory.state()->factory.Set(rtc_event_log_adapter(std::move(log)));
 }
 namespace {
 // An owning field-trial delegate is the storage root for the complete SDK
@@ -1197,10 +1147,6 @@ class RetainedFactoryTrials final : public webrtc::FieldTrialsView {
 std::unique_ptr<NativeEnvironment> environment_factory_create(const NativeEnvironmentFactory& factory,
     rust::Box<RustEnvironmentFactoryRetention> retention) noexcept {
   auto environment = factory.state()->factory.Create();
-  if (!factory.state()->log_selected) environment = shared_default_event_log(std::move(environment));
-  if (environment_factory_has_randomness(*retention)) {
-    retain_event_log_randomness(environment.event_log(), environment_factory_randomness(*retention));
-  }
   auto dependencies = std::make_shared<FactoryDependencies>(std::move(retention), std::move(environment));
   webrtc::EnvironmentFactory retained;
   retained.Set(std::make_unique<RetainedFactoryTrials>(dependencies));
@@ -1275,7 +1221,7 @@ std::unique_ptr<NativeEnvironment> bind_driver_environment(
   });
   webrtc::EnvironmentFactory scoped(original);
   scoped.Set(std::make_unique<RuntimeBoundTaskQueueFactory>(
-      original.task_queue_factory(), original.clock(), owner, id));
+      original.task_queue_factory(), owner, id));
   return std::make_unique<NativeEnvironment>(
       std::make_unique<NativeEnvironment::State>(scoped.Create(), environment.state()->clock_bounds, environment.state()->queues));
 }

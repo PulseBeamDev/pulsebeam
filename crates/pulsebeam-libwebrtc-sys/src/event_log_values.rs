@@ -4,17 +4,6 @@ macro_rules! event_enum {
     ($name:ident { $($value:literal => $variant:ident),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum $name { $($variant,)+ Unknown(i32) }
-        impl $name {
-            pub(crate) fn native(self) -> Result<i32, crate::EventLogError> {
-                match self {
-                    $(Self::$variant => Ok($value),)+
-                    Self::Unknown(value) => match value {
-                        $($value => Ok(value),)+
-                        _ => Err(crate::EventLogError::InvalidEventEnum),
-                    }
-                }
-            }
-        }
         impl From<i32> for $name {
             fn from(value: i32) -> Self {
                 match value { $($value => Self::$variant,)+ other => Self::Unknown(other) }
@@ -31,21 +20,7 @@ event_enum!(RtcEventIceAddressFamily { 0 => UnknownFamily, 1 => Ipv4, 2 => Ipv6 
 event_enum!(RtcEventIceNetworkType { 0 => UnknownNetwork, 1 => Ethernet, 2 => Loopback, 3 => Wifi, 4 => Vpn, 5 => Cellular });
 event_enum!(RtcEventIceCandidateType { 0 => Host, 1 => ServerReflexive, 2 => PeerReflexive, 3 => Relay });
 event_enum!(RtcEventProbeFailure { 0 => InvalidSendReceiveInterval, 1 => InvalidSendReceiveRatio, 2 => Timeout });
-event_enum!(RtcEventVideoCodec { 0 => Generic, 1 => Vp8, 2 => Vp9, 3 => Av1, 4 => H264, 5 => H265 });
 event_enum!(RtcEventRtcpMode { 0 => Off, 1 => Compound, 2 => ReducedSize });
-
-/// Compatibility name for the shared native data-rate value.
-pub type RtcEventDataRate = crate::DataRate;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RtcEventAudioAdaptation {
-    pub bitrate_bps: Option<i32>,
-    pub frame_length_ms: Option<i32>,
-    pub uplink_packet_loss_fraction: Option<f32>,
-    pub enable_fec: Option<bool>,
-    pub enable_dtx: Option<bool>,
-    pub channels: Option<usize>,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtcEventStreamCodec {
@@ -115,9 +90,13 @@ pub struct RtcEventIcePairDescription {
     pub candidate_pair_protocol: RtcEventIceProtocol,
 }
 
-/// Scalar and raw-header accessors of the native RTP logging event. The event
-/// retains its original packet separately; this value does not pretend to carry
-/// packet payload bytes, which the native logging interface does not expose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RtcEventDependencyDescriptor {
+    pub first_packet_in_frame: bool,
+    pub last_packet_in_frame: bool,
+    pub frame_number: i32,
+    pub template_id: i32,
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtcEventRtpPacket {
     pub raw_header: Vec<u8>,
@@ -131,11 +110,10 @@ pub struct RtcEventRtpPacket {
     pub payload_type: u8,
     pub marker: bool,
     pub rtx_original_sequence_number: Option<u16>,
+    pub audio_level: Option<crate::OpusAudioLevel>,
+    pub dependency_descriptor: Option<RtcEventDependencyDescriptor>,
 }
 
-/// Owned, typed snapshots of public native event payload accessors. Begin/end
-/// log events expose only their common timestamp through `RtcEvent`; the begin
-/// event's UTC constructor value has no public accessor in the pinned header.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RtcEventData {
     AlrState {
@@ -144,14 +122,6 @@ pub enum RtcEventData {
     RouteChange {
         connected: bool,
         overhead: u32,
-    },
-    RemoteEstimate {
-        link_capacity_lower: RtcEventDataRate,
-        link_capacity_upper: RtcEventDataRate,
-    },
-    AudioNetworkAdaptation(RtcEventAudioAdaptation),
-    AudioPlayout {
-        ssrc: u32,
     },
     AudioReceiveStreamConfig(RtcEventStreamConfig),
     AudioSendStreamConfig(RtcEventStreamConfig),
@@ -207,22 +177,7 @@ pub enum RtcEventData {
         packet: RtcEventRtpPacket,
         probe_cluster_id: i32,
     },
-    VideoReceiveStreamConfig(RtcEventStreamConfig),
     VideoSendStreamConfig(RtcEventStreamConfig),
-    FrameDecoded {
-        render_time_ms: i64,
-        ssrc: u32,
-        width: i32,
-        height: i32,
-        codec: RtcEventVideoCodec,
-        qp: u8,
-    },
-    NetEqSetMinimumDelay {
-        remote_ssrc: u32,
-        minimum_delay_ms: i32,
-    },
-    BeginLog,
-    EndLog,
     Unknown(u32),
 }
 
@@ -234,36 +189,10 @@ impl RtcEventData {
                 connected: value.flag,
                 overhead: value.overhead,
             },
-            RtcEventKind::RemoteEstimate => Self::RemoteEstimate {
-                link_capacity_lower: RtcEventDataRate::from_native(
-                    value.lower_rate_bps,
-                    value.lower_rate_kind,
-                ),
-                link_capacity_upper: RtcEventDataRate::from_native(
-                    value.upper_rate_bps,
-                    value.upper_rate_kind,
-                ),
-            },
-            RtcEventKind::AudioNetworkAdaptation => {
-                Self::AudioNetworkAdaptation(RtcEventAudioAdaptation {
-                    bitrate_bps: (value.adaptation_present & 1 != 0).then_some(value.bitrate_bps),
-                    frame_length_ms: (value.adaptation_present & 2 != 0)
-                        .then_some(value.frame_length_ms),
-                    uplink_packet_loss_fraction: (value.adaptation_present & 4 != 0)
-                        .then_some(value.uplink_packet_loss),
-                    enable_fec: (value.adaptation_present & 8 != 0).then_some(value.enable_fec),
-                    enable_dtx: (value.adaptation_present & 16 != 0).then_some(value.enable_dtx),
-                    channels: (value.adaptation_present & 32 != 0).then_some(value.channels),
-                })
-            }
-            RtcEventKind::AudioPlayout => Self::AudioPlayout { ssrc: value.ssrc },
             RtcEventKind::AudioReceiveStreamConfig => {
                 Self::AudioReceiveStreamConfig(value.stream.into())
             }
             RtcEventKind::AudioSendStreamConfig => Self::AudioSendStreamConfig(value.stream.into()),
-            RtcEventKind::VideoReceiveStreamConfig => {
-                Self::VideoReceiveStreamConfig(value.stream.into())
-            }
             RtcEventKind::VideoSendStreamConfig => Self::VideoSendStreamConfig(value.stream.into()),
             RtcEventKind::BweUpdateDelayBased => Self::BweUpdateDelayBased {
                 bitrate_bps: value.bitrate_bps,
@@ -332,6 +261,19 @@ impl RtcEventData {
                     sequence_number: value.sequence_number,
                     payload_type: value.payload_type,
                     marker: value.marker,
+                    audio_level: if value.has_audio_level {
+                        crate::OpusAudioLevel::new(value.audio_level, value.voice_activity).ok()
+                    } else {
+                        None
+                    },
+                    dependency_descriptor: value.has_descriptor.then_some(
+                        RtcEventDependencyDescriptor {
+                            first_packet_in_frame: value.first_packet,
+                            last_packet_in_frame: value.last_packet,
+                            frame_number: value.frame_number,
+                            template_id: value.template_id,
+                        },
+                    ),
                     rtx_original_sequence_number: value
                         .has_rtx_sequence_number
                         .then_some(value.rtx_sequence_number),
@@ -345,20 +287,6 @@ impl RtcEventData {
                     }
                 }
             }
-            RtcEventKind::FrameDecoded => Self::FrameDecoded {
-                render_time_ms: value.render_time_ms,
-                ssrc: value.ssrc,
-                width: value.width,
-                height: value.height,
-                codec: value.video_codec.into(),
-                qp: value.qp,
-            },
-            RtcEventKind::NetEqSetMinimumDelay => Self::NetEqSetMinimumDelay {
-                remote_ssrc: value.ssrc,
-                minimum_delay_ms: value.minimum_delay_ms,
-            },
-            RtcEventKind::BeginLog => Self::BeginLog,
-            RtcEventKind::EndLog => Self::EndLog,
             RtcEventKind::Unknown(value) => Self::Unknown(value),
         }
     }

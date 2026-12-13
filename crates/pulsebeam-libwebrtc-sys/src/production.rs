@@ -405,8 +405,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
     frame_transformers: HashMap<SessionFrameTransformerId, crate::FrameTransformer>,
-    sender_observers: HashMap<SessionSenderId, Resource<crate::RtpSenderObserver>>,
-    receiver_observers: HashMap<SessionReceiverId, Resource<crate::RtpReceiverObserver>>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
     media_sinks: HashMap<SessionReceiverId, MediaSink>,
     transceivers: HashMap<SessionTransceiverId, Resource<Transceiver>>,
@@ -472,7 +470,6 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     simulcast: bool,
     field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
     video_bitrate_allocator_factory: Option<crate::VideoBitrateAllocatorFactory>,
-    environment_event_log: Option<Box<dyn crate::RtcEventLogger>>,
     clock: Option<crate::Clock>,
     task_queue_factory: Option<crate::TaskQueueFactory>,
     randomness: Option<crate::RandomnessLease>,
@@ -654,31 +651,13 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    pub fn environment_event_log(mut self, logger: impl crate::RtcEventLogger) -> Self {
-        self.environment_event_log = Some(Box::new(logger));
-        self
-    }
-
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
         self.factory.event_log_factory = Some(Arc::new(factory));
         self
     }
 
-    pub fn event_log_factory_handle(mut self, factory: &crate::RtcEventLogFactoryHandle) -> Self {
-        self.factory.event_log_factory = factory.registration();
-        self.factory.event_logging = self.factory.event_log_factory.is_none();
-        self
-    }
-
     pub fn field_trials(mut self, view: impl crate::FieldTrialsView) -> Self {
         self.field_trials = Some(Arc::new(view));
-        self
-    }
-
-    /// Make the bundled native event logger available to subsequently created
-    /// peers. Does not start logging or create an output file.
-    pub fn event_logging(mut self, enabled: bool) -> Self {
-        self.factory.event_logging = enabled;
         self
     }
 
@@ -734,7 +713,6 @@ impl<R: SessionRuntime> Session<R> {
             simulcast: false,
             field_trials: None,
             video_bitrate_allocator_factory: None,
-            environment_event_log: None,
             clock: None,
             task_queue_factory: None,
         }
@@ -792,7 +770,6 @@ impl<R: SessionRuntime> Session<R> {
             simulcast,
             field_trials,
             video_bitrate_allocator_factory,
-            environment_event_log,
             clock,
             task_queue_factory,
         } = options;
@@ -844,7 +821,6 @@ impl<R: SessionRuntime> Session<R> {
         }
         if environment_factory.is_some()
             || field_trials.is_some()
-            || environment_event_log.is_some()
             || clock.is_some()
             || task_queue_factory.is_some()
             || randomness.is_some()
@@ -862,9 +838,6 @@ impl<R: SessionRuntime> Session<R> {
                 }
                 if let Some(view) = field_trials {
                     environment.set_field_trials(view)?;
-                }
-                if let Some(logger) = environment_event_log {
-                    environment.set_event_log(logger)?;
                 }
                 if let Some(lease) = randomness {
                     environment.set_randomness(&lease)?;
@@ -891,8 +864,6 @@ impl<R: SessionRuntime> Session<R> {
             video_selectors: HashMap::new(),
             sender_parameter_operations: HashMap::new(),
             frame_transformers: HashMap::new(),
-            sender_observers: HashMap::new(),
-            receiver_observers: HashMap::new(),
             channels: HashMap::new(),
             media_sinks: HashMap::new(),
             transceivers: HashMap::new(),
@@ -1391,33 +1362,6 @@ impl<R: SessionRuntime> Session<R> {
             .close()
     }
 
-    /// Start an owned native event-log destination on the peer's engine
-    /// sequences. Output callbacks do not need reentrant actor access.
-    pub fn start_peer_event_log(
-        &mut self,
-        peer: SessionPeerId,
-        output: crate::EventLogOutput,
-        period: Option<crate::EventLogOutputPeriod>,
-    ) -> Result<(), crate::EventLogError> {
-        if self.closed {
-            return Err(crate::EventLogError::Closed);
-        }
-        self.peers
-            .get(&peer)
-            .ok_or(crate::EventLogError::Closed)?
-            .start_event_log(output, period)
-    }
-
-    /// Wait for native output shutdown. Safe after moving the application actor.
-    pub fn stop_peer_event_log(&mut self, peer: SessionPeerId) -> Result<(), crate::EventLogError> {
-        if self.closed {
-            return Err(crate::EventLogError::Closed);
-        }
-        self.peers
-            .get(&peer)
-            .ok_or(crate::EventLogError::Closed)?
-            .stop_event_log()
-    }
     /// Forward native bandwidth-estimation constraints without a binding allocator.
     pub fn set_peer_bitrate(
         &mut self,
@@ -3738,109 +3682,6 @@ impl<R: SessionRuntime> Session<R> {
         }
         Ok(enabled)
     }
-    /// Register the actual SDK sender slot with explicit bounded polling.
-    pub fn register_sender_packet_observer(
-        &mut self,
-        sender: SessionSenderId,
-        capacity: usize,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let resource = self.senders.get(&sender).ok_or_else(missing)?;
-        let observer = self
-            .sender_observers
-            .entry(sender)
-            .or_insert_with(|| Resource {
-                peer: resource.peer,
-                value: resource.value.packet_observer(),
-            });
-        observer
-            .value
-            .register_observer(capacity)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
-    }
-    pub fn unregister_sender_packet_observer(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<(), PeerError> {
-        self.senders.get(&sender).ok_or_else(missing)?;
-        if let Some(observer) = self.sender_observers.get(&sender) {
-            observer.value.unregister_observer();
-        }
-        Ok(())
-    }
-    pub fn take_sender_packet_event(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Option<crate::RtpPacketEvent>, PeerError> {
-        self.senders.get(&sender).ok_or_else(missing)?;
-        Ok(self
-            .sender_observers
-            .get(&sender)
-            .and_then(|observer| observer.value.take_event()))
-    }
-    pub fn take_sender_dropped_packet_events(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<u64, PeerError> {
-        self.senders.get(&sender).ok_or_else(missing)?;
-        Ok(self
-            .sender_observers
-            .get(&sender)
-            .map_or(0, |observer| observer.value.take_dropped_events()))
-    }
-
-    /// Register the actual SDK receiver slot with explicit bounded polling.
-    pub fn register_receiver_packet_observer(
-        &mut self,
-        receiver: SessionReceiverId,
-        capacity: usize,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let resource = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let observer = self
-            .receiver_observers
-            .entry(receiver)
-            .or_insert_with(|| Resource {
-                peer: resource.peer,
-                value: resource.value.packet_observer(),
-            });
-        observer
-            .value
-            .register_observer(capacity)
-            .map_err(|e| error(PeerErrorKind::InvalidParameter, &e.to_string()))
-    }
-    pub fn unregister_receiver_packet_observer(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<(), PeerError> {
-        self.receivers.get(&receiver).ok_or_else(missing)?;
-        if let Some(observer) = self.receiver_observers.get(&receiver) {
-            observer.value.unregister_observer();
-        }
-        Ok(())
-    }
-    /// Actual SDK callback record for this slot. FirstPacketReceived may fan
-    /// out to every same-kind receiver; it is not receiver-SSRC delivery proof.
-    pub fn take_receiver_packet_event(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<crate::RtpPacketEvent>, PeerError> {
-        self.receivers.get(&receiver).ok_or_else(missing)?;
-        Ok(self
-            .receiver_observers
-            .get(&receiver)
-            .and_then(|observer| observer.value.take_event()))
-    }
-    pub fn take_receiver_dropped_packet_events(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<u64, PeerError> {
-        self.receivers.get(&receiver).ok_or_else(missing)?;
-        Ok(self
-            .receiver_observers
-            .get(&receiver)
-            .map_or(0, |observer| observer.value.take_dropped_events()))
-    }
 
     pub fn create_frame_transformer(
         &mut self,
@@ -4074,20 +3915,6 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?;
         Ok(())
     }
-    /// Native SSRC/CSRC observations copied through the receiver worker proxy.
-    pub fn receiver_sources(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Vec<crate::RtpSource>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .get_sources())
-    }
-
     /// Entire independently owned SDK receiver snapshot.
     pub fn get_receiver_parameters(
         &mut self,
@@ -4778,22 +4605,6 @@ impl<R: SessionRuntime> Session<R> {
         // Admission precedes even observer unregistration, which can block on
         // native roles and must not partly mutate a rejected callback close.
         self.factory.check_control_call()?;
-        // Retire raw observer slots before stopping the peer's resource graph.
-        // Already queued records remain available, including after close.
-        for observer in self
-            .sender_observers
-            .values()
-            .filter(|value| value.peer == peer)
-        {
-            observer.value.unregister_observer();
-        }
-        for observer in self
-            .receiver_observers
-            .values()
-            .filter(|value| value.peer == peer)
-        {
-            observer.value.unregister_observer();
-        }
         self.peers.get_mut(&peer).ok_or_else(missing)?.close()?;
         for resource in self.channels.values_mut().filter(|v| v.peer == peer) {
             resource.value.close()?;
