@@ -95,7 +95,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
 
     use crate::control::{
         controller::{
-            native_service::MediaInterest,
+            native_service::{InterestOwner, MediaInterest},
             regional_routing::{media_client::Demand, media_read::Row},
         },
         permissions::{Component, SubscriptionSelector},
@@ -104,7 +104,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     use pulsebeam_runtime::time::Instant;
 
     let interest = |project, participant| MediaInterest {
-        owner: (ConnectionId::new(), 1),
+        owner: (ConnectionId::new(), InterestOwner::Resource(1)),
         authorization: 1,
         expires_unix: u64::MAX,
         wants_media: true,

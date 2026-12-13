@@ -23,8 +23,8 @@ use crate::{
 };
 
 use super::{
-    Member, RegionTree,
-    forwarding::{Forwarding, Links, ROUTED_READ_TTL, Router},
+    Member, ROUTED_READ_TTL, RegionTree,
+    forwarding::{Forwarding, Links, Router},
     media_permit,
     media_read::{Get, Reply, Row},
 };
@@ -249,7 +249,7 @@ impl Client {
         };
         for interest in query.interests {
             let owner = interest.owner;
-            if !actor.is_regional_selector_interest(owner) {
+            if !actor.needs_empty_proof(owner) {
                 continue;
             }
             if query.empty {

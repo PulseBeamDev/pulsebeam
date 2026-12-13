@@ -3040,6 +3040,8 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
 
     let mut model = NativeSession::default();
     model.use_web_resource_wire(1.try_into().unwrap(), 1.try_into().unwrap());
+    model.source_lookup_changed();
+    assert!(!model.lookup_refresh_pending());
     let room = RoomId::new("room").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
     let grant = Grant::new(
@@ -3089,15 +3091,21 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
         publisher: &publisher,
     };
     assert!(!model.permissions.can_discover_source(&resolved));
+    use std::task::Poll;
+    assert!(
+        model
+            .lookup_source(request(1, "label"), 99, |_| Poll::Pending)
+            .is_none()
+    );
     let found = model
-        .lookup_source(request(1, "label"), 99, |_| Some(resolved))
+        .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(resolved)))
         .unwrap();
     assert_eq!(found.request, 7);
     assert_eq!(found.grant_revision, 1);
     assert!(matches!(found.outcome, Some(Outcome::Track(track)) if track.track_id == "label"));
     assert_eq!(
         model
-            .lookup_source(request(1, "label"), 99, |_| None)
+            .lookup_source(request(1, "label"), 99, |_| Poll::Ready(None))
             .unwrap()
             .outcome,
         Some(Outcome::Absent(true))

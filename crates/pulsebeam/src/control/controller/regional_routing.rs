@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
@@ -32,6 +32,9 @@ use super::{
     },
     peer_ownership::provisioned::Peer,
 };
+
+// A routed flight includes both directions and the owner's shard sampling.
+pub(super) const ROUTED_READ_TTL: Duration = Duration::from_secs(3);
 
 mod discovery;
 mod forwarding;
@@ -658,14 +661,7 @@ impl Routing {
                 get.encode(id).is_some_and(|payload| {
                     let [attempt, ..] = id.get().to_le_bytes();
                     self.forwarding
-                        .request(
-                            &router,
-                            owner,
-                            attempt,
-                            &payload,
-                            now,
-                            forwarding::ROUTED_READ_TTL,
-                        )
+                        .request(&router, owner, attempt, &payload, now, ROUTED_READ_TTL)
                         .is_some()
                 })
             });

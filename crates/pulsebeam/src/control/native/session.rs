@@ -444,7 +444,8 @@ impl NativeSession {
         };
         live.execution = execution as i32;
         live.execution_failure = failure;
-        self.put(key, value)
+        self.put(key, value)?;
+        self.sync_lookup_interest(reference)
     }
 
     fn observe_receiver_failure(
@@ -1075,9 +1076,35 @@ impl NativeSession {
     fn sync_lookup_interest(&mut self, reference: u64) -> Result<(), OutputError> {
         let next = self.rows.get(&Key::Owned(reference)).and_then(|row| {
             let owned = row.owned.as_ref()?;
-            let spec = observed_spec(row.value.value.as_ref()?)?;
-            if owned.retired || !enabled(spec) || !self.permissions.permits_intent(spec) {
+            if owned.retired {
                 return None;
+            }
+            let value = row.value.value.as_ref()?;
+            let spec = observed_spec(value).unwrap_or(&owned.declaration);
+            if !enabled(spec) || !self.permissions.permits_intent(spec) {
+                return None;
+            }
+            if let wire::confirmed_state::Value::Owned(live) = value
+                && let wire::resource_spec::Declaration::Subscription(subscription) =
+                    spec.declaration.as_ref()?
+                && matches!(owned.change, ExecutionChange::Datagram(_))
+            {
+                if !matches!(
+                    live.execution(),
+                    wire::ExecutionStatus::Installed | wire::ExecutionStatus::WaitingForSource
+                ) {
+                    return None;
+                }
+                let track = live.track.as_ref()?;
+                let address = wire::LogicalSourceAddress {
+                    room: track.room_id.clone(),
+                    participant_id: track.participant_id.clone(),
+                    kind: subscription.kind,
+                    track_id: track.track_id.clone(),
+                };
+                return (track.publication_id == subscription.publication_id
+                    && self.permissions.can_lookup_source(&address))
+                .then_some(address);
             }
             observed_address(spec).cloned()
         });
@@ -1110,6 +1137,15 @@ impl NativeSession {
 
     pub(in crate::control) fn wants_media(&self, reference: u64) -> bool {
         self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
+            if row.owned.as_ref().is_none_or(|owned| owned.retired) {
+                return false;
+            }
+            if matches!(
+                row.value.value,
+                Some(wire::confirmed_state::Value::Owned(_))
+            ) {
+                return self.lookup_interests.contains_key(&reference);
+            }
             matches!(
                 row.value.value.as_ref(),
                 Some(
@@ -1480,6 +1516,11 @@ impl NativeSession {
     }
 
     pub(crate) fn source_lookup_changed(&mut self) {
+        // Only ordered sessions resolve logical subscriptions by scanning rows.
+        // Datagram subscriptions own an exact publication until cutoff.
+        if self.resource_wire.is_some() {
+            return;
+        }
         if self.lookup_refresh_pending {
             self.lookup_refresh_again = true;
         } else {
@@ -2022,6 +2063,7 @@ impl NativeSession {
         self.release_receiver_failure(work.owned())?;
         self.release_label(work.owned());
         if self.control_revision(work.owned()).is_some() {
+            self.sync_lookup_interest(work.owned())?;
             self.collect(&Key::Owned(work.owned()))?;
         }
         Ok(true)
@@ -2283,6 +2325,7 @@ impl NativeSession {
         self.put(key.clone(), value)?;
         self.release_label(reference);
         if self.control_revision(reference).is_some() {
+            self.sync_lookup_interest(reference)?;
             self.collect(&key)?;
         }
         Ok(())

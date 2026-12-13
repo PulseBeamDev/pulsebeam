@@ -154,7 +154,9 @@ impl StateProtocolHandler {
         &mut self,
         bytes: &[u8],
         unix_now: u64,
-        lookup_source: impl FnOnce(&wire::LogicalSourceAddress) -> Option<ResolvedSource<'a>>,
+        lookup_source: impl FnOnce(
+            &wire::LogicalSourceAddress,
+        ) -> std::task::Poll<Option<ResolvedSource<'a>>>,
     ) -> Result<bool, InputError> {
         use datagram::Request;
         let budget = datagram::MAX_CONTROL_BYTES;
@@ -501,9 +503,9 @@ impl StateProtocolHandler {
         branches: &super::DataBranchIds,
         source: impl Fn(PublicationKey) -> Option<ResolvedSource<'a>>,
         source_in_room: impl Fn(&str, PublicationKey) -> Option<ResolvedSource<'a>>,
-        lookup_source: impl Fn(
+        mut lookup_source: impl FnMut(
             &pulsebeam_proto::state::LogicalSourceAddress,
-        ) -> Option<ResolvedSource<'a>>,
+        ) -> std::task::Poll<Option<ResolvedSource<'a>>>,
         scan_selector: impl FnOnce(
             u64,
             &ResourcePermissions,
@@ -570,7 +572,7 @@ impl StateProtocolHandler {
             if let Some(bytes) = self.handoff.datagram()
                 && (self.datagram_resources.is_some() || self.model.uses_quic())
             {
-                wake |= self.receive_datagram(&bytes, unix_now, &lookup_source)?;
+                wake |= self.receive_datagram(&bytes, unix_now, &mut lookup_source)?;
             }
             if let Some(bytes) = self.handoff.input()
                 && self.uses_ordered_state()
@@ -580,13 +582,14 @@ impl StateProtocolHandler {
                 }
             }
         }
-        if self
-            .datagram_resources
-            .as_ref()
-            .is_none_or(|wire| wire.carrier != ResourceCarrier::Web)
-        {
+        if self.uses_ordered_state() {
             self.model
-                .refresh_source_lookups(FACT_BUDGET, unix_now, branches, &lookup_source)?;
+                .refresh_source_lookups(FACT_BUDGET, unix_now, branches, |address| {
+                    match lookup_source(address) {
+                        std::task::Poll::Ready(source) => source,
+                        std::task::Poll::Pending => None,
+                    }
+                })?;
         }
         self.model.refresh_selector(unix_now, scan_selector)?;
         self.model.service_source_waits_in_room(

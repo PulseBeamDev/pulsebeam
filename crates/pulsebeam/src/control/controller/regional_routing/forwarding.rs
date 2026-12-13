@@ -8,7 +8,7 @@ use pulsebeam_runtime::time::Instant;
 
 use super::{
     super::peer_ownership::relay::wan_source::Lineage,
-    Member, RegionTree,
+    Member, ROUTED_READ_TTL, RegionTree,
     frames::{Frame, HOPS, Request},
 };
 
@@ -16,8 +16,6 @@ use super::{
 mod tests;
 
 const MAX_FLIGHTS: usize = 64;
-// A routed flight includes both directions and the owner's shard sampling.
-pub(super) const ROUTED_READ_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Link {

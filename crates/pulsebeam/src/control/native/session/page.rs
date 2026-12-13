@@ -38,7 +38,9 @@ impl NativeSession {
         &self,
         request: wire::ControlSourceLookupRequest,
         unix_now: u64,
-        resolve: impl FnOnce(&wire::LogicalSourceAddress) -> Option<super::super::ResolvedSource<'a>>,
+        resolve: impl FnOnce(
+            &wire::LogicalSourceAddress,
+        ) -> std::task::Poll<Option<super::super::ResolvedSource<'a>>>,
     ) -> Option<wire::ControlSourceLookupResult> {
         use wire::control_source_lookup_result::Outcome;
         let source = request.source.as_ref()?;
@@ -46,15 +48,18 @@ impl NativeSession {
             || !self.permissions.can_lookup_source(source)
         {
             Outcome::Refused(wire::FailureCode::PermissionDenied.into())
-        } else if let Some(resolved) = resolve(source) {
-            match track_descriptor(resolved.track) {
-                Some(track) if validation::matches_source_address(&track, source) => {
-                    Outcome::Track(track)
-                }
-                _ => Outcome::Refused(wire::FailureCode::Incompatible.into()),
-            }
         } else {
-            Outcome::Absent(true)
+            use std::task::Poll;
+            match resolve(source) {
+                Poll::Pending => return None,
+                Poll::Ready(None) => Outcome::Absent(true),
+                Poll::Ready(Some(resolved)) => match track_descriptor(resolved.track) {
+                    Some(track) if validation::matches_source_address(&track, source) => {
+                        Outcome::Track(track)
+                    }
+                    _ => Outcome::Refused(wire::FailureCode::Incompatible.into()),
+                },
+            }
         };
         Some(wire::ControlSourceLookupResult {
             request: request.request,

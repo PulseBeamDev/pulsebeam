@@ -6055,7 +6055,7 @@ mod replacement_tests {
                 &branches,
                 |_| None,
                 |_, _| None,
-                |_| None,
+                |_| std::task::Poll::Ready(None),
                 |_, _, _, _| None,
             )
             .unwrap();
@@ -6067,7 +6067,7 @@ mod replacement_tests {
                 &branches,
                 |_| None,
                 |_, _| None,
-                |_| None,
+                |_| std::task::Poll::Ready(None),
                 |_, _, _, _| None,
             )
             .unwrap();
@@ -6190,7 +6190,7 @@ mod replacement_tests {
                     &crate::control::native::DataBranchIds::default(),
                     |_| None,
                     |_, _| None,
-                    |_| None,
+                    |_| std::task::Poll::Ready(None),
                     |_, _, _, _| None,
                 )
                 .unwrap();

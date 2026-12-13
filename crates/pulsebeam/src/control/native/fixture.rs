@@ -214,11 +214,10 @@ impl NativeControl {
                     })
                 },
                 |address| {
-                    let track = lookup(address)?;
-                    Some(ResolvedSource {
+                    std::task::Poll::Ready(lookup(address).map(|track| ResolvedSource {
                         track,
                         publisher: &track.meta().origin,
-                    })
+                    }))
                 },
                 |_, _, _, _| None,
             )

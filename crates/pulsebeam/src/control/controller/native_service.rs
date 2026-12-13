@@ -66,13 +66,18 @@ impl SourceLookupKey {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InterestKey {
     Exact(SourceLookupKey),
+    Read {
+        source: SourceLookupKey,
+        grant: u64,
+        expires: Instant,
+    },
     Selector(ProjectId, SubscriptionSelector),
 }
 
 impl InterestKey {
     fn project_selector(self) -> (ProjectId, SubscriptionSelector) {
         match self {
-            Self::Exact(key) => (
+            Self::Exact(key) | Self::Read { source: key, .. } => (
                 key.room.project,
                 SubscriptionSelector {
                     project: Component::Literal(key.room.project),
@@ -87,7 +92,24 @@ impl InterestKey {
     }
 }
 
-pub(super) type MediaInterestId = (ConnectionId, u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum InterestOwner {
+    Resource(u64),
+    Read(u64),
+}
+
+impl InterestOwner {
+    fn wants_media(self, model: &crate::control::native::NativeSession) -> bool {
+        match self {
+            Self::Resource(reference) => model.wants_media(reference),
+            // This exact Subscribe grant may wake an idle encoder for a fresh
+            // anchor. Installing a receiver still needs a separate live grant.
+            Self::Read(_) => true,
+        }
+    }
+}
+
+pub(super) type MediaInterestId = (ConnectionId, InterestOwner);
 
 /// The owner and revision remain local. The peer receives the attenuated
 /// Subscribe scope and a deadline, not the viewer's token.
@@ -106,7 +128,8 @@ pub(super) struct MediaInterest {
 pub(super) struct SourceLookupIndex {
     by_source:
         std::collections::BTreeMap<InterestKey, std::collections::BTreeSet<(ConnectionId, u64)>>,
-    by_owner: std::collections::BTreeMap<(ConnectionId, u64), InterestKey>,
+    by_owner: std::collections::BTreeMap<MediaInterestId, InterestKey>,
+    next_read: u64,
     selector_refs: std::collections::HashMap<ConnectionId, Vec<u64>>,
     wake_queue: std::collections::VecDeque<InterestKey>,
     wake_queued: std::collections::BTreeSet<InterestKey>,
@@ -115,6 +138,76 @@ pub(super) struct SourceLookupIndex {
 }
 
 impl SourceLookupIndex {
+    // Literal datagrams can precede any resource. Retries share one short read
+    // lease, never a subscription. Only installed resources enter the wake index.
+    fn reads(connection: ConnectionId) -> std::ops::RangeInclusive<MediaInterestId> {
+        (connection, InterestOwner::Read(0))..=(connection, InterestOwner::Read(u64::MAX))
+    }
+
+    fn read_owner(
+        &self,
+        connection: ConnectionId,
+        key: SourceLookupKey,
+        revision: u64,
+        now: Instant,
+    ) -> Option<MediaInterestId> {
+        self.by_owner.range(Self::reads(connection)).find_map(|(&id, entry)| {
+            matches!(entry, InterestKey::Read { source, grant, expires } if *source == key && *grant == revision && now < *expires).then_some(id)
+        })
+    }
+
+    fn refresh_reads(
+        &mut self,
+        connection: ConnectionId,
+        revision: u64,
+        now: Instant,
+        requested: Vec<SourceLookupKey>,
+    ) -> Option<Instant> {
+        let mut deadline = None;
+        let mut count = 0_usize;
+        let mut expired = Vec::new();
+        for (&id, entry) in self.by_owner.range(Self::reads(connection)) {
+            if let InterestKey::Read { grant, expires, .. } = entry
+                && *grant == revision
+                && now < *expires
+            {
+                deadline = Some(deadline.map_or(*expires, |old: Instant| old.min(*expires)));
+                count = count.saturating_add(1);
+            } else {
+                expired.push(id);
+            }
+        }
+        for id in expired {
+            self.by_owner.remove(&id);
+        }
+        for source in requested {
+            if count >= LOOKUP_WAKE_BUDGET {
+                break;
+            }
+            if self.read_owner(connection, source, revision, now).is_some() {
+                continue;
+            }
+            let Some(next) = self.next_read.checked_add(1) else {
+                break;
+            };
+            let Some(expires) = now.checked_add(super::regional_routing::ROUTED_READ_TTL) else {
+                break;
+            };
+            self.next_read = next;
+            self.by_owner.insert(
+                (connection, InterestOwner::Read(next)),
+                InterestKey::Read {
+                    source,
+                    grant: revision,
+                    expires,
+                },
+            );
+            count = count.saturating_add(1);
+            deadline.get_or_insert(expires);
+        }
+        deadline
+    }
+
     fn change(
         &mut self,
         connection: ConnectionId,
@@ -130,10 +223,11 @@ impl SourceLookupIndex {
     }
 
     fn set_owner(&mut self, owner: (ConnectionId, u64), next: Option<InterestKey>) {
-        if self.by_owner.get(&owner).copied() == next {
+        let id = (owner.0, InterestOwner::Resource(owner.1));
+        if self.by_owner.get(&id).copied() == next {
             return;
         }
-        if let Some(previous) = self.by_owner.remove(&owner)
+        if let Some(previous) = self.by_owner.remove(&id)
             && let Some(owners) = self.by_source.get_mut(&previous)
         {
             owners.remove(&owner);
@@ -143,7 +237,7 @@ impl SourceLookupIndex {
         }
         if let Some(key) = next {
             self.by_source.entry(key).or_default().insert(owner);
-            self.by_owner.insert(owner, key);
+            self.by_owner.insert(id, key);
         }
     }
 
@@ -177,11 +271,19 @@ impl SourceLookupIndex {
         self.selector_refs.remove(&connection);
         let owners = self
             .by_owner
-            .range((connection, 0)..=(connection, u64::MAX))
+            .range(
+                (connection, InterestOwner::Resource(0))
+                    ..=(connection, InterestOwner::Read(u64::MAX)),
+            )
             .map(|(owner, _)| *owner)
             .collect::<Vec<_>>();
         for owner in owners {
-            self.set_owner(owner, None);
+            match owner.1 {
+                InterestOwner::Resource(reference) => self.set_owner((connection, reference), None),
+                InterestOwner::Read(_) => {
+                    self.by_owner.remove(&owner);
+                }
+            }
         }
     }
 
@@ -215,18 +317,16 @@ impl ControllerActor {
         owner: MediaInterestId,
         wall_now: SystemTime,
     ) -> Option<(ProjectId, SubscriptionSelector, &AuthorizationLease)> {
-        let (project, selector) = self
-            .source_lookup_index
-            .by_owner
-            .get(&owner)?
-            .project_selector();
+        let key = *self.source_lookup_index.by_owner.get(&owner)?;
+        let (project, selector) = key.project_selector();
         let native = self.native_connections.get(&owner.0)?;
         let meta = self
             .core
             .registry
             .get_incarnation(native.handler.participant, owner.0)?;
         let lease = meta.authorization.as_ref()?;
-        if meta.profile != SignalingProtocol::State
+        if matches!(key, InterestKey::Read { grant, expires, .. } if grant != lease.revision() || Instant::now() >= expires)
+            || meta.profile != SignalingProtocol::State
             || !meta.materialized
             || meta.scope.project != project
             || lease.is_expired_at(wall_now)
@@ -248,12 +348,9 @@ impl ControllerActor {
             owner,
             authorization: lease.revision(),
             expires_unix: lease.expiry().unix_seconds(),
-            wants_media: self
-                .native_connections
-                .get(&owner.0)?
-                .handler
-                .model
-                .wants_media(owner.1),
+            wants_media: owner
+                .1
+                .wants_media(&self.native_connections.get(&owner.0)?.handler.model),
             project,
             selector,
             scope: lease
@@ -275,7 +372,7 @@ impl ControllerActor {
                         .native_connections
                         .get(&sent.owner.0)
                         .is_some_and(|native| {
-                            native.handler.model.wants_media(sent.owner.1) == sent.wants_media
+                            sent.owner.1.wants_media(&native.handler.model) == sent.wants_media
                         })
             })
     }
@@ -354,7 +451,8 @@ impl ControllerActor {
                 continue;
             };
             for &owner in owners.iter().take(LOOKUP_WAKE_BUDGET) {
-                let Some((project, selector, lease)) = self.media_interest_lease(owner, wall_now)
+                let Some((project, selector, lease)) = self
+                    .media_interest_lease((owner.0, InterestOwner::Resource(owner.1)), wall_now)
                 else {
                     continue;
                 };
@@ -475,10 +573,10 @@ impl ControllerActor {
         }
     }
 
-    pub(super) fn is_regional_selector_interest(&self, owner: MediaInterestId) -> bool {
+    pub(super) fn needs_empty_proof(&self, owner: MediaInterestId) -> bool {
         matches!(
             self.source_lookup_index.by_owner.get(&owner),
-            Some(InterestKey::Selector(..))
+            Some(InterestKey::Selector(..) | InterestKey::Read { .. })
         )
     }
 
@@ -529,7 +627,7 @@ impl ControllerActor {
                 continue;
             };
             match key {
-                InterestKey::Exact(_) => {
+                InterestKey::Exact(_) | InterestKey::Read { .. } => {
                     service.handler.model.source_lookup_changed();
                     service.handler.model.source_wait_changed();
                 }
@@ -645,6 +743,11 @@ impl ControllerActor {
                 native.successor_refresh = now.checked_add(Duration::from_secs(60));
             }
         }
+        let revision = meta
+            .authorization
+            .as_ref()
+            .map_or(0, AuthorizationLease::revision);
+        let mut reads = Vec::new();
         match refresh
             .map_err(crate::control::native::InputError::from)
             .and_then(|()| {
@@ -677,17 +780,38 @@ impl ControllerActor {
                         })
                     },
                     |address| {
-                        let source_room = self.source_room(connection, &address.room)?;
-                        let track = self.lifecycle.source_by_address(
-                            source_room,
+                        use std::task::Poll;
+                        let Some(room) = self.source_room(connection, &address.room) else {
+                            return Poll::Pending;
+                        };
+                        if let Some(track) = self.lifecycle.source_by_address(
+                            room,
                             connection,
                             address,
                             &self.core.registry,
-                        )?;
-                        Some(crate::control::native::ResolvedSource {
-                            track,
-                            publisher: &track.meta().origin,
-                        })
+                        ) {
+                            return Poll::Ready(Some(crate::control::native::ResolvedSource {
+                                track,
+                                publisher: &track.meta().origin,
+                            }));
+                        }
+                        if self.regional_routing.is_none() {
+                            return Poll::Ready(None);
+                        }
+                        let Some(source) = SourceLookupKey::from_address(room, address) else {
+                            return Poll::Pending;
+                        };
+                        if let Some(owner) = self
+                            .source_lookup_index
+                            .read_owner(connection, source, revision, now)
+                        {
+                            if self.regional_selector_empty_confirmed(owner, revision, now) {
+                                return Poll::Ready(None);
+                            }
+                        } else {
+                            reads.push(source);
+                        }
+                        Poll::Pending
                     },
                     |reference, permissions, selector, after| {
                         let mut page = self.lifecycle.scan_selector(
@@ -697,12 +821,8 @@ impl ControllerActor {
                             after,
                             &self.core.registry,
                         )?;
-                        let revision = meta
-                            .authorization
-                            .as_ref()
-                            .map_or(0, AuthorizationLease::revision);
                         page.empty_confirmed = self.regional_selector_empty_confirmed(
-                            (connection, reference),
+                            (connection, InterestOwner::Resource(reference)),
                             revision,
                             now,
                         );
@@ -727,6 +847,10 @@ impl ControllerActor {
                     .deadline()
                     .into_iter()
                     .chain(native.successor_refresh)
+                    .chain(
+                        self.source_lookup_index
+                            .refresh_reads(connection, revision, now, reads),
+                    )
                     .min();
                 if let Some(deadline) = deadline {
                     self.native_deadlines.insert((deadline, connection));
@@ -1025,7 +1149,18 @@ mod source_lookup_index_tests {
             ..room
         };
         let key = SourceLookupKey::from_address(room, &address).unwrap();
+        let now = Instant::now();
+        let expires = index.refresh_reads(first, 1, now, vec![key, key]).unwrap();
+        let read = index.read_owner(first, key, 1, now).unwrap();
+        assert_eq!(index.by_owner.len(), 1);
+        assert!(index.by_source.is_empty());
+        assert!(index.read_owner(first, key, 2, now).is_none());
+        assert!(index.read_owner(first, key, 1, expires).is_none());
         index.change(first, room, change(1, true));
+        index.refresh_reads(first, 1, expires, vec![key]);
+        assert_ne!(index.read_owner(first, key, 1, expires).unwrap(), read);
+        assert_eq!(index.by_owner.len(), 2);
+        assert_eq!(index.refresh_reads(first, 2, expires, vec![]), None);
         index.change(second, room, change(2, true));
         index.source_changed(SourceLookupKey {
             room: other_project_room,
@@ -1042,7 +1177,8 @@ mod source_lookup_index_tests {
         assert_eq!(index.wake_queue.len(), 1);
         assert!(index.wake_again.contains(index.wake_queue.front().unwrap()));
         assert_eq!(index.by_source.values().next().unwrap().len(), 2);
-        let (project, selector) = index.by_owner[&(first, 1)].project_selector();
+        let (project, selector) =
+            index.by_owner[&(first, InterestOwner::Resource(1))].project_selector();
         assert_eq!(project, room.project);
         assert_eq!(selector.room.literal(), Some(room.room));
         assert_eq!(selector.participant.literal(), Some(key.participant));
