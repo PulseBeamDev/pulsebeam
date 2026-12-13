@@ -1,130 +1,11 @@
 use pulsebeam_webrtc_sys::*;
+#[path = "support/threaded_media.rs"]
+mod threaded_media;
 use std::{
-    collections::HashMap,
     thread,
     time::{Duration, Instant},
 };
-
-#[derive(Default)]
-struct Call {
-    operations: HashMap<(SessionPeerId, OperationId), Option<SessionDescription>>,
-    gathered: [bool; 2],
-    connected: [bool; 2],
-    audio: Option<SessionReceiverId>,
-    audio_arrivals: Vec<SessionReceiverId>,
-    all_audio: Vec<(usize, SessionReceiverId, SessionTransceiverId)>,
-    video: Option<SessionReceiverId>,
-}
-impl Call {
-    fn drain(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
-        for (index, peer) in peers.into_iter().enumerate() {
-            while let Some(event) = session.try_peer_event(peer).unwrap() {
-                match event {
-                    SessionEvent::OperationComplete(done) => {
-                        self.operations
-                            .insert((peer, done.operation_id), done.result.unwrap());
-                    }
-                    SessionEvent::Track {
-                        receiver,
-                        transceiver,
-                    } => match session.receiver_media_type(receiver).unwrap() {
-                        MediaType::Audio => {
-                            self.all_audio.push((index, receiver, transceiver));
-                            if index == 1 {
-                                self.audio = Some(receiver);
-                                self.audio_arrivals.push(receiver);
-                            }
-                        }
-                        MediaType::Video if index == 1 => self.video = Some(receiver),
-                        MediaType::Video => {}
-                        kind => panic!("unexpected track kind: {kind:?}"),
-                    },
-                    SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete) => {
-                        self.gathered[index] = true
-                    }
-                    SessionEvent::ConnectionStateChanged(ConnectionState::Connected) => {
-                        self.connected[index] = true
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    fn finish(
-        &mut self,
-        session: &mut Session,
-        peers: [SessionPeerId; 2],
-        peer: SessionPeerId,
-        operation: OperationId,
-    ) -> Option<SessionDescription> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            self.drain(session, peers);
-            if let Some(result) = self.operations.remove(&(peer, operation)) {
-                return result;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "native operation did not complete"
-            );
-            thread::yield_now();
-        }
-    }
-    fn gather(
-        &mut self,
-        session: &mut Session,
-        peers: [SessionPeerId; 2],
-        index: usize,
-        description: SessionDescription,
-    ) -> SessionDescription {
-        let operation = session
-            .set_local_description(peers[index], description)
-            .unwrap();
-        self.finish(session, peers, peers[index], operation);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.gathered[index] {
-            self.drain(session, peers);
-            assert!(Instant::now() < deadline, "ICE gathering did not complete");
-            thread::yield_now();
-        }
-        let descriptions = session.descriptions(peers[index]).unwrap();
-        descriptions
-            .current_local
-            .or(descriptions.pending_local)
-            .unwrap()
-    }
-    fn negotiate(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
-        self.offer(session, peers);
-        self.answer(session, peers, false);
-    }
-    fn offer(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
-        let operation = session.create_offer(peers[0]).unwrap();
-        let offer = self.finish(session, peers, peers[0], operation).unwrap();
-        let offer = self.gather(session, peers, 0, offer);
-        let operation = session.set_remote_description(peers[1], offer).unwrap();
-        self.finish(session, peers, peers[1], operation);
-    }
-    fn answer(&mut self, session: &mut Session, peers: [SessionPeerId; 2], stereo: bool) {
-        let operation = session.create_answer(peers[1]).unwrap();
-        let mut answer = self.finish(session, peers, peers[1], operation).unwrap();
-        if stereo {
-            // Bundled audio m-lines sharing one PT must share its fmtp.
-            answer.sdp = answer
-                .sdp
-                .replace("useinbandfec=1", "useinbandfec=1;stereo=1");
-        }
-        assert_eq!(answer.sdp.contains(";stereo=1"), stereo);
-        let answer = self.gather(session, peers, 1, answer);
-        let operation = session.set_remote_description(peers[0], answer).unwrap();
-        self.finish(session, peers, peers[0], operation);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while self.connected != [true; 2] {
-            self.drain(session, peers);
-            assert!(Instant::now() < deadline, "native peers did not connect");
-            thread::yield_now();
-        }
-    }
-}
+use threaded_media::Call;
 
 fn drive_pcm_tones(
     session: &mut Session,
@@ -308,7 +189,8 @@ fn two_way_pcm(level: bool) {
         session
             .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
             .unwrap();
-        call.answer(&mut session, peers, false);
+        let answer = call.answer(&mut session, peers, |_| {});
+        call.connect(&mut session, peers, answer);
         let sender = session.sender(outgoing).unwrap();
         let ssrc = session.sender_ssrc(sender).unwrap();
         let receiver = call.audio.unwrap();
@@ -435,7 +317,14 @@ fn replace_opus(stereo: bool) {
         let mut session = session;
         let mut call = Call::default();
         call.offer(&mut session, peers);
-        call.answer(&mut session, peers, stereo);
+        let answer = call.answer(&mut session, peers, |sdp| {
+            // Bundled audio m-lines sharing one PT must share its fmtp.
+            if stereo {
+                *sdp = sdp.replace("useinbandfec=1", "useinbandfec=1;stereo=1");
+            }
+            assert_eq!(sdp.contains(";stereo=1"), stereo);
+        });
+        call.connect(&mut session, peers, answer);
         assert_eq!(call.audio_arrivals.len(), 2);
         for receiver in &call.audio_arrivals {
             session.attach_encoded_audio(*receiver).unwrap();
@@ -660,6 +549,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         .publish_video(peers[0], raw, "raw", RtpTransceiverDirection::SendOnly, &[])
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
+    let sender_id = session.sender_native_id(sender).unwrap();
     // Wrong-kind operations reject before handing input to a native source.
     assert!(session.push_raw_video(pcm, &video(40, 0)).is_err());
     assert!(
@@ -752,6 +642,11 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
             "unexpected decoded luma {average}"
         );
 
+        assert!(
+            session
+                .replace_video_source(sender, Some(pcm), "wrong")
+                .is_err()
+        );
         let replacement = session.create_raw_video_source().unwrap();
         session
             .replace_video_source(sender, Some(replacement), "replacement")
@@ -840,6 +735,18 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
             );
             thread::yield_now();
         }
+        session
+            .replace_video_source(sender, None, "unused")
+            .unwrap();
+        assert!(session.set_sender_enabled(sender, true).is_err());
+        assert_eq!(session.sender_native_id(sender).unwrap(), sender_id);
+        assert_eq!(
+            session.transceivers(peers[0]).unwrap(),
+            [audio_transceiver, transceiver]
+        );
+        session
+            .replace_video_source(sender, Some(replacement), "reattached")
+            .unwrap();
         // Leave queued native work for migrated final shutdown.
         let capture_us = session.clock_timestamp().unwrap().microseconds().unwrap();
         session
