@@ -742,6 +742,8 @@ async fn verify_byte_record(
         let mut next_fragment = at;
         let mut sent = 0;
         let mut received = 0;
+        let mut previous = None;
+        let mut hole = None;
         loop {
             let now = Instant::now();
             // Qualify delivery without filling the live best-effort Fabric lane
@@ -770,6 +772,11 @@ async fn verify_byte_record(
                 }
                 let packet = primary.packet;
                 received += 1;
+                if let Some(position) = previous.replace(packet.position)
+                    && packet.position != position + 1
+                {
+                    hole.get_or_insert((position, packet.position));
+                }
                 receiver
                     .push_primary(
                         receiver_clock,
@@ -792,7 +799,8 @@ async fn verify_byte_record(
                     ReceiveStep::Progress(assembly) => {
                         ensure!(
                             assembly.gap.is_none(),
-                            "Lite record assembly was discontinuous"
+                            "Lite record gap {:?} at {receiver_clock:?}: admitted {sent}, received {received}, first jump {hole:?}",
+                            assembly.gap
                         );
                         if let Some(record) = assembly.record {
                             ensure!(
