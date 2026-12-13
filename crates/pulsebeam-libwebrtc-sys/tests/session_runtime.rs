@@ -29,7 +29,7 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
     let pcm = session.create_pcm_source().unwrap();
     let video = session.create_raw_video_source().unwrap();
     session
-        .publish_pcm(peer, pcm, "pcm", RtpTransceiverDirection::SendOnly, None)
+        .publish_pcm(peer, pcm, "pcm", RtpTransceiverDirection::SendOnly)
         .unwrap();
     session
         .publish_video(

@@ -12,52 +12,8 @@ pub use audio_source_options::{
     AudioTrackStatus,
 };
 pub use audio_source_view::{AudioObserver, AudioObserverEvent, AudioSourceView};
-mod audio_processing;
-mod audio_processor_config;
-pub use audio_processor_config::{
-    ApmAdaptiveDigital, ApmAnalogGainController, ApmAnalogMicGainEmulation,
-    ApmCaptureLevelAdjustment, ApmClippingPredictor, ApmClippingPredictorMode, ApmDownmixMethod,
-    ApmEchoCanceller, ApmFixedDigital, ApmGainController1, ApmGainController1Mode,
-    ApmGainController2, ApmHighPassFilter, ApmInputVolumeController, ApmNoiseSuppression,
-    ApmNoiseSuppressionLevel, ApmPipeline, ApmPreAmplifier, ApmTransientSuppression,
-    AudioProcessorConfig,
-};
-mod audio_echo_control;
-mod audio_echo_factory_provider;
-mod audio_processor;
-mod audio_processor_caller_dump;
-mod audio_processor_custom;
-mod audio_processor_dump;
-mod audio_processor_runtime;
-pub use audio_echo_factory_provider::{EchoControlCreationContext, EchoControlFactoryProvider};
-use audio_echo_factory_provider::{
-    RustEchoEnvironment, apm_echo_environment_native, apm_echo_factory_create,
-    apm_echo_factory_invalid,
-};
-mod audio_echo_dependencies;
-pub use audio_echo_control::{
-    EchoControl, EchoControlFactory, EchoControlMetrics, EchoControlSampleRate,
-};
-pub use audio_echo_dependencies::{EchoControlDependencies, NeuralResidualEchoEstimatorLoan};
-mod audio_echo_config;
-mod audio_processor_neural;
-pub use audio_echo_config::{
-    Aec3AlignmentMixing, Aec3Buffering, Aec3CoarseFilter, Aec3ComfortNoise, Aec3Delay,
-    Aec3DelaySelectionThresholds, Aec3DominantNearendDetection, Aec3EchoAudibility, Aec3EchoModel,
-    Aec3EchoRemovalControl, Aec3EpStrength, Aec3Erle, Aec3Filter, Aec3HighBandsSuppression,
-    Aec3HighFrequencySuppression, Aec3MaskingThresholds, Aec3MultiChannel, Aec3RefinedFilter,
-    Aec3RenderLevels, Aec3SubbandNearendDetection, Aec3SubbandRegion, Aec3Suppressor, Aec3Tuning,
-    EchoCanceller3Config,
-};
-pub use audio_processor_neural::{
-    AudioProcessingRows, NeuralEchoEstimate, NeuralEchoEstimateInput, NeuralEchoRenderBlock,
-    NeuralResidualEchoEstimator, NeuralResidualEchoEstimatorProvider,
-};
-use audio_processor_neural::{
-    apm_neural_adjust, apm_neural_adjust_invalid, apm_neural_estimate, apm_neural_invalid,
-    apm_neural_is_initialized, apm_neural_reset,
-};
 mod audio_device_callbacks;
+mod audio_processing;
 pub use audio_device_callbacks::{
     AudioDeviceCallbackFailure, AudioDeviceCallbackFailureKind, AudioDeviceCallbackFailureObserver,
     AudioDeviceCallbackOperation, AudioDeviceCapture, AudioDeviceCaptureResult, AudioDevicePcmSpec,
@@ -73,46 +29,6 @@ mod audio_device;
 pub use audio_device::{
     AudioDeviceCreationConfig, AudioDeviceError, AudioDeviceLayer, AudioDeviceModule,
     AudioDeviceName, AudioDeviceStatistics, InstalledAudioDevice,
-};
-use audio_processor::RustInstalledApmEnvironment;
-pub use audio_processor::{
-    AudioProcessingFormatState, AudioProcessingFormats, AudioProcessingModule,
-    AudioProcessingStatistics, AudioProcessingStatus, AudioProcessingStream, AudioProcessorError,
-};
-pub use audio_processor_caller_dump::{
-    AudioProcessingDump, AudioProcessingDumpConfig, AudioProcessingDumpEvent,
-    AudioProcessingDumpFailure, AudioProcessingDumpFailureKind, AudioProcessingDumpFailureObserver,
-    AudioProcessingDumpOperation, AudioProcessingDumpProvider, AudioProcessingDumpSamples,
-    AudioProcessingDumpState,
-};
-use audio_processor_caller_dump::{
-    RustCallerApmDump, apm_dump_audio, apm_dump_capture, apm_dump_config, apm_dump_dispose,
-    apm_dump_initialize, apm_dump_runtime, apm_dump_state,
-};
-pub use audio_processor_custom::{
-    AudioProcessingBuffer, AudioProcessingBufferMut, AudioProcessingCustomAnalyzer,
-    AudioProcessingCustomAnalyzerProvider, AudioProcessingCustomFailure,
-    AudioProcessingCustomFailureKind, AudioProcessingCustomFailureObserver,
-    AudioProcessingCustomOperation, AudioProcessingCustomProcessor,
-    AudioProcessingCustomProcessorProvider, AudioProcessingEchoDetector,
-    AudioProcessingEchoDetectorMetrics, AudioProcessingEchoDetectorProvider,
-    BuiltinAudioProcessorBuilder, CustomAudioProcessorBuilder,
-};
-use audio_processor_custom::{
-    RustApmCustomModule, apm_custom_analyze, apm_custom_description, apm_custom_dispose,
-    apm_custom_initialize, apm_custom_process, apm_custom_runtime, apm_custom_unqualified_render,
-    apm_echo_analyze, apm_echo_initialize, apm_echo_metrics,
-};
-use audio_processor_dump::{RustApmDumpWorker, apm_dump_worker_queue};
-pub use audio_processor_runtime::{AudioPlayoutDeviceInfo, AudioProcessingRuntimeSetting};
-mod audio_echo_provider;
-pub use audio_echo_provider::{
-    EchoControlAudio, EchoControlAudioMut, EchoControlLinearOutput, EchoControlProvider,
-};
-use audio_echo_provider::{
-    apm_echo_control_active, apm_echo_control_analyze, apm_echo_control_delay,
-    apm_echo_control_invalid, apm_echo_control_metrics, apm_echo_control_process,
-    apm_echo_control_usage,
 };
 mod codec;
 mod panic_payload;
@@ -177,10 +93,6 @@ pub use rtp_header_values::{
 };
 mod rtp_packet_values;
 pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
-mod audio_track_processor;
-pub use audio_track_processor::{
-    AudioProcessingStats, AudioProcessorStatistics, AudioTrackProcessor,
-};
 mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
 mod audio_encoder_factory_sdk;
@@ -496,9 +408,7 @@ pub use audio::{
     AudioTrackSink, DecodedAudioFrame, EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource,
     OpusAudioLevel, OpusInputError, OpusInputFrame, ReceivedAudioFrame,
 };
-pub use audio_processing::{
-    AudioProcessingConfig, AudioProcessingOptions, GainControl, NoiseSuppression, ProcessingChoice,
-};
+pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
     DecodedImageCallback, DecoderStatistics, EncodedImageCallback, EncodedVideoCodec,
@@ -543,13 +453,12 @@ pub use peer::{
 };
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
-    SessionAudioSourceViewId, SessionAudioTrackProcessorId, SessionBuilder,
-    SessionCameraDeviceInfoId, SessionCameraOptionsId, SessionChannelId, SessionConfig,
-    SessionDecodedImageCallbackId, SessionDesktopMetadataId, SessionDesktopOptionsId,
-    SessionEncodedImageCallbackId, SessionEncodedImageId, SessionEncodedVideoBufferId,
-    SessionEvent, SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId,
-    SessionRawVideoFrameId, SessionReceiverId, SessionRuntime, SessionSctpAssociation,
-    SessionSenderId, SessionSourceId, SessionTrackId, SessionTransceiverId,
+    SessionAudioSourceViewId, SessionBuilder, SessionCameraDeviceInfoId, SessionCameraOptionsId,
+    SessionChannelId, SessionConfig, SessionDecodedImageCallbackId, SessionDesktopMetadataId,
+    SessionDesktopOptionsId, SessionEncodedImageCallbackId, SessionEncodedImageId,
+    SessionEncodedVideoBufferId, SessionEvent, SessionFrameTransformerId, SessionPeerId,
+    SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId, SessionRuntime,
+    SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTrackId, SessionTransceiverId,
     SessionVideoBufferPreparationId, SessionVideoDecoderId, SessionVideoEncoderId,
     SessionVideoEncoderSelectorId, SessionVideoObserverId, SessionVideoSinkId,
     SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, SessionWritableEncodedBufferId,

@@ -8,13 +8,7 @@ fn construct_and_retire() -> Result<(), PeerError> {
     let peer = session.create_peer(PeerConfiguration::default())?;
     let audio = session.create_pcm_source()?;
     let video = session.create_raw_video_source()?;
-    session.publish_pcm(
-        peer,
-        audio,
-        "audio",
-        RtpTransceiverDirection::SendOnly,
-        None,
-    )?;
+    session.publish_pcm(peer, audio, "audio", RtpTransceiverDirection::SendOnly)?;
     session.publish_video(peer, video, "video", RtpTransceiverDirection::SendOnly, &[])?;
     session.create_offer(peer)?;
     session.shutdown()

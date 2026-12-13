@@ -97,7 +97,6 @@ resource_id!(
     SessionVideoSourceEncodedSinkId,
     SessionVideoObserverId,
     SessionAudioSourceViewId,
-    SessionAudioTrackProcessorId,
     SessionAudioObserverId,
     SessionDesktopOptionsId,
     SessionDesktopMetadataId,
@@ -398,7 +397,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     video_observers: HashMap<SessionVideoObserverId, crate::VideoObserver>,
     video_source_views: HashMap<SessionVideoSourceViewId, crate::VideoSourceView>,
     video_tracks: HashMap<SessionTrackId, crate::VideoTrack>,
-    audio_track_processors: HashMap<SessionAudioTrackProcessorId, crate::AudioTrackProcessor>,
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
     frame_transformers: HashMap<SessionFrameTransformerId, crate::FrameTransformer>,
@@ -497,15 +495,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
 
     /// Select the factory's software processing module. PCM input is required;
     /// already encoded packets cannot be processed as captured PCM.
-    /// A Send-only owning recipe, built in the actor's exact environment. The
-    /// resulting local APM never crosses the public actor boundary.
-    pub fn audio_processor_builder(mut self, builder: crate::BuiltinAudioProcessorBuilder) -> Self {
-        self.factory.audio_processor_builder = Some(builder);
-        self.factory.audio_processing = None;
-        self
-    }
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {
-        self.factory.audio_processor_builder = None;
         self.factory.audio_processing = Some(config);
         self
     }
@@ -827,7 +817,6 @@ impl<R: SessionRuntime> Session<R> {
             transceivers: HashMap::new(),
             senders: HashMap::new(),
             receivers: HashMap::new(),
-            audio_track_processors: HashMap::new(),
             sources: HashMap::new(),
             #[cfg(feature = "native")]
             desktop_options: HashMap::new(),
@@ -1849,75 +1838,6 @@ impl<R: SessionRuntime> Session<R> {
         self.audio_source_views.insert(id, view);
         Ok(Some(id))
     }
-    /// Native per-track processor acquisition, not voice-engine APM inference.
-    pub fn sender_audio_processor(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Option<SessionAudioTrackProcessorId>, PeerError> {
-        self.check_open()?;
-        let Some(track) = self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .audio_track()
-        else {
-            return Ok(None);
-        };
-        let Some(processor) = track.processor() else {
-            return Ok(None);
-        };
-        let id = SessionAudioTrackProcessorId(next_id()?);
-        self.audio_track_processors.insert(id, processor);
-        Ok(Some(id))
-    }
-    pub fn receiver_audio_processor(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<SessionAudioTrackProcessorId>, PeerError> {
-        self.check_open()?;
-        let Some(track) = self
-            .receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .audio_track()
-        else {
-            return Ok(None);
-        };
-        let Some(processor) = track.processor() else {
-            return Ok(None);
-        };
-        let id = SessionAudioTrackProcessorId(next_id()?);
-        self.audio_track_processors.insert(id, processor);
-        Ok(Some(id))
-    }
-    pub fn audio_processor_statistics(
-        &mut self,
-        id: SessionAudioTrackProcessorId,
-        has_remote_tracks: bool,
-    ) -> Result<crate::AudioProcessorStatistics, PeerError> {
-        Ok(self
-            .audio_track_processors
-            .get(&id)
-            .ok_or_else(missing)?
-            .stats(has_remote_tracks))
-    }
-    pub fn audio_processors_same(
-        &mut self,
-        a: SessionAudioTrackProcessorId,
-        b: SessionAudioTrackProcessorId,
-    ) -> Result<bool, PeerError> {
-        Ok(self
-            .audio_track_processors
-            .get(&a)
-            .ok_or_else(missing)?
-            .same_resource(self.audio_track_processors.get(&b).ok_or_else(missing)?))
-    }
-    pub fn release_audio_track_processor(&mut self, id: SessionAudioTrackProcessorId) {
-        self.audio_track_processors.remove(&id);
-    }
-
     pub fn audio_source_views_same(
         &mut self,
         a: SessionAudioSourceViewId,
@@ -3170,42 +3090,6 @@ impl<R: SessionRuntime> Session<R> {
         Ok(self.factory.audio_encoder_failure_observer())
     }
 
-    /// Factory-wide diagnostic state, not a claim that hardware is running.
-    pub fn audio_processor_config(&mut self) -> Result<crate::AudioProcessorConfig, PeerError> {
-        self.check_open()?;
-        self.factory
-            .audio_processor_config()
-            .map_err(|e| error(PeerErrorKind::AudioProcessingAdmission, &e.to_string()))
-    }
-    pub fn apply_audio_processor_config(
-        &mut self,
-        config: crate::AudioProcessorConfig,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.factory
-            .apply_audio_processor_config(config)
-            .map_err(|e| error(PeerErrorKind::AudioProcessingAdmission, &e.to_string()))
-    }
-    pub fn process_reverse_audio(
-        &mut self,
-        format: crate::AudioProcessingStream,
-        samples: &mut [i16],
-    ) -> Result<crate::AudioProcessingStatus, PeerError> {
-        self.check_open()?;
-        self.factory
-            .process_reverse_audio(format, samples)
-            .map_err(|e| error(PeerErrorKind::AudioProcessingAdmission, &e.to_string()))
-    }
-    pub fn set_audio_processing_delay(
-        &mut self,
-        milliseconds: i32,
-    ) -> Result<crate::AudioProcessingStatus, PeerError> {
-        self.check_open()?;
-        self.factory
-            .set_audio_processing_delay(milliseconds)
-            .map_err(|e| error(PeerErrorKind::AudioProcessingAdmission, &e.to_string()))
-    }
-
     #[cfg(feature = "native")]
     pub fn audio_devices(&mut self, recording: bool) -> Result<Vec<crate::AudioDevice>, PeerError> {
         self.check_open()?;
@@ -3397,7 +3281,6 @@ impl<R: SessionRuntime> Session<R> {
         source: SessionSourceId,
         track_id: &str,
         direction: RtpTransceiverDirection,
-        processing: Option<crate::AudioProcessingOptions>,
     ) -> Result<SessionTransceiverId, PeerError> {
         self.check_open()?;
         let target = self.peer(peer)?;
@@ -3407,12 +3290,6 @@ impl<R: SessionRuntime> Session<R> {
         let Some(Source::Pcm(source)) = self.sources.get(&source) else {
             return Err(missing());
         };
-        if processing.is_some() {
-            return Err(error(
-                PeerErrorKind::UnsupportedOperation,
-                "per-track audio processing controls are unavailable in upstream WebRTC",
-            ));
-        }
         let track = self.factory.create_audio_track(track_id, source)?;
         let value = target.add_audio_transceiver(&track, direction)?;
         self.insert_transceiver(peer, value)
@@ -3424,18 +3301,11 @@ impl<R: SessionRuntime> Session<R> {
         peer: SessionPeerId,
         track_id: &str,
         direction: RtpTransceiverDirection,
-        processing: Option<crate::AudioProcessingOptions>,
     ) -> Result<SessionTransceiverId, PeerError> {
         self.check_open()?;
         let target = self.peer(peer)?;
         if target.inner.closed.get() {
             return Err(error(PeerErrorKind::Closed, "peer is closed"));
-        }
-        if processing.is_some() {
-            return Err(error(
-                PeerErrorKind::UnsupportedOperation,
-                "per-track audio processing controls are unavailable in upstream WebRTC",
-            ));
         }
         let track = self.factory.create_microphone_track(track_id)?;
         let value = target.add_audio_transceiver(&track, direction)?;

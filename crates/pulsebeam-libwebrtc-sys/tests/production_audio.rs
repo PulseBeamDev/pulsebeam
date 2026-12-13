@@ -54,22 +54,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     assert!(raw.create_opus_source(1).is_err());
     assert!(raw.push_pcm(encoded_source, &pcm(0)).is_err());
     let source = raw.create_pcm_source().unwrap();
-    let peer = raw.create_peer(PeerConfiguration::default()).unwrap();
-    assert_eq!(
-        raw.publish_pcm(
-            peer,
-            source,
-            "unsupported-processing",
-            RtpTransceiverDirection::SendOnly,
-            Some(AudioProcessingOptions {
-                gain_control: ProcessingChoice::Software,
-                ..Default::default()
-            }),
-        )
-        .unwrap_err()
-        .kind,
-        PeerErrorKind::UnsupportedOperation
-    );
     let foreign_peer = encoded.create_peer(PeerConfiguration::default()).unwrap();
     assert!(
         raw.publish_pcm(
@@ -77,7 +61,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
             source,
             "foreign",
             RtpTransceiverDirection::SendOnly,
-            None
         )
         .is_err()
     );
@@ -89,7 +72,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
             source,
             "closed",
             RtpTransceiverDirection::SendOnly,
-            None
         )
         .unwrap_err()
         .kind,
@@ -101,7 +83,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     raw.push_pcm(source, &pcm(0)).unwrap();
     raw.close_source(source).unwrap();
     raw.close_source(source).unwrap();
-    raw.close_peer(peer).unwrap();
     assert!(raw.push_pcm(source, &pcm(0)).is_err());
     raw.shutdown().unwrap();
     // Explicit factories are not replaced by pcm_audio's absent-choice default.
@@ -257,13 +238,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
     let (session, source) = thread::spawn(move || {
         let source = session.create_pcm_source().unwrap();
         let transceiver = session
-            .publish_pcm(
-                peers[0],
-                source,
-                "pcm",
-                RtpTransceiverDirection::SendOnly,
-                None,
-            )
+            .publish_pcm(peers[0], source, "pcm", RtpTransceiverDirection::SendOnly)
             .unwrap();
         let _sender = session.sender(transceiver).unwrap();
         (session, source)

@@ -58,15 +58,14 @@ struct Call<R: SessionRuntime> {
 impl<R: SessionRuntime> Call<R> {
     fn new(
         runtimes: [R; 2],
-        processing: Option<&AudioProcessorConfig>,
+        processing: Option<&AudioProcessingConfig>,
         reports: Option<&Shared<periodic::Audit>>,
     ) -> Self {
         let mut index = 0;
         let mut sessions = runtimes.map(|runtime| {
             let mut builder = Session::with_runtime(runtime, SessionConfig::default());
             if let Some(config) = processing {
-                builder = builder
-                    .audio_processor_builder(BuiltinAudioProcessorBuilder::new().config(*config));
+                builder = builder.audio_processing(*config);
             }
             if let Some(audit) = reports {
                 builder = builder.event_log_factory(periodic::Factory {
@@ -380,7 +379,7 @@ fn has_tone(samples: &[i16], period: usize) -> bool {
 struct PcmCase<'a> {
     codec_name: &'a str,
     decoded_sample_rate_hz: u32,
-    processing: Option<&'a AudioProcessorConfig>,
+    processing: Option<&'a AudioProcessingConfig>,
     capture_blocks: usize,
 }
 
@@ -409,7 +408,6 @@ fn application<R: SessionRuntime>(
             sources[0],
             "pcm-tone-0",
             RtpTransceiverDirection::SendReceive,
-            None,
         )
         .unwrap();
     let codec = call.sessions[0]
@@ -432,13 +430,14 @@ fn application<R: SessionRuntime>(
     for (index, receiver) in receivers.iter().enumerate() {
         call.sessions[index].attach_pcm(*receiver).unwrap();
     }
+    // Leave headroom for fixed digital gain before the limiter engages.
     let tones = [1000, 1500].map(|frequency| {
         let samples = (0..480)
             .map(|index| {
                 if index * frequency * 2 / 48000 % 2 == 0 {
-                    12000
+                    4096
                 } else {
-                    -12000
+                    -4096
                 }
             })
             .collect();
@@ -588,7 +587,7 @@ fn audio_rtp_header(bytes: &[u8], payload_type: u8) -> Option<Vec<u8>> {
 }
 
 fn run_case(
-    processing: Option<&AudioProcessorConfig>,
+    processing: Option<&AudioProcessingConfig>,
     capture_blocks: usize,
     observe_periodic: bool,
     impaired: bool,
@@ -608,7 +607,7 @@ fn run_case(
 fn run_codec_case(
     codec_name: &str,
     decoded_sample_rate_hz: u32,
-    processing: Option<&AudioProcessorConfig>,
+    processing: Option<&AudioProcessingConfig>,
     capture_blocks: usize,
     observe_periodic: bool,
     impaired: bool,
@@ -763,7 +762,7 @@ fn run_codec_case(
     dead_code,
     reason = "only the short PCM and processing test crates use this entry point"
 )]
-pub fn check_replay(processing: Option<&AudioProcessorConfig>, trace_variable: &str) {
+pub fn check_replay(processing: Option<&AudioProcessingConfig>, trace_variable: &str) {
     check_short_replay(processing, trace_variable, false);
 }
 
@@ -776,7 +775,7 @@ pub fn check_queued_teardown_replay(trace_variable: &str) {
 }
 
 fn check_short_replay(
-    processing: Option<&AudioProcessorConfig>,
+    processing: Option<&AudioProcessingConfig>,
     trace_variable: &str,
     queued_teardown: bool,
 ) {
@@ -811,7 +810,6 @@ fn check_short_replay(
         }
     }
     if let Some(reference) = reference {
-        // This variant selects the stock 2x pre-amplifier, not a custom DSP.
         // Compare actual decoded PCM to the same unprocessed application;
         // configuration readback alone cannot prove installed processing.
         let energy = |frames: &[FrameObservation]| {
@@ -839,7 +837,7 @@ fn check_short_replay(
             assert!(plain > 0);
             assert!(
                 processed > plain * 2,
-                "builtin pre-amplifier did not affect received PCM: receiver={index}, plain_energy={plain}, processed_energy={processed}"
+                "fixed digital gain did not affect received PCM: receiver={index}, plain_energy={plain}, processed_energy={processed}"
             );
             assert_ne!(
                 reference.observation.frames[index],

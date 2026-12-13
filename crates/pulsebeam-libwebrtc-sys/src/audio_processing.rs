@@ -38,24 +38,6 @@ pub struct AudioProcessingConfig {
     pub gain_control: GainControl,
 }
 
-/// Legacy per-track request retained at the session boundary for source
-/// compatibility. Vanilla WebRTC has no equivalent; requests are rejected.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ProcessingChoice {
-    #[default]
-    Disabled,
-    Automatic,
-    Platform,
-    Software,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AudioProcessingOptions {
-    pub echo_cancellation: ProcessingChoice,
-    pub noise_suppression: ProcessingChoice,
-    pub gain_control: ProcessingChoice,
-}
-
 impl AudioProcessingConfig {
     pub(crate) fn ffi(self) -> ffi::FfiAudioProcessingConfig {
         ffi::FfiAudioProcessingConfig {

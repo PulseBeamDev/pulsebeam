@@ -2,6 +2,7 @@
 #include "api/data_channel_event_observer_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/sctp_transport_interface.h"
+#include "pulsebeam-webrtc-sys/native/audio.h"
 #include "pulsebeam-webrtc-sys/native/audio_device.h"
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
@@ -939,7 +940,6 @@ struct NativePeerConnectionFactory::State {
   std::unique_ptr<NativeAudioDevice> selected_audio_device;
   webrtc::scoped_refptr<webrtc::AudioProcessing> audio_processing;
   FfiAudioProcessingConfig processing_config{};
-  std::unique_ptr<NativeInstalledAudioProcessor> selected_audio_processor;
   std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_encoder;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
   std::shared_ptr<PeerCallCreationContext> call_creation;
@@ -1014,9 +1014,6 @@ webrtc::Thread* NativePeerConnectionFactory::worker_thread() const noexcept {
 webrtc::scoped_refptr<webrtc::AudioProcessing>
 NativePeerConnectionFactory::audio_processing() const noexcept {
   return state_->audio_processing;
-}
-std::shared_ptr<NativeInstalledAudioProcessor::State> NativePeerConnectionFactory::installed_audio_processing() const noexcept {
-  return state_->selected_audio_processor ? state_->selected_audio_processor->state() : nullptr;
 }
 FfiAudioProcessingConfig NativePeerConnectionFactory::audio_processing_config() const noexcept {
   return state_->processing_config;
@@ -1110,11 +1107,9 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeReadiness* readiness,
     std::int32_t codec_core_budget,
     const FfiAudioProcessingConfig& processing,
-    std::unique_ptr<NativeInstalledAudioProcessor> audio_processor,
     rust::String& error) noexcept {
   if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
   if (audio_device_module && !native_audio) { error = "owning ADM admission: explicit native selection required"; return nullptr; }
-  if (audio_processor && native_audio) { error = "owning APM admission: physical callback failure/publication path is not qualified"; return nullptr; }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
   dependencies.encode_metronome = metronome_adapter(std::move(encode_metronome));
@@ -1231,34 +1226,13 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   }
   auto processing_selection = std::make_shared<AudioProcessingSelection>();
   std::optional<webrtc::AudioProcessing::Config> requested_processing;
-  if (audio_processor) {
-    processing_selection->module = audio_processor->module();
-    dependencies.audio_processing_builder = webrtc::CustomAudioProcessing(processing_selection->module);
-  } else if (processing.enabled) {
+  if (processing.enabled) {
     if (processing.noise_suppression > 4 || processing.gain_control > 4) {
       error = "invalid audio processing configuration";
       return nullptr;
     }
     webrtc::AudioProcessing::Config config;
-    config.echo_canceller.enabled = processing.echo_cancellation;
-    config.noise_suppression.enabled = processing.noise_suppression != 0;
-    if (processing.noise_suppression != 0) {
-      config.noise_suppression.level = static_cast<
-          webrtc::AudioProcessing::Config::NoiseSuppression::Level>(
-              processing.noise_suppression - 1);
-    }
-    config.gain_controller1.enabled = processing.gain_control >= 1 &&
-                                      processing.gain_control <= 3;
-    if (config.gain_controller1.enabled) {
-      config.gain_controller1.analog_gain_controller.enabled = processing.gain_control == 1;
-      config.gain_controller1.mode = static_cast<
-          webrtc::AudioProcessing::Config::GainController1::Mode>(
-              processing.gain_control - 1);
-    }
-    config.gain_controller2.enabled = processing.gain_control == 4;
-    if (config.gain_controller2.enabled) {
-      config.gain_controller2.adaptive_digital.enabled = true;
-    }
+    ConfigureAudioProcessing(config, processing, {});
     requested_processing = config;
     dependencies.audio_processing_builder =
         std::make_unique<RetainedAudioProcessingBuilder>(config, processing_selection);
@@ -1279,14 +1253,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     error = "CreateModularPeerConnectionFactory failed";
     return nullptr;
   }
-  if (audio_processor) {
-    std::uint8_t admission_error = 0;
-    worker_thread->BlockingCall([&] { admission_error = installed_audio_processor_restore(audio_processor->state()); });
-    if (admission_error) {
-      signaling_thread.thread()->BlockingCall([&] { factory = nullptr; });
-      error = "owning APM admission: " + std::to_string(admission_error); return nullptr;
-    }
-  }
   if (requested_processing && processing_selection->module) {
     worker_thread->BlockingCall([&] {
       processing_selection->module->ApplyConfig(*requested_processing);
@@ -1300,7 +1266,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->selected_audio_device = std::move(audio_device_module);
   state->audio_processing = std::move(processing_selection->module);
   state->processing_config = processing;
-  state->selected_audio_processor = std::move(audio_processor);
   state->audio_encoder = std::move(installed_audio_encoder);
   state->opus_transformer = audio_encoder ? audio_encoder->opus_transformer() : nullptr;
   state->factory = std::move(factory);
@@ -1361,18 +1326,6 @@ std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure
   return audio_installed_encoder_failure_observer(*factory.state()->audio_encoder);
 }
 
-FfiApmConfig factory_audio_processor_config(const NativePeerConnectionFactory& factory, std::uint8_t& error) noexcept {
-  FfiApmConfig result{}; factory.worker_thread()->BlockingCall([&] { result = installed_audio_processor_config(factory.installed_audio_processing(), error); }); return result;
-}
-std::uint8_t factory_audio_processor_apply(const NativePeerConnectionFactory& factory, const FfiApmConfig& config) noexcept {
-  std::uint8_t error = 0; factory.worker_thread()->BlockingCall([&] { error = installed_audio_processor_apply(factory.installed_audio_processing(), config); }); return error;
-}
-std::int32_t factory_audio_processor_reverse(const NativePeerConnectionFactory& factory, std::int32_t rate, std::size_t channels, rust::Slice<std::int16_t> samples, std::uint8_t& error) noexcept {
-  std::int32_t status = 0; factory.worker_thread()->BlockingCall([&] { status = installed_audio_processor_reverse(factory.installed_audio_processing(), rate, channels, samples, error); }); return status;
-}
-std::int32_t factory_audio_processor_delay(const NativePeerConnectionFactory& factory, std::int32_t delay, std::uint8_t& error) noexcept {
-  std::int32_t status = 0; factory.worker_thread()->BlockingCall([&] { status = installed_audio_processor_delay(factory.installed_audio_processing(), delay, error); }); return status;
-}
 bool factory_audio_devices(const NativePeerConnectionFactory& factory,
                            bool recording, rust::Vec<FfiAudioDevice>& devices,
                            rust::String& error) noexcept {

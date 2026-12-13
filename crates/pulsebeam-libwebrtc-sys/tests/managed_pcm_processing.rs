@@ -2,12 +2,13 @@
 #[path = "support/managed_pcm.rs"]
 mod managed_pcm;
 
-use pulsebeam_webrtc_sys::AudioProcessorConfig;
+use pulsebeam_webrtc_sys::{AudioProcessingConfig, GainControl};
 
 #[test]
-fn stock_pcm_builtin_preamp_uses_managed_worker_and_replays() {
-    let mut config = AudioProcessorConfig::default();
-    config.pre_amplifier.enabled = true;
-    config.pre_amplifier.fixed_gain_factor = 2.0;
+fn stock_pcm_fixed_digital_gain_uses_managed_worker_and_replays() {
+    let config = AudioProcessingConfig {
+        gain_control: GainControl::FixedDigital,
+        ..Default::default()
+    };
     managed_pcm::check_replay(Some(&config), "PULSEBEAM_PCM_PROCESSING_TRACE_PATH");
 }

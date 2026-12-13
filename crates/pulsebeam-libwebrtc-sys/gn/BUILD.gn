@@ -49,8 +49,6 @@ rtc_static_library("pulsebeam") {
   sources = [
     "pulsebeam-webrtc-sys/native/audio.cc",
     "pulsebeam-webrtc-sys/native/audio_device.cc",
-    "pulsebeam-webrtc-sys/native/audio_echo_config.cc",
-    "pulsebeam-webrtc-sys/native/audio_processor.cc",
     "pulsebeam-webrtc-sys/native/clock.cc",
     "pulsebeam-webrtc-sys/native/codec.cc",
     "pulsebeam-webrtc-sys/native/data_channel.cc",
@@ -89,7 +87,6 @@ rtc_static_library("pulsebeam") {
     "//api/video_codecs:builtin_video_encoder_factory",
     "//api/video_codecs:builtin_video_decoder_factory",
     "//api/audio:builtin_audio_processing_builder",
-    "//api/audio:aec3_factory",
     "//modules/rtp_rtcp:rtp_rtcp_format",
     "//logging:rtc_event_audio",
     "//logging:rtc_event_bwe",

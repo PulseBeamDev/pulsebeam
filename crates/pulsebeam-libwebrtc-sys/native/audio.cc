@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "api/frame_transformer_interface.h"
-#include "api/audio/audio_processing.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"
 #include "pulsebeam-webrtc-sys/native/media_values.h"
 #include "api/make_ref_counted.h"
@@ -395,6 +394,31 @@ class EncodedAudioCollector : public webrtc::FrameTransformerInterface {
 };
 
 }  // namespace
+
+void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
+                              const FfiAudioProcessingConfig& settings,
+                              const webrtc::AudioOptions& options) noexcept {
+  using Config = webrtc::AudioProcessing::Config;
+  config.echo_canceller.enabled =
+      options.echo_cancellation.value_or(settings.echo_cancellation);
+  config.noise_suppression.enabled =
+      options.noise_suppression.value_or(settings.noise_suppression != 0);
+  if (settings.noise_suppression != 0) {
+    config.noise_suppression.level = static_cast<Config::NoiseSuppression::Level>(
+        settings.noise_suppression - 1);
+  }
+  const bool gain = options.auto_gain_control.value_or(settings.gain_control != 0);
+  config.gain_controller1.enabled = gain && settings.gain_control != 4;
+  config.gain_controller2.enabled = gain && settings.gain_control == 4;
+  if (settings.gain_control >= 1 && settings.gain_control <= 3) {
+    config.gain_controller1.mode = static_cast<Config::GainController1::Mode>(
+        settings.gain_control - 1);
+    config.gain_controller1.analog_gain_controller.enabled = settings.gain_control == 1;
+  }
+  if (settings.gain_control == 4)
+    config.gain_controller2.adaptive_digital.enabled = true;
+}
+
 webrtc::AudioOptions media_audio_options_read(const FfiAudioSourceOptions& v) noexcept { return ReadAudioOptions(v); }
 FfiAudioSourceOptions media_audio_options_write(const webrtc::AudioOptions& v) noexcept { return WriteAudioOptions(v); }
 
@@ -418,7 +442,6 @@ struct NativeAudioSource::State {
   webrtc::scoped_refptr<PushAudioSource> source;
   webrtc::scoped_refptr<webrtc::AudioProcessing> processing;
   FfiAudioProcessingConfig processing_config{};
-  std::shared_ptr<NativeInstalledAudioProcessor::State> installed_processing;
   webrtc::Thread* signaling_thread = nullptr;
   webrtc::Thread* worker_thread = nullptr;
   std::mutex frame_mutex;
@@ -431,11 +454,6 @@ struct NativeAudioTrack::State {
   bool opus_frames = false;
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> track;
   webrtc::scoped_refptr<webrtc::AudioSourceInterface> microphone_source;
-  webrtc::Thread* signaling_thread = nullptr;
-};
-
-struct NativeAudioTrackProcessor::State {
-  webrtc::scoped_refptr<webrtc::AudioProcessorInterface> processor;
   webrtc::Thread* signaling_thread = nullptr;
 };
 
@@ -471,56 +489,6 @@ struct NativeAudioObserver::State final : webrtc::ObserverInterface,
 };
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static FfiAudioProcessorStatistics WriteProcessorStatistics(
-    const webrtc::AudioProcessorInterface::AudioProcessorStatistics& value) {
-  FfiAudioProcessorStatistics out;
-  out.typing_noise_detected = value.typing_noise_detected;
-  const auto& apm = value.apm_statistics;
-  out.has_voice_detected = apm.voice_detected.has_value();
-  out.voice_detected = apm.voice_detected.value_or(false);
-  out.has_echo_return_loss = apm.echo_return_loss.has_value();
-  out.echo_return_loss = apm.echo_return_loss.value_or(0);
-  out.has_echo_return_loss_enhancement = apm.echo_return_loss_enhancement.has_value();
-  out.echo_return_loss_enhancement = apm.echo_return_loss_enhancement.value_or(0);
-  out.has_divergent_filter_fraction = apm.divergent_filter_fraction.has_value();
-  out.divergent_filter_fraction = apm.divergent_filter_fraction.value_or(0);
-  out.has_delay_median_ms = apm.delay_median_ms.has_value();
-  out.delay_median_ms = apm.delay_median_ms.value_or(0);
-  out.has_delay_standard_deviation_ms = apm.delay_standard_deviation_ms.has_value();
-  out.delay_standard_deviation_ms = apm.delay_standard_deviation_ms.value_or(0);
-  out.has_residual_echo_likelihood = apm.residual_echo_likelihood.has_value();
-  out.residual_echo_likelihood = apm.residual_echo_likelihood.value_or(0);
-  out.has_residual_echo_likelihood_recent_max = apm.residual_echo_likelihood_recent_max.has_value();
-  out.residual_echo_likelihood_recent_max = apm.residual_echo_likelihood_recent_max.value_or(0);
-  out.has_delay_ms = apm.delay_ms.has_value();
-  out.delay_ms = apm.delay_ms.value_or(0);
-  return out;
-}
-#pragma clang diagnostic pop
-FfiAudioProcessorStatistics audio_track_processor_statistics_default() noexcept {
-  return WriteProcessorStatistics({});
-}
-NativeAudioTrackProcessor::NativeAudioTrackProcessor(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeAudioTrackProcessor::~NativeAudioTrackProcessor() {
-  state_->signaling_thread->BlockingCall([&] { state_->processor = nullptr; });
-}
-const std::unique_ptr<NativeAudioTrackProcessor::State>& NativeAudioTrackProcessor::state() const noexcept { return state_; }
-std::unique_ptr<NativeAudioTrackProcessor> audio_track_processor(const NativeAudioTrack& track) noexcept {
-  auto state = std::make_unique<NativeAudioTrackProcessor::State>();
-  state->signaling_thread = track.state()->signaling_thread;
-  state->signaling_thread->BlockingCall([&] { state->processor = track.state()->track->GetAudioProcessor(); });
-  if (!state->processor) return nullptr;
-  return std::make_unique<NativeAudioTrackProcessor>(std::move(state));
-}
-bool audio_track_processors_same(const NativeAudioTrackProcessor& a, const NativeAudioTrackProcessor& b) noexcept {
-  return a.state()->processor.get() == b.state()->processor.get();
-}
-FfiAudioProcessorStatistics audio_track_processor_stats(const NativeAudioTrackProcessor& processor, bool has_remote_tracks) noexcept {
-  return processor.state()->signaling_thread->BlockingCall([&] {
-    return WriteProcessorStatistics(processor.state()->processor->GetStats(has_remote_tracks));
-  });
-}
-
 NativeAudioSourceView::NativeAudioSourceView(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
 NativeAudioSourceView::~NativeAudioSourceView() {
   state_->signaling_thread->BlockingCall([&] { state_->source = nullptr; });
@@ -676,7 +644,6 @@ std::unique_ptr<NativeAudioSource> create_audio_source(
   state->worker_thread = factory.worker_thread();
   state->processing = factory.audio_processing();
   state->processing_config = factory.audio_processing_config();
-  state->installed_processing = factory.installed_audio_processing();
   // Native capture owns the shared APM's capture thread. Do not call that
   // instance from a second custom capture path or manufacture another module.
   if (state->processing && factory.audio_device()) { failure = 1; return nullptr; }
@@ -694,7 +661,7 @@ std::unique_ptr<NativeAudioSource> create_encoded_audio_source(
   return source;
 }
 bool audio_source_capture_active(const NativeAudioSource& source) noexcept {
-  return PcmCaptureScope::Active(source.state().get()) || installed_audio_processor_reentry(source.state()->installed_processing);
+  return PcmCaptureScope::Active(source.state().get());
 }
 bool close_audio_source(const NativeAudioSource& source) noexcept {
   if (audio_source_capture_active(source)) return false;
@@ -718,10 +685,9 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
                            std::int64_t timestamp_us,
                            std::int64_t capture_time_us,
                            std::uint8_t& failure,
-                           std::int32_t& processing_error,
-                           std::uint8_t& wrapper_error) noexcept {
+                           std::int32_t& processing_error) noexcept {
   failure = 0;
-  processing_error = 0; wrapper_error = 0;
+  processing_error = 0;
   auto& state = *source.state();
   PcmCaptureScope caller_scope(&state);
   if (!caller_scope.admitted()) { failure = 3; return false; }
@@ -745,38 +711,9 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
     // BlockingCall may run directly when the caller already owns this worker.
     // Its caller scope already protects that case; a different worker needs its
     // own scope before APM can call environment dependencies.
-    if (state.installed_processing) {
-      const auto options = state.source->options();
-      const auto option = [](std::optional<bool> v) -> std::uint8_t { return !v ? 0 : (*v ? 2 : 1); };
-      bool needs_feedback = false;
-      processing_error = installed_audio_processor_capture(state.installed_processing,
-          static_cast<std::int32_t>(sample_rate_hz), channels,
-          rust::Slice<std::int16_t>(processed.data(), processed.size()),
-          option(options.echo_cancellation), option(options.noise_suppression), option(options.auto_gain_control),
-          !state.source->HasSinks(), needs_feedback, wrapper_error);
-      if (needs_feedback) failure = 2;
-      else if (wrapper_error) failure = 4;
-      else if (processing_error != webrtc::AudioProcessing::kNoError) failure = 1;
-      return;
-    }
     const auto current = state.processing->GetConfig();
     auto config = current;
-    const auto options = state.source->options();
-    config.echo_canceller.enabled = options.echo_cancellation.value_or(state.processing_config.echo_cancellation);
-    config.noise_suppression.enabled = options.noise_suppression.value_or(state.processing_config.noise_suppression != 0);
-    if (state.processing_config.noise_suppression != 0)
-      config.noise_suppression.level = static_cast<webrtc::AudioProcessing::Config::NoiseSuppression::Level>(
-          state.processing_config.noise_suppression - 1);
-    const bool gain = options.auto_gain_control.value_or(state.processing_config.gain_control != 0);
-    config.gain_controller1.enabled = gain && state.processing_config.gain_control != 4;
-    config.gain_controller2.enabled = gain && state.processing_config.gain_control == 4;
-    if (state.processing_config.gain_control >= 1 && state.processing_config.gain_control <= 3) {
-      config.gain_controller1.mode = static_cast<webrtc::AudioProcessing::Config::GainController1::Mode>(
-          state.processing_config.gain_control - 1);
-      config.gain_controller1.analog_gain_controller.enabled = state.processing_config.gain_control == 1;
-    }
-    if (state.processing_config.gain_control == 4)
-      config.gain_controller2.adaptive_digital.enabled = true;
+    ConfigureAudioProcessing(config, state.processing_config, state.source->options());
     if (config.echo_canceller.enabled ||
         (config.gain_controller1.enabled && config.gain_controller1.mode ==
              webrtc::AudioProcessing::Config::GainController1::kAdaptiveAnalog)) {

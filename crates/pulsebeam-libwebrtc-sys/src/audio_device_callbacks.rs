@@ -165,7 +165,7 @@ impl RustAudioDeviceCallbacks {
                 None
             }
             Err(payload) => {
-                crate::audio_processor_caller_dump::dispose_panic(payload);
+                crate::panic_payload::discard(payload);
                 self.failure
                     .record(operation, AudioDeviceCallbackFailureKind::Panicked);
                 None
@@ -180,7 +180,7 @@ impl RustAudioDeviceCallbacks {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(provider))) {
-            crate::audio_processor_caller_dump::dispose_panic(payload);
+            crate::panic_payload::discard(payload);
             self.failure.record(
                 AudioDeviceCallbackOperation::Destroy,
                 AudioDeviceCallbackFailureKind::Panicked,

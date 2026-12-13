@@ -43,7 +43,6 @@ impl<R: SessionRuntime> Session<R> {
             video_observers: std::mem::take(&mut self.video_observers),
             video_source_views: std::mem::take(&mut self.video_source_views),
             video_tracks: std::mem::take(&mut self.video_tracks),
-            audio_track_processors: std::mem::take(&mut self.audio_track_processors),
             audio_observers: std::mem::take(&mut self.audio_observers),
             audio_source_views: std::mem::take(&mut self.audio_source_views),
             frame_transformers: std::mem::take(&mut self.frame_transformers),

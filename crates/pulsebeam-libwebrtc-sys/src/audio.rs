@@ -38,8 +38,6 @@ pub enum AudioFrameError {
     Released,
     /// Actual native ProcessStream error. No frame is delivered on failure.
     ProcessingFailed(i32),
-    /// Binding admission or callback failure. No PCM reached the source sinks.
-    ProcessingAdmission(crate::AudioProcessorError),
     /// The custom capture path lacks required echo or microphone feedback.
     UnsupportedProcessing,
     /// Same-source callback recursion was refused before acquiring source locks.
@@ -442,7 +440,7 @@ impl AudioSource {
             }
             Ok(micros)
         })?;
-        let (mut failure, mut processing_error, mut wrapper_error) = (0, 0, 0);
+        let (mut failure, mut processing_error) = (0, 0);
         if ffi::audio_source_push_pcm(
             self.native(),
             &frame.samples,
@@ -452,7 +450,6 @@ impl AudioSource {
             capture_us,
             &mut failure,
             &mut processing_error,
-            &mut wrapper_error,
         ) {
             Ok(())
         } else {
@@ -460,10 +457,6 @@ impl AudioSource {
                 1 => AudioFrameError::ProcessingFailed(processing_error),
                 2 => AudioFrameError::UnsupportedProcessing,
                 3 => AudioFrameError::ReentrantCall,
-                4 => AudioFrameError::ProcessingAdmission(
-                    crate::AudioProcessingModule::admission(wrapper_error)
-                        .expect_err("nonzero binding admission code"),
-                ),
                 _ => AudioFrameError::Released,
             })
         }
@@ -835,13 +828,6 @@ impl AudioTrack {
     }
     pub fn state(&self) -> crate::AudioTrackState {
         crate::AudioTrackState::from_native(ffi::audio_track_state(self.native()))
-    }
-    /// The actual native per-track processor, including a native null result.
-    pub fn processor(&self) -> Option<crate::AudioTrackProcessor> {
-        crate::AudioTrackProcessor::from_native(
-            ffi::audio_track_processor(self.native()),
-            self.clone(),
-        )
     }
     pub fn signal_level(&self) -> Option<i32> {
         let value = ffi::audio_track_signal_level(self.native());

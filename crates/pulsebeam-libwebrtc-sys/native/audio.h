@@ -5,8 +5,8 @@
 #include <memory>
 
 #include "rust/cxx.h"
+#include "api/audio/audio_processing.h"
 #include "api/audio_options.h"
-
 
 namespace pulsebeam::webrtc_sys {
 struct FfiAudioSourceOptions;
@@ -27,20 +27,10 @@ struct FfiAudioObserverEvent;
 class NativeAudioSource;
 class NativeAudioTrack;
 
-struct FfiAudioProcessorStatistics;
-class NativeAudioTrackProcessor final {
- public:
-  struct State;
-  explicit NativeAudioTrackProcessor(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioTrackProcessor();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeAudioTrackProcessor> audio_track_processor(const NativeAudioTrack& track) noexcept;
-bool audio_track_processors_same(const NativeAudioTrackProcessor& a, const NativeAudioTrackProcessor& b) noexcept;
-FfiAudioProcessorStatistics audio_track_processor_stats(const NativeAudioTrackProcessor& processor, bool has_remote_tracks) noexcept;
-FfiAudioProcessorStatistics audio_track_processor_statistics_default() noexcept;
+struct FfiAudioProcessingConfig;
+void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
+                              const FfiAudioProcessingConfig& settings,
+                              const webrtc::AudioOptions& options) noexcept;
 
 class NativeAudioSourceView final {
  public:
@@ -134,7 +124,7 @@ bool audio_source_push_pcm(const NativeAudioSource& source,
                            std::int64_t timestamp_us,
                            std::int64_t capture_time_us,
                            std::uint8_t& failure,
-                           std::int32_t& processing_error, std::uint8_t& wrapper_error) noexcept;
+                           std::int32_t& processing_error) noexcept;
 bool audio_source_push_opus(const NativeAudioSource& source,
                             rust::Slice<const std::uint8_t> payload,
                             std::uint32_t rtp_timestamp,

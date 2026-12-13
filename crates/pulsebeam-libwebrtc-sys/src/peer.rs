@@ -196,8 +196,6 @@ pub enum PeerErrorKind {
     NativeConstruction,
     DescriptionNotUtf8,
     UnrepresentableCodecCapability,
-    /// Binding admission/qualification failure, not a native unsupported backend.
-    AudioProcessingAdmission,
     AudioDeviceAdmission,
 }
 
@@ -521,7 +519,6 @@ pub(crate) struct FactorySettings {
     pub(crate) encode_metronome: Option<crate::Metronome>,
     pub(crate) decode_metronome: Option<crate::Metronome>,
     pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
-    pub(crate) audio_processor_builder: Option<crate::BuiltinAudioProcessorBuilder>,
     pub(crate) execution_resources: Option<crate::ExecutionResources>,
 }
 
@@ -579,7 +576,6 @@ pub struct PeerConnectionFactoryBuilder {
     packet_socket_factory: Option<PacketSocketFactoryProvider>,
     #[cfg(all(feature = "native", target_os = "linux"))]
     audio_device_module: Option<crate::AudioDeviceModule>,
-    audio_processor: Option<crate::AudioProcessingModule>,
     options: crate::FactoryOptions,
     readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
 }
@@ -710,26 +706,7 @@ impl PeerConnectionFactoryBuilder {
         self.audio_device_module = Some(module);
         self
     }
-    /// Install this exact owning APM. No standalone mutable alias survives.
-    /// Currently admitted for caller-driven headless PCM only. Native device
-    /// callback failure/publication integration remains unqualified.
-    pub fn audio_processor(mut self, processor: crate::AudioProcessingModule) -> Self {
-        self.audio_processor = Some(processor);
-        self.settings.audio_processor_builder = None;
-        self.settings.audio_processing = None;
-        self
-    }
-    /// Build with this factory's actual environment, then transfer that product.
-    pub fn audio_processor_builder(mut self, builder: crate::BuiltinAudioProcessorBuilder) -> Self {
-        self.settings.audio_processor_builder = Some(builder);
-        self.audio_processor = None;
-        self.settings.audio_processing = None;
-        self
-    }
-    /// Last explicit processing selection wins.
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {
-        self.audio_processor = None;
-        self.settings.audio_processor_builder = None;
         self.settings.audio_processing = Some(config);
         self
     }
@@ -773,14 +750,6 @@ impl PeerConnectionFactoryBuilder {
         #[cfg(all(feature = "native", target_os = "linux"))]
         if self.audio_device_module.is_some() && self.worker_thread.is_some() {
             return Err(PeerError { kind: PeerErrorKind::AudioDeviceAdmission, message: "an owning ADM adopts its construction worker; a separate factory worker is incompatible".into() });
-        }
-        let has_audio_processing = self.settings.audio_processing.is_some()
-            || self.audio_processor.is_some()
-            || self.settings.audio_processor_builder.is_some();
-        if self.settings.native_audio
-            && (self.audio_processor.is_some() || self.settings.audio_processor_builder.is_some())
-        {
-            return Err(PeerError { kind: PeerErrorKind::AudioProcessingAdmission, message: "owning APM native-device integration is not yet qualified: physical capture ignores wrapper/callback failure outcomes; use caller-driven headless PCM".into() });
         }
         // Native media needs both video factory dependencies. An omitted side
         // keeps the stock default, independently of the explicitly selected
@@ -829,7 +798,7 @@ impl PeerConnectionFactoryBuilder {
                     .into(),
             });
         }
-        if (self.settings.native_audio || has_audio_processing)
+        if (self.settings.native_audio || self.settings.audio_processing.is_some())
             && self
                 .settings
                 .audio_encoder
@@ -947,22 +916,6 @@ impl PeerConnectionFactoryBuilder {
                 environment.clone(),
             )))
         });
-        let audio_processor = match (self.audio_processor, self.settings.audio_processor_builder) {
-            (Some(processor), _) => Some(processor),
-            (_, Some(builder)) => Some(builder.build(&environment).map_err(|e| PeerError {
-                kind: PeerErrorKind::AudioProcessingAdmission,
-                message: e.to_string(),
-            })?),
-            _ => None,
-        };
-        let installed_audio_processor = audio_processor
-            .map(crate::AudioProcessingModule::into_installed)
-            .transpose()
-            .map_err(|e| PeerError {
-                kind: PeerErrorKind::AudioProcessingAdmission,
-                message: e.to_string(),
-            })?
-            .unwrap_or_else(cxx::UniquePtr::null);
         let native = unsafe {
             ffi::new_peer_connection_factory(
                 environment.native(),
@@ -1035,15 +988,12 @@ impl PeerConnectionFactoryBuilder {
                     },
                     crate::AudioProcessingConfig::ffi,
                 ),
-                installed_audio_processor,
                 &mut message,
             )
         };
         if native.is_null() {
             return Err(PeerError {
-                kind: if message.starts_with("owning APM admission") {
-                    PeerErrorKind::AudioProcessingAdmission
-                } else if message.starts_with("owning ADM admission") {
+                kind: if message.starts_with("owning ADM admission") {
                     PeerErrorKind::AudioDeviceAdmission
                 } else {
                     PeerErrorKind::NativeConstruction
@@ -1251,63 +1201,6 @@ impl PeerConnectionFactory {
         )
     }
 
-    /// Read WebRTC's factory-wide audio processing state. Unknown status and
-    /// platform availability are not proof that a device effect is active.
-    /// Actual current config of the owning selection, not its constructor echo.
-    /// Requires audio_processor or audio_processor_builder selection.
-    pub fn audio_processor_config(
-        &self,
-    ) -> Result<crate::AudioProcessorConfig, crate::AudioProcessorError> {
-        let mut error = 0;
-        let config = ffi::factory_audio_processor_config(self.native(), &mut error);
-        crate::AudioProcessingModule::admission(error)?;
-        Ok(crate::AudioProcessorConfig::from_ffi(config))
-    }
-    pub fn apply_audio_processor_config(
-        &self,
-        config: crate::AudioProcessorConfig,
-    ) -> Result<(), crate::AudioProcessorError> {
-        crate::AudioProcessingModule::admission(ffi::factory_audio_processor_apply(
-            self.native(),
-            &config.ffi(),
-        ))
-    }
-    /// Explicit caller render input on the same selected APM. Headless playout
-    /// pulls do not call this automatically. Prefix/tail behavior matches the
-    /// standalone i16 API; callback/admission failure commits no caller PCM.
-    pub fn process_reverse_audio(
-        &self,
-        format: crate::AudioProcessingStream,
-        samples: &mut [i16],
-    ) -> Result<crate::AudioProcessingStatus, crate::AudioProcessorError> {
-        if format.channels > u16::MAX as usize {
-            return Err(crate::AudioProcessorError::InvalidDimensions);
-        }
-        let count = format.sample_count()?;
-        if samples.len() < count {
-            return Err(crate::AudioProcessorError::BufferTooShort);
-        }
-        let mut error = 0;
-        let status = ffi::factory_audio_processor_reverse(
-            self.native(),
-            format.sample_rate_hz,
-            format.channels,
-            &mut samples[..count],
-            &mut error,
-        );
-        crate::AudioProcessingModule::admission(error)?;
-        Ok(crate::AudioProcessingStatus(status))
-    }
-    /// Caller-supplied capture/render delay, preserving native clamping/warnings.
-    pub fn set_audio_processing_delay(
-        &self,
-        milliseconds: i32,
-    ) -> Result<crate::AudioProcessingStatus, crate::AudioProcessorError> {
-        let mut error = 0;
-        let status = ffi::factory_audio_processor_delay(self.native(), milliseconds, &mut error);
-        crate::AudioProcessingModule::admission(error)?;
-        Ok(crate::AudioProcessingStatus(status))
-    }
     /// Enumerate input or output devices for this native-audio factory.
     /// No hardware is required: an empty list is a valid result.
     #[cfg(feature = "native")]

@@ -237,7 +237,6 @@ fn caller_fed_audio_survives_upstream_source_volume_calls() {
             sources[0],
             "tone-0",
             RtpTransceiverDirection::SendReceive,
-            None,
         )
         .unwrap();
     let first_sender = session.sender(transceiver).unwrap();
@@ -321,7 +320,6 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
             sources[0],
             "observed-0",
             RtpTransceiverDirection::SendReceive,
-            None,
         )
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
@@ -335,10 +333,6 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
         }
         let warm = drive_pcm_tones(&mut session, &mut call, peers, sources);
         let receiver = call.all_audio[0].1;
-        // The pinned stock tracks do not install a per-track AudioProcessor,
-        // even while the voice engine is actively processing this real call.
-        assert_eq!(session.sender_audio_processor(sender).unwrap(), None);
-        assert_eq!(session.receiver_audio_processor(receiver).unwrap(), None);
         let remote = session
             .receiver_audio_source_view(receiver)
             .unwrap()
@@ -376,8 +370,6 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
         let mut session = session;
         let (alias, installed, volume, _, track, producer, receiver, ref track_id) = retained;
         assert_eq!(&session.receiver_track_id(receiver).unwrap(), track_id);
-        assert_eq!(session.sender_audio_processor(sender).unwrap(), None);
-        assert_eq!(session.receiver_audio_processor(receiver).unwrap(), None);
         for value in [0.0, 0.25, 0.5] {
             session.set_audio_source_view_volume(alias, value).unwrap();
         }
@@ -770,13 +762,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
     let pcm = session.create_pcm_source().unwrap();
     let raw = session.create_raw_video_source().unwrap();
     let audio_transceiver = session
-        .publish_pcm(
-            peers[0],
-            pcm,
-            "pcm",
-            RtpTransceiverDirection::SendOnly,
-            None,
-        )
+        .publish_pcm(peers[0], pcm, "pcm", RtpTransceiverDirection::SendOnly)
         .unwrap();
     let audio_sender = session.sender(audio_transceiver).unwrap();
     let transceiver = session
@@ -787,13 +773,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
     assert!(session.push_raw_video(pcm, &video(40, 0)).is_err());
     assert!(
         session
-            .publish_pcm(
-                peers[0],
-                raw,
-                "wrong",
-                RtpTransceiverDirection::SendOnly,
-                None
-            )
+            .publish_pcm(peers[0], raw, "wrong", RtpTransceiverDirection::SendOnly,)
             .is_err()
     );
 

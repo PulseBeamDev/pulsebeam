@@ -7,7 +7,6 @@
 
 #include "api/scoped_refptr.h"
 #include "rust/cxx.h"
-#include "pulsebeam-webrtc-sys/native/audio_processor.h"
 
 namespace webrtc {
 class AudioDeviceModule;
@@ -72,7 +71,6 @@ public:
   webrtc::scoped_refptr<webrtc::AudioProcessing>
   audio_processing() const noexcept;
   FfiAudioProcessingConfig audio_processing_config() const noexcept;
-  std::shared_ptr<NativeInstalledAudioProcessor::State> installed_audio_processing() const noexcept;
   webrtc::scoped_refptr<webrtc::AudioDeviceModule>
   audio_device() const noexcept;
   std::shared_ptr<ReadinessSignal> readiness() const noexcept;
@@ -127,16 +125,13 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeRtcEventLogFactory *event_log_factory,
     rust::Box<RustMetronome> encode_metronome,
     rust::Box<RustMetronome> decode_metronome, const NativeReadiness *readiness,
-    std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing, std::unique_ptr<NativeInstalledAudioProcessor> audio_processor, rust::String &error) noexcept;
+    std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing,
+    rust::String &error) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(
     const NativePeerConnectionFactory&) noexcept;
 rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
 void factory_set_options(const NativePeerConnectionFactory &factory,
                          const FfiFactoryOptions &options) noexcept;
-FfiApmConfig factory_audio_processor_config(const NativePeerConnectionFactory&, std::uint8_t&) noexcept;
-std::uint8_t factory_audio_processor_apply(const NativePeerConnectionFactory&, const FfiApmConfig&) noexcept;
-std::int32_t factory_audio_processor_reverse(const NativePeerConnectionFactory&, std::int32_t, std::size_t, rust::Slice<std::int16_t>, std::uint8_t&) noexcept;
-std::int32_t factory_audio_processor_delay(const NativePeerConnectionFactory&, std::int32_t, std::uint8_t&) noexcept;
 bool factory_audio_devices(const NativePeerConnectionFactory &factory,
                            bool recording, rust::Vec<FfiAudioDevice> &devices,
                            rust::String &error) noexcept;
