@@ -1,5 +1,5 @@
 //! One real native peer, one RTC connection, no ongoing server SDP.
-use super::{Native, apply_answer, gathered_offer, is_twcc, native_peer, publish_opus};
+use super::{Native, is_twcc, native_peer};
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc::{
     ConnectionConfig, ConnectionEntropy, Event, LocalCandidate, NetworkInput, Output,
@@ -7,6 +7,7 @@ use pulsebeam_rtc::{
     RtpConfigurationLimits, RtpConfigurationPatch, RtpEncoding, RtpExtensionMapping, RtpWrite,
     SdpOffer, TransmitTarget,
 };
+use pulsebeam_rtc_simulation::{apply_answer, gathered_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
     ControlledSimulatedNetwork, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
     DataChannelMessage, DataChannelSendResult, DataChannelState, MediaType, NetworkAddress,
@@ -466,7 +467,12 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     );
     pump.drive(100);
     assert_eq!(pump.data.len(), 1);
-    let (source, transceiver) = publish_opus(&mut pump.session, peer, "dynamic-opus");
+    let (source, transceiver) = publish_opus(
+        &mut pump.session,
+        peer,
+        "dynamic-opus",
+        RtpTransceiverDirection::SendReceive,
+    );
     assert!(
         pump.session
             .transceiver_applied_local_cname(transceiver)

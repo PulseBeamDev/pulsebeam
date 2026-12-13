@@ -1720,7 +1720,7 @@ async fn prove_stock_video_on_capped_udp(
     };
     use pulsebeam_core::fabric::Profile;
 
-    type Push = fn(&NativeMediaEndpoint);
+    type Push = fn(&mut NativeMediaEndpoint);
     type Decode = fn(&pulsebeam_rtc_simulation::EncodedReceivedVideoFrame);
     let (publisher_media, receiver_media, push, decode): (
         LoopbackMedia,
@@ -1758,7 +1758,7 @@ async fn prove_stock_video_on_capped_udp(
     let mut probe_wire_rtp = 0;
     let mut probe_auth_rtp = 0;
     let mut probe_payloads = Vec::new();
-    push(&publisher.native);
+    push(&mut publisher.native);
     for _ in 0..200 {
         publisher
             .step(
@@ -1883,7 +1883,7 @@ async fn prove_stock_video_on_capped_udp(
         );
         let mut output = RepairWitness::new(fid, recovery == Recovery::SubscriberLoss);
         let mut crossed_payloads = Vec::new();
-        push(&publisher.native);
+        push(&mut publisher.native);
         let mut decoded = None;
         for _ in 0..1_000 {
             let (owner, mut sink) = endpoint.shard.publisher_with_sink();
@@ -2186,7 +2186,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
         (Some(0xfefc), Some(0x1302))
     );
     let mut now = stock.at();
-    let (mut rtc, native, data) = stock.into_native_data_endpoint();
+    let (mut rtc, mut native, data) = stock.into_native_data_endpoint();
     let mut client = bind_capped_fixture_udp(native.remote).await;
     let client_addr = client.local_addr();
 
@@ -2200,10 +2200,16 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
 
     let record = large_binary_message();
     assert_eq!(
-        data.send(DataChannelMessage {
-            kind: DataChannelMessageKind::Binary,
-            bytes: record.to_vec(),
-        }),
+        native
+            .session
+            .send(
+                data,
+                DataChannelMessage {
+                    kind: DataChannelMessageKind::Binary,
+                    bytes: record.to_vec(),
+                }
+            )
+            .unwrap(),
         DataChannelSendResult::Sent
     );
     rtc.send_data(
@@ -2265,7 +2271,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
         }
         receive_capped_fixture_udp(&mut client, edge_addr, count, |bytes| native.deliver(bytes))
             .await;
-        while let Some(event) = data.try_next_event() {
+        while let Some(event) = native.session.try_channel_event(data).unwrap() {
             if let NativeDataEvent::Message(message) = event {
                 assert_eq!(message.kind, DataChannelMessageKind::Binary);
                 assert_eq!(message.bytes, record);
@@ -2308,7 +2314,7 @@ impl NativePublisherUdp {
         cap: u16,
     ) -> (Self, ConnectionConfig, Mid, NonZeroU32) {
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
-        let (stock, session, resources) = native_loopback_admission(local.local_addr(), media);
+        let (mut stock, session, resources) = native_loopback_admission(local.local_addr(), media);
         let [media] = session.inbound_media.as_ref() else {
             panic!("one stock media source");
         };
@@ -2557,7 +2563,7 @@ impl NativeParticipantUdp {
         };
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
         let local_addr = local.local_addr();
-        let (stock, session, resources) = native_loopback_admission(local_addr, media);
+        let (mut stock, session, resources) = native_loopback_admission(local_addr, media);
         let mid = Mid::new(&stock.sender_mid).unwrap();
         let (primary, repair) = if matches!(media, LoopbackMedia::Opus) {
             (stock.connection.stats().senders[0].ssrc, None)
@@ -2703,7 +2709,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     let packets: Vec<(Box<[u8]>, bool)> = if filtered {
         let mut source = crate::stock_rtc::PeerFixture::connected_video_with_rfc8888();
         assert!(matches!(
-            source.native_media_srtp_profile(&source.sender_mid),
+            source.native_media_srtp_profile(&source.sender_mid.clone()),
             Some(0x0007 | 0x0008)
         ));
         source

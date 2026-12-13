@@ -38,17 +38,17 @@ fn stock_native_media_negotiates_aes256_even_when_the_client_offers_legacy_first
                 .expect("stock native SRTP offers"),
             offered,
         );
-        let fixture = PeerFixture::connected_with_media_crypto(crypto);
+        let mut fixture = PeerFixture::connected_with_media_crypto(crypto);
         assert_eq!(
-            fixture.native_media_dtls_parameters(&fixture.sender_mid),
+            fixture.native_media_dtls_parameters(&fixture.sender_mid.clone()),
             (Some(0xfefc), Some(selected)),
         );
     }
 }
 
-fn assert_gcm(fixture: &PeerFixture) {
+fn assert_gcm(fixture: &mut PeerFixture) {
     assert!(matches!(
-        fixture.native_media_srtp_profile(&fixture.sender_mid),
+        fixture.native_media_srtp_profile(&fixture.sender_mid.clone()),
         Some(0x0007 | 0x0008)
     ));
 }
@@ -197,7 +197,7 @@ fn stock_native_keyframe_and_rtx_report_fabric_size_with_negotiated_dd() {
 #[test]
 fn direct_fragmented_video_preserves_caller_timing_markers_and_opaque_dd() {
     let mut fixture = PeerFixture::connected_bounded_video_dd(PROTECTED_UDP_CEILING);
-    assert_gcm(&fixture);
+    assert_gcm(&mut fixture);
     let sources = fixture.send_stock_h264_keyframe_source();
     assert!(sources.len() >= 3);
     let timestamp = sources[0].header.timestamp;

@@ -7,13 +7,13 @@ use pulsebeam_rtc::{
     ConnectionConfig, ConnectionEntropy, Event, LocalCandidate, MediaPayloadBitrate, NetworkInput,
     Output, RtcConnection, RtpWrite, SdpOffer, TransmitTarget,
 };
+use pulsebeam_rtc_simulation::{apply_answer, explicit_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
     ConnectionState, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
-    DataChannelMessage, DataChannelSendResult, DataChannelState, IceGatheringState, ManagedRuntime,
-    MediaType, NetworkAddress, NetworkEndpoint, NetworkError, OperationId, OpusInputFrame,
-    OutboundKind, PeerConfiguration, RtpTransceiverDirection, RtpTransceiverDirectionValue,
-    Session, SessionConfig, SessionDescription, SessionDescriptionType, SessionEvent,
-    SessionPeerId, SessionSourceId, SessionTransceiverId, VideoCodecFormat,
+    DataChannelMessage, DataChannelSendResult, DataChannelState, ManagedRuntime, NetworkAddress,
+    NetworkEndpoint, NetworkError, OpusInputFrame, OutboundKind, PeerConfiguration,
+    RtpTransceiverDirection, RtpTransceiverDirectionValue, Session, SessionConfig, SessionEvent,
+    SessionPeerId, VideoCodecFormat,
 };
 
 mod sdpless;
@@ -32,103 +32,6 @@ fn native_peer(
         .unwrap();
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     (session, peer)
-}
-
-fn publish_opus(
-    session: &mut Native,
-    peer: SessionPeerId,
-    name: &str,
-) -> (SessionSourceId, SessionTransceiverId) {
-    let source = session.create_opus_source(1).unwrap();
-    let tx = session
-        .publish_opus(peer, source, name, RtpTransceiverDirection::SendReceive)
-        .unwrap();
-    let mono = session
-        .get_rtp_sender_capabilities(MediaType::Audio)
-        .unwrap()
-        .codecs()
-        .into_iter()
-        .find(|codec| {
-            let base = codec.base_codec();
-            base.name_bytes().eq_ignore_ascii_case(b"opus")
-                && base
-                    .parameters()
-                    .iter()
-                    .any(|p| p.key == b"stereo" && p.value == b"0")
-        })
-        .expect("mono Opus capability");
-    session.set_rtp_codec_preferences(tx, &[mono]).unwrap();
-    (source, tx)
-}
-
-fn complete(
-    world: &ControlledWorld,
-    session: &mut Native,
-    peer: SessionPeerId,
-    operation: OperationId,
-) -> Option<SessionDescription> {
-    for _ in 0..2_000 {
-        world.pump(512);
-        while let Some(event) = session.try_peer_event(peer).unwrap() {
-            if let SessionEvent::OperationComplete(completion) = event {
-                assert_eq!(completion.operation_id, operation);
-                return completion.result.expect("native signaling operation");
-            }
-        }
-        world.advance(Duration::from_millis(1)).unwrap();
-    }
-    panic!("signaling operation stalled: {operation:?}");
-}
-
-fn gathered_offer(
-    world: &ControlledWorld,
-    session: &mut Native,
-    peer: SessionPeerId,
-    setting: OperationId,
-) -> SessionDescription {
-    complete(world, session, peer, setting);
-    for _ in 0..2_000 {
-        world.pump(512);
-        if session.peer_ice_gathering_state(peer).unwrap() == IceGatheringState::Complete {
-            return session.descriptions(peer).unwrap().pending_local.unwrap();
-        }
-        world.advance(Duration::from_millis(1)).unwrap();
-    }
-    panic!("native ICE gathering stalled");
-}
-
-fn explicit_offer(
-    world: &ControlledWorld,
-    session: &mut Native,
-    peer: SessionPeerId,
-) -> SessionDescription {
-    let operation = session.create_offer(peer, false).unwrap();
-    let offer = complete(world, session, peer, operation).unwrap();
-    let setting = session.set_local_description(peer, offer).unwrap();
-    gathered_offer(world, session, peer, setting)
-}
-
-fn apply_answer(world: &ControlledWorld, session: &mut Native, peer: SessionPeerId, sdp: &str) {
-    let operation = session
-        .set_remote_description(
-            peer,
-            SessionDescription {
-                kind: SessionDescriptionType::Answer,
-                sdp: sdp.to_owned(),
-            },
-        )
-        .unwrap();
-    complete(world, session, peer, operation);
-    let descriptions = session.descriptions(peer).unwrap();
-    assert!(descriptions.pending_local.is_none() && descriptions.pending_remote.is_none());
-    assert_eq!(
-        descriptions.current_local.unwrap().kind,
-        SessionDescriptionType::Offer
-    );
-    assert_eq!(
-        descriptions.current_remote.unwrap().kind,
-        SessionDescriptionType::Answer
-    );
 }
 
 fn observe_connection(session: &mut Native, peer: SessionPeerId, connected: &mut bool) {
@@ -180,7 +83,12 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
     let server_socket = server_endpoint.bind_udp(41000).unwrap();
     let (mut session, peer) =
         native_peer(&world, &client_endpoint, Some(VideoCodecFormat::new("VP8")));
-    let (source, transceiver) = publish_opus(&mut session, peer, "audio");
+    let (source, transceiver) = publish_opus(
+        &mut session,
+        peer,
+        "audio",
+        RtpTransceiverDirection::SendReceive,
+    );
     let channel = session
         .create_channel(peer, "coexistence", DataChannelConfiguration::default())
         .unwrap();

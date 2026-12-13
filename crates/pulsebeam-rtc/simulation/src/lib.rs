@@ -15,9 +15,11 @@ pub use pulsebeam_webrtc_sys::{
     PeerConnectionFactory, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples, RtcConfiguration,
     RtcStatsClass, RtcStatsReport, RtcStatsValues, RtpHeaderExtensionCapability,
     RtpHeaderExtensionDirection, RtpReceiver, RtpTransceiver, RtpTransceiverDirection,
-    RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat, SdpVideoFormat,
-    SessionDescription, SessionDescriptionType, SimulatedUdpSocket, VideoCodecFormat,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoSink, VideoSource,
+    RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat, SdpVideoFormat, Session,
+    SessionChannelId, SessionConfig, SessionDescription, SessionDescriptionType, SessionEvent,
+    SessionPeerId, SessionReceiverId, SessionSourceId, SessionTransceiverId, SimulatedUdpSocket,
+    VideoCodecFormat, VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoSink,
+    VideoSource,
 };
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;
@@ -279,23 +281,123 @@ impl PacketBridge {
     }
 }
 
-pub fn complete_operation(
-    world: &SimulationWorld,
-    peer: &PeerConnection,
+pub fn publish_opus(
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    name: &str,
+    direction: RtpTransceiverDirection,
+) -> (SessionSourceId, SessionTransceiverId) {
+    let source = session.create_opus_source(1).expect("create Opus source");
+    let tx = session
+        .publish_opus(peer, source, name, direction)
+        .expect("publish Opus");
+    let mono = session
+        .get_rtp_sender_capabilities(MediaType::Audio)
+        .expect("native audio capabilities")
+        .codecs()
+        .into_iter()
+        .find(|codec| {
+            let base = codec.base_codec();
+            base.name_bytes().eq_ignore_ascii_case(b"opus")
+                && base
+                    .parameters()
+                    .iter()
+                    .any(|p| p.key == b"stereo" && p.value == b"0")
+        })
+        .expect("mono Opus capability");
+    session
+        .set_rtp_codec_preferences(tx, &[mono])
+        .expect("mono Opus preference");
+    (source, tx)
+}
+
+fn complete(
+    world: &ControlledWorld,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
     operation: OperationId,
 ) -> Option<SessionDescription> {
     for _ in 0..2_000 {
-        world.pump();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(completion) = event {
+        world.pump(512);
+        while let Some(event) = session.try_peer_event(peer).expect("native peer event") {
+            if let SessionEvent::OperationComplete(completion) = event {
                 assert_eq!(completion.operation_id, operation);
                 return completion.result.expect("native signaling operation");
             }
         }
         world
-            .controlled
             .advance(Duration::from_millis(1))
             .expect("signaling simulation step");
     }
-    panic!("native signaling operation stalled: {operation:?}");
+    panic!("signaling operation stalled: {operation:?}");
+}
+
+pub fn gathered_offer(
+    world: &ControlledWorld,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    setting: OperationId,
+) -> SessionDescription {
+    complete(world, session, peer, setting);
+    for _ in 0..2_000 {
+        world.pump(512);
+        if session
+            .peer_ice_gathering_state(peer)
+            .expect("ICE gathering state")
+            == IceGatheringState::Complete
+        {
+            return session
+                .descriptions(peer)
+                .expect("local descriptions")
+                .pending_local
+                .expect("pending offer");
+        }
+        world
+            .advance(Duration::from_millis(1))
+            .expect("ICE gathering step");
+    }
+    panic!("native ICE gathering stalled");
+}
+
+pub fn explicit_offer(
+    world: &ControlledWorld,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+) -> SessionDescription {
+    let operation = session
+        .create_offer(peer, false)
+        .expect("create native offer");
+    let offer = complete(world, session, peer, operation).expect("generated offer");
+    let setting = session
+        .set_local_description(peer, offer)
+        .expect("apply native offer");
+    gathered_offer(world, session, peer, setting)
+}
+
+pub fn apply_answer(
+    world: &ControlledWorld,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    sdp: &str,
+) {
+    let operation = session
+        .set_remote_description(
+            peer,
+            SessionDescription {
+                kind: SessionDescriptionType::Answer,
+                sdp: sdp.to_owned(),
+            },
+        )
+        .expect("apply remote answer");
+    complete(world, session, peer, operation);
+    let descriptions = session.descriptions(peer).expect("negotiated descriptions");
+    assert!(descriptions.pending_local.is_none() && descriptions.pending_remote.is_none());
+    assert_eq!(
+        descriptions.current_local.expect("installed offer").kind,
+        SessionDescriptionType::Offer
+    );
+    assert_eq!(
+        descriptions.current_remote.expect("installed answer").kind,
+        SessionDescriptionType::Answer
+    );
 }

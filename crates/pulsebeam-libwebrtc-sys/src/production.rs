@@ -145,7 +145,7 @@ fn codec_error(value: CodecError) -> PeerError {
 /// are explicit selections, independent of the chosen execution services.
 #[derive(Clone, Debug, Default)]
 pub struct ProductionSessionConfig {
-    /// Optional direct encoded-video format. H.264 and VP8 are accepted.
+    /// Optional direct encoded-video format. H.264, VP8 and AV1 are accepted.
     /// Reception is encoded-only; this does not advertise decoded H.264 output.
     pub video_format: Option<VideoCodecFormat>,
 }
@@ -1051,11 +1051,11 @@ impl<R: SessionRuntime> Session<R> {
         if config
             .video_format
             .as_ref()
-            .is_some_and(|f| !matches!(f.name.as_str(), "H264" | "VP8"))
+            .is_some_and(|f| !matches!(f.name.as_str(), "H264" | "VP8" | "AV1"))
         {
             return Err(error(
                 PeerErrorKind::UnsupportedParameter,
-                "production session supports encoded H264 or VP8",
+                "production session supports encoded H264, VP8 or AV1",
             ));
         }
         if config.video_format.is_some() && video_encoder_factory.is_some() {
@@ -1702,7 +1702,7 @@ impl<R: SessionRuntime> Session<R> {
             .clear_stats_cache();
         Ok(())
     }
-    pub fn descriptions(&mut self, peer: SessionPeerId) -> Result<PeerDescriptions, PeerError> {
+    pub fn descriptions(&self, peer: SessionPeerId) -> Result<PeerDescriptions, PeerError> {
         self.peers
             .get(&peer)
             .ok_or_else(missing)?

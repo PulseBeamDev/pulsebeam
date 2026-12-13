@@ -26,21 +26,19 @@ use pulsebeam_rtc::{
 };
 use pulsebeam_rtc_simulation::{
     AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ControlledSimulatedNetwork,
-    CryptoOptions, DataChannel, DataChannelConfiguration, DataChannelMessage,
-    DataChannelMessageKind, DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
-    DecodedImageCallbackSink, DtlsTransportState, EncodedAudioFrame, EncodedAudioSink,
-    EncodedAudioSource, EncodedImage, EncodedImageFrameType, EncodedReceivedVideoFrame,
-    EncodedVideoAccessUnit, EncodedVideoBuffer, EncodedVideoCodec, EncodedVideoInput,
-    EncodedVideoMetadata, EncodedVideoSink, EncodedVideoSource, Environment, FieldTrials,
-    IceGatheringState, NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress,
-    NetworkEndpoint, NetworkError, OperationId, OpusInputFrame, OutboundKind,
-    OwnedVideoDecoderSettings, PeerConfiguration, PeerConnection, PeerConnectionDependencies,
-    PeerConnectionEvent, PeerConnectionFactory, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
+    CryptoOptions, DataChannelConfiguration, DataChannelMessage, DataChannelMessageKind,
+    DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
+    DecodedImageCallbackSink, DtlsTransportState, EncodedAudioFrame, EncodedImage,
+    EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer,
+    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, MediaType,
+    NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError,
+    OperationId, OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
+    PeerConnectionDependencies, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
     RtcConfiguration, RtcStatsClass, RtcStatsReport, RtcStatsValues, RtpHeaderExtensionDirection,
-    RtpReceiver, RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, SessionDescription,
-    SessionDescriptionType, SimulatedUdpSocket, SimulationWorld, VideoCodecFormat,
-    VideoDecoderFactoryHandle, complete_operation, stock_av1_keyframe,
-    stock_h264_fixture_for_encoding,
+    RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId,
+    SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId,
+    SimulatedUdpSocket, SimulationWorld, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer,
+    explicit_offer, publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -92,17 +90,17 @@ pub struct PeerFixture<M = MediaFixture> {
     media: M,
     pub connection: RtcConnection,
     pub senders: Vec<String>,
-    peer: PeerConnection,
-    audio_source: Option<EncodedAudioSource>,
-    video_source: Option<EncodedVideoSource>,
-    audio_sink: Option<EncodedAudioSink>,
-    video_sink: Option<EncodedVideoSink>,
-    peer_channel: Option<DataChannel>,
-    remote_channels: Vec<DataChannel>,
+    session: Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    audio_source: Option<SessionSourceId>,
+    video_source: Option<SessionSourceId>,
+    audio_sink: Option<SessionReceiverId>,
+    video_sink: Option<SessionReceiverId>,
+    peer_channel: Option<SessionChannelId>,
+    remote_channels: Vec<SessionChannelId>,
     network_adapter: ControlledSimulatedNetwork,
     tcp_streams: Vec<FixtureTcpStream>,
     socket: SimulatedUdpSocket,
-    _factory: PeerConnectionFactory,
     _client: NetworkEndpoint,
     _server: NetworkEndpoint,
     now: Instant,
@@ -585,7 +583,7 @@ impl PeerFixture {
 
     pub fn into_native_data_endpoint(
         mut self,
-    ) -> (RtcConnection, NativeMediaEndpoint, DataChannel) {
+    ) -> (RtcConnection, NativeMediaEndpoint, SessionChannelId) {
         let channel = self
             .peer_channel
             .take()
@@ -693,6 +691,7 @@ impl PeerFixture {
         (
             self.connection,
             NativeMediaEndpoint {
+                session: self.session,
                 peer: self.peer,
                 audio_source: self.audio_source,
                 video_source: self.video_source,
@@ -700,7 +699,6 @@ impl PeerFixture {
                 audio_sink: self.audio_sink,
                 network: self.network_adapter,
                 socket: self.socket,
-                _factory: self._factory,
                 _client: self._client,
                 _server: self._server,
                 world: self.world,
@@ -774,7 +772,7 @@ impl PeerFixture {
             self.connection_connected,
             self.tcp_streams.len(),
             self.connection.stats(),
-            self.peer.descriptions(),
+            self.session.descriptions(self.peer),
         );
     }
 
@@ -893,42 +891,31 @@ impl<M> PeerFixture<M> {
             .bind_udp(server_addr.port())
             .expect("controlled server UDP socket");
         let video_dd = matches!(media, MediaKind::VideoDd);
-        let video_input = if matches!(media, MediaKind::Av1) {
-            EncodedVideoInput::new_for_format(VideoCodecFormat::new("AV1"))
-        } else if video_dd {
-            EncodedVideoInput::new_l1t3([64, 128, 255])
+        let format = if matches!(media, MediaKind::Av1) {
+            VideoCodecFormat::new("AV1")
         } else {
-            EncodedVideoInput::new()
-        }
-        .expect("native encoded video input");
-        let factory = world
+            VideoCodecFormat::new("H264")
+                .with_parameter("level-asymmetry-allowed", "1")
+                .with_parameter("packetization-mode", "1")
+                .with_parameter("profile-level-id", "42e01f")
+        };
+        let runtime = world
             .controlled
-            .peer_factory_builder()
-            .expect("controlled native factory builder")
-            .network_manager(
-                client
-                    .network_manager()
-                    .expect("controlled network manager"),
-            )
-            .packet_socket_factory(
-                client
-                    .packet_socket_factory()
-                    .expect("controlled packet socket factory"),
-            )
-            .audio_encoder_factory(
-                AudioEncoderFactory::with_opus_frames().expect("native Opus encoder factory"),
-            )
-            .audio_decoder_factory(
-                AudioDecoderFactory::builtin_opus().expect("native Opus decoder factory"),
-            )
-            .video_encoder_factory(video_input.encoder_factory())
-            .video_decoder_factory(
-                video_input
-                    .encoded_receive_factory()
-                    .expect("native encoded video receiver factory"),
-            )
-            .build()
-            .expect("controlled native factory");
+            .runtime()
+            .expect("controlled runtime")
+            .with_endpoint(&client)
+            .expect("controlled native network");
+        let mut builder = Session::with_runtime(
+            runtime,
+            SessionConfig {
+                video_format: Some(format),
+            },
+        )
+        .encoded_audio();
+        if video_dd {
+            builder = builder.l1t3_input([64, 128, 255]);
+        }
+        let mut session = builder.build().expect("controlled native session");
         let rfc8888 = trials
             .as_ref()
             .is_some_and(|trials| trials.is_enabled("WebRTC-RFC8888CongestionControlFeedback"));
@@ -947,12 +934,13 @@ impl<M> PeerFixture<M> {
         {
             config.options.crypto_options = CryptoOptions::prefer_gcm();
         }
-        let peer = factory
-            .create_peer_connection_with_dependencies(config, dependencies)
+        let peer = session
+            .create_peer_with_dependencies(config, dependencies)
             .expect("controlled native peer");
         if !matches!(media, MediaKind::Audio) {
             // Sustain VBR source bursts before PulseBeam admission and pacing.
-            peer.set_bitrate(Some(10_000_000), Some(10_000_000), Some(10_000_000))
+            session
+                .set_peer_bitrate(peer, Some(10_000_000), Some(10_000_000), Some(10_000_000))
                 .expect("native video source bitrate");
         }
         let mut audio_source = None;
@@ -962,40 +950,14 @@ impl<M> PeerFixture<M> {
             let mixed = matches!(media, MediaKind::VideoPublisherAudioSubscriber);
             let transceiver = match (media, index) {
                 (MediaKind::Audio, _) | (MediaKind::VideoPublisherAudioSubscriber, 1..) => {
-                    let source = factory
-                        .create_encoded_audio_source(1)
-                        .expect("native encoded audio source");
-                    let track = factory
-                        .create_encoded_audio_track(&format!("audio-{index}"), &source)
-                        .expect("native encoded audio track");
-                    let transceiver = peer
-                        .add_audio_transceiver(
-                            &track,
-                            match loopback {
-                                Some(endpoint) if endpoint.publish => {
-                                    RtpTransceiverDirection::SendOnly
-                                }
-                                Some(_) => RtpTransceiverDirection::ReceiveOnly,
-                                None if mixed => RtpTransceiverDirection::ReceiveOnly,
-                                None => RtpTransceiverDirection::SendReceive,
-                            },
-                        )
-                        .expect("native audio transceiver");
-                    let mono = peer
-                        .audio_sender_capabilities()
-                        .expect("native audio capabilities")
-                        .into_iter()
-                        .find(|codec| {
-                            codec.name().eq_ignore_ascii_case("opus")
-                                && codec
-                                    .parameters()
-                                    .iter()
-                                    .any(|p| p.key == "stereo" && p.value == "0")
-                        })
-                        .expect("native mono Opus");
-                    transceiver
-                        .set_audio_codec_preferences(&[mono])
-                        .expect("native mono Opus preference");
+                    let direction = match loopback {
+                        Some(endpoint) if endpoint.publish => RtpTransceiverDirection::SendOnly,
+                        Some(_) => RtpTransceiverDirection::ReceiveOnly,
+                        None if mixed => RtpTransceiverDirection::ReceiveOnly,
+                        None => RtpTransceiverDirection::SendReceive,
+                    };
+                    let (source, transceiver) =
+                        publish_opus(&mut session, peer, &format!("audio-{index}"), direction);
                     if index == 0 {
                         audio_source = Some(source);
                     }
@@ -1003,15 +965,14 @@ impl<M> PeerFixture<M> {
                 }
                 (MediaKind::Video | MediaKind::VideoDd | MediaKind::Av1, _)
                 | (MediaKind::VideoPublisherAudioSubscriber, 0) => {
-                    let source = video_input
-                        .create_source(&factory)
+                    let source = session
+                        .create_video_source()
                         .expect("native encoded video source");
-                    let track = source
-                        .create_track(&factory, &format!("video-{index}"))
-                        .expect("native encoded video track");
-                    let transceiver = peer
-                        .add_video_transceiver(
-                            &track,
+                    let transceiver = session
+                        .publish_video(
+                            peer,
+                            source,
+                            &format!("video-{index}"),
                             match loopback {
                                 Some(endpoint) if endpoint.publish => {
                                     RtpTransceiverDirection::SendOnly
@@ -1020,19 +981,20 @@ impl<M> PeerFixture<M> {
                                 None if mixed => RtpTransceiverDirection::SendOnly,
                                 None => RtpTransceiverDirection::SendReceive,
                             },
+                            &[],
                         )
                         .expect("native video transceiver");
                     if video_dd {
-                        let mut extensions = transceiver
-                            .header_extensions_to_negotiate()
+                        let mut extensions = session
+                            .header_extensions_to_negotiate(transceiver)
                             .expect("native extensions");
                         let dd = extensions
                             .iter_mut()
                             .find(|extension| extension.uri() == pulsebeam_core::dd::URI)
                             .expect("native DD capability");
                         dd.direction = RtpHeaderExtensionDirection::SendReceive;
-                        transceiver
-                            .set_header_extensions_to_negotiate(&extensions)
+                        session
+                            .set_header_extensions_to_negotiate(transceiver, &extensions)
                             .expect("enable native DD");
                     }
                     if index == 0 {
@@ -1042,8 +1004,8 @@ impl<M> PeerFixture<M> {
                 }
             };
             if rfc8888 {
-                let mut extensions = transceiver
-                    .header_extensions_to_negotiate()
+                let mut extensions = session
+                    .header_extensions_to_negotiate(transceiver)
                     .expect("native extensions");
                 for extension in &mut extensions {
                     if extension.uri()
@@ -1052,53 +1014,18 @@ impl<M> PeerFixture<M> {
                         extension.direction = RtpHeaderExtensionDirection::Stopped;
                     }
                 }
-                transceiver
-                    .set_header_extensions_to_negotiate(&extensions)
+                session
+                    .set_header_extensions_to_negotiate(transceiver, &extensions)
                     .expect("offer CCFB without TWCC");
             }
             transceivers.push(transceiver);
         }
         let peer_channel = datachannels.as_ref().map(|config| {
-            peer.create_data_channel("peer-opened", config.clone())
+            session
+                .create_channel(peer, "peer-opened", config.clone())
                 .expect("native DataChannel")
         });
-        let offer = complete_operation(
-            &world,
-            &peer,
-            peer.create_offer().expect("native offer operation"),
-        )
-        .expect("native offer operation");
-        complete_operation(
-            &world,
-            &peer,
-            peer.set_local_description(offer)
-                .expect("native local description"),
-        );
-        let mut gathered = false;
-        for _ in 0..2_000 {
-            world.pump();
-            while let Some(event) = peer.try_next_event() {
-                if matches!(
-                    event,
-                    PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-                ) {
-                    gathered = true;
-                }
-            }
-            if gathered {
-                break;
-            }
-            world
-                .controlled
-                .advance(Duration::from_millis(1))
-                .expect("forward native simulated time");
-        }
-        assert!(gathered, "native ICE gathering stalled");
-        let offer = peer
-            .descriptions()
-            .expect("native descriptions")
-            .pending_local
-            .expect("gathered native offer");
+        let offer = explicit_offer(&world.controlled, &mut session, peer);
         let connection_addr =
             SocketAddr::new(socket.local_address().ip(), socket.local_address().port());
         let mut config = ConnectionConfig {
@@ -1147,42 +1074,43 @@ impl<M> PeerFixture<M> {
             assert!(accepted.session.inbound_media.is_empty());
             assert_eq!(accepted.session.feedback, None);
         }
-        complete_operation(
-            &world,
-            &peer,
-            peer.set_remote_description(SessionDescription {
-                kind: SessionDescriptionType::Answer,
-                sdp: accepted.answer.as_str().to_owned(),
-            })
-            .expect("native remote description"),
+        apply_answer(
+            &world.controlled,
+            &mut session,
+            peer,
+            accepted.answer.as_str(),
         );
         if video_dd && loopback.is_none() {
-            let sender = transceivers[0].sender();
-            let mut parameters = sender.parameters().expect("native sender parameters");
+            let sender = session.sender(transceivers[0]).expect("native sender");
+            let mut parameters = session
+                .sender_parameters(sender)
+                .expect("native sender parameters");
             parameters.encodings[0].scalability_mode = Some("L1T3".into());
-            sender
-                .set_parameters(parameters)
+            session
+                .set_sender_parameters(sender, parameters)
                 .expect("native L1T3 configuration");
         }
         let audio_sink = (audio_source.is_some()
             && loopback.is_none_or(|endpoint| !endpoint.publish))
         .then(|| {
-            transceivers[0]
-                .receiver()
-                .attach_encoded_audio_sink()
-                .expect("native encoded audio sink")
+            let receiver = session.receiver(transceivers[0]).expect("native receiver");
+            session
+                .attach_encoded_audio(receiver)
+                .expect("native encoded audio sink");
+            receiver
         });
         let video_sink = video_source.as_ref().map(|_| {
-            transceivers[0]
-                .receiver()
-                .attach_encoded_sink()
-                .expect("native encoded video sink")
+            let receiver = session.receiver(transceivers[0]).expect("native receiver");
+            session
+                .attach_encoded_video(receiver)
+                .expect("native encoded video sink");
+            receiver
         });
         let negotiated_extensions = transceivers
             .first()
             .map(|transceiver| {
-                transceiver
-                    .negotiated_header_extensions()
+                session
+                    .negotiated_header_extensions(*transceiver)
                     .expect("native negotiated extensions")
             })
             .unwrap_or_default();
@@ -1213,6 +1141,7 @@ impl<M> PeerFixture<M> {
             connection: accepted.connection,
             media: media_state,
             senders,
+            session,
             peer,
             audio_source,
             video_source,
@@ -1223,7 +1152,6 @@ impl<M> PeerFixture<M> {
             network_adapter: network,
             tcp_streams: Vec::new(),
             socket,
-            _factory: factory,
             _client: client,
             _server: server,
             world,
@@ -1398,8 +1326,8 @@ impl<M> PeerFixture<M> {
         (ssrc, sequence)
     }
 
-    pub fn publisher_stats(&self) -> RtcStatsReport {
-        publisher_stats(&self.peer, &self.world)
+    pub fn publisher_stats(&mut self) -> RtcStatsReport {
+        publisher_stats(&mut self.session, self.peer, &self.world)
     }
 
     pub fn receive_source_sequence(&mut self, sequence: u16) -> RtpPacket {
@@ -1448,9 +1376,10 @@ impl<M> PeerFixture<M> {
                 .expect("short source clock")
                 + 960,
         );
-        if let Some(source) = &self.audio_source {
-            source
+        if let Some(source) = self.audio_source {
+            self.session
                 .push_opus_at(
+                    source,
                     &OpusInputFrame {
                         data: opus_payload(payload),
                         rtp_timestamp: self.source_timestamp,
@@ -1477,27 +1406,28 @@ impl<M> PeerFixture<M> {
             };
             data.extend_from_slice(&[0, 0, 0, 1, payload[0], 0x88, 0x84]);
             data.extend_from_slice(&payload[1..]);
-            self.video_source
-                .as_ref()
-                .expect("configured native video source")
-                .push_encoded(EncodedVideoAccessUnit {
-                    data,
-                    width: 16,
-                    height: 16,
-                    timestamp_us: i64::try_from(self.world.controlled.now().as_micros())
-                        .expect("bounded native capture clock"),
-                    key_frame,
-                    qp: None,
-                    metadata: EncodedVideoMetadata {
-                        codec: EncodedVideoCodec::H264 {
-                            base_layer_sync: false,
+            self.session
+                .push_video(
+                    self.video_source.expect("configured native video source"),
+                    EncodedVideoAccessUnit {
+                        data,
+                        width: 16,
+                        height: 16,
+                        timestamp_us: i64::try_from(self.world.controlled.now().as_micros())
+                            .expect("bounded native capture clock"),
+                        key_frame,
+                        qp: None,
+                        metadata: EncodedVideoMetadata {
+                            codec: EncodedVideoCodec::H264 {
+                                base_layer_sync: false,
+                            },
+                            simulcast_index: None,
+                            spatial_index: None,
+                            temporal_index,
+                            end_of_picture: true,
                         },
-                        simulcast_index: None,
-                        spatial_index: None,
-                        temporal_index,
-                        end_of_picture: true,
                     },
-                })
+                )
                 .expect("native controlled H264 source");
         }
     }
@@ -1558,14 +1488,18 @@ impl<M> PeerFixture<M> {
         std::mem::take(&mut self.udp_srtcp_peaks)
     }
 
-    pub fn native_sctp_dtls_parameters(&self) -> (Option<i32>, Option<i32>) {
-        let info = self
-            .peer
-            .sctp_transport()
+    pub fn native_sctp_dtls_parameters(&mut self) -> (Option<i32>, Option<i32>) {
+        let sctp = self
+            .session
+            .peer_sctp_transport(self.peer)
+            .expect("native peer")
+            .expect("native SCTP transport");
+        let dtls = self
+            .session
+            .sctp_dtls_transport(sctp)
             .expect("native SCTP transport")
-            .dtls_transport()
-            .expect("native SCTP is bound to DTLS")
-            .information();
+            .expect("native SCTP is bound to DTLS");
+        let info = self.session.dtls_information(dtls).expect("native DTLS");
         assert_eq!(info.state(), DtlsTransportState::Connected);
         assert!(
             info.remote_certificate_data()
@@ -1576,24 +1510,28 @@ impl<M> PeerFixture<M> {
 
     pub fn installed_answer_fid(&self, mid: &str) -> [u32; 2] {
         let answer = self
-            .peer
-            .descriptions()
+            .session
+            .descriptions(self.peer)
             .expect("native descriptions")
             .current_remote
             .expect("native installed the RTC answer");
         answer_fid(&answer.sdp, mid)
     }
 
-    pub fn native_media_srtp_profile(&self, mid: &str) -> Option<i32> {
+    pub fn native_media_srtp_profile(&mut self, mid: &str) -> Option<i32> {
         self.native_media_dtls_parameters(mid).1
     }
 
-    pub fn native_media_dtls_parameters(&self, mid: &str) -> (Option<i32>, Option<i32>) {
+    pub fn native_media_dtls_parameters(&mut self, mid: &str) -> (Option<i32>, Option<i32>) {
+        let transport = self
+            .session
+            .peer_dtls_transport_by_mid(self.peer, mid.as_bytes())
+            .expect("native peer")
+            .expect("native media transport bound to the negotiated MID");
         let info = self
-            .peer
-            .dtls_transport_by_mid(mid.as_bytes())
-            .expect("native media transport bound to the negotiated MID")
-            .information();
+            .session
+            .dtls_information(transport)
+            .expect("native DTLS");
         assert_eq!(info.state(), DtlsTransportState::Connected);
         assert!(
             info.remote_certificate_data()
@@ -1629,9 +1567,8 @@ impl<M> PeerFixture<M> {
     fn push_stock_h264_keyframe(&mut self, layered: bool) {
         push_stock_h264_keyframe(
             &self.world,
-            self.video_source
-                .as_ref()
-                .expect("configured native video source"),
+            &mut self.session,
+            self.video_source.expect("configured native video source"),
             layered,
         );
     }
@@ -1775,10 +1712,9 @@ impl<M> PeerFixture<M> {
     pub fn receive_video_frame(&mut self) -> pulsebeam_rtc_simulation::EncodedReceivedVideoFrame {
         for _ in 0..2_000 {
             if let Some(frame) = self
-                .video_sink
-                .as_ref()
-                .expect("native video sink")
-                .try_next_frame()
+                .session
+                .try_video_frame(self.video_sink.expect("native video sink"))
+                .expect("native receiver")
             {
                 return frame;
             }
@@ -1843,17 +1779,19 @@ impl<M> PeerFixture<M> {
 
     pub fn peer_send(&mut self, binary: bool, payload: &[u8]) {
         assert_eq!(
-            self.peer_channel
-                .as_ref()
-                .expect("native channel")
-                .send(DataChannelMessage {
-                    kind: if binary {
-                        DataChannelMessageKind::Binary
-                    } else {
-                        DataChannelMessageKind::Text
-                    },
-                    bytes: payload.to_vec(),
-                }),
+            self.session
+                .send(
+                    self.peer_channel.expect("native channel"),
+                    DataChannelMessage {
+                        kind: if binary {
+                            DataChannelMessageKind::Binary
+                        } else {
+                            DataChannelMessageKind::Text
+                        },
+                        bytes: payload.to_vec(),
+                    }
+                )
+                .expect("native send"),
             DataChannelSendResult::Sent
         );
     }
@@ -2068,7 +2006,11 @@ impl<M> PeerFixture<M> {
             return None;
         }
         for channel in self.peer_channel.iter().chain(self.remote_channels.iter()) {
-            if let Some(event) = channel.try_next_event() {
+            if let Some(event) = self
+                .session
+                .try_channel_event(*channel)
+                .expect("native channel")
+            {
                 return match event {
                     pulsebeam_rtc_simulation::DataChannelEvent::StateChanged(
                         DataChannelState::Open,
@@ -2087,8 +2029,8 @@ impl<M> PeerFixture<M> {
             }
         }
         if self.observe_egress
-            && let Some(sink) = &self.audio_sink
-            && let Some(frame) = sink.try_next_frame()
+            && let Some(sink) = self.audio_sink
+            && let Some(frame) = self.session.try_audio_frame(sink).expect("native receiver")
         {
             let index = self
                 .headers
@@ -2107,15 +2049,15 @@ impl<M> PeerFixture<M> {
                 unpack_opus_payload(&frame.data),
             ));
         }
-        if let Some(event) = self.peer.try_next_event() {
+        if let Some(event) = self.session.try_peer_event(self.peer).expect("native peer") {
             return match event {
-                PeerConnectionEvent::ConnectionStateChanged(
+                SessionEvent::ConnectionStateChanged(
                     pulsebeam_rtc_simulation::ConnectionState::Connected,
                 ) => {
                     self.peer_connected = true;
                     Some(PeerEvent::Connected)
                 }
-                PeerConnectionEvent::DataChannel(channel) => {
+                SessionEvent::DataChannel { channel, .. } => {
                     self.remote_channels.push(channel);
                     None
                 }
@@ -2811,53 +2753,68 @@ pub fn stock_h264_keyframe_720p(world: &SimulationWorld, layered: bool) -> Nativ
     .expect("stock keyframe")
 }
 
-fn push_stock_h264_keyframe(world: &SimulationWorld, source: &EncodedVideoSource, layered: bool) {
+fn push_stock_h264_keyframe(
+    world: &SimulationWorld,
+    session: &mut Session<ManagedRuntime>,
+    source: SessionSourceId,
+    layered: bool,
+) {
     let unit = stock_h264_keyframe_720p(world, layered);
     world.advance_to(world.controlled.now() + Duration::from_micros(1));
-    source
-        .push_encoded(EncodedVideoAccessUnit {
-            data: unit.data,
-            width: unit.width,
-            height: unit.height,
-            timestamp_us: i64::try_from(world.controlled.now().as_micros())
-                .expect("bounded native capture clock"),
-            key_frame: true,
-            qp: None,
-            metadata: EncodedVideoMetadata {
-                codec: EncodedVideoCodec::H264 {
-                    base_layer_sync: layered && unit.base_layer_sync,
+    session
+        .push_video(
+            source,
+            EncodedVideoAccessUnit {
+                data: unit.data,
+                width: unit.width,
+                height: unit.height,
+                timestamp_us: i64::try_from(world.controlled.now().as_micros())
+                    .expect("bounded native capture clock"),
+                key_frame: true,
+                qp: None,
+                metadata: EncodedVideoMetadata {
+                    codec: EncodedVideoCodec::H264 {
+                        base_layer_sync: layered && unit.base_layer_sync,
+                    },
+                    simulcast_index: None,
+                    spatial_index: None,
+                    temporal_index: if layered { unit.temporal_index } else { None },
+                    end_of_picture: true,
                 },
-                simulcast_index: None,
-                spatial_index: None,
-                temporal_index: if layered { unit.temporal_index } else { None },
-                end_of_picture: true,
             },
-        })
+        )
         .expect("native stock H264 access unit");
 }
 
-fn publisher_stats(peer: &PeerConnection, world: &SimulationWorld) -> RtcStatsReport {
-    let sender = peer
-        .video_senders()
-        .expect("native publisher senders")
+fn publisher_stats(
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    world: &SimulationWorld,
+) -> RtcStatsReport {
+    let sender = session
+        .senders(peer)
+        .expect("native senders")
         .into_iter()
-        .next()
+        .find(|&sender| {
+            session.sender_media_type(sender).expect("native sender") == MediaType::Video
+        })
         .expect("native video publisher");
-    let request = peer
-        .request_sender_stats(&sender)
+    let request = session
+        .request_sender_stats(sender)
         .expect("native publisher stats request");
-    collect_stats(peer, world, request)
+    collect_stats(session, peer, world, request)
 }
 
 fn collect_stats(
-    peer: &PeerConnection,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
     world: &SimulationWorld,
     request: OperationId,
 ) -> RtcStatsReport {
     for _ in 0..2_000 {
         world.pump();
-        while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::Stats(snapshot) = event {
+        while let Some(event) = session.try_peer_event(peer).expect("native peer") {
+            if let SessionEvent::Stats(snapshot) = event {
                 assert_eq!(snapshot.operation_id, request);
                 return snapshot.report;
             }
@@ -2867,14 +2824,14 @@ fn collect_stats(
 }
 
 pub struct NativeMediaEndpoint {
-    peer: PeerConnection,
-    audio_source: Option<EncodedAudioSource>,
-    video_source: Option<EncodedVideoSource>,
-    video_sink: Option<EncodedVideoSink>,
-    audio_sink: Option<EncodedAudioSink>,
+    pub session: Session<ManagedRuntime>,
+    peer: SessionPeerId,
+    audio_source: Option<SessionSourceId>,
+    video_source: Option<SessionSourceId>,
+    audio_sink: Option<SessionReceiverId>,
+    video_sink: Option<SessionReceiverId>,
     network: ControlledSimulatedNetwork,
     socket: SimulatedUdpSocket,
-    _factory: PeerConnectionFactory,
     _client: NetworkEndpoint,
     _server: NetworkEndpoint,
     world: std::rc::Rc<SimulationWorld>,
@@ -2883,26 +2840,18 @@ pub struct NativeMediaEndpoint {
 }
 
 impl NativeMediaEndpoint {
-    fn video_receiver(&self) -> RtpReceiver {
-        let transceivers = self.peer.transceivers().expect("Native transceivers");
-        let [video] = transceivers.as_slice() else {
-            panic!("one Native video transceiver");
-        };
-        video.receiver()
-    }
-
-    pub fn request_video_refresh(&self) {
-        self.video_receiver()
-            .request_keyframe()
+    pub fn request_video_refresh(&mut self) {
+        self.session
+            .request_keyframe(self.video_sink.expect("native video receiver"))
             .expect("request a Native receiver keyframe");
     }
 
-    pub fn subscriber_refresh_counts(&self, ssrc: u32) -> (u32, u32) {
+    pub fn subscriber_refresh_counts(&mut self, ssrc: u32) -> (u32, u32) {
         let request = self
-            .peer
-            .request_receiver_stats(&self.video_receiver())
+            .session
+            .request_receiver_stats(self.video_sink.expect("native video receiver"))
             .expect("Native subscriber stats request");
-        collect_stats(&self.peer, &self.world, request)
+        collect_stats(&mut self.session, self.peer, &self.world, request)
             .of_class(RtcStatsClass::InboundRtpStreamStats)
             .into_iter()
             .find_map(|entry| match entry.values() {
@@ -2914,8 +2863,8 @@ impl NativeMediaEndpoint {
             .expect("refresh counters for the stock subscriber")
     }
 
-    pub fn publisher_pli_count(&self, ssrc: u32) -> u32 {
-        publisher_stats(&self.peer, &self.world)
+    pub fn publisher_pli_count(&mut self, ssrc: u32) -> u32 {
+        publisher_stats(&mut self.session, self.peer, &self.world)
             .of_class(RtcStatsClass::OutboundRtpStreamStats)
             .into_iter()
             .find_map(|entry| match entry.values() {
@@ -2927,11 +2876,10 @@ impl NativeMediaEndpoint {
             .expect("authenticated feedback counter for the stock publisher")
     }
 
-    pub fn push_opus(&self, data: Vec<u8>, timestamp: u32) {
-        self.audio_source
-            .as_ref()
-            .expect("Native Opus publisher")
+    pub fn push_opus(&mut self, data: Vec<u8>, timestamp: u32) {
+        self.session
             .push_opus_at(
+                self.audio_source.expect("Native Opus publisher"),
                 &OpusInputFrame {
                     data,
                     rtp_timestamp: timestamp,
@@ -2942,36 +2890,38 @@ impl NativeMediaEndpoint {
             .expect("stock Opus access unit");
     }
 
-    pub fn push_stock_av1(&self) {
+    pub fn push_stock_av1(&mut self) {
         let data = stock_av1_keyframe(&self.world).expect("stock libaom keyframe");
         self.world
             .advance_to(self.world.controlled.now() + Duration::from_micros(1));
-        self.video_source
-            .as_ref()
-            .expect("configured native AV1 source")
-            .push_encoded(EncodedVideoAccessUnit {
-                data,
-                width: 1280,
-                height: 720,
-                timestamp_us: i64::try_from(self.world.controlled.now().as_micros())
-                    .expect("bounded native capture clock"),
-                key_frame: true,
-                qp: None,
-                metadata: EncodedVideoMetadata {
-                    codec: EncodedVideoCodec::Av1,
-                    simulcast_index: None,
-                    spatial_index: None,
-                    temporal_index: None,
-                    end_of_picture: true,
+        self.session
+            .push_video(
+                self.video_source.expect("configured native AV1 source"),
+                EncodedVideoAccessUnit {
+                    data,
+                    width: 1280,
+                    height: 720,
+                    timestamp_us: i64::try_from(self.world.controlled.now().as_micros())
+                        .expect("bounded native capture clock"),
+                    key_frame: true,
+                    qp: None,
+                    metadata: EncodedVideoMetadata {
+                        codec: EncodedVideoCodec::Av1,
+                        simulcast_index: None,
+                        spatial_index: None,
+                        temporal_index: None,
+                        end_of_picture: true,
+                    },
                 },
-            })
+            )
             .expect("native stock AV1 access unit");
     }
 
-    pub fn push_stock_h264(&self) {
+    pub fn push_stock_h264(&mut self) {
         push_stock_h264_keyframe(
             &self.world,
-            self.video_source.as_ref().expect("Native H.264 publisher"),
+            &mut self.session,
+            self.video_source.expect("Native H.264 publisher"),
             false,
         );
     }
@@ -3006,18 +2956,16 @@ impl NativeMediaEndpoint {
         }
     }
 
-    pub fn try_next_video(&self) -> Option<EncodedReceivedVideoFrame> {
-        self.video_sink
-            .as_ref()
-            .expect("Native video receiver")
-            .try_next_frame()
+    pub fn try_next_video(&mut self) -> Option<EncodedReceivedVideoFrame> {
+        self.session
+            .try_video_frame(self.video_sink.expect("Native video receiver"))
+            .expect("native receiver")
     }
 
-    pub fn try_next_audio(&self) -> Option<EncodedAudioFrame> {
-        self.audio_sink
-            .as_ref()
-            .expect("Native audio receiver")
-            .try_next_frame()
+    pub fn try_next_audio(&mut self) -> Option<EncodedAudioFrame> {
+        self.session
+            .try_audio_frame(self.audio_sink.expect("Native audio receiver"))
+            .expect("native receiver")
     }
 }
 
