@@ -217,7 +217,7 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
             topic: "events".into(),
             mode: DataDelivery::Reliable,
         };
-        let state = &agent.active.legacy_fixture().state;
+        let state = &agent.active.webrtc_fixture().state;
         let _ = agent.resources.receive_data_event(
             &subscriber,
             "publication",

@@ -39,7 +39,6 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
                 }
             },
             source: receiving.then(|| track_id.into()),
-            offer: None,
             allocation: Allocation {
                 video_codec: None,
                 slot: slot.clone(),
@@ -85,7 +84,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
             )]))),
         ] {
             let resource = want("camera").resource;
-            let active = agent.active.legacy_fixture_mut();
+            let active = agent.active.webrtc_fixture_mut();
             active
                 .coordinates
                 .insert(slot.clone(), Some(assigned.clone()));
@@ -110,7 +109,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
                     preparation: Ok(Bindings::default()),
                 }))
                 .unwrap();
-            let active = agent.active.legacy_fixture_mut();
+            let active = agent.active.webrtc_fixture_mut();
             assert!(active.coordinates.contains_key(&slot));
             assert!(active.coordinates[&slot].is_none());
             assert!(!active.media_leases.contains_key(&slot));
@@ -118,7 +117,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
             assert!(!active.media_leases.contains_key(&slot));
             assert!(agent.next_effect_after_turn().is_none());
         }
-        let active = agent.active.legacy_fixture_mut();
+        let active = agent.active.webrtc_fixture_mut();
         active.capabilities.rtp = capabilities;
         active.media_wanted.insert(slot.clone(), want("camera"));
         allocate_media(active, &mut agent.ids, &mut agent.effects);
@@ -162,7 +161,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
                     preparation: Ok(bindings.clone()),
                 }))
                 .unwrap();
-            assert!(agent.active.legacy_fixture().media_allocation.is_some());
+            assert!(agent.active.webrtc_fixture().media_allocation.is_some());
             assert_eq!(
                 agent.source_preparation(&slot).readiness,
                 SourceReadiness::Preparing
@@ -171,7 +170,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         }
         agent
             .active
-            .legacy_fixture_mut()
+            .webrtc_fixture_mut()
             .media_wanted
             .insert(slot.clone(), want("screen"));
         agent
@@ -183,7 +182,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
                 preparation: Ok(bindings),
             }))
             .unwrap();
-        let active = agent.active.legacy_fixture();
+        let active = agent.active.webrtc_fixture();
         assert!(active.media_allocation.is_none());
         assert!(
             active
@@ -214,7 +213,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         assert!(
             !agent
                 .active
-                .legacy_fixture()
+                .webrtc_fixture()
                 .media_leases
                 .contains_key(&slot)
         );
@@ -275,7 +274,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         .unwrap();
     resolve(&mut agent, "a-source");
     assert_only_data_timers(&mut agent);
-    let active = agent.active.legacy_fixture();
+    let active = agent.active.webrtc_fixture();
     assert_eq!(
         active.media_allocation.as_ref().unwrap().operation,
         operation
@@ -303,7 +302,6 @@ fn capacity_releases_retry_in_fifo_order_and_ignore_replaced_offers() {
         let want = MediaWant {
             resource: Resource::LogicalReception(slot.clone()),
             source: None,
-            offer: None,
             allocation: crate::client_sdp::Allocation {
                 slot: slot.clone(),
                 format: None,
@@ -338,7 +336,7 @@ fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
     let generation = control.generation;
     assert_only_data_timers(&mut agent);
     let format = state::CodecFormat::from(state::codec_format::Codec::H264(Default::default()));
-    let active = agent.active.legacy_fixture_mut();
+    let active = agent.active.webrtc_fixture_mut();
     let kind = crate::MediaKind::Video;
     let direction = crate::MediaDirection::SendOnly;
     let reserved = SlotBinding {
@@ -407,7 +405,7 @@ fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
         crate::client_sdp::ApplyOutcome::Applied,
         Ok(Default::default())
     ));
-    let active = agent.active.legacy_fixture();
+    let active = agent.active.webrtc_fixture();
     assert!(active.bootstrap_slots.is_empty());
     assert!(!active.coordinates.contains_key(&slot));
     assert!(!active.media_leases.contains_key(&slot));
@@ -453,7 +451,7 @@ fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
         };
         control.lookup(&mut agent, query, Outcome::Track(track));
     }
-    let active = agent.active.legacy_fixture_mut();
+    let active = agent.active.webrtc_fixture_mut();
     for (index, source, compatible) in [(0, "camera", true), (1, "screen", false)] {
         let slot = MediaSlot::RemoteVideo(index);
         let mid = format!("v{index}");
@@ -512,7 +510,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
         encodings: Vec::new(),
     };
     let seed = |agent: &mut Agent, mid: &str, retired| {
-        let active = agent.active.legacy_fixture_mut();
+        let active = agent.active.webrtc_fixture_mut();
         active.media_preparation = Some(Ok([(slot.clone(), Ok(cached(mid)))].into()));
         active.coordinates.insert(
             slot.clone(),
@@ -534,12 +532,11 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
                 retirement_failed: false,
                 wire_retired: false,
                 source: None,
-                offer: None,
             },
         );
     };
     let start = |agent: &mut Agent, mid: &str| {
-        let active = agent.active.legacy_fixture_mut();
+        let active = agent.active.webrtc_fixture_mut();
         retire_media(active, &mut agent.ids, &mut agent.effects);
         let Some(Effect::Rtc(RtcEffect::RetireMedia {
             generation: actual,
@@ -561,7 +558,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
     );
     agent
         .active
-        .legacy_fixture_mut()
+        .webrtc_fixture_mut()
         .media_leases
         .get_mut(&slot)
         .unwrap()
@@ -572,7 +569,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
         "input may establish pending sender identity"
     );
     retire_media(
-        agent.active.legacy_fixture_mut(),
+        agent.active.webrtc_fixture_mut(),
         &mut agent.ids,
         &mut agent.effects,
     );
@@ -582,7 +579,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
     );
     agent
         .active
-        .legacy_fixture_mut()
+        .webrtc_fixture_mut()
         .media_leases
         .get_mut(&slot)
         .unwrap()
@@ -610,12 +607,12 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
                 preparation: Ok(Bindings::default()),
             }))
             .unwrap();
-        assert!(agent.active.legacy_fixture().media_retirement.is_some());
+        assert!(agent.active.webrtc_fixture().media_retirement.is_some());
         assert_eq!(
             agent.source_preparation(&slot).readiness,
             SourceReadiness::Preparing
         );
-        assert_eq!(agent.active.legacy_fixture().media_leases[&slot].mid, "old");
+        assert_eq!(agent.active.webrtc_fixture().media_leases[&slot].mid, "old");
         assert!(agent.next_effect_after_turn().is_none());
     }
     agent
@@ -627,7 +624,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
             preparation: Ok(Bindings::default()),
         }))
         .unwrap();
-    let active = agent.active.legacy_fixture();
+    let active = agent.active.webrtc_fixture();
     assert!(!active.media_leases.contains_key(&slot));
     assert!(active.coordinates[&slot].is_none());
     assert!(
@@ -655,7 +652,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
         agent.source_preparation(&slot).readiness,
         SourceReadiness::Ready
     );
-    let active = agent.active.legacy_fixture();
+    let active = agent.active.webrtc_fixture();
     assert_eq!(active.media_leases[&slot].mid, "replacement");
     assert_eq!(
         active.coordinates[&slot].as_ref().unwrap().mid,
@@ -670,7 +667,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
     assert!(agent.next_effect_after_turn().is_none());
     agent
         .active
-        .legacy_fixture_mut()
+        .webrtc_fixture_mut()
         .media_leases
         .get_mut(&slot)
         .unwrap()
@@ -685,7 +682,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
             preparation: Err(Error::Observation),
         }))
         .unwrap();
-    assert!(agent.active.legacy_fixture().media_leases[&slot].retirement_failed);
+    assert!(agent.active.webrtc_fixture().media_leases[&slot].retirement_failed);
     assert_eq!(
         agent.source_preparation(&slot).readiness,
         SourceReadiness::Failed
@@ -714,7 +711,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
         }))
         .unwrap();
     assert_eq!(
-        agent.active.legacy_fixture().media_leases[&slot].mid,
+        agent.active.webrtc_fixture().media_leases[&slot].mid,
         "fenced"
     );
     assert_only_data_timers(&mut agent);
@@ -723,7 +720,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
 #[test]
 fn payload_reservation_skips_the_bootstrap_control_identity() {
     let (mut agent, control) = control::connected();
-    let session = agent.active.legacy_fixture_mut();
+    let session = agent.active.webrtc_fixture_mut();
     let mut ids = IdGenerator::new();
     for _ in 1..control.channel.get() {
         ids.channel();
@@ -1274,7 +1271,7 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
     );
     assert_eq!(
         selected(
-            agent.active.legacy_fixture(),
+            agent.active.webrtc_fixture(),
             &selector,
             state::TrackKind::Video
         ),
@@ -1291,9 +1288,9 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
     };
     let slot = allocations[0].slot.clone();
     let resource = Resource::LogicalReception(slot.clone());
-    let active = agent.active.legacy_fixture();
-    assert!(active.state.tracks().is_empty());
-    assert!(active.state.participants().is_empty());
+    let active = agent.active.webrtc_fixture();
+    assert!(agent.snapshot().publications.is_empty());
+    assert!(agent.snapshot().participants.is_empty());
     assert_eq!(
         selected(active, &selector, state::TrackKind::Video),
         Some(track.publication_id.as_str())
@@ -1333,7 +1330,7 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
         crate::client_sdp::ApplyOutcome::NotApplied,
         Err(crate::client_sdp::Error::Capacity),
     ));
-    let active = agent.active.legacy_fixture_mut();
+    let active = agent.active.webrtc_fixture_mut();
     assert!(active.media_capacity.contains(&slot));
     assert!(!active.media_blocked.contains_key(&slot));
     assert_eq!(
@@ -1358,7 +1355,6 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
                 retirement_failed: false,
                 wire_retired: retired,
                 source: None,
-                offer: None,
             },
         );
     }
@@ -1370,7 +1366,7 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
         crate::client_sdp::ApplyOutcome::Applied,
         Ok(Default::default()),
     );
-    let active = agent.active.legacy_fixture_mut();
+    let active = agent.active.webrtc_fixture_mut();
     assert!(!active.media_leases.contains_key(&retiring));
     assert!(!active.media_leases[&healthy].retired);
     assert_eq!(active.media_leases[&healthy].mid, "healthy");
@@ -1393,7 +1389,7 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
         crate::client_sdp::ApplyOutcome::NotApplied,
         rejected_format(),
     ));
-    assert!(receiver_preparation_error(agent.active.legacy_fixture(), &resource).is_none());
+    assert!(receiver_preparation_error(agent.active.webrtc_fixture(), &resource).is_none());
     assert!(agent.media_allocated(
         generation,
         retry,

@@ -22,7 +22,6 @@ pub struct MediaObservationTarget {
     pub generation: crate::Generation,
     /// The existing receiver-owned resource lifetime, not an allocation operation.
     pub reference: u64,
-    pub(crate) offer: Option<crate::native_state::Offer>,
     pub source: String,
     pub binding: crate::SlotBinding,
 }

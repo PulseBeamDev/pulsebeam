@@ -21,7 +21,6 @@ use crate::{
 
 const CONTENT_TYPE: &str = "Content-Type";
 const JSON_CONTENT_TYPE: &str = "application/json";
-const SIGNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DATA_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
 
 /// Receipt issued before an owned SDK send enters its host mailbox.
@@ -150,7 +149,7 @@ struct Credential {
 }
 
 enum Session {
-    Legacy(Box<LegacySession>),
+    WebRtc(Box<WebRtcSession>),
     Lite(Box<lite_lifecycle::Installed>),
 }
 
@@ -173,7 +172,7 @@ impl core::ops::Deref for Session {
 
     fn deref(&self) -> &SessionScope {
         match self {
-            Self::Legacy(legacy) => &legacy.scope,
+            Self::WebRtc(webrtc) => &webrtc.scope,
             Self::Lite(lite) => &lite.scope,
         }
     }
@@ -182,46 +181,46 @@ impl core::ops::Deref for Session {
 impl core::ops::DerefMut for Session {
     fn deref_mut(&mut self) -> &mut SessionScope {
         match self {
-            Self::Legacy(legacy) => &mut legacy.scope,
+            Self::WebRtc(webrtc) => &mut webrtc.scope,
             Self::Lite(lite) => &mut lite.scope,
         }
     }
 }
 
 impl Session {
-    fn legacy(&self) -> Option<&LegacySession> {
+    fn webrtc(&self) -> Option<&WebRtcSession> {
         match self {
-            Self::Legacy(legacy) => Some(legacy),
+            Self::WebRtc(webrtc) => Some(webrtc),
             Self::Lite(_) => None,
         }
     }
 
-    fn legacy_mut(&mut self) -> Option<&mut LegacySession> {
+    fn webrtc_mut(&mut self) -> Option<&mut WebRtcSession> {
         match self {
-            Self::Legacy(legacy) => Some(legacy),
+            Self::WebRtc(webrtc) => Some(webrtc),
             Self::Lite(_) => None,
         }
     }
 }
 
 #[cfg(test)]
-trait LegacyFixture {
-    fn legacy_fixture(&self) -> &LegacySession;
-    fn legacy_fixture_mut(&mut self) -> &mut LegacySession;
+trait WebRtcFixture {
+    fn webrtc_fixture(&self) -> &WebRtcSession;
+    fn webrtc_fixture_mut(&mut self) -> &mut WebRtcSession;
 }
 
 #[cfg(test)]
-impl LegacyFixture for Option<Session> {
-    fn legacy_fixture(&self) -> &LegacySession {
-        self.as_ref().and_then(Session::legacy).unwrap()
+impl WebRtcFixture for Option<Session> {
+    fn webrtc_fixture(&self) -> &WebRtcSession {
+        self.as_ref().and_then(Session::webrtc).unwrap()
     }
 
-    fn legacy_fixture_mut(&mut self) -> &mut LegacySession {
-        self.as_mut().and_then(Session::legacy_mut).unwrap()
+    fn webrtc_fixture_mut(&mut self) -> &mut WebRtcSession {
+        self.as_mut().and_then(Session::webrtc_mut).unwrap()
     }
 }
 
-struct LegacySession {
+struct WebRtcSession {
     scope: SessionScope,
     coordinates: BTreeMap<MediaSlot, Option<SlotBinding>>,
     bootstrap_slots: BTreeMap<MediaSlot, SlotBinding>,
@@ -241,14 +240,13 @@ struct LegacySession {
     authorization_expires_at: Option<i64>,
     reliable_data_enabled: bool,
     signaling_channel: ChannelId,
-    web_resource_channel: Option<ChannelId>,
     data_preparations: BTreeMap<ChannelId, Result<crate::PreparedDataChannel, String>>,
     capabilities: crate::BootstrapCapabilities,
     media_preparation:
         Option<Result<crate::rtc_preparation::PreparedMedia, crate::client_sdp::Error>>,
 }
 
-impl core::ops::Deref for LegacySession {
+impl core::ops::Deref for WebRtcSession {
     type Target = SessionScope;
 
     fn deref(&self) -> &SessionScope {
@@ -256,7 +254,7 @@ impl core::ops::Deref for LegacySession {
     }
 }
 
-impl core::ops::DerefMut for LegacySession {
+impl core::ops::DerefMut for WebRtcSession {
     fn deref_mut(&mut self) -> &mut SessionScope {
         &mut self.scope
     }
@@ -291,7 +289,7 @@ impl SessionScope {
     }
 }
 
-impl LegacySession {
+impl WebRtcSession {
     fn new(
         scope: SessionScope,
         state: NativeState,
@@ -302,7 +300,6 @@ impl LegacySession {
             scope,
             state,
             signaling_channel,
-            web_resource_channel: None,
             coordinates: BTreeMap::new(),
             bootstrap_slots: BTreeMap::new(),
             bootstrap_anchor: None,
@@ -396,27 +393,6 @@ struct Retry {
     target: RetryTarget,
 }
 
-struct PendingSignal {
-    operation: OperationId,
-    generation: Generation,
-    channel: ChannelId,
-    payload: Vec<u8>,
-    retrying: bool,
-}
-
-impl PendingSignal {
-    fn matches(&self, generation: Generation, operation: OperationId) -> bool {
-        // The pending entry itself is cleared when its signaling lifetime is fenced.
-        crate::session_effect::completion_matches(
-            true,
-            self.generation.get(),
-            self.operation.get(),
-            generation.get(),
-            operation.get(),
-        )
-    }
-}
-
 #[derive(Default)]
 struct Closing {
     generations: BTreeSet<Generation>,
@@ -452,8 +428,6 @@ pub struct Agent {
     attempt: Option<Attempt>,
     retry: Option<Retry>,
     retry_attempts: u8,
-    pending_signal: Option<PendingSignal>,
-    signal_retry: Option<TimerId>,
     data_now: Duration,
     data_expiry: Option<(TimerId, Duration)>,
     reconciliation_wake: Option<TimerId>,
@@ -499,8 +473,6 @@ impl Agent {
             attempt: None,
             retry: None,
             retry_attempts: 0,
-            pending_signal: None,
-            signal_retry: None,
             data_now: Duration::ZERO,
             data_expiry: None,
             reconciliation_wake: None,
@@ -1088,7 +1060,7 @@ impl Agent {
             && let Some(active) = self
                 .active
                 .as_mut()
-                .and_then(Session::legacy_mut)
+                .and_then(Session::webrtc_mut)
                 .filter(|active| !active.signaling_terminal)
         {
             let demand = self.selectors.receiver_demand(&active.state, &self.desired);
@@ -1116,7 +1088,7 @@ impl Agent {
         let active = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|session| !session.signaling_terminal)?;
         let live = active.state.eligible(&resource)?;
         let channel = *active.payload_resources.get(&resource)?;
@@ -1224,7 +1196,7 @@ impl Agent {
     }
 
     fn next_data_effect(&mut self) -> Option<Effect> {
-        let active = self.active.as_mut().and_then(Session::legacy_mut)?;
+        let active = self.active.as_mut().and_then(Session::webrtc_mut)?;
         for physical in active.payloads.values_mut() {
             let current = !active.scope.signaling_terminal
                 && active
@@ -1325,7 +1297,7 @@ impl Agent {
         } else {
             self.active
                 .as_ref()
-                .and_then(Session::legacy)
+                .and_then(Session::webrtc)
                 .filter(|_| self.source_preparation(&slot).readiness == SourceReadiness::Ready)
                 .and_then(|active| {
                     active
@@ -1346,7 +1318,7 @@ impl Agent {
         let session = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .filter(|session| self.closing.is_none() && !session.signaling_terminal);
         let mut changed = false;
         for status in &mut self.snapshot.topics.publishers {
@@ -1382,15 +1354,11 @@ impl Agent {
                     participant_id: registration.participant_id.clone(),
                     track_id: registration.topic.clone(),
                 };
-                let resource = if session.state.web_byte_receivers() {
-                    crate::native_state::Resource::ByteReception(selector)
-                } else {
-                    crate::native_state::Resource::LogicalData(selector)
-                };
+let resource = crate::native_state::Resource::ByteReception(selector);
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
                 (matches!(&physical.registration, crate::TopicChannel::Subscriber(current) if current == registration)
-                    && native::logical_payload_ready(session, &resource))
+&& native::payload_ready(session,physical))
                 .then_some(channel)
             });
             if status.channel != channel {
@@ -1422,7 +1390,7 @@ impl Agent {
         // Failed notification processing must not retain stale input grants.
         self.reconcile_input_controls();
         self.reconcile_observation_controls();
-        if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
+        if let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) {
             for physical in active
                 .payloads
                 .values_mut()
@@ -1915,7 +1883,7 @@ impl Agent {
                 if self
                     .active
                     .as_ref()
-                    .and_then(Session::legacy)
+                    .and_then(Session::webrtc)
                     .and_then(|active| active.media_allocation.as_ref())
                     .is_some_and(|pending| pending.operation == operation)
                 {
@@ -2029,7 +1997,7 @@ impl Agent {
         if let Some(pending) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| active.generation == generation)
             .and_then(|active| active.media_allocation.take())
         {
@@ -2042,7 +2010,7 @@ impl Agent {
         if let Some(pending) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| active.generation == generation)
             .and_then(|active| active.media_retirement.take())
         {
@@ -2105,15 +2073,13 @@ impl Agent {
                     .push_back(Effect::Lite(crate::LiteEffect::Fence { generation }));
             }
             active.signaling_terminal = true;
-            if let Some(legacy) = active.legacy_mut() {
-                for physical in legacy.payloads.values_mut() {
+            if let Some(webrtc) = active.webrtc_mut() {
+                for physical in webrtc.payloads.values_mut() {
                     physical.rtp_receiver = None;
                 }
             }
             self.hide_catalog();
         }
-        self.pending_signal = None;
-        self.cancel_signal_retry();
         self.cancel_reconciliation();
     }
 
@@ -2545,7 +2511,7 @@ impl Agent {
         let due = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .into_iter()
             .flat_map(|session| session.payloads.values())
             .filter(|physical| physical.state == native::PayloadState::Active)
@@ -2566,7 +2532,7 @@ impl Agent {
             .chain(
                 self.active
                     .as_ref()
-                    .and_then(Session::legacy)
+                    .and_then(Session::webrtc)
                     .filter(|session| !session.signaling_terminal)
                     .and_then(|session| session.state.control_deadline()),
             )
@@ -2597,7 +2563,7 @@ impl Agent {
                     self.data_expiry = None;
                     self.data_now = self.data_now.max(deadline);
                     let mut rtp_due = Vec::new();
-                    if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
+                    if let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) {
                         for (&channel, physical) in &mut active.payloads {
                             if physical.state == native::PayloadState::Active
                                 && physical
@@ -2616,7 +2582,7 @@ impl Agent {
                     if self
                         .active
                         .as_ref()
-                        .and_then(Session::legacy)
+                        .and_then(Session::webrtc)
                         .and_then(|session| session.state.control_deadline())
                         .is_some_and(|ready| ready <= self.data_now)
                     {
@@ -2643,9 +2609,6 @@ impl Agent {
                 } else if self.reconciliation_wake == Some(timer) {
                     self.reconciliation_wake = None;
                     self.reconcile_current();
-                } else if self.signal_retry == Some(timer) {
-                    self.signal_retry = None;
-                    self.request_reconciliation();
                 } else if let Some(send) = self
                     .pending_data_sends
                     .iter()
@@ -2678,7 +2641,7 @@ impl Agent {
             && let Some(active) = self
                 .active
                 .as_mut()
-                .and_then(Session::legacy_mut)
+                .and_then(Session::webrtc_mut)
                 .filter(|session| session.generation == *generation)
             && let Some(physical) = active.payloads.get_mut(channel)
         {
@@ -2707,7 +2670,7 @@ impl Agent {
                                 .any(|binding| binding.channel == channel)
                     }) {
                     Some(&mut attempt.data_preparations)
-                } else if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut)
+                } else if let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut)
                     && active.generation == generation
                     && !active.signaling_terminal
                     && (active.signaling_channel == channel
@@ -2743,7 +2706,7 @@ impl Agent {
                         && let Some(active) = self
                             .active
                             .as_mut()
-                            .and_then(Session::legacy_mut)
+                            .and_then(Session::webrtc_mut)
                             .filter(|active| {
                                 active.generation == generation && !active.signaling_terminal
                             })
@@ -2762,19 +2725,7 @@ impl Agent {
                         {
                             physical.clear_receiver();
                             physical.state = native::PayloadState::Closing;
-                            if let Some(offer) = physical.offer.filter(|_| {
-                                !matches!(
-                                    physical.resource,
-                                    crate::native_state::Resource::ByteReception(_)
-                                )
-                            }) {
-                                active.state.report_logical_receiver(&physical.resource, offer,
-                                    pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
-                                        pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::InternalFailure as i32, ..Default::default() }
-                                    ))?;
-                            } else if active.payload_resources.get(&physical.resource)
-                                == Some(&channel)
-                            {
+                            if active.payload_resources.get(&physical.resource) == Some(&channel) {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
                             self.intent_dirty = true;
@@ -2822,15 +2773,14 @@ impl Agent {
                 } else if self
                     .active
                     .as_ref()
-                    .and_then(Session::legacy)
+                    .and_then(Session::webrtc)
                     .is_some_and(|active| active.generation == generation)
                     && !self
                         .active
                         .as_ref()
-                        .and_then(Session::legacy)
+                        .and_then(Session::webrtc)
                         .is_some_and(|active| {
                             active.signaling_channel == channel
-                                || active.web_resource_channel == Some(channel)
                                 || active.payloads.contains_key(&channel)
                         })
                 {
@@ -2845,11 +2795,10 @@ impl Agent {
                 let signaling_closed =
                     self.active
                         .as_ref()
-                        .and_then(Session::legacy)
+                        .and_then(Session::webrtc)
                         .is_some_and(|active| {
                             active.generation == generation
-                                && (active.signaling_channel == channel
-                                    || active.web_resource_channel == Some(channel))
+                                && active.signaling_channel == channel
                                 && !active.signaling_terminal
                         });
                 if let Some(attempt) = self
@@ -2862,7 +2811,7 @@ impl Agent {
                 if let Some(active) = self
                     .active
                     .as_mut()
-                    .and_then(Session::legacy_mut)
+                    .and_then(Session::webrtc_mut)
                     .filter(|active| active.generation == generation)
                 {
                     active.data_preparations.remove(&channel);
@@ -2888,19 +2837,7 @@ impl Agent {
                         };
                         if physical.state != closed {
                             physical.state = closed;
-                            if let Some(offer) = physical.offer.filter(|_| {
-                                !matches!(
-                                    physical.resource,
-                                    crate::native_state::Resource::ByteReception(_)
-                                )
-                            }) {
-                                active.state.report_logical_receiver(&physical.resource, offer,
-                                    pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
-                                        pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::ResourceGone as i32, ..Default::default() }
-                                    ))?;
-                            } else if active.payload_resources.get(&physical.resource)
-                                == Some(&channel)
-                            {
+                            if active.payload_resources.get(&physical.resource) == Some(&channel) {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
                             self.intent_dirty = true;
@@ -2950,7 +2887,7 @@ impl Agent {
                     return Ok(());
                 }
                 // Only an activated session can have issued a resource request.
-                let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
+                let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) else {
                     return Ok(());
                 };
                 if !crate::session_effect::session_matches(
@@ -2960,61 +2897,16 @@ impl Agent {
                 ) {
                     return Ok(());
                 }
-                if active.web_resource_channel == Some(channel) {
+                if active.signaling_channel == channel {
                     let changes = active.state.receive_web(&payload, self.data_now)?;
                     self.apply_native_changes(changes)?;
                     self.schedule_data_expiry();
-                    return Ok(());
-                }
-                if active.signaling_channel != channel {
+                } else {
                     self.progress_rtp_receiver(channel, Some(&payload));
-                    return Ok(());
-                }
-                if cfg!(target_arch = "wasm32") || active.web_resource_channel.is_some() {
-                    return Ok(());
-                }
-                if let Err(error) = self.apply_native(&payload) {
-                    self.fail_terminal(Failure::protocol(error.to_string()));
-                    return Err(error);
                 }
             }
-            DataChannelEvent::Sent {
-                operation,
-                generation,
-                channel,
-            } => {
-                if self.pending_signal.as_ref().is_some_and(|pending| {
-                    pending.matches(generation, operation) && pending.channel == channel
-                }) {
-                    agent_log!(
-                        self,
-                        Debug,
-                        "native control sent generation={} operation={} channel={}",
-                        generation.get(),
-                        operation.get(),
-                        channel.get(),
-                    );
-                    self.pending_signal = None;
-                    self.set_connection_recovery(None);
-                    self.request_reconciliation();
-                }
-            }
-            DataChannelEvent::SendFailed {
-                operation,
-                generation,
-                channel,
-                ..
-            } => {
-                if let Some(pending) = self.pending_signal.as_mut().filter(|pending| {
-                    pending.matches(generation, operation) && pending.channel == channel
-                }) {
-                    pending.retrying = true;
-                    let failure = Failure::transient("could not send connection signaling");
-                    self.notify_failure(failure.clone());
-                    self.set_connection_recovery(Some(failure));
-                    self.schedule_signal_retry();
-                }
-            }
+            // Packet retries are driven by unanswered requests, not host send completion.
+            DataChannelEvent::Sent { .. } | DataChannelEvent::SendFailed { .. } => {}
         }
         Ok(())
     }
@@ -3059,6 +2951,9 @@ impl Agent {
             .into_iter()
             .map(|binding| (binding.slot.clone(), Some(binding)))
             .collect();
+        let Some(capabilities) = candidate.web else {
+            return Err(AgentError::InvalidOffer("missing WebRTC capabilities"));
+        };
         let mut state =
             NativeState::new(
                 native::STATE_MEMORY_BYTES,
@@ -3068,29 +2963,23 @@ impl Agent {
                         room_id: room_id.clone(),
                     }
                 }),
+                attempt.generation.get(),
+                capabilities.web_resources.clone(),
+                self.data_now,
             )?;
-        let Some(capabilities) = candidate.web else {
-            return Err(AgentError::InvalidOffer("missing WebRTC capabilities"));
-        };
-        state.enable_web(
-            attempt.generation.get(),
-            capabilities.web_resources.clone(),
-            self.data_now,
-        )?;
         state.refresh_web_session(self.data_now);
         let reliable_data_enabled = capabilities
             .data_delivery
             .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
         let control_channel = resources.signaling_channel;
-        let mut session = LegacySession::new(candidate.scope, state, control_channel, capabilities);
-        session.web_resource_channel = Some(control_channel);
+        let mut session = WebRtcSession::new(candidate.scope, state, control_channel, capabilities);
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
         session.bootstrap_anchor = attempt.bootstrap_anchor;
         session.reliable_data_enabled = reliable_data_enabled;
         session.data_preparations = attempt.data_preparations;
         session.media_preparation = attempt.media_preparation;
-        self.activate_session(Session::Legacy(Box::new(session)), attempt.join_revision);
+        self.activate_session(Session::WebRtc(Box::new(session)), attempt.join_revision);
         self.disclose_web_catalog(candidate.catalog_disclosure);
         self.refresh_resources()?;
         self.request_reconciliation();
@@ -3121,8 +3010,6 @@ impl Agent {
             generation.get(),
             previous_generation.map(Generation::get),
         );
-        self.pending_signal = None;
-        self.cancel_signal_retry();
         self.clear_observed_state();
         self.intent_dirty = true;
         if let Some(active) = &self.active {
@@ -3199,7 +3086,6 @@ impl Agent {
                 candidate.scope.credential.token,
             );
         }
-        self.pending_signal = None;
         self.intent_dirty = true;
         if failure.class == FailureClass::Authorization && self.retry_denied_admission() {
             return;
@@ -3245,8 +3131,6 @@ impl Agent {
             self.effects
                 .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
         }
-        self.pending_signal = None;
-        self.cancel_signal_retry();
         if let Some(active) = self.active.as_ref() {
             self.fence_signaling(active.generation);
         }
@@ -3383,10 +3267,9 @@ impl Agent {
         let view = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .filter(|active| !active.signaling_terminal)
-            .and_then(|active| active.state.catalog_control())
-            .and_then(|control| control.catalog(&room));
+            .and_then(|active| active.state.catalog_control().catalog(&room));
         if let Some(view) =
             view.filter(|view| view.completed.is_some() || view.collecting.is_some())
         {
@@ -3441,7 +3324,7 @@ impl Agent {
         let native = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .filter(|active| !active.signaling_terminal)
             .map(|active| &active.state);
         self.selectors.state(owner, native)
@@ -3472,7 +3355,7 @@ impl Agent {
         let capacity_limited = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .is_some_and(|active| active.media_capacity.limits(&active.state, &matches));
         let error = error.or_else(|| {
             matches
@@ -3525,12 +3408,12 @@ impl Agent {
         let active = self
             .active
             .as_ref()
-            .and_then(Session::legacy)
+            .and_then(Session::webrtc)
             .filter(|active| !active.signaling_terminal)?;
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
         }
-        if active.web_resource_channel.is_some() && source.kind == SelectorTrackKind::Audio {
+        if source.kind == SelectorTrackKind::Audio {
             let address = source.address();
             let selector = crate::TrackSelector {
                 room: address.room,
@@ -3590,17 +3473,14 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| !active.signaling_terminal)
         else {
             return;
         };
-        let catalog = active
-            .state
-            .catalog_control_mut()
-            .map_or(Ok(()), |control| {
-                self.catalogs.reconcile_shared(control, self.data_now)
-            });
+        let catalog = self
+            .catalogs
+            .reconcile_shared(active.state.catalog_control_mut(), self.data_now);
         if let Err(error) = catalog.and_then(|()| self.selectors.reconcile(&mut active.state)) {
             self.fail_terminal(Failure::protocol(error.to_string()));
             return;
@@ -3624,99 +3504,20 @@ impl Agent {
                 self.notifications.push_back(Notification::SnapshotChanged);
             }
         }
-        if let Some(channel) = active.web_resource_channel {
-            match active.state.poll_web(self.data_now) {
-                Ok(Some(payload)) => self.effects.push_back(signal_effect(
-                    self.ids.operation(),
-                    active.generation,
-                    channel,
-                    payload,
-                )),
-                Ok(None) => {}
-                Err(error) => {
-                    self.fail_terminal(Failure::protocol(error.to_string()));
-                    return;
-                }
-            }
-            self.schedule_data_expiry();
-            return;
-        }
-        if cfg!(target_arch = "wasm32") {
-            return;
-        }
-        if self.signal_retry.is_some() {
-            self.schedule_data_expiry();
-            return;
-        }
-        if let Some(pending) = self.pending_signal.as_mut() {
-            if !pending.retrying {
-                self.schedule_data_expiry();
-                return;
-            }
-            pending.operation = self.ids.operation();
-            pending.retrying = false;
-            self.effects.push_back(signal_effect(
-                pending.operation,
-                pending.generation,
-                pending.channel,
-                pending.payload.clone(),
-            ));
-            self.schedule_data_expiry();
-            return;
-        }
-        let payload = match active.state.next_frame() {
-            Ok(Some(payload)) => payload,
-            Ok(None) => {
-                self.schedule_data_expiry();
-                return;
-            }
+        match active.state.poll_web(self.data_now) {
+            Ok(Some(payload)) => self.effects.push_back(signal_effect(
+                self.ids.operation(),
+                active.generation,
+                active.signaling_channel,
+                payload,
+            )),
+            Ok(None) => {}
             Err(error) => {
                 self.fail_terminal(Failure::protocol(error.to_string()));
                 return;
             }
-        };
-        let (generation, channel) = (active.generation, active.signaling_channel);
-        let operation = self.ids.operation();
-        self.effects.push_back(signal_effect(
-            operation,
-            generation,
-            channel,
-            payload.clone(),
-        ));
-        self.pending_signal = Some(PendingSignal {
-            operation,
-            generation,
-            channel,
-            payload,
-            retrying: false,
-        });
+        }
         self.schedule_data_expiry();
-    }
-
-    fn schedule_signal_retry(&mut self) {
-        if self.signal_retry.is_some() || self.active.is_none() {
-            return;
-        }
-        let timer = self.ids.timer();
-        agent_log!(
-            self,
-            Info,
-            "scheduled signaling retry timer={} delay_ms={}",
-            timer.get(),
-            SIGNAL_RETRY_DELAY.as_millis(),
-        );
-        self.signal_retry = Some(timer);
-        self.effects.push_back(Effect::Timer(TimerEffect::Schedule {
-            timer,
-            after: SIGNAL_RETRY_DELAY,
-        }));
-    }
-
-    fn cancel_signal_retry(&mut self) {
-        if let Some(timer) = self.signal_retry.take() {
-            self.effects
-                .push_back(Effect::Timer(TimerEffect::Cancel { timer }));
-        }
     }
 
     fn hide_catalog(&mut self) {
@@ -3744,9 +3545,7 @@ impl Agent {
             self.effects
                 .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
         }
-        self.cancel_signal_retry();
         self.cancel_reconciliation();
-        self.pending_signal = None;
         let mut closing = Closing::default();
         if let Some(mut attempt) = self.attempt.take() {
             self.close_transport(attempt.generation);
@@ -3772,7 +3571,7 @@ impl Agent {
             }
             let scope = match active {
                 Session::Lite(lite) => lite.scope,
-                Session::Legacy(legacy) => legacy.scope,
+                Session::WebRtc(webrtc) => webrtc.scope,
             };
             self.track_delete(scope.resource_uri, scope.credential.token, &mut closing);
         }
@@ -3788,8 +3587,8 @@ impl Agent {
     }
 
     fn settle_session_senders(&mut self, session: &mut Session) {
-        if let Some(legacy) = session.legacy_mut() {
-            for physical in legacy.payloads.values_mut() {
+        if let Some(webrtc) = session.webrtc_mut() {
+            for physical in webrtc.payloads.values_mut() {
                 physical.settle_data_sender(self.data_now, true);
             }
         }
@@ -3852,7 +3651,6 @@ impl Agent {
         self.active = None;
         self.attempt = None;
         self.retry = None;
-        self.pending_signal = None;
         self.snapshot.generation = None;
         self.snapshot.connection_id = None;
         self.snapshot.participant_id = None;
@@ -4333,10 +4131,10 @@ mod preparation_tests {
             ChannelId::new(u64::MAX).unwrap(),
             facts(),
         );
-        assert!(agent.active.legacy_fixture().data_preparations.is_empty());
+        assert!(agent.active.webrtc_fixture().data_preparations.is_empty());
         prepare(&mut agent, generation, channel, facts());
         assert_eq!(
-            agent.active.legacy_fixture().data_preparations[&channel],
+            agent.active.webrtc_fixture().data_preparations[&channel],
             Ok(facts())
         );
         let mut known = facts();
@@ -4344,7 +4142,7 @@ mod preparation_tests {
         prepare(&mut agent, generation, channel, known.clone());
         prepare(&mut agent, generation, channel, facts());
         assert_eq!(
-            agent.active.legacy_fixture().data_preparations[&channel],
+            agent.active.webrtc_fixture().data_preparations[&channel],
             Ok(known)
         );
         assert!(agent.attempt.is_none());
@@ -4365,7 +4163,7 @@ mod preparation_tests {
         changed.stream_id += 1;
         prepare(&mut agent, generation, channel, changed);
         prepare(&mut agent, generation, channel, facts());
-        assert!(agent.active.legacy_fixture().data_preparations[&channel].is_err());
+        assert!(agent.active.webrtc_fixture().data_preparations[&channel].is_err());
         assert!(agent.attempt.is_none());
         agent
             .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
@@ -4375,15 +4173,15 @@ mod preparation_tests {
             }))
             .unwrap();
         prepare(&mut agent, generation, channel, facts());
-        assert!(agent.active.legacy_fixture().data_preparations.is_empty());
-        assert!(agent.active.legacy_fixture().signaling_terminal);
+        assert!(agent.active.webrtc_fixture().data_preparations.is_empty());
+        assert!(agent.active.webrtc_fixture().signaling_terminal);
     }
 
     #[test]
     fn bootstrap_rtp_callbacks_cannot_retarget_an_active_or_future_generation() {
         let (mut agent, control) = crate::tests::control::connected();
         let generation = control.generation;
-        let applied = agent.active.legacy_fixture().media_preparation.clone();
+        let applied = agent.active.webrtc_fixture().media_preparation.clone();
         assert!(matches!(applied, Some(Ok(_))));
         agent
             .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
@@ -4391,7 +4189,7 @@ mod preparation_tests {
                 preparation: Err(crate::client_sdp::Error::Observation),
             }))
             .unwrap();
-        assert_eq!(agent.active.legacy_fixture().media_preparation, applied);
+        assert_eq!(agent.active.webrtc_fixture().media_preparation, applied);
         agent.command(AgentCommand::Reconnect).unwrap();
         let candidate = agent.attempt.as_ref().unwrap().generation;
         for generation in [generation, candidate] {
@@ -4403,7 +4201,7 @@ mod preparation_tests {
                 .unwrap();
         }
         assert!(agent.attempt.as_ref().unwrap().media_preparation.is_none());
-        assert_eq!(agent.active.legacy_fixture().media_preparation, applied);
+        assert_eq!(agent.active.webrtc_fixture().media_preparation, applied);
     }
 
     #[test]

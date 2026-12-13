@@ -663,7 +663,16 @@ mod tests {
         };
         selectors.insert(owner, selector.clone()).unwrap();
         let resource = Resource::SubscriptionSelector(owner.id());
-        let new_connection = || NativeState::new(64 * 1024, None).unwrap();
+        let new_connection = || {
+            NativeState::new(
+                64 * 1024,
+                None,
+                1,
+                crate::tests::control::bootstrap(),
+                core::time::Duration::ZERO,
+            )
+            .unwrap()
+        };
         let mut first = new_connection();
         selectors.reconcile(&mut first).unwrap();
         assert_eq!(first.target_spec(&resource), Some(&selector.spec()));

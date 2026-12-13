@@ -6,7 +6,7 @@ use alloc::{
 };
 use pulsebeam_proto::{
     prelude::Message,
-    state::{self as wire, codec, validation},
+    state::{self as wire, validation},
 };
 
 use crate::{MediaSlot, SignalingError, TrackSelector, session_effect};
@@ -27,6 +27,9 @@ pub(crate) enum Resource {
 }
 
 impl Resource {
+    fn is_lookup(&self) -> bool {
+        matches!(self, Self::LogicalReception(_) | Self::LogicalData(_))
+    }
     pub(crate) fn diagnostic_kind(&self) -> &'static str {
         match self {
             Self::Publication { .. } => "publication",
@@ -160,8 +163,6 @@ struct Owned {
     confirmed: Option<wire::ConfirmedState>,
     selector_revision: u64,
     selector_assembly: Option<wire::ConfirmedState>,
-    execution: Option<Box<wire::ExecutionReport>>,
-    reported_offer: Option<(u64, bool)>,
     retiring: bool,
 }
 
@@ -198,9 +199,6 @@ impl Owned {
                     .as_ref()
                     .map_or(0, Self::assembly_bytes),
             )
-            .saturating_add(self.execution.as_ref().map_or(0, |report| {
-                size_of::<wire::ExecutionReport>().saturating_add(report.encoded_len())
-            }))
     }
 }
 
@@ -214,72 +212,25 @@ pub(crate) enum Change {
         new_evaluation: bool,
         evaluates_current: bool,
     },
-    Participant(ParticipantKey),
-    Track(String),
     Session,
-    InitialComplete,
     CatalogPage {
         room: String,
         problem: Option<crate::resource_control::CatalogProblem>,
     },
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ParticipantKey {
-    pub(crate) room_id: String,
-    pub(crate) participant_id: String,
-}
-
-impl core::fmt::Debug for ParticipantKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ParticipantKey").finish_non_exhaustive()
-    }
-}
-
-impl From<&wire::Participant> for ParticipantKey {
-    fn from(participant: &wire::Participant) -> Self {
-        Self {
-            room_id: participant.room_id.clone(),
-            participant_id: participant.participant_id.clone(),
-        }
-    }
-}
-
-impl From<&wire::Track> for ParticipantKey {
-    fn from(track: &wire::Track) -> Self {
-        Self {
-            room_id: track.room_id.clone(),
-            participant_id: track.participant_id.clone(),
-        }
-    }
-}
-
-impl ParticipantKey {
-    fn retained_bytes(&self) -> usize {
-        self.room_id.len().saturating_add(self.participant_id.len())
-    }
-}
-
 pub(crate) struct NativeState {
-    web: Option<web::WebResources>,
+    web: web::WebResources,
     revision: u64,
     subscription_grant: u64,
     targets: BTreeMap<Resource, Target>,
     owned: BTreeMap<u64, Owned>,
     dirty: BTreeSet<Resource>,
     retiring: BTreeSet<u64>,
-    executions: BTreeSet<u64>,
-    prefer_execution: bool,
     retiring_resources: BTreeMap<Resource, u64>,
-    cursor: Option<Resource>,
-    prefer_retirement: bool,
-    participants: BTreeMap<ParticipantKey, wire::Participant>,
-    tracks: BTreeMap<String, wire::Track>,
     source_references: BTreeMap<String, BTreeSet<u64>>,
-    participant_references: BTreeMap<ParticipantKey, BTreeSet<u64>>,
     self_participant: Option<wire::Participant>,
     session: Option<wire::SessionState>,
-    initial_complete: bool,
     terminal: bool,
     retained_bytes: usize,
     memory_limit: usize,
@@ -289,6 +240,9 @@ impl NativeState {
     pub(crate) fn new(
         memory_limit: usize,
         self_participant: impl Into<Option<wire::Participant>>,
+        generation: u64,
+        bootstrap: pulsebeam_proto::native_lite::WebResourceBootstrap,
+        now: core::time::Duration,
     ) -> Result<Self, SignalingError> {
         let self_participant = self_participant.into();
         if let Some(participant) = &self_participant {
@@ -296,25 +250,17 @@ impl NativeState {
                 .map_err(|_| SignalingError::Invalid("bootstrap participant"))?;
         }
         Ok(Self {
-            web: None,
+            web: web::WebResources::new(generation, bootstrap, now)?,
             revision: 0,
             subscription_grant: 0,
             targets: BTreeMap::new(),
             owned: BTreeMap::new(),
             dirty: BTreeSet::new(),
             retiring: BTreeSet::new(),
-            executions: BTreeSet::new(),
-            prefer_execution: true,
             retiring_resources: BTreeMap::new(),
-            cursor: None,
-            prefer_retirement: true,
-            participants: BTreeMap::new(),
-            tracks: BTreeMap::new(),
             source_references: BTreeMap::new(),
-            participant_references: BTreeMap::new(),
             self_participant,
             session: None,
-            initial_complete: false,
             terminal: false,
             retained_bytes: 0,
             memory_limit,
@@ -335,12 +281,8 @@ impl NativeState {
             if !resource.matches_spec(spec) {
                 return Err(SignalingError::Invalid("resource correlation"));
             }
-            if !self.check_web_spec(&resource, spec)? {
-                // Reserve representability with the largest revision/ref encodings.
-                codec::encode_client(&wire::ClientStateBatch {
-                    records: alloc::vec![desired_record(u64::MAX, u64::MAX, Some(spec.clone()))],
-                })
-                .map_err(|_| SignalingError::Encode)?;
+            if !resource.is_lookup() {
+                self.web.validate(spec)?;
             }
         }
         let old = self.targets.get(&resource);
@@ -417,9 +359,6 @@ impl NativeState {
         } else {
             self.targets.remove(&resource);
             self.dirty.remove(&resource);
-            if self.cursor.as_ref() == Some(&resource) {
-                self.cursor = None;
-            }
         }
         Ok(())
     }
@@ -459,263 +398,6 @@ impl NativeState {
         }
     }
 
-    pub(crate) fn report_execution(
-        &mut self,
-        reference: u64,
-        failure: wire::Failure,
-    ) -> Result<(), SignalingError> {
-        let Some(owned) = self
-            .owned
-            .get(&reference)
-            .filter(|owned| !owned.retiring && !self.terminal)
-        else {
-            return Ok(());
-        };
-        let Some(wire::confirmed_state::Value::Owned(live)) = owned
-            .confirmed
-            .as_ref()
-            .and_then(|state| state.value.as_ref())
-        else {
-            return Err(SignalingError::Invalid("failure without admitted receiver"));
-        };
-        if !matches!(owned.resource, Resource::Reception(_))
-            || !matches!(live.spec.as_ref().and_then(|spec| spec.declaration.as_ref()),
-                Some(wire::resource_spec::Declaration::Subscription(subscription))
-                    if matches!(subscription.binding.as_ref().and_then(|binding| binding.transport.as_ref()), Some(wire::track_binding::Transport::Rtp(_))))
-        {
-            return Err(SignalingError::Invalid("failure without admitted receiver"));
-        }
-        self.queue_execution(reference, wire::execution_report::Outcome::Failure(failure))
-    }
-
-    pub(crate) fn report_logical_receiver(
-        &mut self,
-        resource: &Resource,
-        offer: Offer,
-        outcome: wire::logical_receiver_report::Outcome,
-    ) -> Result<(), SignalingError> {
-        let Some((current, _)) = self.logical_offer(resource) else {
-            return Ok(());
-        };
-        if current != offer {
-            return Ok(());
-        }
-        let failed = matches!(outcome, wire::logical_receiver_report::Outcome::Failure(_));
-        if self
-            .owned
-            .get(&offer.reference)
-            .and_then(|owned| owned.reported_offer)
-            .is_some_and(|(revision, reported_failure)| {
-                revision == offer.source_revision && (!failed || reported_failure)
-            })
-        {
-            return Ok(());
-        }
-        self.queue_execution(
-            offer.reference,
-            wire::execution_report::Outcome::LogicalReceiver(wire::LogicalReceiverReport {
-                source_revision: offer.source_revision,
-                outcome: Some(outcome),
-            }),
-        )?;
-        if let Some(owned) = self.owned.get_mut(&offer.reference) {
-            owned.reported_offer = Some((offer.source_revision, failed));
-        }
-        Ok(())
-    }
-
-    fn queue_execution(
-        &mut self,
-        reference: u64,
-        outcome: wire::execution_report::Outcome,
-    ) -> Result<(), SignalingError> {
-        let owned = self
-            .owned
-            .get(&reference)
-            .ok_or(SignalingError::Invalid("owned report"))?;
-        let report = Box::new(wire::ExecutionReport {
-            revision: u64::MAX,
-            outcome: Some(outcome),
-        });
-        validation::validate_execution_report(&report)
-            .map_err(|_| SignalingError::Invalid("execution report"))?;
-        codec::encode_client(&wire::ClientStateBatch {
-            records: alloc::vec![wire::ClientStateRecord {
-                owned: reference,
-                desired: None,
-                execution: Some(report.as_ref().clone()),
-            }],
-        })
-        .map_err(|_| SignalingError::Encode)?;
-        let old = owned.execution.as_ref().map_or(0, |report| {
-            size_of::<wire::ExecutionReport>().saturating_add(report.encoded_len())
-        });
-        let next = size_of::<wire::ExecutionReport>().saturating_add(report.encoded_len());
-        self.account(old, next)?;
-        if let Some(owned) = self.owned.get_mut(&reference) {
-            owned.execution = Some(report);
-        }
-        self.executions.insert(reference);
-        Ok(())
-    }
-
-    pub(crate) fn next_frame(&mut self) -> Result<Option<Vec<u8>>, SignalingError> {
-        if self.terminal {
-            return Ok(None);
-        }
-        let mut batch = wire::ClientStateBatch::default();
-        while batch.records.len() < codec::MAX_RECORDS {
-            let resource = self
-                .cursor
-                .as_ref()
-                .and_then(|cursor| {
-                    self.dirty
-                        .range((
-                            core::ops::Bound::Excluded(cursor),
-                            core::ops::Bound::Unbounded,
-                        ))
-                        .find(|resource| {
-                            !self.uses_web_resource(resource) && !self.uses_web_lookup(resource)
-                        })
-                })
-                .or_else(|| {
-                    self.dirty.iter().find(|resource| {
-                        !self.uses_web_resource(resource) && !self.uses_web_lookup(resource)
-                    })
-                })
-                .cloned();
-            let retirement = if self.prefer_retirement || resource.is_none() {
-                self.retiring.iter().copied().find(|reference| {
-                    !wire::datagram::is_web_resource_key(*reference)
-                        && self
-                            .owned
-                            .get(reference)
-                            .is_none_or(|owned| !self.uses_web_lookup(&owned.resource))
-                })
-            } else {
-                None
-            };
-            let execution = retirement
-                .filter(|reference| self.executions.contains(reference))
-                .or_else(|| {
-                    self.executions.iter().copied().find(|reference| {
-                        self.owned
-                            .get(reference)
-                            .is_none_or(|owned| !self.uses_web_lookup(&owned.resource))
-                    })
-                });
-            if let Some(reference) = execution
-                && (self.prefer_execution
-                    || (resource.is_none() && retirement.is_none())
-                    || retirement == Some(reference))
-            {
-                let Some((owned, report)) = self
-                    .owned
-                    .get(&reference)
-                    .and_then(|owned| Some((owned, owned.execution.as_ref()?)))
-                else {
-                    self.executions.remove(&reference);
-                    continue;
-                };
-                let bytes = size_of::<wire::ExecutionReport>().saturating_add(report.encoded_len());
-                if let Some(wire::execution_report::Outcome::LogicalReceiver(report)) =
-                    &report.outcome
-                    && self
-                        .logical_offer(&owned.resource)
-                        .is_none_or(|(offer, _)| {
-                            offer.reference != reference
-                                || offer.source_revision != report.source_revision
-                        })
-                {
-                    self.account(bytes, 0)?;
-                    if let Some(owned) = self.owned.get_mut(&reference) {
-                        owned.execution = None;
-                        owned.reported_offer = None;
-                    }
-                    self.executions.remove(&reference);
-                    continue;
-                }
-                let revision = self.next_revision()?;
-                let mut report = report.as_ref().clone();
-                report.revision = revision;
-                batch.records.push(wire::ClientStateRecord {
-                    owned: reference,
-                    desired: None,
-                    execution: Some(report),
-                });
-                if batch.encoded_len() > codec::MAX_FRAME_SIZE {
-                    batch.records.pop();
-                    if batch.records.is_empty() {
-                        return Err(SignalingError::Encode);
-                    }
-                    break;
-                }
-                self.account(bytes, 0)?;
-                if let Some(owned) = self.owned.get_mut(&reference) {
-                    owned.execution = None;
-                }
-                self.executions.remove(&reference);
-                self.revision = revision;
-                self.prefer_execution = false;
-                continue;
-            }
-            let (reference, resource, spec) = if let Some(reference) = retirement {
-                let Some(owned) = self.owned.get(&reference) else {
-                    self.retiring.remove(&reference);
-                    continue;
-                };
-                (reference, owned.resource.clone(), None)
-            } else if let Some(resource) = resource {
-                let Some(target) = self.targets.get(&resource) else {
-                    self.dirty.remove(&resource);
-                    continue;
-                };
-                if target.blocked.is_some()
-                    || target
-                        .reference
-                        .and_then(|reference| self.owned.get(&reference))
-                        .is_some_and(Owned::awaiting_evaluation)
-                {
-                    self.dirty.remove(&resource);
-                    continue;
-                }
-                (
-                    target.reference.unwrap_or(self.next_revision()?),
-                    resource,
-                    Some(target.spec.clone()),
-                )
-            } else {
-                break;
-            };
-            let revision = self.next_revision()?;
-            batch
-                .records
-                .push(desired_record(reference, revision, spec.clone()));
-            if batch.encoded_len() > codec::MAX_FRAME_SIZE {
-                batch.records.pop();
-                if batch.records.is_empty() {
-                    return Err(SignalingError::Encode);
-                }
-                break;
-            }
-            if let Err(error) =
-                self.mark_desired_sent(reference, revision, &resource, spec, retirement.is_some())
-            {
-                batch.records.pop();
-                if batch.records.is_empty() {
-                    return Err(error);
-                }
-                break;
-            }
-        }
-        if batch.records.is_empty() {
-            return Ok(None);
-        }
-        codec::encode_client(&batch)
-            .map(Some)
-            .map_err(|_| SignalingError::Encode)
-    }
-
     fn mark_desired_sent(
         &mut self,
         reference: u64,
@@ -736,145 +418,21 @@ impl NativeState {
             confirmed: previous.and_then(|owned| owned.confirmed.clone()),
             selector_revision: previous.map_or(0, |owned| owned.selector_revision),
             selector_assembly: None,
-            execution: previous.and_then(|owned| owned.execution.clone()),
-            reported_offer: previous.and_then(|owned| owned.reported_offer),
             retiring,
         };
         let old_bytes = previous.map_or(0, Owned::retained_bytes);
         self.account(old_bytes, next.retained_bytes())?;
         self.owned.insert(reference, next);
         self.revision = revision;
-        self.prefer_retirement = !retiring;
-        self.prefer_execution = true;
         if retiring {
             self.retiring.remove(&reference);
         } else {
-            self.cursor = Some(resource.clone());
             if let Some(target) = self.targets.get_mut(resource) {
                 target.reference = Some(reference);
             }
             self.dirty.remove(resource);
         }
         Ok(())
-    }
-
-    pub(crate) fn apply_batch(
-        &mut self,
-        batch: wire::ServerStateBatch,
-    ) -> Result<Vec<Change>, SignalingError> {
-        if self.terminal {
-            return Ok(Vec::new());
-        }
-        let mut changes = Vec::new();
-        for record in batch.records {
-            if self.terminal {
-                return Ok(changes);
-            }
-            let key = record
-                .key
-                .and_then(|key| key.key)
-                .ok_or(SignalingError::MissingPayload)?;
-            let state = record.confirmed.ok_or(SignalingError::MissingPayload)?;
-            match key {
-                wire::resource_key::Key::Owned(reference) => {
-                    if self.owned.get(&reference).is_some_and(|owned| {
-                        self.uses_web_lookup(&owned.resource)
-                            || self.uses_web_resource(&owned.resource)
-                    }) {
-                        continue;
-                    }
-                    if let Some(state) = self.stage_selector_slice(reference, state)?
-                        && let Some(change) = self.apply_owned(reference, state)?
-                    {
-                        changes.push(change);
-                    }
-                }
-                wire::resource_key::Key::Session(_) => {
-                    let Some(wire::confirmed_state::Value::Session(session)) = state.value else {
-                        return Err(SignalingError::Invalid("Session value"));
-                    };
-                    if self.web.is_none() && self.observe_session(session)? {
-                        changes.push(Change::Session);
-                    }
-                }
-                wire::resource_key::Key::Participant(endpoint) => {
-                    let id = ParticipantKey::from(&endpoint);
-                    let old = self.participants.get(&id);
-                    let next = match state.value {
-                        Some(wire::confirmed_state::Value::Participant(participant)) => {
-                            if old.is_some_and(|old| old != &participant)
-                                || self
-                                    .participant_references
-                                    .get(&id)
-                                    .and_then(|references| references.first())
-                                    .and_then(|reference| self.description(*reference))
-                                    .map(|(participant, _)| participant)
-                                    .is_some_and(|previous| previous != &participant)
-                            {
-                                return Err(SignalingError::Invalid("participant identity"));
-                            }
-                            Some(participant)
-                        }
-                        Some(wire::confirmed_state::Value::Absent(_)) => None,
-                        _ => return Err(SignalingError::Invalid("participant value")),
-                    };
-                    if old == next.as_ref() {
-                        continue;
-                    }
-                    let bytes = |participant: &wire::Participant| {
-                        id.retained_bytes()
-                            .saturating_add(participant.encoded_len())
-                    };
-                    self.account(old.map_or(0, bytes), next.as_ref().map_or(0, bytes))?;
-                    if let Some(next) = next {
-                        self.participants.insert(id.clone(), next);
-                    } else {
-                        self.participants.remove(&id);
-                    }
-                    changes.push(Change::Participant(id));
-                }
-                wire::resource_key::Key::Publication(id) => {
-                    let old = self.tracks.get(&id);
-                    let next = match state.value {
-                        Some(wire::confirmed_state::Value::Track(track)) => {
-                            if old.is_some_and(|old| !tracks_equal(old, &track))
-                                || self
-                                    .source_references
-                                    .get(&id)
-                                    .and_then(|references| references.first())
-                                    .and_then(|reference| self.source_track(*reference))
-                                    .is_some_and(|previous| !tracks_equal(previous, &track))
-                            {
-                                return Err(SignalingError::Invalid("track identity"));
-                            }
-                            Some(track)
-                        }
-                        Some(wire::confirmed_state::Value::Absent(_)) => None,
-                        _ => return Err(SignalingError::Invalid("track value")),
-                    };
-                    if old == next.as_ref() {
-                        continue;
-                    }
-                    let old_bytes = old.map_or(0, |value| entry_bytes(&id, value));
-                    let new_bytes = next.as_ref().map_or(0, |value| entry_bytes(&id, value));
-                    self.account(old_bytes, new_bytes)?;
-                    if let Some(next) = next {
-                        self.tracks.insert(id.clone(), next);
-                    } else {
-                        self.tracks.remove(&id);
-                    }
-                    changes.push(Change::Track(id));
-                }
-            }
-        }
-        if batch.initial_complete && !self.terminal {
-            if self.initial_complete {
-                return Err(SignalingError::Invalid("repeated initial completion"));
-            }
-            self.initial_complete = true;
-            changes.push(Change::InitialComplete);
-        }
-        Ok(changes)
     }
 
     fn take_selector_assembly(
@@ -1027,34 +585,8 @@ impl NativeState {
         {
             return Err(SignalingError::Invalid("accepted declaration"));
         }
-        if let Some((participant, track)) = source_description(&state) {
-            self.validate_description(participant, track)?;
-        }
-        if let Some(wire::confirmed_state::Value::LogicalSubscription(next)) = &state.value {
-            if let Some(track) = &next.source {
-                self.validate_source_identity(track)?;
-            }
-            if let Some(wire::confirmed_state::Value::LogicalSubscription(previous)) = owned
-                .confirmed
-                .as_ref()
-                .and_then(|state| state.value.as_ref())
-            {
-                let aliased = previous.source.as_ref().map(|track| &track.publication_id)
-                    != next.source.as_ref().map(|track| &track.publication_id)
-                    || previous.data_v1 != next.data_v1;
-                let revived = matches!(
-                    previous.execution,
-                    Some(wire::logical_subscription_state::Execution::Failure(_))
-                ) && !matches!(
-                    next.execution,
-                    Some(wire::logical_subscription_state::Execution::Failure(_))
-                );
-                if next.source_revision < previous.source_revision
-                    || (next.source_revision == previous.source_revision && (aliased || revived))
-                {
-                    return Err(SignalingError::Invalid("source offer revision"));
-                }
-            }
+        if let Some(track) = source_track(&state) {
+            self.validate_source_identity(track)?;
         }
         if let Some(wire::confirmed_state::Value::Owned(live)) = &state.value {
             if matches!(
@@ -1157,49 +689,18 @@ impl NativeState {
                 .saturating_sub(owned.confirmed.as_ref().map_or(0, Message::encoded_len))
                 .saturating_add(state.encoded_len())
         };
-        let identity = |(participant, track): (&wire::Participant, &wire::Track)| {
-            (
-                track.publication_id.clone(),
-                ParticipantKey::from(participant),
-            )
-        };
         let previous_source = owned
             .confirmed
             .as_ref()
-            .and_then(source_description)
-            .map(identity);
-        let next_source = source_description(&state).map(identity);
-        let previous_offer = owned
-            .confirmed
-            .as_ref()
-            .and_then(logical_state)
-            .and_then(|state| state.source.as_ref())
+            .and_then(source_track)
             .map(|track| track.publication_id.clone());
-        let next_offer = logical_state(&state)
-            .and_then(|state| state.source.as_ref())
-            .map(|track| track.publication_id.clone());
+        let next_source = source_track(&state).map(|track| track.publication_id.clone());
         self.account(old_bytes, new_bytes)?;
         if previous_source != next_source {
-            if let Some((track, participant)) = previous_source {
-                remove_reference(&mut self.source_references, &track, reference);
-                remove_reference(&mut self.participant_references, &participant, reference);
-            }
-            if let Some((track, participant)) = next_source {
-                self.source_references
-                    .entry(track)
-                    .or_default()
-                    .insert(reference);
-                self.participant_references
-                    .entry(participant)
-                    .or_default()
-                    .insert(reference);
-            }
-        }
-        if previous_offer != next_offer {
-            if let Some(track) = previous_offer {
+            if let Some(track) = previous_source {
                 remove_reference(&mut self.source_references, &track, reference);
             }
-            if let Some(track) = next_offer {
+            if let Some(track) = next_source {
                 self.source_references
                     .entry(track)
                     .or_default()
@@ -1244,7 +745,6 @@ impl NativeState {
         if terminal {
             self.owned.remove(&reference);
             self.retiring.remove(&reference);
-            self.executions.remove(&reference);
             if self.retiring_resources.get(&resource) == Some(&reference) {
                 self.retiring_resources.remove(&resource);
             }
@@ -1286,17 +786,6 @@ impl NativeState {
         }
     }
 
-    fn description(&self, reference: u64) -> Option<(&wire::Participant, &wire::Track)> {
-        source_description(self.owned.get(&reference)?.confirmed.as_ref()?)
-    }
-
-    fn source_track(&self, reference: u64) -> Option<&wire::Track> {
-        let state = self.owned.get(&reference)?.confirmed.as_ref()?;
-        logical_state(state)
-            .and_then(|state| state.source.as_ref())
-            .or_else(|| source_description(state).map(|(_, track)| track))
-    }
-
     fn validate_source_identity(&self, track: &wire::Track) -> Result<(), SignalingError> {
         if self
             .source(&track.publication_id)
@@ -1305,29 +794,6 @@ impl NativeState {
             return Err(SignalingError::Invalid("source identity"));
         }
         Ok(())
-    }
-
-    fn validate_description(
-        &self,
-        participant: &wire::Participant,
-        track: &wire::Track,
-    ) -> Result<(), SignalingError> {
-        let endpoint = ParticipantKey::from(participant);
-        if self
-            .participants
-            .get(&endpoint)
-            .is_some_and(|known| known != participant)
-            || self
-                .participant_references
-                .get(&endpoint)
-                .and_then(|references| references.first())
-                .and_then(|reference| self.description(*reference))
-                .map(|(participant, _)| participant)
-                .is_some_and(|known| known != participant)
-        {
-            return Err(SignalingError::Invalid("source identity"));
-        }
-        self.validate_source_identity(track)
     }
 
     pub(crate) fn target_spec(&self, resource: &Resource) -> Option<&wire::ResourceSpec> {
@@ -1353,23 +819,8 @@ impl NativeState {
     }
 
     pub(crate) fn source(&self, id: &str) -> Option<&wire::Track> {
-        self.tracks.get(id).or_else(|| {
-            let reference = self.source_references.get(id)?.first()?;
-            self.source_track(*reference)
-        })
-    }
-
-    pub(crate) fn source_participant(&self, id: &ParticipantKey) -> Option<&wire::Participant> {
-        if let Some(participant) = self.self_participant.as_ref()
-            && id.room_id == participant.room_id
-            && id.participant_id == participant.participant_id
-        {
-            return Some(participant);
-        }
-        self.participants.get(id).or_else(|| {
-            let reference = self.participant_references.get(id)?.first()?;
-            Some(self.description(*reference)?.0)
-        })
+        let reference = self.source_references.get(id)?.first()?;
+        source_track(self.owned.get(reference)?.confirmed.as_ref()?)
     }
 
     fn observe_session(&mut self, session: wire::SessionState) -> Result<bool, SignalingError> {
@@ -1395,14 +846,6 @@ impl NativeState {
 
     pub(crate) fn session(&self) -> Option<&wire::SessionState> {
         self.session.as_ref()
-    }
-
-    pub(crate) fn participants(&self) -> &BTreeMap<ParticipantKey, wire::Participant> {
-        &self.participants
-    }
-
-    pub(crate) fn tracks(&self) -> &BTreeMap<String, wire::Track> {
-        &self.tracks
     }
 
     pub(crate) fn terminal(&self) -> bool {
@@ -1460,18 +903,6 @@ impl NativeState {
         &self,
         resource: &Resource,
     ) -> Option<(Offer, &wire::LogicalSubscriptionState)> {
-        self.logical_source_offer(resource).filter(|(_, state)| {
-            !matches!(
-                state.execution,
-                Some(wire::logical_subscription_state::Execution::Failure(_))
-            )
-        })
-    }
-
-    pub(crate) fn logical_source_offer(
-        &self,
-        resource: &Resource,
-    ) -> Option<(Offer, &wire::LogicalSubscriptionState)> {
         if self.terminal || self.session.as_ref()?.authorization.is_none() {
             return None;
         }
@@ -1500,7 +931,7 @@ impl NativeState {
         }
         // An in-flight preference change does not detach the installed receiver.
         // Only the previous installation is observable, not the pending settings.
-        if !matches!(resource, Resource::Reception(_)) || !self.uses_web_resource(resource) {
+        if !matches!(resource, Resource::Reception(_)) {
             return None;
         }
         let (target, owned) = self.enabled_target(resource)?;
@@ -1562,24 +993,6 @@ impl NativeState {
     }
 }
 
-fn desired_record(
-    reference: u64,
-    revision: u64,
-    spec: Option<wire::ResourceSpec>,
-) -> wire::ClientStateRecord {
-    wire::ClientStateRecord {
-        owned: reference,
-        execution: None,
-        desired: Some(wire::DesiredState {
-            revision,
-            value: Some(match spec {
-                Some(spec) => wire::desired_state::Value::Present(Box::new(spec)),
-                None => wire::desired_state::Value::Absent(true),
-            }),
-        }),
-    }
-}
-
 fn accepted_spec(state: &wire::ConfirmedState) -> Option<&wire::ResourceSpec> {
     match state.value.as_ref()? {
         wire::confirmed_state::Value::Owned(live) => live.spec.as_ref(),
@@ -1600,11 +1013,10 @@ pub(crate) fn logical_state(
     }
 }
 
-fn source_description(state: &wire::ConfirmedState) -> Option<(&wire::Participant, &wire::Track)> {
+fn source_track(state: &wire::ConfirmedState) -> Option<&wire::Track> {
     match state.value.as_ref()? {
-        wire::confirmed_state::Value::Owned(live) => {
-            Some((live.participant.as_ref()?, live.track.as_ref()?))
-        }
+        wire::confirmed_state::Value::Owned(live) => live.track.as_ref(),
+        wire::confirmed_state::Value::LogicalSubscription(lookup) => lookup.source.as_ref(),
         _ => None,
     }
 }
@@ -1649,12 +1061,6 @@ fn remove_reference<K: Ord>(index: &mut BTreeMap<K, BTreeSet<u64>>, key: &K, ref
             index.remove(key);
         }
     }
-}
-
-fn entry_bytes<T: Message>(key: &str, value: &T) -> usize {
-    size_of::<(String, T)>()
-        .saturating_add(key.len())
-        .saturating_add(value.encoded_len())
 }
 
 #[cfg(test)]

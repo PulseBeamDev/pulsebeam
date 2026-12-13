@@ -18,6 +18,8 @@ use crate::resource_control::{ResourceControl, TrackIntent, Update, refusal_fail
 mod lookup;
 mod selectors;
 
+const MAX_UPDATES_PER_TURN: usize = 16;
+
 pub(super) struct WebResources {
     generation: u64,
     bootstrap: WebResourceBootstrap,
@@ -119,27 +121,15 @@ fn intent(
     ))
 }
 
-impl NativeState {
-    fn web_mut(&mut self) -> Result<&mut WebResources, SignalingError> {
-        self.web
-            .as_mut()
-            .ok_or(SignalingError::Invalid("missing Web resources"))
+impl WebResources {
+    pub(super) fn validate(&self, spec: &wire::ResourceSpec) -> Result<(), SignalingError> {
+        intent(&self.bootstrap, spec, None).map(|_| ())
     }
-
-    pub(crate) fn catalog_control(&self) -> Option<&ResourceControl> {
-        self.web.as_ref().map(|web| &web.control)
-    }
-
-    pub(crate) fn catalog_control_mut(&mut self) -> Option<&mut ResourceControl> {
-        self.web.as_mut().map(|web| &mut web.control)
-    }
-
-    pub(crate) fn enable_web(
-        &mut self,
+    pub(super) fn new(
         generation: u64,
         bootstrap: WebResourceBootstrap,
         now: Duration,
-    ) -> Result<(), SignalingError> {
+    ) -> Result<Self, SignalingError> {
         let mut control = ResourceControl::web();
         control
             .connect_shared(
@@ -150,22 +140,28 @@ impl NativeState {
                 now,
             )
             .map_err(|_| SignalingError::Invalid("invalid Web resource generation"))?;
-        self.web = Some(WebResources {
+        Ok(Self {
             generation,
             bootstrap,
             control,
             sequence: 0,
             lookup_work_pending: false,
-        });
-        Ok(())
+        })
     }
-
+}
+impl NativeState {
+    pub(crate) fn catalog_control(&self) -> &ResourceControl {
+        &self.web.control
+    }
+    pub(crate) fn catalog_control_mut(&mut self) -> &mut ResourceControl {
+        &mut self.web.control
+    }
     pub(crate) fn accepts_media(
         &self,
         direction: crate::MediaDirection,
         binding: &wire::TrackBinding,
     ) -> bool {
-        let Some(web) = &self.web else { return true };
+        let web = &self.web;
         let Some(wire::track_binding::Transport::Rtp(parameters)) = &binding.transport else {
             return false;
         };
@@ -176,87 +172,33 @@ impl NativeState {
         web.bootstrap.select_media(direction, parameters).is_ok()
     }
 
-    pub(crate) fn web_byte_receivers(&self) -> bool {
-        self.web.as_ref().is_some_and(|web| {
-            web.bootstrap
-                .select_byte_record(Direction::EdgeToClient)
-                .is_ok()
-        })
-    }
-
-    pub(super) fn uses_web_resource(&self, resource: &Resource) -> bool {
-        self.web.is_some()
-            && matches!(
-                resource,
-                Resource::Publication {
-                    kind: wire::TrackKind::Audio | wire::TrackKind::Video | wire::TrackKind::Data,
-                    ..
-                } | Resource::Reception(_)
-                    | Resource::ByteReception(_)
-                    | Resource::SubscriptionSelector(_)
-            )
-    }
-
-    pub(super) fn uses_web_lookup(&self, resource: &Resource) -> bool {
-        self.web.is_some()
-            && matches!(
-                resource,
-                Resource::LogicalReception(_) | Resource::LogicalData(_)
-            )
-    }
-
-    pub(super) fn check_web_spec(
-        &self,
-        resource: &Resource,
-        spec: &wire::ResourceSpec,
-    ) -> Result<bool, SignalingError> {
-        if self.uses_web_lookup(resource) {
-            return Ok(true);
-        }
-        if let Some(web) = &self.web
-            && self.uses_web_resource(resource)
-        {
-            intent(&web.bootstrap, spec, None)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
     pub(crate) fn pause_web_session(&mut self) {
-        if let Some(web) = &mut self.web {
-            web.control.reset_ownership(None);
-            web.control.sources.pause();
-        }
+        let web = &mut self.web;
+        web.control.reset_ownership(None);
+        web.control.sources.pause();
     }
 
     pub(crate) fn refresh_web_session(&mut self, now: Duration) {
-        if let Some(web) = &mut self.web {
-            web.control.reset_ownership(Some(now));
-            web.control.sources.pause();
-        }
+        let web = &mut self.web;
+        web.control.reset_ownership(Some(now));
+        web.control.sources.pause();
     }
 
     pub(crate) fn control_deadline(&self) -> Option<Duration> {
-        self.catalog_control()?
+        self.web
+            .control
             .next_deadline()
             .into_iter()
-            .chain(
-                self.web
-                    .as_ref()
-                    .filter(|web| web.lookup_work_pending)
-                    .map(|_| Duration::ZERO),
-            )
+            .chain(self.web.lookup_work_pending.then_some(Duration::ZERO))
             .min()
     }
 
     pub(crate) fn poll_web(&mut self, now: Duration) -> Result<Option<Vec<u8>>, SignalingError> {
-        if self.web.is_none() || self.terminal {
+        if self.terminal {
             return Ok(None);
         }
         let lookup_work_pending = self.stage_web_lookups(now)?;
-        // Retirements are independent of ordered state and take precedence over new work.
-        for _ in 0..codec::MAX_RECORDS {
+        for _ in 0..MAX_UPDATES_PER_TURN {
             let retirement = self
                 .retiring
                 .range((wire::datagram::WEB_RESOURCE_KEY_BIT + 1)..)
@@ -269,7 +211,7 @@ impl NativeState {
             } else {
                 self.dirty
                     .iter()
-                    .filter(|resource| self.uses_web_resource(resource))
+                    .filter(|resource| !resource.is_lookup())
                     .find_map(|resource| {
                         let target = self.targets.get(resource)?;
                         if target.blocked.is_some()
@@ -301,7 +243,7 @@ impl NativeState {
                 break;
             };
             let revision = self.next_revision()?;
-            let web = self.web_mut()?;
+            let web = &mut self.web;
             let reference = if let Some(reference) = previous {
                 reference
             } else {
@@ -333,7 +275,7 @@ impl NativeState {
             }
             self.mark_desired_sent(reference, revision, &resource, spec, retirement.is_some())?;
         }
-        let web = self.web_mut()?;
+        let web = &mut self.web;
         web.lookup_work_pending = lookup_work_pending;
         let Some(output) = web.control.poll(now).map_err(|_| SignalingError::Encode)? else {
             return Ok(None);
@@ -355,9 +297,7 @@ impl NativeState {
         if self.terminal {
             return Ok(Vec::new());
         }
-        let Some(web) = &mut self.web else {
-            return Ok(Vec::new());
-        };
+        let web = &mut self.web;
         let Some(payload) = SctpResourceRtp::new(ResourceSender::Edge, MAX_CONTROL_BYTES)
             .and_then(|profile| profile.payload(packet))
         else {
@@ -413,7 +353,7 @@ impl NativeState {
                             .map(crate::resource_control::SuccessorProof::into_receipt),
                     };
                     let changed = self.observe_session(session)?;
-                    let web = self.web_mut()?;
+                    let web = &mut self.web;
                     let mut changes = Vec::new();
                     if changed {
                         changes.push(Change::Session);

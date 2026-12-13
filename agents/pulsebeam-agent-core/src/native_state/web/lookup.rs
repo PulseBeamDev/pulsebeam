@@ -3,15 +3,14 @@ use wire::control_source_lookup_result::Outcome as LookupOutcome;
 
 impl NativeState {
     pub(super) fn stage_web_lookups(&mut self, now: Duration) -> Result<bool, SignalingError> {
-        for _ in 0..codec::MAX_RECORDS {
+        for _ in 0..MAX_UPDATES_PER_TURN {
             if let Some((reference, resource)) = self.retiring.iter().find_map(|&reference| {
                 let resource = &self.owned.get(&reference)?.resource;
-                self.uses_web_lookup(resource)
-                    .then(|| (reference, resource.clone()))
+                resource.is_lookup().then(|| (reference, resource.clone()))
             }) {
                 let revision = self.next_revision()?;
                 self.mark_desired_sent(reference, revision, &resource, None, true)?;
-                self.web_mut()?.control.sources.remove(reference);
+                self.web.control.sources.remove(reference);
                 self.apply_owned(
                     reference,
                     wire::ConfirmedState {
@@ -27,7 +26,7 @@ impl NativeState {
             let Some(resource) = self
                 .dirty
                 .iter()
-                .find(|resource| self.uses_web_lookup(resource))
+                .find(|resource| resource.is_lookup())
                 .cloned()
             else {
                 return Ok(false);
@@ -47,10 +46,7 @@ impl NativeState {
                 .clone()
                 .ok_or(SignalingError::Invalid("source lookup address"))?;
             self.mark_desired_sent(reference, revision, &resource, Some(spec), false)?;
-            self.web_mut()?
-                .control
-                .sources
-                .lookup(reference, address, now);
+            self.web.control.sources.lookup(reference, address, now);
         }
         Ok(true)
     }
@@ -63,7 +59,7 @@ impl NativeState {
         let Some(owned) = self
             .owned
             .get(&reference)
-            .filter(|owned| !owned.retiring && self.uses_web_lookup(&owned.resource))
+            .filter(|owned| !owned.retiring && owned.resource.is_lookup())
         else {
             return Ok(None);
         };
@@ -72,7 +68,7 @@ impl NativeState {
             LookupOutcome::Absent(_) => None,
             LookupOutcome::Refused(code) => {
                 let evaluated_revision = owned.sent_revision;
-                self.web_mut()?.control.sources.remove(reference);
+                self.web.control.sources.remove(reference);
                 return self.apply_owned(
                     reference,
                     wire::ConfirmedState {

@@ -249,10 +249,7 @@ impl Agent {
         if first {
             if lite {
                 self.lite_authorization(generation, None);
-            } else if let Some(web) = active
-                .legacy_mut()
-                .filter(|leg| leg.web_resource_channel.is_some())
-            {
+            } else if let Some(web) = active.webrtc_mut() {
                 web.state.pause_web_session();
             }
         }
@@ -279,12 +276,7 @@ impl Agent {
                 NonZeroU64::new(lite.scope.authorization_revision),
             );
         }
-        if let Some(web) = self
-            .active
-            .as_mut()
-            .and_then(Session::legacy_mut)
-            .filter(|leg| leg.web_resource_channel.is_some())
-        {
+        if let Some(web) = self.active.as_mut().and_then(Session::webrtc_mut) {
             web.state.refresh_web_session(self.data_now);
             self.request_reconciliation();
         }
@@ -330,12 +322,7 @@ impl Agent {
         let wrong_location = !response.direct(&active.resource_uri);
         let lite = matches!(active, Session::Lite(_));
         let observed = active.authorization_revision;
-        let disclosure = if !wrong_location
-            && (lite
-                || active
-                    .legacy()
-                    .is_some_and(|session| session.web_resource_channel.is_some()))
-        {
+        let disclosure = if !wrong_location {
             parse_catalog_disclosure(response, &active.participant_id)
         } else {
             None
@@ -360,10 +347,7 @@ impl Agent {
             if lite {
                 active.authorization_revision = pending.expected_revision;
             }
-            if let Some(web) = active
-                .legacy_mut()
-                .filter(|legacy| legacy.web_resource_channel.is_some())
-            {
+            if let Some(web) = active.webrtc_mut() {
                 web.scope.successor = None;
                 web.state.refresh_web_session(self.data_now);
                 self.request_reconciliation();
@@ -490,12 +474,10 @@ impl Agent {
             let revision = renewal.credential.revision;
             self.snapshot.accepted_credential_revision = Some(revision);
             active.credential = renewal.credential;
-            if let Some(legacy) = active.legacy_mut() {
-                legacy.state.accept_subscription_grant(revision);
-                if legacy.web_resource_channel.is_some() {
-                    let exact = legacy.authorization_revision == renewal.expected_revision;
-                    self.disclose_web_catalog(renewal.catalog_disclosure.filter(|_| exact));
-                }
+            if let Some(webrtc) = active.webrtc_mut() {
+                webrtc.state.accept_subscription_grant(revision);
+                let exact = webrtc.authorization_revision == renewal.expected_revision;
+                self.disclose_web_catalog(renewal.catalog_disclosure.filter(|_| exact));
             } else if let Session::Lite(lite) = active {
                 lite.catalog_disclosure = renewal.catalog_disclosure;
                 let generation = lite.scope.generation;

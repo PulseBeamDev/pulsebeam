@@ -42,19 +42,6 @@ impl TrackSpec {
         crate::model::validate_track_id(track_id)
     }
 
-    pub(crate) fn from_state(track: &pulsebeam_proto::state::Track) -> Option<Self> {
-        use pulsebeam_proto::state::track::Kind;
-        let track_id = track.track_id.clone();
-        Some(match track.kind.as_ref()? {
-            Kind::Audio(_) => Self::Audio { track_id },
-            Kind::Video(_) => Self::Video { track_id },
-            Kind::Data(format) => Self::Data {
-                track_id,
-                delivery: DataDelivery::from_delivery(format.delivery)?,
-            },
-        })
-    }
-
     pub fn track_id(&self) -> &str {
         match self {
             Self::Video { track_id } | Self::Audio { track_id } | Self::Data { track_id, .. } => {

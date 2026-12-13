@@ -808,10 +808,6 @@ fn collection_observation_does_not_cross_a_readmission_of_the_same_publication()
     let mut target = MediaObservationTarget {
         generation: ids.generation(),
         reference: 11,
-        offer: Some(crate::native_state::Offer {
-            reference: 11,
-            source_revision: 1,
-        }),
         source: "publication".into(),
         binding: crate::SlotBinding {
             slot: crate::MediaSlot::RemoteVideo(0),
@@ -854,7 +850,7 @@ fn collection_observation_does_not_cross_a_readmission_of_the_same_publication()
 
     // Coalesced loss and readmission can keep both the publication and its
     // slot. The old request must still terminate before its host completes.
-    target.offer.as_mut().unwrap().source_revision = 3;
+    target.reference = 12;
     let retired = issue(&mut resources, first, Some(target.clone()));
     assert!(retired.closed);
     assert!(retired.target.is_none());
@@ -889,7 +885,6 @@ fn hidden_video_demand_does_not_allocate_and_withdrawal_retains_logical_interest
     let target = |source: &str, reference, mid: &str| MediaObservationTarget {
         generation,
         reference,
-        offer: None,
         source: source.into(),
         binding: crate::SlotBinding {
             slot: crate::MediaSlot::RemoteVideo(0),

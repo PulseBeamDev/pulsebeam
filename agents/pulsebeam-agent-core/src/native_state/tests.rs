@@ -10,19 +10,18 @@ use pulsebeam_proto::native_lite::{
 use wire::{control_intent::Action, control_result::Outcome, datagram, resource_spec::Declaration};
 
 fn client(profiles: Vec<RtpProfile>) -> NativeState {
-    let mut client = NativeState::new(128 * 1024, participant()).unwrap();
-    client
-        .enable_web(
-            1,
-            WebResourceBootstrap {
-                generation: NonZeroU64::new(17).unwrap(),
-                media_packet_bytes: NonZeroU16::new(1200).unwrap(),
-                profiles,
-            },
-            Duration::ZERO,
-        )
-        .unwrap();
-    client
+    NativeState::new(
+        128 * 1024,
+        participant(),
+        1,
+        WebResourceBootstrap {
+            generation: NonZeroU64::new(17).unwrap(),
+            media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+            profiles,
+        },
+        Duration::ZERO,
+    )
+    .unwrap()
 }
 
 fn outgoing(client: &mut NativeState, now: Duration) -> Vec<u8> {

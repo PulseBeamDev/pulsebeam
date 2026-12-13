@@ -83,7 +83,7 @@ impl NativeState {
         };
         if validation::validate_selector_state(&slice).is_err() {
             self.take_selector_assembly(reference)?;
-            self.web_mut()?.control.sources.finish(reference, None, now);
+            self.web.control.sources.finish(reference, None, now);
             return Ok(None);
         }
         let state = self.stage_selector_slice(
@@ -97,10 +97,7 @@ impl NativeState {
             },
         )?;
         if let Some(state) = state {
-            self.web_mut()?
-                .control
-                .sources
-                .finish(reference, Some(cut), now);
+            self.web.control.sources.finish(reference, Some(cut), now);
             self.apply_owned(reference, state)
         } else {
             if self
@@ -108,7 +105,7 @@ impl NativeState {
                 .get(&reference)
                 .is_none_or(|owned| owned.selector_assembly.is_none())
             {
-                self.web_mut()?.control.sources.finish(reference, None, now);
+                self.web.control.sources.finish(reference, None, now);
             }
             Ok(None)
         }

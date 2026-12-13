@@ -102,7 +102,7 @@ fn rejected_data_publication_update_retains_admitted_execution() {
         kind: state::TrackKind::Data,
         track_id: "events".into(),
     };
-    let native = &mut agent.active.legacy_fixture_mut().state;
+    let native = &mut agent.active.webrtc_fixture_mut().state;
 
     let mut spec = native.target_spec(&resource).unwrap().clone();
     spec.settings.as_mut().unwrap().enabled = Some(false);
@@ -374,7 +374,7 @@ fn failed_data_binding_does_not_reject_the_logical_admission() {
             ErrorCode::CapacityExceeded
         );
         assert_eq!(state.terminal_error, None);
-        let active = agent.active.legacy_fixture();
+        let active = agent.active.webrtc_fixture();
         let resource = Resource::LogicalData(TrackSelector {
             room: "room".into(),
             participant_id: "alice".into(),

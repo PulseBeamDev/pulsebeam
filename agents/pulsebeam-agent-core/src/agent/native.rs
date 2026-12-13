@@ -4,7 +4,7 @@ pub(super) mod rtp;
 mod source_failure;
 #[cfg(test)]
 mod tests;
-use crate::native_state::{Change, Offer, ParticipantKey, Resource};
+use crate::native_state::{Change, Offer, Resource};
 use pulsebeam_proto::state;
 
 pub(super) const STATE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -24,29 +24,6 @@ pub(super) struct PayloadChannel {
 impl PayloadChannel {
     pub(super) fn clear_receiver(&mut self) {
         self.rtp_receiver = None;
-    }
-
-    fn install_data_receiver(
-        &mut self,
-        generation: Generation,
-        channel_id: ChannelId,
-        logical: &state::LogicalSubscriptionState,
-        prepared: Option<&crate::PreparedDataChannel>,
-    ) {
-        if !installed_payload(self, logical) {
-            self.clear_receiver();
-            return;
-        }
-        if self.rtp_receiver.is_some() {
-            return;
-        }
-        let parameters = self.data_v1;
-        self.rtp_receiver = prepared
-            .and_then(|prepared| {
-                rtp::Channel::prepare(channel_id, generation, parameters, prepared)
-            })
-            .and_then(|channel| rtp::receiver(channel, &self.registration))
-            .map(Box::new);
     }
 
     pub(super) fn data_publisher(
@@ -134,7 +111,6 @@ pub(super) struct MediaLease {
     retirement_failed: bool,
     wire_retired: bool,
     source: Option<String>,
-    offer: Option<Offer>,
 }
 
 struct RetiringMedia {
@@ -152,7 +128,6 @@ pub(super) struct MediaRetirement {
 pub(super) struct MediaWant {
     resource: Resource,
     source: Option<String>,
-    offer: Option<Offer>,
     allocation: crate::client_sdp::Allocation,
 }
 
@@ -162,7 +137,7 @@ pub(super) struct MediaBlocked {
 }
 
 fn matching_block<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     slot: &MediaSlot,
     want: &MediaWant,
 ) -> Option<&'a MediaBlocked> {
@@ -173,7 +148,7 @@ fn matching_block<'a>(
 }
 
 fn block_media(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     slot: MediaSlot,
     want: MediaWant,
     code: state::FailureCode,
@@ -188,23 +163,13 @@ fn block_media(
         },
         message,
     );
-    if let Some(offer) = want.offer {
-        let _ = session.state.report_logical_receiver(
-            &want.resource,
-            offer,
-            state::logical_receiver_report::Outcome::Failure(state::Failure {
-                code: code as i32,
-                diagnostic: message.into(),
-            }),
-        );
-    }
     session
         .media_blocked
         .insert(slot, MediaBlocked { want, error });
 }
 
 pub(super) fn receiver_preparation_error<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     resource: &Resource,
 ) -> Option<&'a crate::ffi::ErrorInfo> {
     let Resource::LogicalReception(slot) = resource else {
@@ -212,14 +177,10 @@ pub(super) fn receiver_preparation_error<'a>(
     };
     let want = session.media_wanted.get(slot)?;
     let blocked = matching_block(session, slot, want)?;
-    let (current, logical) = session.state.logical_source_offer(resource)?;
+    let (_, logical) = session.state.logical_offer(resource)?;
     // A Web lookup and its physical receiver have separate resource keys.
-    let matches = if session.web_resource_channel.is_some() {
-        matches!(&want.resource, Resource::Reception(receiver) if receiver == slot)
-            && want.source.as_ref() == Some(&logical.source.as_ref()?.publication_id)
-    } else {
-        want.resource == *resource && want.offer == Some(current)
-    };
+    let matches = matches!(&want.resource, Resource::Reception(receiver) if receiver == slot)
+        && want.source.as_ref() == Some(&logical.source.as_ref()?.publication_id);
     if !matches {
         return None;
     }
@@ -289,7 +250,7 @@ pub(super) struct MediaAllocation {
 }
 
 fn media_want(
-    session: &LegacySession,
+    session: &WebRtcSession,
     resource: Resource,
     slot: &MediaSlot,
     source: Option<&str>,
@@ -301,7 +262,6 @@ fn media_want(
     Some(MediaWant {
         resource,
         source: source.map(str::to_owned),
-        offer: None,
         allocation: crate::client_sdp::Allocation {
             slot: slot.clone(),
             format,
@@ -329,7 +289,7 @@ pub(super) fn kind(track: &state::Track) -> state::TrackKind {
 }
 
 fn selected<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     selector: &crate::TrackSelector,
     expected: state::TrackKind,
 ) -> Option<&'a str> {
@@ -343,7 +303,7 @@ fn selected<'a>(
         .map(|track| track.publication_id.as_str())
 }
 
-fn source_format<'a>(session: &'a LegacySession, source: &str) -> Option<&'a state::CodecFormat> {
+fn source_format<'a>(session: &'a WebRtcSession, source: &str) -> Option<&'a state::CodecFormat> {
     match session.state.source(source)?.kind.as_ref()? {
         state::track::Kind::Audio(track) => track.format.as_ref(),
         state::track::Kind::Video(track) => track.format.as_ref(),
@@ -369,7 +329,7 @@ fn binding_matches_format(
 }
 
 fn rtp(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     logs: &mut crate::logging::LogBuffer,
     resource: &Resource,
     slot: &MediaSlot,
@@ -423,7 +383,6 @@ fn rtp(
                         retired: !pending,
                         retirement_failed: false,
                         wire_retired: false,
-                        offer: None,
                     }
                 });
         }
@@ -450,7 +409,6 @@ fn rtp(
                 retirement_failed: false,
                 wire_retired: false,
                 source: source.map(str::to_owned),
-                offer: None,
             },
         );
     }
@@ -458,7 +416,7 @@ fn rtp(
 }
 
 fn receive_rtp(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     logs: &mut crate::logging::LogBuffer,
     resource: &Resource,
     slot: &MediaSlot,
@@ -471,7 +429,7 @@ fn receive_rtp(
 }
 
 fn receiver_spec_available(
-    session: &LegacySession,
+    session: &WebRtcSession,
     slot: &MediaSlot,
     resource: &Resource,
     spec: &state::ResourceSpec,
@@ -538,7 +496,7 @@ fn matches_logical_spec(
 }
 
 pub(super) fn logical_resource<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     selector: &crate::TrackSelector,
     kind: state::TrackKind,
 ) -> Option<&'a Resource> {
@@ -551,7 +509,7 @@ pub(super) fn logical_resource<'a>(
 }
 
 fn prepared_binding<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     slot: &MediaSlot,
 ) -> Option<&'a state::TrackBinding> {
     Some(
@@ -565,89 +523,6 @@ fn prepared_binding<'a>(
             .ok()?
             .binding,
     )
-}
-
-fn reconcile_logical_media(
-    session: &mut LegacySession,
-    media: &mut BTreeMap<MediaSlot, MediaWant>,
-    slot: &MediaSlot,
-    resource: &Resource,
-    desired: &state::ResourceSpec,
-) -> Result<(), SignalingError> {
-    let Some((offer, logical)) = session.state.logical_source_offer(resource) else {
-        return Ok(());
-    };
-    if !logical
-        .spec
-        .as_ref()
-        .is_some_and(|spec| state::validation::declarations_equivalent(spec, desired))
-    {
-        return Ok(());
-    }
-    let Some(source) = &logical.source else {
-        return Ok(());
-    };
-    let Some(mut want) = media_want(
-        session,
-        resource.clone(),
-        slot,
-        Some(&source.publication_id),
-    ) else {
-        return Ok(());
-    };
-    want.offer = Some(offer);
-    if matching_block(session, slot, &want).is_some() {
-        // Echoing or rejecting a report does not change the matching local outcome.
-        media.insert(slot.clone(), want);
-        return Ok(());
-    }
-    if matches!(
-        logical.execution,
-        Some(state::logical_subscription_state::Execution::Failure(_))
-    ) {
-        return Ok(());
-    }
-    session.media_blocked.remove(slot);
-    if !session.media_leases.contains_key(slot)
-        && !session
-            .media_allocation
-            .as_ref()
-            .is_some_and(|pending| pending.wanted.contains_key(slot))
-        && let Some(coordinate) = session.coordinates.get(slot).and_then(Option::as_ref)
-    {
-        // A never-leased bootstrap receiver can serve its first offer. Any
-        // subsequent offer must wait for retirement and fresh preparation.
-        let compatible = prepared_binding(session, slot).is_some_and(|binding| {
-            matches!(binding.transport.as_ref(), Some(state::track_binding::Transport::Rtp(rtp))
-                if rtp.mid == coordinate.mid)
-                && binding_matches_format(binding, want.allocation.format.as_ref(), None)
-        });
-        session.media_leases.insert(
-            slot.clone(),
-            MediaLease {
-                resource: resource.clone(),
-                mid: coordinate.mid.clone(),
-                identity_pending: false,
-                retired: !compatible,
-                retirement_failed: false,
-                wire_retired: false,
-                source: want.source.clone(),
-                offer: Some(offer),
-            },
-        );
-    }
-    media.insert(slot.clone(), want);
-    if session.media_leases.get(slot).is_some_and(|lease| {
-        !lease.retired && lease.resource == *resource && lease.offer == Some(offer)
-    }) && let Some(binding) = prepared_binding(session, slot).cloned()
-    {
-        session.state.report_logical_receiver(
-            resource,
-            offer,
-            state::logical_receiver_report::Outcome::Prepared(binding),
-        )?;
-    }
-    Ok(())
 }
 
 fn publication(
@@ -690,7 +565,7 @@ fn subscription(
 }
 
 fn source_room_for_track(
-    session: &LegacySession,
+    session: &WebRtcSession,
     desired: &DesiredState,
     track: &str,
 ) -> Option<String> {
@@ -708,21 +583,17 @@ fn source_room_for_track(
             return Some(selector.room.clone());
         }
     }
-    if session.web_resource_channel.is_some() {
-        session
-            .state
-            .source(track)
-            .map(|source| source.room_id.clone())
-            .or_else(|| {
-                desired
-                    .rtp_sources
-                    .iter()
-                    .find(|source| source.publication_id == track)
-                    .map(|source| source.room.clone())
-            })
-    } else {
-        None
-    }
+    session
+        .state
+        .source(track)
+        .map(|source| source.room_id.clone())
+        .or_else(|| {
+            desired
+                .rtp_sources
+                .iter()
+                .find(|source| source.publication_id == track)
+                .map(|source| source.room.clone())
+        })
 }
 
 fn data_v1_delivery(mode: crate::DataDelivery, reliable: bool) -> Option<state::DataV1Delivery> {
@@ -735,7 +606,7 @@ fn data_v1_delivery(mode: crate::DataDelivery, reliable: bool) -> Option<state::
 }
 
 fn payload(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     resource: &Resource,
     registration: crate::TopicChannel,
     offer: Option<Offer>,
@@ -777,9 +648,7 @@ fn payload(
         };
         let channel = loop {
             let candidate = ids.channel();
-            if candidate != session.signaling_channel
-                && Some(candidate) != session.web_resource_channel
-                && !session.payloads.contains_key(&candidate)
+            if candidate != session.signaling_channel && !session.payloads.contains_key(&candidate)
             {
                 break candidate;
             }
@@ -831,7 +700,7 @@ fn payload(
     Some(physical.binding())
 }
 
-pub(super) fn project_retired_receivers(session: &LegacySession, snapshot: &mut Snapshot) -> bool {
+pub(super) fn project_retired_receivers(session: &WebRtcSession, snapshot: &mut Snapshot) -> bool {
     let mut changed = false;
     for (slot, lease) in &session.media_leases {
         if !lease.retired {
@@ -861,7 +730,7 @@ pub(super) fn video_receive(video: &crate::VideoSubscription) -> state::resource
 }
 
 pub(super) fn reconcile(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     logs: &mut crate::logging::LogBuffer,
     desired: &DesiredState,
     resources: &crate::track::TrackResources,
@@ -907,26 +776,16 @@ pub(super) fn reconcile(
             wanted.insert(resource, publication(&value.track_id, value.active, kind));
         }
     }
-    let web = session.web_resource_channel.is_some();
     for video in &desired.video {
         let slot = MediaSlot::RemoteVideo(video.slot);
         let receive = Some(video_receive(video));
         let track = if let Some(selector) = &video.selector {
             // A lookup identifies the source. Preferences belong to the installed receiver.
-            let lookup_settings = if web {
-                Some(state::resource_settings::Receive::Video(Default::default()))
-            } else {
-                receive
-            };
+            let lookup_settings =
+                Some(state::resource_settings::Receive::Video(Default::default()));
             let spec = logical_subscription(selector, state::TrackKind::Video, lookup_settings);
             let lookup = Resource::LogicalReception(slot.clone());
-            if !web {
-                reconcile_logical_media(session, &mut media, &slot, &lookup, &spec)?;
-            }
             wanted.insert(lookup, spec);
-            if !web {
-                continue;
-            }
             let Some(source) = selected(session, selector, state::TrackKind::Video) else {
                 continue;
             };
@@ -978,10 +837,9 @@ pub(super) fn reconcile(
         }
     }
     let mut assigned = Vec::new();
-    // Keep in-flight exact assignments stable before native and StateBatch confirmation.
+    // Keep exact assignments stable until the receiver is installed.
     for (slot, want) in &session.media_wanted {
         if let MediaSlot::RemoteAudio(index) = slot
-            && want.offer.is_none()
             && !occupied.contains(index)
             && let Some(source) = &want.source
             && audio.remove(source)
@@ -1007,24 +865,22 @@ pub(super) fn reconcile(
         occupied.insert(index);
         Ok::<_, SignalingError>(index)
     };
-    if web {
-        for selector in &desired.audio.selected {
-            let index = match named.get(selector) {
-                Some(index) => *index,
-                None => free(&mut occupied)?,
-            };
-            let slot = MediaSlot::RemoteAudio(index);
-            let lookup = Resource::LogicalReception(slot);
-            wanted.insert(
-                lookup,
-                logical_subscription(selector, state::TrackKind::Audio, audio_options()),
-            );
-            if let Some(source) = selected(session, selector, state::TrackKind::Audio)
-                && !assigned.iter().any(|(_, id)| id == source)
-            {
-                audio.remove(source);
-                assigned.push((index, source.to_owned()));
-            }
+    for selector in &desired.audio.selected {
+        let index = match named.get(selector) {
+            Some(index) => *index,
+            None => free(&mut occupied)?,
+        };
+        let slot = MediaSlot::RemoteAudio(index);
+        let lookup = Resource::LogicalReception(slot);
+        wanted.insert(
+            lookup,
+            logical_subscription(selector, state::TrackKind::Audio, audio_options()),
+        );
+        if let Some(source) = selected(session, selector, state::TrackKind::Audio)
+            && !assigned.iter().any(|(_, id)| id == source)
+        {
+            audio.remove(source);
+            assigned.push((index, source.to_owned()));
         }
     }
     for id in audio {
@@ -1052,19 +908,6 @@ pub(super) fn reconcile(
             }
         }
     }
-    if !web {
-        for selector in &desired.audio.selected {
-            let index = match named.get(selector) {
-                Some(index) => *index,
-                None => free(&mut occupied)?,
-            };
-            let slot = MediaSlot::RemoteAudio(index);
-            let resource = Resource::LogicalReception(slot.clone());
-            let spec = logical_subscription(selector, state::TrackKind::Audio, audio_options());
-            reconcile_logical_media(session, &mut media, &slot, &resource, &spec)?;
-            wanted.insert(resource, spec);
-        }
-    }
     let mut data = BTreeMap::new();
     for publisher in desired.topics.publishers.iter().filter(|_| joined) {
         data.insert(
@@ -1076,7 +919,6 @@ pub(super) fn reconcile(
         );
     }
     let mut preparing_web_bytes = BTreeSet::new();
-    let web_bytes = session.state.web_byte_receivers();
     for (selector, demand) in desired.topics.source_demand(resources) {
         let resource = Resource::LogicalData(selector.clone());
         wanted.insert(
@@ -1086,9 +928,6 @@ pub(super) fn reconcile(
         let Some((offer, logical)) = session.state.logical_offer(&resource) else {
             continue;
         };
-        if !web_bytes && logical.data_v1.is_none() {
-            continue;
-        }
         let Some(track) = logical.source.as_ref() else {
             continue;
         };
@@ -1117,14 +956,8 @@ pub(super) fn reconcile(
         let Some(mode) = data_v1_delivery(delivery, session.reliable_data_enabled) else {
             continue;
         };
-        let (resource, exact_source) = if web_bytes {
-            (
-                Resource::ByteReception(selector),
-                Some((track.publication_id.clone(), track.room_id.clone())),
-            )
-        } else {
-            (resource, None)
-        };
+        let (publication, room) = (track.publication_id.clone(), track.room_id.clone());
+        let resource = Resource::ByteReception(selector);
         if let Some(channel) = session.payload_resources.get(&resource).copied() {
             let Some(physical) = session.payloads.get_mut(&channel) else {
                 continue;
@@ -1147,52 +980,23 @@ pub(super) fn reconcile(
                 }
             }
         }
-        if let Some((publication, room)) = exact_source {
-            if record_dd || requires_capture_clock {
-                continue;
-            }
-            preparing_web_bytes.insert(resource.clone());
-            if let Some(binding) = payload(
-                session,
-                &resource,
-                crate::TopicChannel::Subscriber(registration),
-                Some(offer),
-                mode,
-                ids,
-                effects,
-            ) {
-                wanted.insert(
-                    resource,
-                    subscription(publication, room, state::TrackKind::Data, binding, None),
-                );
-            }
+        if record_dd || requires_capture_clock {
             continue;
         }
-        if record_dd {
-            session.state.report_logical_receiver(
-                &resource,
-                offer,
-                state::logical_receiver_report::Outcome::Failure(state::Failure {
-                    code: state::FailureCode::Incompatible as i32,
-                    diagnostic: "DATA_V1 source requires record descriptor support".into(),
-                }),
-            )?;
-            continue;
-        }
+        preparing_web_bytes.insert(resource.clone());
         if let Some(binding) = payload(
             session,
             &resource,
-            crate::TopicChannel::Subscriber(registration.clone()),
+            crate::TopicChannel::Subscriber(registration),
             Some(offer),
             mode,
             ids,
             effects,
         ) {
-            session.state.report_logical_receiver(
-                &resource,
-                offer,
-                state::logical_receiver_report::Outcome::Prepared(binding),
-            )?;
+            wanted.insert(
+                resource,
+                subscription(publication, room, state::TrackKind::Data, binding, None),
+            );
         }
     }
     let replaced = data
@@ -1327,12 +1131,6 @@ pub(super) fn reconcile(
         }
     }
     for (slot, lease) in &mut session.media_leases {
-        if let Some(offer) = lease.offer {
-            if media.get(slot).is_none_or(|want| want.offer != Some(offer)) {
-                lease.retired = true;
-            }
-            continue;
-        }
         if (lease.identity_pending || slot.direction() == crate::MediaDirection::ReceiveOnly)
             && !media.contains_key(slot)
             && !wanted.contains_key(&lease.resource)
@@ -1374,36 +1172,11 @@ pub(super) fn reconcile(
 }
 
 fn media_needed(
-    session: &LegacySession,
+    session: &WebRtcSession,
     desired: &DesiredState,
     slot: &MediaSlot,
     want: &MediaWant,
 ) -> bool {
-    if let Some(expected) = want.offer {
-        let Some((current, confirmed)) = session.state.logical_offer(&want.resource) else {
-            return false;
-        };
-        if current != expected {
-            return false;
-        }
-        let Some(spec) = &confirmed.spec else {
-            return false;
-        };
-        return match slot {
-            MediaSlot::RemoteVideo(index) => desired.video.iter().any(|video| {
-                video.slot == *index
-                    && video.selector.as_ref().is_some_and(|selector| {
-                        matches_logical_spec(spec, selector, state::TrackKind::Video)
-                    })
-            }),
-            MediaSlot::RemoteAudio(_) => desired
-                .audio
-                .selected
-                .iter()
-                .any(|selector| matches_logical_spec(spec, selector, state::TrackKind::Audio)),
-            _ => false,
-        };
-    }
     match slot {
         MediaSlot::LocalVideo(_) | MediaSlot::LocalAudio(_) => {
             desired.publications.iter().any(|value| {
@@ -1437,7 +1210,7 @@ fn media_needed(
 }
 
 pub(super) fn fence_unwanted_media(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     desired: &DesiredState,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
@@ -1452,9 +1225,7 @@ pub(super) fn fence_unwanted_media(
         session.media_wanted.remove(&slot);
         if let Some(lease) = session.media_leases.get_mut(&slot) {
             lease.retired = true;
-            if lease.offer.is_none() {
-                session.state.stage(lease.resource.clone(), None)?;
-            }
+            session.state.stage(lease.resource.clone(), None)?;
         }
     }
     retire_media(session, ids, effects);
@@ -1462,64 +1233,52 @@ pub(super) fn fence_unwanted_media(
 }
 
 pub(super) fn logical_payload<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     resource: &Resource,
 ) -> Option<&'a PayloadChannel> {
     let (offer, _) = session.state.logical_offer(resource)?;
-    let exact;
-    let key = if let Resource::LogicalData(selector) = resource
-        && session.state.web_byte_receivers()
-    {
-        exact = Resource::ByteReception(selector.clone());
-        &exact
-    } else {
-        resource
+    let Resource::LogicalData(selector) = resource else {
+        return None;
     };
-    let physical = session.payloads.get(session.payload_resources.get(key)?)?;
+    let key = Resource::ByteReception(selector.clone());
+    let physical = session.payloads.get(session.payload_resources.get(&key)?)?;
     (physical.offer == Some(offer)).then_some(physical)
 }
 
-pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource) -> bool {
-    logical_payload(session, resource).is_some_and(|physical| {
-        physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
-    })
+pub(super) fn logical_payload_ready(session: &WebRtcSession, resource: &Resource) -> bool {
+    logical_payload(session, resource).is_some_and(|physical| payload_ready(session, physical))
+}
+pub(super) fn payload_ready(session: &WebRtcSession, physical: &PayloadChannel) -> bool {
+    physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
 }
 
 fn installed_data_source<'a>(
     native: &'a crate::native_state::NativeState,
     physical: &PayloadChannel,
 ) -> Option<&'a state::Track> {
-    if let Resource::ByteReception(selector) = &physical.resource {
-        let (offer, logical) = native.logical_offer(&Resource::LogicalData(selector.clone()))?;
-        let live = native.eligible(&physical.resource)?;
-        let track = live.track.as_ref()?;
-        let Some(state::resource_spec::Declaration::Subscription(subscription)) =
-            live.spec.as_ref()?.declaration.as_ref()
-        else {
-            return None;
-        };
-        if physical.state != PayloadState::Active
-            || physical.offer != Some(offer)
-            || logical.source.as_ref()?.publication_id != track.publication_id
-            || subscription.binding.as_ref() != Some(&physical.binding())
-        {
-            return None;
-        }
-        return Some(track);
+    let Resource::ByteReception(selector) = &physical.resource else {
+        return None;
+    };
+    let (offer, logical) = native.logical_offer(&Resource::LogicalData(selector.clone()))?;
+    let live = native.eligible(&physical.resource)?;
+    let track = live.track.as_ref()?;
+    let Some(state::resource_spec::Declaration::Subscription(subscription)) =
+        live.spec.as_ref()?.declaration.as_ref()
+    else {
+        return None;
+    };
+    if physical.state != PayloadState::Active
+        || physical.offer != Some(offer)
+        || logical.source.as_ref()?.publication_id != track.publication_id
+        || subscription.binding.as_ref() != Some(&physical.binding())
+    {
+        return None;
     }
-    let (offer, logical) = native.logical_offer(&physical.resource)?;
-    (physical.offer == Some(offer) && installed_payload(physical, logical)).then_some(())?;
-    logical.source.as_ref()
-}
-
-fn installed_payload(physical: &PayloadChannel, state: &state::LogicalSubscriptionState) -> bool {
-    physical.state == PayloadState::Active
-        && matches!(&state.execution, Some(state::logical_subscription_state::Execution::Installed(binding))
-            if *binding == physical.binding())
+    Some(track)
 }
 
 pub(super) fn release_payload(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     resource: &Resource,
     channel: ChannelId,
 ) {
@@ -1538,7 +1297,7 @@ pub(super) fn release_payload(
 }
 
 fn retire_media(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) {
@@ -1549,12 +1308,7 @@ fn retire_media(
         .media_leases
         .iter()
         .filter(|(_, lease)| {
-            lease.retired
-                && !lease.retirement_failed
-                && (!session.state.retaining(&lease.resource)
-                    || lease.offer.is_some_and(|offer| {
-                        session.state.reference(&lease.resource) == Some(offer.reference)
-                    }))
+            lease.retired && !lease.retirement_failed && !session.state.retaining(&lease.resource)
         })
         .take(1)
         .map(|(slot, lease)| RetiringMedia {
@@ -1577,7 +1331,7 @@ fn retire_media(
 
 // One physical lease per operation keeps unsupported sources independent.
 fn allocate_media(
-    session: &mut LegacySession,
+    session: &mut WebRtcSession,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) {
@@ -1644,37 +1398,20 @@ fn allocate_media(
 }
 
 pub(super) fn receiver_track<'a>(
-    session: &'a LegacySession,
+    session: &'a WebRtcSession,
     slot: &MediaSlot,
 ) -> Option<&'a state::Track> {
     let lease = session.media_leases.get(slot)?;
     let wanted = session.media_wanted.get(slot)?;
-    if lease.retired
-        || lease.identity_pending
-        || lease.source != wanted.source
-        || lease.offer != wanted.offer
-    {
+    if lease.retired || lease.identity_pending || lease.source != wanted.source {
         return None;
     }
     let source = lease.source.as_ref()?;
-    let track = if let Some(expected) = lease.offer {
-        let (current, logical) = session.state.logical_offer(&lease.resource)?;
-        if current != expected {
-            return None;
-        }
-        let Some(state::logical_subscription_state::Execution::Installed(binding)) =
-            &logical.execution
-        else {
-            return None;
-        };
-        if !state::validation::bindings_equivalent(Some(binding), prepared_binding(session, slot)) {
-            return None;
-        }
-        logical.source.as_ref()?
-    } else {
-        let live = session.state.receiver_installation(&lease.resource)?;
-        live.track.as_ref()?
-    };
+    let track = session
+        .state
+        .receiver_installation(&lease.resource)?
+        .track
+        .as_ref()?;
     (&track.publication_id == source).then_some(track)
 }
 
@@ -1686,7 +1423,7 @@ impl Agent {
         if !self.desired.connected || self.attempt.is_some() || self.closing.is_some() {
             return None;
         }
-        let active = self.active.as_ref().and_then(Session::legacy)?;
+        let active = self.active.as_ref().and_then(Session::webrtc)?;
         let lease = active.media_leases.get(slot)?;
         let track = receiver_track(active, slot)?;
         let binding = active.coordinates.get(slot)?.as_ref()?;
@@ -1696,7 +1433,6 @@ impl Agent {
         Some(crate::MediaObservationTarget {
             generation: active.generation,
             reference: active.state.reference(&lease.resource)?,
-            offer: lease.offer,
             source: track.publication_id.clone(),
             binding: binding.clone(),
         })
@@ -1706,7 +1442,7 @@ impl Agent {
         &self,
         selector: &crate::TrackSelector,
     ) -> Option<crate::MediaObservationTarget> {
-        let active = self.active.as_ref().and_then(Session::legacy)?;
+        let active = self.active.as_ref().and_then(Session::webrtc)?;
         let Resource::LogicalReception(slot) =
             logical_resource(active, selector, state::TrackKind::Video)?
         else {
@@ -1726,7 +1462,7 @@ impl Agent {
         &self,
         selector: &crate::TrackSelector,
     ) -> Option<crate::MediaObservationTarget> {
-        let active = self.active.as_ref().and_then(Session::legacy)?;
+        let active = self.active.as_ref().and_then(Session::webrtc)?;
         let source = selected(active, selector, state::TrackKind::Audio)?;
         self.audio_source_observation_target(source)
     }
@@ -1737,7 +1473,7 @@ impl Agent {
     ) -> Option<crate::MediaObservationTarget> {
         self.active
             .as_ref()
-            .and_then(Session::legacy)?
+            .and_then(Session::webrtc)?
             .media_leases
             .keys()
             .filter(|slot| matches!(slot, MediaSlot::RemoteAudio(_)))
@@ -1748,7 +1484,7 @@ impl Agent {
     }
 
     pub(super) fn audio_source_authorized(&self, owner: u64, source: &str) -> bool {
-        let active = self.active.as_ref().and_then(Session::legacy);
+        let active = self.active.as_ref().and_then(Session::webrtc);
         let track = active.and_then(|active| active.state.source(source));
         if track.is_some_and(|track| {
             kind(track) != state::TrackKind::Audio
@@ -1778,7 +1514,7 @@ impl Agent {
             }
             _ => None,
         };
-        let readiness = self.active.as_ref().and_then(Session::legacy).map_or(
+        let readiness = self.active.as_ref().and_then(Session::webrtc).map_or(
             SourceReadiness::Ready,
             |active| {
                 if active
@@ -1851,7 +1587,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| active.generation == generation)
         else {
             return;
@@ -1893,19 +1629,6 @@ impl Agent {
                     .get_mut(&slot)
                     .filter(|lease| !lease.retired)
             {
-                let failure = state::Failure {
-                    code: state::FailureCode::InternalFailure as i32,
-                    diagnostic: "configured receiver changed unexpectedly".into(),
-                };
-                if let Some(offer) = lease.offer {
-                    let _ = active.state.report_logical_receiver(
-                        &lease.resource,
-                        offer,
-                        state::logical_receiver_report::Outcome::Failure(failure),
-                    );
-                } else if let Some(reference) = active.state.reference(&lease.resource) {
-                    let _ = active.state.report_execution(reference, failure);
-                }
                 lease.retired = true;
                 prepared.insert(slot, binding);
                 changed = true;
@@ -1945,7 +1668,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| {
                 active.media_allocation.as_ref().is_some_and(|pending| {
                     crate::session_effect::completion_matches(
@@ -2093,7 +1816,6 @@ impl Agent {
                         retirement_failed: false,
                         wire_retired: false,
                         source: want.source.clone(),
-                        offer: want.offer,
                     });
             }
             if let Some(lease) = active.media_leases.get_mut(&slot)
@@ -2159,7 +1881,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| {
                 active.media_retirement.as_ref().is_some_and(|pending| {
                     crate::session_effect::completion_matches(
@@ -2231,7 +1953,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
-            .and_then(Session::legacy_mut)
+            .and_then(Session::webrtc_mut)
             .filter(|active| !active.signaling_terminal)
         else {
             return;
@@ -2274,23 +1996,6 @@ impl Agent {
         );
     }
 
-    pub(super) fn apply_native(&mut self, payload: &[u8]) -> Result<(), AgentError> {
-        let decoded =
-            state::codec::decode_server_frame(payload).map_err(|_| SignalingError::Malformed)?;
-        let batch = match decoded {
-            state::codec::NativeFrame::State(batch) => batch,
-            state::codec::NativeFrame::Data(_) => return Ok(()),
-        };
-        let changes = self
-            .active
-            .as_mut()
-            .and_then(Session::legacy_mut)
-            .ok_or(SignalingError::Invalid("inactive Session"))?
-            .state
-            .apply_batch(batch)?;
-        self.apply_native_changes(changes)
-    }
-
     pub(super) fn disclose_web_catalog(
         &mut self,
         disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
@@ -2316,16 +2021,14 @@ impl Agent {
         if changes.is_empty() {
             return Ok(());
         }
-        let mut discovery_changed = false;
         for change in changes {
             match change {
                 Change::CatalogPage { room, problem } => {
                     let view = self
                         .active
                         .as_ref()
-                        .and_then(Session::legacy)
-                        .and_then(|active| active.state.catalog_control())
-                        .and_then(|control| control.catalog(&room));
+                        .and_then(Session::webrtc)
+                        .and_then(|active| active.state.catalog_control().catalog(&room));
                     if let Some(view) = view {
                         for (owner, state) in
                             self.catalogs.apply_shared(&room, view, problem.as_ref())
@@ -2335,7 +2038,7 @@ impl Agent {
                     }
                 }
                 Change::Session => {
-                    let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
+                    let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) else {
                         break;
                     };
                     let Some(session) = active.state.session().cloned() else {
@@ -2344,9 +2047,8 @@ impl Agent {
                     if let Some(grant) = &session.authorization {
                         let generation = active.generation;
                         let scope = core::num::NonZeroU64::new(grant.revision);
-                        if let Some(control) = active.state.catalog_control_mut()
-                            && scope > control.catalog_scope()
-                        {
+                        let control = active.state.catalog_control_mut();
+                        if scope > control.catalog_scope() {
                             if control.catalog_scope().is_some() {
                                 for owner in self.catalogs.disconnect() {
                                     self.notifications.push_back(
@@ -2402,57 +2104,6 @@ impl Agent {
                     self.commit_renewal();
                     self.request_reconciliation();
                 }
-                Change::Participant(id) => {
-                    discovery_changed = true;
-                    let Some(active) = self.active.as_ref().and_then(Session::legacy) else {
-                        continue;
-                    };
-                    if Some(&id.room_id) == active.room_id.as_ref()
-                        && id.participant_id != active.participant_id
-                    {
-                        if active.state.participants().contains_key(&id) {
-                            self.snapshot.participants.insert(
-                                id.participant_id.clone(),
-                                crate::Participant {
-                                    id: id.participant_id.clone(),
-                                },
-                            );
-                        } else {
-                            self.snapshot.participants.remove(&id.participant_id);
-                        }
-                        let tracks = active
-                            .state
-                            .tracks()
-                            .values()
-                            .filter(|track| {
-                                track.room_id == id.room_id
-                                    && track.participant_id == id.participant_id
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for track in tracks {
-                            self.project_native_track(&track.publication_id);
-                        }
-                    }
-                    self.intent_dirty = true;
-                }
-                Change::Track(id) => {
-                    discovery_changed = true;
-                    self.project_native_track(&id);
-                    self.logs.write(
-                        log::Level::Debug,
-                        module_path!(),
-                        format_args!(
-                            "Native track discovery changed: generation={:?} present={}",
-                            self.snapshot.generation,
-                            self.snapshot.publications.contains_key(&id)
-                        ),
-                    );
-                    self.intent_dirty = true;
-                }
-                Change::InitialComplete => {
-                    self.intent_dirty = true;
-                }
                 Change::Owned {
                     resource,
                     retired_binding,
@@ -2462,13 +2113,13 @@ impl Agent {
                     ..
                 } => {
                     if let Resource::SubscriptionSelector(owner) = &resource {
-                        if let Some(active) = self.active.as_ref().and_then(Session::legacy) {
+                        if let Some(active) = self.active.as_ref().and_then(Session::webrtc) {
                             self.selectors
                                 .observe_memberships(crate::TrackOwner(*owner), &active.state);
                         }
                         let owner = crate::TrackOwner(*owner);
                         if self.resources.has_data_set(owner)
-                            && let Some(active) = self.active.as_ref().and_then(Session::legacy)
+                            && let Some(active) = self.active.as_ref().and_then(Session::webrtc)
                         {
                             let selector = self.selectors.state(owner, Some(&active.state));
                             let failure = selector.and_then(|selector| match selector.status {
@@ -2534,7 +2185,7 @@ impl Agent {
                             .accepted_intent_revision
                             .max(confirmed.evaluated_revision);
                     }
-                    let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
+                    let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) else {
                         continue;
                     };
                     // Rotating a denied RTP binding would replace its evaluated declaration
@@ -2570,9 +2221,7 @@ impl Agent {
                                 self.resources.end_audio_source_observations(source);
                             }
                             if matches!(resource, Resource::Reception(_)) {
-                                if active.web_resource_channel.is_some()
-                                    && !active.state.retaining(&resource)
-                                {
+                                if !active.state.retaining(&resource) {
                                     lease.retired = true;
                                 }
                                 if active
@@ -2613,16 +2262,7 @@ impl Agent {
                         } else {
                             &mut self.snapshot.video_mapping
                         };
-                        let track = if active.web_resource_channel.is_some()
-                            || matches!(resource, Resource::LogicalReception(_))
-                        {
-                            receiver_track(active, slot)
-                        } else {
-                            active
-                                .state
-                                .eligible(&resource)
-                                .and_then(|live| live.track.as_ref())
-                        };
+                        let track = receiver_track(active, slot);
                         if let Some(track) = track {
                             mappings.insert(
                                 coordinate.media_index,
@@ -2680,38 +2320,6 @@ impl Agent {
                             }
                             continue;
                         }
-                        if let Some(physical) = active.payloads.get_mut(&channel)
-                            && let Some(offer) = physical.offer
-                        {
-                            let current = active
-                                .state
-                                .logical_offer(&resource)
-                                .filter(|(current, _)| *current == offer)
-                                .map(|(_, state)| state);
-                            if let Some(logical) = current {
-                                let prepared = active
-                                    .data_preparations
-                                    .get(&channel)
-                                    .and_then(|result| result.as_ref().ok());
-                                physical.install_data_receiver(
-                                    active.scope.generation,
-                                    channel,
-                                    logical,
-                                    prepared,
-                                );
-                                continue;
-                            }
-                            physical.clear_receiver();
-                            if physical.state == PayloadState::Active {
-                                physical.state = PayloadState::Closing;
-                                self.effects
-                                    .push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
-                                        generation: active.generation,
-                                        channel,
-                                    }));
-                            }
-                            continue;
-                        }
                         if let Some(state::confirmed_state::Value::Absent(absent)) =
                             &confirmed.value
                         {
@@ -2743,45 +2351,7 @@ impl Agent {
         self.snapshot.catalog_revision = self.snapshot.catalog_revision.saturating_add(1);
         self.bump_snapshot();
         self.notifications.push_back(Notification::SnapshotChanged);
-        if discovery_changed {
-            self.refresh_resources()?;
-        }
         self.request_reconciliation();
         Ok(())
-    }
-
-    fn project_native_track(&mut self, id: &str) {
-        self.snapshot.remote_tracks.remove(id);
-        self.snapshot.publications.remove(id);
-        let Some(active) = self.active.as_ref().and_then(Session::legacy) else {
-            return;
-        };
-        let Some(track) = active.state.tracks().get(id).filter(|track| {
-            Some(&track.room_id) == active.room_id.as_ref()
-                && track.participant_id != active.participant_id
-        }) else {
-            return;
-        };
-        let Some(spec) = crate::TrackSpec::from_state(track) else {
-            return;
-        };
-        if let Some(kind) = spec.media_kind() {
-            self.snapshot
-                .publications
-                .insert(id.into(), media_publication(track, kind));
-        }
-        if let Some(participant) = active
-            .state
-            .source_participant(&ParticipantKey::from(track))
-        {
-            self.snapshot.remote_tracks.insert(
-                id.into(),
-                crate::RemoteTrack {
-                    id: id.into(),
-                    participant_id: participant.participant_id.clone(),
-                    spec,
-                },
-            );
-        }
     }
 }

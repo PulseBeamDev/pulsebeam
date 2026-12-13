@@ -326,10 +326,10 @@ impl Agent {
         })
     }
 
-    pub(super) fn authorized_session(&self) -> Option<&super::LegacySession> {
+    pub(super) fn authorized_session(&self) -> Option<&super::WebRtcSession> {
         self.active
             .as_ref()
-            .and_then(super::Session::legacy)
+            .and_then(super::Session::webrtc)
             .filter(|active| {
                 !active.signaling_terminal
                     && !active.state.terminal()
@@ -407,7 +407,7 @@ fn receiver_revisions(
 }
 
 fn installed_revisions(
-    active: &super::LegacySession,
+    active: &super::WebRtcSession,
     resource: &Resource,
 ) -> (u64, Option<u64>, Option<u64>) {
     let confirmed = active.state.confirmed(resource);
@@ -502,28 +502,38 @@ fn source_state(
 }
 
 fn logical_execution_error(
-    active: &super::LegacySession,
+    active: &super::WebRtcSession,
     resource: &Resource,
 ) -> Option<ErrorInfo> {
     if let Some(error) = super::native::receiver_preparation_error(active, resource) {
         return Some(error.clone());
     }
-    if matches!(resource, Resource::LogicalData(_)) {
-        let physical = super::native::logical_payload(active, resource)?;
-        let evaluation = active.state.evaluation(&physical.resource)?;
-        let failure = match &evaluation.value {
-            Some(wire::confirmed_state::Value::Owned(live)) => live.execution_failure.as_ref(),
-            _ => evaluation.rejection.as_ref(),
-        };
-        return failure.map(super::publication::publication_failure);
-    }
-    let logical = crate::native_state::logical_state(active.state.evaluation(resource)?)?;
-    match &logical.execution {
-        Some(wire::logical_subscription_state::Execution::Failure(error)) => {
-            Some(super::publication::publication_failure(error))
+    let evaluation = match resource {
+        Resource::LogicalData(_) => {
+            let physical = super::native::logical_payload(active, resource)?;
+            active.state.evaluation(&physical.resource)?
         }
-        _ => None,
-    }
+        Resource::LogicalReception(slot) => {
+            let (_, lookup) = active.state.logical_offer(resource)?;
+            let receiver = Resource::Reception(slot.clone());
+            let spec = active.state.target_spec(&receiver)?;
+            let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
+                &spec.declaration
+            else {
+                return None;
+            };
+            if subscription.publication_id != lookup.source.as_ref()?.publication_id {
+                return None;
+            }
+            active.state.evaluation(&receiver)?
+        }
+        _ => return None,
+    };
+    let failure = match &evaluation.value {
+        Some(wire::confirmed_state::Value::Owned(live)) => live.execution_failure.as_ref(),
+        _ => evaluation.rejection.as_ref(),
+    };
+    failure.map(super::publication::publication_failure)
 }
 
 pub(super) fn collection_receiver_error(

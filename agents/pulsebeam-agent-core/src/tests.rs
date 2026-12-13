@@ -3250,6 +3250,34 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
     }
     assert!(agent.exact_subscription_receiver(hidden).is_none());
     assert_only_data_timers(&mut agent);
+    let (receiver, track) = media.receiver("rv0");
+    media.control.observe(
+        &mut agent,
+        receiver,
+        2,
+        pulsebeam_proto::state::control_result::Outcome::Failure(pulsebeam_proto::state::Failure {
+            code: pulsebeam_proto::state::FailureCode::InternalFailure.into(),
+            ..Default::default()
+        }),
+    );
+    let failed = agent.video_subscription_state(video).unwrap();
+    assert_eq!(
+        failed.admission,
+        crate::ffi::PublicationAdmissionStatus::Admitted
+    );
+    assert_eq!(failed.execution, crate::ffi::PublicationExecution::Failed);
+    assert!(failed.execution_error.is_some());
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert!(agent.exact_subscription_receiver(audio).is_some());
+    media
+        .control
+        .install(&mut agent, receiver, 3, track.clone());
+    let recovered = agent.video_subscription_state(video).unwrap();
+    assert_eq!(
+        recovered.execution,
+        crate::ffi::PublicationExecution::Installed
+    );
+    assert!(recovered.execution_error.is_none());
 
     agent
         .resource(ResourceCommand::Release { owner: video })

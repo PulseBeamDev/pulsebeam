@@ -47,11 +47,10 @@ edit names its live binding instead. Missing replies trigger a retry of the
 same encoded request. A result for another generation, revision, binding or
 source cannot advance the observation version or stop retries.
 
-Native signaling evaluates each resource independently. At most one sent
-ordinary proposal per resource may remain unevaluated; newer unsent desire is
-coalesced until that evaluation arrives. Other resources progress independently,
-and retirement can bypass the gate. Evaluation does not wait for physical
-execution to become installed.
+Source lookup and receiver installation are independent. A successful lookup
+identifies a publication. Only a live receiver for that publication proves
+installation. If installation fails, the subscription reports an execution
+error without rejecting the lookup or interrupting other receivers.
 
 A rejected target does not replace its previously accepted resource or roll back
 unrelated resources. Application-owned desired state is not rewritten. Wire
@@ -59,10 +58,10 @@ representation alone does not establish a backend's support for a receive policy
 
 ## RTC bootstrap
 
-Core requests the Native control channel on externally negotiated physical SCTP
-stream 0, reliable and ordered. Both platform hosts apply the specification and
-check the actual channel configuration before returning offer resources. Native
-topic payload channels also use externally negotiated, nonzero streams with
+Web and Native use negotiated SCTP stream 1 for resource control. The channel
+is unordered with zero retransmissions. Each message carries one RTP packet.
+Only a correlated reply settles a request, not a local send completion.
+Topic payloads use separate negotiated streams with
 resource-owned bindings. Core can reuse a payload stream within the same
 connection only after resource cutoff and a backend close completion proving
 both reset directions on the original healthy association, settled sends, and
@@ -331,13 +330,7 @@ retaining frontiers for still-owned logical subscriptions. Unsubscribe and
 session close release frontiers. New source IDs start live without inheriting
 another source's cursor; ordered gaps keep their bounded-history semantics.
 
-Native StateBatch does not implement the legacy Catalog revision or
-`SubscriptionSeed` completion protocol. Its `initial_complete` marker describes
-initial discovery enumeration, not a source-lifetime or recovery barrier.
-Core replays retained registration/source frontiers on fresh payload bindings,
-without waiting for discovery to replay. Only current eligible owned source
-confirmations make those channels routable and permit recovery probes. Physical
-detach retains an owned frontier; authoritative source end releases it. An
-unknown-source timeout is not source termination.
+A new transport must install a fresh receiver for the selected source. A
+catalog page is neither required for installation nor proof of delivery.
 
 Applications do not manage internal ownership generations or wire cursors.
