@@ -346,8 +346,6 @@ impl EndpointHandoff {
             self.signal.fail_lane("input");
             return false;
         }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_stalled_native_input();
         self.signal.notify()
     }
 
@@ -359,6 +357,8 @@ impl EndpointHandoff {
             && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
             && self.datagrams.try_send(bytes.to_vec()).is_ok()
         {
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_stalled_native_input();
             return self.signal.notify();
         }
         !self.failed()
