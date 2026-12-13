@@ -1,8 +1,7 @@
 # `pulsebeam-proto`
 
-Protobuf wire definitions and generated Rust types for reliable signaling over
-PulseBeam data channels. The crate also owns reserved RTP extension identifiers
-and stable signaling topic names.
+Protobuf wire definitions and generated Rust types for PulseBeam signaling.
+The crate also owns reserved RTP extension identifiers and signaling topic names.
 
 Edit the files in `proto/`, not generated output in `OUT_DIR`. Wire changes
 must account for every producer and consumer before switching endpoints.
@@ -14,18 +13,8 @@ client. The first field selects one message type. The whole payload must be
 canonical Protobuf, at most 1,024 bytes and within budget. Unknown, duplicated
 or conflicting fields invalidate the packet before any state change.
 
-On the ordered QUIC lane, each State batch is one raw protobuf
-`ClientStateBatch` or `ServerStateBatch`,
-with no encoding prefix or compression. `state::codec` enforces 1..4,096 bytes
-and at most 16 resource records, with structural preflight before generated
-decoding. Use `encode_client`/`decode_client` for owned desired proposals and
-execution reports, and `encode_server`/`decode_server` for authoritative
-observations. Their record
-types share resource values, not an envelope that permits either direction.
-`state::validation::validate_spec` checks resource configuration separately:
-a valid desired envelope with an invalid configuration requires a scoped
-rejection, not a malformed-frame failure. Connection owners enforce revision
-history, immutable identity, capabilities and authorization.
+Validate resource configuration separately from the envelope. Reject an
+unsupported configuration for that intent without changing a live binding.
 
 ## Extensible RTP descriptions
 

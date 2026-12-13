@@ -17,9 +17,9 @@ avoid assumptions tied to one executor or operating system.
 
 ## Fabric packet wire contract
 
-Use the [FabricPacket wire reference](docs/fabric-packet.md) to implement a
-compatible native payload reader or writer. It defines the binding agreement,
-packet layout and extension registry separately from the WAN RTP projection.
+The [FabricPacket reference](docs/fabric-packet.md) describes the internal
+packet layout and extension registry. Endpoint RTP and authenticated WAN RTP
+have their own negotiated wire layouts.
 
 ## Fabric packet timing
 

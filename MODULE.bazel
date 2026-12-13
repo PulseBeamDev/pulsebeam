@@ -208,28 +208,6 @@ CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam"}
 LLVM_AR = "@llvm_toolchain_llvm//:bin/llvm-ar"
 LLVM_AR_ENV = {"AR": "$(execpath " + LLVM_AR + ")"}
 LLVM_AR_INJECTIONS = {LLVM_AR: "@llvm_toolchain_llvm"}
-QUICHE_CLANG = "@llvm_toolchain_llvm//:bin/clang"
-QUICHE_LIBCLANG = "@llvm_toolchain_llvm//:lib/libclang.so.20.1.8"
-crate.annotation(
-    crate = "boring-sys",
-    version = "=5.6.1",
-    repositories = ["crates"],
-    build_script_tools = CMAKE_TOOLS + [QUICHE_CLANG, QUICHE_LIBCLANG, "@llvm_toolchain_llvm//:clang", "@llvm_toolchain_llvm//:clang_headers"],
-    build_script_toolchains = CMAKE_TOOLCHAINS,
-    build_script_env = CMAKE_ENV | {
-        "CLANG_PATH": "$(execpath " + QUICHE_CLANG + ")",
-        "LIBCLANG_PATH": "$(execpath " + QUICHE_LIBCLANG + ")",
-    },
-    label_injections = CMAKE_INJECTIONS | {QUICHE_CLANG: "@llvm_toolchain_llvm"},
-)
-# Keep recovery and certificate validity on the endpoint's supplied clocks.
-crate.annotation(
-    crate = "quiche",
-    version = "=0.30.1",
-    repositories = ["crates"],
-    patches = ["//tools:patches/quiche-explicit-time.patch"],
-    patch_args = ["-p1"],
-)
 crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS | LLVM_AR_INJECTIONS, repositories = ["crates"])
 # The Darwin C++ toolchain archives with libtool. rules_rust drops it for
 # Cargo build scripts, which would otherwise find an undeclared ar on PATH.

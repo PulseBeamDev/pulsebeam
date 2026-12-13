@@ -1,6 +1,10 @@
-# FabricPacket wire reference
+# FabricPacket reference
 
-A Native endpoint and edge exchange one canonical FabricPacket byte image per logical packet. Native DATA carries that image in one unordered, zero-retransmit SCTP binary message or in the existing QUIC DATAGRAM Whole/Slice framing. Decode the complete image using the agreement installed for the binding and direction. The Native DATA binding must explicitly select `packet_format = 1`; a bare DATA_V1 record is not accepted. DATA_V1 remains the descriptor-free payload and carries timestamps in its bound capture clock. The dependency descriptor, when negotiated, belongs to packet extension 2. The Native DATA binding does not authorize endpoints to supply the Absolute Capture Time extension. The image is not an RTP packet or an SCTP header. The inter-node adapter still projects the typed packet into the existing authenticated RTP window format. WebRTC media continues to use its existing RTP formats.
+Fabric uses a typed packet image to share payloads and metadata across
+forwarding decisions. Decode a serialized image only with the installed
+profile and direction. The image is not an RTP packet or an SCTP header.
+WebRTC media uses negotiated RTP. A topic on a WebRTC data channel carries
+one RTP packet per binary message, not a serialized FabricPacket.
 
 ## Packet layout (major 1)
 
@@ -50,5 +54,3 @@ Ignore unknown supported-only bits during negotiation. Never skip an unknown or 
 Directional video DD negotiation distinguishes a source that emits no DD from one that emits DD on every nonempty packet. A destination that accepts DD can bind either source; a destination that requires DD can bind only an emitting source. An emitting source cannot bind a destination that does not accept DD. Emitting agreements require extension 2 on every nonempty video packet. Do not infer a source's dependency graph from an RTP marker or from its scalability-mode name.
 
 Video payloads keep their negotiated packetization: H.264 single NAL, STAP-A, or FU-A; VP8 and VP9 RTP payload descriptors; or AV1 RTP aggregation headers with OBU elements. Later spatial frames can share the same timestamp as the first. The marker terminates the transmitted picture; DD first and last flags delimit individual frames. A filtered projection preserves required ancestors and rewrites DD in the destination frame-number space rather than attaching a second descriptor.
-
-A maximum DATA packet across the full profile, with a 96-byte descriptor, both DATA capture-clock fields and 16-byte Absolute Capture Time, uses 1,186 bytes (12 header, 116 extension block and 1,058 payload), before native binding overhead. It exceeds the 1,147-byte native QUIC Whole limit. Slice carriage preserves the full logical image rather than resizing the record or stripping metadata to fit a path.

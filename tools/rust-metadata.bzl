@@ -26,7 +26,6 @@ CARGO_METADATA_INPUTS = [
     "//agents/pulsebeam-agent-core:cargo_metadata_inputs",
     "//agents/pulsebeam-agent-web:cargo_metadata_inputs",
     "//agents/pulsebeam-agent-native:cargo_metadata_inputs",
-    "//agents/pulsebeam-agent-quic:cargo_metadata_inputs",
     "//agents/pulsebeam-agent-lite:cargo_metadata_inputs",
     "//tools/rust/wasm_proof:cargo_metadata_inputs",
     "//tools/verus:cargo_metadata_inputs",
