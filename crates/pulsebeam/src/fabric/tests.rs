@@ -258,7 +258,8 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone());
+    let publisher = actor.publisher(Profile::H264, None, Some(signal)).unwrap();
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
     assert!(
@@ -284,6 +285,14 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     turn(&mut service);
     assert_eq!(original.install_state(), InstallState::Installed);
     assert_eq!(duplicate.install_state(), InstallState::Refused);
+    assert!(refresh.take(0, || false));
+    original.request_refresh();
+    assert!(!refresh.take(0, || true));
+    original.request_refresh();
+    assert!(refresh.take(0, || false));
+    assert!(!refresh.take(0, || false));
+    original.request_refresh();
+    assert!(!refresh.take(0, || true));
     let held = subscriber.try_receive().unwrap();
     assert_eq!(held.authority.id(), original.id());
     assert!(subscriber.try_receive().is_none());
@@ -292,11 +301,13 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     // not remove the new match that the driver has installed for the pair.
     let replacement = control.try_install(&source, &sink, grant.clone()).unwrap();
     original.revoke();
+    assert!(!refresh.take(0, || false));
     assert!(!held.authority.is_live());
     publisher.publish(packet(2, None));
     turn(&mut service);
     assert!(replacement.is_live());
     assert_ne!(replacement.id(), held.authority.id());
+    assert!(refresh.take(0, || false));
     assert_eq!(
         subscriber.try_receive().unwrap().authority.id(),
         replacement.id()

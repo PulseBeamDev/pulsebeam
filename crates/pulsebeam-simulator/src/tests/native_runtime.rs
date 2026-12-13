@@ -1157,9 +1157,19 @@ fn relay_error(error: impl std::fmt::Debug) -> anyhow::Error {
 
 #[test]
 fn native_claims_h264_and_av1_senders_after_join() {
+    mixed_codec_slots(NATIVE_RUNTIME_SEED);
+}
+
+#[test]
+fn native_claims_h264_and_av1_with_reordered_entry() {
+    // The first H.264 delta can reach the receiver before its DD template.
+    mixed_codec_slots(308);
+}
+
+fn mixed_codec_slots(default_seed: u64) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse().expect("simulation seed must be a u64"))
-        .unwrap_or(NATIVE_RUNTIME_SEED);
+        .unwrap_or(default_seed);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);

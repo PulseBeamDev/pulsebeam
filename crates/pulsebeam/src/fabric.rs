@@ -432,20 +432,40 @@ pub(crate) struct RefreshSignal {
     clippy::disallowed_types,
     reason = "pending refresh borrows, but never owns, match authority"
 )]
-pub(crate) struct RefreshInbox(Receiver<Weak<Authority>>);
+pub(crate) struct RefreshInbox {
+    inbox: Receiver<Weak<Authority>>,
+    deferred: Option<Weak<Authority>>,
+}
 
 impl RefreshInbox {
     pub(crate) fn channel(wake: Waker) -> (RefreshSignal, Self) {
         let (pending, inbox) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
-        (RefreshSignal { pending, wake }, Self(inbox))
+        (
+            RefreshSignal { pending, wake },
+            Self {
+                inbox,
+                deferred: None,
+            },
+        )
     }
 
-    pub(crate) fn take(&mut self, unix_now: u64) -> bool {
-        self.0
-            .try_recv()
-            .ok()
-            .and_then(|authority| authority.upgrade())
-            .is_some_and(|authority| Match(authority).is_live_at(unix_now))
+    pub(crate) fn take(&mut self, unix_now: u64, defer: impl FnOnce() -> bool) -> bool {
+        // A receiver can lose the entry requested at installation. Coalesce
+        // subsequent demand, but recheck its exact authority at dispatch.
+        let live = |weak: &Weak<Authority>| {
+            weak.upgrade()
+                .is_some_and(|authority| Match(authority).is_live_at(unix_now))
+        };
+        let pending = self.inbox.try_recv().ok().filter(live);
+        let previous = self.deferred.take();
+        let Some(request) = pending.or_else(|| previous.filter(live)) else {
+            return false;
+        };
+        if defer() {
+            self.deferred = Some(request);
+            return false;
+        }
+        true
     }
 }
 

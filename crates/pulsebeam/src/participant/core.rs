@@ -1679,16 +1679,17 @@ impl Connection {
         }
     }
 
-    pub(crate) fn take_direct_refreshes(
-        &mut self,
-    ) -> impl Iterator<Item = FabricSourceHandle> + '_ {
+    pub(crate) fn take_direct_refreshes<'a>(
+        &'a mut self,
+        mut defer: impl FnMut(FabricSourceHandle) -> bool + 'a,
+    ) -> impl Iterator<Item = FabricSourceHandle> + 'a {
         let unix_now = native_data::unix_now();
         self.media_ingress.values_mut().filter_map(move |binding| {
             let source = binding.publisher_source?;
             binding
                 .direct_refresh
                 .as_mut()?
-                .take(unix_now)
+                .take(unix_now, || defer(source))
                 .then_some(source)
         })
     }

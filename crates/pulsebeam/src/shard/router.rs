@@ -456,15 +456,18 @@ struct FabricRefresh {
 }
 
 impl FabricRefresh {
+    fn blocked_until(&self, now: Instant) -> Option<Instant> {
+        self.last_requested?
+            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+            .filter(|until| *until > now)
+    }
+
     fn request(
         &mut self,
         now: pulsebeam_runtime::time::Instant,
         send: impl FnOnce(u32) -> bool,
     ) -> bool {
-        if self.last_requested.is_some_and(|last| {
-            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-        }) || !send(self.primary_ssrc.get())
-        {
+        if self.blocked_until(now).is_some() || !send(self.primary_ssrc.get()) {
             return false;
         }
         self.last_requested = Some(now);
@@ -3151,6 +3154,18 @@ impl ShardRuntime {
         publisher_sends.iter().any(|hop| {
             hop.lifetime.is_live() && hop.route.tx.is_live() && now < hop.route.tx.expires()
         })
+    }
+
+    pub(super) fn publisher_refresh_deadline(
+        &self,
+        source: FabricSourceHandle,
+        now: Instant,
+    ) -> Option<Instant> {
+        let FabricIngress::Publisher { refresh, .. } = &self.fabric_sources.get(&source)?.ingress
+        else {
+            return None;
+        };
+        refresh.as_ref()?.blocked_until(now)
     }
 
     pub(super) fn request_interested_publisher_refresh(

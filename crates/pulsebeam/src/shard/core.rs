@@ -3964,8 +3964,17 @@ impl ShardExecution {
         runtime: &mut ShardRuntime,
         owner: &mut crate::participant::Connection,
         now: Instant,
-    ) {
-        let sources = owner.take_direct_refreshes().collect::<Vec<_>>();
+    ) -> Option<Instant> {
+        let mut deadline: Option<Instant> = None;
+        let sources = owner
+            .take_direct_refreshes(|source| {
+                let Some(until) = runtime.publisher_refresh_deadline(source, now) else {
+                    return false;
+                };
+                deadline = Some(deadline.map_or(until, |at| at.min(until)));
+                true
+            })
+            .collect::<Vec<_>>();
         for source in sources {
             if owner.fabric_source_authorized(source) {
                 runtime.request_interested_publisher_refresh(source, now, |ssrc| {
@@ -3973,6 +3982,7 @@ impl ShardExecution {
                 });
             }
         }
+        deadline
     }
 
     fn fabric_refresh_receiver_authorized(&mut self, participant: ParticipantHandle) -> bool {
@@ -5095,7 +5105,7 @@ impl ShardExecution {
             connection_id: participant.connection_id,
             handle: key,
         };
-        Self::poll_direct_refreshes(&mut self.runtime, participant, now);
+        let refresh_deadline = Self::poll_direct_refreshes(&mut self.runtime, participant, now);
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
         sink.media_clock = self.global_clock.as_ref();
         let direct_deadline = participant.drain_direct_rtp(now);
@@ -5103,6 +5113,7 @@ impl ShardExecution {
             .poll(now, &mut sink)
             .into_iter()
             .chain(direct_deadline)
+            .chain(refresh_deadline)
             .min();
         self.drain_participant_network(key, udp);
         if let Some(deadline) = deadline
