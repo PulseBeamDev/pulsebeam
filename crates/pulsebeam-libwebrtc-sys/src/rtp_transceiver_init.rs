@@ -27,9 +27,6 @@ impl Clone for RtpTransceiverInit {
     fn clone(&self) -> Self {
         Self::from_native(ffi::rtp_transceiver_init_clone(self.native()))
     }
-    fn clone_from(&mut self, source: &Self) {
-        ffi::rtp_transceiver_init_assign(self.native.pin_mut(), source.native());
-    }
 }
 impl RtpTransceiverInit {
     fn from_native(native: cxx::UniquePtr<ffi::NativeRtpTransceiverInit>) -> Self {

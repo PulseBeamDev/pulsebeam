@@ -219,10 +219,6 @@ std::unique_ptr<NativeRtpTransceiver> peer_add_video_transceiver(
     const NativePeerConnection& peer, const NativeVideoTrack& track,
     std::uint8_t direction, rust::Slice<const rust::String> rids,
     std::uint8_t& error_type, rust::String& error) noexcept;
-std::unique_ptr<NativeRtpTransceiver> peer_take_transceiver(
-    const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept;
-std::unique_ptr<NativeRtpReceiver> peer_take_receiver(
-    const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept;
 std::unique_ptr<NativeRtpTransceiver> wrap_rtp_transceiver(
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) noexcept;
 bool rtp_receiver_request_keyframe(
@@ -276,7 +272,6 @@ bool rtp_transceiver_mid(const NativeRtpTransceiver& transceiver,
 bool rtp_sender_same_resource(const NativeRtpSender& first, const NativeRtpSender& second) noexcept;
 bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpReceiver& second) noexcept;
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept;
-bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept;
 std::uint32_t rtp_sender_ssrc(const NativeRtpSender& sender) noexcept;
 rust::Vec<std::uint8_t> rtp_receiver_id_bytes(const NativeRtpReceiver&) noexcept;
 rust::String rtp_sender_id(const NativeRtpSender& sender) noexcept;

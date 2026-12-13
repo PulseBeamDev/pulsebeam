@@ -532,19 +532,6 @@ impl MediaType {
             Self::Other(value) => value,
         }
     }
-
-    /// Forward native conversion for Audio/Video/Data. Unsupported and Any
-    /// enter a native assertion branch and are explicitly rejected as `None`.
-    pub fn native_name(self) -> Option<String> {
-        let mut name = String::new();
-        ffi::media_type_to_string(self.to_native(), &mut name).then_some(name)
-    }
-    /// SDK AbslStringify, with the same native conversion safety boundary.
-    pub fn native_string(self) -> Option<String> {
-        let mut valid = false;
-        let text = ffi::rtp_media_type_string(self.to_native(), &mut valid);
-        valid.then_some(text)
-    }
 }
 impl crate::PeerConnection {
     pub fn transceivers(&self) -> Result<Vec<RtpTransceiver>, PeerError> {

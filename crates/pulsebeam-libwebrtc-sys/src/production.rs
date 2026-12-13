@@ -734,7 +734,7 @@ impl<R: SessionRuntime> Session<R> {
         let event = crate::ffi::peer_take_event(inner.native());
         let event = match event.kind {
             9 => {
-                let native = crate::ffi::peer_take_data_channel(inner.native(), event.operation_id);
+                let native = event.channel;
                 assert!(
                     !native.is_null(),
                     "native adapter lost a remote data channel"
@@ -746,7 +746,7 @@ impl<R: SessionRuntime> Session<R> {
                 SessionEvent::DataChannel { channel, label }
             }
             10 => {
-                let native = crate::ffi::peer_take_transceiver(inner.native(), event.operation_id);
+                let native = event.transceiver;
                 assert!(
                     !native.is_null(),
                     "native adapter lost a remote transceiver"
@@ -760,7 +760,7 @@ impl<R: SessionRuntime> Session<R> {
                 }
             }
             11 => {
-                let native = crate::ffi::peer_take_receiver(inner.native(), event.operation_id);
+                let native = event.receiver;
                 assert!(!native.is_null(), "native adapter lost a removed receiver");
                 let value = RtpReceiver::from_native(native, inner.clone());
                 let receiver = self.insert_receiver(peer, value)?;
@@ -2020,116 +2020,5 @@ impl<R: SessionRuntime> Drop for Session<R> {
         let _ = self.shutdown();
         // Field order releases observers/sinks, RTP handles, sources and peers
         // before the factory releases its existing engine role threads.
-    }
-}
-
-#[cfg(test)]
-mod retention_tests {
-    use super::*;
-    use crate::{SignalingState, ffi};
-
-    fn threaded_peer() -> (Session, SessionPeerId) {
-        let mut session = Session::new(SessionConfig::default()).unwrap();
-        let peer = session.create_peer(Default::default()).unwrap();
-        (session, peer)
-    }
-    #[test]
-    fn arrival_id_collision_does_not_retire_pending_stats() {
-        // Narrow bookkeeping regression, not simulated data-channel delivery.
-        // Arrival IDs and operation IDs deliberately occupy different spaces.
-        let world =
-            crate::ControlledWorld::acquire(919, std::time::Duration::from_secs(3)).unwrap();
-        let network = world.create_network().unwrap();
-        let endpoint = network
-            .register_endpoint(std::net::Ipv4Addr::new(10, 91, 9, 1).into())
-            .unwrap();
-        let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
-        let mut session = Session::with_runtime(runtime, SessionConfig::default())
-            .build()
-            .unwrap();
-        let peer = session.create_peer(Default::default()).unwrap();
-        // A real SDK all-track request, explicitly assigned ID 1 to collide
-        // with the observer fixture's first data-channel arrival ID.
-        assert_eq!(
-            ffi::peer_request_stats(session.peer(peer).unwrap().inner.native(), 1),
-            0
-        );
-        assert!(ffi::test_peer_control_observations(
-            session.peer(peer).unwrap().inner.native(),
-            0,
-            true
-        ));
-        let mut arrival = false;
-        while let Some(event) = session.try_peer_event(peer).unwrap() {
-            if matches!(event, SessionEvent::DataChannel { .. }) {
-                arrival = true;
-                break;
-            }
-        }
-        assert!(arrival);
-        assert_eq!(
-            session
-                .peer_event_observation(peer)
-                .unwrap()
-                .pending_operations,
-            1
-        );
-        assert_eq!(world.now(), std::time::Duration::from_secs(3));
-        session.close_peer(peer).unwrap();
-        let mut terminals = 0;
-        while let Some(event) = session.try_peer_event(peer).unwrap() {
-            match event {
-                SessionEvent::OperationComplete(done) if done.operation_id.get() == 1 => {
-                    assert!(done.result.is_err());
-                    terminals += 1;
-                }
-                SessionEvent::Stats(stats) if stats.operation_id.get() == 1 => terminals += 1,
-                _ => {}
-            }
-        }
-        assert_eq!(terminals, 1);
-        world.pump(256);
-        assert!(session.try_peer_event(peer).unwrap().is_none());
-        assert_eq!(world.now(), std::time::Duration::from_secs(3));
-    }
-    #[test]
-    fn observer_control_backlog_is_bounded_and_states_are_callback_snapshots() {
-        // These are binding observer-unit injections, not wire/transport proof.
-        for (bytes, arrivals) in [(32, false), (4096, false), (0, true)] {
-            let (mut session, peer) = threaded_peer();
-            assert!(ffi::test_peer_control_observations(
-                session.peer(peer).unwrap().inner.native(),
-                bytes,
-                arrivals
-            ));
-            let before = session.peer_event_observation(peer).unwrap();
-            assert!(before.retained_control_events <= 132);
-            assert!(before.coalesced_advisories >= 199);
-            assert!(before.dropped_control_events > 0);
-            if bytes == 4096 {
-                assert!(before.retained_control_events < 128);
-            }
-            // Engine signaling is still Stable: queued notification must retain
-            // the supplied callback-time HaveLocalOffer, not sample it later.
-            assert!(matches!(
-                session.try_peer_event(peer).unwrap(),
-                Some(SessionEvent::SignalingStateChanged(
-                    SignalingState::HaveLocalOffer
-                ))
-            ));
-            session.close_peer(peer).unwrap();
-            assert_eq!(
-                session
-                    .peer_event_observation(peer)
-                    .unwrap()
-                    .retained_control_events,
-                0
-            );
-            assert!(matches!(
-                session.try_peer_event(peer).unwrap(),
-                Some(SessionEvent::Closed)
-            ));
-            assert!(session.try_peer_event(peer).unwrap().is_none());
-        }
     }
 }

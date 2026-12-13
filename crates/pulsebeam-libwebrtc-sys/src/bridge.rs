@@ -1,9 +1,5 @@
 use super::*;
 
-fn copy_native_bytes(data: &[u8]) -> Vec<u8> {
-    data.to_vec()
-}
-
 // The fixed C++ ABI includes native-only entries and callback parameter lists.
 #[allow(dead_code, clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "pulsebeam::webrtc_sys")]
@@ -346,6 +342,9 @@ pub(super) mod ffi {
     }
 
     struct FfiPeerEvent {
+        channel: UniquePtr<NativeDataChannel>,
+        transceiver: UniquePtr<NativeRtpTransceiver>,
+        receiver: UniquePtr<NativeRtpReceiver>,
         stats_report: UniquePtr<NativeRtcStatsReport>,
         stats_timestamp_us: i64,
         kind: u8,
@@ -419,7 +418,6 @@ pub(super) mod ffi {
         Dummy,
     }
     extern "Rust" {
-        fn copy_native_bytes(data: &[u8]) -> Vec<u8>;
         type RustEncodedVideoObserver;
         fn encoded_video_observer_closed(source: &RustEncodedVideoObserver);
         fn encoded_video_frame_observed(
@@ -537,7 +535,6 @@ pub(super) mod ffi {
     }
 
     unsafe extern "C++" {
-        include!("pulsebeam-webrtc-sys/native/probe.h");
         include!("pulsebeam-webrtc-sys/native/execution.h");
         include!("pulsebeam-webrtc-sys/native/event_log.h");
         include!("pulsebeam-webrtc-sys/native/network.h");
@@ -608,7 +605,6 @@ pub(super) mod ffi {
         fn video_frame_info(frame: &NativeVideoFrame) -> FfiVideoFrameInfo;
         fn video_frame_copy_i420(frame: &NativeVideoFrame, output: &mut [u8]) -> bool;
         type NativeVideoFrame;
-        type NativeEncodedVideoFrame;
         type NativeEncodedImageCallback;
         type NativePeerConnectionFactory;
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
@@ -636,18 +632,11 @@ pub(super) mod ffi {
             kind: i32,
             sender: bool,
         ) -> Vec<FfiRtpCodecCapabilityFields>;
-        fn rtp_direction_string(direction: i32) -> Vec<u8>;
-        fn rtp_scalability_modes_all() -> Vec<u8>;
-        fn rtp_scalability_mode_string(present: bool, mode: u8, valid: &mut bool) -> Vec<u8>;
         type NativeRtpTransceiverInit;
         fn rtp_transceiver_init_default() -> UniquePtr<NativeRtpTransceiverInit>;
         fn rtp_transceiver_init_clone(
             source: &NativeRtpTransceiverInit,
         ) -> UniquePtr<NativeRtpTransceiverInit>;
-        fn rtp_transceiver_init_assign(
-            target: Pin<&mut NativeRtpTransceiverInit>,
-            source: &NativeRtpTransceiverInit,
-        );
         fn rtp_transceiver_init_direction(value: &NativeRtpTransceiverInit) -> i32;
         fn rtp_transceiver_init_set_direction(
             value: Pin<&mut NativeRtpTransceiverInit>,
@@ -686,7 +675,6 @@ pub(super) mod ffi {
         type NativeRtpEncoding;
         fn rtp_encoding_default() -> UniquePtr<NativeRtpEncoding>;
         fn rtp_encoding_clone(source: &NativeRtpEncoding) -> UniquePtr<NativeRtpEncoding>;
-        fn rtp_encoding_assign(target: Pin<&mut NativeRtpEncoding>, source: &NativeRtpEncoding);
         fn rtp_encoding_equal(lhs: &NativeRtpEncoding, rhs: &NativeRtpEncoding) -> bool;
         fn rtp_encoding_fields(value: &NativeRtpEncoding) -> FfiRtpEncodingFields;
         fn rtp_encoding_set_ssrc(value: Pin<&mut NativeRtpEncoding>, present: bool, input: u32);
@@ -717,7 +705,6 @@ pub(super) mod ffi {
             present: bool,
             mode: &[u8],
         );
-        fn rtp_media_type_string(type_code: i32, valid: &mut bool) -> String;
         include!("pulsebeam-webrtc-sys/native/stats.h");
         type NativeRtcStatsReport;
         fn rtc_stats_report_json(value: &NativeRtcStatsReport, bytes: &mut Vec<u8>) -> bool;
@@ -731,8 +718,6 @@ pub(super) mod ffi {
         type NativeRtpReceiver;
         type NativeRtpTransceiver;
         type NativeTransceiverList;
-
-        fn bridge_identity() -> &'static str;
 
         fn new_manual_clock(initial_time_us: i64) -> UniquePtr<NativeManualClock>;
         fn manual_clock_time_us(clock: &NativeManualClock) -> i64;
@@ -858,12 +843,6 @@ pub(super) mod ffi {
         fn new_builtin_video_decoder_factory() -> UniquePtr<NativeVideoDecoderFactory>;
         fn video_scalability_mode_valid(name: &str) -> bool;
         fn same_video_codec(offer: &FfiCodecFormat, requested: &FfiCodecFormat) -> bool;
-        fn native_encoded_frame_width(frame: &NativeEncodedVideoFrame) -> u32;
-        fn native_encoded_frame_height(frame: &NativeEncodedVideoFrame) -> u32;
-        fn native_encoded_frame_rtp_timestamp(frame: &NativeEncodedVideoFrame) -> u32;
-        fn native_encoded_frame_key(frame: &NativeEncodedVideoFrame) -> bool;
-        fn native_encoded_frame_qp(frame: &NativeEncodedVideoFrame) -> i32;
-        fn native_encoded_frame_data(frame: &NativeEncodedVideoFrame) -> Vec<u8>;
         fn encoded_callback_dropped(
             callback: &NativeEncodedImageCallback,
             timestamp: u32,
@@ -950,16 +929,6 @@ pub(super) mod ffi {
         ) -> u8;
         fn peer_take_event(peer: &NativePeerConnection) -> FfiPeerEvent;
         fn peer_event_observation(peer: &NativePeerConnection) -> FfiPeerEventObservation;
-        fn test_peer_control_observations(
-            peer: &NativePeerConnection,
-            message_bytes: u32,
-            arrivals: bool,
-        ) -> bool;
-        fn peer_take_data_channel(
-            peer: &NativePeerConnection,
-            arrival_id: u64,
-        ) -> UniquePtr<NativeDataChannel>;
-        fn factory_in_native_execution_context(factory: &NativePeerConnectionFactory) -> bool;
         fn factory_control_call_allowed(factory: &NativePeerConnectionFactory) -> bool;
         fn peer_control_call_allowed(peer: &NativePeerConnection) -> bool;
         fn close_peer_connection(peer: &NativePeerConnection) -> bool;
@@ -1158,14 +1127,6 @@ pub(super) mod ffi {
             error_type: &mut u8,
             error: &mut String,
         ) -> UniquePtr<NativeRtpTransceiver>;
-        fn peer_take_transceiver(
-            peer: &NativePeerConnection,
-            arrival_id: u64,
-        ) -> UniquePtr<NativeRtpTransceiver>;
-        fn peer_take_receiver(
-            peer: &NativePeerConnection,
-            arrival_id: u64,
-        ) -> UniquePtr<NativeRtpReceiver>;
         fn rtp_transceiver_sender(transceiver: &NativeRtpTransceiver)
         -> UniquePtr<NativeRtpSender>;
         fn rtp_transceiver_receiver(
@@ -1216,7 +1177,6 @@ pub(super) mod ffi {
             first: &NativeRtpTransceiver,
             second: &NativeRtpTransceiver,
         ) -> bool;
-        fn media_type_to_string(kind: i32, name: &mut String) -> bool;
         fn rtp_sender_ssrc(sender: &NativeRtpSender) -> u32;
         fn rtp_sender_generate_keyframe(
             sender: &NativeRtpSender,

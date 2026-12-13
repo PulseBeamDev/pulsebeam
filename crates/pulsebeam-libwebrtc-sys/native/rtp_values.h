@@ -7,7 +7,6 @@
 #include "api/rtp_transceiver_interface.h"
 #include "rust/cxx.h"
 namespace pulsebeam::webrtc_sys {
-rust::String rtp_media_type_string(std::int32_t type, bool& valid) noexcept;
 struct FfiRtpEncodingFields;
 class NativeRtpSender;
 
@@ -21,7 +20,6 @@ class NativeRtpEncoding final {
 };
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_default() noexcept;
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_clone(const NativeRtpEncoding& source) noexcept;
-void rtp_encoding_assign(NativeRtpEncoding& target, const NativeRtpEncoding& source) noexcept;
 bool rtp_encoding_equal(const NativeRtpEncoding& lhs, const NativeRtpEncoding& rhs) noexcept;
 FfiRtpEncodingFields rtp_encoding_fields(const NativeRtpEncoding& value) noexcept;
 void rtp_encoding_set_ssrc(NativeRtpEncoding& value, bool present, std::uint32_t input) noexcept;
@@ -43,7 +41,6 @@ class NativeRtpTransceiverInit final {
 };
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_default() noexcept;
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_clone(const NativeRtpTransceiverInit& source) noexcept;
-void rtp_transceiver_init_assign(NativeRtpTransceiverInit& target, const NativeRtpTransceiverInit& source) noexcept;
 std::int32_t rtp_transceiver_init_direction(const NativeRtpTransceiverInit& value) noexcept;
 void rtp_transceiver_init_set_direction(NativeRtpTransceiverInit& value, std::int32_t direction) noexcept;
 std::size_t rtp_transceiver_init_encodings_len(const NativeRtpTransceiverInit& value) noexcept;
@@ -63,9 +60,6 @@ struct FfiRtpCodecCapabilityFields;
 FfiRtpCodecCapabilityFields rtp_codec_capability_fields(webrtc::RtpCodecCapability codec) noexcept;
 rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
     const NativePeerConnectionFactory& factory, std::int32_t kind, bool sender) noexcept;
-rust::Vec<std::uint8_t> rtp_direction_string(std::int32_t direction) noexcept;
-rust::Vec<std::uint8_t> rtp_scalability_modes_all() noexcept;
-rust::Vec<std::uint8_t> rtp_scalability_mode_string(bool present, std::uint8_t mode, bool& valid) noexcept;
 class NativeRtpParameters final {
  public:
   explicit NativeRtpParameters(webrtc::RtpParameters value) : value_(std::move(value)) {}

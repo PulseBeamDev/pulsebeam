@@ -785,15 +785,8 @@ fn simulated_stun_gathers_server_reflexive_candidates() {
             .unwrap();
         start_gathering(&mut || pump(&world, &network), &mut session, peer);
         let mut responded = false;
-        let mut gathered = false;
         for _ in 0..10_000 {
             assert!(!world.pump(1024).blocked);
-            while let Some(event) = session.try_peer_event(peer).unwrap() {
-                gathered |= matches!(
-                    event,
-                    SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-                );
-            }
             while let Some(packet) = network.next_packet() {
                 if packet.destination == server_socket.local_address() {
                     network.deliver(packet.id).unwrap();
@@ -821,16 +814,24 @@ fn simulated_stun_gathers_server_reflexive_candidates() {
                     network.deliver(packet.id).unwrap();
                 }
             }
-            if responded && gathered {
+            if responded
+                && session.peer_ice_gathering_state(peer).unwrap() == IceGatheringState::Complete
+            {
                 break;
             }
             world.advance(Duration::from_millis(1)).unwrap();
         }
         assert!(responded, "no STUN Binding Request reached the fixture");
-        assert!(
-            gathered,
-            "ICE gathering did not complete after the Binding Success"
-        );
+        let retained = session.peer_event_observation(peer).unwrap();
+        assert!(retained.coalesced_advisories > 0);
+        assert_eq!(retained.dropped_control_events, 0);
+        let mut gathering = Vec::new();
+        while let Some(event) = session.try_peer_event(peer).unwrap() {
+            if let SessionEvent::IceGatheringStateChanged(state) = event {
+                gathering.push(state);
+            }
+        }
+        assert_eq!(gathering, [IceGatheringState::Complete]);
         assert!(
             session
                 .descriptions(peer)

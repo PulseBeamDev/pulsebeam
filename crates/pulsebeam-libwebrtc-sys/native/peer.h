@@ -159,14 +159,6 @@ FfiDtlsStatus peer_sctp_dtls_status(const NativePeerConnection&) noexcept;
 FfiPeerEvent peer_take_event(const NativePeerConnection &peer) noexcept;
 FfiPeerEventObservation
 peer_event_observation(const NativePeerConnection &peer) noexcept;
-// Binding-only callback-retention unit hook, not transport evidence.
-bool test_peer_control_observations(const NativePeerConnection &peer,
-                                    std::uint32_t message_bytes,
-                                    bool arrivals) noexcept;
-std::unique_ptr<NativeDataChannel>
-peer_take_data_channel(const NativePeerConnection &peer,
-                       std::uint64_t arrival_id) noexcept;
-bool factory_in_native_execution_context(const NativePeerConnectionFactory &factory) noexcept;
 bool factory_control_call_allowed(const NativePeerConnectionFactory &factory) noexcept;
 bool peer_control_call_allowed(const NativePeerConnection &peer) noexcept;
 bool close_peer_connection(const NativePeerConnection &peer) noexcept;

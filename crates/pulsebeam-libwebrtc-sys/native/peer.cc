@@ -173,7 +173,12 @@ struct NotifyOnExit {
 };
 
 struct EventState {
-  using ReceiverArrival = webrtc::scoped_refptr<webrtc::RtpReceiverInterface>;
+  // Keep the channel with its notification, but defer observer registration
+  // until the session consumes it outside the callback and the queue lock.
+  struct QueuedEvent {
+    FfiPeerEvent event;
+    webrtc::scoped_refptr<webrtc::DataChannelInterface> channel = nullptr;
+  };
   explicit EventState(std::shared_ptr<ReadinessSignal> signal)
       : readiness(std::move(signal)) {}
 
@@ -209,7 +214,7 @@ struct EventState {
     std::lock_guard lock(mutex);
     if (pending.erase(event.operation_id) != 0) {
       if (event.operation_id == sdp_operation_id) sdp_operation_id = 0;
-      events.push_back(std::move(event));
+      events.push_back({std::move(event)});
     }
   }
 
@@ -220,12 +225,16 @@ struct EventState {
     return event.sdp.size() +
            event.address.size() + event.url.size() + event.message.size();
   }
-  bool PushControlLocked(FfiPeerEvent event) {
+  void Push(FfiPeerEvent event,
+            webrtc::scoped_refptr<webrtc::DataChannelInterface> channel = nullptr) {
+    NotifyOnExit notify{readiness};
+    std::lock_guard lock(mutex);
+    if (closed) return;
     if (Advisory(event.kind)) {
       // Replace the callback-time value, and put that value at its actual
       // observation position. Do not reinterpret an old queued notification.
       auto it = std::find_if(events.begin(), events.end(), [&](const auto& old) {
-        return old.kind == event.kind;
+        return old.event.kind == event.kind;
       });
       if (it != events.end()) {
         events.erase(it);
@@ -235,25 +244,12 @@ struct EventState {
       const auto bytes = ControlBytes(event);
       if (retained_controls >= 128 || bytes > 256 * 1024 - retained_control_bytes) {
         ++dropped_controls;
-        return false;
+        return;
       }
       ++retained_controls;
       retained_control_bytes += bytes;
     }
-    events.push_back(std::move(event));
-    return true;
-  }
-  void Push(FfiPeerEvent event) {
-    NotifyOnExit notify{readiness};
-    std::lock_guard lock(mutex);
-    if (!closed) PushControlLocked(std::move(event));
-  }
-  bool AdmitArrivalLocked(FfiPeerEvent event) {
-    if (data_channels.size() + transceivers.size() + receivers.size() >= 128) {
-      ++dropped_controls;
-      return false;
-    }
-    return PushControlLocked(std::move(event));
+    events.push_back({std::move(event), std::move(channel)});
   }
   FfiPeerEventObservation Observation() {
     std::lock_guard lock(mutex);
@@ -261,20 +257,19 @@ struct EventState {
     result.dropped_control_events = dropped_controls;
     result.coalesced_advisories = coalesced_advisories;
     result.retained_control_events = retained_controls;
-    for (const auto& event : events)
-      if (Advisory(event.kind)) ++result.retained_control_events;
+    for (const auto& item : events)
+      if (Advisory(item.event.kind)) ++result.retained_control_events;
     result.admitted_operations = admitted.size();
     result.pending_operations = pending.size();
     return result;
   }
 
-  FfiPeerEvent Take() {
+  QueuedEvent Take() {
     std::lock_guard lock(mutex);
-    if (events.empty()) {
-      return EmptyEvent();
-    }
-    FfiPeerEvent event = std::move(events.front());
+    if (events.empty()) return {};
+    auto item = std::move(events.front());
     events.pop_front();
+    const auto& event = item.event;
     if (!Advisory(event.kind) && event.kind != kOperationComplete &&
         event.kind != kStatsReport && event.kind != kClosed) {
       --retained_controls;
@@ -284,128 +279,41 @@ struct EventState {
       admitted.erase(event.operation_id);
       if (event.operation_id == stats_operation_id) stats_operation_id = 0;
     }
-    return event;
-  }
-
-  void AddDataChannel(
-      webrtc::scoped_refptr<webrtc::DataChannelInterface> channel) {
-    NotifyOnExit notify{readiness};
-    std::lock_guard lock(mutex);
-    if (closed) {
-      return;
-    }
-    const std::uint64_t arrival_id = next_data_channel_id++;
-    FfiPeerEvent event;
-    event.kind = kDataChannel;
-    event.operation_id = arrival_id;
-    if (AdmitArrivalLocked(std::move(event)))
-      data_channels.emplace(arrival_id, std::move(channel));
-  }
-
-  webrtc::scoped_refptr<webrtc::DataChannelInterface> TakeDataChannel(
-      std::uint64_t arrival_id) {
-    std::lock_guard lock(mutex);
-    auto found = data_channels.find(arrival_id);
-    if (found == data_channels.end()) {
-      return nullptr;
-    }
-    auto channel = std::move(found->second);
-    data_channels.erase(found);
-    return channel;
-  }
-
-  void AddTransceiver(
-      webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) {
-    NotifyOnExit notify{readiness};
-    std::lock_guard lock(mutex);
-    if (closed) {
-      return;
-    }
-    const std::uint64_t arrival_id = next_media_id++;
-    FfiPeerEvent event;
-    event.kind = kTrack;
-    event.operation_id = arrival_id;
-    if (AdmitArrivalLocked(std::move(event)))
-      transceivers.emplace(arrival_id, std::move(transceiver));
-  }
-
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> TakeTransceiver(
-      std::uint64_t arrival_id) {
-    std::lock_guard lock(mutex);
-    auto found = transceivers.find(arrival_id);
-    if (found == transceivers.end()) {
-      return nullptr;
-    }
-    auto transceiver = std::move(found->second);
-    transceivers.erase(found);
-    return transceiver;
-  }
-
-  void RemoveReceiver(ReceiverArrival receiver) {
-    NotifyOnExit notify{readiness};
-    std::lock_guard lock(mutex);
-    if (closed) {
-      return;
-    }
-    const std::uint64_t arrival_id = next_media_id++;
-    FfiPeerEvent event;
-    event.kind = kTrackRemoved;
-    event.operation_id = arrival_id;
-    if (AdmitArrivalLocked(std::move(event)))
-      receivers.emplace(arrival_id, std::move(receiver));
-  }
-
-  ReceiverArrival TakeReceiver(std::uint64_t arrival_id) {
-    std::lock_guard lock(mutex);
-    auto found = receivers.find(arrival_id);
-    if (found == receivers.end()) {
-      return {};
-    }
-    auto receiver = std::move(found->second);
-    receivers.erase(found);
-    return receiver;
+    return item;
   }
 
   void Close() {
     NotifyOnExit notify{readiness};
-    std::unordered_map<
-        std::uint64_t,
-        webrtc::scoped_refptr<webrtc::DataChannelInterface>> abandoned_channels;
-    std::unordered_map<
-        std::uint64_t,
-        webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
-        abandoned_transceivers;
-    std::unordered_map<std::uint64_t, ReceiverArrival> abandoned_receivers;
+    std::deque<QueuedEvent> abandoned;
     {
       std::lock_guard lock(mutex);
       if (closed) {
         return;
       }
       closed = true;
-      // Arrival handles are discarded below. Do not leave events referring
-      // to those handles, or expose new control deliveries through closed peer.
-      std::erase_if(events, [](const auto& event) {
-        return event.kind != kOperationComplete && event.kind != kStatsReport;
-      });
+      // Releasing the last SDK reference can re-enter callbacks. Drop all
+      // abandoned handles after unlocking, retaining only operation outcomes.
+      abandoned.swap(events);
+      for (auto& item : abandoned) {
+        if (item.event.kind == kOperationComplete || item.event.kind == kStatsReport)
+          events.push_back(std::move(item));
+      }
       retained_controls = 0;
       retained_control_bytes = 0;
       for (std::uint64_t operation_id : pending) {
-        events.push_back(ClosedOperation(operation_id));
+        events.push_back({ClosedOperation(operation_id)});
       }
       pending.clear();
       sdp_operation_id = 0;
-      abandoned_channels.swap(data_channels);
-      abandoned_transceivers.swap(transceivers);
-      abandoned_receivers.swap(receivers);
       FfiPeerEvent event;
       event.kind = kClosed;
-      events.push_back(std::move(event));
+      events.push_back({std::move(event)});
     }
   }
 
   const std::shared_ptr<ReadinessSignal> readiness;
   std::mutex mutex;
-  std::deque<FfiPeerEvent> events;
+  std::deque<QueuedEvent> events;
   std::size_t retained_controls = 0, retained_control_bytes = 0;
   std::uint64_t dropped_controls = 0, coalesced_advisories = 0;
   std::set<std::uint64_t> pending;
@@ -414,15 +322,6 @@ struct EventState {
   // Avoid queuing additional SDP callbacks behind an unfinished native create
   // operation: native close can discard those callback wrappers before invocation.
   std::uint64_t sdp_operation_id = 0;
-  std::unordered_map<std::uint64_t,
-                     webrtc::scoped_refptr<webrtc::DataChannelInterface>>
-      data_channels;
-  std::uint64_t next_data_channel_id = 1;
-  std::unordered_map<
-      std::uint64_t,
-      webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>> transceivers;
-  std::unordered_map<std::uint64_t, ReceiverArrival> receivers;
-  std::uint64_t next_media_id = 1;
   bool closed = false;
 };
 
@@ -441,17 +340,25 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
 
   void OnDataChannel(
       webrtc::scoped_refptr<webrtc::DataChannelInterface> channel) override {
-    state_->AddDataChannel(std::move(channel));
+    FfiPeerEvent event;
+    event.kind = kDataChannel;
+    state_->Push(std::move(event), std::move(channel));
   }
 
   void OnTrack(webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>
                    transceiver) override {
-    state_->AddTransceiver(std::move(transceiver));
+    FfiPeerEvent event;
+    event.kind = kTrack;
+    event.transceiver = wrap_rtp_transceiver(std::move(transceiver));
+    state_->Push(std::move(event));
   }
 
   void OnRemoveTrack(
       webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) override {
-    state_->RemoveReceiver(std::move(receiver));
+    FfiPeerEvent event;
+    event.kind = kTrackRemoved;
+    event.receiver = wrap_rtp_receiver(std::move(receiver));
+    state_->Push(std::move(event));
   }
 
   void OnConnectionChange(
@@ -1558,52 +1465,16 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection& peer,
 }
 
 FfiPeerEvent peer_take_event(const NativePeerConnection& peer) noexcept {
-  return peer.state()->events->Take();
+  auto item = peer.state()->events->Take();
+  if (item.channel) {
+    item.event.channel = wrap_data_channel(std::move(item.channel), peer.peer(),
+                                           peer.signaling_thread(), peer.readiness());
+  }
+  return std::move(item.event);
 }
 FfiPeerEventObservation peer_event_observation(const NativePeerConnection& peer) noexcept {
   return peer.state()->events->Observation();
 }
-// Binding-only unit hook: exercise the provided observer callback methods,
-// not a transport/media claim or a simulated native protocol implementation.
-bool test_peer_control_observations(const NativePeerConnection& peer,
-                                   std::uint32_t message_bytes,
-                                   bool arrivals) noexcept {
-  PeerObserver observer(peer.state()->events);
-  for (int i = 0; i < 200; ++i) {
-    observer.OnSignalingChange(i % 2 ?
-        webrtc::PeerConnectionInterface::kHaveLocalOffer :
-        webrtc::PeerConnectionInterface::kStable);
-  }
-  if (arrivals) {
-    auto channel = peer.peer()->CreateDataChannelOrError("retention-unit", nullptr);
-    if (!channel.ok()) return false;
-    for (int i = 0; i < 200; ++i) observer.OnDataChannel(channel.value());
-  } else {
-    const std::string message(message_bytes, 'x');
-    for (int i = 0; i < 200; ++i)
-      observer.OnIceCandidateError("unit", i, "stun:unit", 701, message);
-  }
-  return true;
-}
-
-std::unique_ptr<NativeDataChannel> peer_take_data_channel(
-    const NativePeerConnection& peer,
-    std::uint64_t arrival_id) noexcept {
-  auto channel = peer.state()->events->TakeDataChannel(arrival_id);
-  return wrap_data_channel(std::move(channel), peer.peer(),
-                           peer.signaling_thread(), peer.readiness());
-}
-
-std::unique_ptr<NativeRtpTransceiver> peer_take_transceiver(
-    const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept {
-  return wrap_rtp_transceiver(peer.state()->events->TakeTransceiver(arrival_id));
-}
-
-std::unique_ptr<NativeRtpReceiver> peer_take_receiver(
-    const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept {
-  return wrap_rtp_receiver(peer.state()->events->TakeReceiver(arrival_id));
-}
-
 bool peer_set_native_audio_enabled(const NativePeerConnection& peer,
                                    bool recording, bool enabled,
                                    rust::String& error) noexcept {
@@ -1630,12 +1501,6 @@ bool peer_set_native_audio_enabled(const NativePeerConnection& peer,
   return ok;
 }
 
-bool factory_in_native_execution_context(const NativePeerConnectionFactory& factory) noexcept {
-  const auto& state = factory.state();
-  // Current() may be a private codec queue. Synchronous destruction can wait
-  // on that queue even when it is not one of the three public role threads.
-  return state && (webrtc::TaskQueueBase::Current() || state->network_thread->IsCurrent() || state->signaling_thread->IsCurrent());
-}
 bool factory_control_call_allowed(const NativePeerConnectionFactory& factory) noexcept {
   const auto& state = factory.state();
   if (!state || state->signaling_thread->IsCurrent()) return true;

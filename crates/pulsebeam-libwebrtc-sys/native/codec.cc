@@ -54,12 +54,6 @@
 
 namespace pulsebeam::webrtc_sys {
 
-struct NativeEncodedVideoFrame::State {
-  std::uint32_t width = 0, height = 0, rtp_timestamp = 0;
-  bool key_frame = false;
-  std::int32_t qp = -1;
-  std::vector<std::uint8_t> data;
-};
 class NativeEncodedImageCallback final {
  public:
   webrtc::EncodedImageCallback *target = nullptr;
@@ -94,12 +88,6 @@ bool Matches(const webrtc::SdpVideoFormat& offer, const webrtc::SdpVideoFormat& 
   if (offer.name == "H264") return offer.IsSameCodec(request);
   return absl::EqualsIgnoreCase(offer.name, request.name) && offer.parameters == request.parameters;
 }
-rust::Vec<std::uint8_t> ToRust(const std::vector<std::uint8_t> &data) {
-  // Copy in Rust so a frame does not make per-byte vector ABI calls.
-  return copy_native_bytes(
-      rust::Slice<const std::uint8_t>(data.data(), data.size()));
-}
-
 static_assert(webrtc::kMaxSpatialLayers == 5 && webrtc::kMaxTemporalStreams == 4);
 FfiVideoBitrateAllocation AllocationFields(const webrtc::VideoBitrateAllocation& source) {
   FfiVideoBitrateAllocation result{};
@@ -293,14 +281,6 @@ class RustEncoderFactory final : public webrtc::VideoEncoderFactory {
 
 } // namespace
 
-NativeEncodedVideoFrame::NativeEncodedVideoFrame(
-    std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeEncodedVideoFrame::~NativeEncodedVideoFrame() = default;
-const NativeEncodedVideoFrame::State &
-NativeEncodedVideoFrame::state() const noexcept {
-  return *state_;
-}
 int32_t RustEncoder::RegisterEncodeCompleteCallback(
     webrtc::EncodedImageCallback *callback) {
   Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
@@ -867,30 +847,6 @@ bool video_scalability_mode_valid(rust::Str name) noexcept {
 bool same_video_codec(const FfiCodecFormat& offer, const FfiCodecFormat& requested) noexcept {
   return Matches(ToNative(offer), ToNative(requested));
 }
-std::uint32_t
-native_encoded_frame_width(const NativeEncodedVideoFrame &frame) noexcept {
-  return frame.state().width;
-}
-std::uint32_t
-native_encoded_frame_height(const NativeEncodedVideoFrame &frame) noexcept {
-  return frame.state().height;
-}
-std::uint32_t native_encoded_frame_rtp_timestamp(
-    const NativeEncodedVideoFrame &frame) noexcept {
-  return frame.state().rtp_timestamp;
-}
-bool native_encoded_frame_key(const NativeEncodedVideoFrame &frame) noexcept {
-  return frame.state().key_frame;
-}
-std::int32_t
-native_encoded_frame_qp(const NativeEncodedVideoFrame &frame) noexcept {
-  return frame.state().qp;
-}
-rust::Vec<std::uint8_t>
-native_encoded_frame_data(const NativeEncodedVideoFrame &frame) noexcept {
-  return ToRust(frame.state().data);
-}
-
 bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
                            rust::Slice<const std::uint8_t> data,
                            std::uint32_t width, std::uint32_t height,

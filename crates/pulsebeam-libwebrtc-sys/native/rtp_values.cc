@@ -1,7 +1,6 @@
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 #include <limits>
-#include "absl/strings/str_format.h"
 namespace pulsebeam::webrtc_sys {
 static_assert(std::numeric_limits<int>::digits == 31);
 namespace {
@@ -11,17 +10,10 @@ rust::Vec<std::uint8_t> RtpBytes(absl::string_view bytes) noexcept {
   for (unsigned char byte : bytes) output.push_back(byte);
   return output;
 }
-bool MimeKind(webrtc::MediaType kind) noexcept { return kind == webrtc::MediaType::AUDIO || kind == webrtc::MediaType::VIDEO || kind == webrtc::MediaType::DATA; }
 }
 
-rust::String rtp_media_type_string(std::int32_t type, bool& valid) noexcept {
-  const auto value = static_cast<webrtc::MediaType>(type); valid = MimeKind(value);
-  if (!valid) return rust::String();
-  return rust::String(absl::StrFormat("%v", value));
-}
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_default() noexcept { return std::make_unique<NativeRtpEncoding>(webrtc::RtpEncodingParameters()); }
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_clone(const NativeRtpEncoding& source) noexcept { return std::make_unique<NativeRtpEncoding>(source.value()); }
-void rtp_encoding_assign(NativeRtpEncoding& target, const NativeRtpEncoding& source) noexcept { target.value() = source.value(); }
 bool rtp_encoding_equal(const NativeRtpEncoding& lhs, const NativeRtpEncoding& rhs) noexcept { return lhs.value() == rhs.value(); }
 FfiRtpEncodingFields rtp_encoding_fields(const NativeRtpEncoding& value) noexcept {
   FfiRtpEncodingFields out; const auto& sdk = value.value();
@@ -51,7 +43,6 @@ void rtp_encoding_set_scalability_mode(NativeRtpEncoding& value, bool present, r
 
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_default() noexcept { return std::make_unique<NativeRtpTransceiverInit>(webrtc::RtpTransceiverInit()); }
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_clone(const NativeRtpTransceiverInit& source) noexcept { return std::make_unique<NativeRtpTransceiverInit>(source.value()); }
-void rtp_transceiver_init_assign(NativeRtpTransceiverInit& target, const NativeRtpTransceiverInit& source) noexcept { target.value() = source.value(); }
 std::int32_t rtp_transceiver_init_direction(const NativeRtpTransceiverInit& value) noexcept { return static_cast<std::int32_t>(value.value().direction); }
 void rtp_transceiver_init_set_direction(NativeRtpTransceiverInit& value, std::int32_t direction) noexcept { value.value().direction = static_cast<webrtc::RtpTransceiverDirection>(direction); }
 std::size_t rtp_transceiver_init_encodings_len(const NativeRtpTransceiverInit& value) noexcept { return value.value().send_encodings.size(); }
@@ -72,14 +63,6 @@ FfiRtpCodecCapabilityFields rtp_codec_capability_fields(webrtc::RtpCodecCapabili
   fields.native = std::make_unique<NativeRtpCodecCapability>(std::move(codec));
   return fields;
 }
-rust::Vec<std::uint8_t> rtp_direction_string(std::int32_t direction) noexcept { return RtpBytes(absl::StrFormat("%v", static_cast<webrtc::RtpTransceiverDirection>(direction))); }
-rust::Vec<std::uint8_t> rtp_scalability_modes_all() noexcept { rust::Vec<std::uint8_t> out; for (auto mode : webrtc::kAllScalabilityModes) out.push_back(static_cast<std::uint8_t>(mode)); return out; }
-rust::Vec<std::uint8_t> rtp_scalability_mode_string(bool present, std::uint8_t mode, bool& valid) noexcept {
-  valid = !present || mode < webrtc::kScalabilityModeCount;
-  if (!valid) return {};
-  return RtpBytes(webrtc::ScalabilityModeToString(present ? std::optional<webrtc::ScalabilityMode>(static_cast<webrtc::ScalabilityMode>(mode)) : std::nullopt));
-}
-
 FfiRtcpParametersFields rtp_parameters_rtcp(const NativeRtpParameters& value) noexcept {
   const auto& rtcp = value.value().rtcp;
   return {RtpBytes(rtcp.cname), rtcp.reduced_size, rtcp.mux};

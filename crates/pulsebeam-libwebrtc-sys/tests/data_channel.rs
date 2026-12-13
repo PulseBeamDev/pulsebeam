@@ -563,6 +563,64 @@ fn native_pre_observer_overflow_is_an_owned_resource_error() {
 }
 
 #[test]
+fn remote_arrivals_are_bounded_and_close_preserves_pending_stats() {
+    if isolated::run_in_child("remote_arrivals_are_bounded_and_close_preserves_pending_stats") {
+        return;
+    }
+    let (mut pair, _, _) = Pair::open(919, "initial");
+    while pair.b.try_peer_event(pair.bob).unwrap().is_some() {}
+    for _ in 0..129 {
+        pair.a
+            .create_channel(pair.alice, "queued", Default::default())
+            .unwrap();
+    }
+    for _ in 0..5000 {
+        pair.tick();
+        if pair
+            .b
+            .peer_event_observation(pair.bob)
+            .unwrap()
+            .dropped_control_events
+            > 0
+        {
+            break;
+        }
+    }
+    let full = pair.b.peer_event_observation(pair.bob).unwrap();
+    assert_eq!(full.dropped_control_events, 1);
+    assert_eq!(full.retained_control_events, 128);
+    let stats = pair.b.request_stats(pair.bob).unwrap();
+    assert!(
+        matches!(pair.b.try_peer_event(pair.bob).unwrap(), Some(SessionEvent::DataChannel { label, .. }) if label == b"queued")
+    );
+    let pending = pair.b.peer_event_observation(pair.bob).unwrap();
+    assert_eq!(pending.retained_control_events, 127);
+    assert_eq!(pending.pending_operations, 1);
+    pair.b.close_peer(pair.bob).unwrap();
+    assert_eq!(
+        pair.b
+            .peer_event_observation(pair.bob)
+            .unwrap()
+            .retained_control_events,
+        0
+    );
+    match pair.b.try_peer_event(pair.bob).unwrap().unwrap() {
+        SessionEvent::OperationComplete(done) => {
+            assert_eq!(done.operation_id, stats);
+            assert!(done.result.is_err());
+        }
+        SessionEvent::Stats(report) => assert_eq!(report.operation_id, stats),
+        _ => panic!("missing terminal stats event"),
+    }
+    assert!(matches!(
+        pair.b.try_peer_event(pair.bob).unwrap(),
+        Some(SessionEvent::Closed)
+    ));
+    assert!(!pair.world.pump(1024).blocked);
+    assert!(pair.b.try_peer_event(pair.bob).unwrap().is_none());
+}
+
+#[test]
 fn close_and_drop_orders_quiesce_observers_and_reject_sends() {
     if isolated::run_in_child("close_and_drop_orders_quiesce_observers_and_reject_sends") {
         return;

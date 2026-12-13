@@ -1500,14 +1500,6 @@ bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpR
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept {
   return first.state()->transceiver.get() == second.state()->transceiver.get();
 }
-bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept {
-  // UNSUPPORTED/ANY are real enum alternatives but the pinned converter's
-  // default branch asserts. Guard at the actual converter consumption.
-  if (kind < 0 || kind > 2) return false;
-  const auto value = webrtc::MediaTypeToString(static_cast<webrtc::MediaType>(kind));
-  name = rust::String(value.data(), value.size());
-  return true;
-}
 namespace {
 bool VideoParameterConsumptionSafe(const std::vector<webrtc::RtpEncodingParameters>& encodings) {
   for (const auto& encoding : encodings) {

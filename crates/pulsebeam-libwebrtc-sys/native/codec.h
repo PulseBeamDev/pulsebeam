@@ -28,17 +28,6 @@ class NativeEnvironment;
 struct FfiEncodedVideoMetadata;
 struct RustVideoEncoderFactory;
 
-class NativeEncodedVideoFrame final {
-public:
-  struct State;
-  explicit NativeEncodedVideoFrame(std::unique_ptr<State> state) noexcept;
-  ~NativeEncodedVideoFrame();
-  const State &state() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
-
 class NativeEncodedImageCallback;
 
 class NativeVideoFrame;
@@ -119,18 +108,6 @@ std::unique_ptr<NativeVideoDecoderFactory>
 new_builtin_video_decoder_factory() noexcept;
 bool same_video_codec(const FfiCodecFormat&, const FfiCodecFormat&) noexcept;
 bool video_scalability_mode_valid(rust::Str name) noexcept;
-std::uint32_t
-native_encoded_frame_width(const NativeEncodedVideoFrame &frame) noexcept;
-std::uint32_t
-native_encoded_frame_height(const NativeEncodedVideoFrame &frame) noexcept;
-std::uint32_t native_encoded_frame_rtp_timestamp(
-    const NativeEncodedVideoFrame &frame) noexcept;
-bool native_encoded_frame_key(const NativeEncodedVideoFrame &frame) noexcept;
-std::int32_t
-native_encoded_frame_qp(const NativeEncodedVideoFrame &frame) noexcept;
-rust::Vec<std::uint8_t>
-native_encoded_frame_data(const NativeEncodedVideoFrame &frame) noexcept;
-
 bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
                            rust::Slice<const std::uint8_t> data,
                            std::uint32_t width, std::uint32_t height,

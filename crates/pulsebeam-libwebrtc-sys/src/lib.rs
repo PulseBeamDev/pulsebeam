@@ -31,7 +31,7 @@ pub use video_decoder_product::OwnedVideoDecoder;
 mod rtp_capabilities;
 pub use rtp_capabilities::{
     RtpCapabilityInstallError, RtpCodecCapability, RtpTransceiverDirectionValue,
-    RtpTransceiverOperationError, ScalabilityMode,
+    RtpTransceiverOperationError,
 };
 mod rtp_transceiver_init;
 pub use rtp_transceiver_init::RtpTransceiverInit;
@@ -140,14 +140,3 @@ use video::{
 
 mod bridge;
 use bridge::ffi;
-
-/// Returns the identity shared by this Rust bridge and its native implementation.
-///
-/// The underlying CXX module remains private:
-///
-/// ```compile_fail
-/// use pulsebeam_webrtc_sys::ffi;
-/// ```
-pub fn bridge_identity() -> &'static str {
-    ffi::bridge_identity()
-}

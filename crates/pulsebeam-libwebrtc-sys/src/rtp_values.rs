@@ -18,9 +18,6 @@ impl Clone for RtpEncodingParameters {
     fn clone(&self) -> Self {
         Self::from_native(ffi::rtp_encoding_clone(self.native()))
     }
-    fn clone_from(&mut self, source: &Self) {
-        ffi::rtp_encoding_assign(self.native.pin_mut(), source.native());
-    }
 }
 impl PartialEq for RtpEncodingParameters {
     fn eq(&self, rhs: &Self) -> bool {

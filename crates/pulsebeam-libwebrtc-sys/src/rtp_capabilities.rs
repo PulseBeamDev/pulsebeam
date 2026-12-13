@@ -36,74 +36,6 @@ impl std::error::Error for RtpTransceiverOperationError {
     }
 }
 
-/// Exact uint8_t scalability enum metadata, including unrecognized raw values.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ScalabilityMode(u8);
-impl ScalabilityMode {
-    pub const fn from_raw(raw: u8) -> Self {
-        Self(raw)
-    }
-    pub const fn raw(self) -> u8 {
-        self.0
-    }
-    pub fn all() -> Vec<Self> {
-        ffi::rtp_scalability_modes_all()
-            .into_iter()
-            .map(Self)
-            .collect()
-    }
-    pub fn native_name_bytes(self) -> Option<Vec<u8>> {
-        Self::optional_native_name_bytes(Some(self))
-    }
-    /// SDK optional overload prints "nullopt" for absence. Unknown present
-    /// metadata is rejected only before its fatal SDK string conversion.
-    pub fn optional_native_name_bytes(value: Option<Self>) -> Option<Vec<u8>> {
-        let mut valid = false;
-        let bytes = ffi::rtp_scalability_mode_string(
-            value.is_some(),
-            value.map_or(0, Self::raw),
-            &mut valid,
-        );
-        valid.then_some(bytes)
-    }
-    pub const L1T1: Self = Self(0);
-    pub const L1T2: Self = Self(1);
-    pub const L1T3: Self = Self(2);
-    pub const L2T1: Self = Self(3);
-    pub const L2T1H: Self = Self(4);
-    pub const L2T1_KEY: Self = Self(5);
-    pub const L2T2: Self = Self(6);
-    pub const L2T2H: Self = Self(7);
-    pub const L2T2_KEY: Self = Self(8);
-    pub const L2T2_KEY_SHIFT: Self = Self(9);
-    pub const L2T3: Self = Self(10);
-    pub const L2T3H: Self = Self(11);
-    pub const L2T3_KEY: Self = Self(12);
-    pub const L3T1: Self = Self(13);
-    pub const L3T1H: Self = Self(14);
-    pub const L3T1_KEY: Self = Self(15);
-    pub const L3T2: Self = Self(16);
-    pub const L3T2H: Self = Self(17);
-    pub const L3T2_KEY: Self = Self(18);
-    pub const L3T3: Self = Self(19);
-    pub const L3T3H: Self = Self(20);
-    pub const L3T3_KEY: Self = Self(21);
-    pub const S2T1: Self = Self(22);
-    pub const S2T1H: Self = Self(23);
-    pub const S2T2: Self = Self(24);
-    pub const S2T2H: Self = Self(25);
-    pub const S2T3: Self = Self(26);
-    pub const S2T3H: Self = Self(27);
-    pub const S3T1: Self = Self(28);
-    pub const S3T1H: Self = Self(29);
-    pub const S3T2: Self = Self(30);
-    pub const S3T2H: Self = Self(31);
-    pub const S3T3: Self = Self(32);
-    pub const S3T3H: Self = Self(33);
-}
-
-/// Complete SDK direction metadata, distinct from the legacy four-state actor
-/// convenience enum. Unknown fixed-underlying signed values remain storable.
 #[derive(Clone, Copy, Debug)]
 pub enum RtpTransceiverDirectionValue {
     SendReceive,
@@ -133,10 +65,6 @@ impl RtpTransceiverDirectionValue {
             Self::Stopped => 4,
             Self::Other(value) => value,
         }
-    }
-    /// Exact SDK AbslStringify. Unrecognized metadata safely emits no bytes.
-    pub fn native_string_bytes(self) -> Vec<u8> {
-        ffi::rtp_direction_string(self.raw())
     }
 }
 impl PartialEq for RtpTransceiverDirectionValue {
