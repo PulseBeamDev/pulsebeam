@@ -1089,7 +1089,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeAudioDecoderFactory* audio_decoder,
     const NativeVideoEncoderFactory* video_encoder,
     const NativeVideoDecoderFactory* video_decoder,
-    rust::Box<RustVideoFactoryEnvironment> video_creation_environment,
+    rust::Box<Environment> video_creation_environment,
     bool production_system_clock,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
@@ -1191,7 +1191,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     headless_audio_device = webrtc::make_ref_counted<HeadlessAudioDevice>();
     dependencies.adm = headless_audio_device;
   }
-  auto video_retention = std::make_shared<rust::Box<RustVideoFactoryEnvironment>>(
+  auto video_retention = std::make_shared<rust::Box<Environment>>(
       std::move(video_creation_environment));
   auto installed_audio_encoder = audio_installed_encoder_factory(
       audio_encoder, environment, video_retention, production_system_clock);
@@ -1201,9 +1201,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       audio_decoder ? audio_decoder->factory()
                     : webrtc::CreateBuiltinAudioDecoderFactory();
   if (video_encoder) {
-    dependencies.video_encoder_factory = video_encoder->rust_factory()
-        ? video_encoder->CreateAdapter(video_retention)
-        : std::make_unique<BorrowedVideoEncoderFactory>(*video_encoder, environment);
+    dependencies.video_encoder_factory = std::make_unique<BorrowedVideoEncoderFactory>(*video_encoder, environment);
   }
   if (video_decoder) {
     dependencies.video_decoder_factory = std::make_unique<BorrowedVideoDecoderFactory>(*video_decoder);

@@ -1,42 +1,7 @@
-use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::atomic::Ordering;
-
-struct Encoder(Shared<CallbackCount>);
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        self.0.increment(Ordering::SeqCst);
-    }
-}
-impl VideoEncoderFactoryProvider for Encoder {
-    fn supported_formats(&self) -> Vec<SdpVideoFormat> {
-        let mut format = SdpVideoFormat::new("VP8");
-        let mut fields = format.fields();
-        fields
-            .parameters
-            .insert(b"x-actor-factory".to_vec(), vec![0xff]);
-        format.set_fields(fields);
-        vec![format]
-    }
-    fn query_support(
-        &self,
-        _: &SdpVideoFormat,
-        _: Option<&[u8]>,
-        _: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        Ok(CodecSupport {
-            supported: true,
-            power_efficient: false,
-        })
-    }
-    fn create(&self, _: VideoCodecCreationContext) -> Result<Box<dyn VideoEncoder>, CodecError> {
-        Err(CodecError::UnsupportedFormat)
-    }
-}
 #[test]
-fn explicitly_selected_actor_factories_keep_capabilities_and_registration_through_migration() {
-    let drops = Shared::<CallbackCount>::default();
-    let encoder = VideoEncoderFactoryHandle::from_provider(Encoder(drops.clone())).unwrap();
+fn selected_stock_factories_survive_session_migration() {
+    let encoder = VideoEncoderFactoryHandle::builtin().unwrap();
     let decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
     let audio_encoder = AudioEncoderFactory::builtin().unwrap();
     let audio_decoder = AudioDecoderFactory::builtin().unwrap();
@@ -51,18 +16,16 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
     drop(decoder);
     drop(audio_encoder);
     drop(audio_decoder);
-    assert_eq!(drops.get(Ordering::SeqCst), 0);
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     std::thread::spawn(move || {
         let capabilities = session
             .get_rtp_sender_capabilities(MediaType::Video)
             .unwrap();
-        assert!(capabilities.iter().any(|codec| {
-            codec
-                .parameters()
+        assert!(
+            capabilities
                 .iter()
-                .any(|parameter| parameter.key == b"x-actor-factory" && parameter.value == [0xff])
-        }));
+                .any(|codec| codec.name_bytes() == b"VP8")
+        );
         let receive = session
             .get_rtp_receiver_capabilities(MediaType::Video)
             .unwrap();
@@ -80,7 +43,6 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
     })
     .join()
     .unwrap();
-    assert_eq!(drops.get(Ordering::SeqCst), 1);
 }
 #[test]
 fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
@@ -106,27 +68,4 @@ fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
             ..
         })
     ));
-}
-#[test]
-fn public_builder_provider_conveniences_install_the_selected_registration() {
-    let drops = Shared::<CallbackCount>::default();
-    let decoder = VideoDecoderFactoryHandle::builtin().unwrap();
-    let session = Session::builder(SessionConfig::default())
-        .video_decoder_factory(&decoder)
-        .video_encoder_provider(Encoder(drops.clone()))
-        .unwrap()
-        .build()
-        .unwrap();
-    assert_eq!(drops.get(Ordering::SeqCst), 0);
-    drop(session);
-    assert_eq!(drops.get(Ordering::SeqCst), 1);
-    let factory = PeerConnectionFactory::builder()
-        .video_decoder_factory(decoder)
-        .video_encoder_provider(Encoder(drops.clone()))
-        .unwrap()
-        .build()
-        .unwrap();
-    assert_eq!(drops.get(Ordering::SeqCst), 1);
-    drop(factory);
-    assert_eq!(drops.get(Ordering::SeqCst), 2);
 }

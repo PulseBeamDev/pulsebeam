@@ -1,113 +1,12 @@
 //! Complete owning inputs for video factory discovery and support queries.
 use crate::{
     CodecParameter, CodecSupport, Resolution, ScalabilityMode, SdpVideoFormat, VideoCodecFormat,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoResolution, VideoScalabilityMode,
-    ffi,
+    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoScalabilityMode, ffi,
 };
 use std::{
     fmt,
     sync::{Arc, Mutex},
 };
-
-/// Actual owning inputs supplied to the native video factory Create callback.
-/// Environment clones retain native dependencies and the per-installation
-/// Rust-only randomness lease. Neither format nor environment is substituted.
-#[derive(Clone)]
-pub struct VideoCodecCreationContext {
-    pub environment: crate::Environment,
-    pub format: SdpVideoFormat,
-}
-/// Complete byte-aware caller factory contract. Creation receives the actual
-/// SDK environment; products must own any callback/application dependencies.
-/// Calls can run concurrently on native engine threads. Never wait for or
-/// reenter the owning peer/actor from a callback or destructor.
-pub trait VideoEncoderFactoryProvider: Send + Sync + 'static {
-    fn query_support_legacy(
-        &self,
-        format: &SdpVideoFormat,
-        mode: Option<&[u8]>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.query_support(format, mode, None)
-    }
-    fn supported_formats(&self) -> Vec<SdpVideoFormat>;
-    fn implementations(&self) -> Vec<SdpVideoFormat> {
-        self.supported_formats()
-    }
-    fn query_support(
-        &self,
-        format: &SdpVideoFormat,
-        mode: Option<&[u8]>,
-        resolution: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError>;
-    fn create(
-        &self,
-        context: VideoCodecCreationContext,
-    ) -> Result<Box<dyn crate::VideoEncoder>, crate::CodecError>;
-}
-struct OwnedEncoderFactory<T>(T);
-impl<T: VideoEncoderFactoryProvider> crate::VideoEncoderFactory for OwnedEncoderFactory<T> {
-    fn query_support_legacy_value(
-        &self,
-        format: &SdpVideoFormat,
-        mode: Option<&[u8]>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.query_support_legacy(format, mode)
-    }
-    fn supported_format_values(&self) -> Vec<SdpVideoFormat> {
-        self.0.supported_formats()
-    }
-    fn implementation_values(&self) -> Vec<SdpVideoFormat> {
-        self.0.implementations()
-    }
-    fn query_support_value(
-        &self,
-        format: &SdpVideoFormat,
-        mode: Option<&[u8]>,
-        resolution: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.query_support(format, mode, resolution)
-    }
-    fn create_with_context(
-        &self,
-        context: VideoCodecCreationContext,
-    ) -> Result<Box<dyn crate::VideoEncoder>, crate::CodecError> {
-        self.0.create(context)
-    }
-    // These legacy methods are not entered by the native factory adapter. Their
-    // signatures cannot carry complete bytes or a creation Environment.
-    fn query_support(
-        &self,
-        _: &VideoCodecFormat,
-        _: Option<&str>,
-        _: Option<VideoResolution>,
-    ) -> CodecSupport {
-        unreachable!("owned factory uses native full-value dispatch")
-    }
-    fn create(
-        &self,
-        _: &VideoCodecFormat,
-    ) -> Result<Box<dyn crate::VideoEncoder>, crate::CodecError> {
-        unreachable!("owned factory uses creation-context dispatch")
-    }
-}
-pub(crate) struct RustVideoFactoryEnvironment(pub(crate) crate::Environment);
-pub(crate) fn video_factory_environment_clone(
-    source: &RustVideoFactoryEnvironment,
-) -> Box<RustVideoFactoryEnvironment> {
-    Box::new(RustVideoFactoryEnvironment(source.0.clone()))
-}
-pub(crate) fn video_factory_environment_native(
-    source: &RustVideoFactoryEnvironment,
-) -> cxx::UniquePtr<ffi::NativeEnvironment> {
-    ffi::clone_environment(source.0.native())
-}
-pub(crate) fn video_factory_environment_from_sdk(
-    source: cxx::UniquePtr<ffi::NativeEnvironment>,
-) -> Box<RustVideoFactoryEnvironment> {
-    Box::new(RustVideoFactoryEnvironment(crate::Environment::from_sdk(
-        source, None,
-    )))
-}
 
 /// Binding conversion/failure, distinct from a native unsupported answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,20 +175,6 @@ impl TryFrom<&SdpVideoFormat> for VideoCodecFormat {
         })
     }
 }
-pub(crate) fn legacy_resolution(
-    resolution: Option<&Resolution>,
-) -> Result<Option<VideoResolution>, VideoFactoryQueryError> {
-    resolution
-        .map(|resolution| {
-            Ok(VideoResolution {
-                width: u32::try_from(resolution.width())
-                    .map_err(|_| VideoFactoryQueryError::LegacySignedResolution)?,
-                height: u32::try_from(resolution.height())
-                    .map_err(|_| VideoFactoryQueryError::LegacySignedResolution)?,
-            })
-        })
-        .transpose()
-}
 pub(crate) fn native_failed_formats() -> cxx::UniquePtr<ffi::NativeSdpVideoFormatList> {
     let mut value = ffi::sdp_video_format_list_new();
     ffi::sdp_video_format_list_set_valid(value.pin_mut(), false);
@@ -373,11 +258,6 @@ impl VideoEncoderFactoryHandle {
                 true,
             )
         })
-    }
-    pub fn from_provider(
-        provider: impl VideoEncoderFactoryProvider,
-    ) -> Result<Self, crate::CodecError> {
-        Self::new(OwnedEncoderFactory(provider))
     }
     /// Actual selected SDK query with complete owning format, optional mode
     /// bytes and optional signed resolution. None differs from Some(empty/zero).

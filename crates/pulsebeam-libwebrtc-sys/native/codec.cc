@@ -15,7 +15,6 @@
 #endif
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -530,37 +529,7 @@ std::vector<std::uint8_t> CopyI420(const webrtc::VideoFrame &frame) {
   return result;
 }
 
-using VideoCreationRetention = std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>>;
-std::unique_ptr<rust::Box<RustVideoFactoryEnvironment>> CreationRetention(
-    const VideoCreationRetention &source, const webrtc::Environment &environment) {
-  return std::make_unique<rust::Box<RustVideoFactoryEnvironment>>(
-      source ? video_factory_environment_clone(**source)
-             : video_factory_environment_from_sdk(retain_environment_from_sdk(environment)));
-}
-// One actual SDK simulcast product's info operation evidence. It retains no
-// codec or Rust userdata, and is not a cache of caller capability values.
-struct EncoderInfoInvocation {
-  std::atomic<bool> failed{false};
-  bool installed = false;
-  bool leaf_multistream_initialized = false;
-  bool adapter_initialized = false;
-  void Fail() { failed.store(true, std::memory_order_release); }
-  // Accessed only by the admitted synchronous SDK call and its leaf queries.
-  bool aggregating = false;
-  std::uint32_t alignment = 1;
-  std::uint32_t trial_alignment = 1;
-  void Begin() { failed.store(false, std::memory_order_release); aggregating = true; alignment = trial_alignment; }
-  void End() { aggregating = false; }
-  bool AdmitAlignment(std::uint32_t next, bool captured_for_context) {
-    if (!aggregating && !captured_for_context) return true;
-    const auto prior = aggregating ? alignment : trial_alignment;
-    const std::uint64_t product = prior == 0 || next == 0 ? 0 : static_cast<std::uint64_t>(prior / std::gcd(prior, next)) * next;
-    if (product > std::numeric_limits<std::uint32_t>::max()) return false;
-    if (aggregating) alignment = static_cast<std::uint32_t>(product);
-    return true;
-  }
-  bool Succeeded() const { return !failed.load(std::memory_order_acquire); }
-};
+using VideoCreationRetention = std::shared_ptr<rust::Box<Environment>>;
 class RustEncoder final : public webrtc::VideoEncoder {
   class Call final {
    public:
@@ -579,15 +548,12 @@ class RustEncoder final : public webrtc::VideoEncoder {
 public:
   RustEncoder(rust::Box<RustVideoEncoder> encoder,
               const webrtc::SdpVideoFormat &format,
-              std::unique_ptr<rust::Box<RustVideoFactoryEnvironment>> retention,
-              rust::Box<RustVideoEncoderFactory> factory,
-              std::shared_ptr<EncoderInfoInvocation> info_invocation) noexcept
-      : retention_(std::move(retention)), factory_(std::move(factory)),
-        info_invocation_(std::move(info_invocation)), encoder_(std::move(encoder)),
+              rust::Box<RustVideoEncoderFactory> factory) noexcept
+      : factory_(std::move(factory)), encoder_(std::move(encoder)),
         callback_(std::make_shared<NativeEncodedImageCallback>(
             std::make_shared<NativeEncodedImageCallback::State>())),
         failed_(!encoder_is_valid(*encoder_)) {
-    callback_->state()->engine = info_invocation_->installed;
+    callback_->state()->engine = true;
     if (absl::EqualsIgnoreCase(format.name, "H264")) callback_->state()->codec_type = webrtc::kVideoCodecH264;
     else if (absl::EqualsIgnoreCase(format.name, "VP8")) callback_->state()->codec_type = webrtc::kVideoCodecVP8;
     else if (absl::EqualsIgnoreCase(format.name, "VP9")) callback_->state()->codec_type = webrtc::kVideoCodecVP9;
@@ -617,9 +583,7 @@ public:
     }
     FfiOwnedEncoderSettings value{settings.capabilities.loss_notification, settings.number_of_cores,
         settings.max_payload_size, settings.encoder_thread_limit.has_value(), settings.encoder_thread_limit.value_or(0)};
-    const auto result = encoder_init_value(*encoder_, std::make_unique<NativeVideoCodec>(*codec), value);
-    if (result >= 0 && codec->numberOfSimulcastStreams > 1) info_invocation_->leaf_multistream_initialized = true;
-    return result;
+    return encoder_init_value(*encoder_, std::make_unique<NativeVideoCodec>(*codec), value);
   }
 
   int32_t RegisterEncodeCompleteCallback(
@@ -641,47 +605,18 @@ public:
       encoder_factory_report_feedback_failure(*factory_);
   }
 
-  void OnPacketLossRateUpdate(float rate) override {
-    Call call(*this);
-    if (!call || encoder_packet_loss(*encoder_, rate) != WEBRTC_VIDEO_CODEC_OK) encoder_factory_report_feedback_failure(*factory_);
-  }
-  void OnRttUpdate(std::int64_t rtt) override {
-    Call call(*this);
-    if (!call || encoder_rtt(*encoder_, rtt) != WEBRTC_VIDEO_CODEC_OK) encoder_factory_report_feedback_failure(*factory_);
-  }
-  void OnLossNotification(const LossNotification& loss) override {
-    Call call(*this);
-    FfiVideoEncoderLossNotification value{loss.timestamp_of_last_decodable, loss.timestamp_of_last_received,
-        loss.dependencies_of_last_received_decodable.has_value(), loss.dependencies_of_last_received_decodable.value_or(false),
-        loss.last_received_decodable.has_value(), loss.last_received_decodable.value_or(false)};
-    if (!call || encoder_loss_notification(*encoder_, value) != WEBRTC_VIDEO_CODEC_OK) encoder_factory_report_feedback_failure(*factory_);
-  }
   EncoderInfo GetEncoderInfo() const override {
     Call call(*this, true);
     const auto info = call ? encoder_get_info_value(*encoder_) : nullptr;
-    // In an active multi-stream query the SDK folds these exact results with
-    // uint32 lcm. Reject only a reached nonrepresentable fold; the plain value
-    // and independent getters continue to admit every uint32 alignment.
-    // FetchOrCreateEncoderContext snapshots the first info result as both
-    // PrimaryInfo and FallbackInfo (this factory has no fallback). Check its
-    // later override fold before it enters that private SDK cache as well.
-    const bool captured_for_context = call && first_info_;
-    if (call) first_info_ = false;
-    if (info && info_invocation_->AdmitAlignment(info->value().requested_resolution_alignment, captured_for_context)) return info->value();
-    info_invocation_->Fail();
+    if (info) return info->value();
     encoder_factory_report_codec_info_failure(*factory_);
-    // The native value-only ABI cannot return an error. Keep the failure
-    // separate from its mandatory default value, never invent a caller name.
     return EncoderInfo{};
   }
 
 private:
   mutable std::mutex mutex_;
   mutable bool call_active_ = false;
-  mutable bool first_info_ = true;
-  std::unique_ptr<rust::Box<RustVideoFactoryEnvironment>> retention_;
   rust::Box<RustVideoEncoderFactory> factory_;
-  std::shared_ptr<EncoderInfoInvocation> info_invocation_;
   rust::Box<RustVideoEncoder> encoder_;
   std::shared_ptr<NativeEncodedImageCallback> callback_;
   bool released_ = false;
@@ -690,250 +625,62 @@ private:
 
 class RustPlainEncoderFactory final : public webrtc::VideoEncoderFactory {
 public:
-  explicit RustPlainEncoderFactory(rust::Box<RustVideoEncoderFactory> factory,
-      VideoCreationRetention retention = nullptr,
-      std::shared_ptr<EncoderInfoInvocation> info_invocation = std::make_shared<EncoderInfoInvocation>())
-      : retention_(std::move(retention)), info_invocation_(std::move(info_invocation)), factory_(std::move(factory)) {}
-  std::shared_ptr<RustPlainEncoderFactory> WithInfoInvocation(std::shared_ptr<EncoderInfoInvocation> invocation) const {
-    return std::make_shared<RustPlainEncoderFactory>(encoder_factory_clone(*factory_), retention_, std::move(invocation));
-  }
-  std::unique_ptr<NativeSdpVideoFormatList> FormatsValue() const { return encoder_factory_formats(*factory_); }
-  std::unique_ptr<NativeSdpVideoFormatList> ImplementationsValue() const { return encoder_factory_implementations(*factory_); }
-  void ReportInfoFailure() const { encoder_factory_report_codec_info_failure(*factory_); }
-  void ReportFeedbackFailure() const { encoder_factory_report_feedback_failure(*factory_); }
-  std::shared_ptr<RustPlainEncoderFactory> WithRetention(VideoCreationRetention retention) const {
-    return std::make_shared<RustPlainEncoderFactory>(
-        encoder_factory_clone(*factory_), std::move(retention));
-  }
+  explicit RustPlainEncoderFactory(rust::Box<RustVideoEncoderFactory> factory)
+      : factory_(std::move(factory)) {}
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     auto result = encoder_factory_formats(*factory_);
     return std::move(result->values);
   }
-  std::vector<webrtc::SdpVideoFormat> GetImplementations() const override {
-    auto result = encoder_factory_implementations(*factory_);
-    return std::move(result->values);
-  }
-  FfiVideoFactorySupport QueryValue(
-      const webrtc::SdpVideoFormat &format,
-      std::optional<std::string> mode,
-      std::optional<webrtc::Resolution> resolution, bool legacy = false) const {
-    const std::string bytes = mode.value_or("");
-    return encoder_factory_query(*factory_,
-        std::make_unique<NativeSdpVideoFormat>(format), mode.has_value(),
-        rust::Slice<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()),
-        resolution ? std::make_unique<NativeRtpResolution>(*resolution) : nullptr, legacy);
-  }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format, std::optional<std::string> mode) const override {
-    const auto result = QueryValue(format, std::move(mode), std::nullopt, true);
-    return {result.support.supported, result.support.power_efficient};
+    return QueryCodecSupport(format, std::move(mode), std::nullopt);
   }
   CodecSupport QueryCodecSupport(
       const webrtc::SdpVideoFormat &format,
       std::optional<std::string> mode,
-      std::optional<webrtc::Resolution> resolution) const override {
-    auto result = QueryValue(format, std::move(mode), resolution);
+      std::optional<webrtc::Resolution>) const override {
+    const auto& bytes = mode.value_or("");
+    const auto result = encoder_factory_query(*factory_,
+        std::make_unique<NativeSdpVideoFormat>(format), mode.has_value(),
+        rust::Slice<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
     return {result.support.supported, result.support.power_efficient};
   }
   std::unique_ptr<webrtc::VideoEncoder>
-  Create(const webrtc::Environment &environment,
-         const webrtc::SdpVideoFormat &format) override {
-    auto retention = CreationRetention(retention_, environment);
-    auto selected = video_factory_environment_native(**retention);
-    auto encoder = encoder_factory_create(*factory_,
-        retain_environment_from_sdk(environment, selected.get()), **retention,
-        std::make_unique<NativeSdpVideoFormat>(format));
+  Create(const webrtc::Environment &, const webrtc::SdpVideoFormat &format) override {
+    auto encoder = encoder_factory_create(*factory_, std::make_unique<NativeSdpVideoFormat>(format));
     if (!encoder_is_valid(*encoder)) return nullptr;
-    return std::make_unique<RustEncoder>(std::move(encoder), format, std::move(retention), encoder_factory_clone(*factory_), info_invocation_);
+    return std::make_unique<RustEncoder>(std::move(encoder), format, encoder_factory_clone(*factory_));
   }
 
 private:
-  VideoCreationRetention retention_;
-  std::shared_ptr<EncoderInfoInvocation> info_invocation_;
   rust::Box<RustVideoEncoderFactory> factory_;
 };
 
-// Preserve the SDK adapter and all inherited virtual behavior. Environment
-// storage and the exact private factory outlive the adapter's deferred Create,
-// Release, and destructor. No bridge lock is held across delegated SDK calls.
-class RetainedSimulcastEncoder final : public webrtc::VideoEncoder {
-  class Call final {
-   public:
-    explicit Call(const RetainedSimulcastEncoder& owner) : owner_(owner) {
-      std::lock_guard lock(owner_.mutex_);
-      if (!owner_.call_active_) { owner_.call_active_ = true; entered_ = true; }
-    }
-    ~Call() { if (entered_) { std::lock_guard lock(owner_.mutex_); owner_.call_active_ = false; } }
-    explicit operator bool() const { return entered_; }
-    Call(const Call&) = delete; Call& operator=(const Call&) = delete;
-   private:
-    const RetainedSimulcastEncoder& owner_;
-    bool entered_ = false;
-  };
- public:
-  RetainedSimulcastEncoder(const webrtc::Environment &environment,
-      std::shared_ptr<RustPlainEncoderFactory> factory,
-      const webrtc::SdpVideoFormat &format, bool installed)
-      : environment_(environment), info_invocation_(std::make_shared<EncoderInfoInvocation>()),
-        factory_(factory->WithInfoInvocation(info_invocation_)),
-        encoder_(std::make_unique<webrtc::SimulcastEncoderAdapter>(
-            environment_, factory_.get(), nullptr, format)),
-        info_override_(environment_.field_trials()) {
-    // FieldTrialsView promises immutable values. Parse with the actual public
-    // SDK settings type, after the adapter has read these same keys. The Rust
-    // view shares its winning first-value cache, so these immutable SDK reads
-    // invoke no additional Rust provider callbacks or substitutions. Default
-    // native trials obey the same SDK immutability contract.
-    info_invocation_->trial_alignment = info_override_.requested_resolution_alignment().value_or(1);
-    info_invocation_->installed = installed;
-  }
-  void SetFecControllerOverride(webrtc::FecControllerOverride *value) override {
-    Call call(*this); if (call) encoder_->SetFecControllerOverride(value);
-  }
-  template<class Operation> int Initialize(const webrtc::VideoCodec* codec, Operation operation) {
-    info_invocation_->leaf_multistream_initialized = false;
-    const int result = operation();
-    if (result >= 0 && codec) {
-      info_invocation_->adapter_initialized = true;
-      std::uint32_t sum = codec->numberOfSimulcastStreams == 0 ? codec->maxBitrate : 0;
-      for (std::size_t i = 0; i < codec->numberOfSimulcastStreams; ++i) sum += codec->simulcastStream[i].maxBitrate;
-      const auto total = sum == 0 ? 1u : std::max<unsigned>(codec->numberOfSimulcastStreams, 1);
-      bypass_ = total == 1 || info_invocation_->leaf_multistream_initialized;
-      frame_type_count_ = std::max<unsigned>(codec->numberOfSimulcastStreams, 1);
-      active_indices_.clear();
-      for (std::size_t i = 0; i < total; ++i)
-        if (codec->numberOfSimulcastStreams == 0 || codec->simulcastStream[i].active) active_indices_.push_back(i);
-    }
-    return result;
-  }
-  int InitEncode(const webrtc::VideoCodec *codec, int32_t cores, size_t size) override {
-    Call call(*this); return call ? Initialize(codec, [&] { return encoder_->InitEncode(codec, cores, size); }) : WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  }
-  int InitEncode(const webrtc::VideoCodec *codec, const Settings &settings) override {
-    Call call(*this); return call ? Initialize(codec, [&] { return encoder_->InitEncode(codec, settings); }) : WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  }
-  int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback *callback) override {
-    Call call(*this); return call ? encoder_->RegisterEncodeCompleteCallback(callback) : WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  }
-  int32_t Release() override {
-    Call call(*this); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-    const auto result = encoder_->Release(); info_invocation_->adapter_initialized = false; return result;
-  }
-  int32_t Encode(const webrtc::VideoFrame &frame,
-      const std::vector<webrtc::VideoFrameType> *types) override {
-    Call call(*this); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-    if (info_invocation_->adapter_initialized && types) {
-#if RTC_DCHECK_IS_ON
-      if (bypass_ && types->size() != frame_type_count_) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-#endif
-      if (!bypass_) for (auto index : active_indices_)
-        if (types->size() <= index) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-    }
-    return encoder_->Encode(frame, types);
-  }
-  void SetRates(const RateControlParameters &rates) override {
-    Call call(*this); if (!call) { factory_->ReportFeedbackFailure(); return; }
-    if (info_invocation_->adapter_initialized && !(rates.framerate_fps < 1.0)) {
-      const auto rounded = rates.framerate_fps + 0.5;
-      bool safe = std::isfinite(rounded) && rounded >= 0 && rounded < 4294967296.0;
-      if (!bypass_ && !active_indices_.empty() && rates.bitrate.get_sum_bps() && !rates.bandwidth_allocation.IsZero()) {
-        safe = safe && rates.bandwidth_allocation.IsFinite();
-        if (safe) for (auto index : active_indices_) {
-          const __int128 numerator = static_cast<__int128>(rates.bandwidth_allocation.bps()) * rates.bitrate.GetSpatialLayerSum(index);
-          safe = safe && numerator >= INT64_MIN && numerator <= INT64_MAX;
-#if RTC_DCHECK_IS_ON
-          safe = safe && numerator / rates.bitrate.get_sum_bps() >= 0;
-#endif
-        }
-      }
-      if (!safe) { factory_->ReportFeedbackFailure(); return; }
-    }
-    encoder_->SetRates(rates);
-  }
-  void OnPacketLossRateUpdate(float rate) override { Call call(*this); if (call) encoder_->OnPacketLossRateUpdate(rate); else factory_->ReportFeedbackFailure(); }
-  void OnRttUpdate(int64_t rtt) override { Call call(*this); if (call) encoder_->OnRttUpdate(rtt); else factory_->ReportFeedbackFailure(); }
-  void OnLossNotification(const LossNotification &loss) override { Call call(*this); if (call) encoder_->OnLossNotification(loss); else factory_->ReportFeedbackFailure(); }
-  EncoderInfo GetEncoderInfo() const override {
-    Call call(*this);
-    if (!call) { info_valid_.store(false, std::memory_order_release); factory_->ReportInfoFailure(); return EncoderInfo{}; }
-    info_invocation_->Begin();
-    auto info = encoder_->GetEncoderInfo();
-    if (info_invocation_->installed) {
-      // Current scaling configuration is private in this SDK. Until a native
-      // consumer hook exists, installed alignment must be representable for
-      // every supported rung. Plain owning metadata remains unrestricted.
-      const auto multiplier = info.apply_alignment_to_all_simulcast_layers
-          ? (1u << (webrtc::kMaxSimulcastStreams - 1)) : 1u;
-      bool safe = info.requested_resolution_alignment != 0 &&
-          info.requested_resolution_alignment <= static_cast<std::uint32_t>(INT_MAX) / multiplier;
-      for (auto pixel : info.preferred_pixel_formats)
-        safe = safe && static_cast<int>(pixel) >= 0 && static_cast<int>(pixel) <= 8;
-      bool valid, found;
-      video_encoder_info_limits(NativeVideoEncoderInfo(info), INT_MAX, valid, found);
-      safe = safe && valid;
-      if (!safe) {
-        info_invocation_->Fail(); factory_->ReportInfoFailure();
-        info = EncoderInfo{};
-      }
-    }
-    info_valid_.store(info_invocation_->Succeeded(), std::memory_order_release);
-    info_invocation_->End();
-    return info;
-  }
-  bool InfoSucceeded() const { return info_valid_.load(std::memory_order_acquire); }
- private:
-  mutable std::mutex mutex_;
-  mutable bool call_active_ = false;
-  mutable std::atomic<bool> info_valid_{false};
-  webrtc::Environment environment_;
-  std::shared_ptr<EncoderInfoInvocation> info_invocation_;
-  std::shared_ptr<RustPlainEncoderFactory> factory_;
-  std::unique_ptr<webrtc::VideoEncoder> encoder_;
-  const webrtc::SimulcastEncoderAdapterEncoderInfoSettings info_override_;
-  bool bypass_ = false;
-  std::size_t frame_type_count_ = 0;
-  std::vector<std::size_t> active_indices_;
-};
-
+// The session and standalone products retain the selected factory until
+// after the SDK adapter and its deferred encoder creations are destroyed.
 class RustEncoderFactory final : public webrtc::VideoEncoderFactory {
-public:
+ public:
   explicit RustEncoderFactory(rust::Box<RustVideoEncoderFactory> factory)
-      : plain_(std::make_shared<RustPlainEncoderFactory>(std::move(factory))) {}
-  std::unique_ptr<NativeSdpVideoFormatList> FormatsValue() const { return plain_->FormatsValue(); }
-  std::unique_ptr<NativeSdpVideoFormatList> ImplementationsValue() const { return plain_->ImplementationsValue(); }
-  explicit RustEncoderFactory(std::shared_ptr<RustPlainEncoderFactory> plain, bool installed)
-      : plain_(std::move(plain)), installed_(installed) {}
-  std::unique_ptr<webrtc::VideoEncoderFactory> WithRetention(VideoCreationRetention retention, bool installed) const {
-    return std::make_unique<RustEncoderFactory>(plain_->WithRetention(std::move(retention)), installed);
-  }
+      : plain_(std::move(factory)) {}
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return plain_->GetSupportedFormats();
-  }
-  std::vector<webrtc::SdpVideoFormat> GetImplementations() const override {
-    return plain_->GetImplementations();
-  }
-  FfiVideoFactorySupport QueryValue(
-      const webrtc::SdpVideoFormat &format, std::optional<std::string> mode,
-      std::optional<webrtc::Resolution> resolution, bool legacy = false) const {
-    return plain_->QueryValue(format, std::move(mode), resolution, legacy);
+    return plain_.GetSupportedFormats();
   }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format, std::optional<std::string> mode) const override {
-    return plain_->QueryCodecSupport(format, std::move(mode));
+    return plain_.QueryCodecSupport(format, std::move(mode));
   }
   CodecSupport QueryCodecSupport(
       const webrtc::SdpVideoFormat &format,
       std::optional<std::string> scalability_mode,
       std::optional<webrtc::Resolution> resolution) const override {
-    return plain_->QueryCodecSupport(format, scalability_mode, resolution);
+    return plain_.QueryCodecSupport(format, scalability_mode, resolution);
   }
   std::unique_ptr<webrtc::VideoEncoder> Create(
       const webrtc::Environment &env,
       const webrtc::SdpVideoFormat &format) override {
-    return std::make_unique<RetainedSimulcastEncoder>(env, plain_, format, installed_);
+    return std::make_unique<webrtc::SimulcastEncoderAdapter>(env, &plain_, nullptr, format);
   }
 
-private:
-  std::shared_ptr<RustPlainEncoderFactory> plain_;
-  const bool installed_ = false;
+ private:
+  RustPlainEncoderFactory plain_;
 };
 
 // Ordered encoded output is observed after libwebrtc's frame buffer makes its
@@ -1025,12 +772,11 @@ int32_t RustEncoder::RegisterEncodeCompleteCallback(
   state->engine = old->engine; state->configured_streams = old->configured_streams;
   state->callback = callback; state->active = callback != nullptr;
   callback_ = std::make_shared<NativeEncodedImageCallback>(std::move(state));
-  return failed_ ? WEBRTC_VIDEO_CODEC_UNINITIALIZED : encoder_register_callback_value(*encoder_, callback ? callback_ : nullptr);
+  return failed_ ? WEBRTC_VIDEO_CODEC_UNINITIALIZED : WEBRTC_VIDEO_CODEC_OK;
 }
 int32_t RustEncoder::Release() {
   Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   callback_->state()->Retire();
-  info_invocation_->adapter_initialized = false;
   released_ = true;
   return failed_ ? WEBRTC_VIDEO_CODEC_OK : encoder_release(*encoder_);
 }
@@ -1133,14 +879,11 @@ std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
 }
 
 struct NativeVideoEncoderProduct::State {
-  // Native encoder and private adapter must die before either environment lease.
   VideoCreationRetention retention;
   std::unique_ptr<NativeEnvironment> environment_owner;
   webrtc::Environment environment;
-  std::unique_ptr<webrtc::VideoEncoderFactory> adapter;
   std::unique_ptr<NativeEncodedImageSink> output_callback;
   std::unique_ptr<webrtc::VideoEncoder> encoder;
-  bool rust_product = false;
   State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner)
       : retention(std::move(retained)), environment_owner(std::move(owner)),
         environment(environment_owner->environment()) {}
@@ -1151,19 +894,13 @@ const NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() const
 NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<RustVideoFactoryEnvironment> retained, const NativeSdpVideoFormat& format) noexcept {
-  auto retention = std::make_shared<rust::Box<RustVideoFactoryEnvironment>>(std::move(retained));
+    rust::Box<Environment> retained, const NativeSdpVideoFormat& format) noexcept {
+  auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
   auto state = std::make_unique<NativeVideoEncoderProduct::State>(retention, clone_environment(environment));
-  auto* selected = &factory.factory();
-  if (factory.rust_factory()) {
-    state->adapter = factory.CreateAdapter(retention, false);
-    selected = state->adapter.get();
-  }
   // The builtin Create checks codec membership and constructs its adapter.
   // Unlike Query/Init, it does not invoke FuzzyMatch's format diagnostics.
   state->encoder = retain_builtin_encoder_execution(factory, *state->environment_owner,
-      state->environment, format.value(), selected->Create(state->environment, format.value()));
-  state->rust_product = factory.rust_factory();
+      state->environment, format.value(), factory.factory().Create(state->environment, format.value()));
   if (!state->encoder) return nullptr;
   return std::make_unique<NativeVideoEncoderProduct>(std::move(state));
 }
@@ -1202,7 +939,6 @@ void video_encoder_product_rates(NativeVideoEncoderProduct& product, const Nativ
 std::unique_ptr<NativeVideoEncoderInfo> video_encoder_product_info(const NativeVideoEncoderProduct& product) noexcept {
 
   auto info = product.state().encoder->GetEncoderInfo();
-  if (product.state().rust_product && !static_cast<const RetainedSimulcastEncoder&>(*product.state().encoder).InfoSucceeded()) return nullptr;
   return std::make_unique<NativeVideoEncoderInfo>(std::move(info));
 }
 rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProduct& product, bool& valid) noexcept {
@@ -1210,17 +946,6 @@ rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProdu
   rust::Vec<std::uint8_t> result;
   if (info) for (const unsigned char value : info->value().implementation_name) result.push_back(value);
   return result;
-}
-void video_encoder_product_packet_loss(NativeVideoEncoderProduct& product, float rate) noexcept {
- product.state().encoder->OnPacketLossRateUpdate(rate); }
-void video_encoder_product_rtt(NativeVideoEncoderProduct& product, std::int64_t rtt) noexcept {
- product.state().encoder->OnRttUpdate(rtt); }
-void video_encoder_product_loss_notification(NativeVideoEncoderProduct& product, FfiVideoEncoderLossNotification value) noexcept {
-
-  webrtc::VideoEncoder::LossNotification loss{value.last_decodable, value.last_received,
-      value.has_dependencies_decodable ? std::optional<bool>(value.dependencies_decodable) : std::nullopt,
-      value.has_received_decodable ? std::optional<bool>(value.received_decodable) : std::nullopt};
-  product.state().encoder->OnLossNotification(loss);
 }
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct& product) noexcept {
  return product.state().encoder->Release(); }
@@ -1244,7 +969,7 @@ const NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() const
 NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &factory, const NativeEnvironment &environment,
-    rust::Box<RustVideoFactoryEnvironment> retained, const NativeSdpVideoFormat &format,
+    rust::Box<Environment> retained, const NativeSdpVideoFormat &format,
     std::int32_t &status) noexcept {
   status = 0;
   // Only the selected general builtin has unsupported-format logging. Its
@@ -1256,7 +981,7 @@ std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     status = 1;
     return nullptr;
   }
-  auto retention = std::make_shared<rust::Box<RustVideoFactoryEnvironment>>(std::move(retained));
+  auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
   auto state = std::make_unique<NativeVideoDecoderProduct::State>(retention, clone_environment(environment));
   state->decoder = factory.factory().Create(state->environment, format.value());
   state->builtin_av1 = absl::EqualsIgnoreCase(format.value().name, "AV1");
@@ -1294,14 +1019,9 @@ std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &product) n
 }
 
 NativeVideoEncoderFactory::NativeVideoEncoderFactory(
-    std::unique_ptr<webrtc::VideoEncoderFactory> factory, bool rust_factory, bool builtin_factory) noexcept
-    : factory_(std::move(factory)), rust_factory_(rust_factory), builtin_factory_(builtin_factory) {}
+    std::unique_ptr<webrtc::VideoEncoderFactory> factory, bool builtin_factory) noexcept
+    : factory_(std::move(factory)), builtin_factory_(builtin_factory) {}
 NativeVideoEncoderFactory::~NativeVideoEncoderFactory() = default;
-std::unique_ptr<webrtc::VideoEncoderFactory> NativeVideoEncoderFactory::CreateAdapter(
-    VideoCreationRetention retention, bool installed) const {
-  // Closed producer tag, set only by the RustEncoderFactory constructor.
-  return static_cast<RustEncoderFactory &>(*factory_).WithRetention(std::move(retention), installed);
-}
 webrtc::VideoEncoderFactory &
 NativeVideoEncoderFactory::factory() const noexcept {
   return *factory_;
@@ -1355,7 +1075,7 @@ NativeAudioDecoderFactory::factory() const noexcept {
 std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory) noexcept {
   return std::make_unique<NativeVideoEncoderFactory>(
-      std::make_unique<RustEncoderFactory>(std::move(factory)), true);
+      std::make_unique<RustEncoderFactory>(std::move(factory)), false);
 }
 std::unique_ptr<NativeVideoDecoderFactory>
 new_encoded_receive_factory(const NativeSdpVideoFormat& format) noexcept {
@@ -1701,7 +1421,7 @@ new_builtin_audio_decoder_factory() noexcept {
 std::unique_ptr<NativeVideoEncoderFactory>
 new_builtin_video_encoder_factory() noexcept {
   auto factory = webrtc::CreateBuiltinVideoEncoderFactory();
-  return factory ? std::make_unique<NativeVideoEncoderFactory>(std::move(factory), false, true) : nullptr;
+  return factory ? std::make_unique<NativeVideoEncoderFactory>(std::move(factory), true) : nullptr;
 }
 
 std::unique_ptr<NativeVideoDecoderFactory>
@@ -2048,7 +1768,7 @@ std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder& encoder, flo
 namespace {
 struct InstalledAudioEncoderContext {
   std::shared_ptr<NativeProductionLease> production_clock_lease;
-  std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>> rust_dependencies;
+  std::shared_ptr<rust::Box<Environment>> rust_dependencies;
   std::unique_ptr<NativeEnvironment> environment;
   std::unique_ptr<NativeAudioEncoderFactory> selected;
   std::shared_ptr<NativeAudioEncoderFailureObserver::State> failure =
@@ -2205,7 +1925,7 @@ NativeInstalledAudioEncoderFactory::factory() const noexcept { return state_->fa
 
 std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
     const NativeAudioEncoderFactory* selected, const NativeEnvironment& environment,
-    std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>> dependencies,
+    std::shared_ptr<rust::Box<Environment>> dependencies,
     bool production_system_clock) noexcept {
   auto context = std::make_shared<InstalledAudioEncoderContext>();
   context->rust_dependencies = std::move(dependencies);
@@ -2429,11 +2149,9 @@ bool video_scalability_mode_valid(rust::Str name) noexcept {
 }
 
 std::unique_ptr<NativeSdpVideoFormatList> video_encoder_formats_value(const NativeVideoEncoderFactory& factory) noexcept {
-  if (factory.rust_factory()) return static_cast<RustEncoderFactory&>(factory.factory()).FormatsValue();
   auto result = std::make_unique<NativeSdpVideoFormatList>(); result->values = factory.factory().GetSupportedFormats(); return result;
 }
 std::unique_ptr<NativeSdpVideoFormatList> video_encoder_implementations_value(const NativeVideoEncoderFactory& factory) noexcept {
-  if (factory.rust_factory()) return static_cast<RustEncoderFactory&>(factory.factory()).ImplementationsValue();
   auto result = std::make_unique<NativeSdpVideoFormatList>(); result->values = factory.factory().GetImplementations(); return result;
 }
 std::unique_ptr<NativeSdpVideoFormatList> video_decoder_formats_value(const NativeVideoDecoderFactory& factory) noexcept {
@@ -2446,12 +2164,6 @@ FfiVideoFactorySupport video_encoder_query_value(
   auto optional_resolution = resolution ? std::optional<webrtc::Resolution>(resolution->value()) : std::nullopt;
   auto optional_mode = has_mode ? std::optional<std::string>(
       std::string(reinterpret_cast<const char *>(mode.data()), mode.size())) : std::nullopt;
-  if (factory.rust_factory()) {
-    // Closed producer graph: only new_video_encoder_factory sets this tag,
-    // and it creates exactly RustEncoderFactory (no RTTI/foreign cast).
-    return static_cast<RustEncoderFactory &>(factory.factory()).QueryValue(
-        format.value(), std::move(optional_mode), optional_resolution, legacy);
-  }
   // Actual selected builtin's query uses this same pure supported-format list.
   // Guard its reached fuzzy-match arithmetic/diagnostic sinks without invoking
   // the helper twice or replacing its result. Signed resolution is unused.

@@ -44,9 +44,7 @@ impl VideoEncoderFactoryHandle {
         let native = ffi::video_encoder_create_product(
             self.native(),
             environment.native(),
-            Box::new(crate::video_factory_values::RustVideoFactoryEnvironment(
-                environment.clone(),
-            )),
+            Box::new(environment.clone()),
             format.native(),
         );
         if native.is_null() {
@@ -145,17 +143,6 @@ impl OwnedVideoEncoder {
     }
     pub fn set_rates(&mut self, rates: &crate::OwnedVideoRateControl) {
         ffi::video_encoder_product_rates(self.native.pin_mut(), rates.native());
-    }
-    /// Actual SDK void methods. Callback failures are observable separately on
-    /// failure_observer(); no success/status or acknowledgement is invented.
-    pub fn on_packet_loss_rate_update(&mut self, packet_loss_rate: f32) {
-        ffi::video_encoder_product_packet_loss(self.native.pin_mut(), packet_loss_rate);
-    }
-    pub fn on_rtt_update(&mut self, rtt_ms: i64) {
-        ffi::video_encoder_product_rtt(self.native.pin_mut(), rtt_ms);
-    }
-    pub fn on_loss_notification(&mut self, notification: crate::VideoEncoderLossNotification) {
-        ffi::video_encoder_product_loss_notification(self.native.pin_mut(), notification.native());
     }
     /// Forward every call to the selected product's native Release.
     pub fn release(&mut self) -> i32 {

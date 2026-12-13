@@ -53,7 +53,7 @@ class NativeRtpResolution;
 struct FfiDecoderStatistics;
 struct CodecDecoderObservations;
 struct RustVideoEncoderFactory;
-struct RustVideoFactoryEnvironment;
+struct Environment;
 
 class NativeVideoFrame final {
 public:
@@ -95,7 +95,6 @@ bool encoded_callback_same(const NativeEncodedImageCallback&, const NativeEncode
 class NativeVideoDecoderSettings;
 class NativeVideoEncoderInfo;
 class NativeSdpVideoFormat;
-struct RustVideoFactoryEnvironment;
 class NativeVideoDecoderProduct final {
 public:
   struct State;
@@ -120,7 +119,7 @@ class NativeVideoEncoderFactory;
 class NativeVideoDecoderFactory;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
-    rust::Box<RustVideoFactoryEnvironment>, const NativeSdpVideoFormat &) noexcept;
+    rust::Box<Environment>, const NativeSdpVideoFormat &) noexcept;
 class NativeVideoCodec;
 class NativeEncodedImageSink;
 class NativeEncodedImage;
@@ -137,10 +136,6 @@ std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const Nati
 void video_encoder_product_rates(NativeVideoEncoderProduct&, const NativeVideoRateControl&) noexcept;
 std::unique_ptr<NativeVideoEncoderInfo> video_encoder_product_info(const NativeVideoEncoderProduct &) noexcept;
 rust::Vec<std::uint8_t> video_encoder_product_name(const NativeVideoEncoderProduct &, bool& valid) noexcept;
-struct FfiVideoEncoderLossNotification;
-void video_encoder_product_packet_loss(NativeVideoEncoderProduct&, float) noexcept;
-void video_encoder_product_rtt(NativeVideoEncoderProduct&, std::int64_t) noexcept;
-void video_encoder_product_loss_notification(NativeVideoEncoderProduct&, FfiVideoEncoderLossNotification) noexcept;
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct &) noexcept;
 class NativeVideoDecoderFactory;
 class NativeDecodedImageSink;
@@ -149,7 +144,7 @@ std::int32_t video_decoder_product_register_callback(NativeVideoDecoderProduct&,
 std::int32_t video_decoder_product_decode(NativeVideoDecoderProduct&, const NativeEncodedImage&, std::int64_t render_time_ms, bool& valid) noexcept;
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &, const NativeEnvironment &,
-    rust::Box<RustVideoFactoryEnvironment>, const NativeSdpVideoFormat &,
+    rust::Box<Environment>, const NativeSdpVideoFormat &,
     std::int32_t &status) noexcept;
 bool video_decoder_product_configure(NativeVideoDecoderProduct &, const NativeVideoDecoderSettings &) noexcept;
 std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &) noexcept;
@@ -158,17 +153,13 @@ class NativeVideoEncoderFactory final {
 public:
   explicit NativeVideoEncoderFactory(
       std::unique_ptr<webrtc::VideoEncoderFactory> factory,
-      bool rust_factory = false, bool builtin_factory = false) noexcept;
+      bool builtin_factory) noexcept;
   ~NativeVideoEncoderFactory();
   webrtc::VideoEncoderFactory &factory() const noexcept;
-  bool rust_factory() const noexcept { return rust_factory_; }
   bool builtin_factory() const noexcept { return builtin_factory_; }
-  std::unique_ptr<webrtc::VideoEncoderFactory> CreateAdapter(
-      std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>>, bool installed = true) const;
 
 private:
   std::unique_ptr<webrtc::VideoEncoderFactory> factory_;
-  bool rust_factory_;
   bool builtin_factory_;
 };
 // Preserve the actual SDK encoder and all virtual behavior. Only the closed
@@ -240,7 +231,7 @@ private:
 };
 std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_factory(
     const NativeAudioEncoderFactory*, const NativeEnvironment&,
-    std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>>, bool production_system_clock) noexcept;
+    std::shared_ptr<rust::Box<Environment>>, bool production_system_clock) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failure_observer(
     const NativeInstalledAudioEncoderFactory&) noexcept;
 

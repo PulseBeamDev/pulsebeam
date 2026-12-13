@@ -13,9 +13,8 @@ use std::{
 use crate::{
     CodecError, CodecSupport, EncodedImageCallback, EncodedVideoCodec, EncodedVideoFrame,
     EncodedVideoMetadata, PeerConnectionFactory, PeerError, PeerErrorKind, SdpVideoFormat,
-    VideoCodecFormat, VideoEncoder, VideoEncoderFactory, VideoEncoderFactoryHandle,
-    VideoEncoderInfo, VideoEncoderSettings, VideoFrame, VideoFrameType, VideoRateControl,
-    VideoResolution, VideoSource, VideoTrack, ffi,
+    VideoCodecFormat, VideoEncoderFactoryHandle, VideoEncoderInfo, VideoEncoderSettings,
+    VideoFrameType, VideoRateControl, VideoSource, VideoTrack, ffi,
 };
 
 const MAX_PENDING: usize = 16;
@@ -438,15 +437,12 @@ impl EncodedH264Input {
             _ => unreachable!("validated encoded format"),
         };
         let broker = Arc::new(Mutex::new(Broker::default()));
-        let encoder = VideoEncoderFactoryHandle::new_direct_encoded(
-            InputFactory {
-                broker: broker.clone(),
-                format: format.clone(),
-                temporal_fps,
-                simulcast,
-            },
-            codec,
-        )?;
+        let encoder = VideoEncoderFactoryHandle::new_direct_encoded(InputFactory {
+            broker: broker.clone(),
+            format: format.clone(),
+            temporal_fps,
+            simulcast,
+        })?;
         Ok(Self {
             broker,
             encoder,
@@ -891,21 +887,17 @@ fn h264_format(profile_level_id: &str) -> VideoCodecFormat {
         .with_parameter("profile-level-id", profile_level_id)
 }
 
-struct InputFactory {
+pub(crate) struct InputFactory {
     broker: Arc<Mutex<Broker>>,
-    format: VideoCodecFormat,
+    pub(crate) format: VideoCodecFormat,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
 }
-impl VideoEncoderFactory for InputFactory {
-    fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        vec![self.format.clone()]
-    }
-    fn query_support(
+impl InputFactory {
+    pub(crate) fn query_support(
         &self,
         format: &VideoCodecFormat,
         mode: Option<&str>,
-        _: Option<VideoResolution>,
     ) -> CodecSupport {
         CodecSupport {
             supported: same_codec_format(format, &self.format)
@@ -915,7 +907,7 @@ impl VideoEncoderFactory for InputFactory {
             power_efficient: false,
         }
     }
-    fn create(&self, format: &VideoCodecFormat) -> Result<Box<dyn VideoEncoder>, CodecError> {
+    pub(crate) fn create(&self, format: &VideoCodecFormat) -> Result<InputEncoder, CodecError> {
         trace_input(
             "factory-create",
             format_args!("requested={format:?} supported={:?}", self.format),
@@ -923,7 +915,7 @@ impl VideoEncoderFactory for InputFactory {
         if !same_codec_format(format, &self.format) {
             return Err(CodecError::UnsupportedFormat);
         }
-        Ok(Box::new(InputEncoder {
+        Ok(InputEncoder {
             broker: self.broker.clone(),
             released: false,
             rates: None,
@@ -932,7 +924,7 @@ impl VideoEncoderFactory for InputFactory {
             configuration: None,
             active_feedback: Weak::new(),
             chains: ReferenceChains::default(),
-        }))
+        })
     }
 }
 
@@ -965,7 +957,7 @@ impl ReferenceChains {
     }
 }
 
-struct InputEncoder {
+pub(crate) struct InputEncoder {
     broker: Arc<Mutex<Broker>>,
     released: bool,
     rates: Option<VideoRateControl>,
@@ -1209,8 +1201,8 @@ impl InputEncoder {
     }
 }
 
-impl VideoEncoder for InputEncoder {
-    fn initialize(&mut self, settings: VideoEncoderSettings) -> Result<(), CodecError> {
+impl InputEncoder {
+    pub(crate) fn initialize(&mut self, settings: VideoEncoderSettings) -> Result<(), CodecError> {
         trace_input(
             "initialize",
             format_args!("encoder={self:p} settings={settings:?}"),
@@ -1222,15 +1214,7 @@ impl VideoEncoder for InputEncoder {
         self.configuration = Some(settings);
         Ok(())
     }
-    fn encode(
-        &mut self,
-        _: VideoFrame,
-        _: &[VideoFrameType],
-        _: EncodedImageCallback,
-    ) -> Result<(), CodecError> {
-        Err(CodecError::InvalidFrame)
-    }
-    fn encode_value(
+    pub(crate) fn encode_value(
         &mut self,
         frame: crate::RawVideoFrame,
         types: Option<Vec<crate::EncodedImageFrameType>>,
@@ -1251,25 +1235,7 @@ impl VideoEncoder for InputEncoder {
         self.encode_pending(context, &types, callback)
             .map(|()| crate::codec::CODEC_OK)
     }
-    fn encode_with_presentation_token(
-        &mut self,
-        frame: VideoFrame,
-        frame_types: &[VideoFrameType],
-        token: Option<i64>,
-        callback: EncodedImageCallback,
-    ) -> Result<(), CodecError> {
-        self.encode_pending(
-            InputFrameContext {
-                width: frame.width,
-                height: frame.height,
-                rtp_timestamp: frame.rtp_timestamp,
-                presentation_token: token,
-            },
-            frame_types,
-            callback,
-        )
-    }
-    fn set_rates(&mut self, rates: VideoRateControl) -> Result<(), CodecError> {
+    pub(crate) fn set_rates(&mut self, rates: VideoRateControl) -> Result<(), CodecError> {
         trace_input("rates", format_args!("encoder={self:p} rates={rates:?}"));
         self.rates = Some(rates);
         // The native encoder is associated with a source by its most recent
@@ -1280,12 +1246,12 @@ impl VideoEncoder for InputEncoder {
         }
         Ok(())
     }
-    fn release(&mut self) -> Result<(), CodecError> {
+    pub(crate) fn release(&mut self) -> Result<(), CodecError> {
         trace_input("release", format_args!("encoder={self:p}"));
         self.released = true;
         Ok(())
     }
-    fn info_value(&self) -> Result<crate::OwnedVideoEncoderInfo, CodecError> {
+    pub(crate) fn info_value(&self) -> Result<crate::OwnedVideoEncoderInfo, CodecError> {
         let mut result = self.info().into_native();
         let mut fields = result.fields();
         // The external encoder owns rate control. Native bitrate-based frame
@@ -1634,7 +1600,7 @@ mod tests {
 
     #[test]
     fn encoded_input_context_reads_native_geometry_rtp_and_presentation_token() {
-        let legacy = VideoFrame::i420(2, 2, vec![16; 6], 123_456, 90_000).unwrap();
+        let legacy = crate::VideoFrame::i420(2, 2, vec![16; 6], 123_456, 90_000).unwrap();
         let mut frame = crate::RawVideoFrame::from_legacy(&legacy).unwrap();
         assert_eq!(
             InputFrameContext::from_native(&frame).unwrap(),
@@ -1808,7 +1774,7 @@ mod tests {
         for name in ["h264", "H264"] {
             let mut requested = format();
             requested.name = name.into();
-            assert!(factory.query_support(&requested, None, None).supported);
+            assert!(factory.query_support(&requested, None).supported);
             assert!(factory.create(&requested).is_ok());
             requested
                 .parameters
@@ -1816,7 +1782,7 @@ mod tests {
                 .find(|parameter| parameter.key == "packetization-mode")
                 .unwrap()
                 .value = "0".into();
-            assert!(!factory.query_support(&requested, None, None).supported);
+            assert!(!factory.query_support(&requested, None).supported);
             assert!(factory.create(&requested).is_err());
         }
         // SPS header validation is not a decoder proof. The genuine level-4.0

@@ -695,12 +695,6 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    pub fn video_encoder_provider(
-        self,
-        provider: impl crate::VideoEncoderFactoryProvider,
-    ) -> Result<Self, crate::CodecError> {
-        Ok(self.video_encoder_factory(VideoEncoderFactoryHandle::from_provider(provider)?))
-    }
     pub fn video_encoder_factory(mut self, factory: VideoEncoderFactoryHandle) -> Self {
         self.settings.video_encoder = Some(factory);
         self
@@ -894,7 +888,7 @@ impl PeerConnectionFactoryBuilder {
                         .as_ref()
                         .map(|value| value.native()),
                 ),
-                Box::new(crate::RustVideoFactoryEnvironment(environment.clone())),
+                Box::new(environment.clone()),
                 environment.uses_system_clock() && production_lease.is_some(),
                 self.settings.audio_layer,
                 optional_ptr(

@@ -557,38 +557,6 @@ pub(super) mod ffi {
     }
 
     #[derive(Default)]
-    struct FfiSimulcastStream {
-        width: u32,
-        height: u32,
-        active: bool,
-        temporal_layers: u8,
-    }
-
-    #[derive(Default)]
-    struct FfiEncoderSettings {
-        width: u32,
-        height: u32,
-        start_bitrate_bps: u32,
-        max_bitrate_bps: u32,
-        min_bitrate_bps: u32,
-        max_framerate: u32,
-        cores: u32,
-        max_payload_size: u32,
-        has_scalability_mode: bool,
-        scalability_mode: String,
-        has_h264_temporal_layers: bool,
-        h264_temporal_layers: u8,
-        simulcast_temporal_layers: Vec<u8>,
-        simulcast_streams: Vec<FfiSimulcastStream>,
-    }
-
-    struct FfiDecoderSettings {
-        cores: u32,
-        max_width: u32,
-        max_height: u32,
-    }
-
-    #[derive(Default)]
     struct FfiCodecDependencyTemplate {
         spatial_id: i32,
         temporal_id: i32,
@@ -674,39 +642,6 @@ pub(super) mod ffi {
         bandwidth_bps: i64,
         bandwidth_kind: i8,
     }
-    struct FfiVideoEncoderLossNotification {
-        last_decodable: u32,
-        last_received: u32,
-        has_dependencies_decodable: bool,
-        dependencies_decodable: bool,
-        has_received_decodable: bool,
-        received_decodable: bool,
-    }
-    struct FfiRateControl {
-        bitrate_bps: u32,
-        target_bitrate_bps: u32,
-        framerate_fps: f64,
-        bandwidth_bps: u64,
-        bandwidth_limited: bool,
-        target_bandwidth_limited: bool,
-        layer_bitrates_bps: [[u32; 4]; 5],
-        has_layer_bitrate: [[bool; 4]; 5],
-        target_layer_bitrates_bps: [[u32; 4]; 5],
-        has_target_layer_bitrate: [[bool; 4]; 5],
-    }
-
-    struct FfiTemporalFrameRates {
-        fractions: Vec<u8>,
-    }
-
-    struct FfiEncoderInfo {
-        implementation_name: String,
-        hardware_accelerated: bool,
-        supports_native_handle: bool,
-        supports_simulcast: bool,
-        fps_allocation: Vec<FfiTemporalFrameRates>,
-    }
-
     struct FfiEncodedVideoMetadata {
         codec: u8,
         simulcast_index: i32,
@@ -1016,16 +951,7 @@ pub(super) mod ffi {
         fn rust_field_trials_lookup(view: &RustFieldTrials, key: &str) -> String;
         fn rust_field_trials_copy(view: &RustFieldTrials) -> Box<RustFieldTrials>;
         type RustVideoEncoderFactory;
-        type RustVideoFactoryEnvironment;
-        fn video_factory_environment_clone(
-            source: &RustVideoFactoryEnvironment,
-        ) -> Box<RustVideoFactoryEnvironment>;
-        fn video_factory_environment_native(
-            source: &RustVideoFactoryEnvironment,
-        ) -> UniquePtr<NativeEnvironment>;
-        fn video_factory_environment_from_sdk(
-            source: UniquePtr<NativeEnvironment>,
-        ) -> Box<RustVideoFactoryEnvironment>;
+        type Environment;
         fn encoder_factory_clone(source: &RustVideoEncoderFactory) -> Box<RustVideoEncoderFactory>;
         type RustVideoEncoder;
 
@@ -1034,25 +960,17 @@ pub(super) mod ffi {
         fn encoder_factory_formats(
             factory: &RustVideoEncoderFactory,
         ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn encoder_factory_implementations(
-            factory: &RustVideoEncoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
         fn encoder_factory_query(
             factory: &RustVideoEncoderFactory,
             format: UniquePtr<NativeSdpVideoFormat>,
             has_scalability_mode: bool,
             scalability_mode: &[u8],
-            resolution: UniquePtr<NativeRtpResolution>,
-            legacy: bool,
         ) -> FfiVideoFactorySupport;
         fn encoder_factory_create(
             factory: &RustVideoEncoderFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            retention: &RustVideoFactoryEnvironment,
             format: UniquePtr<NativeSdpVideoFormat>,
         ) -> Box<RustVideoEncoder>;
         fn encoder_is_valid(encoder: &RustVideoEncoder) -> bool;
-        fn encoder_init(encoder: &mut RustVideoEncoder, settings: FfiEncoderSettings) -> i32;
         fn encoder_init_value(
             encoder: &mut RustVideoEncoder,
             codec: UniquePtr<NativeVideoCodec>,
@@ -1068,25 +986,6 @@ pub(super) mod ffi {
         fn encoder_set_rates_value(
             encoder: &mut RustVideoEncoder,
             rates: UniquePtr<NativeVideoRateControl>,
-        ) -> i32;
-        fn encoder_register_callback_value(
-            encoder: &mut RustVideoEncoder,
-            callback: SharedPtr<NativeEncodedImageCallback>,
-        ) -> i32;
-        fn encoder_register_callback(encoder: &mut RustVideoEncoder) -> i32;
-        fn encoder_encode(
-            encoder: &mut RustVideoEncoder,
-            frame: UniquePtr<NativeVideoFrame>,
-            frame_types: &[u8],
-            presentation_token: i64,
-            callback: SharedPtr<NativeEncodedImageCallback>,
-        ) -> i32;
-        fn encoder_set_rates(encoder: &mut RustVideoEncoder, rates: FfiRateControl) -> i32;
-        fn encoder_packet_loss(encoder: &mut RustVideoEncoder, rate: f32) -> i32;
-        fn encoder_rtt(encoder: &mut RustVideoEncoder, rtt_ms: i64) -> i32;
-        fn encoder_loss_notification(
-            encoder: &mut RustVideoEncoder,
-            notification: FfiVideoEncoderLossNotification,
         ) -> i32;
         fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoderFactory);
         fn encoder_release(encoder: &mut RustVideoEncoder) -> i32;
@@ -1601,7 +1500,7 @@ pub(super) mod ffi {
         fn video_encoder_create_product(
             factory: &NativeVideoEncoderFactory,
             environment: &NativeEnvironment,
-            retention: Box<RustVideoFactoryEnvironment>,
+            retention: Box<Environment>,
             format: &NativeSdpVideoFormat,
         ) -> UniquePtr<NativeVideoEncoderProduct>;
         unsafe fn video_encoder_product_register_callback(
@@ -1631,21 +1530,12 @@ pub(super) mod ffi {
             product: &NativeVideoEncoderProduct,
             valid: &mut bool,
         ) -> Vec<u8>;
-        fn video_encoder_product_packet_loss(
-            product: Pin<&mut NativeVideoEncoderProduct>,
-            rate: f32,
-        );
-        fn video_encoder_product_rtt(product: Pin<&mut NativeVideoEncoderProduct>, rtt_ms: i64);
-        fn video_encoder_product_loss_notification(
-            product: Pin<&mut NativeVideoEncoderProduct>,
-            notification: FfiVideoEncoderLossNotification,
-        );
         fn video_encoder_product_release(product: Pin<&mut NativeVideoEncoderProduct>) -> i32;
         type NativeVideoDecoderProduct;
         fn video_decoder_create_product(
             factory: &NativeVideoDecoderFactory,
             environment: &NativeEnvironment,
-            retention: Box<RustVideoFactoryEnvironment>,
+            retention: Box<Environment>,
             format: &NativeSdpVideoFormat,
             status: &mut i32,
         ) -> UniquePtr<NativeVideoDecoderProduct>;
@@ -2711,7 +2601,7 @@ pub(super) mod ffi {
             audio_decoder: *const NativeAudioDecoderFactory,
             video_encoder: *const NativeVideoEncoderFactory,
             video_decoder: *const NativeVideoDecoderFactory,
-            video_creation_environment: Box<RustVideoFactoryEnvironment>,
+            video_creation_environment: Box<Environment>,
             production_system_clock: bool,
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,

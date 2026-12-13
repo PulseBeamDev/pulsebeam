@@ -47,9 +47,7 @@ impl VideoDecoderFactoryHandle {
         let native = ffi::video_decoder_create_product(
             self.native(),
             environment.native(),
-            Box::new(crate::video_factory_values::RustVideoFactoryEnvironment(
-                environment.clone(),
-            )),
+            Box::new(environment.clone()),
             format.native(),
             &mut status,
         );
