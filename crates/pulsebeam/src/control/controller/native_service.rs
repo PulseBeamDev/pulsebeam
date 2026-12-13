@@ -1017,12 +1017,19 @@ impl ControllerActor {
             .map(|(_, _, peer)| peer.connection_id)
             .collect();
         for connection in connections {
-            let Some(service) = self.native_connections.get_mut(&connection) else {
-                continue;
-            };
-            if service.handler.model.notify_waiting_source(meta.id) {
-                self.finish_native_observation(connection, Ok(()));
-            }
+            self.wake_exact_receiver(connection, meta);
+        }
+    }
+
+    pub(super) fn wake_exact_receiver(
+        &mut self,
+        connection: ConnectionId,
+        meta: &crate::track::TrackMeta,
+    ) {
+        if let Some(service) = self.native_connections.get_mut(&connection)
+            && service.handler.model.notify_waiting_source(meta.id)
+        {
+            self.finish_native_observation(connection, Ok(()));
         }
     }
 

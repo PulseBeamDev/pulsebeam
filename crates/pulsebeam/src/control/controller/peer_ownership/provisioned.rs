@@ -905,6 +905,9 @@ impl Association {
         self.pending_image = None;
         self.awaiting_wan_refresh = true;
         self.refresh = now;
+        // Give the authenticated replacement its own first-image timeout.
+        // Previously installed ownership and media leases still expire independently.
+        self.live_until = now.checked_add(LIVENESS).unwrap_or(now);
     }
 
     fn receive_mesh(&self, mesh: Option<&mut mesh::Exchange>, bytes: &[u8], now: Instant) -> bool {

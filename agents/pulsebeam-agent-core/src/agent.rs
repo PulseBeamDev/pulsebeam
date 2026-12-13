@@ -3097,7 +3097,11 @@ impl Agent {
                         );
                         physical.sender = None;
                         if physical.state == native::PayloadState::Active {
-                            physical.restart = !active.state.retaining(&physical.resource);
+                            // An incoming SCTP reset can beat the Gone observation.
+                            physical.restart = matches!(
+                                physical.resource,
+                                crate::native_state::Resource::ByteReception(_)
+                            ) || !active.state.retaining(&physical.resource);
                         }
                         let previous_reset = matches!(
                             physical.state,

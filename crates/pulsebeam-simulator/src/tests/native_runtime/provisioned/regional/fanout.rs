@@ -11,9 +11,8 @@ type Hop = (SocketAddr, SocketAddr);
 
 const WINDOW: Duration = Duration::from_millis(350);
 const BODY_BYTES: usize = 256;
-// A single descriptor-free DATA record with no capture metadata, wrapped in
-// base RTP and the WAN SRTP authentication tag. Excludes the UDP/IP headers.
-const UDP_BYTES: usize = BODY_BYTES + pulsebeam_proto::data_record::BASE_BYTES + 12 + 16;
+// One topic fragment: sequence and offset, bare RTP, then the GCM tag.
+const UDP_BYTES: usize = BODY_BYTES + size_of::<u64>() + size_of::<u16>() + 12 + 16;
 
 #[derive(Clone, Copy)]
 enum Delivery {

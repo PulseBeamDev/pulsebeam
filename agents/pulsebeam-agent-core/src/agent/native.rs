@@ -1667,9 +1667,9 @@ pub(super) fn reconcile(
                 && matches!(physical.data_v1, state::DataV1Binding::Quic(_))
             {
                 retire_quic_payload(session, &resource, channel, effects);
-            } else if physical.offer != Some(offer) {
-                // The new offer fences the old server binding. Only SID reuse, not
-                // installation on another SID, needs the local reset barrier.
+            } else if physical.offer != Some(offer) || physical.restart {
+                // A routed source can return with the same offer after the edge
+                // retired its binding. Only SID reuse needs the reset barrier.
                 session.payload_resources.remove(&resource);
                 match physical.state {
                     PayloadState::Active => {
@@ -3488,6 +3488,13 @@ impl Agent {
                                 == Some(physical.data_v1);
                             if evaluates_current || retired_current {
                                 physical.clear_receiver();
+                            }
+                            if retired_current
+                                && confirmed.rejection.is_none()
+                                && matches!(&confirmed.value, Some(state::confirmed_state::Value::Absent(absent))
+                                    if absent.reason() == state::AbsenceReason::SourceEnded)
+                            {
+                                physical.restart = true;
                             }
                             if retired_current && physical.state == PayloadState::Active {
                                 physical.state = PayloadState::Closing;

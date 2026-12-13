@@ -510,6 +510,10 @@ impl Receives {
             ) {
                 actor.publish_track_lifecycle(outcome);
                 actor.notify_scoped_source_changed(&meta);
+                // Regional readers need not be members of the source room.
+                for connection in local.into_iter().flat_map(Demand::receivers) {
+                    actor.wake_exact_receiver(connection, &meta);
+                }
             }
             if !actor.lifecycle.has_routed_ingress(
                 key.0,
