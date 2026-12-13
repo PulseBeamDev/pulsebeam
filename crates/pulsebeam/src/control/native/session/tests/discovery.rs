@@ -293,29 +293,18 @@ fn renewal_reselects_retained_discovery_metadata_under_the_new_grants() {
 }
 
 #[test]
-fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_receivers() {
-    let mut model = session();
+fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
+    let mut model = datagrams(1);
     let publisher = ParticipantId::new("publisher").unwrap();
     settle(&mut model, &[], &publisher);
     let owner = publisher;
     let connection = ConnectionId::new();
     let mut meta = track(connection, owner, "allowed").meta().clone();
     meta.id = connection.fixture_publication(TrackKind::Audio, "allowed");
-    let mut tracks = vec![crate::control::native::fixture::audio_track(meta)];
-    for index in 0..SELECT_WORK + 4 {
-        tracks.push(track(connection, owner, &format!("hidden-{index}")));
-    }
-    for track in &tracks {
-        model
-            .observe_candidate(ResolvedSource {
-                track,
-                publisher: &publisher,
-            })
-            .unwrap();
-    }
-    let target = tracks[0].id();
+    let track = crate::control::native::fixture::audio_track(meta);
+    let target = track.id();
     let spec = crate::control::native::fixture::audio_receiver(target, "room");
-    input(&mut model, vec![present(1, 1, spec)]).unwrap();
+    assert!(resolve(&mut model, 1, 1, spec, 100).is_none());
     let work = model.take_preparation().unwrap().unwrap();
     model
         .prepare_execution(
@@ -324,7 +313,7 @@ fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_r
             Some(&crate::control::rtp::capabilities()),
             |_| {
                 Some(ResolvedSource {
-                    track: &tracks[0],
+                    track: &track,
                     publisher: &publisher,
                 })
             },
@@ -337,14 +326,22 @@ fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_r
             result: Ok(ResourceExecution::Receiver(ReceiverExecution {
                 source: target,
                 enabled: true,
-                ready: false,
+                ready: true,
                 failed: false,
             })),
             released: false,
             unix_now: 100,
         })
         .unwrap();
-    drain(&mut model);
+    let live = model.control_result(1, 100).unwrap().unwrap();
+    assert!(
+        matches!(&live.outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==target.as_str())
+    );
+    let source = ResolvedSource {
+        track: &track,
+        publisher: &publisher,
+    };
+    assert!(model.permissions.can_discover_source(&source));
     model
         .authorization(
             10_000,
@@ -356,100 +353,38 @@ fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_r
             ),
         )
         .unwrap();
-    let update = output(&mut model).unwrap();
-    assert!(update.records.iter().all(|record| matches!(
-        record.key.as_ref().and_then(|key| key.key.as_ref()),
-        Some(wire::resource_key::Key::Session(true))
-    )));
-    commit_sent(&mut model);
-    assert!(
-        model
-            .service_revocations(0, |id| tracks.iter().find(|track| track.id() == id).map(
-                |track| ResolvedSource {
-                    track,
-                    publisher: &publisher
-                }
-            ))
-            .unwrap()
-            .is_empty()
-    );
-    let remaining = model
-        .rows
-        .values()
-        .filter(|row| {
-            matches!(
-                row.value.value,
-                Some(wire::confirmed_state::Value::Track(_))
-            )
+    assert!(!model.permissions.can_discover_source(&source));
+    assert_eq!(model.control_result(1, 100).unwrap().unwrap(), live);
+    assert!(permissions::settle_sweep(&mut model).is_empty());
+    assert!(model.wants_media(1));
+    let replacement = ConnectionId::new().fixture_publication(TrackKind::Audio, "allowed");
+    model
+        .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
+            binding: 1,
+            execution: ReceiverExecution {
+                source: replacement,
+                enabled: true,
+                ready: false,
+                failed: false,
+            },
         })
-        .count();
-    assert!(remaining > 0 && remaining < tracks.len());
-    assert!(model.discovery_reconciling);
-    assert!(model.poll().unwrap().is_none());
-    settle(&mut model, &tracks, &publisher);
-    let withdrawn = drain(&mut model);
-    assert!(
-        withdrawn
-            .iter()
-            .flat_map(|batch| &batch.records)
-            .filter_map(|record| record.confirmed.as_ref())
-            .all(|value| !matches!(
-                value.value,
-                Some(
-                    wire::confirmed_state::Value::Participant(_)
-                        | wire::confirmed_state::Value::Track(_)
-                )
-            ))
-    );
-    assert!(!model.rows[&Key::Owned(1)].owned.as_ref().unwrap().retired);
-    assert!(matches!(
-        model.rows[&Key::Owned(1)].value.value,
-        Some(wire::confirmed_state::Value::Owned(_))
-    ));
-    assert!(
-        model
-            .rows
-            .keys()
-            .all(|key| !matches!(key, Key::Participant(_) | Key::Publication(_)))
-    );
+        .unwrap();
+    assert_eq!(model.control_result(1, 100).unwrap().unwrap(), live);
     model
         .authorization(
             10_000,
             3,
             scope(
-                vec![Action::Discover, Action::Subscribe],
+                vec![Action::Discover],
                 Some(GrantKind::Audio),
                 Some("allowed"),
             ),
         )
         .unwrap();
-    settle(&mut model, &tracks, &publisher);
+    assert!(model.permissions.can_discover_source(&source));
+    assert!(model.control_result(1, 100).unwrap().is_none());
+    let commands = permissions::settle_sweep(&mut model);
     assert!(
-        model
-            .rows
-            .keys()
-            .all(|key| !matches!(key, Key::Participant(_) | Key::Publication(_)))
+        matches!(commands.as_slice(),[command] if matches!(command.action,ExecutionAction::Retire(_)))
     );
-    for track in &tracks {
-        model
-            .observe_candidate(ResolvedSource {
-                track,
-                publisher: &publisher,
-            })
-            .unwrap();
-    }
-    assert!(model.rows.contains_key(&Key::Publication(target.as_str())));
-    assert_eq!(
-        model.rows[&Key::Participant(("room".into(), owner.as_str().into()))].discovered_tracks,
-        1
-    );
-    assert_eq!(
-        model
-            .rows
-            .keys()
-            .filter(|key| matches!(key, Key::Publication(_)))
-            .count(),
-        1
-    );
-    assert!(!model.rows[&Key::Owned(1)].owned.as_ref().unwrap().retired);
 }

@@ -962,7 +962,7 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
 }
 
 fn admit(session: &mut NativeSession, reference: u64, spec: wire::ResourceSpec) {
-    input(session, vec![present(reference, reference, spec)]).unwrap();
+    assert!(resolve(session, reference, 1, spec, 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let value = live(session, &work);
     assert!(session.complete(work, Ok(value), 100).unwrap());
@@ -2437,28 +2437,6 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             .any(|key| matches!(key, Key::Owned(_) | Key::Publication(_)))
     );
     assert!(model.take_preparation().unwrap().is_none());
-    let spec = wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-            wire::LogicalSubscriptionSpec {
-                source: request(2, "label").source,
-            },
-        )),
-    };
-    assert!(
-        input(&mut model, vec![present(1, 1, spec)])
-            .unwrap()
-            .is_empty()
-    );
-    let rejected = &model.rows[&Key::Owned(1)];
-    assert!(rejected.owned.is_none());
-    assert_eq!(
-        rejected.value.rejection.as_ref().unwrap().code(),
-        wire::FailureCode::InvalidConfiguration
-    );
 }
 
 #[test]

@@ -901,11 +901,10 @@ impl NativeSession {
             if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
                 let lookup = is_observed_intent(&owned.declaration);
                 owned.change = change;
-                let reason = self.permission_denial_reason(reference);
                 if lookup {
-                    self.finish_source_lookup(reference, reason)?;
+                    self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked)?;
                 } else {
-                    self.revoke(reference, reason)?;
+                    self.revoke(reference)?;
                     return Ok(true);
                 }
             } else {
@@ -1541,8 +1540,7 @@ impl NativeSession {
                     return Ok(None);
                 }
                 if error.code == wire::FailureCode::PermissionDenied as i32 {
-                    let reason = self.permission_denial_reason(work.reference);
-                    self.revoke(work.reference, reason)?;
+                    self.revoke(work.reference)?;
                     self.defer_preparation(*work)?;
                     return self.retirement_command(work.reference).map(Some);
                 }
@@ -2229,10 +2227,7 @@ impl NativeSession {
             return Err(OutputError::InvalidObservation);
         }
         owned.cutoff_pending = false;
-        let value = if matches!(
-            owned.cutoff_reason,
-            wire::AbsenceReason::PermissionRevoked | wire::AbsenceReason::CreateRejected
-        ) {
+        let value = if owned.cutoff_reason == wire::AbsenceReason::PermissionRevoked {
             absence(
                 row.value.evaluated_revision.max(owned.change.revision()),
                 owned.cutoff_reason,

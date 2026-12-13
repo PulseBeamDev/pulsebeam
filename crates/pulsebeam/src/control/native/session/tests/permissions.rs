@@ -4,6 +4,7 @@ use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
 use crate::participant::policy::ResourceObservation;
 use crate::track::TrackMeta;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+use wire::control_result::Outcome;
 
 pub(super) fn permissions(
     action: Action,
@@ -43,15 +44,11 @@ pub(super) fn settle_sweep(model: &mut NativeSession) -> Vec<ExecutionCommand> {
 
 #[test]
 fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
-    let mut model = session();
+    let mut model = datagrams(5);
     assert!(settle_sweep(&mut model).is_empty());
     admit(&mut model, 1, publication("keep", true));
     admit(&mut model, 2, publication("drop", true));
-    input(
-        &mut model,
-        vec![present(3, 3, publication("pending", true))],
-    )
-    .unwrap();
+    assert!(resolve(&mut model, 3, 1, publication("pending", true), 100).is_none());
     let stale = model.take_preparation().unwrap().unwrap();
     let stale_value = live(&model, &stale);
     model
@@ -100,6 +97,7 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
     );
     assert!(!model.complete(stale, Ok(stale_value), 100).unwrap());
     for scope in scopes {
+        assert!(model.control_result(scope.binding, 100).unwrap().is_none());
         model
             .observe_resource(ResourceObservation::StorageReleased {
                 binding: scope.binding,
@@ -118,18 +116,9 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
                 binding: scope.binding,
             })
             .unwrap();
-        let value = &model.rows[&Key::Owned(scope.binding)].value;
-        let reason = if scope.binding == 3 {
-            wire::AbsenceReason::CreateRejected
-        } else {
-            wire::AbsenceReason::PermissionRevoked
-        };
+        assert!(!model.rows.contains_key(&Key::Owned(scope.binding)));
         assert!(
-            matches!(&value.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == reason as i32)
-        );
-        assert_eq!(
-            value.rejection.as_ref().unwrap().code,
-            wire::FailureCode::PermissionDenied as i32
+            matches!(model.control_result(scope.binding,100).unwrap().unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
         );
     }
     assert!(
@@ -137,17 +126,10 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
             .publications
             .contains_key(&(wire::TrackKind::Data as i32, "drop".into()))
     );
-    input(&mut model, vec![present(4, 4, publication("denied", true))]).unwrap();
-    assert!(model.rows[&Key::Owned(4)].owned.is_none());
-    assert_eq!(
-        model.rows[&Key::Owned(4)]
-            .value
-            .rejection
-            .as_ref()
-            .unwrap()
-            .code,
-        wire::FailureCode::PermissionDenied as i32
+    assert!(
+        matches!(resolve(&mut model,4,1,publication("denied",true),100).unwrap().outcome,Some(Outcome::Failure(error)) if error.code()==wire::FailureCode::PermissionDenied)
     );
+    assert!(!model.rows.contains_key(&Key::Owned(4)));
     let restored = permissions(Action::Publish, None, None);
     model.authorization(10_000, 3, restored.clone()).unwrap();
     model
@@ -155,7 +137,9 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
         .unwrap();
     assert!(model.permissions == restored);
     assert!(settle_sweep(&mut model).is_empty());
-    assert!(model.rows[&Key::Owned(2)].owned.as_ref().unwrap().retired);
+    assert!(
+        matches!(resolve(&mut model,2,2,publication("drop",true),100).unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
+    );
     admit(&mut model, 5, publication("drop", true));
 }
 
@@ -175,7 +159,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
         ("other", "allowed", false),
         ("publisher", "other", false),
     ] {
-        let mut model = session();
+        let mut model = datagrams(1);
         model
             .authorization(
                 10_000,
@@ -189,7 +173,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             label,
             std::num::NonZeroU64::new(1).unwrap(),
         );
-        input(&mut model, vec![present(1, 1, spec(id))]).unwrap();
+        assert!(resolve(&mut model, 1, 1, spec(id), 100).is_none());
         let work = model.take_preparation().unwrap().unwrap();
         let track = crate::control::native::fixture::audio_track(TrackMeta {
             room: crate::entity::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
@@ -249,13 +233,9 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             model
                 .observe_resource(ResourceObservation::Released { binding: 1 })
                 .unwrap();
-            let value = &model.rows[&Key::Owned(1)].value;
-            assert_eq!(
-                value.rejection.as_ref().unwrap().code,
-                wire::FailureCode::PermissionDenied as i32
-            );
+            assert!(!model.rows.contains_key(&Key::Owned(1)));
             assert!(
-                matches!(&value.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::CreateRejected as i32)
+                matches!(model.control_result(1,100).unwrap().unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
             );
         }
         assert!(
@@ -265,7 +245,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
                 .all(|key| !matches!(key, Key::Participant(_) | Key::Publication(_)))
         );
     }
-    let mut model = session();
+    let mut model = datagrams(1);
     model
         .authorization(
             10_000,
@@ -273,33 +253,26 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             permissions(Action::Discover, Some("publisher"), Some("allowed")),
         )
         .unwrap();
-    input(&mut model, vec![present(1, 1, spec(id))]).unwrap();
-    assert!(model.take_preparation().unwrap().is_none());
-    assert_eq!(
-        model.rows[&Key::Owned(1)]
-            .value
-            .rejection
-            .as_ref()
-            .unwrap()
-            .code,
-        wire::FailureCode::PermissionDenied as i32
+    assert!(
+        matches!(resolve(&mut model,1,1,spec(id),100).unwrap().outcome,Some(Outcome::Failure(error)) if error.code()==wire::FailureCode::PermissionDenied)
     );
+    assert!(model.take_preparation().unwrap().is_none());
     assert!(model.source_waits.is_empty());
 }
 
 #[test]
 fn permission_sweeps_are_bounded_and_new_revisions_do_not_starve_the_tail() {
-    let mut model = session();
-    assert!(settle_sweep(&mut model).is_empty());
-    for index in 0..SELECT_WORK * 3 {
-        let mut track = source(u64::try_from(index).unwrap(), &format!("visible-{index}"));
-        track.participant_id = format!("owner-{}", index / SELECT_WORK);
-        model
-            .observe_track(track, &ParticipantId::new("Owner").unwrap())
-            .unwrap();
+    let mut model = datagrams(MAX_PUBLICATIONS);
+    let tail = u64::try_from(MAX_PUBLICATIONS).unwrap();
+    for reference in 1..=tail {
+        admit(
+            &mut model,
+            reference,
+            publication(&format!("track-{reference}"), true),
+        );
     }
-    admit(&mut model, 1, publication("tail", true));
-    let mut retired = false;
+    assert!(settle_sweep(&mut model).is_empty());
+    let mut retired = Vec::new();
     for revision in 2..10 {
         let scope = if revision % 2 == 0 {
             ResourcePermissions::Denied
@@ -307,29 +280,30 @@ fn permission_sweeps_are_bounded_and_new_revisions_do_not_starve_the_tail() {
             permissions(Action::Discover, None, None)
         };
         model.authorization(10_000, revision, scope).unwrap();
-        model
-            .observe_track(
-                source(1000 + revision, "new"),
-                &ParticipantId::new("Owner").unwrap(),
-            )
-            .unwrap();
-        let commands = model.service_revocations(1, |_| None).unwrap();
-        assert!(commands.len() <= 1);
-        if !commands.is_empty() {
-            retired = true;
+        let commands = model.service_revocations(SELECT_WORK, |_| None).unwrap();
+        assert!(commands.len() <= SELECT_WORK);
+        for command in commands {
+            let ExecutionAction::Retire(scope) = command.into_action() else {
+                panic!("retirement")
+            };
+            assert_eq!(scope.authorization, revision);
+            retired.push(scope.binding);
+        }
+        if revision == 2 {
+            assert!(!retired.is_empty() && retired.len() < MAX_PUBLICATIONS);
+        }
+        if retired.last() == Some(&tail) {
             break;
         }
     }
-    assert!(retired);
+    assert_eq!(retired, (1..=tail).collect::<Vec<_>>());
+    assert!(settle_sweep(&mut model).is_empty());
     assert!(
-        model.rows[&Key::Owned(1)]
+        model.rows[&Key::Owned(tail)]
             .owned
             .as_ref()
             .unwrap()
             .cutoff_pending
     );
-    assert!(matches!(
-        model.rows[&Key::Owned(1)].value.value,
-        Some(wire::confirmed_state::Value::Owned(_))
-    ));
+    assert!(model.control_result(tail, 100).unwrap().is_none());
 }

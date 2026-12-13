@@ -63,28 +63,7 @@ impl NativeSession {
         }
     }
 
-    pub(super) fn permission_denial_reason(&self, reference: u64) -> wire::AbsenceReason {
-        if self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
-            matches!(
-                row.value.value,
-                Some(
-                    wire::confirmed_state::Value::Owned(_)
-                        | wire::confirmed_state::Value::LogicalSubscription(_)
-                        | wire::confirmed_state::Value::SubscriptionSelector(_)
-                )
-            )
-        }) {
-            wire::AbsenceReason::PermissionRevoked
-        } else {
-            wire::AbsenceReason::CreateRejected
-        }
-    }
-
-    pub(super) fn revoke(
-        &mut self,
-        reference: u64,
-        reason: wire::AbsenceReason,
-    ) -> Result<(), OutputError> {
+    pub(super) fn revoke(&mut self, reference: u64) -> Result<(), OutputError> {
         let owned = self
             .rows
             .get_mut(&Key::Owned(reference))
@@ -92,7 +71,7 @@ impl NativeSession {
             .ok_or(OutputError::InvalidObservation)?;
         owned.retired = true;
         owned.cutoff_pending = true;
-        owned.cutoff_reason = reason;
+        owned.cutoff_reason = wire::AbsenceReason::PermissionRevoked;
         Ok(())
     }
 
@@ -147,7 +126,7 @@ impl NativeSession {
                             wire::AbsenceReason::PermissionRevoked,
                         )?;
                     } else {
-                        self.revoke(reference, wire::AbsenceReason::PermissionRevoked)?;
+                        self.revoke(reference)?;
                         commands.push(self.retirement_command(reference)?);
                     }
                 } else {
