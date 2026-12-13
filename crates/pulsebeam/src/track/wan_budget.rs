@@ -50,6 +50,24 @@ impl Lease {
         next
     }
 
+    pub(super) fn reprice(
+        mut self,
+        previous: MeasuredTargetLadder,
+        next: MeasuredTargetLadder,
+    ) -> Self {
+        // A cost increase can force a downshift even without a lower share.
+        // Headroom measured before that downshift cannot justify undoing it.
+        if self.rising.is_some()
+            && (previous.context != next.context
+                || restrict(previous, self.bps).context.active_targets
+                    & !restrict(next, self.bps).context.active_targets
+                    != 0)
+        {
+            self.rising = None;
+        }
+        self
+    }
+
     pub(super) fn restrict(&self, ladder: MeasuredTargetLadder) -> MeasuredTargetLadder {
         let admitted = restrict(ladder, self.bps);
         #[cfg(feature = "sim")]

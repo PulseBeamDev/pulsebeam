@@ -900,9 +900,10 @@ impl VideoTrack {
                 layers: vec![(encoding, stats)],
                 wan_ladder: next,
                 wan_budget: match (current.wan_ladder, next) {
-                    (Some(previous), Some(next)) if previous.publisher == next.publisher => {
-                        current.wan_budget.clone()
-                    }
+                    (Some(previous), Some(next)) if previous.publisher == next.publisher => current
+                        .wan_budget
+                        .clone()
+                        .map(|budget| budget.reprice(previous.ladder, next.ladder)),
                     _ => None,
                 },
             }));
