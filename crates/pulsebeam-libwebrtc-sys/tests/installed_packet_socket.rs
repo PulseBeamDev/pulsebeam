@@ -32,7 +32,6 @@ struct Link {
     dropped: CallbackCount,
     delivered: CallbackCount,
     rtp_headers: CallbackState<Vec<(SocketAddress, u32, u8)>>,
-    nonfinite_submitted: CallbackCount,
     manager_created: CallbackCount,
     manager_dropped: CallbackCount,
     starts: CallbackCount,
@@ -272,7 +271,6 @@ struct Harness {
     link: Shared<Link>,
     driver: ControlledPeerDriver,
     world: ControlledWorld,
-    nonfinite_remaining: Cell<usize>,
 }
 impl Harness {
     fn new() -> Self {
@@ -282,12 +280,9 @@ impl Harness {
         let mut selected = runtime.environment_factory().unwrap();
         selected
             .set_field_trials(
-                FieldTrials::parse(concat!(
-                    "Provider-Transport/Selected/",
-                    "WebRTC-Bwe-InjectedCongestionController/Enabled/",
-                    "WebRTC-Audio-SendSideBwe/Enabled/",
-                    "WebRTC-RFC8888CongestionControlFeedback/Disabled/",
-                ))
+                FieldTrials::parse(
+                    "Provider-Transport/Selected/WebRTC-RFC8888CongestionControlFeedback/Disabled/",
+                )
                 .unwrap(),
             )
             .unwrap();
@@ -300,7 +295,6 @@ impl Harness {
             driver,
             environment,
             link,
-            nonfinite_remaining: Cell::new(0),
         }
     }
     fn factory(
@@ -311,23 +305,11 @@ impl Harness {
         PacketSocketFactory,
         NetworkManagerFactory,
     ) {
-        self.factory_with_controller(ip, None)
-    }
-    fn factory_with_controller(
-        &self,
-        ip: Ipv4Addr,
-        controller: Option<&NetworkControllerFactory>,
-    ) -> (
-        PeerConnectionFactory,
-        PacketSocketFactory,
-        NetworkManagerFactory,
-    ) {
-        self.factory_with_selected_media(ip, controller, None, None)
+        self.factory_with_selected_media(ip, None, None)
     }
     fn factory_with_selected_media(
         &self,
         ip: Ipv4Addr,
-        controller: Option<&NetworkControllerFactory>,
         input: Option<&EncodedVideoInput>,
         fec: Option<&FecControllerFactory>,
     ) -> (
@@ -356,7 +338,7 @@ impl Harness {
         if let Some(fec) = fec {
             builder = builder.fec_controller_factory(fec);
         }
-        if let Some(controller) = controller {
+        if input.is_some() || fec.is_some() {
             let encoder = input.map_or_else(
                 || {
                     EncodedVideoInput::new_for_format(VideoCodecFormat::new("VP8"))
@@ -366,7 +348,6 @@ impl Harness {
                 |input| input.encoder_factory(),
             );
             builder = builder
-                .network_controller_factory(controller)
                 .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
                 .audio_decoder_factory(AudioDecoderFactory::builtin_opus().unwrap())
                 .video_encoder_factory(encoder)
@@ -378,17 +359,7 @@ impl Harness {
         assert!(!self.driver.pump(1024).blocked);
         assert!(!self.queues.pump(1024).unwrap().blocked);
         let packets = self.link.packets.update(std::mem::take);
-        for (destination, mut packet) in packets {
-            // RFC 5761 demultiplexing of actual encrypted RTP headers. Alter
-            // only first delivery metadata, never bytes, auth tags or replies.
-            let rtp = packet.payload.len() >= 12
-                && packet.payload[0] & 0xc0 == 0x80
-                && !(192..=223).contains(&packet.payload[1]);
-            if rtp && let Some(remaining) = self.nonfinite_remaining.get().checked_sub(1) {
-                self.nonfinite_remaining.set(remaining);
-                packet.arrival_time = Some(Timestamp::plus_infinity());
-                self.link.nonfinite_submitted.increment(Ordering::SeqCst);
-            }
+        for (destination, packet) in packets {
             let events = self.link.sockets.read(|sockets| {
                 sockets
                     .iter()
@@ -634,267 +605,6 @@ fn selected_general_factory_carries_native_data_channel_traffic_and_retires_prod
             .iter()
             .all(|events| events.post_ready_to_send() == Err(PacketSocketEventError::Retired))
     );
-    assert!(!sockets_a.has_failed() && !sockets_b.has_failed());
-    assert!(!managers_a.has_failed() && !managers_b.has_failed());
-}
-
-#[derive(Default)]
-struct EstimatorObserved {
-    created: CallbackCount,
-    dropped: CallbackCount,
-    queried: CallbackCount,
-    routes: CallbackCount,
-    feedback: CallbackState<Vec<TransportPacketsFeedback>>,
-}
-struct EstimatorFactory(Shared<EstimatorObserved>);
-struct Estimator(Shared<EstimatorObserved>);
-impl NetworkStateEstimatorFactoryProvider for EstimatorFactory {
-    fn create(
-        &mut self,
-        trials: Option<FieldTrialsSnapshot>,
-    ) -> Option<Box<dyn NetworkStateEstimator>> {
-        let trials = trials.expect("GoogCC must provide its actual environment trials");
-        assert_eq!(trials.lookup("Provider-Transport"), "Selected");
-        assert_eq!(
-            trials.lookup("WebRTC-Bwe-InjectedCongestionController"),
-            "Enabled"
-        );
-        self.0.created.increment(Ordering::SeqCst);
-        Some(Box::new(Estimator(self.0.clone())))
-    }
-}
-impl NetworkStateEstimator for Estimator {
-    fn get_current_estimate(&mut self) -> Option<NetworkStateEstimate> {
-        self.0.queried.increment(Ordering::SeqCst);
-        // Preserve native optional absence, not a made-up bandwidth estimate.
-        None
-    }
-    fn on_transport_packets_feedback(&mut self, feedback: TransportPacketsFeedback) {
-        self.0.feedback.update(|reported| reported.push(feedback));
-    }
-    fn on_route_change(&mut self, _: NetworkRouteChange) {
-        self.0.routes.increment(Ordering::SeqCst);
-    }
-}
-impl Drop for Estimator {
-    fn drop(&mut self) {
-        self.0.dropped.increment(Ordering::SeqCst);
-    }
-}
-
-#[test]
-fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feedback() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let certificate_a = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
-    let certificate_b = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
-    let harness = Harness::new();
-    let observed = Shared::<EstimatorObserved>::default();
-    let estimator = NetworkStateEstimatorFactory::from_provider(EstimatorFactory(observed.clone()));
-    // RFC 8888 is explicitly disabled in the actual environment and SDP below.
-    // Ordinary negotiated transport-wide feedback still reaches native GoogCC.
-    let controller = NetworkControllerFactory::goog_cc(
-        GoogCcFactoryConfig::new(false).network_state_estimator_factory(&estimator),
-    );
-    let alice_ip = Ipv4Addr::new(10, 84, 0, 1);
-    let bob_ip = Ipv4Addr::new(10, 84, 0, 2);
-    let (factory_a, sockets_a, managers_a) =
-        harness.factory_with_controller(alice_ip, Some(&controller));
-    let (factory_b, sockets_b, managers_b) =
-        harness.factory_with_controller(bob_ip, Some(&controller));
-    let configuration = |certificate: Certificate| {
-        let mut config = RtcConfiguration::default();
-        config.options.certificates.push(certificate);
-        config.options.tcp_candidate_policy = TcpCandidatePolicy::Disabled;
-        config
-    };
-    let mut alice = factory_a
-        .create_peer_connection_with_configuration(configuration(certificate_a))
-        .unwrap();
-    let mut bob = factory_b
-        .create_peer_connection_with_configuration(configuration(certificate_b))
-        .unwrap();
-    let mut source = factory_a.create_encoded_audio_source(1).unwrap();
-    let track = factory_a
-        .create_encoded_audio_track("selected-opus", &source)
-        .unwrap();
-    let transceiver = alice
-        .add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    let mono = alice
-        .audio_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .find(|codec| {
-            codec.name().eq_ignore_ascii_case("opus")
-                && codec
-                    .parameters()
-                    .iter()
-                    .any(|parameter| parameter.key == "stereo" && parameter.value == "0")
-        })
-        .expect("mono Opus capability");
-    transceiver.set_audio_codec_preferences(&[mono]).unwrap();
-    let mut alice_events = Vec::new();
-    let mut bob_events = Vec::new();
-    let offer = harness
-        .completed(&alice, alice.create_offer().unwrap(), &mut alice_events)
-        .unwrap();
-    assert!(
-        offer.sdp.contains("transport-cc"),
-        "media must negotiate real transport feedback"
-    );
-    assert!(
-        !offer.sdp.contains("ack ccfb"),
-        "RFC 8888 declaration must match actual negotiation"
-    );
-    harness.completed(
-        &alice,
-        alice.set_local_description(offer).unwrap(),
-        &mut alice_events,
-    );
-    let offer = harness.gathered(&alice, &mut alice_events, alice_ip);
-    harness.completed(
-        &bob,
-        bob.set_remote_description(offer).unwrap(),
-        &mut bob_events,
-    );
-    let answer = harness
-        .completed(&bob, bob.create_answer().unwrap(), &mut bob_events)
-        .unwrap();
-    assert!(answer.sdp.contains("transport-cc"));
-    assert!(!answer.sdp.contains("ack ccfb"));
-    harness.completed(
-        &bob,
-        bob.set_local_description(answer).unwrap(),
-        &mut bob_events,
-    );
-    let answer = harness.gathered(&bob, &mut bob_events, bob_ip);
-    harness.completed(
-        &alice,
-        alice.set_remote_description(answer).unwrap(),
-        &mut alice_events,
-    );
-    let mut sinks = Vec::new();
-    let mut connected_a = false;
-    let mut connected_b = false;
-    for _ in 0..10_000 {
-        alice_events.extend(std::iter::from_fn(|| alice.try_next_event()));
-        bob_events.extend(std::iter::from_fn(|| bob.try_next_event()));
-        for event in alice_events.drain(..) {
-            connected_a |= matches!(
-                event,
-                PeerConnectionEvent::ConnectionStateChanged(ConnectionState::Connected)
-            );
-        }
-        for event in bob_events.drain(..) {
-            match event {
-                PeerConnectionEvent::Track(transceiver) => {
-                    sinks.push(transceiver.receiver().attach_audio_sink().unwrap())
-                }
-                PeerConnectionEvent::ConnectionStateChanged(ConnectionState::Connected) => {
-                    connected_b = true
-                }
-                _ => {}
-            }
-        }
-        if connected_a && connected_b && !sinks.is_empty() {
-            break;
-        }
-        harness.step();
-    }
-    assert!(connected_a && connected_b && !sinks.is_empty());
-    let before = bob
-        .call_admission_stats()
-        .expect("negotiated native audio must create a Call");
-    assert!(before.live);
-    assert_eq!(
-        before.clock_time_bounds,
-        Some(harness.environment.clock_time_bounds())
-    );
-    assert_eq!(before.rtp_arrival_rejections, 0);
-    harness.nonfinite_remaining.set(3);
-    let mut decoded_tone = false;
-    for index in 0..300u32 {
-        source
-            .push_opus_at(
-                &OpusInputFrame {
-                    data: include_bytes!("fixtures/simulation-tone-440.opus").to_vec(),
-                    rtp_timestamp: index * 960,
-                    samples_per_channel: 960,
-                },
-                harness.world.now(),
-            )
-            .unwrap();
-        for _ in 0..20 {
-            harness.step();
-            for sink in &sinks {
-                if let Some(frame) = sink.try_next_received_frame() {
-                    decoded_tone |= frame.frame.samples.iter().any(|sample| *sample != 0);
-                }
-            }
-        }
-        if index >= 50 && decoded_tone && !observed.feedback.read(Vec::is_empty) {
-            break;
-        }
-    }
-    assert!(
-        decoded_tone,
-        "finite RTP must reach the actual Opus decoder, not merely a Track event or PLC silence"
-    );
-    let after = bob.call_admission_stats().unwrap();
-    assert_eq!(harness.nonfinite_remaining.get(), 0);
-    assert_eq!(harness.link.nonfinite_submitted.get(Ordering::SeqCst), 3);
-    // Pinned WebRtcVoiceReceiveChannel::OnPacketReceived replaces nonfinite
-    // socket arrival metadata with env_.clock().CurrentTime() before invoking
-    // Call::Receiver(). This transport test must not claim direct Call-guard
-    // rejection coverage from the three socket-layer injections.
-    assert_eq!(
-        after.rtp_arrival_rejections - before.rtp_arrival_rejections,
-        0,
-        "the upstream voice channel must supply finite arrival time to Call"
-    );
-    assert_eq!(
-        alice.call_admission_stats().unwrap().rtp_arrival_rejections,
-        0
-    );
-    assert!(observed.created.get(Ordering::SeqCst) >= 1);
-    assert!(observed.queried.get(Ordering::SeqCst) > 0);
-    // RtpTransportControllerSend records the initial connected route without
-    // notifying the network controller; only a later route change is forwarded.
-    // Actual nonempty transport feedback below is the installed-consumer proof.
-    assert!(
-        observed.feedback.read(|reported| reported
-            .iter()
-            .any(|feedback| !feedback.packet_feedbacks.is_empty())),
-        "installed estimator must consume real feedback, not only construction/process calls"
-    );
-    assert!(!estimator.has_failed());
-    assert_eq!(estimator.observed_failure(), None);
-    alice.close().unwrap();
-    bob.close().unwrap();
-    assert_eq!(
-        bob.call_admission_stats().unwrap().rtp_arrival_rejections,
-        after.rtp_arrival_rejections
-    );
-    source.close().unwrap();
-    drop((
-        sinks,
-        source,
-        track,
-        transceiver,
-        alice,
-        bob,
-        factory_a,
-        factory_b,
-    ));
-    assert_eq!(
-        observed.created.get(Ordering::SeqCst),
-        observed.dropped.get(Ordering::SeqCst)
-    );
-    assert_eq!(
-        harness.link.created.get(Ordering::SeqCst),
-        harness.link.dropped.get(Ordering::SeqCst)
-    );
-    assert!(!controller.has_failed() && !estimator.has_failed());
     assert!(!sockets_a.has_failed() && !sockets_b.has_failed());
     assert!(!managers_a.has_failed() && !managers_b.has_failed());
 }

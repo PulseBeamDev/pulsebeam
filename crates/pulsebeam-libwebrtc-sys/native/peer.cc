@@ -10,9 +10,7 @@
 #include "pulsebeam-webrtc-sys/native/async_dns.h"
 #include "pulsebeam-webrtc-sys/native/packet_socket.h"
 #include "pulsebeam-webrtc-sys/native/video_bitrate.h"
-#include "pulsebeam-webrtc-sys/native/network_predictor.h"
 #include "pulsebeam-webrtc-sys/native/fec.h"
-#include "pulsebeam-webrtc-sys/native/network_control.h"
 #include "pulsebeam-webrtc-sys/native/tls.h"
 #include "pulsebeam-webrtc-sys/native/local_network_permission.h"
 
@@ -1241,9 +1239,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkManagerProvider* network_manager,
     rust::Box<RustNetworkManagerFactory> network_manager_factory,
     rust::Box<RustNetworkMonitorFactory> network_monitor_factory,
-    rust::Box<RustNetworkStatePredictorFactory> network_predictor_factory,
     rust::Box<RustFecControllerFactory> fec_factory,
-    rust::Box<RustNetworkControllerFactory> network_controller_factory,
     const NativePacketSocketFactoryProvider* packet_socket_factory,
     rust::Box<RustPacketSocketFactory> socket_factory,
     const NativeAudioEncoderFactory* audio_encoder,
@@ -1271,9 +1267,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   if (audio_processor && native_audio) { error = "owning APM admission: physical callback failure/publication path is not qualified"; return nullptr; }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
-  dependencies.network_state_predictor_factory = network_predictor_factory_adapter(std::move(network_predictor_factory));
   dependencies.fec_controller_factory = fec_factory_adapter(std::move(fec_factory));
-  dependencies.network_controller_factory = network_controller_factory_adapter(std::move(network_controller_factory));
   dependencies.encode_metronome = metronome_adapter(std::move(encode_metronome));
   dependencies.decode_metronome = metronome_adapter(std::move(decode_metronome));
   if (event_log_factory != nullptr) {

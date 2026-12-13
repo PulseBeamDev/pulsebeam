@@ -31,9 +31,7 @@ struct RustVideoBitrateAllocatorFactory;
 struct RustNetworkMonitorFactory;
 struct RustNetworkManagerFactory;
 struct RustPacketSocketFactory;
-struct RustNetworkStatePredictorFactory;
 struct RustFecControllerFactory;
-struct RustNetworkControllerFactory;
 struct RustFieldTrials;
 struct RustTlsCertificateVerifier;
 struct RustLocalNetworkPermissionFactory;
@@ -182,9 +180,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkManagerProvider *network_manager,
     rust::Box<RustNetworkManagerFactory> network_manager_factory,
     rust::Box<RustNetworkMonitorFactory> network_monitor_factory,
-    rust::Box<RustNetworkStatePredictorFactory> network_predictor_factory,
     rust::Box<RustFecControllerFactory> fec_factory,
-    rust::Box<RustNetworkControllerFactory> network_controller_factory,
     const NativePacketSocketFactoryProvider *packet_socket_factory,
     rust::Box<RustPacketSocketFactory> socket_factory,
     const NativeAudioEncoderFactory *audio_encoder,

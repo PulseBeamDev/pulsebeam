@@ -522,9 +522,7 @@ impl Default for PeerConfiguration {
 pub(crate) struct FactorySettings {
     pub(crate) network_manager_factory: Option<crate::NetworkManagerFactory>,
     pub(crate) network_monitor_factory: Option<std::sync::Arc<dyn crate::NetworkMonitorFactory>>,
-    pub(crate) network_predictor_factory: Option<crate::NetworkStatePredictorFactory>,
     pub(crate) fec_factory: Option<crate::FecControllerFactory>,
-    pub(crate) network_controller_factory: Option<crate::NetworkControllerFactory>,
     pub(crate) socket_factory: Option<crate::PacketSocketFactory>,
     pub(crate) audio_encoder: Option<AudioEncoderFactory>,
     pub(crate) audio_decoder: Option<AudioDecoderFactory>,
@@ -611,19 +609,6 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    /// Inject the full owned congestion-controller contract. The environment
-    /// must enable WebRTC-Bwe-InjectedCongestionController; absent injection
-    /// preserves stock controller selection.
-    pub fn network_controller_factory(mut self, factory: &crate::NetworkControllerFactory) -> Self {
-        self.settings.network_controller_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_controller_provider(
-        self,
-        provider: impl crate::NetworkControllerFactoryProvider,
-    ) -> Self {
-        self.network_controller_factory(&crate::NetworkControllerFactory::from_provider(provider))
-    }
     pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
         self.settings.fec_factory = Some(factory.clone());
         self
@@ -633,24 +618,6 @@ impl PeerConnectionFactoryBuilder {
         provider: impl crate::FecControllerFactoryProvider,
     ) -> Self {
         self.fec_controller_factory(&crate::FecControllerFactory::from_provider(provider))
-    }
-    /// The pinned default SDK path ignores this dependency slot. Build rejects
-    /// this registration; select NetworkControllerFactory::goog_cc with the
-    /// predictor in GoogCcFactoryConfig and explicit RFC 8888 state instead.
-    pub fn network_state_predictor_factory(
-        mut self,
-        factory: &crate::NetworkStatePredictorFactory,
-    ) -> Self {
-        self.settings.network_predictor_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_state_predictor_provider(
-        self,
-        provider: impl crate::NetworkStatePredictorFactoryProvider,
-    ) -> Self {
-        self.network_state_predictor_factory(&crate::NetworkStatePredictorFactory::from_provider(
-            provider,
-        ))
     }
     /// Use an owned encode metronome with native worker-sequence tick delivery.
     /// Controlled execution requires a caller-driven provider, without timer
@@ -1006,18 +973,10 @@ impl PeerConnectionFactoryBuilder {
                 message: "Opus-frame factories cannot share a platform microphone or PCM audio processing module".into(),
             });
         }
-        if self.settings.network_predictor_factory.is_some() {
-            return Err(PeerError { kind: PeerErrorKind::InvalidParameter, message: "the pinned SDK does not consume the standalone peer-factory predictor slot; select NetworkControllerFactory::goog_cc with GoogCcFactoryConfig and explicit RFC 8888 negotiation state".into() });
-        }
         let environment = match self.environment {
             Some(environment) => environment,
             None => Environment::builder().build().map_err(native_build_error)?,
         };
-        if self.settings.network_controller_factory.is_some()
-            && !ffi::network_controller_injection_enabled(environment.native())
-        {
-            return Err(PeerError { kind: PeerErrorKind::InvalidParameter, message: "injected network controllers require WebRTC-Bwe-InjectedCongestionController enabled in the factory environment".into() });
-        }
         if let Some(driver) = &self.controlled_driver {
             if !driver.is_current()
                 || !environment.uses_controlled_clock(driver.clock())
@@ -1155,15 +1114,8 @@ impl PeerConnectionFactoryBuilder {
                 Box::new(crate::RustNetworkMonitorFactory(
                     self.settings.network_monitor_factory,
                 )),
-                Box::new(crate::RustNetworkStatePredictorFactory(
-                    self.settings.network_predictor_factory,
-                )),
                 Box::new(crate::RustFecControllerFactory(
                     self.settings.fec_factory,
-                    Some(environment.clone()),
-                )),
-                Box::new(crate::RustNetworkControllerFactory(
-                    self.settings.network_controller_factory,
                     Some(environment.clone()),
                 )),
                 optional_ptr(

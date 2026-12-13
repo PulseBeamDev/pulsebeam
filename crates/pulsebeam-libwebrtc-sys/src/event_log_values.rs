@@ -22,8 +22,7 @@ macro_rules! event_enum {
         }
     };
 }
-/// Compatibility name for the shared native bandwidth-usage value.
-pub type RtcEventBandwidthUsage = crate::BandwidthUsage;
+event_enum!(BandwidthUsage { 0 => Normal, 1 => Underusing, 2 => Overusing });
 event_enum!(RtcEventDtlsState { 0 => New, 1 => Connecting, 2 => Connected, 3 => Closed, 4 => Failed });
 event_enum!(RtcEventIceConfigType { 0 => Added, 1 => Updated, 2 => Destroyed, 3 => Selected });
 event_enum!(RtcEventIcePairType { 0 => CheckSent, 1 => CheckReceived, 2 => CheckResponseSent, 3 => CheckResponseReceived });
@@ -158,7 +157,7 @@ pub enum RtcEventData {
     AudioSendStreamConfig(RtcEventStreamConfig),
     BweUpdateDelayBased {
         bitrate_bps: i32,
-        detector_state: RtcEventBandwidthUsage,
+        detector_state: BandwidthUsage,
     },
     BweUpdateLossBased {
         bitrate_bps: i32,

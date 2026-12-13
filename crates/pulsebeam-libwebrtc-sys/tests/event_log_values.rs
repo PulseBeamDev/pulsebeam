@@ -50,7 +50,7 @@ fn ordinary_event_constructor_copy_and_payload_fidelity() {
         RtcEventData::AudioSendStreamConfig(stream()),
         RtcEventData::BweUpdateDelayBased {
             bitrate_bps: 93_123,
-            detector_state: RtcEventBandwidthUsage::Overusing,
+            detector_state: BandwidthUsage::Overusing,
         },
         RtcEventData::BweUpdateLossBased {
             bitrate_bps: -1,

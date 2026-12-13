@@ -347,38 +347,8 @@ impl Pair {
         dependencies: pulsebeam_webrtc_sys::PeerConnectionDependencies,
         fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
     ) -> Self {
-        Self::new_with_call_factories(
-            counters,
-            fail_encoder,
-            encoder,
-            decoder_format,
-            dependencies,
-            fec,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_with_call_factories(
-        counters: Shared<Counters>,
-        fail_encoder: bool,
-        encoder: Option<VideoEncoderFactoryHandle>,
-        decoder_format: VideoCodecFormat,
-        dependencies: pulsebeam_webrtc_sys::PeerConnectionDependencies,
-        fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
-        network_controller: Option<&pulsebeam_webrtc_sys::NetworkControllerFactory>,
-    ) -> Self {
         let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
-        let mut environment = Environment::builder().clock(&clock);
-        if network_controller.is_some() {
-            environment = environment.field_trials(
-                pulsebeam_webrtc_sys::FieldTrials::parse(
-                    "WebRTC-Bwe-InjectedCongestionController/Enabled/",
-                )
-                .unwrap(),
-            );
-        }
-        let environment = environment.build().unwrap();
+        let environment = Environment::builder().clock(&clock).build().unwrap();
         let network = SimulatedNetwork::new(&clock).unwrap();
         let alice_endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 22, 0, 1).into())
@@ -386,7 +356,7 @@ impl Pair {
         let bob_endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 22, 0, 2).into())
             .unwrap();
-        let alice_factory = factory_with_call_factories(
+        let alice_factory = factory_with_fec(
             environment.clone(),
             &alice_endpoint,
             counters.clone(),
@@ -394,7 +364,6 @@ impl Pair {
             encoder,
             h264(),
             fec,
-            network_controller,
         );
         let bob_factory = factory(
             environment,
@@ -562,29 +531,6 @@ fn factory_with_fec(
     decoder_format: VideoCodecFormat,
     fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
 ) -> PeerConnectionFactory {
-    factory_with_call_factories(
-        environment,
-        endpoint,
-        counters,
-        fail_encoder,
-        encoder,
-        decoder_format,
-        fec,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn factory_with_call_factories(
-    environment: Environment,
-    endpoint: &pulsebeam_webrtc_sys::NetworkEndpoint,
-    counters: Shared<Counters>,
-    fail_encoder: bool,
-    encoder: Option<VideoEncoderFactoryHandle>,
-    decoder_format: VideoCodecFormat,
-    fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
-    network_controller: Option<&pulsebeam_webrtc_sys::NetworkControllerFactory>,
-) -> PeerConnectionFactory {
     let mut builder = PeerConnectionFactory::builder()
         .environment(environment)
         .network_manager(endpoint.network_manager().unwrap())
@@ -601,9 +547,6 @@ fn factory_with_call_factories(
         );
     if let Some(factory) = fec {
         builder = builder.fec_controller_factory(factory);
-    }
-    if let Some(factory) = network_controller {
-        builder = builder.network_controller_factory(factory);
     }
     builder.build().unwrap()
 }
@@ -1986,7 +1929,6 @@ fn per_peer_allocator_product_controls_real_native_encoder_rates_and_retains_env
         .update(Option::take)
         .expect("factory environment");
     let timestamp = environment.timestamp();
-    let trials = environment.field_trials();
     drop(registration);
     assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 0);
     drop(transceiver);
@@ -1996,12 +1938,6 @@ fn per_peer_allocator_product_controls_real_native_encoder_rates_and_retains_env
     assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 1);
     assert!(observations.product_drops.get(Ordering::SeqCst) > 0);
     assert_eq!(environment.timestamp(), timestamp);
-    assert_eq!(
-        environment
-            .field_trials()
-            .lookup("WebRTC-Bwe-InjectedCongestionController"),
-        trials.lookup("WebRTC-Bwe-InjectedCongestionController")
-    );
 }
 
 #[derive(Default)]
@@ -2101,286 +2037,6 @@ impl Drop for FecProduct {
     }
 }
 
-#[derive(Default)]
-struct NetworkControlObservations {
-    creates: CallbackCount,
-    factory_drops: CallbackCount,
-    product_drops: CallbackCount,
-    callbacks: CallbackState<Vec<&'static str>>,
-    environment: CallbackState<Option<pulsebeam_webrtc_sys::NetworkControllerEnvironment>>,
-}
-struct NetworkControlFactory(Shared<NetworkControlObservations>, std::cell::Cell<u32>);
-struct NetworkControlProduct(Shared<NetworkControlObservations>, std::cell::Cell<u32>);
-impl Drop for NetworkControlFactory {
-    fn drop(&mut self) {
-        self.0.factory_drops.increment(Ordering::SeqCst);
-    }
-}
-impl Drop for NetworkControlProduct {
-    fn drop(&mut self) {
-        self.0.product_drops.increment(Ordering::SeqCst);
-    }
-}
-impl pulsebeam_webrtc_sys::NetworkControllerFactoryProvider for NetworkControlFactory {
-    fn create(
-        &mut self,
-        config: pulsebeam_webrtc_sys::NetworkControllerConfig,
-    ) -> Box<dyn pulsebeam_webrtc_sys::NetworkController> {
-        self.1.set(self.1.get() + 1);
-        assert!(
-            config
-                .environment
-                .field_trials()
-                .is_enabled("WebRTC-Bwe-InjectedCongestionController")
-        );
-        assert_eq!(
-            config.default_pacing_time_window,
-            pulsebeam_webrtc_sys::PacerConfig::DEFAULT_TIME_WINDOW
-        );
-        self.0.creates.increment(Ordering::SeqCst);
-        self.0
-            .environment
-            .update(|slot| *slot = Some(config.environment));
-        Box::new(NetworkControlProduct(
-            self.0.clone(),
-            std::cell::Cell::new(0),
-        ))
-    }
-    fn process_interval(&mut self) -> pulsebeam_webrtc_sys::TimeDelta {
-        pulsebeam_webrtc_sys::TimeDelta::from_native_microsecond_bits(25_000)
-    }
-}
-impl NetworkControlProduct {
-    fn update(
-        &mut self,
-        method: &'static str,
-        at_time: pulsebeam_webrtc_sys::Timestamp,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        use pulsebeam_webrtc_sys::{
-            DataRate, NetworkControlUpdate, NetworkEstimate, PacerConfig, TargetTransferRate,
-            TimeDelta,
-        };
-        self.1.set(self.1.get() + 1);
-        self.0.callbacks.update(|values| values.push(method));
-        let at_time = if at_time.is_finite() {
-            at_time
-        } else {
-            self.0
-                .environment
-                .read(|slot| slot.as_ref().unwrap().timestamp())
-        };
-        NetworkControlUpdate {
-            pacer_config: Some(
-                PacerConfig::create(
-                    at_time,
-                    DataRate::BitsPerSecond(2_000_000),
-                    DataRate::BitsPerSecond(0),
-                    PacerConfig::DEFAULT_TIME_WINDOW,
-                )
-                .unwrap(),
-            ),
-            target_rate: Some(TargetTransferRate {
-                at_time,
-                target_rate: DataRate::BitsPerSecond(1_500_000),
-                network_estimate: NetworkEstimate {
-                    at_time,
-                    bandwidth: DataRate::BitsPerSecond(1_500_000),
-                    round_trip_time: TimeDelta::from_native_microsecond_bits(10_000),
-                    loss_rate_ratio: 0.0,
-                },
-                cwnd_reduce_ratio: 0.0,
-            }),
-            ..Default::default()
-        }
-    }
-}
-impl pulsebeam_webrtc_sys::NetworkController for NetworkControlProduct {
-    fn on_network_availability(
-        &mut self,
-        value: pulsebeam_webrtc_sys::NetworkAvailability,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("network_availability", value.at_time)
-    }
-    fn on_network_route_change(
-        &mut self,
-        value: pulsebeam_webrtc_sys::NetworkRouteChange,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("network_route_change", value.at_time)
-    }
-    fn on_process_interval(
-        &mut self,
-        value: pulsebeam_webrtc_sys::ProcessInterval,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("process_interval", value.at_time)
-    }
-    fn on_remote_bitrate_report(
-        &mut self,
-        value: pulsebeam_webrtc_sys::RemoteBitrateReport,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("remote_bitrate_report", value.receive_time)
-    }
-    fn on_round_trip_time_update(
-        &mut self,
-        value: pulsebeam_webrtc_sys::RoundTripTimeUpdate,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("round_trip_time_update", value.receive_time)
-    }
-    fn on_sent_packet(
-        &mut self,
-        value: pulsebeam_webrtc_sys::SentPacket,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("sent_packet", value.send_time)
-    }
-    fn on_received_packet(
-        &mut self,
-        value: pulsebeam_webrtc_sys::NetworkControlReceivedPacket,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("received_packet", value.receive_time)
-    }
-    fn on_streams_config(
-        &mut self,
-        value: pulsebeam_webrtc_sys::StreamsConfig,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("streams_config", value.at_time)
-    }
-    fn on_target_rate_constraints(
-        &mut self,
-        value: pulsebeam_webrtc_sys::TargetRateConstraints,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("target_rate_constraints", value.at_time)
-    }
-    fn on_transport_loss_report(
-        &mut self,
-        value: pulsebeam_webrtc_sys::TransportLossReport,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("transport_loss_report", value.receive_time)
-    }
-    fn on_transport_packets_feedback(
-        &mut self,
-        value: pulsebeam_webrtc_sys::TransportPacketsFeedback,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("transport_packets_feedback", value.feedback_time)
-    }
-    fn on_network_state_estimate(
-        &mut self,
-        value: pulsebeam_webrtc_sys::NetworkStateEstimate,
-    ) -> pulsebeam_webrtc_sys::NetworkControlUpdate {
-        self.update("network_state_estimate", value.update_time)
-    }
-    fn supports_ecn_adaptation(&mut self) -> bool {
-        true
-    }
-}
-#[test]
-fn injected_network_controller_drives_native_video_without_an_additional_owner() {
-    use pulsebeam_webrtc_sys::NetworkControllerFactory;
-    let counters = Shared::<Counters>::default();
-    let observations = Shared::<NetworkControlObservations>::default();
-    let registration = NetworkControllerFactory::from_provider(NetworkControlFactory(
-        observations.clone(),
-        std::cell::Cell::new(0),
-    ));
-    let pair = Pair::new_with_call_factories(
-        counters.clone(),
-        false,
-        None,
-        h264(),
-        Default::default(),
-        None,
-        Some(&registration),
-    );
-    let source = pair.alice_factory.create_video_source().unwrap();
-    let track = pair
-        .alice_factory
-        .create_video_track("custom-network-control", &source)
-        .unwrap();
-    let transceiver = pair
-        .alice
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
-    transceiver.set_codec_preferences(&codecs).unwrap();
-    drop(pair.negotiate());
-    // Native encoder/pacer work is asynchronous and may discard a startup
-    // frame. Feed at camera cadence instead of racing millions of simulated
-    // milliseconds past real worker timers after submitting just one frame.
-    let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(15);
-    let mut next_frame = started;
-    let mut frame_index = 0u32;
-    let observed = loop {
-        let now = std::time::Instant::now();
-        if now >= next_frame {
-            source
-                .push_frame(
-                    &VideoFrame::i420(
-                        16,
-                        16,
-                        synthetic_i420(16, 16),
-                        2_000_000 + i64::from(frame_index) * 33_000,
-                        90_000 + frame_index * 2_970,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            frame_index += 1;
-            next_frame = now + Duration::from_millis(33);
-        }
-        pair.progress();
-        if counters.encode.get(Ordering::SeqCst) > 0
-            && observations
-                .callbacks
-                .read(|callbacks| callbacks.contains(&"sent_packet"))
-        {
-            break true;
-        }
-        if now >= deadline {
-            break false;
-        }
-        pause_for_native_callback();
-    };
-    assert!(
-        observed,
-        "injected native controller did not encode/send: encodes={} callbacks={:?}",
-        counters.encode.get(Ordering::SeqCst),
-        observations.callbacks.read(Clone::clone),
-    );
-    assert!(!registration.has_failed());
-    assert!(observations.creates.get(Ordering::SeqCst) > 0);
-    assert!(
-        observations
-            .callbacks
-            .read(|callbacks| callbacks.contains(&"network_availability"))
-    );
-    let retained = observations.environment.update(Option::take).unwrap();
-    let trials = retained.field_trials();
-    let timestamp = retained.timestamp();
-    drop(registration);
-    assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 0);
-    drop(transceiver);
-    drop(track);
-    drop(source);
-    drop(pair);
-    assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 1);
-    assert_eq!(
-        observations.product_drops.get(Ordering::SeqCst),
-        observations.creates.get(Ordering::SeqCst)
-    );
-    assert_eq!(retained.timestamp(), timestamp);
-    assert_eq!(
-        retained
-            .field_trials()
-            .lookup("WebRTC-Bwe-InjectedCongestionController"),
-        trials.lookup("WebRTC-Bwe-InjectedCongestionController")
-    );
-}
-
 #[test]
 fn factory_fec_product_uses_native_protection_callback_and_existing_worker_dispatch() {
     use pulsebeam_webrtc_sys::{
@@ -2463,7 +2119,6 @@ fn factory_fec_product_uses_native_protection_callback_and_existing_worker_dispa
     );
     let environment = observations.environment.update(Option::take).unwrap();
     let timestamp = environment.timestamp();
-    let trials = environment.field_trials();
     drop(registration);
     assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 0);
     drop(transceiver);
@@ -2485,12 +2140,6 @@ fn factory_fec_product_uses_native_protection_callback_and_existing_worker_dispa
         Some(Err(FecProtectionCallbackError::Retired))
     );
     assert_eq!(environment.timestamp(), timestamp);
-    assert_eq!(
-        environment
-            .field_trials()
-            .lookup("WebRTC-Bwe-InjectedCongestionController"),
-        trials.lookup("WebRTC-Bwe-InjectedCongestionController")
-    );
 }
 
 #[test]

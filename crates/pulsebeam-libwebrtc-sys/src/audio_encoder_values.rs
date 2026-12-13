@@ -1,6 +1,20 @@
 //! Owning values for the pinned AudioEncoder and AudioEncoderFactory contracts.
 //! Representability is separate from operation-specific native preconditions.
-use crate::{AudioCodecPairId, DataRate, DataSize, TimeDelta};
+use crate::{AudioCodecPairId, DataRate, TimeDelta};
+
+/// Native byte count. Finite native construction requires nonnegative values
+/// strictly between its sentinel endpoints; both infinities remain expressible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataSize {
+    Bytes(i64),
+    PositiveInfinity,
+    NegativeInfinity,
+}
+impl Default for DataSize {
+    fn default() -> Self {
+        Self::Bytes(0)
+    }
+}
 
 /// Exact native codec metric tag, including unknown future values.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]

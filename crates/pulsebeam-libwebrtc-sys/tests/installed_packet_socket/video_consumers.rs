@@ -173,7 +173,7 @@ fn assert_origins(origins: &[Origin], harness: &Harness) {
 }
 
 #[test]
-fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedback() {
+fn actual_video_sender_consumes_selected_fec_and_allocator() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let cert_a = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
     let cert_b = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
@@ -184,18 +184,12 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
     let allocator_observed = Shared::<AllocatorObserved>::default();
     let allocator =
         VideoBitrateAllocatorFactory::from_provider(AllocatorFactory(allocator_observed.clone()));
-    let estimator_observed = Shared::<EstimatorObserved>::default();
-    let estimator =
-        NetworkStateEstimatorFactory::from_provider(EstimatorFactory(estimator_observed.clone()));
-    let controller = NetworkControllerFactory::goog_cc(
-        GoogCcFactoryConfig::new(false).network_state_estimator_factory(&estimator),
-    );
     let alice_ip = Ipv4Addr::new(10, 84, 0, 1);
     let bob_ip = Ipv4Addr::new(10, 84, 0, 2);
     let (factory_a, sockets_a, managers_a) =
-        harness.factory_with_selected_media(alice_ip, Some(&controller), Some(&input), Some(&fec));
+        harness.factory_with_selected_media(alice_ip, Some(&input), Some(&fec));
     let (factory_b, sockets_b, managers_b) =
-        harness.factory_with_controller(bob_ip, Some(&controller));
+        harness.factory_with_selected_media(bob_ip, Some(&input), None);
     let config = |certificate: Certificate| {
         let mut config = RtcConfiguration::default();
         config.options.certificates.push(certificate);
@@ -324,11 +318,6 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
         if index >= 60
             && decoded > 0
             && applied_rate.is_some()
-            && estimator_observed.feedback.read(|reported| {
-                reported
-                    .iter()
-                    .any(|feedback| !feedback.packet_feedbacks.is_empty())
-            })
             && fec_observed.protection.read(|protection| {
                 protection.iter().any(|result| {
                     result
@@ -386,11 +375,6 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
                 .is_ok_and(|response| response.sent_video_rate_bps > 0)
         }));
     });
-    assert!(estimator_observed.feedback.read(|reported| {
-        reported
-            .iter()
-            .any(|feedback| !feedback.packet_feedbacks.is_empty())
-    }));
     fec_observed
         .origins
         .read(|origins| assert_origins(origins, &harness));
@@ -455,10 +439,6 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
         allocator_observed.created.get(Ordering::SeqCst),
         allocator_observed.dropped.get(Ordering::SeqCst)
     );
-    assert_eq!(
-        estimator_observed.created.get(Ordering::SeqCst),
-        estimator_observed.dropped.get(Ordering::SeqCst)
-    );
     let params = FecProtectionParams::default();
     fec_observed.callbacks.read(|callbacks| {
         assert!(!callbacks.is_empty());
@@ -481,12 +461,7 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
         harness.link.created.get(Ordering::SeqCst),
         harness.link.dropped.get(Ordering::SeqCst)
     );
-    assert!(
-        !fec.has_failed()
-            && !allocator.failed()
-            && !controller.has_failed()
-            && !estimator.has_failed()
-    );
+    assert!(!fec.has_failed() && !allocator.failed());
     assert!(
         !sockets_a.has_failed()
             && !sockets_b.has_failed()

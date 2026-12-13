@@ -588,16 +588,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
             provider,
         ))
     }
-    pub fn network_controller_factory(mut self, factory: &crate::NetworkControllerFactory) -> Self {
-        self.factory.network_controller_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_controller_provider(
-        self,
-        provider: impl crate::NetworkControllerFactoryProvider,
-    ) -> Self {
-        self.network_controller_factory(&crate::NetworkControllerFactory::from_provider(provider))
-    }
     pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
         self.factory.fec_factory = Some(factory.clone());
         self
@@ -607,24 +597,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         provider: impl crate::FecControllerFactoryProvider,
     ) -> Self {
         self.fec_controller_factory(&crate::FecControllerFactory::from_provider(provider))
-    }
-    /// The pinned SDK ignores the standalone predictor dependency slot, so
-    /// build rejects it. Use network_controller_factory with an explicit
-    /// NetworkControllerFactory::goog_cc configuration instead.
-    pub fn network_state_predictor_factory(
-        mut self,
-        factory: &crate::NetworkStatePredictorFactory,
-    ) -> Self {
-        self.factory.network_predictor_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_state_predictor_provider(
-        self,
-        provider: impl crate::NetworkStatePredictorFactoryProvider,
-    ) -> Self {
-        self.network_state_predictor_factory(&crate::NetworkStatePredictorFactory::from_provider(
-            provider,
-        ))
     }
     /// Register a worker-sequence encode metronome without importing a local
     /// native handle into the actor's captive resource graph.

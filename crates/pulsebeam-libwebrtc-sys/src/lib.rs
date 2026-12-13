@@ -185,44 +185,15 @@ pub(crate) use fec::{
     fec_controller_set_encoding, fec_controller_set_method, fec_controller_update_encoded,
     fec_controller_update_rates, fec_controller_use_mask, fec_factory_present,
 };
-mod network_control;
-pub use network_control::{
-    GoogCcFactoryConfig, NetworkController, NetworkControllerConfig, NetworkControllerEnvironment,
-    NetworkControllerFactory, NetworkControllerFactoryProvider, NetworkControllerFailure,
-    NetworkControllerReplayConfig, NetworkControllerReplayError, NetworkControllerReplayEvent,
-    network_controller_replay_for_test,
-};
-pub(crate) use network_control::{
-    RustNetworkController, RustNetworkControllerFactory, network_controller_create,
-    network_controller_ecn, network_controller_factory_present, network_controller_factory_retain,
-    network_controller_goog_cc_estimator, network_controller_goog_cc_predictor,
-    network_controller_goog_cc_rfc8888, network_controller_interval, network_controller_invalid,
-    network_controller_is_goog_cc, network_controller_update,
-};
-mod network_state_estimator;
-pub use network_state_estimator::{
-    NetworkStateEstimator, NetworkStateEstimatorFactory, NetworkStateEstimatorFactoryProvider,
-    NetworkStateEstimatorFailure,
-};
-pub(crate) use network_state_estimator::{
-    RustNetworkStateEstimator, RustNetworkStateEstimatorFactory, network_estimator_create,
-    network_estimator_estimate, network_estimator_factory_present, network_estimator_feedback,
-    network_estimator_invalid, network_estimator_present, network_estimator_received,
-    network_estimator_route,
-};
-mod network_control_values;
-/// Network-controller input, distinct from a received simulated socket packet.
-pub use network_control_values::ReceivedPacket as NetworkControlReceivedPacket;
-pub use network_control_values::*;
-mod network_predictor;
-pub use network_predictor::{
-    BandwidthUsage, NetworkStatePredictor, NetworkStatePredictorFactory,
-    NetworkStatePredictorFactoryProvider,
-};
-pub(crate) use network_predictor::{
-    RustNetworkStatePredictor, RustNetworkStatePredictorFactory, network_predictor_create,
-    network_predictor_factory_present, network_predictor_present, network_predictor_update,
-};
+pub use ffi::{ReplayAction, ReplayBudget, ReplayStep};
+
+/// Controlled comparison with the SDK's own controller. Each feedback step
+/// reports one 1200-byte receipt and optionally one earlier first-time loss.
+pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec<ReplayBudget>> {
+    let clock = environment.manual_clock_source()?;
+    let budgets = ffi::replay_bwe(environment.native(), clock.native(), steps);
+    (budgets.len() == steps.len()).then_some(budgets)
+}
 mod data_rate;
 pub use data_rate::DataRate;
 mod video_metadata;
@@ -349,12 +320,12 @@ pub use audio_factory_provider::{
 mod audio_encoder_options;
 pub use audio_encoder_options::OwnedAudioEncoderOptions;
 mod audio_encoder_values;
-pub use audio_encoder_values::BitrateAllocationUpdate;
 pub use audio_encoder_values::{
     AudioEncodedInfo, AudioEncodedInfoLeaf, AudioEncoderApplication, AudioEncoderBitrateRange,
     AudioEncoderCodecType, AudioEncoderFrameLengthRange, AudioEncoderOptions, AudioEncoderOutput,
     AudioNetworkAdaptationStatistics,
 };
+pub use audio_encoder_values::{BitrateAllocationUpdate, DataSize};
 mod audio_encoder;
 pub use audio_encoder::{AudioEncoder, AudioEncoderError};
 pub(crate) use audio_encoder::{AudioEncoderTransfer, audio_encoder_transfer_native};
@@ -620,7 +591,7 @@ pub(crate) use packet_socket::{
 };
 mod packet_socket_values;
 pub use packet_socket_values::{
-    AsyncSocketPacketOptions, DscpCodePoint, PacketDecryptionInfo, PacketInfo,
+    AsyncSocketPacketOptions, DscpCodePoint, EcnMarking, PacketDecryptionInfo, PacketInfo,
     PacketInfoProtocol as SocketPacketInfoProtocol, PacketSocketFlags, PacketSocketOption,
     PacketSocketState, PacketSocketValueError, PacketTimeUpdateParams,
     PacketType as SocketPacketType, ReceivedIpPacket, SentPacketInfo,

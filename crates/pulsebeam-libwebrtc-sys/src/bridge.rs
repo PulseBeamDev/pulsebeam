@@ -843,217 +843,34 @@ pub(super) mod ffi {
         scalability_modes: Vec<String>,
     }
 
-    #[derive(Default)]
-    struct FfiNcMagnitude {
-        value: i64,
-        kind: i8,
-    }
-    #[derive(Default)]
-    struct FfiNcBitrateAllocationLimits {
-        min_allocatable_rate: FfiNcMagnitude,
-        max_allocatable_rate: FfiNcMagnitude,
-        max_padding_rate: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcStreamsConfig {
-        at_time: i64,
-        has_requests_alr_probing: bool,
-        requests_alr_probing: bool,
-        enable_repeated_initial_probing: bool,
-        has_pacing_factor: bool,
-        pacing_factor: f64,
-        has_min_total_allocated_bitrate: bool,
-        min_total_allocated_bitrate: FfiNcMagnitude,
-        has_max_padding_rate: bool,
-        max_padding_rate: FfiNcMagnitude,
-        has_max_total_allocated_bitrate: bool,
-        max_total_allocated_bitrate: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcTargetRateConstraints {
-        at_time: i64,
-        has_min_data_rate: bool,
-        min_data_rate: FfiNcMagnitude,
-        has_max_data_rate: bool,
-        max_data_rate: FfiNcMagnitude,
-        has_starting_rate: bool,
-        starting_rate: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcNetworkAvailability {
-        at_time: i64,
-        network_available: bool,
-    }
-    #[derive(Default)]
-    struct FfiNcNetworkRouteChange {
-        at_time: i64,
-        constraints: FfiNcTargetRateConstraints,
-        restart_bwe: bool,
-    }
-    #[derive(Default)]
-    struct FfiNcPacedPacketInfo {
-        send_bitrate: FfiNcMagnitude,
-        probe_cluster_id: i32,
-        probe_cluster_min_probes: i32,
-        probe_cluster_min_bytes: i32,
-        probe_cluster_bytes_sent: i32,
-    }
-    #[derive(Default)]
-    struct FfiNcSentPacket {
-        send_time: i64,
-        size: FfiNcMagnitude,
-        prior_unacked_data: FfiNcMagnitude,
-        pacing_info: FfiNcPacedPacketInfo,
-        audio: bool,
-        sequence_number: i64,
-        data_in_flight: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcReceivedPacket {
-        send_time: i64,
-        receive_time: i64,
-        size: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcRemoteBitrateReport {
-        receive_time: i64,
-        bandwidth: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcRoundTripTimeUpdate {
-        receive_time: i64,
-        round_trip_time: i64,
-        smoothed: bool,
-    }
-    #[derive(Default)]
-    struct FfiNcTransportLossReport {
-        receive_time: i64,
-        start_time: i64,
-        end_time: i64,
-        packets_lost_delta: u64,
-        packets_received_delta: u64,
-    }
-    #[derive(Default)]
-    struct FfiNcRtpPacketInfo {
-        ssrc: u32,
-        rtp_sequence_number: u16,
-        is_retransmission: bool,
-    }
-    #[derive(Default)]
-    struct FfiNcPacketResult {
-        sent_packet: FfiNcSentPacket,
-        receive_time: i64,
-        has_arrival_time_offset: bool,
-        arrival_time_offset: i64,
-        ecn: u8,
-        sent_with_ect1: bool,
-        reported_lost_for_the_first_time: bool,
-        reported_recovered_for_the_first_time: bool,
-        has_rtp_packet_info: bool,
-        rtp_packet_info: FfiNcRtpPacketInfo,
-    }
-    #[derive(Default)]
-    struct FfiNcTransportPacketsFeedback {
-        feedback_time: i64,
-        data_in_flight: FfiNcMagnitude,
-        transport_supports_ecn: bool,
-        packet_feedbacks: Vec<FfiNcPacketResult>,
-        sendless_arrival_times: Vec<i64>,
-    }
-    #[derive(Default)]
-    struct FfiNcNetworkEstimate {
-        at_time: i64,
-        bandwidth: FfiNcMagnitude,
-        round_trip_time: i64,
-        loss_rate_ratio: f32,
-    }
-    #[derive(Default)]
-    struct FfiNcPacerConfig {
-        at_time: i64,
-        data_window: FfiNcMagnitude,
-        time_window: i64,
-        pad_window: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcProbeClusterConfig {
-        at_time: i64,
-        target_data_rate: FfiNcMagnitude,
-        target_duration: i64,
-        min_probe_delta: i64,
-        target_probe_count: i32,
-        id: i32,
-    }
-    #[derive(Default)]
-    struct FfiNcTargetTransferRate {
-        at_time: i64,
-        network_estimate: FfiNcNetworkEstimate,
-        target_rate: FfiNcMagnitude,
-        cwnd_reduce_ratio: f64,
-    }
-    #[derive(Default)]
-    struct FfiNcNetworkControlUpdate {
-        has_congestion_window: bool,
-        congestion_window: FfiNcMagnitude,
-        has_pacer_config: bool,
-        pacer_config: FfiNcPacerConfig,
-        probe_cluster_configs: Vec<FfiNcProbeClusterConfig>,
-        has_target_rate: bool,
-        target_rate: FfiNcTargetTransferRate,
-        failed: bool,
-    }
-    #[derive(Default)]
-    struct FfiNcProcessInterval {
-        at_time: i64,
-        has_pacer_queue: bool,
-        pacer_queue: FfiNcMagnitude,
-    }
-    #[derive(Default)]
-    struct FfiNcNetworkStateEstimate {
-        confidence: f64,
-        update_time: i64,
-        last_receive_time: i64,
-        last_send_time: i64,
-        link_capacity: FfiNcMagnitude,
-        link_capacity_lower: FfiNcMagnitude,
-        link_capacity_upper: FfiNcMagnitude,
-        pre_link_buffer_delay: i64,
-        post_link_buffer_delay: i64,
-        propagation_delay: i64,
-        time_delta: i64,
-        last_feed_time: i64,
-        cross_delay_rate: f64,
-        spike_delay_rate: f64,
-        link_capacity_std_dev: FfiNcMagnitude,
-        link_capacity_min: FfiNcMagnitude,
-        cross_traffic_ratio: f64,
-    }
-    #[derive(Default)]
-    struct FfiNcOptionalEstimate {
-        present: bool,
-        value: FfiNcNetworkStateEstimate,
-    }
-    #[derive(Default)]
-    struct FfiNcMessage {
-        network_availability: FfiNcNetworkAvailability,
-        network_route_change: FfiNcNetworkRouteChange,
-        process_interval: FfiNcProcessInterval,
-        remote_bitrate_report: FfiNcRemoteBitrateReport,
-        round_trip_time_update: FfiNcRoundTripTimeUpdate,
-        sent_packet: FfiNcSentPacket,
-        received_packet: FfiNcReceivedPacket,
-        streams_config: FfiNcStreamsConfig,
-        target_rate_constraints: FfiNcTargetRateConstraints,
-        transport_loss_report: FfiNcTransportLossReport,
-        transport_packets_feedback: FfiNcTransportPacketsFeedback,
-        network_state_estimate: FfiNcNetworkStateEstimate,
-    }
-    #[derive(Default)]
-    struct FfiNcConfig {
-        constraints: FfiNcTargetRateConstraints,
-        stream_based_config: FfiNcStreamsConfig,
-        default_pacing_time_window: i64,
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReplayAction {
+        Available,
+        Restart,
+        Route,
+        Timer,
+        Feedback,
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct ReplayStep {
+        action: ReplayAction,
+        at_ms: u32,
+        sent_ms: u32,
+        arrival_ms: u32,
+        lost_ms: u32,
+        has_loss: bool,
+        ce: bool,
+    }
+
+    #[derive(Debug)]
+    struct ReplayBudget {
+        target_bps: i64,
+        flight_bytes: i64,
+        window_us: i64,
+        data_bytes: i64,
+        pad_bytes: i64,
+    }
     struct FfiFecProtectionParams {
         fec_rate: i32,
         max_fec_frames: i32,
@@ -1065,11 +882,6 @@ pub(super) mod ffi {
         video_bps: u32,
         nack_bps: u32,
         fec_bps: u32,
-    }
-    struct FfiNetworkPredictorInput {
-        send_time_ms: i64,
-        arrival_time_ms: i64,
-        state: i32,
     }
     struct FfiVideoBitrateCodecLayer {
         width: i32,
@@ -3176,52 +2988,6 @@ pub(super) mod ffi {
             high_precision: bool,
         );
         fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustNetworkControllerFactory;
-        type RustNetworkController;
-        fn network_controller_factory_present(source: &RustNetworkControllerFactory) -> bool;
-        fn network_controller_is_goog_cc(source: &RustNetworkControllerFactory) -> bool;
-        fn network_controller_goog_cc_rfc8888(source: &RustNetworkControllerFactory) -> bool;
-        fn network_controller_goog_cc_estimator(
-            source: &RustNetworkControllerFactory,
-        ) -> Box<RustNetworkStateEstimatorFactory>;
-        fn network_controller_goog_cc_predictor(
-            source: &RustNetworkControllerFactory,
-        ) -> Box<RustNetworkStatePredictorFactory>;
-        fn network_controller_factory_retain(
-            source: &RustNetworkControllerFactory,
-        ) -> Box<RustNetworkControllerFactory>;
-        type RustNetworkStateEstimatorFactory;
-        type RustNetworkStateEstimator;
-        fn network_estimator_factory_present(source: &RustNetworkStateEstimatorFactory) -> bool;
-        fn network_estimator_create(
-            source: &RustNetworkStateEstimatorFactory,
-            trials: UniquePtr<NativeFieldTrials>,
-        ) -> Box<RustNetworkStateEstimator>;
-        fn network_estimator_present(source: &RustNetworkStateEstimator) -> bool;
-        fn network_estimator_estimate(source: &RustNetworkStateEstimator) -> FfiNcOptionalEstimate;
-        fn network_estimator_feedback(
-            source: &RustNetworkStateEstimator,
-            value: FfiNcTransportPacketsFeedback,
-        );
-        fn network_estimator_received(source: &RustNetworkStateEstimator, value: FfiNcPacketResult);
-        fn network_estimator_route(
-            source: &RustNetworkStateEstimator,
-            value: FfiNcNetworkRouteChange,
-        );
-        fn network_estimator_invalid(source: &RustNetworkStateEstimator, kind: u8);
-        fn network_controller_create(
-            source: &RustNetworkControllerFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            config: FfiNcConfig,
-        ) -> Box<RustNetworkController>;
-        fn network_controller_interval(source: &RustNetworkControllerFactory) -> i64;
-        fn network_controller_update(
-            source: &RustNetworkController,
-            kind: u8,
-            message: FfiNcMessage,
-        ) -> FfiNcNetworkControlUpdate;
-        fn network_controller_ecn(source: &RustNetworkController) -> bool;
-        fn network_controller_invalid(source: &RustNetworkController, kind: u8);
         type RustFecControllerFactory;
         type RustFecController;
         type RustFecCompletion;
@@ -3268,19 +3034,6 @@ pub(super) mod ffi {
         );
         fn fec_controller_use_mask(source: &RustFecController) -> bool;
         fn fec_async_complete(source: &RustFecCompletion, result: FfiFecProtectionResult);
-        type RustNetworkStatePredictorFactory;
-        type RustNetworkStatePredictor;
-        fn network_predictor_factory_present(source: &RustNetworkStatePredictorFactory) -> bool;
-        fn network_predictor_create(
-            source: &RustNetworkStatePredictorFactory,
-        ) -> Box<RustNetworkStatePredictor>;
-        fn network_predictor_present(source: &RustNetworkStatePredictor) -> bool;
-        fn network_predictor_update(
-            source: &RustNetworkStatePredictor,
-            send_time_ms: i64,
-            arrival_time_ms: i64,
-            state: i32,
-        ) -> i32;
         type RustVideoBitrateAllocatorFactory;
         type RustVideoBitrateAllocator;
         fn video_bitrate_factory_present(source: &RustVideoBitrateAllocatorFactory) -> bool;
@@ -4685,23 +4438,12 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/local_network_permission.h");
         include!("pulsebeam-webrtc-sys/native/async_dns.h");
         include!("pulsebeam-webrtc-sys/native/video_bitrate.h");
-        include!("pulsebeam-webrtc-sys/native/network_control.h");
-        fn network_controller_injection_enabled(environment: &NativeEnvironment) -> bool;
-        fn network_controller_native_probe(
-            environment: &NativeEnvironment,
-            source: Box<RustNetworkControllerFactory>,
-            initial_config: FfiNcConfig,
-            messages: &[FfiNcMessage],
-            kinds: &[u8],
-        ) -> Vec<FfiNcNetworkControlUpdate>;
-        fn network_controller_native_probe_controlled(
+        include!("pulsebeam-webrtc-sys/native/scream_replay.h");
+        fn replay_bwe(
             environment: &NativeEnvironment,
             clock: &NativeManualClock,
-            source: Box<RustNetworkControllerFactory>,
-            initial_config: FfiNcConfig,
-            messages: &[FfiNcMessage],
-            kinds: &[u8],
-        ) -> Vec<FfiNcNetworkControlUpdate>;
+            steps: &[ReplayStep],
+        ) -> Vec<ReplayBudget>;
         include!("pulsebeam-webrtc-sys/native/fec.h");
         type NativeFecProtectionCallback;
         fn fec_protection_request(
@@ -4719,11 +4461,6 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             source: Box<RustFecControllerFactory>,
         ) -> u32;
-        include!("pulsebeam-webrtc-sys/native/network_predictor.h");
-        fn network_predictor_native_probe(
-            source: Box<RustNetworkStatePredictorFactory>,
-            inputs: &[FfiNetworkPredictorInput],
-        ) -> Vec<i32>;
         type NativeDnsResolutionCompletion;
         type NativeOwnedDnsResolver;
         type NativeDnsResolverContext;
@@ -7831,9 +7568,7 @@ pub(super) mod ffi {
             network_manager: *const NativeNetworkManagerProvider,
             network_manager_factory: Box<RustNetworkManagerFactory>,
             network_monitor_factory: Box<RustNetworkMonitorFactory>,
-            network_predictor_factory: Box<RustNetworkStatePredictorFactory>,
             fec_factory: Box<RustFecControllerFactory>,
-            network_controller_factory: Box<RustNetworkControllerFactory>,
             packet_socket_factory: *const NativePacketSocketFactoryProvider,
             socket_factory: Box<RustPacketSocketFactory>,
             audio_encoder: *const NativeAudioEncoderFactory,

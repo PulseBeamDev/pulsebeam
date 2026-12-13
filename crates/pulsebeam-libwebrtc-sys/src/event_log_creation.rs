@@ -214,7 +214,7 @@ fn event_payload(data: RtcEventData) -> Result<(u32, ffi::FfiRtcEventPayload), E
             detector_state,
         } => {
             value.bitrate_bps = bitrate_bps;
-            value.detector_state = detector_state.event_bits()?;
+            value.detector_state = detector_state.native()?;
             7
         }
         RtcEventData::BweUpdateLossBased {

@@ -1,7 +1,40 @@
 //! Owning metadata for the SDK's packet socket interface. No packet I/O is
 //! performed by these values, and constructing them does not select a provider.
-use crate::{EcnMarking, SocketAddress, Timestamp, ffi};
+use crate::{SocketAddress, Timestamp, ffi};
 use std::fmt;
+
+/// Full scoped native ECN marking domain, including unknown uint8 values.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EcnMarking {
+    #[default]
+    NotEct,
+    Ect1,
+    Ect0,
+    CongestionExperienced,
+    Unknown(u8),
+}
+impl EcnMarking {
+    pub fn native_bits(self) -> u8 {
+        match self {
+            Self::NotEct => 0,
+            Self::Ect1 => 1,
+            Self::Ect0 => 2,
+            Self::CongestionExperienced => 3,
+            Self::Unknown(value) => value,
+        }
+    }
+}
+impl From<u8> for EcnMarking {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::NotEct,
+            1 => Self::Ect1,
+            2 => Self::Ect0,
+            3 => Self::CongestionExperienced,
+            value => Self::Unknown(value),
+        }
+    }
+}
 
 /// Rejection of an actual pinned SDK enum or legacy constructor precondition.
 /// Unrecognized representable enum values remain usable.
