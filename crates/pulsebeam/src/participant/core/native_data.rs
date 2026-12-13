@@ -237,7 +237,7 @@ impl Connection {
                 .is_some_and(EndpointHandoff::execution_stopped)
         {
             self.native_terminal = true;
-            // Reuse local packet/RTC admission gates while leaving the opaque signaling writer alive.
+            // Fence media and topic I/O without blocking the terminal resource datagram.
             self.authorization_expiry =
                 Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
             self.stream_writer.discard();

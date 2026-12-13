@@ -377,6 +377,7 @@ impl VideoAllocator {
         self.slots.values().any(|s| s.mid == mid)
     }
 
+    #[cfg(test)]
     pub(crate) fn receiver_index(&self, mid: Mid) -> Option<u32> {
         self.slots
             .values()

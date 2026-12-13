@@ -25,7 +25,6 @@ use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
-use crate::participant::signaling::{SignalingOutput, SignalingWrite, SignalingWriter};
 use crate::rtp::{RtpExtensions, RtpPacket};
 use crate::track::SourceEncoding;
 
@@ -255,7 +254,6 @@ pub(crate) struct RtcDriver {
     pending_tcp: usize,
     pending_timeout: Option<Instant>,
     pending_mutations: VecDeque<TransportMutation>,
-    signaling: SignalingWriter,
     rtc_deadline: Option<Instant>,
     rtc_clock: Instant,
     rtc_needs_drain: bool,
@@ -308,7 +306,6 @@ impl RtcDriver {
             pending_tcp: 0,
             pending_timeout: None,
             pending_mutations: VecDeque::new(),
-            signaling: SignalingWriter::default(),
             rtc_deadline: None,
             rtc_clock: now,
             rtc_needs_drain: true,
@@ -863,17 +860,6 @@ impl RtcDriver {
         self.rtc_needs_drain = true;
     }
 
-    pub(crate) fn signaling_pending(&self) -> bool {
-        self.signaling.has_pending()
-    }
-
-    pub(crate) fn offer_signaling(
-        &mut self,
-        output: SignalingOutput,
-    ) -> Result<(), SignalingOutput> {
-        self.signaling.offer(output)
-    }
-
     pub(super) fn uses_lite_control(&self) -> bool {
         self.lite_control.is_some()
     }
@@ -899,27 +885,13 @@ impl RtcDriver {
         }
     }
 
-    pub(crate) fn poll_signaling(&mut self) -> SignalingWrite {
-        let result = self.signaling.poll(&mut self.rtc, self.rtc_clock);
-        self.rtc_needs_drain |= matches!(
-            result,
-            SignalingWrite::Admitted(_) | SignalingWrite::Blocked
-        );
-        result
-    }
-
-    pub(crate) fn write_channel(&mut self, cid: ChannelId, binary: bool, bytes: &[u8]) -> bool {
-        let message = if binary {
-            DataMessage::Binary(rtc_bytes(bytes))
-        } else {
-            DataMessage::Text(rtc_bytes(bytes))
-        };
+    pub(super) fn write_web_control(&mut self, cid: ChannelId, bytes: &[u8]) {
+        let message = DataMessage::Binary(rtc_bytes(bytes));
         let accepted = self
             .rtc
             .send_data(self.rtc_clock.into(), cid, message)
             .is_ok();
         self.rtc_needs_drain |= accepted;
-        accepted
     }
     pub(crate) fn preferred_send_pt(&self, mid: Mid, _kind: MediaKind) -> Option<Pt> {
         self.senders.get(&mid).map(|sender| sender.pt)
@@ -1417,7 +1389,6 @@ impl RtcDriver {
         self.rtc_needs_drain = true;
     }
     pub(crate) fn disconnect(&mut self) {
-        self.signaling.clear();
         self.pending_ingress.clear();
         self.pending_mutations.clear();
         self.pending_timeout = None;

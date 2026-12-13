@@ -2,17 +2,6 @@ use super::*;
 use crate::entity::ParticipantId;
 
 impl NativeSession {
-    pub(super) fn unavailable(&mut self, key: Key) -> Result<(), OutputError> {
-        self.put(key.clone(), absence(0, wire::AbsenceReason::Gone, None))?;
-        if let Some(row) = self.rows.get_mut(&key)
-            && !row.unavailable
-        {
-            row.unavailable = true;
-            self.unavailable = self.unavailable.saturating_add(1);
-        }
-        Ok(())
-    }
-
     pub(crate) fn observe_self(
         &mut self,
         participant: wire::Participant,
@@ -38,22 +27,7 @@ impl NativeSession {
         }
         match track_descriptor(source.track) {
             Some(descriptor) => self.observe_track(descriptor, source.publisher),
-            None => {
-                let id = source.track.id().as_str();
-                if self
-                    .rows
-                    .get(&Key::Publication(id.clone()))
-                    .is_some_and(|row| {
-                        matches!(
-                            row.value.value,
-                            Some(wire::confirmed_state::Value::Track(_))
-                        )
-                    })
-                {
-                    self.remove_track(id.clone())?;
-                }
-                self.unavailable(Key::Publication(id))
-            }
+            None => self.remove_track(source.track.id().as_str()),
         }
     }
 
@@ -207,22 +181,7 @@ impl NativeSession {
 
     fn withdraw(&mut self, key: &Key) -> Result<(), OutputError> {
         self.put(key.clone(), absence(0, wire::AbsenceReason::Removed, None))?;
-        // In-flight records need withdrawal even before their admission acknowledgment.
-        if self.rows.get(key).is_some_and(|row| !row.represented)
-            && !self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.selected.iter().any(|selected| &selected.key == key))
-        {
-            if let Some(row) = self.rows.get_mut(key) {
-                row.dirty = false;
-                if let Some(ticket) = row.ticket.take() {
-                    self.dirty.remove(&ticket);
-                }
-            }
-            self.collect(key)?;
-        }
-        Ok(())
+        self.collect(key)
     }
 
     pub(super) fn reconcile_discovery<'a>(

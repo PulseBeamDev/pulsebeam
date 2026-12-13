@@ -123,10 +123,6 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    fn uses_ordered_state(&self) -> bool {
-        self.datagram_resources.is_none()
-    }
-
     fn receive_datagram<'a>(
         &mut self,
         bytes: &[u8],
@@ -387,15 +383,6 @@ impl StateProtocolHandler {
             return Err(OutputError::InvalidObservation.into());
         }
         self.commands.clear();
-        self.model.finish_closed_lookups(FACT_BUDGET)?;
-        if let Some(progress) = self.handoff.progress() {
-            self.model.commit_sent(progress)?;
-        }
-        if let Some(opened) = self.handoff.opened()
-            && self.uses_ordered_state()
-        {
-            self.model.set_cid(opened.channel, opened.at);
-        }
         // A displaced endpoint may still report old execution and client input.
         // Drain those bounded lanes without applying any more resource mutations.
         for _ in 0..FACT_BUDGET {
@@ -429,16 +416,6 @@ impl StateProtocolHandler {
                 .is_ok_and(|bytes| self.handoff.output_datagram(bytes));
             self.terminal_datagram_queued = wake;
         }
-        if !self.uses_ordered_state() || self.model.terminal_sent() {
-            return Ok(wake && self.handoff.wake_endpoint());
-        }
-        self.model.poll()?;
-        if let Some(output) = self.model.take_output() {
-            match self.handoff.output(output) {
-                Ok(()) => wake = true,
-                Err(output) => self.model.restore_output(output)?,
-            }
-        }
         Ok(wake && self.handoff.wake_endpoint())
     }
 
@@ -461,15 +438,6 @@ impl StateProtocolHandler {
     ) -> Result<bool, InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
-        }
-        // Timestamped RTC progress must win over a controller-observed timeout.
-        if let Some(progress) = self.handoff.progress() {
-            self.model.commit_sent(progress)?;
-        }
-        if let Some(opened) = self.handoff.opened()
-            && self.uses_ordered_state()
-        {
-            self.model.set_cid(opened.channel, opened.at);
         }
         let mut wake = self.flush_commands(unix_now)?;
         for _ in 0..FACT_BUDGET {
@@ -555,15 +523,6 @@ impl StateProtocolHandler {
             }
         }
         wake |= self.flush_commands(unix_now)?;
-        if self.uses_ordered_state() {
-            self.model.poll()?;
-            if let Some(output) = self.model.take_output() {
-                match self.handoff.output(output) {
-                    Ok(()) => wake = true,
-                    Err(output) => self.model.restore_output(output)?,
-                }
-            }
-        }
         if !self
             .handoff
             .rearm_for(self.commands.len() < PREPARATION_BUDGET)

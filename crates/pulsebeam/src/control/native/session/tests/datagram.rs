@@ -92,7 +92,6 @@ fn web_datagrams_require_a_web_resource_key() {
     ));
     assert!(apply(&mut model, present(reserved, 1, "datagram", true)).is_none());
     assert!(model.rows.contains_key(&Key::Owned(reserved)));
-    assert!(!model.rows[&Key::Owned(reserved)].dirty);
 }
 
 fn request(intent: wire::ControlIntent) -> wire::ResourceRequest {

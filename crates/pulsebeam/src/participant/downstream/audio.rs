@@ -83,6 +83,7 @@ impl DerefMut for DownstreamAudio {
 
 /// A subscriber's audio selection policy.
 pub struct Slot {
+    #[cfg(test)]
     media_index: Option<u32>,
     #[cfg(test)]
     pt: Pt,
@@ -115,6 +116,7 @@ pub struct Slot {
 impl Slot {
     fn new(media_index: Option<u32>, mid: Mid, _ssrc: Ssrc, _pt: Pt) -> Self {
         Self {
+            #[cfg(test)]
             media_index,
             #[cfg(test)]
             pt: _pt,
@@ -304,6 +306,7 @@ impl AudioAllocator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn receiver_index(&self, mid: Mid) -> Option<u32> {
         self.slots
             .iter()

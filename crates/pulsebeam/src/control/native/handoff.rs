@@ -2,13 +2,10 @@ use core::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
 use pulsebeam_queue as mailbox;
-use pulsebeam_runtime::time::Instant;
 
 use super::{ExecutionCommand, ExecutionCompletion, ExecutionDeferral};
 use crate::entity::ConnectionId;
-use crate::media::ChannelId;
 use crate::participant::policy::ResourceObservation;
-use crate::participant::signaling::{SignalingOutput, SignalingProgress};
 
 const INPUT_FRAMES: usize = 32;
 const FACTS: usize = 256;
@@ -32,11 +29,6 @@ pub(crate) fn describe_metrics() {
         metrics::Unit::Microseconds,
         "time per native preparation attempt from start to endpoint completion or deferral observation; excludes unobserved attempts"
     );
-    metrics::describe_histogram!(
-        "native_signaling_output_admission_us",
-        metrics::Unit::Microseconds,
-        "time from selecting a native signaling output to RTC send admission"
-    );
 }
 
 #[cfg(test)]
@@ -46,12 +38,6 @@ pub(crate) enum Fact {
     Completion(ExecutionCompletion),
     Deferral(ExecutionDeferral),
     Resource(ResourceObservation),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Opened {
-    pub channel: ChannelId,
-    pub at: Instant,
 }
 
 // One control-rate wake/failure/cutoff word, never touched by media or topic forwarding.
@@ -120,27 +106,18 @@ struct DatagramOutput {
 pub(crate) struct ControllerHandoff {
     datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
-    opened: mailbox::Receiver<Opened>,
-    progress: mailbox::Receiver<SignalingProgress>,
     commands: mailbox::Sender<ExecutionCommand>,
-    output: mailbox::Sender<SignalingOutput>,
     datagram_output: mailbox::Sender<DatagramOutput>,
     next_datagram: Option<Vec<u8>>,
     next_fact: Option<Fact>,
-    next_opened: Option<Opened>,
-    next_progress: Option<SignalingProgress>,
     signal: Signal,
 }
 
 pub(crate) struct EndpointHandoff {
     datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
-    opened: mailbox::Sender<Opened>,
-    progress: mailbox::Sender<SignalingProgress>,
     commands: mailbox::Receiver<ExecutionCommand>,
-    output: mailbox::Receiver<SignalingOutput>,
     datagram_output: mailbox::Receiver<DatagramOutput>,
-    first_opened: Option<ChannelId>,
     next_command: Option<ExecutionCommand>,
     signal: Signal,
 }
@@ -152,11 +129,8 @@ pub(crate) fn pair(
     let capacity = const { NonZeroUsize::new(INPUT_FRAMES).unwrap() };
     let (datagram_tx, datagram_rx) = mailbox::bounded(capacity);
     let (facts_tx, facts_rx) = mailbox::bounded(const { NonZeroUsize::new(FACTS).unwrap() });
-    let (opened_tx, opened_rx) = mailbox::bounded(NonZeroUsize::MIN);
-    let (progress_tx, progress_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let (commands_tx, commands_rx) =
         mailbox::bounded(const { NonZeroUsize::new(COMMANDS).unwrap() });
-    let (output_tx, output_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let (datagram_output_tx, datagram_output_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let signal = Signal::new(Readiness {
         state: 0.into(),
@@ -166,26 +140,17 @@ pub(crate) fn pair(
     let controller = ControllerHandoff {
         datagrams: datagram_rx,
         facts: facts_rx,
-        opened: opened_rx,
-        progress: progress_rx,
         commands: commands_tx,
-        output: output_tx,
         datagram_output: datagram_output_tx,
         next_datagram: None,
         next_fact: None,
-        next_opened: None,
-        next_progress: None,
         signal: signal.clone(),
     };
     let endpoint = EndpointHandoff {
         datagrams: datagram_tx,
         facts: facts_tx,
-        opened: opened_tx,
-        progress: progress_tx,
         commands: commands_rx,
-        output: output_rx,
         datagram_output: datagram_output_rx,
-        first_opened: None,
         next_command: None,
         signal,
     };
@@ -222,18 +187,6 @@ impl ControllerHandoff {
         self.next_fact.take().or_else(|| self.facts.try_recv().ok())
     }
 
-    pub(crate) fn opened(&mut self) -> Option<Opened> {
-        self.next_opened
-            .take()
-            .or_else(|| self.opened.try_recv().ok())
-    }
-
-    pub(crate) fn progress(&mut self) -> Option<SignalingProgress> {
-        self.next_progress
-            .take()
-            .or_else(|| self.progress.try_recv().ok())
-    }
-
     pub(crate) fn command(&self, command: ExecutionCommand) -> Result<(), ExecutionCommand> {
         if self.signal.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0 {
             return Err(command);
@@ -248,20 +201,6 @@ impl ControllerHandoff {
                 }
                 mailbox::TrySendError::Closed(command) => command,
             })
-    }
-
-    pub(crate) fn output(&self, output: SignalingOutput) -> Result<(), SignalingOutput> {
-        if self.failed() || output.bytes.len() > pulsebeam_proto::state::codec::MAX_FRAME_SIZE {
-            return Err(output);
-        }
-        self.output.try_send(output).map_err(|error| match error {
-            mailbox::TrySendError::Full(output) => {
-                metrics::counter!("native_signaling_handoff_pressure", "lane" => "output")
-                    .increment(1);
-                output
-            }
-            mailbox::TrySendError::Closed(output) => output,
-        })
     }
 
     pub(crate) fn output_datagram(&self, bytes: Vec<u8>) -> bool {
@@ -288,15 +227,9 @@ impl ControllerHandoff {
 
     pub(crate) fn rearm_for(&mut self, input_ready: bool) -> bool {
         self.signal.state.fetch_and(!READY, Ordering::AcqRel);
-        self.next_opened = self.opened();
-        self.next_progress = self.progress();
         self.next_fact = self.fact();
         self.next_datagram = self.datagram();
-        if self.next_opened.is_some()
-            || self.next_progress.is_some()
-            || self.next_fact.is_some()
-            || (input_ready && self.next_datagram.is_some())
-        {
+        if self.next_fact.is_some() || (input_ready && self.next_datagram.is_some()) {
             self.signal.notify()
         } else {
             !self.failed()
@@ -356,32 +289,6 @@ impl EndpointHandoff {
         self.signal.notify()
     }
 
-    #[must_use]
-    pub(crate) fn opened(&mut self, opened: Opened) -> bool {
-        if let Some(channel) = self.first_opened {
-            if channel != opened.channel {
-                self.signal.fail_lane("opened");
-                return false;
-            }
-            return !self.failed();
-        }
-        if self.opened.try_send(opened).is_err() {
-            self.signal.fail_lane("opened");
-            return false;
-        }
-        self.first_opened = Some(opened.channel);
-        self.signal.notify()
-    }
-
-    #[must_use]
-    pub(crate) fn progress(&self, progress: SignalingProgress) -> bool {
-        if self.progress.try_send(progress).is_err() {
-            self.signal.fail_lane("progress");
-            return false;
-        }
-        self.signal.notify()
-    }
-
     pub(crate) fn command(&mut self) -> Option<ExecutionCommand> {
         if self.execution_stopped() {
             self.next_command = None;
@@ -395,13 +302,6 @@ impl EndpointHandoff {
         // Capacity readiness, not an execution acknowledgement or success observation.
         self.signal.notify();
         Some(command)
-    }
-
-    pub(crate) fn output(&mut self) -> Option<SignalingOutput> {
-        if self.failed() {
-            return None;
-        }
-        self.output.try_recv().ok()
     }
 
     pub(crate) fn output_datagram(&mut self) -> Option<Vec<u8>> {

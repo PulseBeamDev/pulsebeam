@@ -288,6 +288,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
         },
         true,
     );
+    let prepaid = session.retained_bytes;
     let claimant = ConnectionId::new();
     let source = |index| {
         let label = format!("camera-{index:03}");
@@ -407,6 +408,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
         .unwrap();
     let limit = validation::MAX_SELECTOR_MATCHES;
     assert_eq!(observed(&session), (Overflow, limit));
+    assert_eq!(session.retained_bytes, prepaid);
     assert_eq!(session.selector_interests().count(), 1);
     let mut request = wire::ControlSelectorPageRequest {
         request: 1,
@@ -1537,7 +1539,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             matches!(session.control_result(reference,100).unwrap().unwrap().outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==id.as_str() && value.activity.is_none())
         );
     }
-    assert_eq!(session.unavailable, 0);
 }
 
 #[test]

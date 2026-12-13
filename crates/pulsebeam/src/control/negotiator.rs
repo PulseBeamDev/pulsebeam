@@ -1,6 +1,6 @@
 use crate::control::ufrag::IceCredentials;
 use crate::media::{Direction, MediaKind, Mid};
-use crate::participant::{EndpointRtc, signaling::SignalingChannel};
+use crate::participant::EndpointRtc;
 use pulsebeam_proto::native_lite::{AssociationRole, ControlBinding, UdpAssociation};
 use pulsebeam_rtc::{
     AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
@@ -77,8 +77,7 @@ pub struct NegotiatedMedia {
 pub struct NegotiatedResources {
     media: Vec<NegotiatedMedia>,
     pub(crate) local_ufrag: String,
-    pub(crate) signaling_channel: Option<SignalingChannel>,
-    pub(crate) web_resource_channel: Option<SignalingChannel>,
+    pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelConfig>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 
@@ -88,7 +87,6 @@ impl NegotiatedResources {
         Self {
             media: Vec::new(),
             local_ufrag: "test".to_owned(),
-            signaling_channel: None,
             web_resource_channel: None,
             native_handoff: None,
         }
@@ -387,7 +385,6 @@ impl Negotiator {
             NegotiatedResources {
                 media: Vec::new(),
                 local_ufrag,
-                signaling_channel: None,
                 web_resource_channel: None,
                 native_handoff: None,
             },
@@ -464,7 +461,6 @@ impl Negotiator {
         Ok(NegotiatedResources {
             media,
             local_ufrag,
-            signaling_channel: None,
             web_resource_channel: None,
             native_handoff: None,
         })

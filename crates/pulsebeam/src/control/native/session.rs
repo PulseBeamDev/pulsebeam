@@ -2,11 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use pulsebeam_proto::prelude::Message;
-use pulsebeam_proto::state::{self as wire, codec, validation};
+use pulsebeam_proto::state::{self as wire, validation};
 
 use crate::entity::{ConnectionId, ProjectId, PublicationKey};
-use crate::media::ChannelId;
-use crate::participant::signaling::{SignalingOutput, SignalingProgress};
 use crate::track::Track;
 
 use super::{ExecutionDisposition, ResourceExecution, ResourcePermissions};
@@ -19,25 +17,6 @@ enum Key {
     Publication(String),
 }
 
-impl Key {
-    fn wire(&self) -> wire::ResourceKey {
-        use wire::resource_key::Key as Value;
-        wire::ResourceKey {
-            key: Some(match self {
-                Self::Session => Value::Session(true),
-                Self::Owned(value) => Value::Owned(*value),
-                Self::Participant((room_id, participant_id)) => {
-                    Value::Participant(wire::Participant {
-                        room_id: room_id.clone(),
-                        participant_id: participant_id.clone(),
-                    })
-                }
-                Self::Publication(value) => Value::Publication(value.clone()),
-            }),
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputError {
     #[error("resource request refused: {0:?}")]
@@ -48,14 +27,10 @@ pub(crate) enum InputError {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OutputError {
-    #[error("unrepresentable ServerStateBatch value: {0:?}")]
-    Encode(codec::EncodeError),
     #[error("required source or execution facts are unavailable")]
     InvalidObservation,
     #[error("retained control work exhausted")]
     Capacity,
-    #[error("control output made no required progress")]
-    ProgressExpired,
     #[error("current grant has expired")]
     AuthorizationExpired,
 }
@@ -168,10 +143,6 @@ struct Row {
     owned: Option<Owned>,
     ordinal: u64,
     version: u64,
-    dirty: bool,
-    ticket: Option<u64>,
-    unavailable: bool,
-    represented: bool,
     discovered_tracks: usize,
     self_context: bool,
 }
@@ -185,22 +156,6 @@ mod selectors;
 mod source_wait;
 use revocation::PermissionSweep;
 use source_wait::SourceWait;
-
-struct Pending {
-    output: Option<SignalingOutput>,
-    sequence: u64,
-    cid: ChannelId,
-    selected: Vec<SelectedRow>,
-    initial_cursor: u64,
-    initial_complete: bool,
-    selected_at: pulsebeam_runtime::time::Instant,
-    deadline: pulsebeam_runtime::time::Instant,
-}
-
-struct SelectedRow {
-    key: Key,
-    version: u64,
-}
 
 // Shared storage budget for retained control work and standalone lifetime history.
 const STATE_BYTES: usize = 8 * 1024 * 1024;
@@ -222,13 +177,11 @@ impl DataBranchIds {
 
 #[derive(Default)]
 pub(crate) struct NativeSession {
-    pub(crate) cid: Option<ChannelId>,
     connection_identity: Option<(ProjectId, ConnectionId)>,
     selectors: selectors::Selectors,
     rows: BTreeMap<Key, Row>,
     order: BTreeMap<u64, Key>,
     publications: BTreeMap<(i32, String), u64>,
-    dirty: BTreeMap<u64, Key>,
     resource_wire: Option<wire::resource::Reducer>,
     successor: Option<wire::SuccessorReceipt>,
     reserves_web_resource_keys: bool,
@@ -238,26 +191,17 @@ pub(crate) struct NativeSession {
     source_scan: bool,
     source_rescan: bool,
     source_cursor: Option<u64>,
-    pending: Option<Pending>,
-    output_sequence: u64,
     execution_sequence: u64,
     version: u64,
     ordinal: u64,
-    initial_end: Option<u64>,
-    initial_cursor: u64,
-    initial_complete: bool,
-    lookup_cursor: u64,
     lookup_interests: BTreeMap<u64, wire::LogicalSourceAddress>,
     lookup_changes: VecDeque<LookupInterestChange>,
-    closed_lookup_pending: bool,
     grant_revision: u64,
     permissions: ResourcePermissions,
     permission_sweep: Option<PermissionSweep>,
     discovery_reconciling: bool,
     closed: bool,
     retained_bytes: usize,
-    unavailable: usize,
-    initial_deadline: Option<pulsebeam_runtime::time::Instant>,
 }
 
 impl NativeSession {
@@ -280,18 +224,6 @@ impl NativeSession {
     }
 
     fn put(&mut self, key: Key, value: wire::ConfirmedState) -> Result<(), OutputError> {
-        // A standalone resource ID is independent of its revision. Its row is
-        // internal execution state, never a legacy ClientStateBatch lifetime.
-        let standalone = matches!(key, Key::Owned(reference) if self.control_revision(reference).is_some())
-            || matches!(key, Key::Session) && self.reserves_web_resource_keys;
-        if !standalone {
-            let record = Self::state_record(&key, &value);
-            codec::encode_server(&wire::ServerStateBatch {
-                records: vec![record],
-                initial_complete: false,
-            })
-            .map_err(OutputError::Encode)?;
-        }
         if self.rows.get(&key).is_some_and(|row| row.value == value) {
             return Ok(());
         }
@@ -318,52 +250,22 @@ impl NativeSession {
             }
             row.value = value;
             row.version = version;
-            if row.unavailable {
-                row.unavailable = false;
-                self.unavailable = self.unavailable.saturating_sub(1);
-            }
-            row.dirty = !standalone;
-            if row.dirty && row.ticket.is_none() {
-                row.ticket = Some(version);
-                self.dirty.insert(version, key);
-            }
             return Ok(());
         }
         self.ordinal = self.ordinal.checked_add(1).ok_or(OutputError::Capacity)?;
         self.order.insert(self.ordinal, key.clone());
         self.rows.insert(
-            key.clone(),
+            key,
             Row {
                 value,
                 owned: None,
                 ordinal: self.ordinal,
                 version,
-                dirty: !standalone,
-                ticket: (!standalone).then_some(version),
-                unavailable: false,
-                represented: standalone,
                 discovered_tracks: 0,
                 self_context: false,
             },
         );
-        if !standalone {
-            self.dirty.insert(version, key);
-        }
         Ok(())
-    }
-
-    fn state_record(key: &Key, value: &wire::ConfirmedState) -> wire::ServerStateRecord {
-        wire::ServerStateRecord {
-            key: Some(key.wire()),
-            confirmed: Some(value.clone()),
-        }
-    }
-
-    pub(crate) fn set_cid(&mut self, cid: ChannelId, at: pulsebeam_runtime::time::Instant) {
-        self.cid = Some(cid);
-        self.initial_end.get_or_insert(self.ordinal);
-        self.initial_deadline
-            .get_or_insert_with(|| progress_deadline(at));
     }
 
     pub(crate) fn observe_execution_result(
@@ -531,9 +433,6 @@ impl NativeSession {
             self.reset_selector_scans()?;
         }
         self.grant_revision = revision;
-        if changed {
-            self.cancel_unsent();
-        }
         self.put(
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(wire::SessionState {
@@ -582,8 +481,6 @@ impl NativeSession {
     pub(crate) fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
         self.closed = true;
         self.successor = None;
-        self.lookup_cursor = 0;
-        self.closed_lookup_pending = true;
         let Some(row) = self.rows.get(&Key::Session) else {
             return Ok(());
         };
@@ -596,55 +493,6 @@ impl NativeSession {
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(session)),
         )
-    }
-
-    pub(crate) fn terminal_sent(&self) -> bool {
-        self.closed
-            && !self.closed_lookup_pending
-            && self.rows.get(&Key::Session).is_some_and(|row| !row.dirty)
-    }
-
-    pub(crate) fn finish_closed_lookups(&mut self, budget: usize) -> Result<(), OutputError> {
-        if !self.closed_lookup_pending {
-            return Ok(());
-        }
-        for _ in 0..budget {
-            let next = self
-                .order
-                .range((Excluded(self.lookup_cursor), Unbounded))
-                .next()
-                .map(|(&ordinal, key)| (ordinal, key.clone()));
-            let Some((ordinal, key)) = next else {
-                self.closed_lookup_pending = false;
-                return Ok(());
-            };
-            self.lookup_cursor = ordinal;
-            if let Key::Owned(reference) = key
-                && self
-                    .rows
-                    .get(&Key::Owned(reference))
-                    .and_then(|row| row.owned.as_ref())
-                    .is_some_and(|owned| {
-                        !owned.retired && selector_spec(&owned.declaration).is_some()
-                    })
-            {
-                self.finish_selector(reference, wire::AbsenceReason::Removed)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn cancel_unsent(&mut self) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.output.is_some())
-            && let Some(pending) = self.pending.take()
-        {
-            for selected in pending.selected {
-                self.requeue(&selected.key);
-            }
-        }
     }
 
     fn apply_change(
@@ -709,8 +557,7 @@ impl NativeSession {
             self.reject_change(change, wire::FailureCode::InvalidConfiguration)?;
             return Ok(false);
         }
-        if !live_fits(&spec)
-            || (selector_spec(&spec).is_some() && is_new && self.selectors.full())
+        if (selector_spec(&spec).is_some() && is_new && self.selectors.full())
             || (publication_key(&spec).is_some()
                 && is_new
                 && self.publications.len() >= MAX_PUBLICATIONS)
@@ -746,8 +593,6 @@ impl NativeSession {
                 execution_bytes: 0,
                 storage_sequence: 0,
             });
-            // Pending entries have no authoritative absence to send.
-            row.dirty = false;
         }
         if selector {
             self.project_selector(reference, revision)?;
@@ -1553,20 +1398,8 @@ impl NativeSession {
         participant: wire::Participant,
         track: wire::Track,
     ) -> Result<(), OutputError> {
-        let preview = wire::LiveResource {
-            data_v1_source: None,
-            spec: Some(
-                self.preparation_spec(work)
-                    .ok_or(OutputError::InvalidObservation)?
-                    .clone(),
-            ),
-            participant: Some(participant.clone()),
-            track: Some(track.clone()),
-            ..Default::default()
-        };
-        if !execution_fits(&preview) {
-            return Err(OutputError::Capacity);
-        }
+        self.preparation_spec(work)
+            .ok_or(OutputError::InvalidObservation)?;
         let key = Key::Owned(work.reference);
         let owned = self
             .rows
@@ -1686,9 +1519,6 @@ impl NativeSession {
             execution_failure: None,
             activity: None,
         };
-        if !execution_fits(&live) {
-            return Err(failure(wire::FailureCode::CapacityExceeded));
-        }
         Ok(ProjectedExecution { work: *work, live })
     }
 
@@ -1763,280 +1593,12 @@ impl NativeSession {
     }
 
     pub(crate) fn deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
-        self.progress_deadline()
-            .into_iter()
-            .chain(self.source_deadlines.first().map(|(deadline, _)| *deadline))
-            .min()
-    }
-
-    fn progress_deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
-        self.pending
-            .as_ref()
-            .map(|pending| pending.deadline)
-            .into_iter()
-            .chain(self.initial_deadline)
-            .min()
-    }
-
-    pub(crate) fn poll(&mut self) -> Result<Option<&SignalingOutput>, OutputError> {
-        if self
-            .progress_deadline()
-            .is_some_and(|deadline| pulsebeam_runtime::time::Instant::now() >= deadline)
-        {
-            return Err(OutputError::ProgressExpired);
-        }
-        if self.pending.is_some() {
-            return Ok(self
-                .pending
-                .as_ref()
-                .and_then(|pending| pending.output.as_ref()));
-        }
-        let Some(cid) = self.cid else { return Ok(None) };
-        if self.grant_revision == 0 {
-            return Ok(None);
-        }
-        let session_dirty = self.rows.get(&Key::Session).is_some_and(|row| row.dirty);
-        if self.unavailable != 0 && !session_dirty && !self.discovery_reconciling {
-            return Err(OutputError::InvalidObservation);
-        }
-        let mut keys = Vec::new();
-        let mut seen = BTreeSet::new();
-        if self.rows.get(&Key::Session).is_some_and(|row| row.dirty) {
-            keys.push(Key::Session);
-            seen.insert(Key::Session);
-        }
-        // Reserve initial-key progress even under continuous live churn.
-        let end = self.initial_end.unwrap_or(0);
-        let mut cursor = self.initial_cursor;
-        if !self.initial_complete && self.unavailable == 0 {
-            for (ordinal, key) in self
-                .order
-                .range((
-                    std::ops::Bound::Excluded(cursor),
-                    std::ops::Bound::Included(end),
-                ))
-                .take(SELECT_WORK / 2)
-            {
-                cursor = *ordinal;
-                if self.rows.get(key).is_some_and(|row| !row.represented)
-                    && seen.insert(key.clone())
-                {
-                    keys.push(key.clone());
-                }
-            }
-        }
-        for _ in 0..if self.unavailable == 0 {
-            SELECT_WORK / 2
-        } else {
-            0
-        } {
-            let Some((ticket, key)) = self.dirty.pop_first() else {
-                break;
-            };
-            if let Some(row) = self.rows.get_mut(&key) {
-                if row.ticket != Some(ticket) {
-                    continue;
-                }
-                row.ticket = None;
-                if row.dirty && seen.insert(key.clone()) {
-                    keys.push(key);
-                }
-            }
-        }
-        let mut batch = wire::ServerStateBatch::default();
-        let mut selected = Vec::new();
-        let mut selected_cursor = cursor;
-        for key in keys {
-            if batch.records.len() == codec::MAX_RECORDS {
-                self.requeue(&key);
-                continue;
-            }
-            let Some(row) = self.rows.get(&key) else {
-                continue;
-            };
-            if self.discovery_reconciling
-                && matches!(key, Key::Participant(_) | Key::Publication(_))
-                || row.owned.as_ref().is_some_and(|owned| {
-                    owned.cutoff_pending
-                        || !owned.retired
-                            && (row.value.evaluated_revision == 0
-                                || matches!(key, Key::Owned(reference)
-                                    if self.permission_sweep.is_some()
-                                        && !self.owned_may_continue(reference)))
-                })
-            {
-                self.requeue(&key);
-                continue;
-            }
-            let record = Self::state_record(&key, &row.value);
-            let candidate_len = batch
-                .encoded_len()
-                .saturating_add(record.encoded_len())
-                .saturating_add(3);
-            if candidate_len > codec::MAX_FRAME_SIZE {
-                self.requeue(&key);
-                continue;
-            }
-            if row.ordinal <= cursor && row.ordinal <= end {
-                selected_cursor = selected_cursor.max(row.ordinal);
-            }
-            selected.push(SelectedRow {
-                key,
-                version: row.version,
-            });
-            batch.records.push(record);
-        }
-        // Do not pass an initial key that did not fit the selected batch.
-        let remaining = self
-            .order
-            .range((
-                std::ops::Bound::Excluded(self.initial_cursor),
-                std::ops::Bound::Included(end),
-            ))
-            .take(SELECT_WORK)
-            .find(|(_, key)| {
-                self.rows.get(*key).is_some_and(|row| !row.represented)
-                    && !selected.iter().any(|selected| &selected.key == *key)
-            });
-        if let Some((first, _)) = remaining {
-            selected_cursor = selected_cursor.min(first.saturating_sub(1));
-        } else {
-            selected_cursor = cursor;
-        }
-        if self
-            .order
-            .range((
-                std::ops::Bound::Excluded(selected_cursor),
-                std::ops::Bound::Included(end),
-            ))
-            .next()
-            .is_none()
-        {
-            selected_cursor = end;
-        }
-        batch.initial_complete = self.unavailable == 0
-            && !self.discovery_reconciling
-            && !self.initial_complete
-            && selected_cursor == end;
-        if batch.encoded_len() > codec::MAX_FRAME_SIZE {
-            batch.initial_complete = false;
-        }
-        if batch.records.is_empty() && !batch.initial_complete {
-            self.initial_cursor = selected_cursor;
-            return Ok(None);
-        }
-        let bytes = codec::encode_server(&batch).map_err(OutputError::Encode)?;
-        let sequence = self
-            .output_sequence
-            .checked_add(1)
-            .ok_or(OutputError::Capacity)?;
-        let selected_at = pulsebeam_runtime::time::Instant::now();
-        let deadline = progress_deadline(selected_at);
-        let deadline = self
-            .initial_deadline
-            .map_or(deadline, |initial| initial.min(deadline));
-        self.output_sequence = sequence;
-        self.pending = Some(Pending {
-            output: Some(SignalingOutput {
-                sequence,
-                cid,
-                bytes,
-                deadline,
-            }),
-            sequence,
-            cid,
-            selected,
-            initial_cursor: selected_cursor,
-            initial_complete: batch.initial_complete,
-            selected_at,
-            deadline,
-        });
-        Ok(self
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.output.as_ref()))
-    }
-
-    fn requeue(&mut self, key: &Key) {
-        if let Some(row) = self.rows.get_mut(key)
-            && row.ticket.is_none()
-        {
-            row.ticket = Some(row.version);
-            self.dirty.insert(row.version, key.clone());
-        }
-    }
-
-    pub(crate) fn take_output(&mut self) -> Option<SignalingOutput> {
-        self.pending.as_mut()?.output.take()
-    }
-
-    pub(crate) fn restore_output(&mut self, output: SignalingOutput) -> Result<(), OutputError> {
-        let Some(pending) = self.pending.as_mut() else {
-            return Err(OutputError::InvalidObservation);
-        };
-        if pending.sequence != output.sequence
-            || pending.cid != output.cid
-            || pending.deadline != output.deadline
-            || pending.output.is_some()
-        {
-            return Err(OutputError::InvalidObservation);
-        }
-        pending.output = Some(output);
-        Ok(())
-    }
-
-    pub(crate) fn commit_sent(&mut self, progress: SignalingProgress) -> Result<bool, OutputError> {
-        let Some(pending) = self.pending.as_ref() else {
-            return Ok(false);
-        };
-        if pending.sequence != progress.sequence
-            || pending.cid != progress.cid
-            || pending.output.is_some()
-        {
-            return Ok(false);
-        }
-        if progress.at >= pending.deadline {
-            return Err(OutputError::ProgressExpired);
-        }
-        let Some(pending) = self.pending.take() else {
-            return Ok(false);
-        };
-        metrics::histogram!("native_signaling_output_admission_us").record(
-            progress
-                .at
-                .saturating_duration_since(pending.selected_at)
-                .as_micros() as f64,
-        );
-        self.initial_cursor = pending.initial_cursor;
-        self.initial_complete |= pending.initial_complete;
-        if self.initial_complete {
-            self.initial_deadline = None;
-        }
-        let mut initial_progress = false;
-        for SelectedRow { key, version } in pending.selected {
-            if let Some(row) = self.rows.get_mut(&key) {
-                initial_progress |=
-                    !row.represented && self.initial_end.is_some_and(|end| row.ordinal <= end);
-                row.represented = true;
-                if row.version == version {
-                    row.dirty = false;
-                    if let Some(ticket) = row.ticket.take() {
-                        self.dirty.remove(&ticket);
-                    }
-                }
-            }
-            self.collect(&key)?;
-        }
-        if initial_progress && !self.initial_complete {
-            self.initial_deadline = Some(progress_deadline(progress.at));
-        }
-        Ok(true)
+        self.source_deadlines.first().map(|(deadline, _)| *deadline)
     }
 
     fn collect(&mut self, key: &Key) -> Result<(), OutputError> {
         let remove = self.rows.get(key).is_some_and(|row| {
-            !row.dirty
-                && row.discovered_tracks == 0
+            row.discovered_tracks == 0
                 && matches!(
                     row.value.value,
                     Some(wire::confirmed_state::Value::Absent(_))
@@ -2053,9 +1615,6 @@ impl NativeSession {
         }
         if remove && let Some(row) = self.rows.remove(key) {
             self.order.remove(&row.ordinal);
-            if let Some(ticket) = row.ticket {
-                self.dirty.remove(&ticket);
-            }
             let owned_bytes = row.owned.as_ref().map_or(0, |owned| {
                 owned
                     .declaration
@@ -2077,11 +1636,6 @@ impl NativeSession {
     }
 }
 
-fn progress_deadline(at: pulsebeam_runtime::time::Instant) -> pulsebeam_runtime::time::Instant {
-    at.checked_add(std::time::Duration::from_secs(30))
-        .unwrap_or(at)
-}
-
 fn key_cost(key: &Key) -> usize {
     let text = match key {
         Key::Participant((room, participant)) => room.len().saturating_add(participant.len()),
@@ -2101,87 +1655,6 @@ fn key_cost(key: &Key) -> usize {
                 .saturating_mul(4),
         )
         .saturating_add(source)
-}
-
-fn live_fits(spec: &wire::ResourceSpec) -> bool {
-    // Sizing only: never published or used as transport/source facts. Reserve both failure fields.
-    let identity = "x".repeat(128);
-    let diagnostic = "x".repeat(256);
-    let participant = wire::Participant {
-        participant_id: "x".repeat(36),
-        room_id: "x".repeat(36),
-    };
-    let format = wire::CodecFormat::from(wire::codec_format::Codec::Opus(wire::OpusParameters {
-        stereo: Some(true),
-        source_stereo: Some(true),
-        in_band_fec: Some(true),
-        dtx: Some(true),
-        constant_bitrate: Some(true),
-        max_average_bitrate_bps: Some(510000),
-        max_playback_rate_hz: Some(48000),
-        max_capture_rate_hz: Some(48000),
-        min_packet_time_ms: Some(120),
-    }));
-    let track = wire::Track {
-        publication_id: identity,
-        participant_id: participant.participant_id.clone(),
-        room_id: participant.room_id.clone(),
-        track_id: diagnostic.clone(),
-        kind: Some(wire::track::Kind::Audio(wire::AudioTrack {
-            format: Some(format),
-        })),
-    };
-    let failure = wire::Failure {
-        code: wire::FailureCode::InternalFailure as i32,
-        diagnostic,
-    };
-    let record = wire::ServerStateRecord {
-        key: Some(Key::Owned(u64::MAX).wire()),
-        confirmed: Some(wire::ConfirmedState {
-            evaluated_revision: u64::MAX,
-            rejection: Some(failure.clone()),
-            value: Some(wire::confirmed_state::Value::Owned(Box::new(
-                wire::LiveResource {
-                    data_v1_source: None,
-                    spec: Some(spec.clone()),
-                    participant: Some(participant),
-                    track: Some(track),
-                    execution: wire::ExecutionStatus::Failed as i32,
-                    execution_failure: Some(failure),
-                    activity: Some(wire::MediaActivity::Active as i32),
-                },
-            ))),
-        }),
-    };
-    wire::ServerStateBatch {
-        records: vec![record],
-        initial_complete: true,
-    }
-    .encoded_len()
-        <= codec::MAX_FRAME_SIZE
-}
-
-pub(super) fn execution_fits(live: &wire::LiveResource) -> bool {
-    let failure = wire::Failure {
-        code: wire::FailureCode::InternalFailure as i32,
-        diagnostic: "e".repeat(256),
-    };
-    let mut live = live.clone();
-    live.execution = wire::ExecutionStatus::Failed as i32;
-    live.execution_failure = Some(failure.clone());
-    wire::ServerStateBatch {
-        initial_complete: true,
-        records: vec![wire::ServerStateRecord {
-            key: Some(Key::Owned(u64::MAX).wire()),
-            confirmed: Some(wire::ConfirmedState {
-                evaluated_revision: u64::MAX,
-                rejection: Some(failure),
-                value: Some(wire::confirmed_state::Value::Owned(Box::new(live))),
-            }),
-        }],
-    }
-    .encoded_len()
-        <= codec::MAX_FRAME_SIZE
 }
 
 fn confirmed(value: wire::confirmed_state::Value) -> wire::ConfirmedState {
@@ -2245,12 +1718,12 @@ pub(crate) fn failure(code: wire::FailureCode) -> wire::Failure {
 }
 
 fn confirmed_bytes(value: &wire::ConfirmedState) -> usize {
-    if matches!(
-        value.value,
-        Some(wire::confirmed_state::Value::SubscriptionSelector(_))
-    ) {
-        // Pay for a full confirmation on admission, not when a source appears.
-        codec::MAX_FRAME_SIZE
+    if let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &value.value {
+        // A complete cut remains readable while the next bounded scan is in progress.
+        const ADDRESS: usize = std::mem::size_of::<wire::LogicalSourceAddress>()
+            + 3 * pulsebeam_core::identity::MAX_APPLICATION_NAME_BYTES;
+        const CUTS: usize = 2 * validation::MAX_SELECTOR_MATCHES * ADDRESS;
+        CUTS.saturating_add(state.spec.as_ref().map_or(0, Message::encoded_len))
     } else {
         value.encoded_len()
     }

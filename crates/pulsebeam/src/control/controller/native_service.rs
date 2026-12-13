@@ -866,15 +866,6 @@ impl ControllerActor {
                 }
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    crate::control::native::InputError::Output(
-                        crate::control::native::OutputError::ProgressExpired
-                    )
-                ) {
-                    metrics::counter!("native_signaling_handoff_failure", "lane" => "output_deadline")
-                        .increment(1);
-                }
                 tracing::warn!(?error, connection_id = %connection, "native controller connection failed");
                 self.catalog.remove_connection(connection);
                 self.source_lookup_index.remove_connection(connection);

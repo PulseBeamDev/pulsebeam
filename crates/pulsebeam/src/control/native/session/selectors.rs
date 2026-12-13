@@ -192,6 +192,11 @@ impl NativeSession {
         use wire::SelectorMatchStatus::{Complete, Overflow, Pending};
         let remaining = validation::MAX_SELECTOR_MATCHES.saturating_sub(build.matches.len());
         let limited = page.sources.len() > remaining;
+        if !page.sources.is_empty() && build.matches.is_empty() {
+            build
+                .matches
+                .reserve_exact(validation::MAX_SELECTOR_MATCHES);
+        }
         build
             .matches
             .extend(page.sources.into_iter().take(remaining).map(|(name, _)| {

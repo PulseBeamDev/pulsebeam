@@ -1,6 +1,4 @@
-use super::signaling::SignalingWrite;
-use crate::control::native::OutputError;
-use crate::control::native::handoff::{EndpointHandoff, Fact, Opened};
+use crate::control::native::handoff::{EndpointHandoff, Fact};
 #[cfg(test)]
 mod fabric_shadow_tests;
 mod native_data;
@@ -316,7 +314,6 @@ pub struct Connection {
     disconnect_reason: Option<DisconnectReason>,
     native_handoff: Option<EndpointHandoff>,
     native_terminal: bool,
-    native_channel: Option<crate::media::ChannelId>,
     web_resource_channel: Option<crate::media::ChannelId>,
     web_resource_sequence: u16,
     renewal_pending: bool,
@@ -359,7 +356,6 @@ impl Connection {
             disconnect_reason: None,
             native_handoff,
             native_terminal: false,
-            native_channel: None,
             web_resource_channel: None,
             web_resource_sequence: 0,
             renewal_pending: false,
@@ -380,8 +376,7 @@ impl Connection {
             .downstream
             .video
             .set_simulator_subscriber(cfg.participant_id);
-        if (participant.negotiated.signaling_channel.is_some()
-            || participant.negotiated.web_resource_channel.is_some())
+        if participant.negotiated.web_resource_channel.is_some()
             && participant.native_handoff.is_none()
         {
             participant.disconnect(DisconnectReason::SignalingOutput);
@@ -398,10 +393,7 @@ impl Connection {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the replacement signaling path consumes negotiated receiver coordinates in Plan 07"
-    )]
+    #[cfg(test)]
     pub(crate) fn receiver_index(&self, kind: MediaKind, mid: Mid) -> Option<u32> {
         self.downstream.receiver_index(kind, mid)
     }
@@ -913,7 +905,6 @@ impl Connection {
         // before quiescence. Admit one datagram before giving egress its turn.
         self.transport.service_ingress_before_drain();
         let mut work_budget = POLL_WORK_BUDGET;
-        let mut control_blocked = false;
         'drain: loop {
             if work_budget == 0 {
                 metrics::counter!("participant_poll_budget_hit").increment(1);
@@ -921,24 +912,8 @@ impl Connection {
                 return Some(next);
             }
             work_budget = work_budget.saturating_sub(1);
+            self.observe_native_terminal();
             self.poll_resource_datagram();
-            // Offer control before media draining can exhaust this turn. Drain RTC after
-            // each batch so continuous control churn cannot starve packet service either.
-            let mut control_progress = false;
-            if !control_blocked && self.native_handoff.is_some() {
-                match self.poll_native_signaling() {
-                    Ok(result) => {
-                        control_blocked = matches!(result, SignalingWrite::Blocked);
-                        control_progress = !matches!(result, SignalingWrite::Idle);
-                    }
-                    Err(err) => {
-                        plog_warn!(self.log_ctx(), ?err, "native signaling output failed");
-                        self.disconnect(DisconnectReason::SignalingOutput);
-                        // Drain the aborted RTC below to emit its terminal lifecycle event.
-                        control_blocked = true;
-                    }
-                }
-            }
             if self.transport.needs_drain() {
                 match self.poll_rtc(now, events, &mut work_budget) {
                     RtcDrainResult::Quiescent(deadline) => {
@@ -986,10 +961,6 @@ impl Connection {
                     IngressResult::Empty => continue,
                     IngressResult::Received => continue 'drain,
                 }
-            }
-
-            if control_progress {
-                continue;
             }
 
             if self.downstream.dirty_allocation {
@@ -1954,34 +1925,12 @@ impl Connection {
                     .negotiated
                     .web_resource_channel
                     .as_ref()
-                    .filter(|channel| channel.designates(cid))
+                    .filter(|channel| channel.id == Some(cid))
                 {
-                    if channel.matches(cid, &cfg) {
+                    if super::signaling::matches_resource_channel(channel, cfg) {
                         self.web_resource_channel = Some(cid);
                     } else {
                         self.disconnect(DisconnectReason::SignalingInput);
-                    }
-                    return;
-                }
-                if let Some(channel) = self
-                    .negotiated
-                    .signaling_channel
-                    .as_ref()
-                    .filter(|channel| channel.designates(cid))
-                {
-                    if !channel.matches(cid, &cfg) {
-                        self.disconnect(DisconnectReason::SignalingInput);
-                        return;
-                    }
-                    plog_info!(self.log_ctx(), "internal media signaling is opened");
-                    self.native_channel = Some(cid);
-                    if let Some(handoff) = self.native_handoff.as_mut()
-                        && !handoff.opened(Opened {
-                            channel: cid,
-                            at: self.transport.clock(),
-                        })
-                    {
-                        self.disconnect(DisconnectReason::SignalingOutput);
                     }
                     return;
                 }
@@ -2008,7 +1957,7 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::Closed { channel: cid }) => {
-                if Some(cid) == self.native_channel_id() || Some(cid) == self.web_resource_channel {
+                if Some(cid) == self.web_resource_channel {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
                 }
@@ -2304,33 +2253,8 @@ impl Connection {
         )
         .and_then(|profile| profile.packet(sequence, 0, &payload))
         {
-            self.transport.write_channel(channel, true, &packet);
+            self.transport.write_web_control(channel, &packet);
         }
-    }
-
-    fn poll_native_signaling(&mut self) -> Result<SignalingWrite, OutputError> {
-        self.observe_native_terminal();
-        if let Some(handoff) = &mut self.native_handoff {
-            if handoff.failed() {
-                return Err(OutputError::InvalidObservation);
-            }
-            if !self.transport.signaling_pending()
-                && let Some(output) = handoff.output()
-                && self.transport.offer_signaling(output).is_err()
-            {
-                return Err(OutputError::InvalidObservation);
-            }
-            let result = self.transport.poll_signaling();
-            match result {
-                SignalingWrite::Admitted(progress) if !handoff.progress(progress) => {
-                    return Err(OutputError::InvalidObservation);
-                }
-                SignalingWrite::Expired => return Err(OutputError::ProgressExpired),
-                _ => {}
-            }
-            return Ok(result);
-        }
-        Ok(SignalingWrite::Idle)
     }
 
     pub(crate) fn native_ready(&mut self) {
@@ -2338,10 +2262,6 @@ impl Connection {
         if let Some(handoff) = &self.native_handoff {
             handoff.acknowledge_wakeup();
         }
-    }
-
-    fn native_channel_id(&self) -> Option<crate::media::ChannelId> {
-        self.native_channel
     }
 
     fn disconnect(&mut self, reason: DisconnectReason) {

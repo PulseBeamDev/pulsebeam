@@ -3921,9 +3921,7 @@ impl ControllerActor {
                         })?;
                     let resource = crate::participant::signaling::web_resource_config()
                         .ok_or(NegotiatorError::InvalidResources)?;
-                    resources.web_resource_channel = Some(
-                        crate::participant::signaling::SignalingChannel::compile(&resource),
-                    );
+                    resources.web_resource_channel = Some(resource.clone());
                     rtc.connection
                         .open_data_channel(at.monotonic.into(), resource)
                         .map_err(|(reason, _)| match reason {

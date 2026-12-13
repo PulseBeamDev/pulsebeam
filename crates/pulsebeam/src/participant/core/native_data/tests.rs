@@ -1,7 +1,6 @@
 use super::*;
 use crate::media::ChannelId;
 use crate::participant::event::test_utils::MockParticipantSink;
-use crate::participant::signaling::SignalingChannel;
 use pulsebeam_proto::state::{control_result::Outcome, datagram, resource_spec};
 pub(in crate::participant::core) const fn resource(index: u64) -> u64 {
     datagram::WEB_RESOURCE_KEY_BIT + index
@@ -257,7 +256,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         crate::control::application_only_test_connection_and_binding();
     crate::control::rtp::initialize(&mut rtc.connection, &capabilities).unwrap();
     let channel = crate::participant::signaling::web_resource_config().unwrap();
-    resources.web_resource_channel = Some(SignalingChannel::compile(&channel));
+    resources.web_resource_channel = Some(channel.clone());
     let mut config = ConnectionConfig {
         scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("native-data").unwrap())
             .into(),
@@ -422,7 +421,7 @@ fn reserved_channel_uses_control_contract_without_label_grammar() {
     let channel = config.id.unwrap();
     config.label = "opaque control channel".into();
     config.protocol = "opaque transport protocol".into();
-    participant.negotiated.web_resource_channel = Some(SignalingChannel::compile(&config));
+    participant.negotiated.web_resource_channel = Some(config.clone());
     config.priority = pulsebeam_rtc::DataChannelPriority::HIGH;
     participant.handle_event(
         Instant::now(),

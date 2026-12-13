@@ -514,9 +514,7 @@ fn endpoint_pair_at(
     };
     let mid = Mid::new(mid).unwrap();
     if let Some(signaling) = signaling {
-        resources.web_resource_channel = Some(
-            crate::participant::signaling::SignalingChannel::compile(&signaling),
-        );
+        resources.web_resource_channel = Some(signaling.clone());
         accepted
             .connection
             .open_data_channel(clock.monotonic.into(), signaling)

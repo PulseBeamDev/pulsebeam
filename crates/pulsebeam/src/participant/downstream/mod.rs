@@ -255,6 +255,7 @@ impl Downstream {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn receiver_index(&self, kind: MediaKind, mid: Mid) -> Option<u32> {
         match kind {
             MediaKind::Video => self.video.receiver_index(mid),
