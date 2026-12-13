@@ -8,12 +8,10 @@ package pulsebeam.media.v1;
 // Application payloads never share this control binding.
 
 // ============================================================================
-// 0. Exact source addressing and scoped catalog records
+// Exact source addressing and scoped catalog records
 // ============================================================================
 
-// Logical address is stable across publication incarnations. TrackId remains
-// the exact immutable wire identity; resolving this address may create a new
-// binding but never retargets an already-live binding.
+// A literal address can resolve to a new publication without retargeting a live binding.
 message LogicalSourceAddress {
   string room = 1; // Exact application room ID.
   // Exact application participant ID (sub), scoped to room.
@@ -74,7 +72,7 @@ enum AbsenceReason {
 
 
 // ============================================================================
-// 2. Read-only resources — ordinary members of the same mirrored map
+// Grant, session and source observations
 // ============================================================================
 
 // Local projection of the current grant and terminal status.
@@ -184,7 +182,7 @@ enum TrackKind {
 
 
 // ============================================================================
-// 3. Writable specs — immutable declarations plus full mutable settings
+// Immutable declarations and mutable settings
 // ============================================================================
 
 // Full client-owned value. Accepted copies use this exact typed representation.
@@ -205,13 +203,9 @@ message ResourceSpec {
   }
 }
 
-// The immutable source address for one admitted subscription. The exact
-// publication and receiver can change without replacing the owned reference.
+// SDK lookup intent. Installation uses a separate exact SubscriptionSpec.
 message LogicalSubscriptionSpec {
   LogicalSourceAddress source = 1;
-
-  reserved 2;
-  // DATA source addresses always use DATA_V1 receiver offers.
 }
 
 // An absent component matches any value. Present components are typed literals,
@@ -293,12 +287,9 @@ message SubscriptionSpec {
 
 
 // ============================================================================
-// 4. Owned confirmed state — sufficient even after intermediate coalescing
+// Local resource observations
 // ============================================================================
 
-// Complete accepted configuration, identity and current observations.
-// Whole enclosing record/frame, including worst-case bounded failures, must fit
-// the raw size ceiling. Reserve this representability before admitting creation.
 message LiveResource {
   // Required accepted writable spec; never the application's newer unsent desire.
   ResourceSpec spec = 1;
@@ -307,7 +298,6 @@ message LiveResource {
   Participant participant = 2;
 
   // Required exact publication/source metadata. Owner ID must match participant.
-  // This embedded copy does not insert/update the standalone discovery record.
   Track track = 3;
 
   // Required known current execution of the accepted spec.
@@ -318,15 +308,9 @@ message LiveResource {
 
   // Required ACTIVE/IDLE for audio/video publications, absent for other kinds.
   optional MediaActivity activity = 6;
-
-  reserved 7;
-
-  // Authenticated source incarnation for an admitted DATA_V1 publication.
-  // Never inferred from the publication ID or SCTP stream.
-  optional fixed64 data_v1_source = 8;
 }
 
-// Accepted logical intent and current authorized source offer.
+// SDK lookup observation, independent of receiver installation.
 message LogicalSubscriptionState {
   ResourceSpec spec = 1;
 
@@ -336,17 +320,6 @@ message LogicalSubscriptionState {
 
   // Absent while waiting or disabled. This descriptor is not a binding.
   Track source = 3;
-
-  // Unset while waiting, disabled, or preparing. Never present without
-  // the current source offer, and never carried forward to a different offer.
-  oneof execution {
-    TrackBinding installed = 4;
-    Failure failure = 5;
-  }
-
-  // Explicit Fabric DATA selection for this source revision. Absence does not
-  // select DATA_V1. The source and branch handles are assigned by the server.
-  DataV1ReceiverOffer data_v1 = 6;
 }
 
 // A slice of a bounded replacement set for an owned selector. Consumers
@@ -359,8 +332,7 @@ message SubscriptionSelectorState {
 }
 
 message SelectorMembershipSpan {
-  // Monotonic State row version within the connection. Offset zero starts a
-  // replacement and discards an uncommitted older version for this selector.
+// The first page of a new cut replaces an unfinished earlier cut.
   uint64 revision = 1;
   uint32 offset = 2;
   uint32 total = 3;
@@ -371,12 +343,6 @@ enum SelectorMatchStatus {
   SELECTOR_MATCH_STATUS_PENDING = 1;
   SELECTOR_MATCH_STATUS_COMPLETE = 2;
   SELECTOR_MATCH_STATUS_OVERFLOW = 3;
-}
-
-message DataV1ReceiverOffer {
-  fixed64 source = 1;
-  fixed64 branch = 2;
-  DataV1CaptureClock capture_clock = 3;
 }
 
 message DataV1CaptureClock {
@@ -401,7 +367,7 @@ enum MediaActivity {
 
 
 // ============================================================================
-// 5. Receive options — full replacement with explicit defaults
+// Receive options
 // ============================================================================
 
 // Mutable audio subscription policy; an empty message requests defaults.
@@ -446,7 +412,7 @@ message VideoReceiveOptions {
 
 
 // ============================================================================
-// 6. Prepared transport facts — immutable for the resource lifetime
+// Prepared transport facts
 // ============================================================================
 
 // Actual prepared local transport coordinates within the established SDP.
@@ -533,7 +499,7 @@ message RtpCodecParameters {
 
 
 // ============================================================================
-// 7. Extensible media descriptions and capabilities
+// Extensible media descriptions and capabilities
 // ============================================================================
 
 // Transport description, not an application identity or a promise of support.
@@ -607,7 +573,7 @@ message RtcpParameters {
 
 
 // ============================================================================
-// 8. Failure scope and connection termination
+// Failure scope and connection termination
 // ============================================================================
 
 // Resource-scoped failure. None silently requests reconnection or modifies
@@ -647,7 +613,7 @@ enum CloseReason {
 }
 
 // ============================================================================
-// 9. Standalone RTP control datagrams
+// Standalone RTP control datagrams
 // ============================================================================
 
 // Each payload is one raw message of the negotiated direction, limited to the

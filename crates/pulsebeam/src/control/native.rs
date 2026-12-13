@@ -171,12 +171,12 @@ pub(crate) fn receiver_target(
     })
 }
 
-pub(crate) fn receiver(
+fn receiver(
     spec: &wire::ResourceSpec,
     source: &Track,
     track: &wire::Track,
     rtp: Option<super::rtp::Admission<'_>>,
-    data_v1_offer: Option<&wire::DataV1ReceiverOffer>,
+    branches: Option<&DataBranchIds>,
 ) -> Result<(ReceiveTransport, ReceiverPolicy), wire::FailureCode> {
     let Some(wire::resource_spec::Declaration::Subscription(subscription)) = &spec.declaration
     else {
@@ -193,14 +193,14 @@ pub(crate) fn receiver(
             Some(wire::track::Kind::Data(data)),
             Some(wire::track_binding::Transport::SctpDataV1(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
-            let endpoint = match data_v1_offer {
-                Some(offer) if offer.capture_clock == data.capture_clock => Some(
-                    offer
-                        .endpoint()
-                        .filter(|endpoint| Some(endpoint.source) == source.fabric_data_source())
-                        .ok_or(wire::FailureCode::Incompatible)?,
-                ),
-                None if data.byte_record && source.fabric_data_source().is_none() => None,
+            let endpoint = match source.fabric_data_source() {
+                Some(source) if data.capture_clock.is_none() => Some(SubscriberBinding {
+                    source,
+                    branch: branches
+                        .ok_or(wire::FailureCode::Incompatible)?
+                        .allocate()?,
+                }),
+                None if data.byte_record => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
             if data.record_dd {

@@ -874,8 +874,6 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
     }
     let enabled = spec.settings.as_ref().unwrap().enabled == Some(true);
     wire::LiveResource {
-        data_v1_source: (enabled && matches!(track.kind, Some(wire::track::Kind::Data(_))))
-            .then_some(work.reference),
         spec: Some(spec.clone()),
         participant: Some(wire::Participant {
             participant_id: "owner".into(),
@@ -1465,7 +1463,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         let fact = crate::participant::policy::PublicationExecution {
-            data_v1_source: source.fabric_data_source(),
             track: source,
             enabled: true,
             active: true,

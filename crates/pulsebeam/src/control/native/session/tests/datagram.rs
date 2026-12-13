@@ -181,7 +181,6 @@ fn complete_publication(
             work,
             result: Ok(ResourceExecution::Publication(Box::new(
                 PublicationExecution {
-                    data_v1_source: enabled.then(|| track.fabric_data_source()).flatten(),
                     track,
                     enabled,
                     active: enabled,

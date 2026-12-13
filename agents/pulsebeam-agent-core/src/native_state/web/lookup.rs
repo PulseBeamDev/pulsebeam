@@ -101,7 +101,6 @@ impl NativeState {
                         spec: Some(owned.sent.clone()),
                         source_revision,
                         source,
-                        ..Default::default()
                     },
                 ))),
                 rejection: None,

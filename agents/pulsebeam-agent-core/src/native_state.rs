@@ -603,9 +603,6 @@ impl NativeState {
                 .as_ref()
                 .and_then(|state| state.value.as_ref())
                 && (previous.participant != live.participant
-                    || previous
-                        .data_v1_source
-                        .is_some_and(|source| live.data_v1_source != Some(source))
                     || !matches!((&previous.track, &live.track), (Some(previous), Some(next)) if tracks_equal(previous, next)))
             {
                 return Err(SignalingError::Invalid("owned source identity"));

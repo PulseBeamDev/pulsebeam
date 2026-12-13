@@ -335,7 +335,6 @@ impl Connection {
                 return;
             }
             let execution = PublicationExecution {
-                data_v1_source: None,
                 track,
                 enabled,
                 active,
@@ -521,7 +520,6 @@ impl Connection {
         self.record_native_publication(
             work,
             PublicationExecution {
-                data_v1_source: None,
                 track,
                 enabled,
                 active: false,

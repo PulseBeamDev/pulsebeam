@@ -820,7 +820,6 @@ impl Connection {
             work,
             crate::participant::policy::PublicationExecution {
                 track,
-                data_v1_source,
                 enabled,
                 active: false,
             },

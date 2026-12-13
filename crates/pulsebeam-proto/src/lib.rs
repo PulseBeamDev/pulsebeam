@@ -87,16 +87,6 @@ pub mod state {
         Format::negotiate(packet_format, delivery)
     }
 
-    impl DataV1ReceiverOffer {
-        pub fn endpoint(&self) -> Option<crate::data_control::SubscriberBinding> {
-            use core::num::NonZeroU64;
-            Some(crate::data_control::SubscriberBinding {
-                source: NonZeroU64::new(self.source)?,
-                branch: NonZeroU64::new(self.branch)?,
-            })
-        }
-    }
-
     impl core::fmt::Debug for SuccessorReceipt {
         fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             formatter.write_str("SuccessorReceipt([redacted])")

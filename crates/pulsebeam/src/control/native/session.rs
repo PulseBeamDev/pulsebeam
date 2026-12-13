@@ -163,9 +163,14 @@ const SELECT_WORK: usize = 32;
 pub(crate) struct DataBranchIds(std::cell::Cell<u64>);
 
 impl DataBranchIds {
-    fn allocate(&self) -> Result<u64, OutputError> {
-        let next = self.0.get().checked_add(1).ok_or(OutputError::Capacity)?;
-        self.0.set(next);
+    pub(super) fn allocate(&self) -> Result<std::num::NonZeroU64, wire::FailureCode> {
+        let next = self
+            .0
+            .get()
+            .checked_add(1)
+            .and_then(std::num::NonZeroU64::new)
+            .ok_or(wire::FailureCode::CapacityExceeded)?;
+        self.0.set(next.get());
         Ok(next)
     }
 }
@@ -1076,30 +1081,17 @@ impl NativeSession {
         {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
-        let web_bytes = self.reserves_web_resource_keys
-            && matches!(
-                spec.declaration.as_ref(),
-                Some(wire::resource_spec::Declaration::Subscription(subscription))
-                    if matches!(subscription.binding.as_ref().and_then(|binding| binding.transport.as_ref()),
-                        Some(wire::track_binding::Transport::SctpDataV1(_)))
-            );
-        let web_offer = if web_bytes && let Some(incarnation) = source.fabric_data_source() {
-            Some(wire::DataV1ReceiverOffer {
-                source: incarnation.get(),
-                branch: branches
-                    .allocate()
-                    .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?,
-                capture_clock: None,
-            })
-        } else {
-            None
-        };
-        let (transport, policy) =
-            crate::control::native::receiver(spec, source, &track, rtp, web_offer.as_ref())
-                .map_err(|code| wire::Failure {
-                    diagnostic: "native receiver transport preparation failed".to_owned(),
-                    ..failure(code)
-                })?;
+        let (transport, policy) = super::receiver(
+            spec,
+            source,
+            &track,
+            rtp,
+            self.reserves_web_resource_keys.then_some(branches),
+        )
+        .map_err(|code| wire::Failure {
+            diagnostic: "native receiver transport preparation failed".to_owned(),
+            ..failure(code)
+        })?;
         let plan = Receiver {
             source_room: source.meta().room,
             source: source.clone(),
@@ -1442,7 +1434,6 @@ impl NativeSession {
             return Err(failure(wire::FailureCode::InvalidConfiguration));
         }
         let live = wire::LiveResource {
-            data_v1_source: execution.data_v1_source.map(std::num::NonZeroU64::get),
             spec: Some(spec.clone()),
             participant: Some(wire::Participant {
                 participant_id: execution.track.meta().origin.as_str().to_owned(),
@@ -1491,7 +1482,6 @@ impl NativeSession {
             .filter(|(_, track)| track.publication_id == execution.source.as_str())
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let live = wire::LiveResource {
-            data_v1_source: None,
             spec: Some(
                 self.preparation_spec(work)
                     .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?
