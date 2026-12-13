@@ -1021,28 +1021,6 @@ pub(super) mod ffi {
             high_precision: bool,
         );
         fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustVideoBitrateAllocatorFactory;
-        type RustVideoBitrateAllocator;
-        fn video_bitrate_factory_present(source: &RustVideoBitrateAllocatorFactory) -> bool;
-        fn video_bitrate_factory_builtin(source: &RustVideoBitrateAllocatorFactory) -> bool;
-        fn video_bitrate_factory_create(
-            source: &RustVideoBitrateAllocatorFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            codec: FfiVideoBitrateCodec,
-        ) -> Box<RustVideoBitrateAllocator>;
-        fn video_bitrate_allocator_builtin(source: &RustVideoBitrateAllocator) -> bool;
-        fn video_bitrate_allocator_allocate(
-            source: &RustVideoBitrateAllocator,
-            bps: i64,
-            rate_kind: i8,
-            framerate: f64,
-        ) -> FfiVideoBitrateAllocation;
-        fn video_bitrate_allocator_get_allocation(
-            source: &RustVideoBitrateAllocator,
-            bps: u32,
-            framerate: u32,
-        ) -> FfiVideoBitrateAllocation;
-        fn video_bitrate_allocator_set_legacy(source: &RustVideoBitrateAllocator, enabled: bool);
         type RustMetronome;
         fn metronome_present(source: &RustMetronome) -> bool;
         fn metronome_tick_period(source: &RustMetronome) -> i64;
@@ -1651,7 +1629,6 @@ pub(super) mod ffi {
         fn media_color_space_string(value: &FfiMediaColorSpace) -> String;
         fn media_color_space_set(value: &mut FfiMediaColorSpace, field: u8, candidate: u8) -> bool;
         include!("pulsebeam-webrtc-sys/native/peer.h");
-        include!("pulsebeam-webrtc-sys/native/video_bitrate.h");
         include!("pulsebeam-webrtc-sys/native/scream_replay.h");
         fn replay_bwe(
             environment: &NativeEnvironment,
@@ -2894,7 +2871,6 @@ pub(super) mod ffi {
             factory: &NativePeerConnectionFactory,
             config: &FfiPeerConfiguration,
             field_trials: Box<RustFieldTrials>,
-            video_bitrate_factory: Box<RustVideoBitrateAllocatorFactory>,
             error_kind: &mut u8,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnection>;

@@ -8,6 +8,9 @@
 #include <limits>
 #include <algorithm>
 
+#include "api/video/video_codec_constants.h"
+#include "api/video_codecs/scalability_mode.h"
+
 namespace pulsebeam::webrtc_sys {
 namespace {
 template <typename Bytes> std::string Text(const Bytes &bytes) {
@@ -184,7 +187,91 @@ bool codec_specific_set_fields(NativeCodecSpecificInfo& target, FfiCodecSpecific
 }
 std::unique_ptr<NativeVideoCodec> video_codec_new() noexcept { return std::make_unique<NativeVideoCodec>(); }
 std::unique_ptr<NativeVideoCodec> video_codec_clone(const NativeVideoCodec& source) noexcept { return std::make_unique<NativeVideoCodec>(source.value()); }
-FfiVideoBitrateCodec video_codec_fields(const NativeVideoCodec& source) noexcept { return VideoCodecConfigurationFields(source.value()); }
+namespace {
+static_assert(webrtc::kMaxSpatialLayers == 5);
+static_assert(webrtc::kMaxTemporalStreams == 4);
+
+FfiVideoBitrateCodecLayer CodecLayer(const webrtc::SimulcastStream& source) {
+  FfiVideoBitrateCodecLayer value{};
+  value.width = source.width;
+  value.height = source.height;
+  value.max_framerate = source.maxFramerate;
+  value.temporal_layers = source.numberOfTemporalLayers;
+  value.max_bitrate_kbps = source.maxBitrate;
+  value.target_bitrate_kbps = source.targetBitrate;
+  value.min_bitrate_kbps = source.minBitrate;
+  value.qp_max = source.qpMax;
+  value.active = source.active;
+  if (source.format) value.format = std::make_unique<NativeSdpVideoFormat>(*source.format);
+  return value;
+}
+
+}  // namespace
+FfiVideoBitrateCodec video_codec_fields(const NativeVideoCodec& codec) noexcept {
+  const auto& source = codec.value();
+  FfiVideoBitrateCodec value{};
+  value.codec_type = static_cast<std::int32_t>(source.codecType);
+  value.width = source.width;
+  value.height = source.height;
+  value.start_bitrate_kbps = source.startBitrate;
+  value.max_bitrate_kbps = source.maxBitrate;
+  value.min_bitrate_kbps = source.minBitrate;
+  value.max_framerate = source.maxFramerate;
+  value.active = source.active;
+  value.qp_max = source.qpMax;
+  value.number_of_simulcast_streams = source.numberOfSimulcastStreams;
+  for (const auto& stream : source.simulcastStream)
+    value.simulcast_streams.push_back(CodecLayer(stream));
+  for (const auto& stream : source.spatialLayers)
+    value.spatial_layers.push_back(CodecLayer(stream));
+  value.mode = static_cast<std::int32_t>(source.mode);
+  value.expect_encode_from_texture = source.expect_encode_from_texture;
+  value.timing_delay_ms = source.timing_frame_thresholds.delay_ms;
+  value.timing_outlier_ratio_percent =
+      source.timing_frame_thresholds.outlier_ratio_percent;
+  value.legacy_conference_mode = source.legacy_conference_mode;
+  if (const auto mode = source.GetScalabilityMode())
+    value.scalability_mode =
+        std::string(webrtc::ScalabilityModeToString(*mode));
+  value.complexity =
+      static_cast<std::int32_t>(source.GetVideoEncoderComplexity());
+  value.frame_drop_enabled = source.GetFrameDropEnabled();
+  switch (source.codecType) {
+    case webrtc::kVideoCodecVP8: {
+      const auto& codec = source.VP8();
+      value.temporal_layers = codec.numberOfTemporalLayers;
+      value.denoising = codec.denoisingOn;
+      value.automatic_resize = codec.automaticResizeOn;
+      value.key_frame_interval = codec.keyFrameInterval;
+      break;
+    }
+    case webrtc::kVideoCodecVP9: {
+      const auto& codec = source.VP9();
+      value.temporal_layers = codec.numberOfTemporalLayers;
+      value.denoising = codec.denoisingOn;
+      value.key_frame_interval = codec.keyFrameInterval;
+      value.adaptive_qp = codec.adaptiveQpMode;
+      value.automatic_resize = codec.automaticResizeOn;
+      value.specific_spatial_layers = codec.numberOfSpatialLayers;
+      value.flexible_mode = codec.flexibleMode;
+      value.inter_layer_prediction =
+          static_cast<std::int32_t>(codec.interLayerPred);
+      break;
+    }
+    case webrtc::kVideoCodecH264: {
+      const auto& codec = source.H264();
+      value.key_frame_interval = codec.keyFrameInterval;
+      value.temporal_layers = codec.numberOfTemporalLayers;
+      break;
+    }
+    case webrtc::kVideoCodecAV1:
+      value.automatic_resize = source.AV1().automatic_resize_on;
+      break;
+    default:
+      break;
+  }
+  return value;
+}
 bool video_codec_set_fields(NativeVideoCodec& target, FfiVideoBitrateCodec fields) noexcept {
   // Validate storage discriminants before invoking union accessors. Inert array
   // entries and signed layer dimensions retain their complete native domain.

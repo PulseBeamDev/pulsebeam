@@ -385,8 +385,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     sources: HashMap<SessionSourceId, Source>,
     peers: HashMap<SessionPeerId, PeerConnection>,
     input: Option<EncodedVideoInput>,
-    // Release defaults after native peer dependents, before their role owners.
-    video_bitrate_allocator_factory: Option<crate::VideoBitrateAllocatorFactory>,
     factory: cleanup::CaptiveFactory,
     readiness: Arc<Readiness>,
     closed: bool,
@@ -431,7 +429,6 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
     field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
-    video_bitrate_allocator_factory: Option<crate::VideoBitrateAllocatorFactory>,
     clock: Option<crate::Clock>,
     task_queue_factory: Option<crate::TaskQueueFactory>,
     randomness: Option<crate::RandomnessLease>,
@@ -505,23 +502,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         provider: impl crate::VideoDecoderFactoryProvider,
     ) -> Result<Self, CodecError> {
         Ok(self.video_decoder_factory(&crate::VideoDecoderFactoryHandle::from_provider(provider)?))
-    }
-    /// Default for subsequently created peers. An explicit per-peer allocator
-    /// overrides it; omission of both preserves native stock selection.
-    pub fn video_bitrate_allocator_factory(
-        mut self,
-        factory: &crate::VideoBitrateAllocatorFactory,
-    ) -> Self {
-        self.video_bitrate_allocator_factory = Some(factory.clone());
-        self
-    }
-    pub fn video_bitrate_allocator_provider(
-        self,
-        provider: impl crate::VideoBitrateAllocatorFactoryProvider,
-    ) -> Self {
-        self.video_bitrate_allocator_factory(&crate::VideoBitrateAllocatorFactory::from_provider(
-            provider,
-        ))
     }
     /// Register a worker-sequence encode metronome without importing a local
     /// native handle into the actor's captive resource graph.
@@ -644,7 +624,6 @@ impl<R: SessionRuntime> Session<R> {
             temporal_fps: None,
             simulcast: false,
             field_trials: None,
-            video_bitrate_allocator_factory: None,
             clock: None,
             task_queue_factory: None,
         }
@@ -696,7 +675,6 @@ impl<R: SessionRuntime> Session<R> {
             temporal_fps,
             simulcast,
             field_trials,
-            video_bitrate_allocator_factory,
             clock,
             task_queue_factory,
         } = options;
@@ -772,7 +750,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             sources: HashMap::new(),
-            video_bitrate_allocator_factory,
             video_observers: HashMap::new(),
             video_source_views: HashMap::new(),
             video_buffer_preparations: HashMap::new(),
@@ -823,13 +800,9 @@ impl<R: SessionRuntime> Session<R> {
     pub fn create_peer_with_dependencies(
         &mut self,
         config: crate::PeerConfiguration,
-        mut dependencies: crate::PeerConnectionDependencies,
+        dependencies: crate::PeerConnectionDependencies,
     ) -> Result<SessionPeerId, PeerError> {
         self.check_open()?;
-        if dependencies.video_bitrate_allocator_factory.is_none() {
-            dependencies.video_bitrate_allocator_factory =
-                self.video_bitrate_allocator_factory.clone();
-        }
         let id = SessionPeerId(next_id()?);
         let value = self
             .factory

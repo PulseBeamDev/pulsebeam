@@ -7,7 +7,6 @@
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/metronome.h"
-#include "pulsebeam-webrtc-sys/native/video_bitrate.h"
 
 #include <array>
 #include <atomic>
@@ -1422,7 +1421,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory& factory,
     const FfiPeerConfiguration& config,
     rust::Box<RustFieldTrials> field_trials,
-    rust::Box<RustVideoBitrateAllocatorFactory> video_bitrate_factory,
     std::uint8_t& error_kind,
     rust::String& error) noexcept {
   webrtc::PeerConnectionInterface::RTCConfiguration configuration;
@@ -1442,7 +1440,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   auto observer = std::make_unique<PeerObserver>(events);
   webrtc::PeerConnectionDependencies dependencies(observer.get());
   dependencies.trials = field_trials_adapter(std::move(field_trials));
-  dependencies.video_bitrate_allocator_factory = video_bitrate_factory_adapter(std::move(video_bitrate_factory));
   if (!turn_tls_ca_pem.empty()) {
     if (turn_tls_ca_pem.size() > INT_MAX) {
       error = "invalid TURN TLS CA certificate";

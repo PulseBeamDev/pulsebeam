@@ -45,7 +45,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: std::mem::take(&mut self.senders),
             receivers: std::mem::take(&mut self.receivers),
             sources: std::mem::take(&mut self.sources),
-            video_bitrate_allocator_factory: self.video_bitrate_allocator_factory.take(),
             retirement: self.retirement.take(),
             runtime: self.runtime.take(),
             peers: std::mem::take(&mut self.peers),

@@ -28,7 +28,6 @@ FfiCodecSpecificFields codec_specific_fields(const NativeCodecSpecificInfo&) noe
 bool codec_specific_set_fields(NativeCodecSpecificInfo&, FfiCodecSpecificFields) noexcept;
 struct FfiVideoBitrateCodec;
 struct FfiOwnedEncoderSettings;
-FfiVideoBitrateCodec VideoCodecConfigurationFields(const webrtc::VideoCodec&);
 class NativeVideoCodec final {
  public:
   NativeVideoCodec() = default;

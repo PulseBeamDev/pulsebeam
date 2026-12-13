@@ -23,7 +23,6 @@ namespace pulsebeam::webrtc_sys {
 struct EncodedFrameSelection;
 struct RustMetronome;
 struct RustVideoFactoryEnvironment;
-struct RustVideoBitrateAllocatorFactory;
 struct RustFieldTrials;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
@@ -142,7 +141,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory &factory,
     const FfiPeerConfiguration &configuration,
     rust::Box<RustFieldTrials> field_trials,
-    rust::Box<RustVideoBitrateAllocatorFactory> video_bitrate_factory,
     std::uint8_t &error_kind, rust::String &error) noexcept;
 
 std::uint8_t peer_create_offer(const NativePeerConnection &peer,

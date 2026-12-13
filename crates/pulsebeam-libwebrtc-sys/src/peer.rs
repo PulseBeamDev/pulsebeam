@@ -1252,10 +1252,6 @@ impl PeerConnectionFactory {
             self.0.native.as_ref().expect("validated peer factory"),
             &config,
             Box::new(crate::RustFieldTrials(dependencies.field_trials)),
-            Box::new(crate::RustVideoBitrateAllocatorFactory(
-                dependencies.video_bitrate_allocator_factory,
-                Some(self.0._environment.clone()),
-            )),
             &mut native_error_kind,
             &mut message,
         );

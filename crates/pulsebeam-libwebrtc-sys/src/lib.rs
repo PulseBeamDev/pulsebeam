@@ -56,18 +56,10 @@ pub use video_frame_metadata::{
     VideoMetadataRotation,
 };
 mod video_bitrate;
-pub(crate) use video_bitrate::{
-    RustVideoBitrateAllocator, RustVideoBitrateAllocatorFactory, video_bitrate_allocator_allocate,
-    video_bitrate_allocator_builtin, video_bitrate_allocator_get_allocation,
-    video_bitrate_allocator_set_legacy, video_bitrate_factory_builtin,
-    video_bitrate_factory_create, video_bitrate_factory_present,
-};
 pub use video_bitrate::{
-    VideoAllocationDataRate, VideoBitrateAllocation, VideoBitrateAllocationParameters,
-    VideoBitrateAllocator, VideoBitrateAllocatorEnvironment, VideoBitrateAllocatorFactory,
-    VideoBitrateAllocatorFactoryProvider, VideoBitrateAllocatorProduct, VideoCodecConfiguration,
-    VideoCodecLayer, VideoCodecMode, VideoCodecSpecificConfiguration, VideoCodecType,
-    VideoEncoderComplexity, VideoInterLayerPrediction,
+    VideoBitrateAllocation, VideoCodecConfiguration, VideoCodecLayer, VideoCodecMode,
+    VideoCodecSpecificConfiguration, VideoCodecType, VideoEncoderComplexity,
+    VideoInterLayerPrediction,
 };
 mod rtp_header_values;
 pub use rtp_header_values::{
