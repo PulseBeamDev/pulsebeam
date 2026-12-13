@@ -24,8 +24,6 @@ pub struct Health {
     pub local_closed: u64,
     pub bytes_in_flight: u64,
     pub staging: pulsebeam_transport::Staging,
-    pub pending_udp_bytes: usize,
-    pub quic: Option<pulsebeam_transport::QuicStats>,
     pub closed: Option<Error>,
 }
 
@@ -159,8 +157,6 @@ impl<P: Clone + Send + 'static> NetworkDriver<P> {
             invalid: self.health.invalid.saturating_add(transport.invalid),
             bytes_in_flight: transport.bytes_in_flight,
             staging: transport.staging,
-            pending_udp_bytes: transport.pending_udp_bytes,
-            quic: transport.quic,
             closed: transport.closed,
             ..self.health
         }

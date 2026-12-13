@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 default = ["datagram"]
-datagram = ["dep:pulsebeam-core", "dep:pulsebeam-cc", "dep:pulsebeam-feedback", "dep:noq-proto", "dep:rustls", "dep:rcgen", "dep:sha2"]
+datagram = ["dep:pulsebeam-core", "dep:pulsebeam-cc", "dep:pulsebeam-feedback"]
 dtls-srtp = ["dep:pulsebeam-core", "dep:is", "dep:str0m", "dep:str0m-proto", "dep:getrandom", "dep:pulsebeam-cc", "dep:pulsebeam-feedback"]
 test-utils = ["pulsebeam-dtls/test-utils"]
 
@@ -23,17 +23,14 @@ pulsebeam-core = { path = "../pulsebeam-core", default-features = false, optiona
 pulsebeam-dtls = { path = "../pulsebeam-dtls" }
 pulsebeam-cc = { path = "../pulsebeam-cc", optional = true }
 pulsebeam-feedback = { path = "../pulsebeam-feedback", optional = true }
-noq-proto = { version = "=1.4.0", default-features = false, features = ["rustls", "aws-lc-rs"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"], optional = true }
 bytes.workspace = true
-sha2 = { workspace = true, optional = true }
 is = { workspace = true, optional = true }
 str0m = { workspace = true, optional = true }
 str0m-proto = { workspace = true, optional = true }
 getrandom = { version = "0.4.2", optional = true }
 
 [dev-dependencies]
+sha2.workspace = true
 bolero = "=0.13.7"
 bolero-libfuzzer = "=0.13.2"
 pulsebeam-rtc = { path = "../pulsebeam-rtc" }

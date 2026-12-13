@@ -1,4 +1,4 @@
-use crate::{Error, QuicPeer, wire};
+use crate::{Error, wire};
 use std::net::SocketAddr;
 use std::time::{Instant, SystemTime};
 
@@ -122,34 +122,6 @@ impl Peer {
             limits,
         }
     }
-
-    pub(crate) fn association(&self, now: Instant) -> Result<pulsebeam_dtls::Association, Error> {
-        pulsebeam_dtls::Association::new(
-            self.dtls_role(),
-            &self.credential.0,
-            pulsebeam_dtls::Fingerprint::from_bytes(self.expected_peer.0),
-            UDP_BUDGET,
-            now,
-        )
-        .map_err(|_| Error::Security)
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn association_with_test_key_limit(
-        &self,
-        now: Instant,
-        limit: u64,
-    ) -> Result<pulsebeam_dtls::Association, Error> {
-        pulsebeam_dtls::Association::with_test_key_limit(
-            self.dtls_role(),
-            &self.credential.0,
-            pulsebeam_dtls::Fingerprint::from_bytes(self.expected_peer.0),
-            UDP_BUDGET,
-            now,
-            limit,
-        )
-        .map_err(|_| Error::Security)
-    }
 }
 
 /// Effective protected UDP path and any additional framing outside this carrier.
@@ -176,52 +148,17 @@ impl FabricPath {
     }
 }
 
-/// Explicit candidate provisioning. The legacy and QUIC formats are not accepted.
+/// A provisioned path for the single-record Fabric profile.
 #[derive(Clone)]
 pub struct FabricPeer {
     pub dtls: Peer,
     pub path: FabricPath,
 }
 
-impl FabricPeer {
-    pub(crate) fn association(
-        &self,
-        now: Instant,
-        limit: Option<u64>,
-    ) -> Result<pulsebeam_dtls::Association, Error> {
-        if !self.path.qualifies() {
-            return Err(Error::PathIncapable);
-        }
-        let expected = pulsebeam_dtls::Fingerprint::from_bytes(self.dtls.expected_peer.0);
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(limit) = limit {
-            return pulsebeam_dtls::Association::single_record_with_test_key_limit(
-                self.dtls.dtls_role(),
-                &self.dtls.credential.0,
-                expected,
-                self.path.datagram_limit(),
-                now,
-                limit,
-            )
-            .map_err(|_| Error::Security);
-        }
-        let _ = limit;
-        pulsebeam_dtls::Association::single_record_datagrams(
-            self.dtls.dtls_role(),
-            &self.dtls.credential.0,
-            expected,
-            self.path.datagram_limit(),
-            now,
-        )
-        .map_err(|_| Error::Security)
-    }
-}
-
 #[derive(Clone)]
 pub enum PeerConfig {
     Dtls(Peer),
     Fabric(FabricPeer),
-    Quic(QuicPeer),
 }
 
 impl From<Peer> for PeerConfig {
@@ -236,39 +173,62 @@ impl From<FabricPeer> for PeerConfig {
     }
 }
 
-impl From<QuicPeer> for PeerConfig {
-    fn from(peer: QuicPeer) -> Self {
-        Self::Quic(peer)
-    }
-}
-
 impl PeerConfig {
+    fn peer(&self) -> &Peer {
+        match self {
+            Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer,
+        }
+    }
+
     pub fn expected_peer(&self) -> PeerFingerprint {
-        match self {
-            Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.expected_peer,
-            Self::Quic(peer) => peer.expected_peer,
-        }
+        self.peer().expected_peer
     }
+
     pub fn endpoint(&self) -> SocketAddr {
-        match self {
-            Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.endpoint,
-            Self::Quic(peer) => peer.endpoint,
-        }
+        self.peer().endpoint
     }
+
     pub(crate) fn class(&self) -> NetworkClass {
-        match self {
-            Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.class,
-            Self::Quic(peer) => peer.class,
-        }
+        self.peer().class
     }
+
     pub(crate) fn fabric_path(&self) -> Option<FabricPath> {
         match self {
             Self::Fabric(peer) => Some(peer.path),
-            _ => None,
+            Self::Dtls(_) => None,
         }
     }
 
-    pub(crate) fn is_quic(&self) -> bool {
-        matches!(self, Self::Quic(_))
+    pub(crate) fn association(
+        &self,
+        now: Instant,
+        limit: Option<u64>,
+    ) -> Result<pulsebeam_dtls::Association, Error> {
+        use pulsebeam_dtls::Association;
+        let peer = self.peer();
+        let role = peer.dtls_role();
+        let local = &peer.credential.0;
+        let remote = pulsebeam_dtls::Fingerprint::from_bytes(peer.expected_peer.0);
+        let path = self.fabric_path();
+        if path.is_some_and(|path| !path.qualifies()) {
+            return Err(Error::PathIncapable);
+        }
+        let mtu = path.map_or(UDP_BUDGET, FabricPath::datagram_limit);
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(limit) = limit {
+            let new = if path.is_some() {
+                Association::single_record_with_test_key_limit
+            } else {
+                Association::with_test_key_limit
+            };
+            return new(role, local, remote, mtu, now, limit).map_err(|_| Error::Security);
+        }
+        let _ = limit;
+        let new = if path.is_some() {
+            Association::single_record_datagrams
+        } else {
+            Association::new
+        };
+        new(role, local, remote, mtu, now).map_err(|_| Error::Security)
     }
 }

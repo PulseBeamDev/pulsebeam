@@ -4,21 +4,15 @@
 mod demux;
 pub use demux::{PacketKind, classify};
 #[cfg(feature = "datagram")]
-mod backend;
-#[cfg(feature = "datagram")]
 mod datagram;
 #[cfg(feature = "datagram")]
 mod fabric_negotiation;
-#[cfg(feature = "datagram")]
-mod quic;
 #[cfg(feature = "datagram")]
 mod service;
 #[cfg(feature = "datagram")]
 mod wire;
 #[cfg(feature = "datagram")]
 pub use datagram::*;
-#[cfg(feature = "datagram")]
-pub use quic::{QuicCredential, QuicPeer, QuicStats, QuicTuning};
 #[cfg(feature = "datagram")]
 pub use service::{Application, Datagram, Error, Health, SendOutcome, Staging, Transport};
 #[cfg(feature = "datagram")]

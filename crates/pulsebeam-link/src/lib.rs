@@ -16,9 +16,7 @@ pub use network::{
     CodecError, FabricCodec, FabricPath, FabricPeer, LinkError, NetworkClass, NetworkId,
     NetworkPeer, NodeRouteKey, PeerFingerprint, PeerRole, SecretCredential, WireCodec,
 };
-pub use pulsebeam_transport::{
-    PeerConfig, QuicCredential, QuicPeer, QuicTuning, ReceiveTime, Time as LinkTime,
-};
+pub use pulsebeam_transport::{PeerConfig, ReceiveTime, Time as LinkTime};
 
 // Only provisioning writes these independent lifecycle words. Packet paths read
 // them without locks or RMWs; queued packets carry indices, not shared refcounts.
