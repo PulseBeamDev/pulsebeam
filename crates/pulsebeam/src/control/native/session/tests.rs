@@ -1,54 +1,111 @@
 use super::*;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 mod datagram;
 mod discovery;
 mod permissions;
 
-#[test]
-fn selector_declarations_are_bounded_and_retire_without_media_work() {
+fn selector_session(project: ProjectId) -> NativeSession {
     let mut session = NativeSession::default();
-    session.identify(ProjectId::new(), ConnectionId::new());
+    session.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(16).unwrap());
+    session.identify(project, ConnectionId::new());
     session
         .authorization(900, 1, ResourcePermissions::RoomBound)
         .unwrap();
-    let spec = wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(
-            wire::SubscriptionSelectorSpec::default(),
-        )),
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(false),
-            receive: None,
+    session
+}
+
+fn declare_selector(
+    session: &mut NativeSession,
+    resource: u64,
+    spec: wire::SubscriptionSelectorSpec,
+    enabled: bool,
+) -> wire::ControlResult {
+    let request = wire::ResourceRequest {
+        generation: 1,
+        intent: Some(wire::ControlIntent {
+            resource,
+            revision: 1,
+            action: Some(wire::control_intent::Action::Selector(
+                wire::ControlSelector {
+                    spec: Some(spec.clone()),
+                    enabled: Some(enabled),
+                },
+            )),
         }),
+        attachment: None,
     };
-    let records = (1..=9)
-        .map(|reference| present(reference, reference, spec.clone()))
-        .collect();
-    let effects = input(&mut session, records).unwrap();
-    assert!(effects.is_empty());
-    assert!(!session.preparation_pending(100));
+    let (command, result) = session
+        .apply_control_intent(request.clone(), 100, |_, binding| {
+            assert!(binding.is_none());
+            Ok(wire::ResourceSpec {
+                declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(spec)),
+                settings: Some(wire::ResourceSettings {
+                    enabled: Some(enabled),
+                    receive: None,
+                }),
+            })
+        })
+        .unwrap();
+    assert!(command.is_none());
     assert_eq!(
-        session.rows[&Key::Owned(9)]
-            .value
-            .rejection
-            .as_ref()
+        session
+            .apply_control_intent(request, 100, |_, _| panic!("selector reapplied"))
             .unwrap()
-            .code,
-        wire::FailureCode::CapacityExceeded as i32
+            .1,
+        result
     );
+    result.unwrap()
+}
+
+#[test]
+fn selector_declarations_are_bounded_and_retire_without_media_work() {
+    use wire::control_result::Outcome;
+    let mut session = selector_session(ProjectId::new());
+    let first = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
+    let limit = u64::try_from(validation::MAX_SELECTOR_DECLARATIONS).unwrap();
+    for resource in first..first + limit {
+        assert!(matches!(
+            declare_selector(&mut session, resource, Default::default(), false).outcome,
+            Some(Outcome::Selector(_))
+        ));
+    }
+    assert_eq!(
+        declare_selector(&mut session, first + limit, Default::default(), false).outcome,
+        Some(Outcome::Failure(failure(
+            wire::FailureCode::CapacityExceeded
+        )))
+    );
+    assert!(!session.preparation_pending(100));
     assert!(!session.selector_scan_pending(100));
-    let remove = wire::ClientStateRecord {
-        owned: 1,
-        desired: Some(wire::DesiredState {
-            revision: 10,
-            value: Some(wire::desired_state::Value::Absent(true)),
-        }),
-        execution: None,
+    let (command, result) = datagram::reoffer(&mut session, datagram::retire(first, 2));
+    assert!(command.is_none());
+    assert!(matches!(result.unwrap().outcome, Some(Outcome::Retired(_))));
+    let page = |resource| {
+        session
+            .selector_page(
+                wire::ControlSelectorPageRequest {
+                    request: 1,
+                    grant_revision: 1,
+                    resource,
+                    revision: 1,
+                    ..Default::default()
+                },
+                100,
+                wire::datagram::MAX_CONTROL_BYTES,
+            )
+            .unwrap()
+            .outcome
     };
-    assert!(input(&mut session, vec![remove]).unwrap().is_empty());
-    input(&mut session, vec![present(11, 11, spec)]).unwrap();
+    use wire::control_selector_page_result::Outcome as Page;
+    assert_eq!(
+        page(first),
+        Some(Page::Refused(wire::FailureCode::ResourceGone.into()))
+    );
+    assert_eq!(page(first + limit + 1), Some(Page::Pending(true)));
     assert!(matches!(
-        session.rows[&Key::Owned(11)].value.value,
-        Some(wire::confirmed_state::Value::SubscriptionSelector(_))
+        declare_selector(&mut session, first + limit + 1, Default::default(), false).outcome,
+        Some(Outcome::Selector(_))
     ));
 }
 
@@ -62,56 +119,11 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
 
     const BUDGET: usize = wire::datagram::MAX_CONTROL_BYTES;
     let resource = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
-    let mut session = NativeSession::default();
-    session.use_web_resource_wire(1.try_into().unwrap(), 2.try_into().unwrap());
-    session.identify(ProjectId::new(), ConnectionId::new());
-    session
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    let spec = wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(
-            wire::SubscriptionSelectorSpec::default(),
-        )),
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-    };
-    let desired = wire::ResourceRequest {
-        generation: 1,
-        intent: Some(wire::ControlIntent {
-            resource,
-            revision: 1,
-            action: Some(wire::control_intent::Action::Selector(
-                wire::ControlSelector {
-                    spec: Some(wire::SubscriptionSelectorSpec::default()),
-                    enabled: Some(true),
-                },
-            )),
-        }),
-        attachment: None,
-    };
-    let (command, result) = session
-        .apply_control_intent(desired.clone(), 100, |_, binding| {
-            assert!(binding.is_none());
-            Ok(spec)
-        })
-        .unwrap();
-    assert!(command.is_none());
+    let mut session = selector_session(ProjectId::new());
     assert!(matches!(
-        result.as_ref().and_then(|result| result.outcome.as_ref()),
+        declare_selector(&mut session, resource, Default::default(), true).outcome,
         Some(wire::control_result::Outcome::Selector(_))
     ));
-    assert_eq!(
-        session
-            .apply_control_intent(desired, 100, |_, _| panic!(
-                "replayed selector was reapplied"
-            ))
-            .unwrap()
-            .1,
-        result
-    );
-    assert!(!session.rows[&Key::Owned(resource)].dirty);
     let first = wire::ControlSelectorPageRequest {
         request: 1,
         grant_revision: 1,
@@ -256,34 +268,25 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
     );
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_overflow() {
+#[test]
+fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_overflow() {
     use crate::{
         control::{lifecycle::SelectorPage, topology::NamedTrack},
         entity::{ParticipantId, RoomId, TrackId, TrackKind},
     };
-    use pulsebeam_runtime::time::{Instant, advance};
-    use std::time::Duration;
     use wire::SelectorMatchStatus::{Complete, Overflow, Pending};
     let project = ProjectId::new();
-    let mut session = NativeSession::default();
-    session.identify(project, ConnectionId::new());
-    session
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    let spec = wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(
-            wire::SubscriptionSelectorSpec {
-                project_id: Some(project.to_string()),
-                ..Default::default()
-            },
-        )),
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: None,
-        }),
-    };
-    input(&mut session, vec![present(1, 1, spec)]).unwrap();
+    let resource = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
+    let mut session = selector_session(project);
+    declare_selector(
+        &mut session,
+        resource,
+        wire::SubscriptionSelectorSpec {
+            project_id: Some(project.to_string()),
+            ..Default::default()
+        },
+        true,
+    );
     let claimant = ConnectionId::new();
     let source = |index| {
         let label = format!("camera-{index:03}");
@@ -297,7 +300,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
     };
     let observed = |session: &NativeSession| {
         let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) =
-            &session.rows[&Key::Owned(1)].value.value
+            &session.rows[&Key::Owned(resource)].value.value
         else {
             panic!("selector confirmation")
         };
@@ -328,10 +331,10 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
     assert!(!session.selector_scan_pending(100));
     assert_eq!(session.selector_interests().count(), 1);
     for (empty_confirmed, expected) in [(false, Pending), (true, Complete)] {
-        session.selector_source_changed(1);
+        session.selector_source_changed(resource);
         session
             .refresh_selector(100, |reference, _, _, _| {
-                assert_eq!(reference, 1);
+                assert_eq!(reference, resource);
                 Some(SelectorPage {
                     sources: Vec::new(),
                     next: None,
@@ -342,7 +345,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
         assert_eq!(observed(&session), (expected, 0));
         assert!(!session.selector_scan_pending(100));
     }
-    session.selector_source_changed(1);
+    session.selector_source_changed(resource);
     session
         .refresh_selector(100, |_, _, _, _| {
             Some(SelectorPage {
@@ -353,7 +356,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
         })
         .unwrap();
     assert_eq!(observed(&session), (Complete, 2));
-    session.selector_source_changed(1);
+    session.selector_source_changed(resource);
     session
         .refresh_selector(100, |_, _, _, cursor| {
             assert!(cursor.is_none());
@@ -364,7 +367,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
             })
         })
         .unwrap();
-    session.selector_source_changed(1);
+    session.selector_source_changed(resource);
     session
         .refresh_selector(100, |_, _, _, cursor| {
             assert_eq!(cursor, Some(source(0).0));
@@ -391,7 +394,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
         })
         .unwrap();
     assert_eq!(observed(&session), (Complete, 1));
-    session.selector_source_changed(1);
+    session.selector_source_changed(resource);
     session
         .refresh_selector(100, |_, _, _, _| {
             Some(SelectorPage {
@@ -404,76 +407,38 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
     let limit = validation::MAX_SELECTOR_MATCHES;
     assert_eq!(observed(&session), (Overflow, limit));
     assert_eq!(session.selector_interests().count(), 1);
-    let opened = Instant::now();
-    session.set_cid(ChannelId::from_value(0), opened);
+    let mut request = wire::ControlSelectorPageRequest {
+        request: 1,
+        resource,
+        revision: 1,
+        grant_revision: 1,
+        cut: 0,
+        offset: 0,
+    };
     let mut received = Vec::new();
-    let mut version = None;
-    for _ in 0..=limit {
-        if !session.needs_poll() {
-            break;
+    while received.len() < limit {
+        let result = session
+            .selector_page(request, 100, wire::datagram::MAX_CONTROL_BYTES)
+            .unwrap();
+        let Some(wire::control_selector_page_result::Outcome::Page(page)) = result.outcome else {
+            panic!("overflow page")
+        };
+        assert_eq!((page.status(), page.total as usize), (Overflow, limit));
+        assert!(!page.matches.is_empty());
+        if request.cut != 0 {
+            assert_eq!(page.cut, request.cut);
         }
-        let batch = output(&mut session).expect("initial snapshot must make progress");
-        for record in batch.records {
-            let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) =
-                record.confirmed.unwrap().value
-            else {
-                continue;
-            };
-            assert_eq!(state.status(), Overflow);
-            let span = state.membership.unwrap();
-            assert_eq!(*version.get_or_insert(span.revision), span.revision);
-            assert_eq!(span.offset as usize, received.len());
-            assert_eq!(span.total as usize, limit);
-            received.extend(state.matches.into_iter().map(|source| source.track_id));
-        }
-        assert!(!batch.initial_complete || received.len() == limit);
-        advance(Duration::from_secs(10)).await;
-        commit_sent(&mut session);
+        received.extend(page.matches.into_iter().map(|address| address.track_id));
+        request.request += 1;
+        request.offset = u32::try_from(received.len()).unwrap();
+        request.cut = page.cut;
     }
-    assert!(session.initial_complete);
-    assert!(Instant::now() - opened > Duration::from_secs(30));
     assert_eq!(
         received,
         (0..limit)
             .map(|index| format!("camera-{index:03}"))
             .collect::<Vec<_>>()
     );
-    session.selector_source_changed(1);
-    session
-        .refresh_selector(100, |_, _, _, _| {
-            Some(SelectorPage {
-                sources: (1..=limit).map(source).collect(),
-                empty_confirmed: true,
-                next: None,
-            })
-        })
-        .unwrap();
-    let selector_span = |batch: &wire::ServerStateBatch| {
-        batch
-            .records
-            .iter()
-            .find_map(|record| {
-                let wire::confirmed_state::Value::SubscriptionSelector(state) =
-                    record.confirmed.as_ref()?.value.as_ref()?
-                else {
-                    return None;
-                };
-                state.membership
-            })
-            .expect("membership slice")
-    };
-    let first = selector_span(&output(&mut session).unwrap());
-    assert_eq!(first.offset, 0);
-    assert!(first.revision > version.unwrap());
-    commit_sent(&mut session);
-    let continuation = selector_span(&output(&mut session).unwrap());
-    assert!(continuation.offset > 0);
-    commit_sent(&mut session);
-    let selector_only = output(&mut session).unwrap();
-    assert!(selector_span(&selector_only).offset > continuation.offset);
-    let retained = session.take_output().expect("offered continuation");
-    session.restore_output(retained).unwrap();
-
     use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
     let grant = Grant::new(
         vec!["room".into()],
@@ -493,25 +458,12 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
             },
         )
         .unwrap();
-    assert!(!session.selector_scan_pending(100));
-    session
-        .refresh_selector(100, |_, _, _, _| panic!("scan raced the permission reset"))
-        .unwrap();
     assert!(
-        session.pending.is_none(),
-        "withdraw stale locally retained output"
+        session
+            .selector_page(request, 100, wire::datagram::MAX_CONTROL_BYTES)
+            .is_none()
     );
-    assert_eq!(session.rows[&Key::Owned(1)].selector_offset, 0);
-    let sent = drain(&mut session);
-    assert!(sent.iter().flat_map(|batch| &batch.records).all(|record| !matches!(
-        record.confirmed.as_ref().and_then(|value| value.value.as_ref()),
-        Some(wire::confirmed_state::Value::SubscriptionSelector(state)) if !state.matches.is_empty()
-    )));
-    assert!(sent.iter().flat_map(|batch| &batch.records).any(|record| matches!(
-        record.confirmed.as_ref().and_then(|value| value.value.as_ref()),
-        Some(wire::confirmed_state::Value::SubscriptionSelector(state))
-            if state.status() == Pending && state.matches.is_empty() && state.membership.is_none()
-    )));
+    assert_eq!(observed(&session), (Pending, 0));
     assert!(session.selector_scan_pending(100));
     session
         .refresh_selector(100, |_, _, _, _| {
@@ -531,8 +483,16 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
         assert!(session.service_revocations(1, |_| None).unwrap().is_empty());
     }
     assert!(!session.revocation_pending());
-    assert!(
-        matches!(session.rows[&Key::Owned(1)].value.value.as_ref(), Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::PermissionRevoked as i32)
+    assert!(!session.rows.contains_key(&Key::Owned(resource)));
+    assert_eq!(
+        session
+            .control_result(resource, 100)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(wire::control_result::Outcome::Gone(failure(
+            wire::FailureCode::PermissionDenied
+        )))
     );
     assert!(!session.selector_scan_pending(100));
 }
@@ -540,6 +500,7 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
 #[test]
 fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
     let mut session = NativeSession::default();
+    session.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::MIN);
     let receipt = |value, expires| wire::SuccessorReceipt {
         proof: vec![value],
         expires_at_unix_seconds: expires,
@@ -551,7 +512,7 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
     session.successor_receipt(receipt(2, 460)).unwrap();
     let state = session.session_state().unwrap();
     assert_eq!(state.authorization.as_ref().unwrap().revision, 1);
-    assert_eq!(state.successor_receipt, Some(receipt(2, 460)));
+    assert!(state.successor_receipt.is_none());
     assert_eq!(
         session.current_successor_receipt(459),
         Some(&receipt(2, 460))
@@ -561,8 +522,8 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
         .authorization(1200, 2, ResourcePermissions::RoomBound)
         .unwrap();
     assert_eq!(
-        session.session_state().unwrap().successor_receipt,
-        Some(receipt(2, 460))
+        session.current_successor_receipt(459),
+        Some(&receipt(2, 460))
     );
     session
         .close(wire::CloseReason::ParticipantReplaced)
@@ -573,33 +534,6 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
         session.successor_receipt(receipt(3, 520)),
         Err(OutputError::InvalidObservation)
     ));
-}
-
-#[test]
-fn resource_wire_keeps_successor_proofs_off_ordered_state() {
-    let mut session = NativeSession::default();
-    session.use_web_resource_wire(1.try_into().unwrap(), 1.try_into().unwrap());
-    session
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    let receipt = wire::SuccessorReceipt {
-        proof: vec![1],
-        expires_at_unix_seconds: 400,
-    };
-    session.successor_receipt(receipt.clone()).unwrap();
-    assert_eq!(session.current_successor_receipt(399), Some(&receipt));
-    assert!(session.current_successor_receipt(400).is_none());
-    session
-        .authorization(1200, 2, ResourcePermissions::RoomBound)
-        .unwrap();
-    assert!(session.session_state().unwrap().successor_receipt.is_none());
-    let row = &session.rows[&Key::Session];
-    assert!(row.represented && !row.dirty && row.ticket.is_none());
-    session
-        .close(wire::CloseReason::ParticipantReplaced)
-        .unwrap();
-    assert!(!session.rows[&Key::Session].dirty);
-    assert!(session.current_successor_receipt(399).is_none());
 }
 
 #[test]

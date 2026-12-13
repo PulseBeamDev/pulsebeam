@@ -15,48 +15,6 @@ struct Build {
     after: Option<NamedTrack>,
     matches: Vec<wire::LogicalSourceAddress>,
     dirty: bool,
-    await_reset: bool,
-}
-
-pub(super) fn slice(
-    value: &wire::ConfirmedState,
-    version: u64,
-    offset: usize,
-) -> Result<(wire::ConfirmedState, Option<usize>), OutputError> {
-    let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &value.value else {
-        return Ok((value.clone(), None));
-    };
-    if state.status() == wire::SelectorMatchStatus::Pending {
-        return Ok((value.clone(), None));
-    }
-    let total = state.matches.len();
-    let end = offset
-        .saturating_add(validation::MAX_SELECTOR_SLICE_MATCHES)
-        .min(total);
-    let matches = state
-        .matches
-        .get(offset..end)
-        .ok_or(OutputError::InvalidObservation)?;
-    Ok((
-        wire::ConfirmedState {
-            evaluated_revision: value.evaluated_revision,
-            rejection: value.rejection.clone(),
-            value: Some(wire::confirmed_state::Value::SubscriptionSelector(
-                Box::new(wire::SubscriptionSelectorState {
-                    spec: state.spec.clone(),
-                    status: state.status,
-                    matches: matches.to_vec(),
-                    membership: Some(wire::SelectorMembershipSpan {
-                        revision: version,
-                        offset: u32::try_from(offset)
-                            .map_err(|_| OutputError::InvalidObservation)?,
-                        total: u32::try_from(total).map_err(|_| OutputError::InvalidObservation)?,
-                    }),
-                }),
-            )),
-        },
-        (end < total).then_some(end),
-    ))
 }
 
 impl Selectors {
@@ -129,13 +87,9 @@ impl NativeSession {
             if state.spec.as_ref().is_some_and(enabled) {
                 state.status = wire::SelectorMatchStatus::Pending as i32;
                 state.matches.clear();
-                self.selectors.by_reference.insert(
-                    reference,
-                    Some(Build {
-                        await_reset: self.cid.is_some(),
-                        ..Default::default()
-                    }),
-                );
+                self.selectors
+                    .by_reference
+                    .insert(reference, Some(Build::default()));
                 self.put(key, value)?;
             }
         }
@@ -186,16 +140,6 @@ impl NativeSession {
             .chain(self.selectors.by_reference.range(..=self.selectors.cursor))
             .find_map(|(&reference, work)| {
                 let build = work.as_ref()?;
-                // An authority change must withdraw the old cut even when the
-                // new scan could finish before the outbox sends another row.
-                if build.await_reset
-                    && self
-                        .rows
-                        .get(&Key::Owned(reference))
-                        .is_some_and(|row| row.dirty)
-                {
-                    return None;
-                }
                 Some((reference, build.after))
             })
     }

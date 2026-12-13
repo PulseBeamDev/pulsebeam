@@ -100,6 +100,9 @@ impl NativeSession {
             return denied();
         }
         let Some(row) = self.rows.get(&Key::Owned(request.resource)) else {
+            if self.control_revision(request.resource).is_some() {
+                return gone();
+            }
             return Some(reply(Outcome::Pending(true)));
         };
         let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired) else {

@@ -136,7 +136,6 @@ impl NativeSession {
                 && !self.owned_may_continue(reference)
             {
                 if commands.len() < capacity {
-                    self.revoke(reference, wire::AbsenceReason::PermissionRevoked)?;
                     if self
                         .rows
                         .get(&Key::Owned(reference))
@@ -148,6 +147,7 @@ impl NativeSession {
                             wire::AbsenceReason::PermissionRevoked,
                         )?;
                     } else {
+                        self.revoke(reference, wire::AbsenceReason::PermissionRevoked)?;
                         commands.push(self.retirement_command(reference)?);
                     }
                 } else {

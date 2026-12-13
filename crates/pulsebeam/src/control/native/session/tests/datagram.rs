@@ -68,7 +68,7 @@ fn present(resource: u64, revision: u64, name: &str, enabled: bool) -> wire::Con
     }
 }
 
-fn retire(resource: u64, revision: u64) -> wire::ControlIntent {
+pub(super) fn retire(resource: u64, revision: u64) -> wire::ControlIntent {
     wire::ControlIntent {
         resource,
         revision,
@@ -94,7 +94,7 @@ fn apply(model: &mut NativeSession, intent: wire::ControlIntent) -> Option<wire:
     result
 }
 
-fn reoffer(
+pub(super) fn reoffer(
     model: &mut NativeSession,
     intent: wire::ControlIntent,
 ) -> (Option<ExecutionCommand>, Option<wire::ControlResult>) {

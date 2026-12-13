@@ -193,7 +193,6 @@ struct Row {
     ticket: Option<u64>,
     unavailable: bool,
     represented: bool,
-    selector_offset: usize,
     discovered_tracks: usize,
     self_context: bool,
 }
@@ -223,7 +222,6 @@ struct Pending {
 struct SelectedRow {
     key: Key,
     version: u64,
-    next_selector_offset: Option<usize>,
 }
 
 // Shared storage budget for retained control work and standalone lifetime history.
@@ -314,7 +312,7 @@ impl NativeSession {
         let standalone = matches!(key, Key::Owned(reference) if self.control_revision(reference).is_some())
             || matches!(key, Key::Session) && self.reserves_web_resource_keys;
         if !standalone {
-            let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
+            let record = Self::state_record(&key, &value);
             codec::encode_server(&wire::ServerStateBatch {
                 records: vec![record],
                 initial_complete: false,
@@ -347,7 +345,6 @@ impl NativeSession {
             }
             row.value = value;
             row.version = version;
-            row.selector_offset = 0;
             if row.unavailable {
                 row.unavailable = false;
                 self.unavailable = self.unavailable.saturating_sub(1);
@@ -372,7 +369,6 @@ impl NativeSession {
                 ticket: (!standalone).then_some(version),
                 unavailable: false,
                 represented: standalone,
-                selector_offset: 0,
                 discovered_tracks: 0,
                 self_context: false,
             },
@@ -383,20 +379,11 @@ impl NativeSession {
         Ok(())
     }
 
-    fn state_record(
-        key: &Key,
-        value: &wire::ConfirmedState,
-        version: u64,
-        offset: usize,
-    ) -> Result<(wire::ServerStateRecord, Option<usize>), OutputError> {
-        let (confirmed, next) = selectors::slice(value, version, offset)?;
-        Ok((
-            wire::ServerStateRecord {
-                key: Some(key.wire()),
-                confirmed: Some(confirmed),
-            },
-            next,
-        ))
+    fn state_record(key: &Key, value: &wire::ConfirmedState) -> wire::ServerStateRecord {
+        wire::ServerStateRecord {
+            key: Some(key.wire()),
+            confirmed: Some(value.clone()),
+        }
     }
 
     pub(crate) fn set_cid(&mut self, cid: ChannelId, at: pulsebeam_runtime::time::Instant) {
@@ -640,7 +627,6 @@ impl NativeSession {
         if changed {
             self.cancel_unsent();
         }
-        let successor_receipt = self.ordered_successor();
         self.put(
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(wire::SessionState {
@@ -650,7 +636,7 @@ impl NativeSession {
                 }),
                 closed: None,
                 diagnostic: String::new(),
-                successor_receipt,
+                successor_receipt: None,
             })),
         )?;
         Ok(changed)
@@ -675,29 +661,15 @@ impl NativeSession {
             .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
     }
 
-    fn ordered_successor(&self) -> Option<wire::SuccessorReceipt> {
-        self.resource_wire
-            .is_none()
-            .then(|| self.successor.clone())
-            .flatten()
-    }
-
     pub(crate) fn successor_receipt(
         &mut self,
         receipt: wire::SuccessorReceipt,
     ) -> Result<(), OutputError> {
-        let Some(mut session) = self.session_state().cloned().filter(|_| !self.closed) else {
+        if self.closed || self.session_state().is_none() {
             return Err(OutputError::InvalidObservation);
-        };
-        self.successor = Some(receipt);
-        if self.resource_wire.is_some() {
-            return Ok(());
         }
-        session.successor_receipt = self.ordered_successor();
-        self.put(
-            Key::Session,
-            confirmed(wire::confirmed_state::Value::Session(session)),
-        )
+        self.successor = Some(receipt);
+        Ok(())
     }
 
     pub(crate) fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
@@ -713,7 +685,6 @@ impl NativeSession {
             return Err(OutputError::InvalidObservation);
         };
         session.closed = Some(reason as i32);
-        session.successor_receipt = None;
         self.put(
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(session)),
@@ -911,18 +882,8 @@ impl NativeSession {
                 return Ok(false);
             }
         }
-        let ordered_web_resource = self.reserves_web_resource_keys
-            && matches!(change, ExecutionChange::Ordered { .. })
-            && matches!(
-                spec.declaration.as_ref(),
-                Some(
-                    wire::resource_spec::Declaration::Publication(_)
-                        | wire::resource_spec::Declaration::Subscription(_)
-                        | wire::resource_spec::Declaration::LogicalSubscription(_)
-                        | wire::resource_spec::Declaration::SubscriptionSelector(_)
-                )
-            );
-        let invalid = ordered_web_resource
+        let invalid = matches!(change, ExecutionChange::Ordered { .. })
+            && (self.reserves_web_resource_keys || selector_spec(&spec).is_some())
             || validation::validate_spec(&spec).is_err()
             || matches!(
                 spec.declaration.as_ref(),
@@ -1018,6 +979,7 @@ impl NativeSession {
     ) -> Result<(), OutputError> {
         let key = Key::Owned(reference);
         self.selectors.remove(reference);
+        let pending = !self.closed && self.request_logical_retirement(reference);
         let owned = self
             .rows
             .get_mut(&key)
@@ -1025,18 +987,13 @@ impl NativeSession {
             .ok_or(OutputError::InvalidObservation)?;
         let revision = owned.change.revision();
         owned.retired = true;
-        if !self.closed && self.request_logical_retirement(reference) {
-            self.revoke(reference, reason)?;
-        } else {
-            let owned = self
-                .rows
-                .get_mut(&key)
-                .and_then(|row| row.owned.as_mut())
-                .ok_or(OutputError::InvalidObservation)?;
-            owned.cutoff_pending = false;
-            self.put(key, absence(revision, reason, None))?;
+        owned.cutoff_pending = pending;
+        owned.cutoff_reason = reason;
+        if !pending {
+            self.put(key.clone(), absence(revision, reason, None))?;
         }
-        self.sync_lookup_interest(reference)
+        self.sync_lookup_interest(reference)?;
+        self.collect(&key)
     }
 
     fn lookup_interest_bytes(address: &wire::LogicalSourceAddress) -> usize {
@@ -2444,8 +2401,7 @@ impl NativeSession {
                 self.requeue(&key);
                 continue;
             }
-            let (record, next_offset) =
-                Self::state_record(&key, &row.value, row.version, row.selector_offset)?;
+            let record = Self::state_record(&key, &row.value);
             let candidate_len = batch
                 .encoded_len()
                 .saturating_add(record.encoded_len())
@@ -2460,7 +2416,6 @@ impl NativeSession {
             selected.push(SelectedRow {
                 key,
                 version: row.version,
-                next_selector_offset: next_offset,
             });
             batch.records.push(record);
         }
@@ -2474,9 +2429,7 @@ impl NativeSession {
             .take(SELECT_WORK)
             .find(|(_, key)| {
                 self.rows.get(*key).is_some_and(|row| !row.represented)
-                    && !selected.iter().any(|selected| {
-                        &selected.key == *key && selected.next_selector_offset.is_none()
-                    })
+                    && !selected.iter().any(|selected| &selected.key == *key)
             });
         if let Some((first, _)) = remaining {
             selected_cursor = selected_cursor.min(first.saturating_sub(1));
@@ -2593,23 +2546,7 @@ impl NativeSession {
             self.initial_deadline = None;
         }
         let mut initial_progress = false;
-        for SelectedRow {
-            key,
-            version,
-            next_selector_offset,
-        } in pending.selected
-        {
-            if let Some(next_offset) = next_selector_offset {
-                if let Some(row) = self.rows.get_mut(&key)
-                    && row.version == version
-                {
-                    initial_progress |=
-                        !row.represented && self.initial_end.is_some_and(|end| row.ordinal <= end);
-                    row.selector_offset = next_offset;
-                    self.requeue(&key);
-                }
-                continue;
-            }
+        for SelectedRow { key, version } in pending.selected {
             if let Some(row) = self.rows.get_mut(&key) {
                 initial_progress |=
                     !row.represented && self.initial_end.is_some_and(|end| row.ordinal <= end);
