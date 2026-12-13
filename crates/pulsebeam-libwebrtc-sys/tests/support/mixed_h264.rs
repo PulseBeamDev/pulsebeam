@@ -82,6 +82,7 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
         .iter()
         .map(|&p| input.create_source_with_profile(&factories[0], p).unwrap())
         .collect();
+    assert_ne!(sources[0].stream_id(), sources[1].stream_id());
     let senders: Vec<_> = sources
         .iter()
         .enumerate()
@@ -190,6 +191,8 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
                     .find(|(_, frame)| contains_tag(frame, 0x51 + i as u8))
                     .unwrap()
                     .1;
+                assert_eq!(frame.ssrc, senders[i].ssrc());
+                assert_eq!(frame.data, unit(&world, profiles[i], 0x51 + i as u8).data);
                 // Negotiated DD describes even L1T1's base temporal layer.
                 // Its native inference is not an input metadata echo.
                 assert_eq!(frame.temporal_index, Some(0));
@@ -223,6 +226,8 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     }
     sources[0].close().unwrap();
     world.advance(Duration::from_millis(40)).unwrap();
+    let sibling = profiles[1] != H264SourceProfile::SimulcastL1T1;
+    let before = observations.trace.encoded_video.len();
     let mut delivered = false;
     for step in 0..2000 {
         // Native source/mode reconfiguration may drop its first frame. Keep
@@ -231,14 +236,27 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
             replacement
                 .push_encoded(unit(&world, replacement_profile, 0x71))
                 .unwrap();
+            if sibling {
+                sources[1]
+                    .push_encoded(unit(&world, profiles[1], 0x72))
+                    .unwrap();
+            }
         }
         observations.step(&world, &network, &peers, true);
         assert!(replacement.take_encoder_error().is_none());
-        delivered = observations
-            .trace
-            .encoded_video
-            .iter()
-            .any(|(_, frame)| contains_tag(frame, 0x71));
+        let fresh = &observations.trace.encoded_video[before..];
+        delivered = [(0, replacement_profile, 0x71), (1, profiles[1], 0x72)]
+            .into_iter()
+            .take(if sibling { 2 } else { 1 })
+            .all(|(index, profile, tag)| {
+                let Some((_, frame)) = fresh.iter().find(|(_, frame)| contains_tag(frame, tag))
+                else {
+                    return false;
+                };
+                assert_eq!(frame.ssrc, senders[index].ssrc());
+                assert_eq!(frame.data, unit(&world, profile, tag).data);
+                true
+            });
         if delivered {
             break;
         }
