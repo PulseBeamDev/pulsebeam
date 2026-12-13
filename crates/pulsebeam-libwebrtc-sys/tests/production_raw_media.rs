@@ -94,20 +94,20 @@ impl Call {
             .unwrap()
     }
     fn negotiate(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
-        let _ = self.negotiate_answer_source(session, peers, None);
+        self.negotiate_answer_source(session, peers, None);
     }
     fn negotiate_answer_source(
         &mut self,
         session: &mut Session,
         peers: [SessionPeerId; 2],
         answer_source: Option<SessionSourceId>,
-    ) -> Option<SessionSenderId> {
+    ) {
         let operation = session.create_offer(peers[0]).unwrap();
         let offer = self.finish(session, peers, peers[0], operation).unwrap();
         let offer = self.gather(session, peers, 0, offer);
         let operation = session.set_remote_description(peers[1], offer).unwrap();
         self.finish(session, peers, peers[1], operation);
-        let answer_sender = answer_source.map(|source| {
+        if let Some(source) = answer_source {
             let transceiver = self
                 .all_audio
                 .iter()
@@ -121,8 +121,7 @@ impl Call {
             session
                 .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
                 .unwrap();
-            sender
-        });
+        }
         let operation = session.create_answer(peers[1]).unwrap();
         let answer = self.finish(session, peers, peers[1], operation).unwrap();
         let answer = self.gather(session, peers, 1, answer);
@@ -134,7 +133,6 @@ impl Call {
             assert!(Instant::now() < deadline, "native peers did not connect");
             thread::yield_now();
         }
-        answer_sender
     }
 }
 
@@ -215,7 +213,7 @@ fn drive_pcm_tones(
 }
 
 #[test]
-fn caller_fed_audio_survives_upstream_source_volume_calls() {
+fn two_way_pcm_survives_session_migration() {
     let mut session = Session::new(SessionConfig::default()).unwrap();
     let peers = [
         session.create_peer(PeerConfiguration::default()).unwrap(),
@@ -225,7 +223,7 @@ fn caller_fed_audio_survives_upstream_source_volume_calls() {
         session.create_pcm_source().unwrap(),
         session.create_pcm_source().unwrap(),
     ];
-    let transceiver = session
+    session
         .publish_pcm(
             peers[0],
             sources[0],
@@ -233,36 +231,22 @@ fn caller_fed_audio_survives_upstream_source_volume_calls() {
             RtpTransceiverDirection::SendReceive,
         )
         .unwrap();
-    let first_sender = session.sender(transceiver).unwrap();
-    let (session, call, warm, senders) = thread::spawn(move || {
+    let (session, call, warm) = thread::spawn(move || {
         let mut session = session;
         let mut call = Call::default();
-        let answer_sender = call
-            .negotiate_answer_source(&mut session, peers, Some(sources[1]))
-            .unwrap();
+        call.negotiate_answer_source(&mut session, peers, Some(sources[1]));
         assert_eq!(call.all_audio.len(), 2);
         for &(_, receiver, _) in &call.all_audio {
             session.attach_pcm(receiver).unwrap();
         }
         let warm = drive_pcm_tones(&mut session, &mut call, peers, sources);
-        (session, call, warm, [first_sender, answer_sender])
+        (session, call, warm)
     })
     .join()
     .unwrap();
     let (session, later) = thread::spawn(move || {
         let mut session = session;
         let mut call = call;
-        for index in 0..2 {
-            assert!(
-                session
-                    .set_audio_source_volume(sources[index], f64::NAN)
-                    .is_err()
-            );
-            session
-                .set_audio_source_volume(sources[index], 0.0)
-                .unwrap();
-            session.set_audio_track_volume(senders[index], 0.0).unwrap();
-        }
         let later = drive_pcm_tones(&mut session, &mut call, peers, sources);
         for source in sources {
             session
@@ -278,169 +262,6 @@ fn caller_fed_audio_survives_upstream_source_volume_calls() {
     .unwrap();
     thread::spawn(move || {
         let mut session = session;
-        session.shutdown().unwrap();
-        drop(session);
-        assert!(!warm.is_empty() && !later.is_empty());
-        assert!(
-            warm.iter()
-                .chain(&later)
-                .all(|frame| frame.samples.iter().any(|&sample| sample != 0))
-        );
-    })
-    .join()
-    .unwrap();
-}
-
-#[test]
-fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration() {
-    let mut session = Session::new(SessionConfig::default()).unwrap();
-    let peers = [
-        session.create_peer(PeerConfiguration::default()).unwrap(),
-        session.create_peer(PeerConfiguration::default()).unwrap(),
-    ];
-    let sources = [
-        session.create_pcm_source().unwrap(),
-        session.create_pcm_source().unwrap(),
-    ];
-    let transceiver = session
-        .publish_pcm(
-            peers[0],
-            sources[0],
-            "observed-0",
-            RtpTransceiverDirection::SendReceive,
-        )
-        .unwrap();
-    let sender = session.sender(transceiver).unwrap();
-    let (session, mut call, retained, warm) = thread::spawn(move || {
-        let mut session = session;
-        let mut call = Call::default();
-        call.negotiate_answer_source(&mut session, peers, Some(sources[1]))
-            .unwrap();
-        for &(_, receiver, _) in &call.all_audio {
-            session.attach_pcm(receiver).unwrap();
-        }
-        let warm = drive_pcm_tones(&mut session, &mut call, peers, sources);
-        let receiver = call.all_audio[0].1;
-        let remote = session
-            .receiver_audio_source_view(receiver)
-            .unwrap()
-            .unwrap();
-        let alias = session
-            .receiver_audio_source_view(receiver)
-            .unwrap()
-            .unwrap();
-        assert!(session.audio_source_views_same(remote, alias).unwrap());
-        assert!(session.audio_source_view_is_remote(remote).unwrap());
-        let local = session.audio_source_view(sources[0]).unwrap();
-        let installed = session.sender_audio_source_view(sender).unwrap().unwrap();
-        assert!(session.audio_source_views_same(local, installed).unwrap());
-        assert!(!session.audio_source_views_same(local, remote).unwrap());
-        let track_id = session.receiver_track_id(receiver).unwrap();
-        let cap = std::num::NonZeroUsize::new(2).unwrap();
-        let volume = session.observe_audio_source_volume(remote, cap).unwrap();
-        let state = session.observe_audio_source_changes(remote, cap).unwrap();
-        let track = session.observe_receiver_audio_track(receiver, cap).unwrap();
-        let producer = session.observe_audio_source_changes(local, cap).unwrap();
-        session.release_audio_source_view(local);
-        session.release_audio_source_view(remote);
-        (
-            session,
-            call,
-            (
-                alias, installed, volume, state, track, producer, receiver, track_id,
-            ),
-            warm,
-        )
-    })
-    .join()
-    .unwrap();
-    let (session, later, retained) = thread::spawn(move || {
-        let mut session = session;
-        let (alias, installed, volume, _, track, producer, receiver, ref track_id) = retained;
-        assert_eq!(&session.receiver_track_id(receiver).unwrap(), track_id);
-        for value in [0.0, 0.25, 0.5] {
-            session.set_audio_source_view_volume(alias, value).unwrap();
-        }
-        assert_eq!(session.take_audio_observer_dropped(volume).unwrap(), 1);
-        assert_eq!(session.take_audio_observer_dropped(volume).unwrap(), 0);
-        session.close_audio_observer(volume).unwrap();
-        session.close_audio_observer(volume).unwrap();
-        session.set_audio_source_view_volume(alias, 1.0).unwrap();
-        assert!(
-            session
-                .set_receiver_audio_track_enabled(receiver, false)
-                .unwrap()
-        );
-        assert!(
-            !session
-                .set_receiver_audio_track_enabled(receiver, false)
-                .unwrap()
-        );
-        assert!(
-            session
-                .set_receiver_audio_track_enabled(receiver, true)
-                .unwrap()
-        );
-        session.close_audio_observer(track).unwrap();
-        assert_eq!(
-            session.audio_source_options(sources[0]).unwrap(),
-            AudioSourceOptions::default()
-        );
-        let later = drive_pcm_tones(&mut session, &mut call, peers, sources);
-        session.close_source(sources[0]).unwrap();
-        assert_eq!(
-            session.audio_source_view_state(installed).unwrap(),
-            AudioSourceState::Ended
-        );
-        session.close_audio_observer(producer).unwrap();
-        session.release_audio_source_view(alias);
-        session.release_audio_source_view(installed);
-        (session, later, retained)
-    })
-    .join()
-    .unwrap();
-    thread::spawn(move || {
-        let mut session = session;
-        let (_, _, volume, state, track, producer, receiver, track_id) = retained;
-        assert_eq!(
-            session.receiver_media_type(receiver).unwrap(),
-            MediaType::Audio
-        );
-        assert_eq!(
-            session.try_audio_observer_event(volume).unwrap(),
-            Some(AudioObserverEvent::Volume(0.25))
-        );
-        assert_eq!(
-            session.try_audio_observer_event(volume).unwrap(),
-            Some(AudioObserverEvent::Volume(0.5))
-        );
-        assert_eq!(session.try_audio_observer_event(volume).unwrap(), None);
-        for _ in 0..2 {
-            assert_eq!(
-                session.try_audio_observer_event(track).unwrap(),
-                Some(AudioObserverEvent::Changed)
-            );
-        }
-        assert_eq!(session.try_audio_observer_event(track).unwrap(), None);
-        // The SDK source observer reports the producer's ended transition;
-        // this owned PushAudioSource has no mutable options callback.
-        assert_eq!(
-            session.try_audio_observer_event(producer).unwrap(),
-            Some(AudioObserverEvent::Changed)
-        );
-        assert_eq!(session.try_audio_observer_event(producer).unwrap(), None);
-        session.close_peer(peers[0]).unwrap();
-        session.close_peer(peers[1]).unwrap();
-        assert_eq!(session.receiver_track_id(receiver).unwrap(), track_id);
-        session.close_audio_observer(state).unwrap();
-        assert_eq!(
-            session.try_audio_observer_event(state).unwrap(),
-            Some(AudioObserverEvent::Changed)
-        );
-        assert_eq!(session.try_audio_observer_event(state).unwrap(), None);
-        for observer in [volume, state, track, producer] {
-            session.release_audio_observer(observer);
-        }
         session.shutdown().unwrap();
         drop(session);
         assert!(!warm.is_empty() && !later.is_empty());
@@ -518,22 +339,6 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
         for receiver in &call.audio_arrivals {
             session.attach_encoded_audio(*receiver).unwrap();
         }
-        for source in sources {
-            assert_eq!(
-                session.audio_source_state(source).unwrap(),
-                AudioSourceState::Live
-            );
-            assert!(!session.audio_source_is_remote(source).unwrap());
-            assert_eq!(
-                session.audio_source_options(source).unwrap(),
-                AudioSourceOptions::default()
-            );
-        }
-        for sender in senders {
-            let status = session.audio_track_status(sender).unwrap().unwrap();
-            assert_eq!(status.kind, "audio");
-            assert_eq!(status.state, AudioTrackState::Live);
-        }
         let ssrcs = senders.map(|sender| session.sender_ssrc(sender).unwrap());
         assert_ne!(ssrcs[0], ssrcs[1]);
         for ((source, data), level) in sources
@@ -602,10 +407,6 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
         session
             .replace_audio_source(senders[0], Some(new_source), "new-opus")
             .unwrap();
-        assert_eq!(
-            session.audio_track_status(senders[0]).unwrap().unwrap().id,
-            "new-opus"
-        );
         session.close_source(sources[0]).unwrap();
         assert!(
             session
@@ -680,7 +481,7 @@ fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
         session
             .replace_audio_source(senders[0], None, "unused")
             .unwrap();
-        assert_eq!(session.audio_track_status(senders[0]).unwrap(), None);
+        assert!(session.set_sender_enabled(senders[0], true).is_err());
         session
             .replace_audio_source(senders[0], Some(new_source), "reattached-opus")
             .unwrap();
@@ -834,14 +635,6 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         session
             .replace_audio_source(audio_sender, Some(replacement_pcm), "replacement-pcm")
             .unwrap();
-        assert_eq!(
-            session
-                .audio_track_status(audio_sender)
-                .unwrap()
-                .unwrap()
-                .id,
-            "replacement-pcm"
-        );
         let replacement_samples = (0..441)
             .map(|index| {
                 if index * 3000 / 44100 % 2 == 0 {

@@ -364,24 +364,6 @@ impl AudioSource {
         }
     }
 
-    /// Actual native source state, including after the producer is closed.
-    pub fn state(&self) -> crate::AudioSourceState {
-        crate::AudioSourceState::from_native(ffi::audio_source_state(self.native()))
-    }
-    pub fn is_remote(&self) -> bool {
-        ffi::audio_source_remote(self.native())
-    }
-    /// Current native source options, not the effective shared engine config.
-    pub fn options(&self) -> crate::AudioSourceOptions {
-        crate::AudioSourceOptions::from_native(ffi::audio_source_options(self.native()))
-    }
-    /// Invoke the native void volume setter. The caller-fed source's pinned
-    /// implementation is a no-op: it still reports volume 1.0 and delivers
-    /// unchanged PCM. This does not synthesize sample attenuation.
-    pub fn set_volume(&self, volume: f64) -> Result<(), crate::AudioSourceControlError> {
-        crate::AudioSourceControlError::result(ffi::audio_source_set_volume(self.native(), volume))
-    }
-
     /// Read the native capture timeline without advancing time or pumping work.
     /// Custom non-controlled clocks have no established TimeMillis mapping.
     pub fn capture_time_now(&self) -> Result<std::time::Duration, AudioFrameError> {
@@ -734,7 +716,6 @@ enum AudioInputKind {
 struct TrackInner {
     native: cxx::UniquePtr<ffi::NativeAudioTrack>,
     _source: Option<Rc<SourceInner>>,
-    _peer: Option<Rc<PeerInner>>,
     _factory: Rc<FactoryInner>,
     input_kind: AudioInputKind,
 }
@@ -749,23 +730,7 @@ impl AudioTrack {
             inner: Rc::new(TrackInner {
                 native,
                 _source: Some(source.inner.clone()),
-                _peer: None,
                 _factory: factory,
-                input_kind: AudioInputKind::Pcm,
-            }),
-        }
-    }
-
-    pub(crate) fn received(
-        native: cxx::UniquePtr<ffi::NativeAudioTrack>,
-        peer: Rc<PeerInner>,
-    ) -> Self {
-        Self {
-            inner: Rc::new(TrackInner {
-                native,
-                _source: None,
-                _factory: peer._factory.clone(),
-                _peer: Some(peer),
                 input_kind: AudioInputKind::Pcm,
             }),
         }
@@ -780,7 +745,6 @@ impl AudioTrack {
             inner: Rc::new(TrackInner {
                 native,
                 _source: None,
-                _peer: None,
                 _factory: factory,
                 input_kind: AudioInputKind::Pcm,
             }),
@@ -820,73 +784,6 @@ impl AudioTrack {
         })
     }
 
-    pub fn kind(&self) -> String {
-        ffi::audio_track_kind(self.native())
-    }
-    pub fn same_resource(&self, other: &Self) -> bool {
-        ffi::audio_tracks_same(self.native(), other.native())
-    }
-    pub fn state(&self) -> crate::AudioTrackState {
-        crate::AudioTrackState::from_native(ffi::audio_track_state(self.native()))
-    }
-    pub fn signal_level(&self) -> Option<i32> {
-        let value = ffi::audio_track_signal_level(self.native());
-        value.present.then_some(value.value)
-    }
-    pub fn status(&self) -> crate::AudioTrackStatus {
-        crate::AudioTrackStatus::from_native(ffi::audio_track_status(self.native()))
-            .expect("an owning audio track is present")
-    }
-    pub fn id(&self) -> String {
-        ffi::audio_track_id(self.native())
-    }
-
-    pub fn enabled(&self) -> bool {
-        ffi::audio_track_enabled(self.native())
-    }
-
-    pub fn set_enabled(&self, enabled: bool) -> bool {
-        ffi::audio_track_set_enabled(self.native(), enabled)
-    }
-
-    // Received tracks retain their peer. Reject actual ownership cycles before
-    // native attachment rather than leaking the native peer and role threads.
-    pub(crate) fn check_peer_dependency(&self, target: &Rc<PeerInner>) -> Result<(), PeerError> {
-        fn reaches(
-            peer: &Rc<PeerInner>,
-            target: &Rc<PeerInner>,
-            seen: &mut std::collections::HashSet<usize>,
-        ) -> bool {
-            if Rc::ptr_eq(peer, target) {
-                return true;
-            }
-            if !seen.insert(Rc::as_ptr(peer) as usize) {
-                return false;
-            }
-            peer.audio_sender_tracks.borrow().values().any(|track| {
-                track
-                    .track
-                    .inner
-                    ._peer
-                    .as_ref()
-                    .is_some_and(|origin| reaches(origin, target, seen))
-            })
-        }
-        if self
-            .inner
-            ._peer
-            .as_ref()
-            .is_some_and(|origin| reaches(origin, target, &mut std::collections::HashSet::new()))
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "audio track attachment would create an owning peer dependency cycle"
-                    .into(),
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) fn belongs_to(&self, factory: &Rc<FactoryInner>) -> bool {
         Rc::ptr_eq(&self.inner._factory, factory)
     }
@@ -897,27 +794,6 @@ impl AudioTrack {
 }
 
 impl crate::RtpSender {
-    /// Actual native installed audio track, retaining the exact known origin
-    /// when its native identity matches, rather than trusting cached state.
-    pub fn audio_track(&self) -> Option<AudioTrack> {
-        let native = ffi::rtp_sender_audio_track(self.peer.native(), self.native());
-        if native.is_null() {
-            return None;
-        }
-        if let Some(track) = self
-            .peer
-            .audio_sender_tracks
-            .borrow()
-            .get(&self.resource_key())
-            && ffi::audio_tracks_same(
-                track.track.native(),
-                native.as_ref().expect("native audio track"),
-            )
-        {
-            return Some(track.track.clone());
-        }
-        Some(AudioTrack::received(native, self.peer.clone()))
-    }
     /// Replace or detach the actual native audio track without rebuilding its
     /// sender/transceiver. The accepted track retains its source and factory;
     /// renegotiate separately if the remote track identity must change.
@@ -934,14 +810,13 @@ impl crate::RtpSender {
                 message: "sender is not audio".into(),
             });
         }
-        if let Some(track) = track {
-            if !track.belongs_to(&self.peer._factory) {
-                return Err(PeerError {
-                    kind: PeerErrorKind::InvalidParameter,
-                    message: "audio replacement track belongs to another factory".into(),
-                });
-            }
-            track.check_peer_dependency(&self.peer)?;
+        if let Some(track) = track
+            && !track.belongs_to(&self.peer._factory)
+        {
+            return Err(PeerError {
+                kind: PeerErrorKind::InvalidParameter,
+                message: "audio replacement track belongs to another factory".into(),
+            });
         }
         let accepted = match track {
             Some(track) => ffi::rtp_sender_set_audio_track(self.native(), track.native()),

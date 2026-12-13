@@ -9,9 +9,6 @@
 #include "api/audio_options.h"
 
 namespace pulsebeam::webrtc_sys {
-struct FfiAudioSourceOptions;
-webrtc::AudioOptions media_audio_options_read(const FfiAudioSourceOptions&) noexcept;
-FfiAudioSourceOptions media_audio_options_write(const webrtc::AudioOptions&) noexcept;
 
 class NativePeerConnectionFactory;
 class NativePeerConnection;
@@ -23,10 +20,6 @@ struct FfiEncodedAudioFrame;
 struct RustAudioPacketObserver;
 bool observe_pcm_encoder(const NativePeerConnection&, const NativeRtpSender&,
                          rust::Box<RustAudioPacketObserver>) noexcept;
-struct FfiAudioSourceOptions;
-struct FfiAudioTrackStatus;
-struct FfiOptionalI32;
-struct FfiAudioObserverEvent;
 class NativeAudioSource;
 class NativeAudioTrack;
 
@@ -35,41 +28,6 @@ void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
                               const FfiAudioProcessingConfig& settings,
                               const webrtc::AudioOptions& options) noexcept;
 
-class NativeAudioSourceView final {
- public:
-  struct State;
-  explicit NativeAudioSourceView(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioSourceView();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-class NativeAudioObserver final {
- public:
-  struct State;
-  explicit NativeAudioObserver(std::unique_ptr<State> state) noexcept;
-  ~NativeAudioObserver();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeAudioSourceView> audio_source_view(const NativeAudioSource& source) noexcept;
-std::unique_ptr<NativeAudioSourceView> audio_track_source_view(const NativeAudioTrack& track) noexcept;
-std::unique_ptr<NativeAudioTrack> rtp_receiver_audio_track(const NativePeerConnection& peer, const NativeRtpReceiver& receiver) noexcept;
-std::unique_ptr<NativeAudioTrack> rtp_sender_audio_track(const NativePeerConnection& peer, const NativeRtpSender& sender) noexcept;
-bool audio_tracks_same(const NativeAudioTrack& a, const NativeAudioTrack& b) noexcept;
-bool audio_source_view_same(const NativeAudioSourceView& a, const NativeAudioSourceView& b) noexcept;
-std::uint8_t audio_source_view_state(const NativeAudioSourceView& view) noexcept;
-bool audio_source_view_remote(const NativeAudioSourceView& view) noexcept;
-FfiAudioSourceOptions audio_source_view_options(const NativeAudioSourceView& view) noexcept;
-std::uint8_t audio_source_view_set_volume(const NativeAudioSourceView& view, double volume) noexcept;
-std::unique_ptr<NativeAudioObserver> audio_source_view_observe(const NativeAudioSourceView& view, bool volume, std::size_t capacity) noexcept;
-std::unique_ptr<NativeAudioObserver> audio_track_observe(const NativeAudioTrack& track, std::size_t capacity) noexcept;
-FfiAudioObserverEvent audio_observer_take(const NativeAudioObserver& observer) noexcept;
-std::uint64_t audio_observer_take_dropped(const NativeAudioObserver& observer) noexcept;
-void audio_observer_close(const NativeAudioObserver& observer) noexcept;
-
-class NativeAudioTrack;
 class NativeAudioSource final {
  public:
   struct State;
@@ -150,23 +108,6 @@ std::unique_ptr<NativeAudioTrack> create_audio_track(
     rust::Str id) noexcept;
 std::unique_ptr<NativeAudioSink> audio_track_attach_sink(const NativeAudioTrack& track) noexcept;
 bool rtp_sender_set_audio_track(const NativeRtpSender& sender, const NativeAudioTrack& track) noexcept;
-FfiAudioSourceOptions audio_options_default() noexcept;
-bool audio_options_equal(const FfiAudioSourceOptions& a, const FfiAudioSourceOptions& b) noexcept;
-FfiAudioSourceOptions audio_options_set_all(const FfiAudioSourceOptions& value, const FfiAudioSourceOptions& changes) noexcept;
-rust::String audio_options_description(const FfiAudioSourceOptions& value) noexcept;
-std::uint8_t audio_source_set_volume(const NativeAudioSource& source, double volume) noexcept;
-std::uint8_t rtp_sender_set_audio_track_volume(const NativePeerConnection& peer, const NativeRtpSender& sender, double volume) noexcept;
-FfiAudioSourceOptions audio_source_options(const NativeAudioSource& source) noexcept;
-std::uint8_t audio_source_state(const NativeAudioSource& source) noexcept;
-bool audio_source_remote(const NativeAudioSource& source) noexcept;
-FfiAudioTrackStatus audio_track_status(const NativeAudioTrack& track) noexcept;
-FfiAudioTrackStatus rtp_sender_audio_track_status(const NativePeerConnection& peer, const NativeRtpSender& sender) noexcept;
-std::uint8_t audio_track_state(const NativeAudioTrack& track) noexcept;
-FfiOptionalI32 audio_track_signal_level(const NativeAudioTrack& track) noexcept;
-rust::String audio_track_kind(const NativeAudioTrack& track) noexcept;
-rust::String audio_track_id(const NativeAudioTrack& track) noexcept;
-bool audio_track_enabled(const NativeAudioTrack& track) noexcept;
-bool audio_track_set_enabled(const NativeAudioTrack& track, bool enabled) noexcept;
 std::unique_ptr<NativeAudioSink> rtp_receiver_attach_audio_sink(
     const NativePeerConnection& peer, const NativeRtpReceiver& receiver) noexcept;
 FfiReceivedAudioFrame audio_sink_take_frame(const NativeAudioSink& sink) noexcept;

@@ -33,7 +33,7 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
         assert_eq!(transceiver.media_type(), kind);
         assert_eq!(transceiver.direction_value(), init.direction());
         let sender = transceiver.sender();
-        assert!(sender.audio_track().is_none() && sender.track().is_none());
+        assert!(sender.track().is_none());
         let installed = sender.init_send_encodings();
         // Native audio drops all but the first encoding, then removes its RID.
         assert_eq!(
@@ -144,7 +144,7 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     drop(track);
     drop(source);
     drop(factory);
-    assert_eq!(sender.audio_track().unwrap().id(), "pcm");
+    assert_eq!(sender.id(), "pcm");
     assert_eq!(peer.transceivers().unwrap().len(), 1);
 }
 

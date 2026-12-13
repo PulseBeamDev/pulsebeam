@@ -5,7 +5,6 @@
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <cmath>
 #include <deque>
 #include <limits>
 #include <list>
@@ -53,74 +52,6 @@ class PcmCaptureScope {
   bool admitted_ = false;
 };
 thread_local std::vector<const void*> PcmCaptureScope::active_;
-std::optional<bool> ReadOptionBool(std::int8_t value) {
-  return value < 0 ? std::nullopt : std::optional<bool>(value != 0);
-}
-std::optional<int> ReadOptionInt(const FfiOptionalI32& value) {
-  return value.present ? std::optional<int>(value.value) : std::nullopt;
-}
-template <typename T>
-FfiOptionalI32 WriteOptionInt(const std::optional<T>& value) {
-  FfiOptionalI32 out;
-  out.present = value.has_value();
-  out.value = value ? static_cast<std::int32_t>(*value) : 0;
-  return out;
-}
-webrtc::AudioOptions ReadAudioOptions(const FfiAudioSourceOptions& value) {
-  webrtc::AudioOptions out;
-  out.echo_cancellation = ReadOptionBool(value.echo_cancellation);
-  out.auto_gain_control = ReadOptionBool(value.auto_gain_control);
-  out.noise_suppression = ReadOptionBool(value.noise_suppression);
-  out.highpass_filter = ReadOptionBool(value.highpass_filter);
-  out.stereo_swapping = ReadOptionBool(value.stereo_swapping);
-  out.audio_jitter_buffer_max_packets = ReadOptionInt(value.audio_jitter_buffer_max_packets);
-  out.audio_jitter_buffer_fast_accelerate = ReadOptionBool(value.audio_jitter_buffer_fast_accelerate);
-  out.audio_jitter_buffer_min_delay_ms = ReadOptionInt(value.audio_jitter_buffer_min_delay_ms);
-  out.audio_network_adaptor = ReadOptionBool(value.audio_network_adaptor);
-  if (value.has_adaptor_config) {
-    out.audio_network_adaptor_config = std::string{};
-    if (!value.adaptor_config.empty()) {
-      out.audio_network_adaptor_config->assign(
-          reinterpret_cast<const char*>(value.adaptor_config.data()), value.adaptor_config.size());
-    }
-  }
-  out.init_recording_on_send = ReadOptionBool(value.init_recording_on_send);
-  return out;
-}
-FfiAudioSourceOptions WriteAudioOptions(const webrtc::AudioOptions& value) {
-  const auto boolean = [](std::optional<bool> v) -> std::int8_t {
-    return v ? static_cast<std::int8_t>(*v) : -1;
-  };
-  FfiAudioSourceOptions out;
-  out.echo_cancellation = boolean(value.echo_cancellation);
-  out.auto_gain_control = boolean(value.auto_gain_control);
-  out.noise_suppression = boolean(value.noise_suppression);
-  out.highpass_filter = boolean(value.highpass_filter);
-  out.stereo_swapping = boolean(value.stereo_swapping);
-  out.audio_jitter_buffer_max_packets = WriteOptionInt(value.audio_jitter_buffer_max_packets);
-  out.audio_jitter_buffer_fast_accelerate = boolean(value.audio_jitter_buffer_fast_accelerate);
-  out.audio_jitter_buffer_min_delay_ms = WriteOptionInt(value.audio_jitter_buffer_min_delay_ms);
-  out.audio_network_adaptor = boolean(value.audio_network_adaptor);
-  out.has_adaptor_config = value.audio_network_adaptor_config.has_value();
-  if (value.audio_network_adaptor_config) {
-    for (unsigned char byte : *value.audio_network_adaptor_config) out.adaptor_config.push_back(byte);
-  }
-  out.init_recording_on_send = boolean(value.init_recording_on_send);
-  return out;
-}
-
-FfiAudioTrackStatus ReadAudioTrackStatus(webrtc::AudioTrackInterface& track) {
-  FfiAudioTrackStatus out;
-  out.present = true;
-  out.id = rust::String(track.id());
-  out.kind = rust::String(track.kind());
-  out.enabled = track.enabled();
-  out.state = static_cast<std::uint8_t>(track.state());
-  int level = 0;
-  out.signal_level.present = track.GetSignalLevel(&level);
-  out.signal_level.value = level;
-  return out;
-}
 
 // Keep the sink list synchronized with synchronous source delivery. RemoveSink
 // cannot return until any in-flight OnData has finished using that sink.
@@ -128,10 +59,7 @@ class PushAudioSource : public webrtc::Notifier<webrtc::AudioSourceInterface> {
  public:
   SourceState state() const override { return closed_.load() ? kEnded : kLive; }
   bool remote() const override { return false; }
-  const webrtc::AudioOptions options() const override {
-    std::lock_guard lock(mutex_);
-    return options_;
-  }
+  const webrtc::AudioOptions options() const override { return {}; }
   void AddSink(webrtc::AudioTrackSinkInterface* sink) override {
     std::lock_guard lock(mutex_);
     if (closed_ || !sink ||
@@ -226,7 +154,6 @@ class PushAudioSource : public webrtc::Notifier<webrtc::AudioSourceInterface> {
   };
   std::list<Sink> sinks_;
   std::uint32_t next_recipient_ = 0;
-  webrtc::AudioOptions options_;
   std::atomic<bool> closed_{false};
 };
 
@@ -447,9 +374,6 @@ void ConfigureAudioProcessing(webrtc::AudioProcessing::Config& config,
     config.gain_controller2.adaptive_digital.enabled = true;
 }
 
-webrtc::AudioOptions media_audio_options_read(const FfiAudioSourceOptions& v) noexcept { return ReadAudioOptions(v); }
-FfiAudioSourceOptions media_audio_options_write(const webrtc::AudioOptions& v) noexcept { return WriteAudioOptions(v); }
-
 bool observe_pcm_encoder(const NativePeerConnection& peer,
                          const NativeRtpSender& sender,
                          rust::Box<RustAudioPacketObserver> observer) noexcept {
@@ -503,154 +427,6 @@ struct NativeAudioTrack::State {
   webrtc::scoped_refptr<webrtc::AudioSourceInterface> microphone_source;
   webrtc::Thread* signaling_thread = nullptr;
 };
-
-struct NativeAudioSourceView::State {
-  webrtc::scoped_refptr<webrtc::AudioSourceInterface> source;
-  webrtc::Thread* signaling_thread = nullptr;
-};
-struct NativeAudioObserver::State final : webrtc::ObserverInterface,
-                                        webrtc::AudioSourceInterface::AudioObserver {
-  webrtc::scoped_refptr<webrtc::AudioSourceInterface> source;
-  webrtc::scoped_refptr<webrtc::AudioTrackInterface> track;
-  webrtc::Thread* signaling_thread = nullptr;
-  bool volume_only = false;
-  bool registered = false;  // signaling only
-  std::size_t capacity = 0;
-  std::mutex mutex;
-  std::deque<FfiAudioObserverEvent> events;
-  std::uint64_t dropped = 0;
-  void Push(bool volume, double value) {
-    std::lock_guard lock(mutex);
-    if (events.size() == capacity) {
-      events.pop_front();
-      if (dropped != std::numeric_limits<std::uint64_t>::max()) ++dropped;
-    }
-    FfiAudioObserverEvent event;
-    event.present = true;
-    event.volume = volume;
-    event.value = value;
-    events.push_back(std::move(event));
-  }
-  void OnChanged() override { Push(false, 0); }
-  void OnSetVolume(double volume) override { Push(true, volume); }
-};
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-NativeAudioSourceView::NativeAudioSourceView(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeAudioSourceView::~NativeAudioSourceView() {
-  state_->signaling_thread->BlockingCall([&] { state_->source = nullptr; });
-}
-const std::unique_ptr<NativeAudioSourceView::State>& NativeAudioSourceView::state() const noexcept { return state_; }
-NativeAudioObserver::NativeAudioObserver(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeAudioObserver::~NativeAudioObserver() {
-  audio_observer_close(*this);
-  state_->signaling_thread->BlockingCall([&] { state_->source = nullptr; state_->track = nullptr; });
-}
-const std::unique_ptr<NativeAudioObserver::State>& NativeAudioObserver::state() const noexcept { return state_; }
-std::unique_ptr<NativeAudioSourceView> audio_source_view(const NativeAudioSource& source) noexcept {
-  auto state = std::make_unique<NativeAudioSourceView::State>();
-  state->signaling_thread = source.state()->signaling_thread;
-  state->signaling_thread->BlockingCall([&] { state->source = source.state()->source; });
-  return std::make_unique<NativeAudioSourceView>(std::move(state));
-}
-std::unique_ptr<NativeAudioSourceView> audio_track_source_view(const NativeAudioTrack& track) noexcept {
-  auto state = std::make_unique<NativeAudioSourceView::State>();
-  state->signaling_thread = track.state()->signaling_thread;
-  state->signaling_thread->BlockingCall([&] { state->source = track.state()->track->GetSource(); });
-  if (!state->source) return nullptr;
-  return std::make_unique<NativeAudioSourceView>(std::move(state));
-}
-std::unique_ptr<NativeAudioTrack> rtp_receiver_audio_track(const NativePeerConnection& peer,
-                                                       const NativeRtpReceiver& receiver) noexcept {
-  if (!peer.peer() || !peer.signaling_thread()) return nullptr;
-  return peer.signaling_thread()->BlockingCall([&]() -> std::unique_ptr<NativeAudioTrack> {
-    auto remote = receiver.receiver();
-    bool belongs = false;
-    for (const auto& candidate : peer.peer()->GetReceivers()) if (candidate == remote) belongs = true;
-    if (!belongs || !remote || !remote->track() || remote->track()->kind() != webrtc::MediaStreamTrackInterface::kAudioKind) return nullptr;
-    auto state = std::make_unique<NativeAudioTrack::State>();
-    state->signaling_thread = peer.signaling_thread();
-    state->track = static_cast<webrtc::AudioTrackInterface*>(remote->track().get());
-    return std::make_unique<NativeAudioTrack>(std::move(state));
-  });
-}
-std::unique_ptr<NativeAudioTrack> rtp_sender_audio_track(const NativePeerConnection& peer,
-                                                     const NativeRtpSender& sender) noexcept {
-  if (!peer.peer() || !peer.signaling_thread()) return nullptr;
-  return peer.signaling_thread()->BlockingCall([&]() -> std::unique_ptr<NativeAudioTrack> {
-    auto track = sender.sender()->track();
-    if (!track || track->kind() != webrtc::MediaStreamTrackInterface::kAudioKind) return nullptr;
-    auto state = std::make_unique<NativeAudioTrack::State>();
-    state->signaling_thread = peer.signaling_thread();
-    state->track = static_cast<webrtc::AudioTrackInterface*>(track.get());
-    return std::make_unique<NativeAudioTrack>(std::move(state));
-  });
-}
-bool audio_tracks_same(const NativeAudioTrack& a, const NativeAudioTrack& b) noexcept { return a.state()->track == b.state()->track; }
-bool audio_source_view_same(const NativeAudioSourceView& a, const NativeAudioSourceView& b) noexcept {
-  return a.state()->source == b.state()->source;
-}
-std::uint8_t audio_source_view_state(const NativeAudioSourceView& view) noexcept {
-  return view.state()->signaling_thread->BlockingCall([&] { return static_cast<std::uint8_t>(view.state()->source->state()); });
-}
-bool audio_source_view_remote(const NativeAudioSourceView& view) noexcept {
-  return view.state()->signaling_thread->BlockingCall([&] { return view.state()->source->remote(); });
-}
-FfiAudioSourceOptions audio_source_view_options(const NativeAudioSourceView& view) noexcept {
-  return view.state()->signaling_thread->BlockingCall([&] { return WriteAudioOptions(view.state()->source->options()); });
-}
-std::uint8_t audio_source_view_set_volume(const NativeAudioSourceView& view, double volume) noexcept {
-  if (!std::isfinite(volume) || volume < 0 || volume > 10) return 2;
-  view.state()->signaling_thread->BlockingCall([&] { view.state()->source->SetVolume(volume); });
-  return 0;
-}
-std::unique_ptr<NativeAudioObserver> audio_source_view_observe(const NativeAudioSourceView& view,
-                                                           bool volume, std::size_t capacity) noexcept {
-  if (!capacity) return nullptr;
-  auto state = std::make_unique<NativeAudioObserver::State>();
-  state->source = view.state()->source;
-  state->signaling_thread = view.state()->signaling_thread;
-  state->volume_only = volume;
-  state->capacity = capacity;
-  state->signaling_thread->BlockingCall([&] {
-    if (volume) state->source->RegisterAudioObserver(state.get());
-    else state->source->RegisterObserver(state.get());
-    state->registered = true;
-  });
-  return std::make_unique<NativeAudioObserver>(std::move(state));
-}
-std::unique_ptr<NativeAudioObserver> audio_track_observe(const NativeAudioTrack& track, std::size_t capacity) noexcept {
-  if (!capacity) return nullptr;
-  auto state = std::make_unique<NativeAudioObserver::State>();
-  state->track = track.state()->track;
-  state->signaling_thread = track.state()->signaling_thread;
-  state->capacity = capacity;
-  state->signaling_thread->BlockingCall([&] { state->track->RegisterObserver(state.get()); state->registered = true; });
-  return std::make_unique<NativeAudioObserver>(std::move(state));
-}
-void audio_observer_close(const NativeAudioObserver& observer) noexcept {
-  auto& state = *observer.state();
-  state.signaling_thread->BlockingCall([&] {
-    if (!state.registered) return;
-    if (state.volume_only) state.source->UnregisterAudioObserver(&state);
-    else if (state.track) state.track->UnregisterObserver(&state);
-    else state.source->UnregisterObserver(&state);
-    state.registered = false;
-  });
-}
-FfiAudioObserverEvent audio_observer_take(const NativeAudioObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  if (state.events.empty()) return {};
-  auto event = std::move(state.events.front());
-  state.events.pop_front();
-  return event;
-}
-std::uint64_t audio_observer_take_dropped(const NativeAudioObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  return std::exchange(state.dropped, 0);
-}
 
 NativeEncodedAudioSink::NativeEncodedAudioSink(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
@@ -879,89 +655,6 @@ std::unique_ptr<NativeAudioSink> audio_track_attach_sink(const NativeAudioTrack&
 }
 bool rtp_sender_set_audio_track(const NativeRtpSender& sender, const NativeAudioTrack& track) noexcept {
   return sender.sender()->SetTrack(track.state()->track.get());
-}
-FfiAudioSourceOptions audio_options_default() noexcept {
-  return WriteAudioOptions(webrtc::AudioOptions{});
-}
-bool audio_options_equal(const FfiAudioSourceOptions& a, const FfiAudioSourceOptions& b) noexcept {
-  return ReadAudioOptions(a) == ReadAudioOptions(b);
-}
-FfiAudioSourceOptions audio_options_set_all(const FfiAudioSourceOptions& value,
-                                          const FfiAudioSourceOptions& changes) noexcept {
-  auto options = ReadAudioOptions(value);
-  options.SetAll(ReadAudioOptions(changes));
-  return WriteAudioOptions(options);
-}
-rust::String audio_options_description(const FfiAudioSourceOptions& value) noexcept {
-  return rust::String(ReadAudioOptions(value).ToString());
-}
-std::uint8_t audio_source_set_volume(const NativeAudioSource& source, double volume) noexcept {
-  if (!std::isfinite(volume) || volume < 0 || volume > 10) return 2;
-  source.state()->signaling_thread->BlockingCall([&] { source.state()->source->SetVolume(volume); });
-  return 0;
-}
-std::uint8_t rtp_sender_set_audio_track_volume(const NativePeerConnection& peer,
-                                             const NativeRtpSender& sender, double volume) noexcept {
-  if (!std::isfinite(volume) || volume < 0 || volume > 10) return 2;
-  return peer.signaling_thread()->BlockingCall([&]() -> std::uint8_t {
-    auto track = sender.sender()->track();
-    if (!track || track->kind() != webrtc::MediaStreamTrackInterface::kAudioKind) return 3;
-    auto* source = static_cast<webrtc::AudioTrackInterface*>(track.get())->GetSource();
-    if (!source) return 3;
-    source->SetVolume(volume);
-    return 0;
-  });
-}
-FfiAudioSourceOptions audio_source_options(const NativeAudioSource& source) noexcept {
-  return source.state()->signaling_thread->BlockingCall([&] {
-    return WriteAudioOptions(source.state()->source->options());
-  });
-}
-std::uint8_t audio_source_state(const NativeAudioSource& source) noexcept {
-  return source.state()->signaling_thread->BlockingCall([&] {
-    return static_cast<std::uint8_t>(source.state()->source->state());
-  });
-}
-bool audio_source_remote(const NativeAudioSource& source) noexcept {
-  return source.state()->signaling_thread->BlockingCall([&] { return source.state()->source->remote(); });
-}
-FfiAudioTrackStatus audio_track_status(const NativeAudioTrack& track) noexcept {
-  return track.state()->signaling_thread->BlockingCall([&] {
-    return ReadAudioTrackStatus(*track.state()->track);
-  });
-}
-FfiAudioTrackStatus rtp_sender_audio_track_status(const NativePeerConnection& peer,
-                                                const NativeRtpSender& sender) noexcept {
-  return peer.signaling_thread()->BlockingCall([&] {
-    auto track = sender.sender()->track();
-    if (!track || track->kind() != webrtc::MediaStreamTrackInterface::kAudioKind)
-      return FfiAudioTrackStatus{};
-    return ReadAudioTrackStatus(*static_cast<webrtc::AudioTrackInterface*>(track.get()));
-  });
-}
-std::uint8_t audio_track_state(const NativeAudioTrack& track) noexcept {
-  return static_cast<std::uint8_t>(track.state()->track->state());
-}
-FfiOptionalI32 audio_track_signal_level(const NativeAudioTrack& track) noexcept {
-  return track.state()->signaling_thread->BlockingCall([&] {
-    FfiOptionalI32 out;
-    int level = 0;
-    out.present = track.state()->track->GetSignalLevel(&level);
-    out.value = level;
-    return out;
-  });
-}
-rust::String audio_track_kind(const NativeAudioTrack& track) noexcept {
-  return track.state()->track->kind();
-}
-rust::String audio_track_id(const NativeAudioTrack& track) noexcept {
-  return track.state()->track->id();
-}
-bool audio_track_enabled(const NativeAudioTrack& track) noexcept {
-  return track.state()->track->enabled();
-}
-bool audio_track_set_enabled(const NativeAudioTrack& track, bool enabled) noexcept {
-  return track.state()->track->set_enabled(enabled);
 }
 std::unique_ptr<NativeAudioSink> rtp_receiver_attach_audio_sink(
     const NativePeerConnection& peer, const NativeRtpReceiver& receiver) noexcept {

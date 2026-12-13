@@ -92,11 +92,6 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
         Err(AudioFrameError::InvalidSampleCount)
     );
     let track = factory.create_audio_track("mic", &source).unwrap();
-    assert_eq!(track.id(), "mic");
-    assert!(track.enabled());
-    track.set_enabled(false);
-    assert!(!track.enabled());
-    track.set_enabled(true);
 
     let mut peer = factory
         .create_peer_connection(PeerConfiguration::default())
@@ -218,41 +213,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
     assert_eq!(
         receivers[0].media_type(),
         pulsebeam_webrtc_sys::MediaType::Audio
-    );
-    let remote_track = receivers[0].audio_track().unwrap();
-    let remote_source = remote_track.source().unwrap();
-    let remote_alias = receivers[0].audio_track().unwrap().source().unwrap();
-    assert!(remote_source.is_remote());
-    assert!(remote_source.same_resource(&remote_alias));
-    let volume_events = remote_source
-        .observe_volume(std::num::NonZeroUsize::new(2).unwrap())
-        .unwrap();
-    remote_source.set_volume(0.25).unwrap();
-    assert_eq!(
-        volume_events.try_next_event(),
-        Some(pulsebeam_webrtc_sys::AudioObserverEvent::Volume(0.25))
-    );
-    remote_alias.set_volume(1.0).unwrap();
-    volume_events.close();
-    assert_eq!(
-        volume_events.try_next_event(),
-        Some(pulsebeam_webrtc_sys::AudioObserverEvent::Volume(1.0))
-    );
-    assert_eq!(volume_events.try_next_event(), None);
-    assert_eq!(
-        bob.add_audio_transceiver(&remote_track, RtpTransceiverDirection::SendOnly)
-            .err()
-            .unwrap()
-            .kind,
-        PeerErrorKind::InvalidParameter
-    );
-    let bob_sender = bob.audio_transceivers().unwrap().remove(0).sender();
-    assert!(
-        bob_sender
-            .set_audio_track(Some(&remote_track))
-            .unwrap_err()
-            .message
-            .contains("dependency cycle")
     );
     for delay in [
         Some(0.0),

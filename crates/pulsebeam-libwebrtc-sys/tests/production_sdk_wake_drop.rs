@@ -72,7 +72,14 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     let peer = session.create_peer(Default::default()).unwrap();
     // Leave live media on the graph transferred by the SDK callback.
     let pcm = session.create_pcm_source().unwrap();
-    let _audio_view = session.audio_source_view(pcm).unwrap();
+    session
+        .publish_pcm(
+            peer,
+            pcm,
+            "retiring-audio",
+            RtpTransceiverDirection::SendOnly,
+        )
+        .unwrap();
     let raw = session.create_raw_video_source().unwrap();
     session
         .publish_video(

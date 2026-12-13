@@ -397,10 +397,6 @@ pub(super) mod ffi {
         password: String,
     }
 
-    struct FfiOptionalI32 {
-        present: bool,
-        value: i32,
-    }
     struct FfiPeerConfiguration {
         always_negotiate_data_channels: bool,
         ice_servers: Vec<FfiIceServer>,
@@ -653,42 +649,12 @@ pub(super) mod ffi {
         decode_target_indications: Vec<u8>,
     }
 
-    struct FfiAudioObserverEvent {
-        present: bool,
-        volume: bool,
-        value: f64,
-    }
-
-    struct FfiAudioTrackStatus {
-        present: bool,
-        id: String,
-        kind: String,
-        enabled: bool,
-        state: u8,
-        signal_level: FfiOptionalI32,
-    }
-
     struct FfiVideoFrameInfo {
         width: u32,
         height: u32,
         timestamp_us: i64,
         rtp_timestamp: u32,
         rotation: u16,
-    }
-
-    struct FfiAudioSourceOptions {
-        echo_cancellation: i8,
-        auto_gain_control: i8,
-        noise_suppression: i8,
-        highpass_filter: i8,
-        stereo_swapping: i8,
-        audio_jitter_buffer_max_packets: FfiOptionalI32,
-        audio_jitter_buffer_fast_accelerate: i8,
-        audio_jitter_buffer_min_delay_ms: FfiOptionalI32,
-        audio_network_adaptor: i8,
-        has_adaptor_config: bool,
-        adaptor_config: Vec<u8>,
-        init_recording_on_send: i8,
     }
 
     struct FfiReceivedAudioFrame {
@@ -1572,63 +1538,6 @@ pub(super) mod ffi {
             source: &NativeAudioSource,
             id: &str,
         ) -> UniquePtr<NativeAudioTrack>;
-        fn audio_options_default() -> FfiAudioSourceOptions;
-        fn audio_options_equal(a: &FfiAudioSourceOptions, b: &FfiAudioSourceOptions) -> bool;
-        fn audio_options_set_all(
-            value: &FfiAudioSourceOptions,
-            changes: &FfiAudioSourceOptions,
-        ) -> FfiAudioSourceOptions;
-        fn audio_options_description(value: &FfiAudioSourceOptions) -> String;
-        type NativeAudioSourceView;
-        type NativeAudioObserver;
-        fn audio_source_view(source: &NativeAudioSource) -> UniquePtr<NativeAudioSourceView>;
-        fn audio_track_source_view(track: &NativeAudioTrack) -> UniquePtr<NativeAudioSourceView>;
-        fn rtp_receiver_audio_track(
-            peer: &NativePeerConnection,
-            receiver: &NativeRtpReceiver,
-        ) -> UniquePtr<NativeAudioTrack>;
-        fn rtp_sender_audio_track(
-            peer: &NativePeerConnection,
-            sender: &NativeRtpSender,
-        ) -> UniquePtr<NativeAudioTrack>;
-        fn audio_tracks_same(a: &NativeAudioTrack, b: &NativeAudioTrack) -> bool;
-        fn audio_source_view_same(a: &NativeAudioSourceView, b: &NativeAudioSourceView) -> bool;
-        fn audio_source_view_state(view: &NativeAudioSourceView) -> u8;
-        fn audio_source_view_remote(view: &NativeAudioSourceView) -> bool;
-        fn audio_source_view_options(view: &NativeAudioSourceView) -> FfiAudioSourceOptions;
-        fn audio_source_view_set_volume(view: &NativeAudioSourceView, volume: f64) -> u8;
-        fn audio_source_view_observe(
-            view: &NativeAudioSourceView,
-            volume: bool,
-            capacity: usize,
-        ) -> UniquePtr<NativeAudioObserver>;
-        fn audio_track_observe(
-            track: &NativeAudioTrack,
-            capacity: usize,
-        ) -> UniquePtr<NativeAudioObserver>;
-        fn audio_observer_take(observer: &NativeAudioObserver) -> FfiAudioObserverEvent;
-        fn audio_observer_take_dropped(observer: &NativeAudioObserver) -> u64;
-        fn audio_observer_close(observer: &NativeAudioObserver);
-        fn audio_source_set_volume(source: &NativeAudioSource, volume: f64) -> u8;
-        fn rtp_sender_set_audio_track_volume(
-            peer: &NativePeerConnection,
-            sender: &NativeRtpSender,
-            volume: f64,
-        ) -> u8;
-        fn audio_source_options(source: &NativeAudioSource) -> FfiAudioSourceOptions;
-        fn audio_source_state(source: &NativeAudioSource) -> u8;
-        fn audio_source_remote(source: &NativeAudioSource) -> bool;
-        fn audio_track_status(track: &NativeAudioTrack) -> FfiAudioTrackStatus;
-        fn rtp_sender_audio_track_status(
-            peer: &NativePeerConnection,
-            sender: &NativeRtpSender,
-        ) -> FfiAudioTrackStatus;
-        fn audio_track_state(track: &NativeAudioTrack) -> u8;
-        fn audio_track_signal_level(track: &NativeAudioTrack) -> FfiOptionalI32;
-        fn audio_track_kind(track: &NativeAudioTrack) -> String;
-        fn audio_track_id(track: &NativeAudioTrack) -> String;
-        fn audio_track_enabled(track: &NativeAudioTrack) -> bool;
-        fn audio_track_set_enabled(track: &NativeAudioTrack, enabled: bool) -> bool;
         fn peer_add_audio_transceiver(
             peer: &NativePeerConnection,
             track: &NativeAudioTrack,

@@ -5,13 +5,6 @@
 )]
 
 mod audio;
-mod audio_source_options;
-mod audio_source_view;
-pub use audio_source_options::{
-    AudioSourceControlError, AudioSourceOptions, AudioSourceState, AudioTrackState,
-    AudioTrackStatus,
-};
-pub use audio_source_view::{AudioObserver, AudioObserverEvent, AudioSourceView};
 mod audio_processing;
 mod codec;
 mod panic_payload;
@@ -178,10 +171,10 @@ pub use peer::{
     SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
 };
 pub use production::{
-    DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
-    SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig, SessionEvent,
-    SessionPeerId, SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId,
-    SessionSourceId, SessionTransceiverId, ThreadedRuntime,
+    DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionBuilder, SessionChannelId,
+    SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId, SessionRuntime,
+    SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTransceiverId,
+    ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{
