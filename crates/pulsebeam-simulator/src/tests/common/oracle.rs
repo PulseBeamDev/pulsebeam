@@ -90,6 +90,7 @@ impl ApplicationStateOracle {
     pub fn check_client_safety(
         observation: &ClientObservation,
         allowed_origins: &BTreeSet<String>,
+        installed: impl Fn(&Publication) -> bool,
     ) -> Result<()> {
         let snapshot = &observation.snapshot;
         ensure!(
@@ -99,28 +100,28 @@ impl ApplicationStateOracle {
                 .all(|id| allowed_origins.contains(id)),
             "foreign or unadmitted participant in catalog"
         );
+        let admitted = |index, source: &Publication| {
+            allowed_origins.contains(&source.participant_id)
+                && snapshot
+                    .publications
+                    .get(&source.id)
+                    .or_else(|| observation.owned_receiver_publication(index, &source.id))
+                    .map_or_else(|| installed(source), |p| p == source)
+        };
         ensure!(
             snapshot
                 .publications
                 .values()
-                .all(|p| allowed_origins.contains(&p.participant_id)),
+                .all(|source| allowed_origins.contains(&source.participant_id)),
             "foreign or unadmitted publication origin"
         );
         check_mapping(
             &snapshot.video_mapping,
-            &snapshot.publications,
             MediaKind::Video,
             Some(observation.video_capacity),
-            Some((observation, allowed_origins)),
+            admitted,
         )?;
-        check_mapping(
-            &snapshot.audio_mapping,
-            &snapshot.publications,
-            MediaKind::Audio,
-            None,
-            Some((observation, allowed_origins)),
-        )?;
-        Ok(())
+        check_mapping(&snapshot.audio_mapping, MediaKind::Audio, None, admitted)
     }
 
     pub fn check_client(
@@ -204,19 +205,24 @@ impl ApplicationStateOracle {
                     .as_str())
             })
             .collect::<Result<BTreeSet<_>>>()?;
-        let allowed_video_origins = requested_video.iter().cloned().collect();
         check_mapping(
             &snapshot.video_mapping,
-            &snapshot.publications,
             MediaKind::Video,
             Some(observation.video_capacity),
-            Some((observation, &allowed_video_origins)),
+            |index, source| {
+                requested_video.contains(&source.participant_id)
+                    && snapshot
+                        .publications
+                        .get(&source.id)
+                        .or_else(|| observation.owned_receiver_publication(index, &source.id))
+                        == Some(source)
+            },
         )?;
         ensure!(
             snapshot
                 .video_mapping
                 .values()
-                .cloned()
+                .map(|source| source.id.clone())
                 .collect::<BTreeSet<_>>()
                 == expected_video,
             "video assignments differ from complete receive intent: expected {expected_video:?}, slots {:?}",
@@ -224,15 +230,14 @@ impl ApplicationStateOracle {
         );
         check_mapping(
             &snapshot.audio_mapping,
-            &snapshot.publications,
             MediaKind::Audio,
             None,
-            None,
+            |_, source| snapshot.publications.get(&source.id) == Some(source),
         )?;
         let audio = snapshot
             .audio_mapping
             .values()
-            .cloned()
+            .map(|source| source.id.clone())
             .collect::<BTreeSet<_>>();
         let available_audio = snapshot
             .publications
@@ -341,28 +346,22 @@ impl ApplicationStateOracle {
 }
 
 fn check_mapping(
-    mapping: &BTreeMap<u32, String>,
-    catalog: &BTreeMap<String, Publication>,
+    mapping: &BTreeMap<u32, Publication>,
     kind: MediaKind,
     capacity: Option<usize>,
-    live: Option<(&ClientObservation, &BTreeSet<String>)>,
+    valid: impl Fn(u32, &Publication) -> bool,
 ) -> Result<()> {
     ensure!(
         capacity.is_none_or(|capacity| mapping.len() <= capacity),
         "receiver exceeds requested capacity"
     );
     let mut tracks = BTreeSet::new();
-    for (index, id) in mapping {
-        ensure!(tracks.insert(id), "duplicate media assignment");
-        let publication = catalog
-            .get(id)
-            .or_else(|| {
-                let (observation, allowed) = live?;
-                observation
-                    .owned_receiver_publication(*index, id)
-                    .filter(|publication| allowed.contains(&publication.participant_id))
-            })
-            .ok_or_else(|| anyhow::anyhow!("assignment references missing publication {id}"))?;
+    for (index, publication) in mapping {
+        ensure!(tracks.insert(&publication.id), "duplicate media assignment");
+        ensure!(
+            valid(*index, publication),
+            "invalid assignment at {index}: {publication:?}"
+        );
         ensure!(publication.kind == kind, "assignment has wrong media kind");
     }
     Ok(())

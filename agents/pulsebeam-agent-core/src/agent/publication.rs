@@ -33,89 +33,18 @@ impl Agent {
             },
             track_id: spec.track_id().into(),
         };
-        let mut admission = PublicationAdmission {
-            status: PublicationAdmissionStatus::Pending,
-            connection_generation: None,
-            publication_id: None,
-            effective_format: None,
-            evaluation_pending: true,
-            error: None,
-            execution: PublicationExecution::Unavailable,
-            execution_error: None,
-            demand: PublicationDemand::Unknown,
-        };
-        if let Some(active) = self
-            .active
-            .as_ref()
-            .and_then(super::Session::legacy)
-            .filter(|active| {
-                !active.signaling_terminal
-                    && !active.state.terminal()
-                    && active
-                        .state
-                        .session()
-                        .is_some_and(|session| session.authorization.is_some())
-            })
+        let mut admission = self.publication_admission(&resource);
+        if admission.connection_generation.is_some()
+            && admission.status == PublicationAdmissionStatus::Pending
+            && let Some(slot) = self.resources.publication_video_slot(&spec)
+            && self.source_preparation(&slot).readiness == SourceReadiness::Failed
         {
-            admission.connection_generation = Some(active.generation.get());
-            let confirmed = active.state.confirmed(&resource);
-            let evaluation = active.state.evaluation(&resource);
-            admission.evaluation_pending = evaluation.is_none();
-            admission.error = evaluation
-                .and_then(|state| state.rejection.as_ref())
-                .map(publication_failure);
-            if let Some(wire::confirmed_state::Value::Owned(live)) =
-                confirmed.and_then(|state| state.value.as_ref())
-            {
-                admission.status = PublicationAdmissionStatus::Admitted;
-                admission.publication_id = live
-                    .track
-                    .as_ref()
-                    .map(|track| track.publication_id.clone());
-                admission.effective_format = live
-                    .track
-                    .as_ref()
-                    .and_then(EffectiveMediaFormat::from_track);
-                admission.execution = match live.execution() {
-                    wire::ExecutionStatus::Disabled => PublicationExecution::Disabled,
-                    wire::ExecutionStatus::Installed => PublicationExecution::Installed,
-                    wire::ExecutionStatus::Failed => PublicationExecution::Failed,
-                    _ => PublicationExecution::Unavailable,
-                };
-                admission.execution_error =
-                    live.execution_failure.as_ref().map(publication_failure);
-                admission.demand = match live
-                    .activity
-                    .and_then(|value| wire::MediaActivity::try_from(value).ok())
-                {
-                    Some(wire::MediaActivity::Active) => PublicationDemand::Active,
-                    Some(wire::MediaActivity::Idle) => PublicationDemand::Idle,
-                    _ => PublicationDemand::Unknown,
-                };
-            } else if let Some(wire::confirmed_state::Value::Absent(absent)) =
-                evaluation.and_then(|state| state.value.as_ref())
-            {
-                if absent.reason() == wire::AbsenceReason::PermissionRevoked {
-                    admission.error = Some(ErrorInfo::new(
-                        ErrorCode::PermissionDenied,
-                        "Publication permission was revoked",
-                    ));
-                }
-                if admission.error.is_some() {
-                    admission.status = PublicationAdmissionStatus::Rejected;
-                }
-            }
-            if admission.status == PublicationAdmissionStatus::Pending
-                && let Some(slot) = self.resources.publication_video_slot(&spec)
-                && self.source_preparation(&slot).readiness == SourceReadiness::Failed
-            {
-                admission.status = PublicationAdmissionStatus::Rejected;
-                admission.evaluation_pending = false;
-                admission.error = Some(ErrorInfo::new(
-                    ErrorCode::Unsupported,
-                    "Could not prepare a sender for the required video codec",
-                ));
-            }
+            admission.status = PublicationAdmissionStatus::Rejected;
+            admission.evaluation_pending = false;
+            admission.error = Some(ErrorInfo::new(
+                ErrorCode::Unsupported,
+                "Could not prepare a sender for the required video codec",
+            ));
         }
         Ok(PublicationState {
             observation_revision: 0,
@@ -143,6 +72,64 @@ impl Agent {
             input_error: self.resources.publication_input_error(owner).cloned(),
             forwarding_requested: input.is_some_and(|control| control.enabled),
         })
+    }
+
+    pub(super) fn publication_admission(&self, resource: &Resource) -> PublicationAdmission {
+        let mut admission = PublicationAdmission {
+            status: PublicationAdmissionStatus::Pending,
+            connection_generation: None,
+            publication_id: None,
+            effective_format: None,
+            evaluation_pending: true,
+            error: None,
+            execution: PublicationExecution::Unavailable,
+            execution_error: None,
+            demand: PublicationDemand::Unknown,
+        };
+        if let Some(active) = self.authorized_session() {
+            admission.connection_generation = Some(active.generation.get());
+            let confirmed = active.state.confirmed(resource);
+            let evaluation = active.state.evaluation(resource);
+            admission.evaluation_pending = evaluation.is_none();
+            admission.error = evaluation
+                .and_then(|state| state.rejection.as_ref())
+                .map(publication_failure);
+            if let Some(wire::confirmed_state::Value::Owned(live)) =
+                confirmed.and_then(|state| state.value.as_ref())
+            {
+                admission.status = PublicationAdmissionStatus::Admitted;
+                admission.publication_id = live
+                    .track
+                    .as_ref()
+                    .map(|track| track.publication_id.clone());
+                admission.effective_format = live
+                    .track
+                    .as_ref()
+                    .and_then(EffectiveMediaFormat::from_track);
+                admission.execution = live.execution().into();
+                admission.execution_error =
+                    live.execution_failure.as_ref().map(publication_failure);
+                admission.demand = match live
+                    .activity
+                    .and_then(|value| wire::MediaActivity::try_from(value).ok())
+                {
+                    Some(wire::MediaActivity::Active) => PublicationDemand::Active,
+                    Some(wire::MediaActivity::Idle) => PublicationDemand::Idle,
+                    _ => PublicationDemand::Unknown,
+                };
+            } else {
+                if evaluation.is_some_and(super::subscription::permission_revoked) {
+                    admission.error = Some(ErrorInfo::new(
+                        ErrorCode::PermissionDenied,
+                        "Publication permission was revoked",
+                    ));
+                }
+                if admission.error.is_some() {
+                    admission.status = PublicationAdmissionStatus::Rejected;
+                }
+            }
+        }
+        admission
     }
 }
 

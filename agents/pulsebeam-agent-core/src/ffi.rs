@@ -1540,10 +1540,10 @@ mod tests {
         publication.participant_id = "replacement-canonical-a".to_string();
         snapshot
             .publications
-            .insert(publication.id.clone(), publication);
+            .insert(publication.id.clone(), publication.clone());
         snapshot.catalog_revision += 1;
         snapshot.accepted_intent_revision += 1;
-        snapshot.video_mapping.insert(0, "replacement-video".into());
+        snapshot.video_mapping.insert(0, publication);
         assert_eq!(Snapshot::from(&snapshot), before_reconnect);
         snapshot.participants.clear();
         snapshot.publications.clear();

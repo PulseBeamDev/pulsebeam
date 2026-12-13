@@ -58,7 +58,7 @@ fn fixture() -> (ApplicationStateOracle, ClientObservation) {
                 id: publisher.as_str().to_owned(),
             },
         )]),
-        video_mapping: BTreeMap::from([(0, publication.id.clone())]),
+        video_mapping: BTreeMap::from([(0, publication.clone())]),
         publications: BTreeMap::from([(publication.id.clone(), publication)]),
         ..Default::default()
     };
@@ -110,7 +110,7 @@ fn audio_fixture(capacity: u32) -> (ApplicationStateOracle, ClientObservation) {
                 .participants
                 .iter()
                 .filter(|peer| peer.audio)
-                .map(|peer| peer.publication_id(TrackKind::Audio, "audio").as_str()),
+                .flat_map(ExpectedParticipant::publications),
         )
         .collect();
     (model, client)
@@ -172,8 +172,7 @@ fn automatic_audio_oracle_requires_all_sources_without_a_fixed_receiver_inventor
             .check_client(&model.participants[1], &client, &requested)
             .is_err()
     );
-    model.participants[1].audio_pinned =
-        vec![client.snapshot.publications[&first].participant_id.clone()];
+    model.participants[1].audio_pinned = vec![first.participant_id.clone()];
     assert!(
         model
             .check_client(&model.participants[1], &client, &requested)
@@ -206,7 +205,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
         .iter()
         .map(|p| p.id.as_str().to_owned())
         .collect();
-    ApplicationStateOracle::check_client_safety(&client, &allowed).unwrap();
+    ApplicationStateOracle::check_client_safety(&client, &allowed, |_| false).unwrap();
     assert!(
         model
             .check_client(&model.participants[1], &client, &[])
@@ -216,13 +215,14 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
     model
         .check_client(&model.participants[1], &client, &[])
         .unwrap();
-    client
-        .snapshot
-        .video_mapping
-        .insert(0, "retired-track".into());
-    assert!(ApplicationStateOracle::check_client_safety(&client, &allowed).is_err());
+    let mut invalid = model.participants[0].media[0].clone();
+    invalid.id = "retired-track".into();
+    client.snapshot.video_mapping.insert(0, invalid);
+    assert!(ApplicationStateOracle::check_client_safety(&client, &allowed, |_| false).is_err());
     let (_, client) = fixture();
-    assert!(ApplicationStateOracle::check_client_safety(&client, &BTreeSet::new()).is_err());
+    assert!(
+        ApplicationStateOracle::check_client_safety(&client, &BTreeSet::new(), |_| false).is_err()
+    );
 
     use pulsebeam_agent_native::agent_core as core;
     let mut agent = core::Agent::new(core::AgentConfig {
@@ -255,7 +255,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
             },
             publication,
         });
-    ApplicationStateOracle::check_client_safety(&client, &allowed).unwrap();
+    ApplicationStateOracle::check_client_safety(&client, &allowed, |_| false).unwrap();
     assert!(
         model
             .check_client(&model.participants[1], &client, &[])
@@ -300,7 +300,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
         let mut invalid = client.clone();
         mutate(&mut invalid);
         assert!(
-            ApplicationStateOracle::check_client_safety(&invalid, &allowed).is_err(),
+            ApplicationStateOracle::check_client_safety(&invalid, &allowed, |_| false).is_err(),
             "accepted {name}"
         );
         assert!(
@@ -359,10 +359,7 @@ fn client_oracle_rejects_wrong_missing_duplicate_and_stale_assignments() {
             state.video_capacity = 2;
         }),
         ("stale assignment", |state| {
-            state
-                .snapshot
-                .video_mapping
-                .insert(0, "retired-track".into());
+            state.snapshot.video_mapping.get_mut(&0).unwrap().id = "retired-track".into();
         }),
     ];
     for (name, mutate) in mutations {

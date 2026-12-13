@@ -30,7 +30,12 @@ struct Transition {
     desired_tracks: Vec<String>,
     admitting: BTreeSet<&'static str>,
     unresolved: BTreeSet<(&'static str, String)>,
-    unresolved_publications: BTreeSet<(&'static str, String, String)>,
+    unresolved_publications: BTreeSet<(
+        &'static str,
+        String,
+        String,
+        pulsebeam_agent_core::MediaKind,
+    )>,
     stall: Option<Instant>,
     stall_receipts: u64,
     failed_receipts: u64,
@@ -59,7 +64,12 @@ fn requested_tracks(observed: &ClientObservation) -> BTreeSet<String> {
 }
 
 fn mapped_tracks(observed: &ClientObservation) -> BTreeSet<String> {
-    observed.snapshot.video_mapping.values().cloned().collect()
+    observed
+        .snapshot
+        .video_mapping
+        .values()
+        .map(|source| source.id.clone())
+        .collect()
 }
 
 fn request_changes(
@@ -151,11 +161,14 @@ impl Transition {
                 .any(|b| b.expected.room == *room && b.expected.id.as_str() == *id)
         });
         self.unresolved_publications
-            .retain(|(room, origin, track)| {
+            .retain(|(room, origin, track, kind)| {
                 !self.bindings.iter().any(|b| {
                     b.expected.room == *room
                         && b.expected.id.as_str() == *origin
-                        && publication_ids(&b.expected).contains(track)
+                        && b.expected
+                            .media
+                            .iter()
+                            .any(|p| p.id == *track && p.kind == *kind)
                 })
             });
         ensure!(
@@ -205,15 +218,20 @@ impl Transition {
                 .filter(|b| b.expected.room == handle.room_name)
                 .map(|b| b.expected.id.as_str().to_owned())
                 .collect::<BTreeSet<_>>();
-            // Peer Catalog can beat the admitting client's HTTP response. Retain unknown
-            // origins until that value boundary binds them, rather than inventing an ID.
-            for id in observed.snapshot.participants.keys().chain(
-                observed
-                    .snapshot
-                    .publications
-                    .values()
-                    .map(|p| &p.participant_id),
-            ) {
+            // An installed receiver can precede both the independent catalog
+            // cut and the publisher's admission response.
+            let sources = observed
+                .snapshot
+                .publications
+                .values()
+                .chain(observed.snapshot.video_mapping.values())
+                .chain(observed.snapshot.audio_mapping.values());
+            for id in observed
+                .snapshot
+                .participants
+                .keys()
+                .chain(sources.clone().map(|p| &p.participant_id))
+            {
                 if !allowed.contains(id)
                     && !self.admitting.is_empty()
                     && !self.bindings.iter().any(|b| b.expected.id.as_str() == *id)
@@ -222,31 +240,17 @@ impl Transition {
                     allowed.insert(id.clone());
                 }
             }
-            for publication in observed.snapshot.publications.values() {
-                let (kind, label) = match publication.kind {
-                    pulsebeam_agent_native::agent_core::MediaKind::Video => {
-                        (pulsebeam::entity::TrackKind::Video, "video")
-                    }
-                    pulsebeam_agent_native::agent_core::MediaKind::Audio => {
-                        (pulsebeam::entity::TrackKind::Audio, "audio")
-                    }
+            for publication in sources {
+                let label = match publication.kind {
+                    pulsebeam_agent_core::MediaKind::Video => "video",
+                    pulsebeam_agent_core::MediaKind::Audio => "audio",
                 };
                 ensure!(
                     publication.track_id == label,
                     "unexpected history publication label"
                 );
                 if !self.bindings.iter().any(|b| {
-                    b.expected.room == handle.room_name
-                        && b.expected.id.as_str() == publication.participant_id
-                        && (match publication.kind {
-                            pulsebeam_agent_native::agent_core::MediaKind::Video => {
-                                b.expected.video
-                            }
-                            pulsebeam_agent_native::agent_core::MediaKind::Audio => {
-                                b.expected.audio
-                            }
-                        })
-                        && b.expected.publication_id(kind, label).as_str() == publication.id
+                    b.expected.room == handle.room_name && b.expected.media.contains(publication)
                 }) {
                     ensure!(
                         !self.admitting.is_empty(),
@@ -256,11 +260,23 @@ impl Transition {
                         handle.room_name,
                         publication.participant_id.clone(),
                         publication.id.clone(),
+                        publication.kind,
                     ));
                 }
             }
-            ApplicationStateOracle::check_client_safety(&observed, &allowed)
-                .with_context(|| format!("transition observer={name}"))?;
+            ApplicationStateOracle::check_client_safety(&observed, &allowed, |source| {
+                self.bindings.iter().any(|binding| {
+                    binding.retired.is_none()
+                        && binding.expected.room == handle.room_name
+                        && binding.expected.media.contains(source)
+                }) || self.unresolved_publications.contains(&(
+                    handle.room_name,
+                    source.participant_id.clone(),
+                    source.id.clone(),
+                    source.kind,
+                ))
+            })
+            .with_context(|| format!("transition observer={name}"))?;
             for bound in self.bindings.iter().filter(|b| {
                 b.crashed
                     && b.retired
@@ -290,6 +306,15 @@ impl Transition {
                         "crashed participant exceeded client retirement bound at {name}"
                     );
                 }
+                ensure!(
+                    observed
+                        .snapshot
+                        .video_mapping
+                        .values()
+                        .chain(observed.snapshot.audio_mapping.values())
+                        .all(|source| !bound.expected.media.contains(source)),
+                    "crashed source remained installed at {name}"
+                );
             }
             // Catalog removal is terminal within one admission. A rebuilt client's fresh
             // Catalog has a new source key, unlike independently lagging shard imports.
@@ -333,9 +358,9 @@ impl Transition {
             let deadline =
                 bound.retired.context("crashed owner not retired")? + CRASH_RETIREMENT_BUDGET;
             tokio::time::timeout_at(deadline.into(), async {
-                while observation(&handles["continuing"])
-                    .is_none_or(|o| o.snapshot.participants.contains_key(&id))
-                {
+                while observation(&handles["continuing"]).is_none_or(|o| {
+                    !o.catalog_complete || o.snapshot.participants.contains_key(&id)
+                }) {
                     self.wait(handles, Duration::from_millis(10)).await?;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -361,9 +386,12 @@ impl Transition {
             .publication_id(pulsebeam::entity::TrackKind::Video, "video")
             .as_str();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !observation(&handles["viewer"])
-                .is_some_and(|o| o.snapshot.publications.contains_key(&fresh_id))
-            {
+            // The independent crash witness must see this incarnation before
+            // a later complete cut can prove its withdrawal.
+            while !["viewer", "continuing"].iter().all(|name| {
+                observation(&handles[*name])
+                    .is_some_and(|o| o.snapshot.publications.contains_key(&fresh_id))
+            }) {
                 self.wait(handles, Duration::from_millis(10)).await?;
             }
             Ok::<_, anyhow::Error>(())

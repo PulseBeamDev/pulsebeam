@@ -263,6 +263,15 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
     let client = subnet_ip(subnet, 5);
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
         .hosts(ips.into_iter().chain([client]))?;
+    // Compare one and two shaped hops with the same background delay.
+    // Independent 0..100 ms jitter can overwhelm the 35 ms hop under test.
+    let baseline = Duration::from_millis(10);
+    for (from, to) in [(client, ips[0]), (ips[2], client)]
+        .into_iter()
+        .chain(EDGES.map(|(from, to)| (ips[from], ips[to])))
+    {
+        sim.latency(from, to, baseline..=baseline)?;
+    }
     let root = tempfile::tempdir()?;
     let mut fixture = Fixture {
         roles: vec![Router, Router, Edge, Edge],

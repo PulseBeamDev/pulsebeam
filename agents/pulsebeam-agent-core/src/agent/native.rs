@@ -310,6 +310,15 @@ fn media_want(
     })
 }
 
+fn media_publication(track: &state::Track, kind: crate::MediaKind) -> crate::Publication {
+    crate::Publication {
+        id: track.publication_id.clone(),
+        participant_id: track.participant_id.clone(),
+        kind,
+        track_id: track.track_id.clone(),
+    }
+}
+
 pub(super) fn kind(track: &state::Track) -> state::TrackKind {
     match track.kind {
         Some(state::track::Kind::Audio(_)) => state::TrackKind::Audio,
@@ -2603,7 +2612,10 @@ impl Agent {
                                 .and_then(|live| live.track.as_ref())
                         };
                         if let Some(track) = track {
-                            mappings.insert(coordinate.media_index, track.publication_id.clone());
+                            mappings.insert(
+                                coordinate.media_index,
+                                media_publication(track, slot.kind()),
+                            );
                         } else {
                             mappings.remove(&coordinate.media_index);
                         }
@@ -2744,15 +2756,9 @@ impl Agent {
             return;
         };
         if let Some(kind) = spec.media_kind() {
-            self.snapshot.publications.insert(
-                id.into(),
-                crate::Publication {
-                    id: id.into(),
-                    participant_id: track.participant_id.clone(),
-                    kind,
-                    track_id: track.track_id.clone(),
-                },
-            );
+            self.snapshot
+                .publications
+                .insert(id.into(), media_publication(track, kind));
         }
         if let Some(participant) = active
             .state

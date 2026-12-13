@@ -1312,14 +1312,7 @@ impl ParticipantShared {
             }
         }
         let mut sources = self.interval_audio_sources.lock().unwrap();
-        for (index, id) in &observation.snapshot.audio_mapping {
-            // Installed receivers can outlive discovery until explicit retirement.
-            let publication = observation
-                .snapshot
-                .publications
-                .get(id)
-                .or_else(|| observation.owned_receiver_publication(*index, id))
-                .context("public audio assignment has no publication or owned receiver")?;
+        for publication in observation.snapshot.audio_mapping.values() {
             anyhow::ensure!(
                 publication.kind == pulsebeam_agent_native::agent_core::MediaKind::Audio,
                 "public audio assignment has the wrong kind"
@@ -4049,7 +4042,7 @@ async fn execute_plan(
                         snapshot
                             .video_mapping
                             .values()
-                            .any(|id| id == &publication_id)
+                            .any(|source| source.id == publication_id)
                             && snapshot.publications.get(&publication_id).is_some_and(
                                 |publication| {
                                     publication.kind
@@ -4073,7 +4066,7 @@ async fn execute_plan(
                         *snapshot
                             .video_mapping
                             .iter()
-                            .find(|(_, id)| *id == &publication_id)
+                            .find(|(_, source)| source.id == publication_id)
                             .context("publication has no receiver")?
                             .0,
                     )
@@ -5371,10 +5364,11 @@ fn current_audio_catalog(handle: &ParticipantHandle) -> anyhow::Result<BTreeMap<
         .map(|track| {
             let publication = snapshot
                 .publications
-                .get(track)
+                .get(&track.id)
+                .filter(|source| *source == track)
                 .context("audio assignment has no catalog publication")?;
             Ok((
-                track.as_str().to_owned(),
+                track.id.clone(),
                 publication.participant_id.as_str().to_owned(),
             ))
         })

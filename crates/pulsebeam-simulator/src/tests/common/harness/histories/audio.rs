@@ -94,7 +94,7 @@ pub(super) async fn progress(
                     .snapshot
                     .audio_mapping
                     .values()
-                    .cloned()
+                    .map(|source| source.id.clone())
                     .collect::<BTreeSet<_>>();
                 ensure!(pinned.is_subset(&mapped), "audio preference not applied");
                 if !observed.automatic_audio {

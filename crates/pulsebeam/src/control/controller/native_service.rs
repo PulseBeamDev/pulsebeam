@@ -997,6 +997,7 @@ impl ControllerActor {
         if participant != meta.origin || publisher.scope.joined_room() != Some(meta.room) {
             return;
         }
+        self.announce_ownership_change();
         self.notify_scoped_source_changed(meta);
         if appeared {
             self.wake_exact_source_waits(meta);

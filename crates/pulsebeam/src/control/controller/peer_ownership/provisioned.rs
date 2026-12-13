@@ -289,6 +289,12 @@ impl Peer {
             .is_some_and(|assoc| assoc.network == peer)
     }
 
+    pub(in crate::control::controller) fn ownership_changed(&mut self) {
+        if let Some(association) = &mut self.association {
+            association.wan_refresh.announce = true;
+        }
+    }
+
     pub(in crate::control) fn request_media_refresh(
         &self,
         interest: crate::route::fabric::network_repair::MediaInterest,

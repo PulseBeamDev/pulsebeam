@@ -183,7 +183,7 @@ impl Agent {
             .as_ref()
             .is_some_and(|state| state.status == SelectorStatus::Complete);
         let installed = status.as_ref().is_some_and(|state| {
-            active_agent(self).is_some_and(|active| {
+            self.authorized_session().is_some_and(|active| {
                 state.matches.iter().any(|source| {
                     super::native::logical_payload_ready(
                         active,
@@ -286,8 +286,21 @@ impl Agent {
                 ),
             };
         } else {
-            revisions = publication_revisions(self, track_id);
-            outcome = publication_outcome(self, track_id);
+            let resource = Resource::Publication {
+                kind: wire::TrackKind::Data,
+                track_id: track_id.into(),
+            };
+            revisions = self.authorized_session().map_or((0, None, None), |active| {
+                installed_revisions(active, &resource)
+            });
+            let admission = self.publication_admission(&resource);
+            outcome = (
+                admission.status,
+                admission.evaluation_pending,
+                admission.error,
+                admission.execution,
+                admission.execution_error,
+            );
         }
         let (evaluated_revision, accepted_revision, rejected_revision) = revisions;
         let (admission, admission_pending, error, execution, execution_error) = outcome;
@@ -312,24 +325,23 @@ impl Agent {
                 .cloned(),
         })
     }
+
+    pub(super) fn authorized_session(&self) -> Option<&super::LegacySession> {
+        self.active
+            .as_ref()
+            .and_then(super::Session::legacy)
+            .filter(|active| {
+                !active.signaling_terminal
+                    && !active.state.terminal()
+                    && active
+                        .state
+                        .session()
+                        .is_some_and(|session| session.authorization.is_some())
+            })
+    }
 }
 
-fn active_agent(agent: &Agent) -> Option<&super::LegacySession> {
-    agent
-        .active
-        .as_ref()
-        .and_then(super::Session::legacy)
-        .filter(|active| {
-            !active.signaling_terminal
-                && !active.state.terminal()
-                && active
-                    .state
-                    .session()
-                    .is_some_and(|session| session.authorization.is_some())
-        })
-}
-
-fn permission_revoked(state: &wire::ConfirmedState) -> bool {
+pub(super) fn permission_revoked(state: &wire::ConfirmedState) -> bool {
     matches!(state.value.as_ref(), Some(wire::confirmed_state::Value::Absent(absent))
         if absent.reason() == wire::AbsenceReason::PermissionRevoked)
 }
@@ -357,7 +369,7 @@ fn receiver_revisions(
     kind: wire::TrackKind,
     publication_id: Option<&str>,
 ) -> (u64, Option<u64>, Option<u64>) {
-    let Some(active) = active_agent(agent) else {
+    let Some(active) = agent.authorized_session() else {
         return (0, None, None);
     };
     if let Some(resource) = super::native::logical_resource(active, selector, kind) {
@@ -393,49 +405,25 @@ fn receiver_revisions(
         {
             continue;
         }
-        let confirmed = active.state.confirmed(resource);
-        let evaluation = active.state.evaluation(resource);
-        let accepted = confirmed.filter(|state| {
-            matches!(
-                state.value.as_ref(),
-                Some(wire::confirmed_state::Value::Owned(_))
-            )
-        });
-        let rejected = evaluation.filter(|state| {
-            state.rejection.is_some()
-                || matches!(state.value.as_ref(), Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason() == wire::AbsenceReason::PermissionRevoked)
-        });
-        return (
-            evaluation
-                .or(confirmed)
-                .map_or(0, |state| state.evaluated_revision),
-            accepted.map(|state| state.evaluated_revision),
-            rejected.map(|state| state.evaluated_revision),
-        );
+        return installed_revisions(active, resource);
     }
     (0, None, None)
 }
 
-fn publication_revisions(agent: &Agent, track_id: &str) -> (u64, Option<u64>, Option<u64>) {
-    let Some(active) = active_agent(agent) else {
-        return (0, None, None);
-    };
-    let resource = Resource::Publication {
-        kind: wire::TrackKind::Data,
-        track_id: track_id.into(),
-    };
-    let confirmed = active.state.confirmed(&resource);
-    let evaluation = active.state.evaluation(&resource);
+fn installed_revisions(
+    active: &super::LegacySession,
+    resource: &Resource,
+) -> (u64, Option<u64>, Option<u64>) {
+    let confirmed = active.state.confirmed(resource);
+    let evaluation = active.state.evaluation(resource);
     let accepted = confirmed.filter(|state| {
         matches!(
             state.value.as_ref(),
             Some(wire::confirmed_state::Value::Owned(_))
         )
     });
-    let rejected = evaluation.filter(|state| {
-        state.rejection.is_some()
-            || matches!(state.value.as_ref(), Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason() == wire::AbsenceReason::PermissionRevoked)
-    });
+    let rejected =
+        evaluation.filter(|state| state.rejection.is_some() || permission_revoked(state));
     (
         evaluation
             .or(confirmed)
@@ -446,12 +434,12 @@ fn publication_revisions(agent: &Agent, track_id: &str) -> (u64, Option<u64>, Op
 }
 
 fn source_format(agent: &Agent, publication_id: Option<&str>) -> Option<EffectiveMediaFormat> {
-    let track = active_agent(agent)?.state.source(publication_id?)?;
+    let track = agent.authorized_session()?.state.source(publication_id?)?;
     EffectiveMediaFormat::from_track(track)
 }
 
 fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate::DataDelivery> {
-    let active = active_agent(agent)?;
+    let active = agent.authorized_session()?;
     let value = active
         .state
         .evaluation(&Resource::LogicalData(selector.clone()))?
@@ -471,7 +459,7 @@ fn source_state(
     selector: &crate::TrackSelector,
     kind: wire::TrackKind,
 ) -> (SubscriptionSourceStatus, Option<String>, Option<ErrorInfo>) {
-    let Some(active) = active_agent(agent) else {
+    let Some(active) = agent.authorized_session() else {
         return (SubscriptionSourceStatus::Pending, None, None);
     };
     let Some(evaluation) = super::native::logical_resource(active, selector, kind)
@@ -537,7 +525,7 @@ pub(super) fn collection_receiver_error(
     agent: &Agent,
     source: &super::SelectorMatch,
 ) -> Option<ErrorInfo> {
-    let active = active_agent(agent)?;
+    let active = agent.authorized_session()?;
     let kind = match source.kind {
         super::SelectorTrackKind::Audio => wire::TrackKind::Audio,
         super::SelectorTrackKind::Video => wire::TrackKind::Video,
@@ -559,7 +547,7 @@ fn receiver_outcome(
     PublicationExecution,
     Option<ErrorInfo>,
 ) {
-    let Some(active) = active_agent(agent) else {
+    let Some(active) = agent.authorized_session() else {
         let failure = agent
             .snapshot()
             .terminal_failure
@@ -654,7 +642,7 @@ fn receiver_outcome(
                 return (
                     PublicationAdmissionStatus::Admitted,
                     true,
-                    execution_status(live.execution()),
+                    live.execution().into(),
                     live.execution_failure
                         .as_ref()
                         .map(super::publication::publication_failure),
@@ -667,7 +655,7 @@ fn receiver_outcome(
                 return (
                     PublicationAdmissionStatus::Admitted,
                     false,
-                    execution_status(live.execution()),
+                    live.execution().into(),
                     live.execution_failure
                         .as_ref()
                         .map(super::publication::publication_failure),
@@ -681,7 +669,7 @@ fn receiver_outcome(
             );
         }
         if let Some(wire::confirmed_state::Value::Owned(live)) = confirmed.value.as_ref() {
-            let execution = execution_status(live.execution());
+            let execution = live.execution().into();
             let error = live
                 .execution_failure
                 .as_ref()
@@ -708,7 +696,7 @@ fn admission_error(
     kind: wire::TrackKind,
     publication_id: Option<&str>,
 ) -> Option<ErrorInfo> {
-    let active = active_agent(agent)?;
+    let active = agent.authorized_session()?;
     if let Some(resource) = super::native::logical_resource(active, selector, kind) {
         return active
             .state
@@ -745,82 +733,15 @@ fn admission_error(
     None
 }
 
-fn publication_outcome(
-    agent: &Agent,
-    track_id: &str,
-) -> (
-    PublicationAdmissionStatus,
-    bool,
-    Option<ErrorInfo>,
-    PublicationExecution,
-    Option<ErrorInfo>,
-) {
-    let Some(active) = active_agent(agent) else {
-        return (
-            PublicationAdmissionStatus::Pending,
-            true,
-            None,
-            PublicationExecution::Unavailable,
-            None,
-        );
-    };
-    let resource = Resource::Publication {
-        kind: wire::TrackKind::Data,
-        track_id: track_id.into(),
-    };
-    let evaluation = active.state.evaluation(&resource);
-    let confirmed = active.state.confirmed(&resource);
-    let error = evaluation
-        .and_then(|state| state.rejection.as_ref())
-        .map(super::publication::publication_failure);
-    if let Some(wire::confirmed_state::Value::Absent(absent)) =
-        evaluation.and_then(|state| state.value.as_ref())
-        && absent.reason() == wire::AbsenceReason::PermissionRevoked
-    {
-        return (
-            PublicationAdmissionStatus::Rejected,
-            false,
-            Some(ErrorInfo::new(
-                crate::ffi::ErrorCode::PermissionDenied,
-                "Data publication permission was revoked",
-            )),
-            PublicationExecution::Unavailable,
-            None,
-        );
-    }
-    if let Some(wire::confirmed_state::Value::Owned(live)) =
-        confirmed.and_then(|state| state.value.as_ref())
-    {
-        return (
-            PublicationAdmissionStatus::Admitted,
-            evaluation.is_none(),
-            error,
-            execution_status(live.execution()),
-            live.execution_failure
-                .as_ref()
-                .map(super::publication::publication_failure),
-        );
-    }
-    (
-        if error.is_some() {
-            PublicationAdmissionStatus::Rejected
-        } else {
-            PublicationAdmissionStatus::Pending
-        },
-        evaluation.is_none(),
-        error,
-        PublicationExecution::Unavailable,
-        None,
-    )
-}
-
-fn execution_status(status: wire::ExecutionStatus) -> PublicationExecution {
-    match status {
-        wire::ExecutionStatus::Disabled => PublicationExecution::Disabled,
-        wire::ExecutionStatus::Installed => PublicationExecution::Installed,
-        wire::ExecutionStatus::Failed => PublicationExecution::Failed,
-        wire::ExecutionStatus::WaitingForSource | wire::ExecutionStatus::Unspecified => {
-            PublicationExecution::Unavailable
+impl From<wire::ExecutionStatus> for PublicationExecution {
+    fn from(status: wire::ExecutionStatus) -> Self {
+        match status {
+            wire::ExecutionStatus::Disabled => PublicationExecution::Disabled,
+            wire::ExecutionStatus::Installed => PublicationExecution::Installed,
+            wire::ExecutionStatus::Failed => PublicationExecution::Failed,
+            wire::ExecutionStatus::WaitingForSource | wire::ExecutionStatus::Unspecified => {
+                PublicationExecution::Unavailable
+            }
         }
     }
 }

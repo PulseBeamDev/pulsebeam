@@ -820,6 +820,7 @@ impl SimClientBuilder {
             video_operation: 0,
             catalog_watch: None,
             catalog_revision: None,
+            catalog_complete: false,
             catalog: BTreeMap::new(),
             catalog_participants: BTreeMap::new(),
             discovered_tracks: HashSet::new(),
@@ -3485,9 +3486,13 @@ impl ReceiverObservation {
         let publication = remote
             .source_track_id()
             .and_then(|id| {
-                snapshot
-                    .publications
-                    .get(id)
+                let mappings = match kind {
+                    MediaKind::Audio => &snapshot.audio_mapping,
+                    MediaKind::Video => &snapshot.video_mapping,
+                };
+                mappings
+                    .values()
+                    .find(|publication| publication.id == id)
                     .or_else(|| known_publication.filter(|publication| publication.id == id))
             })
             .filter(|publication| publication.kind == kind)
@@ -3537,6 +3542,7 @@ impl Drop for ReceiverObservation {
 pub struct ClientObservation {
     pub admission: Option<pulsebeam::entity::ConnectionId>,
     pub snapshot: pulsebeam_agent_native::agent_core::Snapshot,
+    pub catalog_complete: bool,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
     pub data_publishers:
         BTreeMap<TopicPublisher, pulsebeam_agent_native::agent_core::ffi::DataPublicationState>,
@@ -3660,6 +3666,7 @@ pub struct ClientContext {
     keyframe_recovery: Arc<Mutex<KeyframeRecoveryProbe>>,
     catalog_watch: Option<(String, pulsebeam_agent_native::Watch)>,
     catalog_revision: Option<u64>,
+    catalog_complete: bool,
     catalog: BTreeMap<String, (CatalogPublication, String)>,
     catalog_participants: BTreeMap<String, pulsebeam_agent_native::agent_core::Participant>,
     pub discovered_tracks: HashSet<String>,
@@ -3717,6 +3724,7 @@ impl ClientContext {
             .map(|(_, connection)| connection);
         ClientObservation {
             admission,
+            catalog_complete: self.catalog_complete,
             snapshot,
             owned_receivers: self
                 .owned_receivers
@@ -3840,11 +3848,7 @@ impl ClientContext {
         self.remote_tracks = snapshot
             .video_mapping
             .values()
-            .filter_map(|publication_id| {
-                self.catalog.get(publication_id).map(|(publication, _)| {
-                    (publication.participant_id.clone(), publication_id.clone())
-                })
-            })
+            .map(|publication| (publication.participant_id.clone(), publication.id.clone()))
             .collect();
         self.sync_video_desired(&snapshot).await?;
         self.sync_audio_desired(&snapshot, self.desired.audio.clone(), self.automatic_audio)
@@ -3852,12 +3856,13 @@ impl ClientContext {
     }
 
     fn refresh_catalog(&mut self, room: Option<&str>) -> anyhow::Result<bool> {
-        use pulsebeam_agent_native::agent_core::ffi::CatalogPublicationKind;
+        use pulsebeam_agent_native::agent_core::ffi::{CatalogPublicationKind, WatchStatus};
 
         let room_changed = self.catalog_watch.as_ref().map(|(room, _)| room.as_str()) != room;
         if room_changed {
             self.catalog_watch = None;
             self.catalog_revision = None;
+            self.catalog_complete = false;
             self.catalog.clear();
             self.data_catalog.clear();
             self.catalog_participants.clear();
@@ -3877,6 +3882,7 @@ impl ClientContext {
             return Ok(false);
         }
         self.catalog_revision = Some(state.observation_revision);
+        self.catalog_complete = state.status == WatchStatus::Live && state.page.is_some();
         self.catalog.clear();
         self.data_catalog.clear();
         self.catalog_participants.clear();
@@ -4899,7 +4905,7 @@ impl SimClient {
             .borrow()
             .audio_mapping
             .iter()
-            .map(|(index, source)| (generation, *index, source.clone()))
+            .map(|(index, source)| (generation, *index, source.id.clone()))
             .collect();
         self.audio_observers.retain(|key, task| {
             if wanted.contains(key) {

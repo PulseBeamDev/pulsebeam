@@ -4343,6 +4343,8 @@ impl ControllerActor {
         if let Some(lease) = authorization {
             self.record_admitted_authorization(participant_id, connection_id, lease);
         }
+        // The claim occupies the endpoint even before any source is ready.
+        self.announce_ownership_change();
         self.reconcile_peer_source_changes(
             BTreeSet::from([endpoint]),
             pulsebeam_runtime::time::Instant::now(),
@@ -4355,6 +4357,12 @@ impl ControllerActor {
             }
         }
         Ok(previous)
+    }
+
+    fn announce_ownership_change(&mut self) {
+        for peer in &mut self.provisioned_peers {
+            peer.ownership_changed();
+        }
     }
 
     fn record_admitted_authorization(

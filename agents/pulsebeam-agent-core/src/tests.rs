@@ -3445,8 +3445,8 @@ fn native_snapshot_discovery_and_owned_receiver_lifetimes_are_independent() {
         .map(|target| target.receiver_installed(&participant, &tracks))
         .collect();
     observe(&mut agent, generation, channel, installations);
-    assert_eq!(agent.snapshot().video_mapping[&4], "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert!(drain_notifications(&mut agent).contains(&Notification::SnapshotChanged));
     assert!(agent.next_effect_after_turn().is_none());
 
@@ -3525,8 +3525,8 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
             vec![target.receiver_installed(&participant, &tracks)],
         );
     }
-    assert_eq!(agent.snapshot().video_mapping[&4], "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     let video = targets
         .iter()
         .find(|target| {
@@ -3539,7 +3539,7 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     let waiting = video.offer(1, Some(tracks[0].clone()), None);
     native_connection::observe(&mut agent, generation, channel, vec![waiting]);
     assert!(agent.snapshot().video_mapping.is_empty());
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     agent
         .command(AgentCommand::ReplaceDesired(native_media::scoped_desired(
             1,
@@ -3547,8 +3547,8 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
         .unwrap();
     assert!(agent.next_effect_after_turn().is_none());
     native_connection::observe(&mut agent, generation, channel, vec![installed]);
-    assert_eq!(agent.snapshot().video_mapping[&4], "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert_eq!(agent.snapshot().publications.len(), 2);
     assert_eq!(agent.snapshot().generation, Some(generation));
     assert!(agent.next_effect_after_turn().is_none());
@@ -3572,7 +3572,7 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
         agent.snapshot().video_mapping.is_empty(),
         "local failure cuts off mapping before server response"
     );
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert!(drain_notifications(&mut agent).contains(&Notification::SnapshotChanged));
     native_media::finish_retirements(&mut agent, generation, &["rv0"], &[]);
     let reports = native_media::next_reports(&mut agent, generation, channel);
@@ -3620,8 +3620,8 @@ fn discovery_withdrawal_preserves_owned_receivers_until_explicit_retirement() {
     observe(&mut agent, generation, channel, withdrawals);
     assert!(agent.snapshot().participants.is_empty());
     assert!(agent.snapshot().publications.is_empty());
-    assert_eq!(agent.snapshot().video_mapping[&4], "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert!(agent.next_effect_after_turn().is_none());
     let mut changed = native_media::scoped_desired(2);
     changed.video[0].height = 1080;
@@ -3653,8 +3653,8 @@ fn discovery_withdrawal_preserves_owned_receivers_until_explicit_retirement() {
     );
     native_media::discover_receivers(&mut agent, generation, channel);
     assert!(agent.next_effect_after_turn().is_none());
-    assert_eq!(agent.snapshot().video_mapping[&4], "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2], "audio-track");
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     changed.revision = 3;
     changed.video.clear();
     changed.audio.selected.clear();
@@ -3763,7 +3763,7 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
                 MediaKind::Video => &snapshot.video_mapping,
                 MediaKind::Audio => &snapshot.audio_mapping,
             };
-            indexes.get(&index).cloned()
+            indexes.get(&index).map(|source| source.id.clone())
         };
         let old = mapping(&agent, old_index).unwrap();
         observe(

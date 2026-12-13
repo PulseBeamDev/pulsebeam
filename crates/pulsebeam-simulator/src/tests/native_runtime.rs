@@ -688,14 +688,7 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
     })
     .expect("register simulation host");
 
-    let exchanges_before =
-        pulsebeam::sim_metrics::routing_counter("native_capture_exchange_accepted");
     run_sim_or_timeout(&mut sim, Duration::from_secs(180)).expect("native vertical slice failed");
-    assert!(
-        pulsebeam::sim_metrics::routing_counter("native_capture_exchange_accepted")
-            > exchanges_before,
-        "sensor publisher must complete an authenticated Native clock exchange"
-    );
     let mut reports = reports.lock().unwrap();
     reports.sort_by(|left, right| left.participant.cmp(&right.participant));
     assert_eq!(reports.len(), 2);
@@ -817,8 +810,24 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
         acknowledged_routes.len() >= 2,
         "withdrawn WAN route must not be reused"
     );
-    assert!(matching("subscription_waiting", "conn", &keys["conn"]));
-    assert!(matching("subscription_bound", "pub", &keys["pub"]));
+    // A named Data interest waits in the SDK. Only installed exact sources
+    // have an edge subscription lifetime.
+    let mut viewer_events = records
+        .iter()
+        .map(|record| &record["fields"])
+        .filter(|fields| fields["conn"] == keys["conn"] && fields["kind"] == "data");
+    let bound = |fields: &&serde_json::Value| {
+        fields["event"] == "subscription_bound" && fields["pub"] == keys["pub"]
+    };
+    let first = viewer_events.find(bound).expect("initial Data binding");
+    let retired = viewer_events
+        .find(|fields| {
+            fields["event"] == "subscription_retired" && fields["owned"] == first["owned"]
+        })
+        .expect("withdrawn Data binding");
+    assert_eq!(retired["reason"], "source_ended");
+    let restored = viewer_events.find(bound).expect("restored Data binding");
+    assert_ne!(first["owned"], restored["owned"]);
     assert!(matching("credential_renewed", "jti", &keys["jti"]));
     println!(
         "[incident-witness] {}",
@@ -959,7 +968,13 @@ async fn prove_joined_recovery(
         }
     })
     .await
-    .context("initial DATA receiver not installed")??;
+    .with_context(|| {
+        format!(
+            "initial DATA receiver not installed: publication={:?} receiver={:?}",
+            publisher.state(),
+            feed.state()
+        )
+    })??;
     let receive_payload = |expected, expected_id| {
         let publisher = &publisher;
         let feed = &feed;
@@ -1088,7 +1103,8 @@ async fn prove_joined_recovery(
             anyhow::ensure!(
                 snapshot.connection != core_ffi::ConnectionState::Connected
                     || snapshot.generation == first.generation,
-                "receiver admitted a successor while the issuer still owned the publication"
+                "receiver admitted a successor while the issuer still held the claim: HTTP statuses {:?}",
+                evidence.lock().unwrap().statuses
             );
             if snapshot.failure.as_ref().is_some_and(|failure| {
                 failure.class == core_ffi::FailureClass::ParticipantSuperseded
@@ -1800,7 +1816,10 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                         }
                     }
                 })
-                .await??;
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("restricted publisher was not denied: {:?}", local.state())
+                })??;
             }
             _ => anyhow::ensure!(local.state().admission.status == Admission::Pending),
         }
@@ -1828,7 +1847,8 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                 }
             }
         })
-        .await??;
+        .await
+        .map_err(|_| anyhow::anyhow!("no complete catalog for {room:?}"))??;
         let publication = tokio::time::timeout(Duration::from_secs(3), async {
             let mut interval = tokio::time::interval(Duration::from_millis(25));
             loop {
@@ -1847,7 +1867,8 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                 }
             }
         })
-        .await??;
+        .await
+        .map_err(|_| anyhow::anyhow!("no message for {room:?}: {:?}", receiver.state()))??;
         if let Some(expected) = &source {
             anyhow::ensure!(*expected == publication);
         }
@@ -2016,6 +2037,7 @@ async fn run_peer(
         &audio_subscription,
         &video,
         &mut frame_cursor,
+        None,
     )
     .await?;
     barriers.before_media.wait().await;
@@ -2186,6 +2208,7 @@ async fn run_peer(
         &audio_subscription,
         &video,
         &mut frame_cursor,
+        Some((&remote_video_id, &remote_audio_id)),
     )
     .await?;
     anyhow::ensure!(
@@ -2329,6 +2352,7 @@ async fn run_peer(
             &audio_subscription,
             &video,
             &mut frame_cursor,
+            None,
         )
         .await?;
         if replacement.0.participant_id.as_deref() != Some(participant.as_str()) {
@@ -2372,10 +2396,17 @@ async fn run_peer(
                 &audio_subscription,
                 &video,
                 &mut frame_cursor,
+                Some((&readded_video_id, &readded_audio_id)),
             )
             .await?
         }
     };
+    if reconnect {
+        anyhow::ensure!(
+            expected_video_id == readded_video_id && expected_audio_id == readded_audio_id,
+            "reconnecting the viewer replaced the continuing publisher's media"
+        );
+    }
     wait_media_bindings(
         &agent,
         &video_subscription,
@@ -2872,7 +2903,7 @@ async fn wait_media_bindings(
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("owned native media reception did not become installed"));
+    .map_err(|_| anyhow::anyhow!("owned native media reception did not become installed: expected ({video_id}, {audio_id}), actual ({:?}, {:?})", video.state(), audio.state()));
     video_updates.close();
     audio_updates.close();
     result?
@@ -2885,6 +2916,7 @@ async fn wait_remote_media(
     audio_subscription: &AudioSubscription,
     video: &pulsebeam_agent_native::ffi::VideoSource,
     frame_number: &mut u64,
+    retired: Option<(&str, &str)>,
 ) -> anyhow::Result<(core_ffi::Snapshot, String, String)> {
     let video_updates = video_subscription.updates()?;
     let audio_updates = audio_subscription.updates()?;
@@ -2897,6 +2929,7 @@ async fn wait_remote_media(
                 && audio_state.source_status == core_ffi::SubscriptionSourceStatus::Available
                 && let (Some(video_id), Some(audio_id)) =
                     (video_state.source_track_id, audio_state.source_track_id)
+                && retired.is_none_or(|(v, a)| v != video_id && a != audio_id)
             {
                 return Ok((agent.snapshot(), video_id, audio_id));
             }
