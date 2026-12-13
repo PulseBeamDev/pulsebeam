@@ -4,11 +4,30 @@ use crate::ffi::{
     SubscriptionSourceStatus as Source,
 };
 use crate::tests::{
-    RunReconciliation,
-    native_connection::{self, connected, observe, receive_control_packet},
+    control::{Control, connected},
+    native_connection::{self, receive_control_packet},
 };
 use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSelector, TrackSpec};
-use pulsebeam_proto::state::{self, codec};
+use pulsebeam_proto::state::{
+    self,
+    control_result::Outcome,
+    control_source_lookup_result::Outcome as Lookup,
+    datagram::{self, MAX_CONTROL_BYTES, Request},
+};
+
+fn track(participant: &str, publication_id: &str) -> state::Track {
+    state::Track {
+        publication_id: publication_id.into(),
+        participant_id: participant.into(),
+        room_id: "room".into(),
+        track_id: "events".into(),
+        kind: Some(state::track::Kind::Data(state::DataTrack {
+            byte_record: true,
+            delivery: state::DataDelivery::Lossy.into(),
+            ..Default::default()
+        })),
+    }
+}
 
 fn data_spec() -> TrackSpec {
     TrackSpec::Data {
@@ -17,14 +36,8 @@ fn data_spec() -> TrackSpec {
     }
 }
 
-fn publication() -> (
-    Agent,
-    Generation,
-    ChannelId,
-    u64,
-    native_connection::PreparedData,
-) {
-    let (mut agent, generation, channel) = connected(Default::default());
+fn publication() -> (Agent, Control, u64, state::ResourceRequest) {
+    let (mut agent, control) = connected();
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
             spec: data_spec(),
@@ -48,55 +61,25 @@ fn publication() -> (
             mode: DataDelivery::Unreliable
         }]
     );
-    let prepared = native_connection::prepare_data(&mut agent, generation, channel);
-    (agent, generation, channel, owner, prepared)
+    let request = control.prepare_data(&mut agent);
+    (agent, control, owner, request)
 }
 
-fn reject(revision: u64, value: state::confirmed_state::Value) -> state::ConfirmedState {
-    state::ConfirmedState {
-        evaluated_revision: revision,
-        rejection: Some(state::Failure {
-            code: state::FailureCode::PermissionDenied as i32,
-            diagnostic: "private diagnostic".into(),
-        }),
-        value: Some(value),
-    }
-}
-
-fn reply(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-    reference: u64,
-    confirmation: state::ConfirmedState,
-) {
-    observe(
-        agent,
-        generation,
-        channel,
-        vec![state::ServerStateRecord {
-            key: Some(state::ResourceKey {
-                key: Some(state::resource_key::Key::Owned(reference)),
-            }),
-            confirmed: Some(confirmation),
-        }],
-    );
+fn reject(code: state::FailureCode) -> Outcome {
+    Outcome::Failure(state::Failure {
+        code: code.into(),
+        diagnostic: "private diagnostic".into(),
+    })
 }
 
 #[test]
 fn rejected_first_data_publication_is_not_an_execution_failure() {
-    let (mut agent, generation, channel, owner, prepared) = publication();
-    reply(
+    let (mut agent, control, owner, request) = publication();
+    control.observe(
         &mut agent,
-        generation,
-        channel,
-        prepared.reference,
-        reject(
-            prepared.revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::CreateRejected as i32,
-            }),
-        ),
+        &request,
+        1,
+        reject(state::FailureCode::PermissionDenied),
     );
     let state = agent.data_publication_state(owner).unwrap();
     assert_eq!(state.admission, Admission::Rejected);
@@ -108,45 +91,36 @@ fn rejected_first_data_publication_is_not_an_execution_failure() {
 
 #[test]
 fn rejected_data_publication_update_retains_admitted_execution() {
-    let (mut agent, generation, channel, owner, prepared) = publication();
-    native_connection::confirm_publication(
+    let (mut agent, control, owner, request) = publication();
+    control.install(
         &mut agent,
-        generation,
-        channel,
-        &prepared,
-        native_connection::SOURCE,
+        &request,
+        1,
+        track("p1", native_connection::SOURCE),
     );
-    let mut spec = prepared.spec.clone();
-    spec.settings.as_mut().unwrap().enabled = Some(false);
     let resource = Resource::Publication {
         kind: state::TrackKind::Data,
         track_id: "events".into(),
     };
     let native = &mut agent.active.legacy_fixture_mut().state;
+
+    let mut spec = native.target_spec(&resource).unwrap().clone();
+    spec.settings.as_mut().unwrap().enabled = Some(false);
     native.stage(resource, Some(spec)).unwrap();
-    let frame = codec::decode_client(&native.next_frame().unwrap().unwrap()).unwrap();
-    let proposal = &frame.records[0];
-    assert_eq!(proposal.owned, prepared.reference);
-    let revision = proposal.desired.as_ref().unwrap().revision;
-    assert!(revision > prepared.revision);
-    let state::confirmed_state::Value::Owned(live) = native
-        .confirmed(&Resource::Publication {
-            kind: state::TrackKind::Data,
-            track_id: "events".into(),
-        })
-        .unwrap()
-        .value
-        .clone()
-        .unwrap()
-    else {
-        panic!("admitted publication");
+    agent.request_reconciliation();
+    let Request::Resource(update) = control.next(&mut agent) else {
+        panic!("update")
     };
-    reply(
+    let original = request.intent.as_ref().unwrap();
+    let change = update.intent.as_ref().unwrap();
+    assert_eq!(change.resource, original.resource);
+    assert!(change.revision > original.revision);
+    assert!(update.attachment.is_none());
+    control.observe(
         &mut agent,
-        generation,
-        channel,
-        prepared.reference,
-        reject(revision, state::confirmed_state::Value::Owned(live)),
+        &update,
+        2,
+        reject(state::FailureCode::PermissionDenied),
     );
     let state = agent.data_publication_state(owner).unwrap();
     assert_eq!(state.admission, Admission::Admitted);
@@ -173,57 +147,32 @@ fn receive(agent: &mut Agent, participant: &str) -> u64 {
     owner
 }
 
-fn receiver(
-    admit: bool,
-) -> (
-    Agent,
-    Generation,
-    ChannelId,
-    u64,
-    native_connection::PreparedData,
-) {
-    let (mut agent, generation, channel) = connected(Default::default());
+fn receiver(admit: bool) -> (Agent, Control, u64, state::ResourceRequest) {
+    let (mut agent, control) = connected();
     let owner = receive(&mut agent, "alice");
-    let subscriber = agent.snapshot().topics.subscribers[0].registration.clone();
-    let topics = crate::TopicRegistrations {
-        publishers: vec![],
-        subscribers: vec![subscriber.clone()],
+    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("lookup")
     };
-    native_connection::answer_source_lookup_batch(
-        &mut agent,
-        generation,
-        channel,
-        &topics,
-        Some("alice-track"),
-    );
-    let prepared = if admit {
-        native_connection::prepare_subscription(
-            &mut agent,
-            generation,
-            channel,
-            "alice-track",
-            &subscriber,
-        )
-    } else {
-        native_connection::prepare_data(&mut agent, generation, channel)
-    };
-    (agent, generation, channel, owner, prepared)
+    let track = track("alice", "alice-track");
+    control.lookup(&mut agent, query, Lookup::Track(track.clone()));
+    let request = control.prepare_data(&mut agent);
+    if admit {
+        control.install(&mut agent, &request, 1, track);
+    }
+    (agent, control, owner, request)
 }
 
 #[test]
 fn rejected_first_data_subscription_is_not_an_execution_failure() {
-    let (mut agent, generation, channel, owner, prepared) = receiver(false);
-    reply(
+    let (mut agent, control) = connected();
+    let owner = receive(&mut agent, "alice");
+    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("lookup")
+    };
+    control.lookup(
         &mut agent,
-        generation,
-        channel,
-        prepared.reference,
-        reject(
-            prepared.revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::CreateRejected as i32,
-            }),
-        ),
+        query,
+        Lookup::Refused(state::FailureCode::PermissionDenied.into()),
     );
     let state = agent.data_subscription_state(owner).unwrap();
     assert_eq!(state.source_status, Source::Rejected);
@@ -236,12 +185,15 @@ fn rejected_first_data_subscription_is_not_an_execution_failure() {
 
 #[test]
 fn closing_live_catalog_preserves_independently_owned_subscription() {
-    let (mut agent, generation, _, owner, _) = receiver(true);
+    let (mut agent, control, owner, _) = receiver(true);
     let before = agent.data_subscription_state(owner).unwrap();
     assert_eq!(before.admission, Admission::Admitted);
     assert_eq!(before.execution, Execution::Installed);
     let topics = agent.snapshot().topics.clone();
-    let catalog = agent.enable_shared_catalog(generation);
+    let Control {
+        generation,
+        channel: catalog,
+    } = control;
     let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(std::path::PathBuf::from);
     let room = if replay.is_some() {
         "catalog-source"
@@ -404,50 +356,48 @@ fn replay_catalog_watch(
 
 #[test]
 fn failed_data_binding_does_not_reject_the_logical_admission() {
-    let (mut agent, generation, channel, owner, prepared) = receiver(true);
-    let resource = Resource::LogicalData(crate::TrackSelector {
-        room: "room".into(),
-        participant_id: "alice".into(),
-        track_id: "events".into(),
-    });
-    let native = &agent.active.legacy_fixture().state;
-    let state::confirmed_state::Value::LogicalSubscription(mut logical) =
-        native.confirmed(&resource).unwrap().value.clone().unwrap()
-    else {
-        panic!("admitted receiver");
-    };
-    logical.execution = Some(state::logical_subscription_state::Execution::Failure(
-        state::Failure {
-            code: state::FailureCode::CapacityExceeded as i32,
-            ..Default::default()
-        },
-    ));
-    reply(
-        &mut agent,
-        generation,
-        channel,
-        prepared.reference,
-        state::ConfirmedState {
-            evaluated_revision: prepared.revision,
-            rejection: None,
-            value: Some(state::confirmed_state::Value::LogicalSubscription(logical)),
-        },
-    );
-    let state = agent.data_subscription_state(owner).unwrap();
-    assert_eq!(state.admission, Admission::Admitted);
-    assert!(!state.admission_pending);
-    assert_eq!(state.execution, Execution::Failed);
-    assert_eq!(state.error, None);
-    assert_eq!(
-        state.execution_error.unwrap().code,
-        ErrorCode::CapacityExceeded
-    );
-    assert_eq!(state.terminal_error, None);
+    let (mut agent, control, owner, request) = receiver(false);
+    for version in [1, 3] {
+        control.observe(
+            &mut agent,
+            &request,
+            version,
+            reject(state::FailureCode::CapacityExceeded),
+        );
+        let state = agent.data_subscription_state(owner).unwrap();
+        assert_eq!(state.admission, Admission::Admitted);
+        assert!(!state.admission_pending);
+        assert_eq!(state.execution, Execution::Failed);
+        assert_eq!(state.error, None);
+        assert_eq!(
+            state.execution_error.unwrap().code,
+            ErrorCode::CapacityExceeded
+        );
+        assert_eq!(state.terminal_error, None);
+        let active = agent.active.legacy_fixture();
+        let resource = Resource::LogicalData(TrackSelector {
+            room: "room".into(),
+            participant_id: "alice".into(),
+            track_id: "events".into(),
+        });
+        assert!(!super::super::native::logical_payload_ready(
+            active, &resource
+        ));
+        control.install(
+            &mut agent,
+            &request,
+            version + 1,
+            track("alice", "alice-track"),
+        );
+        let restored = agent.data_subscription_state(owner).unwrap();
+        assert_eq!(restored.execution, Execution::Installed);
+        assert_eq!(restored.execution_error, None);
+    }
 }
 
 #[test]
 fn unresolved_and_denied_selector_never_inherits_another_receiver() {
-    let (mut agent, generation, channel, alice, _) = receiver(true);
+    let (mut agent, control, alice, _) = receiver(true);
     let alice_state = agent.data_subscription_state(alice).unwrap();
     assert_eq!(alice_state.source_status, Source::Available);
     assert_eq!(alice_state.admission, Admission::Admitted);
@@ -458,46 +408,14 @@ fn unresolved_and_denied_selector_never_inherits_another_receiver() {
     assert_eq!(pending.source_track_id, None);
     assert_eq!(pending.admission, Admission::Pending);
     assert_eq!(pending.execution, Execution::Unavailable);
-    let mut lookup = None;
-    while let Some(effect) = agent.next_effect_after_turn() {
-        if let Effect::DataChannel(DataChannelEffect::Send {
-            operation, payload, ..
-        }) = effect
-        {
-            agent
-                .handle(HostEvent::DataChannel(DataChannelEvent::Sent {
-                    operation,
-                    generation,
-                    channel,
-                }))
-                .unwrap();
-            for record in codec::decode_client(&payload).unwrap().records {
-                let Some(desired) = record.desired else {
-                    continue;
-                };
-                if let Some(state::desired_state::Value::Present(spec)) = desired.value
-                    && matches!(&spec.declaration, Some(state::resource_spec::Declaration::LogicalSubscription(source)) if source.source.as_ref().is_some_and(|address| address.participant_id == "bob"))
-                {
-                    lookup = Some((record.owned, desired.revision));
-                }
-            }
-            if lookup.is_some() {
-                break;
-            }
-        }
-    }
-    let (reference, revision) = lookup.expect("bob lookup");
-    reply(
+    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("lookup")
+    };
+    assert_eq!(query.source.as_ref().unwrap().participant_id, "bob");
+    control.lookup(
         &mut agent,
-        generation,
-        channel,
-        reference,
-        reject(
-            revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::CreateRejected as i32,
-            }),
-        ),
+        query,
+        Lookup::Refused(state::FailureCode::PermissionDenied.into()),
     );
     let denied = agent.data_subscription_state(bob).unwrap();
     assert_eq!(denied.source_status, Source::Rejected);
@@ -514,28 +432,27 @@ fn unresolved_and_denied_selector_never_inherits_another_receiver() {
 
 #[test]
 fn terminal_session_cause_survives_subscription_observer_close() {
-    let (mut agent, generation, channel, owner, _) = receiver(true);
+    let (mut agent, control, owner, _) = receiver(true);
     let initial = agent.data_subscription_state(owner).unwrap();
     assert_eq!(initial.execution, Execution::Installed);
     let observer = crate::observer::DataSubscriptionStateObserver::new(initial);
 
-    native_connection::observe(
+    control.reply(
         &mut agent,
-        generation,
-        channel,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Session(true),
-            0,
-            state::confirmed_state::Value::Session(state::SessionState {
+        datagram::encode_ownership_result(
+            &state::ControlOwnershipResult {
+                request: 0,
                 authorization: Some(state::Authorization {
                     expires_at_unix_seconds: 10_001,
                     revision: 1,
                 }),
                 closed: Some(state::CloseReason::ParticipantReplaced as i32),
-                diagnostic: "opaque diagnostic".into(),
-                successor_receipt: None,
-            }),
-        )],
+
+                successor: None,
+            },
+            MAX_CONTROL_BYTES,
+        )
+        .unwrap(),
     );
     let failed = agent.data_subscription_state(owner).unwrap();
     assert_eq!(failed.execution, Execution::Failed);

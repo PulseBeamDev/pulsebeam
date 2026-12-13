@@ -499,11 +499,21 @@ impl NativeState {
                 }))
             }
             Some(Outcome::Failure(failure)) => {
-                rejection = Some(failure);
-                owned
-                    .confirmed
-                    .as_ref()
-                    .and_then(|state| state.value.clone())
+                let previous = owned.confirmed.as_ref();
+                let mut value = previous.and_then(|state| state.value.clone());
+                // A newer observation of an accepted revision can revoke execution.
+                // Refusing a proposed update instead preserves the previous installation.
+                if let Some(Value::Owned(live)) = &mut value
+                    && previous.is_some_and(|state| {
+                        state.evaluated_revision == revision && state.rejection.is_none()
+                    })
+                {
+                    live.execution = wire::ExecutionStatus::Failed.into();
+                    live.execution_failure = Some(failure);
+                } else {
+                    rejection = Some(failure);
+                }
+                value
             }
             _ => return Ok(Vec::new()),
         };

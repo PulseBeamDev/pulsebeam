@@ -45,8 +45,18 @@ impl Agent {
         resource: &Resource,
         confirmed: &state::ConfirmedState,
     ) -> Result<(), AgentError> {
-        let (Resource::LogicalData(source) | Resource::ByteReception(source)) = resource else {
-            return Ok(());
+        let source = match resource {
+            Resource::LogicalData(source) => source,
+            // A failed physical install leaves the source lookup and its readers live.
+            Resource::ByteReception(source)
+                if matches!(
+                    confirmed.value,
+                    Some(state::confirmed_state::Value::Absent(_))
+                ) =>
+            {
+                source
+            }
+            _ => return Ok(()),
         };
         let replacement = match &confirmed.value {
             Some(state::confirmed_state::Value::LogicalSubscription(subscription)) => Some(

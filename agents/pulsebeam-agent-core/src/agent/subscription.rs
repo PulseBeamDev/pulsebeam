@@ -508,6 +508,15 @@ fn logical_execution_error(
     if let Some(error) = super::native::receiver_preparation_error(active, resource) {
         return Some(error.clone());
     }
+    if matches!(resource, Resource::LogicalData(_)) {
+        let physical = super::native::logical_payload(active, resource)?;
+        let evaluation = active.state.evaluation(&physical.resource)?;
+        let failure = match &evaluation.value {
+            Some(wire::confirmed_state::Value::Owned(live)) => live.execution_failure.as_ref(),
+            _ => evaluation.rejection.as_ref(),
+        };
+        return failure.map(super::publication::publication_failure);
+    }
     let logical = crate::native_state::logical_state(active.state.evaluation(resource)?)?;
     match &logical.execution {
         Some(wire::logical_subscription_state::Execution::Failure(error)) => {

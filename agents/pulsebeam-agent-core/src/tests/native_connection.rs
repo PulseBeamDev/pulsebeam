@@ -51,7 +51,7 @@ pub(crate) fn catalog_requests(
     channel: ChannelId,
 ) -> Vec<state::ControlCatalogRequest> {
     use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-    use state::datagram::{MAX_CONTROL_BYTES, decode_catalog_request};
+    use state::datagram::{MAX_CONTROL_BYTES, Request};
 
     let rtp = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES).unwrap();
     let mut requests = Vec::new();
@@ -65,13 +65,12 @@ pub(crate) fn catalog_requests(
         }) = effect
         {
             assert_eq!(actual_generation, generation);
-            if actual_channel == channel {
-                requests.push(
-                    decode_catalog_request(rtp.payload(&payload).unwrap(), MAX_CONTROL_BYTES)
-                        .unwrap(),
-                );
-            } else {
-                codec::decode_client(&payload).unwrap();
+            assert_eq!(actual_channel, channel);
+            match Request::decode(rtp.payload(&payload).unwrap(), MAX_CONTROL_BYTES).unwrap() {
+                Request::Catalog(request) => requests.push(request),
+                // An independent source lookup can also be due on the recheck turn.
+                Request::SourceLookup(_) => {}
+                _ => panic!("unexpected control request during catalog read"),
             }
             acknowledge_send(agent, generation, actual_channel, operation);
         }

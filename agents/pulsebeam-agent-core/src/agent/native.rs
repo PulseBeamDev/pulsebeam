@@ -1455,9 +1455,13 @@ pub(super) fn fence_unwanted_media(
     Ok(())
 }
 
-pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource) -> bool {
+pub(super) fn logical_payload<'a>(
+    session: &'a LegacySession,
+    resource: &Resource,
+) -> Option<&'a PayloadChannel> {
+    let (offer, _) = session.state.logical_offer(resource)?;
     let exact;
-    let resource = if let Resource::LogicalData(selector) = resource
+    let key = if let Resource::LogicalData(selector) = resource
         && session.state.web_byte_receivers()
     {
         exact = Resource::ByteReception(selector.clone());
@@ -1465,14 +1469,14 @@ pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource
     } else {
         resource
     };
-    let Some(physical) = session
-        .payload_resources
-        .get(resource)
-        .and_then(|channel| session.payloads.get(channel))
-    else {
-        return false;
-    };
-    physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
+    let physical = session.payloads.get(session.payload_resources.get(key)?)?;
+    (physical.offer == Some(offer)).then_some(physical)
+}
+
+pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource) -> bool {
+    logical_payload(session, resource).is_some_and(|physical| {
+        physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
+    })
 }
 
 fn installed_data_source<'a>(

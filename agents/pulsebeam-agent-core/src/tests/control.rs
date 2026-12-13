@@ -10,8 +10,8 @@ use pulsebeam_proto::{
 };
 
 pub(crate) struct Control {
-    generation: Generation,
-    channel: ChannelId,
+    pub(crate) generation: Generation,
+    pub(crate) channel: ChannelId,
 }
 
 pub(crate) fn connected() -> (Agent, Control) {
@@ -56,6 +56,79 @@ pub(crate) fn connected() -> (Agent, Control) {
 }
 
 impl Control {
+    pub(crate) fn prepare_data(&self, agent: &mut Agent) -> state::ResourceRequest {
+        let prepare = |agent: &mut Agent, channel, stream_id| {
+            agent
+                .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
+                    generation: self.generation,
+                    channel,
+                    preparation: Ok(PreparedDataChannel {
+                        stream_id,
+                        negotiated: true,
+                        ordered: false,
+                        reliability: DataChannelReliability::MaxRetransmits(0),
+                        association_max_channels: Some(8),
+                    }),
+                }))
+                .unwrap();
+        };
+        let control_sid = pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL;
+        prepare(agent, self.channel, control_sid);
+        let (channel, stream_id) = loop {
+            match next_effect(agent) {
+                Effect::Timer(_) => continue,
+                Effect::Rtc(RtcEffect::CreateDataChannel {
+                    generation,
+                    channel,
+                    specification,
+                }) => {
+                    assert_eq!(generation, self.generation);
+                    assert_ne!(channel, self.channel);
+                    assert!(!specification.ordered);
+                    assert_eq!(
+                        specification.reliability,
+                        DataChannelReliability::MaxRetransmits(0)
+                    );
+                    let stream = specification.negotiated_id.unwrap();
+                    assert!(stream > control_sid);
+                    break (channel, stream);
+                }
+                effect => panic!("expected payload channel, got {effect:?}"),
+            }
+        };
+        prepare(agent, channel, stream_id);
+        let Request::Resource(request) = self.next(agent) else {
+            panic!("expected channel installation")
+        };
+        let Some(state::resource_request::Attachment::WebByte(binding)) = &request.attachment
+        else {
+            panic!("missing channel binding")
+        };
+        assert_eq!(binding.stream_id, u32::from(stream_id));
+        assert_eq!(u64::from(binding.primary), channel.get());
+        request
+    }
+
+    pub(crate) fn install(
+        &self,
+        agent: &mut Agent,
+        request: &state::ResourceRequest,
+        version: u64,
+        track: state::Track,
+    ) {
+        self.observe(
+            agent,
+            request,
+            version,
+            state::control_result::Outcome::Live(state::ControlLive {
+                binding_id: request.intent.as_ref().unwrap().resource,
+                publication_id: track.publication_id.clone(),
+                track: Some(track),
+                activity: None,
+            }),
+        );
+    }
+
     #[track_caller]
     pub(crate) fn next(&self, agent: &mut Agent) -> Request {
         loop {
