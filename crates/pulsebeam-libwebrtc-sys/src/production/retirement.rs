@@ -1,5 +1,5 @@
 //! Single-use production final-owner handoff. Never used by controlled drivers.
-use super::{PeerError, PeerErrorKind, ProductionSession, error};
+use super::{PeerError, PeerErrorKind, Session, error};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(test)]
@@ -22,7 +22,7 @@ mod tests;
 enum RetirementRequest {
     Waiting,
     Cancelled,
-    Retire(ProductionSession),
+    Retire(Session),
 }
 struct RetirementState {
     request: Mutex<RetirementRequest>,
@@ -83,7 +83,7 @@ impl SessionRetirement {
             worker: Some(worker),
         })
     }
-    pub(super) fn retire(mut self, owner: ProductionSession) {
+    pub(super) fn retire(mut self, owner: Session) {
         #[cfg(test)]
         self.state
             .handoff_used

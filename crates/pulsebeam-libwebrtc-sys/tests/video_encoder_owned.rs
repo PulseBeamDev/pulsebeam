@@ -154,7 +154,7 @@ impl EncodedImageCallbackProvider for Output {
 fn captive_encoder_dispatch_and_pending_callback_retirement_survive_migration() {
     let state = Shared::<CallbackState<State>>::default();
     let factory = VideoEncoderFactoryHandle::new(Factory(state.clone())).unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .video_encoder_factory(&factory)
         .build()
         .unwrap();

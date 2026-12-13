@@ -1,9 +1,8 @@
 use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     Environment, EventLogEnvironment, EventLogOutput, EventLogOutputPeriod, FieldTrials,
-    ManualClock, PeerConfiguration, PeerConnectionFactory, ProductionSession,
-    ProductionSessionConfig, RandomnessLease, RandomnessLeaseError, RtcEvent, RtcEventLogFactory,
-    RtcEventLogger,
+    ManualClock, PeerConfiguration, PeerConnectionFactory, RandomnessLease, RandomnessLeaseError,
+    RtcEvent, RtcEventLogFactory, RtcEventLogger, Session, SessionConfig,
 };
 use std::time::Duration;
 
@@ -98,7 +97,7 @@ fn actor_selection_retains_randomness_through_migration_and_final_utility_releas
     let seed = 405;
     let lease = RandomnessLease::acquire(seed).unwrap();
     let contexts = CapturedEnvironments::default();
-    let builder = ProductionSession::builder(ProductionSessionConfig::default())
+    let builder = Session::builder(SessionConfig::default())
         .randomness(&lease)
         .event_log_factory(Factory(contexts.clone()));
     drop(lease);

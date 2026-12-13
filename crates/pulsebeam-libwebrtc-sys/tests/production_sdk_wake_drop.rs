@@ -54,7 +54,7 @@ impl FieldTrialsView for Trials {
     }
 }
 struct DropOwner {
-    owner: Shared<CallbackState<Option<ProductionSession>>>,
+    owner: Shared<CallbackState<Option<Session>>>,
     caller: ThreadId,
     sdk_wake: Shared<CallbackFlag>,
     finished: Shared<CallbackFlag>,
@@ -79,7 +79,7 @@ impl Wake for DropOwner {
 fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     let _serial = serial_guard();
     let (trials, released, weak) = Trials::tracked();
-    let mut session = ProductionSession::builder(Default::default())
+    let mut session = Session::builder(Default::default())
         .pcm_audio()
         .field_trials(trials)
         .build()
@@ -210,7 +210,7 @@ fn foreign_native_stop_completion_wake_retires_peerless_and_closed_actor_owners(
     let _serial = serial_guard();
     for closed in [false, true] {
         let (trials, released, weak) = Trials::tracked();
-        let mut actor = ProductionSession::builder(Default::default())
+        let mut actor = Session::builder(Default::default())
             .field_trials(trials)
             .build()
             .unwrap();

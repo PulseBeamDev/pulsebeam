@@ -185,7 +185,7 @@ fn certificate_resources_survive_native_readback_and_actor_migration() {
         ..Default::default()
     };
     config.options.certificates.push(certificate.clone());
-    let mut actor = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut actor = Session::new(SessionConfig::default()).unwrap();
     let peer = actor
         .create_peer_with_configuration(config.clone())
         .unwrap();

@@ -166,12 +166,11 @@ fn custom_provider_is_retained_copied_and_retired_after_native_owners() {
 
 #[test]
 fn actor_field_trials_survive_migration_and_snapshot_retirement() {
-    use pulsebeam_webrtc_sys::{PeerErrorKind, ProductionSession, ProductionSessionConfig};
-    let session = ProductionSession::new_with_field_trials(
-        ProductionSessionConfig::default(),
-        FieldTrials::parse("Actor-Open/EnabledOwned/").unwrap(),
-    )
-    .unwrap();
+    use pulsebeam_webrtc_sys::{PeerErrorKind, Session, SessionConfig};
+    let session = Session::builder(SessionConfig::default())
+        .field_trials(FieldTrials::parse("Actor-Open/EnabledOwned/").unwrap())
+        .build()
+        .unwrap();
     let mut session = std::thread::spawn(move || {
         assert!(session.field_trials().unwrap().is_enabled("Actor-Open"));
         session

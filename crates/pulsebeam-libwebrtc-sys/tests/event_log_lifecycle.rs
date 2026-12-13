@@ -1,8 +1,7 @@
 use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     EventLogEnvironment, EventLogError, EventLogOutput, EventLogOutputPeriod, EventLogOutputSink,
-    PeerConfiguration, ProductionSession, ProductionSessionConfig, RtcEvent, RtcEventLogFactory,
-    RtcEventLogger,
+    PeerConfiguration, RtcEvent, RtcEventLogFactory, RtcEventLogger, Session, SessionConfig,
 };
 use std::{panic::panic_any, sync::atomic::Ordering};
 
@@ -102,7 +101,7 @@ impl Drop for Logger {
 #[test]
 fn installed_logger_cleanup_and_factory_destruction_survive_actor_migration() {
     let counts = Shared::<Counts>::default();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .event_log_factory(Factory(counts.clone()))
         .build()
         .unwrap();

@@ -97,7 +97,7 @@ impl LocalNetworkPermission for Permission {
     }
 }
 fn finish(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
     observed: &Observed,
@@ -119,7 +119,7 @@ fn finish(
         pause_for_native_callback();
     }
 }
-fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Observed>) {
+fn start(mode: Mode, port: u16) -> (Session, SessionPeerId, Shared<Observed>) {
     let observed = Shared::new(Observed {
         mode,
         created: CallbackCount::default(),
@@ -130,7 +130,7 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Obs
         threads: CallbackState::default(),
         pending: CallbackState::default(),
     });
-    let session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let session = Session::new(SessionConfig::default()).unwrap();
     let observed_actor = observed.clone();
     let (session, peer) = std::thread::spawn(move || {
         let mut session = session;
@@ -170,7 +170,7 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Obs
     .unwrap();
     (session, peer, observed)
 }
-fn retire(session: ProductionSession, peer: SessionPeerId, observed: &Observed) {
+fn retire(session: Session, peer: SessionPeerId, observed: &Observed) {
     std::thread::spawn(move || {
         let mut session = session;
         session.close_peer(peer).unwrap();

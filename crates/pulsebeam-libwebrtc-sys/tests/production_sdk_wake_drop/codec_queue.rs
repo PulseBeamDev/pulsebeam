@@ -9,7 +9,7 @@ struct Call {
     connected: [bool; 2],
 }
 impl Call {
-    fn drain(&mut self, actor: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn drain(&mut self, actor: &mut Session, peers: [SessionPeerId; 2]) {
         for (index, peer) in peers.into_iter().enumerate() {
             while let Some(event) = actor.try_peer_event(peer).unwrap() {
                 match event {
@@ -30,7 +30,7 @@ impl Call {
     }
     fn finish(
         &mut self,
-        actor: &mut ProductionSession,
+        actor: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         operation: OperationId,
@@ -50,7 +50,7 @@ impl Call {
     }
     fn gather(
         &mut self,
-        actor: &mut ProductionSession,
+        actor: &mut Session,
         peers: [SessionPeerId; 2],
         index: usize,
         description: SessionDescription,
@@ -71,7 +71,7 @@ impl Call {
             .or(descriptions.pending_local)
             .unwrap()
     }
-    fn negotiate(&mut self, actor: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn negotiate(&mut self, actor: &mut Session, peers: [SessionPeerId; 2]) {
         let operation = actor.create_offer(peers[0]).unwrap();
         let offer = self.finish(actor, peers, peers[0], operation).unwrap();
         let offer = self.gather(actor, peers, 0, offer);
@@ -117,7 +117,7 @@ struct Observed {
     drop_after_callback: CallbackFlag,
 }
 struct DropFromSelector {
-    owner: Option<mpsc::Receiver<ProductionSession>>,
+    owner: Option<mpsc::Receiver<Session>>,
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
     observed: Shared<Observed>,
@@ -168,7 +168,7 @@ fn installed_selector_drops_final_actor_on_actual_codec_queue_without_self_join(
     let (trials, released, weak) = Trials::tracked();
     let encoder = VideoEncoderFactoryHandle::builtin().unwrap();
     let decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
-    let actor = ProductionSession::builder(Default::default())
+    let actor = Session::builder(Default::default())
         .field_trials(trials)
         .video_encoder_factory(&encoder)
         .video_decoder_factory(&decoder)

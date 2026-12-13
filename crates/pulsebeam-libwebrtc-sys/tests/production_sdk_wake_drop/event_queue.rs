@@ -12,7 +12,7 @@ struct OutputObserved {
     drop_after_callback: CallbackFlag,
 }
 struct DropFromOutput {
-    owner: Shared<CallbackState<Option<ProductionSession>>>,
+    owner: Shared<CallbackState<Option<Session>>>,
     observed: Shared<OutputObserved>,
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
@@ -59,7 +59,7 @@ impl Drop for DropFromOutput {
 fn actual_internal_log_queue_final_owner_drop_waits_for_output_callback_and_retires_on_role() {
     let _serial = serial_guard();
     let (trials, released, weak) = Trials::tracked();
-    let mut actor = ProductionSession::builder(Default::default())
+    let mut actor = Session::builder(Default::default())
         .field_trials(trials)
         .event_logging(true)
         .build()

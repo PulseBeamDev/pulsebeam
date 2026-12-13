@@ -11,7 +11,7 @@ use std::{
 };
 
 fn finish_offer(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
 ) -> SessionDescription {
@@ -34,7 +34,7 @@ fn finish_offer(
 
 #[test]
 fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();

@@ -53,7 +53,7 @@ fn peer_field_trials_override_native_environment_without_changing_factory_defaul
     send_sync::<PeerConnectionDependencies>();
     let views = ObservedViews::default();
     let live = Shared::new(CallbackCount::new(1));
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .field_trials(FieldTrials::parse("Factory-Owned/EnabledDefault/").unwrap())
         .event_log_factory(Observe(views.clone()))
         .build()

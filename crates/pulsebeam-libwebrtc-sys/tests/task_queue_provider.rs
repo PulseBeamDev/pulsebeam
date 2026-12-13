@@ -1,9 +1,9 @@
 use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
-    BuildEnvironmentError, Environment, ManualClock, ProductionSession, ProductionSessionConfig,
-    QueuePriority, TaskDelayPrecision, TaskQueueContext, TaskQueueFactory,
-    TaskQueueFactoryProvider, TaskQueueIdentity, TaskQueueLocation, TaskQueuePostError,
-    TaskQueueProvider, TaskQueueTask, TimeDelta,
+    BuildEnvironmentError, Environment, ManualClock, QueuePriority, Session, SessionConfig,
+    TaskDelayPrecision, TaskQueueContext, TaskQueueFactory, TaskQueueFactoryProvider,
+    TaskQueueIdentity, TaskQueueLocation, TaskQueuePostError, TaskQueueProvider, TaskQueueTask,
+    TimeDelta,
 };
 use std::{
     sync::{atomic::Ordering, mpsc},
@@ -590,7 +590,7 @@ impl TaskQueueFactoryProvider for WorkerFactory {
 #[test]
 fn production_engine_uses_registered_scheduler_and_retires_all_products() {
     let provider = Shared::<WorkerFactory>::default();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .task_queue_provider(provider.clone().into_arc())
         .unwrap()
@@ -637,7 +637,7 @@ fn environment_retains_factory_and_actor_rejects_controlled_factories() {
     let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
     let controlled = TaskQueueFactory::cooperative(&clock).unwrap();
     assert!(
-        ProductionSession::builder(ProductionSessionConfig::default())
+        Session::builder(SessionConfig::default())
             .task_queue_factory(&controlled)
             .build()
             .is_err()

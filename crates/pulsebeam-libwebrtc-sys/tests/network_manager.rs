@@ -120,7 +120,7 @@ fn trials() -> FieldTrials {
     FieldTrials::parse("Manager-Provider/EnabledOwned/").unwrap()
 }
 fn finish(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
 ) -> Option<SessionDescription> {
@@ -176,7 +176,7 @@ fn actor_installs_manager_and_cancels_retained_cross_thread_sources_on_shutdown(
     send_sync::<NetworkManagerSignals>();
     let observed = Shared::<Observed>::default();
     let registration = registration(&observed, false, false, false);
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .field_trials(trials())
         .network_manager_factory(&registration)
         .build()
@@ -225,7 +225,7 @@ fn rejection_and_initialize_panic_fail_build_without_stock_fallback() {
         let observed = Shared::<Observed>::default();
         let registration = registration(&observed, !panic_initialize, panic_initialize, false);
         assert!(
-            ProductionSession::builder(ProductionSessionConfig::default())
+            Session::builder(SessionConfig::default())
                 .field_trials(trials())
                 .network_manager_factory(&registration)
                 .build()

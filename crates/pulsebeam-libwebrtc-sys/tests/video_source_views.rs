@@ -118,7 +118,7 @@ fn native_video_views_preserve_defaults_change_notifications_and_exact_origin_li
 
 #[test]
 fn actor_video_view_and_closed_observer_survive_retired_ids_and_migration() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     let source = session.create_raw_video_source().unwrap();
     let track = session.create_source_track(source, "actor-video").unwrap();
     let view = session.video_track_source_view(track).unwrap().unwrap();

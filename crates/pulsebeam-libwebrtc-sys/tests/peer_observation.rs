@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use pulsebeam_webrtc_sys::{
-    PeerConfiguration, PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind,
-    ProductionSession, ProductionSessionConfig, SessionDescription, SessionDescriptionType,
+    PeerConfiguration, PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind, Session,
+    SessionConfig, SessionDescription, SessionDescriptionType,
 };
 
 #[test]
@@ -71,7 +71,7 @@ fn terminal_results_hold_admission_until_observed_and_close_never_duplicates_the
 
 #[test]
 fn actor_source_retirement_releases_entries_and_is_idempotent() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();

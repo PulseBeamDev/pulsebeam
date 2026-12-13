@@ -59,7 +59,7 @@ fn native_init_preserves_complete_enum_domain_copy_assignment_and_migration() {
 #[test]
 fn migrated_actor_preserves_native_sframe_creation_side_effects() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
@@ -70,7 +70,7 @@ fn migrated_actor_preserves_native_sframe_creation_side_effects() {
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
     let receiver = session.receiver(transceiver).unwrap();
-    let mut second = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut second = Session::new(SessionConfig::default()).unwrap();
     let init =
         SframeEncrypterInit::new(SframeMode::PerFrame, SframeCipherSuite::Aes128GcmSha256_128);
     assert!(matches!(

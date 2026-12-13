@@ -106,7 +106,7 @@ impl Drop for Monitor {
     }
 }
 fn finish(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
 ) -> Option<SessionDescription> {
@@ -144,7 +144,7 @@ fn run_monitor(panic_drop: bool, disable_network_monitor: bool) {
         panic_drop,
         ..Observed::default()
     });
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .field_trials(FieldTrials::parse("Monitor-Provider/EnabledOwned/").unwrap())
         .network_monitor_factory(Factory(observed.clone()))
         .build()

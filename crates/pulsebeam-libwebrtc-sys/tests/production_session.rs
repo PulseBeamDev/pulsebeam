@@ -24,7 +24,7 @@ impl Wake for Notification {
     }
 }
 
-fn wait(session: &mut ProductionSession) {
+fn wait(session: &mut Session) {
     let (notify, notified) = sync_channel(1);
     #[allow(
         clippy::disallowed_types,
@@ -42,7 +42,7 @@ fn wait(session: &mut ProductionSession) {
 }
 
 fn finish(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
 ) -> Option<SessionDescription> {
@@ -60,7 +60,7 @@ fn finish(
 
 #[test]
 fn migrated_actor_negotiates_trackless_receivers_and_full_audio_init() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .pcm_audio()
         .build()
         .unwrap();
@@ -149,7 +149,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             std::collections::HashMap<(SessionPeerId, OperationId), Option<SessionDescription>>,
     }
     impl Observations {
-        fn drain(&mut self, session: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+        fn drain(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
             for (index, peer) in peers.into_iter().enumerate() {
                 while let Some(event) = session.try_peer_event(peer).unwrap() {
                     match event {
@@ -176,7 +176,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
         }
         fn finish(
             &mut self,
-            session: &mut ProductionSession,
+            session: &mut Session,
             peers: [SessionPeerId; 2],
             peer: SessionPeerId,
             operation: OperationId,
@@ -191,7 +191,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
         }
         fn gather(
             &mut self,
-            session: &mut ProductionSession,
+            session: &mut Session,
             peers: [SessionPeerId; 2],
             index: usize,
             description: SessionDescription,
@@ -213,7 +213,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
                 .unwrap()
         }
     }
-    fn capture_extension(session: &mut ProductionSession, transceiver: SessionTransceiverId) {
+    fn capture_extension(session: &mut Session, transceiver: SessionTransceiverId) {
         let mut extensions = session.header_extensions_to_negotiate(transceiver).unwrap();
         extensions
             .iter_mut()
@@ -225,7 +225,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             .unwrap();
     }
     let crypto_trace = Shared::<frame_crypto_support::Trace>::default();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
@@ -518,10 +518,10 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
 #[test]
 fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
     fn assert_send<T: Send>() {}
-    assert_send::<ProductionSession>();
+    assert_send::<Session>();
     fn assert_send_future(_: impl std::future::Future + Send) {}
     assert_send_future(async {
-        let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+        let mut session = Session::new(SessionConfig::default()).unwrap();
         session.ready().await;
         session.shutdown().unwrap();
     });
@@ -530,7 +530,7 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
         .with_parameter("level-asymmetry-allowed", "1")
         .with_parameter("packetization-mode", "1")
         .with_parameter("profile-level-id", "42e01f");
-    let mut session = ProductionSession::builder(ProductionSessionConfig {
+    let mut session = Session::builder(SessionConfig {
         video_format: Some(h264),
     })
     .encoded_audio()
@@ -703,18 +703,20 @@ fn temporal_actor_keeps_native_extension_control_owned_across_migration() {
     const VLA: &str = "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00";
     use pulsebeam_webrtc_sys::RtpHeaderExtensionDirection;
     assert!(
-        ProductionSession::new_l1t3(ProductionSessionConfig::default(), [64, 128, 255]).is_err()
+        Session::builder(SessionConfig::default())
+            .l1t3_input([64, 128, 255])
+            .build()
+            .is_err()
     );
     let h264 = VideoCodecFormat::new("H264")
         .with_parameter("level-asymmetry-allowed", "1")
         .with_parameter("packetization-mode", "1")
         .with_parameter("profile-level-id", "42e01f");
-    let mut session = ProductionSession::new_l1t3(
-        ProductionSessionConfig {
-            video_format: Some(h264),
-        },
-        [64, 128, 255],
-    )
+    let mut session = Session::builder(SessionConfig {
+        video_format: Some(h264),
+    })
+    .l1t3_input([64, 128, 255])
+    .build()
     .unwrap();
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     let source = session.create_video_source().unwrap();
@@ -793,7 +795,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
         0x84, 0xf1, 0x18, 0xa0, 0, 0x20, 0x5b, 0x1c, 0, 4, 7, 0xe3, 0x80, 0, 0x80, 0xfe,
     ];
     fn outcome(
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         source: SessionSourceId,
         receiver: SessionReceiverId,
@@ -829,7 +831,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
             .with_parameter("level-asymmetry-allowed", "1")
             .with_parameter("packetization-mode", "1")
             .with_parameter("profile-level-id", "42e01f");
-        let builder = ProductionSession::builder(ProductionSessionConfig {
+        let builder = Session::builder(SessionConfig {
             video_format: Some(format),
         })
         .l1t3_input([64, 128, 255]);
@@ -1311,7 +1313,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
 }
 
 fn set_local_and_gather(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     description: SessionDescription,
 ) -> SessionDescription {
@@ -1320,7 +1322,7 @@ fn set_local_and_gather(
 }
 
 fn gather_local(
-    session: &mut ProductionSession,
+    session: &mut Session,
     peer: SessionPeerId,
     operation: OperationId,
 ) -> SessionDescription {
@@ -1352,7 +1354,7 @@ fn gather_local(
 
 #[test]
 fn migrated_actor_preserves_native_signaling_choices() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     let alice = session.create_peer(PeerConfiguration::default()).unwrap();
     let bob = session.create_peer(PeerConfiguration::default()).unwrap();
     assert_eq!(
@@ -1447,7 +1449,7 @@ fn migrated_actor_preserves_native_signaling_choices() {
 
 #[test]
 fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     let mut configuration = RtcConfiguration::default();
     configuration.options.max_sctp_streams = 8;
     let alice = session
@@ -1483,7 +1485,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
     .unwrap();
     let session = thread::spawn(move || {
         let mut session = session;
-        assert!(ProductionSession::channel_send_queue_capacity() > 0);
+        assert!(Session::<ThreadedRuntime>::channel_send_queue_capacity() > 0);
         assert_eq!(session.channel_error(outgoing).unwrap(), None);
         assert_eq!(session.channel_error(incoming).unwrap(), None);
         let mut opened = HashSet::new();
@@ -1578,7 +1580,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
                 IceGatheringState::Complete
             );
         }
-        let limits = ProductionSession::channel_receive_queue_limits();
+        let limits = Session::<ThreadedRuntime>::channel_receive_queue_limits();
         assert_eq!(limits, DataChannel::receive_queue_limits());
         for index in 0..limits.max_messages + 2 {
             assert_eq!(
@@ -1606,7 +1608,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
     .unwrap();
     thread::spawn(move || {
         let mut session = session;
-        let limits = ProductionSession::channel_receive_queue_limits();
+        let limits = Session::<ThreadedRuntime>::channel_receive_queue_limits();
         let mut received = Vec::new();
         let mut dropped = (0, 0);
         while let Some(event) = session.try_channel_event(incoming).unwrap() {
@@ -1631,7 +1633,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
             DataChannelState::Open
         );
         assert_eq!(session.channel_error(incoming).unwrap(), None);
-        let deliver = |session: &mut ProductionSession, outgoing, incoming, payload: [u8; 2]| {
+        let deliver = |session: &mut Session, outgoing, incoming, payload: [u8; 2]| {
             let send = session
                 .send_async(outgoing, DataChannelMessage::binary(payload))
                 .unwrap();
@@ -1774,7 +1776,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
 
 #[test]
 fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     let mut accepted = HashSet::new();
     for _ in 0..64 {
@@ -1831,7 +1833,7 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
 
 #[test]
 fn sframe_after_negotiated_disabled_preserves_native_invalid_modification() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
@@ -1888,9 +1890,9 @@ fn sframe_after_negotiated_disabled_preserves_native_invalid_modification() {
 
 #[test]
 fn foreign_ids_cannot_import_local_ownership_and_controlled_acquisition_is_exclusive() {
-    let mut first = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut first = Session::new(SessionConfig::default()).unwrap();
     let peer = first.create_peer(PeerConfiguration::default()).unwrap();
-    let mut second = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut second = Session::new(SessionConfig::default()).unwrap();
     assert_eq!(
         second.peer_signaling_state(peer).unwrap_err().kind,
         PeerErrorKind::InvalidParameter
@@ -1911,10 +1913,7 @@ fn foreign_ids_cannot_import_local_ownership_and_controlled_acquisition_is_exclu
     drop(first);
     let world = ControlledWorld::acquire(11, Duration::from_secs(1)).unwrap();
     assert_eq!(
-        ProductionSession::new(ProductionSessionConfig::default())
-            .err()
-            .unwrap()
-            .kind,
+        Session::new(SessionConfig::default()).err().unwrap().kind,
         PeerErrorKind::InvalidState
     );
     drop(world);

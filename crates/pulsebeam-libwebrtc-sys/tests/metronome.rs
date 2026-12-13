@@ -24,7 +24,7 @@ fn actor_factory_retains_both_providers_through_migration() {
     let decode = RetirementLog::default();
     let encode_handle = Metronome::from_provider(Source(encode.clone()));
     let decode_handle = Metronome::from_provider(Source(decode.clone()));
-    let session = ProductionSession::builder(ProductionSessionConfig::default())
+    let session = Session::builder(SessionConfig::default())
         .encode_metronome(&encode_handle)
         .decode_metronome(&decode_handle)
         .build()

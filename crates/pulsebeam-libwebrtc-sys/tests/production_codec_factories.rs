@@ -40,7 +40,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
     let decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
     let audio_encoder = AudioEncoderFactory::builtin().unwrap();
     let audio_decoder = AudioDecoderFactory::builtin().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .video_encoder_factory(&encoder)
         .video_decoder_factory(&decoder)
         .audio_encoder_factory(&audio_encoder)
@@ -90,13 +90,13 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
 }
 #[test]
 fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     assert!(session.create_pcm_source().is_ok());
     assert!(session.create_opus_source(1).is_err());
     session.shutdown().unwrap();
     drop(session);
     let encoder = VideoEncoderFactoryHandle::builtin().unwrap();
-    let result = ProductionSession::builder(ProductionSessionConfig {
+    let result = Session::builder(SessionConfig {
         video_format: Some(VideoCodecFormat {
             name: "VP8".into(),
             parameters: vec![],
@@ -117,7 +117,7 @@ fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
 fn public_builder_provider_conveniences_install_the_selected_registration() {
     let drops = Shared::<CallbackCount>::default();
     let decoder = VideoDecoderFactoryHandle::builtin().unwrap();
-    let session = ProductionSession::builder(ProductionSessionConfig::default())
+    let session = Session::builder(SessionConfig::default())
         .video_decoder_factory(&decoder)
         .video_encoder_provider(Encoder(drops.clone()))
         .unwrap()

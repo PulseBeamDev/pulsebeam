@@ -63,7 +63,7 @@ fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_l
         for with_peer in [false, true] {
             let (marker, released, _) = new_marker();
             let weak = Arc::downgrade(&marker);
-            let actor = ProductionSession::builder(Default::default())
+            let actor = Session::builder(Default::default())
                 .field_trials(Trials(marker))
                 .build()
                 .unwrap();
@@ -123,7 +123,7 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
     let (marker, released, _) = new_marker();
     let weak = Arc::downgrade(&marker);
     FAIL_NEXT_RESERVATION.with(|flag| flag.set(true));
-    let error = ProductionSession::builder(Default::default())
+    let error = Session::builder(Default::default())
         .field_trials(Trials(marker))
         .build()
         .err()
@@ -138,7 +138,7 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
     for closed in [false, true] {
         let (marker, released, _) = new_marker();
         let weak = Arc::downgrade(&marker);
-        let mut actor = ProductionSession::builder(Default::default())
+        let mut actor = Session::builder(Default::default())
             .field_trials(Trials(marker))
             .build()
             .unwrap();
@@ -180,7 +180,7 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
         .unwrap();
     let (marker, released, _) = new_marker();
     let weak = Arc::downgrade(&marker);
-    let mut actor = ProductionSession::builder(Default::default())
+    let mut actor = Session::builder(Default::default())
         .task_queue_factory(&factory)
         .field_trials(Trials(marker))
         .build()
@@ -217,7 +217,7 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
 }
 
 struct NestedOwner {
-    child: Mutex<Option<ProductionSession>>,
+    child: Mutex<Option<Session>>,
     callback_finished: Arc<AtomicBool>,
 }
 impl Drop for NestedOwner {
@@ -245,7 +245,7 @@ impl FieldTrialsView for NestedTrials {
 fn selected_native_provider_final_drop_can_retire_a_nested_migrated_actor() {
     let (marker, released, _) = new_marker();
     let weak = Arc::downgrade(&marker);
-    let child = ProductionSession::builder(Default::default())
+    let child = Session::builder(Default::default())
         .field_trials(Trials(marker))
         .build()
         .unwrap();
@@ -255,7 +255,7 @@ fn selected_native_provider_final_drop_can_retire_a_nested_migrated_actor() {
         callback_finished: finished.clone(),
     });
     let nested_weak = Arc::downgrade(&nested);
-    let parent = ProductionSession::builder(Default::default())
+    let parent = Session::builder(Default::default())
         .field_trials(NestedTrials(nested))
         .build()
         .unwrap();

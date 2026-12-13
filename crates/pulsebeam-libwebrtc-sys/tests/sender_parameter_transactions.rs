@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn native_sender_transactions_preserve_staleness_failure_and_one_shot_completion() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();

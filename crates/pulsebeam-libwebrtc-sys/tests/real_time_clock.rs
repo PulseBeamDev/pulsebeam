@@ -1,7 +1,7 @@
 use native_test_support::{CallbackFlag, Shared};
 use pulsebeam_webrtc_sys::{
-    Clock, ControlledWorld, Environment, ProductionSession, ProductionSessionConfig,
-    RealTimeClockUnavailable, TimeValueError, Timestamp,
+    Clock, ControlledWorld, Environment, RealTimeClockUnavailable, Session, SessionConfig,
+    TimeValueError, Timestamp,
 };
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ fn native_conversion_and_retained_production_leases() {
 
     let environment = Environment::builder().clock_handle(&clock).build().unwrap();
     let retained_environment = environment.clone();
-    let mut actor = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut actor = Session::builder(SessionConfig::default())
         .clock_handle(&clock)
         .build()
         .unwrap();

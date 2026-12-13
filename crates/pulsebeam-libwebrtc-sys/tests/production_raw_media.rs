@@ -16,7 +16,7 @@ struct Call {
     video: Option<SessionReceiverId>,
 }
 impl Call {
-    fn drain(&mut self, session: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn drain(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
         for (index, peer) in peers.into_iter().enumerate() {
             while let Some(event) = session.try_peer_event(peer).unwrap() {
                 match event {
@@ -52,7 +52,7 @@ impl Call {
     }
     fn finish(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         operation: OperationId,
@@ -72,7 +72,7 @@ impl Call {
     }
     fn gather(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         index: usize,
         description: SessionDescription,
@@ -93,12 +93,12 @@ impl Call {
             .or(descriptions.pending_local)
             .unwrap()
     }
-    fn negotiate(&mut self, session: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn negotiate(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
         let _ = self.negotiate_answer_source(session, peers, None);
     }
     fn negotiate_answer_source(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         answer_source: Option<SessionSourceId>,
     ) -> Option<SessionSenderId> {
@@ -139,7 +139,7 @@ impl Call {
 }
 
 fn drive_pcm_tones(
-    session: &mut ProductionSession,
+    session: &mut Session,
     call: &mut Call,
     peers: [SessionPeerId; 2],
     sources: [SessionSourceId; 2],
@@ -223,7 +223,7 @@ fn drive_pcm_tones(
 fn caller_fed_audio_survives_upstream_source_volume_calls() {
     let encoder = AudioEncoderFactory::builtin().unwrap();
     let decoder = AudioDecoderFactory::builtin_opus().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .audio_encoder_factory(&encoder)
         .audio_decoder_factory(&decoder)
         .build()
@@ -307,7 +307,7 @@ fn caller_fed_audio_survives_upstream_source_volume_calls() {
 fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration() {
     let encoder = AudioEncoderFactory::builtin().unwrap();
     let decoder = AudioDecoderFactory::builtin_opus().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .audio_encoder_factory(&encoder)
         .audio_decoder_factory(&decoder)
         .build()
@@ -480,7 +480,7 @@ fn remote_audio_views_and_observers_survive_identifier_retirement_and_migration(
 }
 
 fn receive_encoded_audio(
-    session: &mut ProductionSession,
+    session: &mut Session,
     call: &mut Call,
     peers: [SessionPeerId; 2],
     expected: &[&[u8]],
@@ -510,7 +510,7 @@ fn receive_encoded_audio(
 #[test]
 fn replacing_one_opus_source_preserves_native_sender_and_unrelated_payloads() {
     let decoder = AudioDecoderFactory::builtin_opus().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .audio_decoder_factory(&decoder)
         .build()
@@ -745,7 +745,7 @@ fn video(luma: u8, timestamp_us: i64) -> VideoFrame {
 
 #[test]
 fn raw_pcm_is_the_headless_default_without_implicitly_selecting_encoded_input() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     assert!(session.create_pcm_source().is_ok());
     assert_eq!(
         session.create_opus_source(1).unwrap_err().kind,
@@ -760,7 +760,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
     let audio_decoder = AudioDecoderFactory::builtin().unwrap();
     let video_encoder = VideoEncoderFactoryHandle::builtin().unwrap();
     let video_decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .audio_encoder_factory(&audio_encoder)
         .audio_decoder_factory(&audio_decoder)
         .video_encoder_factory(&video_encoder)

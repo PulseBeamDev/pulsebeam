@@ -19,11 +19,6 @@ mod runtime;
 use retirement::SessionRetirement;
 pub use runtime::{ManagedRuntime, SessionRuntime, ThreadedRuntime};
 
-/// Compatibility names for the native threaded instantiation of the shared API.
-pub type ProductionSession = Session<ThreadedRuntime>;
-pub type ProductionSessionBuilder = SessionBuilder<ThreadedRuntime>;
-pub type SessionConfig = ProductionSessionConfig;
-
 use crate::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, DataChannel, DataChannelConfiguration,
     DataChannelError, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
@@ -137,7 +132,7 @@ fn codec_error(value: CodecError) -> PeerError {
 /// stock software codecs with raw PCM/video; encoded input and physical devices
 /// are explicit selections, independent of the chosen execution services.
 #[derive(Clone, Debug, Default)]
-pub struct ProductionSessionConfig {
+pub struct SessionConfig {
     /// Optional direct encoded-video format. H.264, VP8 and AV1 are accepted.
     /// Reception is encoded-only; this does not advertise decoded H.264 output.
     pub video_format: Option<VideoCodecFormat>,
@@ -367,11 +362,11 @@ pub enum SessionEvent {
 ///
 /// ```
 /// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::ProductionSession>();
+/// assert_send::<pulsebeam_webrtc_sys::Session>();
 /// ```
 /// ```compile_fail
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::ProductionSession>();
+/// assert_sync::<pulsebeam_webrtc_sys::Session>();
 /// ```
 pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     // Observers/transports retire before endpoints, peers and role threads.
@@ -464,33 +459,15 @@ unsafe impl Send for Session<ThreadedRuntime> {}
 /// A threaded instantiation never imports an affine driver or local handle.
 pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
     runtime: R,
-    execution_resources: Option<crate::ExecutionResources>,
-    config: ProductionSessionConfig,
-    audio_encoder_factory: Option<AudioEncoderFactory>,
-    audio_decoder_factory: Option<AudioDecoderFactory>,
+    factory: crate::peer::FactorySettings,
+    config: SessionConfig,
     pcm_audio: bool,
-    audio_processing: Option<crate::AudioProcessingConfig>,
-    audio_processor_builder: Option<crate::BuiltinAudioProcessorBuilder>,
     audio_mixer_sources: Option<Vec<crate::AudioMixerSource>>,
     audio_mixer_provider: Option<Box<dyn crate::AudioMixerProvider>>,
-    native_audio: bool,
-    native_audio_creation: Option<crate::ffi::FfiNativeAudioDeviceCreation>,
-    video_encoder_factory: Option<crate::VideoEncoderFactoryHandle>,
-    video_decoder_factory: Option<crate::VideoDecoderFactoryHandle>,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
     field_trials: Option<Arc<dyn crate::FieldTrialsView>>,
-    event_logging: bool,
-    event_log_factory: Option<Arc<dyn crate::RtcEventLogFactory>>,
-    encode_metronome: Option<crate::Metronome>,
-    decode_metronome: Option<crate::Metronome>,
-    network_monitor_factory: Option<Arc<dyn crate::NetworkMonitorFactory>>,
-    network_manager_factory: Option<crate::NetworkManagerFactory>,
-    socket_factory: Option<crate::PacketSocketFactory>,
-    network_predictor_factory: Option<crate::NetworkStatePredictorFactory>,
-    fec_factory: Option<crate::FecControllerFactory>,
     video_bitrate_allocator_factory: Option<crate::VideoBitrateAllocatorFactory>,
-    network_controller_factory: Option<crate::NetworkControllerFactory>,
     environment_event_log: Option<Box<dyn crate::RtcEventLogger>>,
     clock: Option<crate::Clock>,
     task_queue_factory: Option<crate::TaskQueueFactory>,
@@ -504,7 +481,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// one core for caller-driven execution, native host detection for threaded.
     /// An explicit unset budget still requests native host detection.
     pub fn execution_resources(mut self, resources: crate::ExecutionResources) -> Self {
-        self.execution_resources = Some(resources);
+        self.factory.execution_resources = Some(resources);
         self
     }
 
@@ -540,13 +517,13 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// A Send-only owning recipe, built in the actor's exact environment. The
     /// resulting local APM never crosses the public actor boundary.
     pub fn audio_processor_builder(mut self, builder: crate::BuiltinAudioProcessorBuilder) -> Self {
-        self.audio_processor_builder = Some(builder);
-        self.audio_processing = None;
+        self.factory.audio_processor_builder = Some(builder);
+        self.factory.audio_processing = None;
         self
     }
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {
-        self.audio_processor_builder = None;
-        self.audio_processing = Some(config);
+        self.factory.audio_processor_builder = None;
+        self.factory.audio_processing = Some(config);
         self
     }
 
@@ -555,31 +532,31 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// into microphone capture; publish_microphone is a separate operation.
     #[cfg(feature = "native")]
     pub fn native_audio(mut self, enabled: bool) -> Self {
-        self.native_audio = enabled;
+        self.factory.native_audio = enabled;
         self
     }
 
     #[cfg(all(feature = "native", target_os = "linux"))]
     pub fn native_audio_device(mut self, config: crate::AudioDeviceCreationConfig) -> Self {
-        self.native_audio = true;
-        self.native_audio_creation = Some(config.ffi());
+        self.factory.native_audio = true;
+        self.factory.native_audio_creation = Some(config.ffi());
         self
     }
     /// Explicit selection, distinct from this builder's absent carrier default.
     pub fn audio_encoder_factory(mut self, factory: &AudioEncoderFactory) -> Self {
-        self.audio_encoder_factory = Some(factory.clone());
+        self.factory.audio_encoder = Some(factory.clone());
         self
     }
     pub fn audio_decoder_factory(mut self, factory: &AudioDecoderFactory) -> Self {
-        self.audio_decoder_factory = Some(factory.clone());
+        self.factory.audio_decoder = Some(factory.clone());
         self
     }
     pub fn video_encoder_factory(mut self, factory: &crate::VideoEncoderFactoryHandle) -> Self {
-        self.video_encoder_factory = Some(factory.clone());
+        self.factory.video_encoder = Some(factory.clone());
         self
     }
     pub fn video_decoder_factory(mut self, factory: &crate::VideoDecoderFactoryHandle) -> Self {
-        self.video_decoder_factory = Some(factory.clone());
+        self.factory.video_decoder = Some(factory.clone());
         self
     }
     pub fn video_encoder_provider(
@@ -612,7 +589,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         ))
     }
     pub fn network_controller_factory(mut self, factory: &crate::NetworkControllerFactory) -> Self {
-        self.network_controller_factory = Some(factory.clone());
+        self.factory.network_controller_factory = Some(factory.clone());
         self
     }
     pub fn network_controller_provider(
@@ -622,7 +599,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self.network_controller_factory(&crate::NetworkControllerFactory::from_provider(provider))
     }
     pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
-        self.fec_factory = Some(factory.clone());
+        self.factory.fec_factory = Some(factory.clone());
         self
     }
     pub fn fec_controller_provider(
@@ -638,7 +615,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         mut self,
         factory: &crate::NetworkStatePredictorFactory,
     ) -> Self {
-        self.network_predictor_factory = Some(factory.clone());
+        self.factory.network_predictor_factory = Some(factory.clone());
         self
     }
     pub fn network_state_predictor_provider(
@@ -652,14 +629,14 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// Register a worker-sequence encode metronome without importing a local
     /// native handle into the actor's captive resource graph.
     pub fn encode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.encode_metronome = Some(metronome.clone());
+        self.factory.encode_metronome = Some(metronome.clone());
         self
     }
     pub fn encode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
         self.encode_metronome(&crate::Metronome::from_provider(provider))
     }
     pub fn decode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.decode_metronome = Some(metronome.clone());
+        self.factory.decode_metronome = Some(metronome.clone());
         self
     }
     pub fn decode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
@@ -708,7 +685,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// Create sequence-bound manager products inside the native network role;
     /// no local Network or manager handles are imported into the actor.
     pub fn network_manager_factory(mut self, factory: &crate::NetworkManagerFactory) -> Self {
-        self.network_manager_factory = Some(factory.clone());
+        self.factory.network_manager_factory = Some(factory.clone());
         self
     }
     pub fn network_manager_provider(
@@ -721,7 +698,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// Create local products inside the SDK network role; no !Send socket,
     /// accepted product or context is imported into the actor.
     pub fn socket_factory(mut self, factory: &crate::PacketSocketFactory) -> Self {
-        self.socket_factory = Some(factory.clone());
+        self.factory.socket_factory = Some(factory.clone());
         self
     }
     pub fn socket_factory_provider(
@@ -733,7 +710,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
 
     /// Register an owned monitor factory with native network-thread callbacks.
     pub fn network_monitor_factory(mut self, factory: impl crate::NetworkMonitorFactory) -> Self {
-        self.network_monitor_factory = Some(Arc::new(factory));
+        self.factory.network_monitor_factory = Some(Arc::new(factory));
         self
     }
 
@@ -743,13 +720,13 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     }
 
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
-        self.event_log_factory = Some(Arc::new(factory));
+        self.factory.event_log_factory = Some(Arc::new(factory));
         self
     }
 
     pub fn event_log_factory_handle(mut self, factory: &crate::RtcEventLogFactoryHandle) -> Self {
-        self.event_log_factory = factory.registration();
-        self.event_logging = self.event_log_factory.is_none();
+        self.factory.event_log_factory = factory.registration();
+        self.factory.event_logging = self.factory.event_log_factory.is_none();
         self
     }
 
@@ -761,7 +738,7 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     /// Make the bundled native event logger available to subsequently created
     /// peers. Does not start logging or create an output file.
     pub fn event_logging(mut self, enabled: bool) -> Self {
-        self.event_logging = enabled;
+        self.factory.event_logging = enabled;
         self
     }
 
@@ -779,13 +756,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    /// Direct three-rung simulcast convenience configuration.
-    pub fn simulcast_input(mut self) -> Self {
-        self.temporal_fps = None;
-        self.simulcast = true;
-        self
-    }
-
     pub fn build(self) -> Result<Session<R>, PeerError> {
         if (self.temporal_fps.is_some() || self.simulcast) && self.config.video_format.is_none() {
             return Err(error(
@@ -797,14 +767,17 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     }
 }
 
-impl<R: SessionRuntime> Session<R> {
-    pub fn builder(config: SessionConfig) -> SessionBuilder<R>
-    where
-        R: Default,
-    {
-        Self::with_runtime(R::default(), config)
+impl Session<ThreadedRuntime> {
+    pub fn builder(config: SessionConfig) -> SessionBuilder {
+        Self::with_runtime(ThreadedRuntime, config)
     }
 
+    pub fn new(config: SessionConfig) -> Result<Self, PeerError> {
+        Self::builder(config).build()
+    }
+}
+
+impl<R: SessionRuntime> Session<R> {
     /// One construction path for either selected runtime. The outer harness
     /// supplies dependencies; all session operations use this same graph.
     pub fn with_runtime(runtime: R, config: SessionConfig) -> SessionBuilder<R> {
@@ -813,131 +786,18 @@ impl<R: SessionRuntime> Session<R> {
             config,
             randomness: None,
             environment_factory: None,
-            audio_encoder_factory: None,
-            audio_decoder_factory: None,
+            factory: Default::default(),
             pcm_audio: true,
-            execution_resources: None,
-            audio_processing: None,
-            audio_processor_builder: None,
             audio_mixer_sources: None,
             audio_mixer_provider: None,
-            native_audio: false,
-            native_audio_creation: None,
-            video_encoder_factory: None,
-            video_decoder_factory: None,
             temporal_fps: None,
             simulcast: false,
             field_trials: None,
-            event_logging: false,
-            event_log_factory: None,
-            encode_metronome: None,
-            decode_metronome: None,
-            network_monitor_factory: None,
-            network_manager_factory: None,
-            socket_factory: None,
             video_bitrate_allocator_factory: None,
-            network_predictor_factory: None,
-            fec_factory: None,
-            network_controller_factory: None,
             environment_event_log: None,
             clock: None,
             task_queue_factory: None,
         }
-    }
-
-    pub fn new(config: ProductionSessionConfig) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        Self::builder(config).build()
-    }
-
-    /// Create the actor with direct, single-encoding H264 L1T3 input.
-    /// Configuration must select the supported constrained-baseline H264 format.
-    /// Native DD must be negotiated and L1T3 selected on the sender before input.
-    /// `fps` passes cumulative native temporal frame-rate capabilities unchanged.
-    pub fn new_l1t3(config: ProductionSessionConfig, fps: [u8; 3]) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        if config.video_format.is_none() {
-            return Err(error(
-                PeerErrorKind::UnsupportedParameter,
-                "L1T3 requires an H264 video format",
-            ));
-        }
-        Self::builder(config).l1t3_input(fps).build()
-    }
-
-    /// Create direct three-rung H264 input through native sender callbacks.
-    /// Publication requires native three-stream initialization and three RIDs
-    /// with matching rung geometry. Ambiguous single-encoder fallback rejects
-    /// asynchronously rather than guessing an encoding. This does
-    /// not extend stock libwebrtc's simultaneous simulcast receiving support.
-    pub fn new_simulcast(config: ProductionSessionConfig) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        if config.video_format.is_none() {
-            return Err(error(
-                PeerErrorKind::UnsupportedParameter,
-                "simulcast requires an H264 video format",
-            ));
-        }
-        Self::builder(config).simulcast_input().build()
-    }
-
-    /// Install owned values or a caller-defined immutable provider before
-    /// native factory construction. Provider callbacks may run on native threads.
-    pub fn new_with_field_trials(
-        config: ProductionSessionConfig,
-        view: impl crate::FieldTrialsView,
-    ) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        Self::builder(config).field_trials(view).build()
-    }
-
-    /// L1T3 constructor with an immutable field-trial provider.
-    pub fn new_l1t3_with_field_trials(
-        config: ProductionSessionConfig,
-        fps: [u8; 3],
-        view: impl crate::FieldTrialsView,
-    ) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        if config.video_format.is_none() {
-            return Err(error(
-                PeerErrorKind::UnsupportedParameter,
-                "L1T3 requires an H264 video format",
-            ));
-        }
-        Self::builder(config)
-            .l1t3_input(fps)
-            .field_trials(view)
-            .build()
-    }
-
-    /// Simulcast constructor with an immutable field-trial provider.
-    pub fn new_simulcast_with_field_trials(
-        config: ProductionSessionConfig,
-        view: impl crate::FieldTrialsView,
-    ) -> Result<Self, PeerError>
-    where
-        R: Default,
-    {
-        if config.video_format.is_none() {
-            return Err(error(
-                PeerErrorKind::UnsupportedParameter,
-                "simulcast requires an H264 video format",
-            ));
-        }
-        Self::builder(config)
-            .simulcast_input()
-            .field_trials(view)
-            .build()
     }
 
     /// Full owning SDK capability metadata from this actor's selected factory.
@@ -981,35 +841,17 @@ impl<R: SessionRuntime> Session<R> {
         // Keep the runtime until error-path provider cleanup has finished.
         let SessionBuilder {
             mut runtime,
-            execution_resources,
+            factory,
             randomness,
             environment_factory,
             config,
-            audio_encoder_factory,
-            audio_decoder_factory,
             pcm_audio,
-            audio_processing,
-            audio_processor_builder,
             audio_mixer_sources,
             audio_mixer_provider,
-            native_audio,
-            native_audio_creation,
-            video_encoder_factory,
-            video_decoder_factory,
             temporal_fps,
             simulcast,
             field_trials,
-            event_logging,
-            event_log_factory,
-            encode_metronome,
-            decode_metronome,
-            network_monitor_factory,
-            network_manager_factory,
-            socket_factory,
             video_bitrate_allocator_factory,
-            network_predictor_factory,
-            fec_factory,
-            network_controller_factory,
             environment_event_log,
             clock,
             task_queue_factory,
@@ -1024,37 +866,23 @@ impl<R: SessionRuntime> Session<R> {
                 "production session supports encoded H264, VP8 or AV1",
             ));
         }
-        if config.video_format.is_some() && video_encoder_factory.is_some() {
-            return Err(error(
-                PeerErrorKind::InvalidParameter,
-                "the configured encoded input requires its own selected encoder factory; choose encoded input or an explicit encoder factory",
-            ));
-        }
+        let input = config
+            .video_format
+            .map(|format| match temporal_fps {
+                Some(fps) if simulcast => {
+                    EncodedVideoInput::new_h264_profiles_for_format(format, fps)
+                }
+                Some(fps) => EncodedVideoInput::new_l1t3_for_format(format, fps),
+                None => EncodedVideoInput::new_for_format(format),
+            })
+            .transpose()
+            .map_err(codec_error)?;
+        let factory = factory
+            .session_codecs(pcm_audio, input.as_ref())
+            .map_err(codec_error)?;
         let readiness = Arc::new(Readiness::default());
-        let selected_audio_encoder = match audio_encoder_factory {
-            Some(factory) => factory,
-            None if pcm_audio => AudioEncoderFactory::builtin().map_err(codec_error)?,
-            None => AudioEncoderFactory::with_opus_frames().map_err(codec_error)?,
-        };
-        let selected_audio_decoder = match audio_decoder_factory {
-            Some(factory) => factory,
-            None if pcm_audio => AudioDecoderFactory::builtin().map_err(codec_error)?,
-            None => AudioDecoderFactory::builtin_opus().map_err(codec_error)?,
-        };
-        let mut builder = runtime::configure(&mut runtime, PeerConnectionFactory::builder())
-            .audio_encoder_factory(selected_audio_encoder)
-            .audio_decoder_factory(selected_audio_decoder)
-            .readiness(readiness.clone())
-            .event_logging(event_logging);
-        if let Some(resources) = execution_resources {
-            builder = builder.execution_resources(resources);
-        }
-        if let Some(config) = audio_processing {
-            builder = builder.audio_processing(config);
-        }
-        if let Some(processor) = audio_processor_builder {
-            builder = builder.audio_processor_builder(processor);
-        }
+        let mut builder =
+            runtime::configure(&mut runtime, factory.into_builder()).readiness(readiness.clone());
         if let Some(sources) = audio_mixer_sources {
             let mut mixer = crate::AudioMixer::stock()
                 .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?;
@@ -1070,42 +898,6 @@ impl<R: SessionRuntime> Session<R> {
                 crate::AudioMixer::from_boxed_provider(provider)
                     .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?,
             );
-        }
-        #[cfg(feature = "native")]
-        {
-            builder = builder.native_audio(native_audio);
-        }
-        if let Some(creation) = native_audio_creation {
-            builder = builder.native_audio_creation_wire(creation);
-        }
-        #[cfg(not(feature = "native"))]
-        let _ = native_audio;
-        if let Some(metronome) = encode_metronome {
-            builder = builder.encode_metronome(&metronome);
-        }
-        if let Some(metronome) = decode_metronome {
-            builder = builder.decode_metronome(&metronome);
-        }
-        if let Some(factory) = event_log_factory {
-            builder = builder.shared_event_log_factory(factory);
-        }
-        if let Some(factory) = network_monitor_factory {
-            builder = builder.shared_network_monitor_factory(factory);
-        }
-        if let Some(factory) = network_manager_factory {
-            builder = builder.network_manager_factory(&factory);
-        }
-        if let Some(factory) = socket_factory {
-            builder = builder.socket_factory(&factory);
-        }
-        if let Some(factory) = network_predictor_factory {
-            builder = builder.network_state_predictor_factory(&factory);
-        }
-        if let Some(factory) = fec_factory {
-            builder = builder.fec_controller_factory(&factory);
-        }
-        if let Some(factory) = network_controller_factory {
-            builder = builder.network_controller_factory(&factory);
         }
         if let Some(factory) = &task_queue_factory {
             runtime::validate_queues(&runtime, Some(factory.is_cooperative()))?;
@@ -1143,48 +935,6 @@ impl<R: SessionRuntime> Session<R> {
                 .map_err(|e| error(PeerErrorKind::NativeConstruction, &e.to_string()))?;
             runtime::validate_queues(&runtime, environment.cooperative_queues())?;
             builder = builder.environment(environment);
-        }
-        let input = config
-            .video_format
-            .map(|format| {
-                let input = match temporal_fps {
-                    None if simulcast => {
-                        EncodedVideoInput::new_simulcast_for_format(format.clone())
-                    }
-                    Some(fps) if simulcast => {
-                        EncodedVideoInput::new_h264_profiles_for_format(format.clone(), fps)
-                    }
-                    Some(fps) => EncodedVideoInput::new_l1t3_for_format(format.clone(), fps),
-                    None => EncodedVideoInput::new_for_format(format.clone()),
-                }
-                .map_err(codec_error)?;
-                let decoder = input.encoded_receive_factory().map_err(codec_error)?;
-                Ok::<_, PeerError>((input, decoder))
-            })
-            .transpose()?;
-        let input = if let Some((input, decoder)) = input {
-            builder = builder
-                .video_encoder_factory(input.encoder_factory())
-                .video_decoder_factory(decoder);
-            Some(input)
-        } else {
-            None
-        };
-        // Retain the actual selected registrations, including explicit native
-        // defaults, for standalone actor discovery/Create dispatch as well.
-        if let Some(factory) = video_encoder_factory {
-            builder = builder.video_encoder_factory(factory);
-        } else if input.is_none() {
-            builder = builder.video_encoder_factory(
-                crate::VideoEncoderFactoryHandle::builtin().map_err(codec_error)?,
-            );
-        }
-        if let Some(factory) = video_decoder_factory {
-            builder = builder.video_decoder_factory(factory);
-        } else if input.is_none() {
-            builder = builder.video_decoder_factory(
-                crate::VideoDecoderFactoryHandle::builtin().map_err(codec_error)?,
-            );
         }
         let factory = builder.build()?;
         // Only the threaded runtime reserves a cleanup worker. Managed

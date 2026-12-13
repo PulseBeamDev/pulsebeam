@@ -1,6 +1,6 @@
 use pulsebeam_webrtc_sys::{
-    Environment, NtpTime, ProductionSession, ProductionSessionConfig, SimulatedClock, TimeDelta,
-    TimeValueError, Timestamp,
+    Environment, NtpTime, Session, SessionConfig, SimulatedClock, TimeDelta, TimeValueError,
+    Timestamp,
 };
 
 #[test]
@@ -158,7 +158,7 @@ fn environment_and_migrating_actor_retain_the_same_native_clock() {
         .clock_handle(clock.clock())
         .build()
         .unwrap();
-    let mut actor = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut actor = Session::builder(SessionConfig::default())
         .clock_handle(clock.clock())
         .build()
         .unwrap();

@@ -1,8 +1,7 @@
 use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     Clock, ClockProvider, Environment, FiniteTimestamp, ManualClock, NtpTime,
-    PeerConnectionFactory, ProductionSession, ProductionSessionConfig, TaskQueueFactory,
-    TimeValueError, Timestamp,
+    PeerConnectionFactory, Session, SessionConfig, TaskQueueFactory, TimeValueError, Timestamp,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -186,7 +185,7 @@ fn local_and_migrating_actor_creation_use_selected_clock() {
         .unwrap();
     assert_eq!(factory.clock_timestamp().microseconds().unwrap(), 1_000_000);
     drop(factory);
-    let mut actor = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut actor = Session::builder(SessionConfig::default())
         .clock_handle(&clock)
         .build()
         .unwrap();

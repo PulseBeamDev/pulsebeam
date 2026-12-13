@@ -284,7 +284,7 @@ fn factory_handle_installs_in_production_and_retires_after_migration() {
     let _guard = GLOBAL.lock().unwrap();
     let state = Shared::<State>::default();
     let selected = RtcEventLogFactoryHandle::from_provider(Factory(state.clone()));
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .event_log_factory_handle(&RtcEventLogFactoryHandle::builtin())
         .event_log_factory_handle(&selected)
         .build()
@@ -403,7 +403,7 @@ fn installed_custom_product_receives_real_peer_controls_after_actor_migration() 
     selected.set_event_log_product(product).unwrap();
     assert!(state.output.read(Option::is_some));
     assert_eq!(state.output_drops.get(Ordering::SeqCst), 0);
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .environment_factory(&selected)
         .build()
         .unwrap();
@@ -439,7 +439,7 @@ fn installed_stock_product_binds_first_control_on_sdk_worker_not_creation_thread
     selected.set_event_log_product(product).unwrap();
     let environment = selected.create().unwrap();
     let mut view = environment.event_log().unwrap();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .environment_factory(&selected)
         .build()
         .unwrap();

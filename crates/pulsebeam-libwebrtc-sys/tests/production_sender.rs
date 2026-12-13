@@ -2,7 +2,7 @@ use pulsebeam_webrtc_sys::*;
 
 #[test]
 fn migrated_sender_observations_use_native_state() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();

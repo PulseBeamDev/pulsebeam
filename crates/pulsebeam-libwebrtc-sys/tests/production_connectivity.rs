@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn wait(session: &mut ProductionSession) {
+fn wait(session: &mut Session) {
     wait_for_readiness(
         session,
         || Instant::now() + Duration::from_secs(15),
@@ -42,7 +42,7 @@ struct Events {
     receivers: Vec<(SessionPeerId, SessionReceiverId)>,
 }
 impl Events {
-    fn drain(&mut self, session: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn drain(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
         for peer in peers {
             while let Some(event) = session.try_peer_event(peer).unwrap() {
                 match event {
@@ -84,7 +84,7 @@ impl Events {
     }
     fn stats(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         id: OperationId,
@@ -99,7 +99,7 @@ impl Events {
     }
     fn finish(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         id: OperationId,
@@ -114,7 +114,7 @@ impl Events {
     }
     fn gather(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         description: SessionDescription,
@@ -132,7 +132,7 @@ impl Events {
 }
 
 struct NetworkDrop {
-    owner: Shared<CallbackState<Option<ProductionSession>>>,
+    owner: Shared<CallbackState<Option<Session>>>,
     finished: Shared<CallbackFlag>,
     rejected: Shared<CallbackState<Option<PeerErrorKind>>>,
     peer: SessionPeerId,
@@ -159,7 +159,7 @@ impl Wake for NetworkDrop {
 }
 #[test]
 fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes() {
-    let mut session = ProductionSession::new(Default::default()).unwrap();
+    let mut session = Session::new(Default::default()).unwrap();
     let mut config = RtcConfiguration::default();
     config.options.report_usage_pattern_delay_ms = Some(20);
     let peers = [
@@ -391,7 +391,7 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
 
 #[test]
 fn migrated_actor_keeps_reused_native_sender_ids_as_distinct_resources() {
-    fn negotiate(session: &mut ProductionSession, peers: [SessionPeerId; 2], events: &mut Events) {
+    fn negotiate(session: &mut Session, peers: [SessionPeerId; 2], events: &mut Events) {
         let id = session.create_offer(peers[0]).unwrap();
         let offer = events.finish(session, peers, peers[0], id).unwrap();
         let id = session
@@ -409,7 +409,7 @@ fn migrated_actor_keeps_reused_native_sender_ids_as_distinct_resources() {
         let id = session.set_remote_description(peers[0], answer).unwrap();
         events.finish(session, peers, peers[0], id);
     }
-    let mut session = ProductionSession::builder(Default::default())
+    let mut session = Session::builder(Default::default())
         .encoded_audio()
         .build()
         .unwrap();
@@ -484,7 +484,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
     assert_send::<DtlsTransportInformation>();
     assert_send::<DtlsTransportEvent>();
     assert_send::<SessionSctpTransportInformation>();
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
@@ -988,7 +988,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
 
     let (info, connected_sctp) = thread::spawn(move || {
         let mut session = session;
-        let mut foreign = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+        let mut foreign = Session::new(SessionConfig::default()).unwrap();
         assert!(matches!(
             foreign.ice_component(ice),
             Err(SessionTransportError::Resource(PeerError {
@@ -1120,11 +1120,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
     assert!(!connected_sctp.native_string().is_empty());
 }
 
-fn received_rtx(
-    session: &mut ProductionSession,
-    ice: SessionIceTransportId,
-    types: &HashSet<u8>,
-) -> usize {
+fn received_rtx(session: &mut Session, ice: SessionIceTransportId, types: &HashSet<u8>) -> usize {
     let mut count = 0;
     while let Some(event) = session.take_ice_packet_event(ice).unwrap() {
         if let IcePacketEvent::Received(packet) = event
@@ -1140,7 +1136,7 @@ fn received_rtx(
 
 #[test]
 fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
-    let mut session = ProductionSession::builder(ProductionSessionConfig {
+    let mut session = Session::builder(SessionConfig {
         video_format: Some(VideoCodecFormat::new("VP8")),
     })
     .encoded_audio()

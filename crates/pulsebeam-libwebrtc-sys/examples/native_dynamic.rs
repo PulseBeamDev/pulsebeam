@@ -1,10 +1,10 @@
 //! A shared-library consumer that retains real RTC and software media code.
 use pulsebeam_webrtc_sys::{
-    PeerConfiguration, PeerError, ProductionSession, RtpTransceiverDirection, SessionConfig,
+    PeerConfiguration, PeerError, RtpTransceiverDirection, Session, SessionConfig,
 };
 
 fn construct_and_retire() -> Result<(), PeerError> {
-    let mut session = ProductionSession::new(SessionConfig::default())?;
+    let mut session = Session::new(SessionConfig::default())?;
     let peer = session.create_peer(PeerConfiguration::default())?;
     let audio = session.create_pcm_source()?;
     let video = session.create_raw_video_source()?;

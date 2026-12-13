@@ -94,7 +94,7 @@ fn signed_and_legacy_protocol_selectors_are_accepted_without_narrowing() {
     }
 }
 
-fn actor_audio_offer(session: &mut ProductionSession, peer: SessionPeerId) -> SessionDescription {
+fn actor_audio_offer(session: &mut Session, peer: SessionPeerId) -> SessionDescription {
     let mut init = RtpTransceiverInit::default();
     init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
     session
@@ -120,7 +120,7 @@ fn actor_audio_offer(session: &mut ProductionSession, peer: SessionPeerId) -> Se
 
 #[test]
 fn actor_factory_options_remain_effective_after_migration_and_fail_after_shutdown() {
-    let mut session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
+    let mut session = Session::new(SessionConfig::default()).unwrap();
     session
         .set_factory_options(FactoryOptions {
             disable_encryption: true,

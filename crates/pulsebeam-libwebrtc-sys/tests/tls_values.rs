@@ -107,9 +107,7 @@ fn legacy_verification_default_uses_leaf_and_rejects_empty_chain() {
 fn selected_and_custom_tls_verifiers_cannot_silently_replace_one_another() {
     struct Reject;
     impl TlsCertificateVerifier for Reject {}
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
-        .build()
-        .unwrap();
+    let mut session = Session::builder(SessionConfig::default()).build().unwrap();
     let result = session.create_peer_with_dependencies(
         RtcConfiguration {
             turn_tls_ca_pem: Some("not a valid CA".into()),

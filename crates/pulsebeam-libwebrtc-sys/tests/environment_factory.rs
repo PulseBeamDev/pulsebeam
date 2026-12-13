@@ -183,7 +183,7 @@ fn actor_uses_factory_snapshot_overrides_and_real_sdk_creation_after_migration()
         .unwrap();
     factory.set_event_log(Logger(logs.clone())).unwrap();
     let contexts = Shared::<CallbackState<Vec<EventLogEnvironment>>>::default();
-    let builder = ProductionSession::builder(ProductionSessionConfig::default())
+    let builder = Session::builder(SessionConfig::default())
         .environment_factory(&factory)
         .field_trials(FieldTrials::parse("Actor/Enabled/").unwrap())
         .event_log_factory(Capture(contexts.clone()));
@@ -238,7 +238,7 @@ fn controlled_factory_keeps_creator_and_requires_explicit_matching_clock() {
         Some(BuildEnvironmentError::WrongThread)
     );
     assert!(
-        ProductionSession::builder(ProductionSessionConfig::default())
+        Session::builder(SessionConfig::default())
             .environment_factory(&factory)
             .build()
             .is_err()

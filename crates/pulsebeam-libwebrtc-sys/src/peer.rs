@@ -517,38 +517,87 @@ impl Default for PeerConfiguration {
     }
 }
 
+/// Owned registrations only. Runtime-affine resources are added on the build thread.
+#[derive(Default)]
+pub(crate) struct FactorySettings {
+    pub(crate) network_manager_factory: Option<crate::NetworkManagerFactory>,
+    pub(crate) network_monitor_factory: Option<std::sync::Arc<dyn crate::NetworkMonitorFactory>>,
+    pub(crate) network_predictor_factory: Option<crate::NetworkStatePredictorFactory>,
+    pub(crate) fec_factory: Option<crate::FecControllerFactory>,
+    pub(crate) network_controller_factory: Option<crate::NetworkControllerFactory>,
+    pub(crate) socket_factory: Option<crate::PacketSocketFactory>,
+    pub(crate) audio_encoder: Option<AudioEncoderFactory>,
+    pub(crate) audio_decoder: Option<AudioDecoderFactory>,
+    pub(crate) video_encoder: Option<VideoEncoderFactoryHandle>,
+    pub(crate) video_decoder: Option<VideoDecoderFactoryHandle>,
+    pub(crate) native_audio: bool,
+    pub(crate) native_audio_creation: Option<ffi::FfiNativeAudioDeviceCreation>,
+    pub(crate) event_logging: bool,
+    pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
+    pub(crate) encode_metronome: Option<crate::Metronome>,
+    pub(crate) decode_metronome: Option<crate::Metronome>,
+    pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
+    pub(crate) audio_processor_builder: Option<crate::BuiltinAudioProcessorBuilder>,
+    pub(crate) execution_resources: Option<crate::ExecutionResources>,
+}
+
+impl FactorySettings {
+    pub(crate) fn session_codecs(
+        mut self,
+        pcm: bool,
+        input: Option<&crate::EncodedVideoInput>,
+    ) -> Result<Self, crate::CodecError> {
+        if self.audio_encoder.is_none() {
+            self.audio_encoder = Some(if pcm {
+                AudioEncoderFactory::builtin()?
+            } else {
+                AudioEncoderFactory::with_opus_frames()?
+            });
+        }
+        if self.audio_decoder.is_none() {
+            self.audio_decoder = Some(if pcm {
+                AudioDecoderFactory::builtin()?
+            } else {
+                AudioDecoderFactory::builtin_opus()?
+            });
+        }
+        if let Some(input) = input {
+            if self.video_encoder.is_some() {
+                return Err(crate::CodecError::InvalidConfiguration);
+            }
+            self.video_encoder = Some(input.encoder_factory());
+            if self.video_decoder.is_none() {
+                self.video_decoder = Some(input.encoded_receive_factory()?);
+            }
+        } else if self.video_decoder.is_none() && self.video_encoder.is_none() {
+            self.video_encoder = Some(VideoEncoderFactoryHandle::builtin()?);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn into_builder(self) -> PeerConnectionFactoryBuilder {
+        PeerConnectionFactoryBuilder {
+            settings: self,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct PeerConnectionFactoryBuilder {
+    settings: FactorySettings,
     environment: Option<Environment>,
     network_thread: Option<NetworkThread>,
     worker_thread: Option<WorkerThread>,
     signaling_thread: Option<SignalingThread>,
     controlled_driver: Option<ControlledPeerDriver>,
     network_manager: Option<NetworkManagerProvider>,
-    network_manager_factory: Option<crate::NetworkManagerFactory>,
-    network_monitor_factory: Option<std::sync::Arc<dyn crate::NetworkMonitorFactory>>,
-    network_predictor_factory: Option<crate::NetworkStatePredictorFactory>,
-    fec_factory: Option<crate::FecControllerFactory>,
-    network_controller_factory: Option<crate::NetworkControllerFactory>,
     packet_socket_factory: Option<PacketSocketFactoryProvider>,
-    socket_factory: Option<crate::PacketSocketFactory>,
-    audio_encoder: Option<AudioEncoderFactory>,
-    audio_decoder: Option<AudioDecoderFactory>,
-    video_encoder: Option<VideoEncoderFactoryHandle>,
-    video_decoder: Option<VideoDecoderFactoryHandle>,
-    native_audio: bool,
-    native_audio_creation: ffi::FfiNativeAudioDeviceCreation,
     #[cfg(all(feature = "native", target_os = "linux"))]
     audio_device_module: Option<crate::AudioDeviceModule>,
-    event_logging: bool,
-    event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
-    encode_metronome: Option<crate::Metronome>,
-    decode_metronome: Option<crate::Metronome>,
-    audio_processing: Option<crate::AudioProcessingConfig>,
     audio_processor: Option<crate::AudioProcessingModule>,
-    audio_processor_builder: Option<crate::BuiltinAudioProcessorBuilder>,
     audio_mixer: Option<crate::AudioMixer>,
     options: crate::FactoryOptions,
-    execution_resources: Option<crate::ExecutionResources>,
     readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
 }
 
@@ -558,7 +607,7 @@ impl PeerConnectionFactoryBuilder {
     /// caller-driven factories default to one core and threaded factories use
     /// native host detection. Registering an unset budget preserves host detection.
     pub fn execution_resources(mut self, resources: crate::ExecutionResources) -> Self {
-        self.execution_resources = Some(resources);
+        self.settings.execution_resources = Some(resources);
         self
     }
 
@@ -566,7 +615,7 @@ impl PeerConnectionFactoryBuilder {
     /// must enable WebRTC-Bwe-InjectedCongestionController; absent injection
     /// preserves stock controller selection.
     pub fn network_controller_factory(mut self, factory: &crate::NetworkControllerFactory) -> Self {
-        self.network_controller_factory = Some(factory.clone());
+        self.settings.network_controller_factory = Some(factory.clone());
         self
     }
     pub fn network_controller_provider(
@@ -576,7 +625,7 @@ impl PeerConnectionFactoryBuilder {
         self.network_controller_factory(&crate::NetworkControllerFactory::from_provider(provider))
     }
     pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
-        self.fec_factory = Some(factory.clone());
+        self.settings.fec_factory = Some(factory.clone());
         self
     }
     pub fn fec_controller_provider(
@@ -592,7 +641,7 @@ impl PeerConnectionFactoryBuilder {
         mut self,
         factory: &crate::NetworkStatePredictorFactory,
     ) -> Self {
-        self.network_predictor_factory = Some(factory.clone());
+        self.settings.network_predictor_factory = Some(factory.clone());
         self
     }
     pub fn network_state_predictor_provider(
@@ -607,7 +656,7 @@ impl PeerConnectionFactoryBuilder {
     /// Controlled execution requires a caller-driven provider, without timer
     /// threads or wall-clock progress. Clones share the source, not requests.
     pub fn encode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.encode_metronome = Some(metronome.clone());
+        self.settings.encode_metronome = Some(metronome.clone());
         self
     }
     pub fn encode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
@@ -616,7 +665,7 @@ impl PeerConnectionFactoryBuilder {
     /// Use an independent owned decode metronome. Its provider must supply
     /// ticks for decode consumers to progress. See `MetronomeProvider`.
     pub fn decode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.decode_metronome = Some(metronome.clone());
+        self.settings.decode_metronome = Some(metronome.clone());
         self
     }
     pub fn decode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
@@ -627,38 +676,22 @@ impl PeerConnectionFactoryBuilder {
     /// combining this with a custom network manager, including controlled
     /// networking. Monitor callbacks run on the native network thread.
     pub fn network_monitor_factory(mut self, factory: impl crate::NetworkMonitorFactory) -> Self {
-        self.network_monitor_factory = Some(std::sync::Arc::new(factory));
+        self.settings.network_monitor_factory = Some(std::sync::Arc::new(factory));
         self
     }
-    pub(crate) fn shared_network_monitor_factory(
-        mut self,
-        factory: std::sync::Arc<dyn crate::NetworkMonitorFactory>,
-    ) -> Self {
-        self.network_monitor_factory = Some(factory);
-        self
-    }
-
     /// Supply a caller-defined native event-log factory. This supersedes the
     /// built-in selection. Controlled factories require caller-controlled
     /// implementations of the logger and all retained output destinations.
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
-        self.event_log_factory = Some(std::sync::Arc::new(factory));
+        self.settings.event_log_factory = Some(std::sync::Arc::new(factory));
         self
     }
 
     /// Select the same owning factory registration used for standalone logs.
     /// An explicit builtin replaces a prior custom registration, and vice versa.
     pub fn event_log_factory_handle(mut self, factory: &crate::RtcEventLogFactoryHandle) -> Self {
-        self.event_log_factory = factory.registration();
-        self.event_logging = self.event_log_factory.is_none();
-        self
-    }
-
-    pub(crate) fn shared_event_log_factory(
-        mut self,
-        factory: std::sync::Arc<dyn crate::RtcEventLogFactory>,
-    ) -> Self {
-        self.event_log_factory = Some(factory);
+        self.settings.event_log_factory = factory.registration();
+        self.settings.event_logging = self.settings.event_log_factory.is_none();
         self
     }
 
@@ -667,7 +700,7 @@ impl PeerConnectionFactoryBuilder {
     /// managed factories retire its queues on their creator, using native-ready
     /// lifecycle progress for the SDK's synchronous stop operation.
     pub fn event_logging(mut self, enabled: bool) -> Self {
-        self.event_logging = enabled;
+        self.settings.event_logging = enabled;
         self
     }
 
@@ -715,7 +748,7 @@ impl PeerConnectionFactoryBuilder {
     }
 
     pub fn network_manager_factory(mut self, factory: &crate::NetworkManagerFactory) -> Self {
-        self.network_manager_factory = Some(factory.clone());
+        self.settings.network_manager_factory = Some(factory.clone());
         self
     }
     pub fn network_manager_provider(
@@ -734,7 +767,7 @@ impl PeerConnectionFactoryBuilder {
     /// network role with its actual incoming Environment. Distinct from the
     /// existing endpoint-backed packet_socket_factory selection.
     pub fn socket_factory(mut self, factory: &crate::PacketSocketFactory) -> Self {
-        self.socket_factory = Some(factory.clone());
+        self.settings.socket_factory = Some(factory.clone());
         self
     }
     pub fn socket_factory_provider(
@@ -758,7 +791,7 @@ impl PeerConnectionFactoryBuilder {
         {
             self.audio_device_module = None;
         }
-        self.native_audio = enabled;
+        self.settings.native_audio = enabled;
         self
     }
 
@@ -771,8 +804,8 @@ impl PeerConnectionFactoryBuilder {
     #[cfg(all(feature = "native", target_os = "linux"))]
     pub fn native_audio_device(mut self, config: crate::AudioDeviceCreationConfig) -> Self {
         self.audio_device_module = None;
-        self.native_audio = true;
-        self.native_audio_creation = config.ffi();
+        self.settings.native_audio = true;
+        self.settings.native_audio_creation = Some(config.ffi());
         self
     }
     /// Transfer the exact owning ADM and adopt its retained worker. Do not also
@@ -781,15 +814,8 @@ impl PeerConnectionFactoryBuilder {
     /// or configure the actual installed module after construction.
     #[cfg(all(feature = "native", target_os = "linux"))]
     pub fn audio_device_module(mut self, module: crate::AudioDeviceModule) -> Self {
-        self.native_audio = true;
+        self.settings.native_audio = true;
         self.audio_device_module = Some(module);
-        self
-    }
-    pub(crate) fn native_audio_creation_wire(
-        mut self,
-        creation: ffi::FfiNativeAudioDeviceCreation,
-    ) -> Self {
-        self.native_audio_creation = creation;
         self
     }
     /// Transfer this exact owning mixer, including retained source registrations,
@@ -803,32 +829,32 @@ impl PeerConnectionFactoryBuilder {
     /// callback failure/publication integration remains unqualified.
     pub fn audio_processor(mut self, processor: crate::AudioProcessingModule) -> Self {
         self.audio_processor = Some(processor);
-        self.audio_processor_builder = None;
-        self.audio_processing = None;
+        self.settings.audio_processor_builder = None;
+        self.settings.audio_processing = None;
         self
     }
     /// Build with this factory's actual environment, then transfer that product.
     pub fn audio_processor_builder(mut self, builder: crate::BuiltinAudioProcessorBuilder) -> Self {
-        self.audio_processor_builder = Some(builder);
+        self.settings.audio_processor_builder = Some(builder);
         self.audio_processor = None;
-        self.audio_processing = None;
+        self.settings.audio_processing = None;
         self
     }
     /// Last explicit processing selection wins.
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {
         self.audio_processor = None;
-        self.audio_processor_builder = None;
-        self.audio_processing = Some(config);
+        self.settings.audio_processor_builder = None;
+        self.settings.audio_processing = Some(config);
         self
     }
 
     pub fn audio_encoder_factory(mut self, factory: AudioEncoderFactory) -> Self {
-        self.audio_encoder = Some(factory);
+        self.settings.audio_encoder = Some(factory);
         self
     }
 
     pub fn audio_decoder_factory(mut self, factory: AudioDecoderFactory) -> Self {
-        self.audio_decoder = Some(factory);
+        self.settings.audio_decoder = Some(factory);
         self
     }
 
@@ -845,12 +871,12 @@ impl PeerConnectionFactoryBuilder {
         Ok(self.video_decoder_factory(VideoDecoderFactoryHandle::from_provider(provider)?))
     }
     pub fn video_encoder_factory(mut self, factory: VideoEncoderFactoryHandle) -> Self {
-        self.video_encoder = Some(factory);
+        self.settings.video_encoder = Some(factory);
         self
     }
 
     pub fn video_decoder_factory(mut self, factory: VideoDecoderFactoryHandle) -> Self {
-        self.video_decoder = Some(factory);
+        self.settings.video_decoder = Some(factory);
         self
     }
     pub fn build(mut self) -> Result<PeerConnectionFactory, PeerError> {
@@ -862,52 +888,54 @@ impl PeerConnectionFactoryBuilder {
         if self.audio_device_module.is_some() && self.worker_thread.is_some() {
             return Err(PeerError { kind: PeerErrorKind::AudioDeviceAdmission, message: "an owning ADM adopts its construction worker; a separate factory worker is incompatible".into() });
         }
-        let has_audio_processing = self.audio_processing.is_some()
+        let has_audio_processing = self.settings.audio_processing.is_some()
             || self.audio_processor.is_some()
-            || self.audio_processor_builder.is_some();
-        if self.native_audio
-            && (self.audio_processor.is_some() || self.audio_processor_builder.is_some())
+            || self.settings.audio_processor_builder.is_some();
+        if self.settings.native_audio
+            && (self.audio_processor.is_some() || self.settings.audio_processor_builder.is_some())
         {
             return Err(PeerError { kind: PeerErrorKind::AudioProcessingAdmission, message: "owning APM native-device integration is not yet qualified: physical capture ignores wrapper/callback failure outcomes; use caller-driven headless PCM".into() });
         }
         // Native media needs both video factory dependencies. An omitted side
         // keeps the stock default, independently of the explicitly selected
         // side. This is construction-time selection, never Create fallback.
-        if self.video_encoder.is_some() && self.video_decoder.is_none() {
-            self.video_decoder = Some(
+        if self.settings.video_encoder.is_some() && self.settings.video_decoder.is_none() {
+            self.settings.video_decoder = Some(
                 VideoDecoderFactoryHandle::builtin()
                     .map_err(|e| native_build_error(e.to_string()))?,
             );
-        } else if self.video_decoder.is_some() && self.video_encoder.is_none() {
-            self.video_encoder = Some(
+        } else if self.settings.video_decoder.is_some() && self.settings.video_encoder.is_none() {
+            self.settings.video_encoder = Some(
                 VideoEncoderFactoryHandle::builtin()
                     .map_err(|e| native_build_error(e.to_string()))?,
             );
         }
-        if self.network_manager.is_some() && self.network_manager_factory.is_some() {
+        if self.network_manager.is_some() && self.settings.network_manager_factory.is_some() {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
                 message: "endpoint network manager and manager factory are mutually exclusive"
                     .into(),
             });
         }
-        if (self.network_manager.is_some() || self.network_manager_factory.is_some())
-            && self.network_monitor_factory.is_some()
+        if (self.network_manager.is_some() || self.settings.network_manager_factory.is_some())
+            && self.settings.network_monitor_factory.is_some()
         {
             return Err(PeerError { kind: PeerErrorKind::InvalidParameter,
                 message: "network manager and network monitor factory are mutually exclusive native dependencies".into() });
         }
-        if self.packet_socket_factory.is_some() && self.socket_factory.is_some() {
+        if self.packet_socket_factory.is_some() && self.settings.socket_factory.is_some() {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
                 message: "endpoint and general socket factories are mutually exclusive".into(),
             });
         }
         let controlled_socket_factory = self
+            .settings
             .socket_factory
             .as_ref()
             .is_some_and(crate::PacketSocketFactory::is_controlled);
         if self
+            .settings
             .socket_factory
             .as_ref()
             .is_some_and(crate::PacketSocketFactory::creation_failed)
@@ -917,7 +945,7 @@ impl PeerConnectionFactoryBuilder {
                 message: "socket factory capability query failed".into(),
             });
         }
-        if self.socket_factory.is_some()
+        if self.settings.socket_factory.is_some()
             && controlled_socket_factory != self.controlled_driver.is_some()
         {
             return Err(PeerError {
@@ -927,11 +955,12 @@ impl PeerConnectionFactoryBuilder {
         }
         let controlled_manager_factory = self.controlled_driver.is_some()
             && self
+                .settings
                 .network_manager_factory
                 .as_ref()
                 .is_some_and(crate::NetworkManagerFactory::is_controlled);
         if self.controlled_driver.is_some()
-            && self.network_manager_factory.is_some()
+            && self.settings.network_manager_factory.is_some()
             && !controlled_manager_factory
         {
             return Err(PeerError {
@@ -965,8 +994,9 @@ impl PeerConnectionFactoryBuilder {
                     .into(),
             });
         }
-        if (self.native_audio || has_audio_processing)
+        if (self.settings.native_audio || has_audio_processing)
             && self
+                .settings
                 .audio_encoder
                 .as_ref()
                 .is_some_and(AudioEncoderFactory::supports_opus_frames)
@@ -976,14 +1006,14 @@ impl PeerConnectionFactoryBuilder {
                 message: "Opus-frame factories cannot share a platform microphone or PCM audio processing module".into(),
             });
         }
-        if self.network_predictor_factory.is_some() {
+        if self.settings.network_predictor_factory.is_some() {
             return Err(PeerError { kind: PeerErrorKind::InvalidParameter, message: "the pinned SDK does not consume the standalone peer-factory predictor slot; select NetworkControllerFactory::goog_cc with GoogCcFactoryConfig and explicit RFC 8888 negotiation state".into() });
         }
         let environment = match self.environment {
             Some(environment) => environment,
             None => Environment::builder().build().map_err(native_build_error)?,
         };
-        if self.network_controller_factory.is_some()
+        if self.settings.network_controller_factory.is_some()
             && !ffi::network_controller_injection_enabled(environment.native())
         {
             return Err(PeerError { kind: PeerErrorKind::InvalidParameter, message: "injected network controllers require WebRTC-Bwe-InjectedCongestionController enabled in the factory environment".into() });
@@ -1086,13 +1116,13 @@ impl PeerConnectionFactoryBuilder {
         // SAFETY: native construction copies the readiness shared owner. Every
         // other non-null pointer is retained in FactoryInner and its
         // native factory is destroyed before those dependencies are dropped.
-        let event_log_factory = self.event_log_factory.map(|factory| {
+        let event_log_factory = self.settings.event_log_factory.map(|factory| {
             ffi::new_rtc_event_log_factory(Box::new(crate::RustRtcEventLogFactory(
                 Some(factory),
                 environment.clone(),
             )))
         });
-        let audio_processor = match (self.audio_processor, self.audio_processor_builder) {
+        let audio_processor = match (self.audio_processor, self.settings.audio_processor_builder) {
             (Some(processor), _) => Some(processor),
             (_, Some(builder)) => Some(builder.build(&environment).map_err(|e| PeerError {
                 kind: PeerErrorKind::AudioProcessingAdmission,
@@ -1119,21 +1149,21 @@ impl PeerConnectionFactoryBuilder {
                 signaling_thread.native(),
                 optional_ptr(self.network_manager.as_ref().map(|value| value.native())),
                 Box::new(crate::RustNetworkManagerFactory(
-                    self.network_manager_factory,
+                    self.settings.network_manager_factory,
                     environment.clone(),
                 )),
                 Box::new(crate::RustNetworkMonitorFactory(
-                    self.network_monitor_factory,
+                    self.settings.network_monitor_factory,
                 )),
                 Box::new(crate::RustNetworkStatePredictorFactory(
-                    self.network_predictor_factory,
+                    self.settings.network_predictor_factory,
                 )),
                 Box::new(crate::RustFecControllerFactory(
-                    self.fec_factory,
+                    self.settings.fec_factory,
                     Some(environment.clone()),
                 )),
                 Box::new(crate::RustNetworkControllerFactory(
-                    self.network_controller_factory,
+                    self.settings.network_controller_factory,
                     Some(environment.clone()),
                 )),
                 optional_ptr(
@@ -1142,19 +1172,42 @@ impl PeerConnectionFactoryBuilder {
                         .map(|value| value.native()),
                 ),
                 Box::new(crate::RustPacketSocketFactory(
-                    self.socket_factory,
+                    self.settings.socket_factory,
                     environment.clone(),
                 )),
-                optional_ptr(self.audio_encoder.as_ref().map(|value| value.native())),
-                optional_ptr(self.audio_decoder.as_ref().map(|value| value.native())),
-                optional_ptr(self.video_encoder.as_ref().map(|value| value.native())),
-                optional_ptr(self.video_decoder.as_ref().map(|value| value.native())),
+                optional_ptr(
+                    self.settings
+                        .audio_encoder
+                        .as_ref()
+                        .map(|value| value.native()),
+                ),
+                optional_ptr(
+                    self.settings
+                        .audio_decoder
+                        .as_ref()
+                        .map(|value| value.native()),
+                ),
+                optional_ptr(
+                    self.settings
+                        .video_encoder
+                        .as_ref()
+                        .map(|value| value.native()),
+                ),
+                optional_ptr(
+                    self.settings
+                        .video_decoder
+                        .as_ref()
+                        .map(|value| value.native()),
+                ),
                 Box::new(crate::RustVideoFactoryEnvironment(environment.clone())),
                 environment.uses_system_clock() && production_lease.is_some(),
-                self.native_audio,
-                &self.native_audio_creation,
+                self.settings.native_audio,
+                &self
+                    .settings
+                    .native_audio_creation
+                    .unwrap_or(ffi::FfiNativeAudioDeviceCreation { layer: 0 }),
                 audio_device_module,
-                self.event_logging,
+                self.settings.event_logging,
                 Box::new(crate::RustEventLogRetention {
                     _environment: environment.clone(),
                 }),
@@ -1163,19 +1216,21 @@ impl PeerConnectionFactoryBuilder {
                         .as_ref()
                         .and_then(|factory| factory.as_ref()),
                 ),
-                self.encode_metronome
+                self.settings
+                    .encode_metronome
                     .as_ref()
                     .map_or_else(crate::Metronome::absent, crate::Metronome::bridge),
-                self.decode_metronome
+                self.settings
+                    .decode_metronome
                     .as_ref()
                     .map_or_else(crate::Metronome::absent, crate::Metronome::bridge),
                 optional_ptr(readiness.as_ref().and_then(|value| value.as_ref())),
                 crate::ExecutionResources::resolve(
-                    self.execution_resources,
+                    self.settings.execution_resources,
                     self.controlled_driver.is_some(),
                 )
                 .codec_core_budget_bits(),
-                &self.audio_processing.map_or(
+                &self.settings.audio_processing.map_or(
                     ffi::FfiAudioProcessingConfig {
                         enabled: false,
                         echo_cancellation: false,
@@ -1217,55 +1272,16 @@ impl PeerConnectionFactoryBuilder {
             audio_mixer_failure,
             _network_manager: self.network_manager,
             _packet_socket_factory: self.packet_socket_factory,
-            _audio_encoder: self.audio_encoder,
-            _audio_decoder: self.audio_decoder,
-            _video_encoder: self.video_encoder,
-            _video_decoder: self.video_decoder,
+            _audio_encoder: self.settings.audio_encoder,
+            _audio_decoder: self.settings.audio_decoder,
+            _video_encoder: self.settings.video_encoder,
+            _video_decoder: self.settings.video_decoder,
             _production_lease: production_lease,
         });
         if let Some(driver) = &inner._controlled_driver {
             driver.register_factory(&inner);
         }
         Ok(PeerConnectionFactory(inner))
-    }
-}
-
-impl Default for PeerConnectionFactoryBuilder {
-    fn default() -> Self {
-        Self {
-            environment: None,
-            network_thread: None,
-            worker_thread: None,
-            signaling_thread: None,
-            controlled_driver: None,
-            execution_resources: None,
-            network_manager: None,
-            network_manager_factory: None,
-            network_monitor_factory: None,
-            network_predictor_factory: None,
-            fec_factory: None,
-            network_controller_factory: None,
-            packet_socket_factory: None,
-            socket_factory: None,
-            audio_encoder: None,
-            audio_decoder: None,
-            video_encoder: None,
-            video_decoder: None,
-            native_audio: false,
-            native_audio_creation: ffi::FfiNativeAudioDeviceCreation { layer: 0 },
-            #[cfg(all(feature = "native", target_os = "linux"))]
-            audio_device_module: None,
-            event_logging: false,
-            event_log_factory: None,
-            encode_metronome: None,
-            decode_metronome: None,
-            audio_processing: None,
-            audio_processor: None,
-            audio_processor_builder: None,
-            audio_mixer: None,
-            options: crate::FactoryOptions::default(),
-            readiness: None,
-        }
     }
 }
 

@@ -34,20 +34,20 @@ fn pcm(timestamp: i64) -> AudioPcmFrame {
 #[test]
 fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut encoded = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut encoded = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
     assert!(encoded.create_pcm_source().is_err());
     let encoded_source = encoded.create_opus_source(1).unwrap();
     assert!(
-        ProductionSession::builder(ProductionSessionConfig::default())
+        Session::builder(SessionConfig::default())
             .encoded_audio()
             .audio_processing(AudioProcessingConfig::default())
             .build()
             .is_err()
     );
-    let mut raw = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut raw = Session::builder(SessionConfig::default())
         .audio_processing(AudioProcessingConfig::default())
         .build()
         .unwrap();
@@ -106,7 +106,7 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     raw.shutdown().unwrap();
     // Explicit factories are not replaced by pcm_audio's absent-choice default.
     assert!(
-        ProductionSession::builder(ProductionSessionConfig::default())
+        Session::builder(SessionConfig::default())
             .pcm_audio()
             .audio_encoder_factory(&AudioEncoderFactory::with_opus_frames().unwrap())
             .audio_processing(AudioProcessingConfig::default())
@@ -123,7 +123,7 @@ struct Events {
     receiver: Option<SessionReceiverId>,
 }
 impl Events {
-    fn drain(&mut self, session: &mut ProductionSession, peers: [SessionPeerId; 2]) {
+    fn drain(&mut self, session: &mut Session, peers: [SessionPeerId; 2]) {
         for (index, peer) in peers.into_iter().enumerate() {
             while let Some(event) = session.try_peer_event(peer).unwrap() {
                 match event {
@@ -147,7 +147,7 @@ impl Events {
     }
     fn until(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         ready: impl Fn(&Self) -> bool,
     ) {
@@ -160,7 +160,7 @@ impl Events {
     }
     fn finish(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         peer: SessionPeerId,
         operation: OperationId,
@@ -172,7 +172,7 @@ impl Events {
     }
     fn local(
         &mut self,
-        session: &mut ProductionSession,
+        session: &mut Session,
         peers: [SessionPeerId; 2],
         index: usize,
         description: SessionDescription,
@@ -190,11 +190,7 @@ impl Events {
     }
 }
 
-fn push_at_pcm_cadence(
-    session: &mut ProductionSession,
-    source: SessionSourceId,
-    timestamp: &mut i64,
-) {
+fn push_at_pcm_cadence(session: &mut Session, source: SessionSourceId, timestamp: &mut i64) {
     session.push_pcm(source, &pcm(*timestamp)).unwrap();
     *timestamp += 10_000;
     #[allow(
@@ -205,7 +201,7 @@ fn push_at_pcm_cadence(
 }
 
 fn measure(
-    session: &mut ProductionSession,
+    session: &mut Session,
     source: SessionSourceId,
     receiver: SessionReceiverId,
     timestamp: &mut i64,
@@ -242,7 +238,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
     // Faithful current values do not manufacture durable clock evidence. The
     // installed encoder must reject its packet-loss control before native use.
     let clock = Clock::from_provider(ForwardClock(Clock::real_time().unwrap()));
-    let mut session = ProductionSession::builder(ProductionSessionConfig::default())
+    let mut session = Session::builder(SessionConfig::default())
         .clock_handle(&clock)
         .pcm_audio()
         .audio_processing(AudioProcessingConfig {

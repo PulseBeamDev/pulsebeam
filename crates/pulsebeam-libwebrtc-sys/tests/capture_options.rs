@@ -178,7 +178,7 @@ fn camera_option_copies_preserve_selection_without_unsafe_pipewire_init_or_fallb
 #[test]
 fn actor_option_ids_preserve_values_across_migration_and_reject_cross_session_ids() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut actor = ProductionSession::new(Default::default()).unwrap();
+    let mut actor = Session::new(Default::default()).unwrap();
     let desktop = actor.create_desktop_options(false, true).unwrap();
     let desktop_settings = actor.desktop_options_settings(desktop).unwrap();
     let desktop_copy = actor.clone_desktop_options(desktop).unwrap();
@@ -190,7 +190,7 @@ fn actor_option_ids_preserve_values_across_migration_and_reject_cross_session_id
         .set_camera_options_settings(camera, camera_settings)
         .unwrap();
     let camera_copy = actor.clone_camera_options(camera).unwrap();
-    let other = ProductionSession::new(Default::default()).unwrap();
+    let other = Session::new(Default::default()).unwrap();
     assert!(other.desktop_options_settings(desktop).is_err());
     assert!(other.camera_options_settings(camera).is_err());
     let mut actor = std::thread::spawn(move || {
