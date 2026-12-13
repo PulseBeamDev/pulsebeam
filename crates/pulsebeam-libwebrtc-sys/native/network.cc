@@ -18,10 +18,7 @@
 #include "api/packet_socket_factory.h"
 #include "p2p/base/async_stun_tcp_socket.h"
 #include "pulsebeam-webrtc-sys/native/execution.h"
-#include "pulsebeam-webrtc-sys/native/network_values.h"
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
-#include "rtc_base/network_monitor.h"
-#include "rtc_base/network_monitor_factory.h"
 #include "rtc_base/async_packet_socket.h"
 #include "rtc_base/socket_adapters.h"
 #include "rtc_base/async_tcp_socket.h"
@@ -36,141 +33,9 @@
 
 namespace pulsebeam::webrtc_sys {
 
-struct NativeNetworkChange::State {
-  std::mutex mutex;
-  webrtc::Thread* thread = nullptr;
-  bool running = false;
-  std::uint64_t generation = 0;
-  std::function<void()> callback;
-};
-NativeNetworkChange::NativeNetworkChange(std::shared_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeNetworkChange::~NativeNetworkChange() = default;
-bool NativeNetworkChange::Notify() const noexcept {
-  auto state = state_;
-  // Posting under the retirement lock ensures the thread is still owned by
-  // the factory. Neither a retained notifier nor a queued task owns that thread.
-  std::lock_guard lock(state->mutex);
-  if (!state->running || !state->thread) return false;
-  auto generation = state->generation;
-  state->thread->PostTask([state, generation] {
-    std::function<void()> callback;
-    {
-      std::lock_guard lock(state->mutex);
-      if (!state->running || state->generation != generation) return;
-      callback = state->callback;
-    }
-    // Monitor retirement and this task run on the same network thread. The
-    // callback may reenter teardown, so no monitor access follows invocation.
-    if (callback) callback();
-  });
-  return true;
-}
-bool network_change_notify(const NativeNetworkChange& changes) noexcept {
-  return changes.Notify();
-}
-
 namespace {
 
 rust::Vec<std::uint8_t> FromIp(const webrtc::IPAddress& ip) noexcept;
-rust::Slice<const std::uint8_t> InterfaceBytes(absl::string_view name) {
-  return {reinterpret_cast<const std::uint8_t*>(name.data()), name.size()};
-}
-class RustNetworkMonitorAdapter final : public webrtc::NetworkMonitorInterface {
- public:
-  RustNetworkMonitorAdapter(rust::Box<RustNetworkMonitor> monitor,
-                            std::shared_ptr<NativeNetworkChange::State> state)
-      : monitor_(std::move(monitor)), state_(std::move(state)) {
-    state_->callback = [this] { InvokeNetworksChangedCallback(); };
-  }
-  ~RustNetworkMonitorAdapter() override {
-    // ConnectionContext destroys BasicNetworkManager on signaling, even though
-    // the monitor was created/used on network. Retire the Rust product on its
-    // original sequence while the factory still owns both threads.
-    auto retire = [this] {
-      if (Suspend()) network_monitor_stop(**monitor_);
-      {
-        std::lock_guard lock(state_->mutex);
-        state_->thread = nullptr;
-        state_->callback = {};
-      }
-      monitor_.reset();
-    };
-    webrtc::Thread* thread;
-    { std::lock_guard lock(state_->mutex); thread = state_->thread; }
-    if (thread && !thread->IsCurrent()) thread->BlockingCall(retire);
-    else retire();
-  }
-  void Start() override {
-    {
-      std::lock_guard lock(state_->mutex);
-      ++state_->generation;
-      state_->running = true;
-    }
-    if (!network_monitor_start(**monitor_)) {
-      Suspend();
-      network_monitor_stop(**monitor_);
-    }
-  }
-  void Stop() override {
-    Suspend();
-    network_monitor_stop(**monitor_);
-  }
-  InterfaceInfo GetInterfaceInfo(absl::string_view name) override {
-    auto info = network_monitor_info(**monitor_, InterfaceBytes(name));
-    InterfaceInfo result;
-    result.adapter_type = static_cast<webrtc::AdapterType>(info.adapter_type);
-    result.underlying_type_for_vpn = static_cast<webrtc::AdapterType>(info.underlying_type_for_vpn);
-    result.network_preference = static_cast<webrtc::NetworkPreference>(info.preference);
-    result.available = info.available;
-    result.slice = static_cast<webrtc::NetworkSlice>(info.slice);
-    return result;
-  }
-  bool SupportsBindSocketToNetwork() const override {
-    return network_monitor_supports_binding(**monitor_);
-  }
-  webrtc::NetworkBindingResult BindSocketToNetwork(
-      int socket, const webrtc::IPAddress& address,
-      absl::string_view name) override {
-    auto bytes = FromIp(address);
-    return static_cast<webrtc::NetworkBindingResult>(network_monitor_bind(
-        **monitor_, socket, {bytes.data(), bytes.size()}, InterfaceBytes(name)));
-  }
- private:
-  bool Suspend() {
-    std::lock_guard lock(state_->mutex);
-    bool running = state_->running;
-    state_->running = false;
-    ++state_->generation;
-    return running;
-  }
-  std::optional<rust::Box<RustNetworkMonitor>> monitor_;
-  std::shared_ptr<NativeNetworkChange::State> state_;
-};
-class RustNetworkMonitorFactoryAdapter final : public webrtc::NetworkMonitorFactory {
- public:
-  explicit RustNetworkMonitorFactoryAdapter(rust::Box<RustNetworkMonitorFactory> factory)
-      : factory_(std::move(factory)) {}
-  webrtc::NetworkMonitorInterface* CreateNetworkMonitor(
-      const webrtc::FieldTrialsView& trials) override {
-    auto state = std::make_shared<NativeNetworkChange::State>();
-    state->thread = webrtc::Thread::Current();
-    if (!state->thread) return nullptr;
-    auto monitor = network_monitor_create(*factory_,
-        std::make_unique<NativeFieldTrials>(trials.CreateCopy()),
-        std::make_shared<NativeNetworkChange>(state));
-    if (!network_monitor_present(*monitor)) {
-      std::lock_guard lock(state->mutex);
-      state->thread = nullptr;
-      return nullptr;
-    }
-    return new RustNetworkMonitorAdapter(std::move(monitor), std::move(state));
-  }
- private:
-  rust::Box<RustNetworkMonitorFactory> factory_;
-};
-
-
 enum Error : std::uint8_t {
   kOk = 0,
   kInvalidAddress = 1,
@@ -264,185 +129,6 @@ rust::Vec<std::uint8_t> FromBytes(
 void CloseRegistration(const std::shared_ptr<SocketRegistration>& registration);
 
 }  // namespace
-
-std::unique_ptr<webrtc::NetworkMonitorFactory> network_monitor_factory_adapter(
-    rust::Box<RustNetworkMonitorFactory> factory) noexcept {
-  if (!network_monitor_factory_present(*factory)) return nullptr;
-  return std::make_unique<RustNetworkMonitorFactoryAdapter>(std::move(factory));
-}
-
-namespace {
-void ManagerSignalActive(const std::shared_ptr<NativeNetworkChange::State>& signal, bool active, bool retire = false) {
-  std::lock_guard lock(signal->mutex);
-  if (signal->running != active || retire) ++signal->generation;
-  signal->running = active;
-  if (retire) { signal->thread = nullptr; signal->callback = {}; }
-}
-
-// The SDK destroys this facade on signaling. Its Rust product and every
-// sequence-bound dependent Network are explicitly retired on the network role.
-class RustNetworkManagerAdapter final : public webrtc::NetworkManager {
- public:
-  struct State {
-    State(rust::Box<RustNetworkManagerFactory> selected_factory, rust::Box<RustNetworkManager> selected_product,
-          std::shared_ptr<NativeNetworkChange::State> changed, std::shared_ptr<NativeNetworkChange::State> error,
-          std::shared_ptr<NativeNetworkResources> selected_resources)
-        : factory(std::move(selected_factory)), changes(std::move(changed)), errors(std::move(error)), resources(std::move(selected_resources)), product(std::move(selected_product)) {}
-    // Keep the creation environment through product and network destruction.
-    rust::Box<RustNetworkManagerFactory> factory;
-    std::shared_ptr<NativeNetworkChange::State> changes;
-    std::shared_ptr<NativeNetworkChange::State> errors;
-    std::shared_ptr<NativeNetworkResources> resources;
-    std::map<const webrtc::Network*, std::shared_ptr<NativeNetwork>> retained_networks;
-    std::map<webrtc::MdnsResponderInterface*, std::shared_ptr<NativeMdnsResponder>> retained_mdns;
-    rust::Box<RustNetworkManager> product;
-    std::size_t updating_clients = 0;
-    bool failure_signalled = false;
-  };
-  RustNetworkManagerAdapter(webrtc::Thread* owner, std::unique_ptr<State> state)
-      : owner_(owner), state_(std::move(state)) {
-    state_->resources->BindManager(this);
-    state_->changes->callback = [resources = state_->resources] { resources->NotifyManager(0); };
-    state_->errors->callback = [resources = state_->resources] { resources->NotifyManager(1); };
-  }
-  ~RustNetworkManagerAdapter() override {
-    auto retire = [&] {
-      ManagerSignalActive(state_->changes, false, true);
-      ManagerSignalActive(state_->errors, false, true);
-      while (state_->updating_clients != 0) {
-        --state_->updating_clients;
-        network_manager_stop(*state_->product);
-      }
-      state_->resources->Retire();
-      state_.reset();
-    };
-    if (owner_->IsCurrent()) retire(); else owner_->BlockingCall(retire);
-  }
-  bool InitializeProduct() { return network_manager_initialize(*state_->product); }
-  void Initialize() override { Invoke([&] { network_manager_initialize(*state_->product); Failure(); }); }
-  void StartUpdating() override {
-    Invoke([&] {
-      ++state_->updating_clients;
-      ManagerSignalActive(state_->changes, true);
-      ManagerSignalActive(state_->errors, true);
-      // Every newly updating consumer needs its initial error even if an
-      // earlier consumer already observed this product's terminal failure.
-      state_->failure_signalled = false;
-      network_manager_start(*state_->product);
-      Failure();
-    });
-  }
-  void StopUpdating() override {
-    Invoke([&] {
-      if (state_->updating_clients != 0) --state_->updating_clients;
-      if (state_->updating_clients == 0) {
-        ManagerSignalActive(state_->changes, false);
-        ManagerSignalActive(state_->errors, false);
-        state_->failure_signalled = false;
-      }
-      network_manager_stop(*state_->product);
-    });
-  }
-  std::vector<const webrtc::Network*> GetNetworks() const override { return Networks(false); }
-  std::vector<const webrtc::Network*> GetAnyAddressNetworks() override { return Networks(true); }
-  EnumerationPermission enumeration_permission() const override {
-    return Invoke([&] {
-      const bool blocked = network_manager_permission(*state_->product);
-      Failure();
-      return blocked ? ENUMERATION_BLOCKED : ENUMERATION_ALLOWED;
-    });
-  }
-  bool GetDefaultLocalAddress(int family, webrtc::IPAddress* address) const override {
-    return Invoke([&] {
-      auto result = network_manager_default_address(*state_->product, family);
-      Failure();
-      if (!result.present) return false;
-      if (result.ip.empty()) { *address = webrtc::IPAddress(); return true; }
-      auto ip = ToIp({result.ip.data(), result.ip.size()});
-      if (!ip) return false;
-      *address = *ip;
-      return true;
-    });
-  }
-  webrtc::MdnsResponderInterface* GetMdnsResponder() const override {
-    return Invoke([&]() -> webrtc::MdnsResponderInterface* {
-      auto value = network_manager_mdns(*state_->product);
-      Failure();
-      if (!value) return nullptr;
-      auto* responder = value->responder();
-      if (responder) state_->retained_mdns.try_emplace(responder, std::move(value));
-      return responder;
-    });
-  }
-  void DumpNetworks() override { Invoke([&] { network_manager_dump(*state_->product); Failure(); }); }
-  void set_vpn_list(const std::vector<webrtc::NetworkMask>& masks) override {
-    Invoke([&] {
-      rust::Vec<FfiIpNetworkMask> values;
-      for (const auto& mask : masks) values.push_back({FromIp(mask.address()), mask.prefix_length()});
-      network_manager_set_vpn(*state_->product, std::move(values));
-      Failure();
-    });
-  }
- private:
-  template<class F> auto Invoke(F&& operation) const -> decltype(operation()) {
-    if (owner_->IsCurrent()) return operation();
-    return owner_->BlockingCall(std::forward<F>(operation));
-  }
-  void Failure() const {
-    if (!state_->failure_signalled && network_manager_failed(*state_->product)) {
-      if (NativeNetworkChange(state_->errors).Notify()) state_->failure_signalled = true;
-    }
-  }
-  std::vector<const webrtc::Network*> Networks(bool any) const {
-    return Invoke([&] {
-      auto values = network_manager_networks(*state_->product, any);
-      std::vector<const webrtc::Network*> result;
-      result.reserve(values.size());
-      for (const auto& value : values) {
-        // Public Rust Network constructors never return null. Do not pass a
-        // null entry into the SDK's dereferencing allocator path regardless.
-        if (!value.network) continue;
-        const auto* native = &value.network->network();
-        state_->retained_networks.try_emplace(native, value.network);
-        result.push_back(native);
-      }
-      Failure();
-      return result;
-    });
-  }
-  webrtc::Thread* const owner_;
-  std::unique_ptr<State> state_;
-};
-}  // namespace
-
-std::unique_ptr<webrtc::NetworkManager> network_manager_factory_adapter(
-    rust::Box<RustNetworkManagerFactory> factory, const webrtc::FieldTrialsView& trials,
-    webrtc::Thread* network_thread) noexcept {
-  if (!network_manager_factory_present(*factory) || !network_thread) return nullptr;
-  std::unique_ptr<webrtc::NetworkManager> result;
-  auto create = [&] {
-    auto changes = std::make_shared<NativeNetworkChange::State>();
-    auto errors = std::make_shared<NativeNetworkChange::State>();
-    changes->thread = errors->thread = network_thread;
-    auto resources = std::make_shared<NativeNetworkResources>();
-    auto product = network_manager_create(*factory, std::make_unique<NativeFieldTrials>(trials.CreateCopy()),
-        std::make_shared<NativeNetworkChange>(changes), std::make_shared<NativeNetworkChange>(errors), resources);
-    if (!network_manager_present(*product)) {
-      ManagerSignalActive(changes, false, true);
-      ManagerSignalActive(errors, false, true);
-      resources->Retire();
-      return;
-    }
-    auto state = std::make_unique<RustNetworkManagerAdapter::State>(std::move(factory), std::move(product), changes, errors, resources);
-    auto adapter = std::make_unique<RustNetworkManagerAdapter>(network_thread, std::move(state));
-    // ConnectionContext does not call Initialize on an injected manager. Finish
-    // initialization before its first allocator can subscribe/start updating.
-    if (!adapter->InitializeProduct()) return;
-    result = std::move(adapter);
-  };
-  if (network_thread->IsCurrent()) create(); else network_thread->BlockingCall(create);
-  return result;
-}
 
 struct NativeSimulatedNetwork::State {
   explicit State(const NativeManualClock* clock_value) noexcept
@@ -1079,45 +765,48 @@ class SimulatedPacketSocketFactory final
   std::shared_ptr<NativeNetworkEndpoint::State> endpoint_;
 };
 
-class SimulatedNetworkManager final : public webrtc::NetworkManagerBase {
+class FixedNetworkManager final : public webrtc::NetworkManagerBase {
  public:
-  explicit SimulatedNetworkManager(
-      std::shared_ptr<NativeNetworkEndpoint::State> endpoint) noexcept
-      : endpoint_(std::move(endpoint)) {}
+  explicit FixedNetworkManager(std::optional<webrtc::IPAddress> simulated)
+      : simulated_(simulated) {}
 
   void StartUpdating() override {
-    ++started_;
-    if (started_ != 1) {
-      NotifyNetworksChanged();
-      return;
+    if (started_++ == 0) {
+      std::vector<std::unique_ptr<webrtc::Network>> networks;
+      webrtc::IPAddress v4, v6;
+      const auto add = [&](const char* name, const webrtc::IPAddress& ip, int prefix) {
+        auto network = std::make_unique<webrtc::Network>(
+            name, name, webrtc::TruncateIP(ip, prefix), prefix,
+            simulated_ ? webrtc::ADAPTER_TYPE_ETHERNET : webrtc::ADAPTER_TYPE_LOOPBACK);
+        network->set_default_local_address_provider(this);
+        network->AddIP(ip);
+        networks.push_back(std::move(network));
+        (ip.family() == AF_INET ? v4 : v6) = ip;
+      };
+      if (simulated_) {
+        add("pulsebeam", *simulated_, simulated_->family() == AF_INET ? 24 : 64);
+      } else {
+        add("lo-v4", webrtc::GetLoopbackIP(AF_INET), 8);
+        add("lo-v6", webrtc::GetLoopbackIP(AF_INET6), 128);
+      }
+      set_default_local_addresses(v4, v6);
+      bool changed = false;
+      MergeNetworkList(std::move(networks), &changed);
     }
-    const int prefix_length = endpoint_->ip.family() == AF_INET ? 24 : 64;
-    auto network = std::make_unique<webrtc::Network>(
-        "pulsebeam", "pulsebeam simulated network",
-        webrtc::TruncateIP(endpoint_->ip, prefix_length), prefix_length,
-        webrtc::ADAPTER_TYPE_ETHERNET);
-    network->set_default_local_address_provider(this);
-    network->AddIP(endpoint_->ip);
-    if (endpoint_->ip.family() == AF_INET) {
-      set_default_local_addresses(endpoint_->ip, webrtc::IPAddress());
-    } else {
-      set_default_local_addresses(webrtc::IPAddress(), endpoint_->ip);
-    }
-    bool changed = false;
-    std::vector<std::unique_ptr<webrtc::Network>> networks;
-    networks.push_back(std::move(network));
-    MergeNetworkList(std::move(networks), &changed);
     NotifyNetworksChanged();
   }
 
   void StopUpdating() override {
-    if (started_ != 0) {
-      --started_;
-    }
+    if (started_) --started_;
+  }
+
+  std::vector<const webrtc::Network*> GetAnyAddressNetworks() override {
+    if (!simulated_) return {};
+    return NetworkManagerBase::GetAnyAddressNetworks();
   }
 
  private:
-  std::shared_ptr<NativeNetworkEndpoint::State> endpoint_;
+  const std::optional<webrtc::IPAddress> simulated_;
   std::size_t started_ = 0;
 };
 
@@ -1173,6 +862,10 @@ void CloseEndpoint(
 
 }  // namespace
 
+std::unique_ptr<webrtc::NetworkManager> loopback_network_manager() {
+  return std::make_unique<FixedNetworkManager>(std::nullopt);
+}
+
 struct NativeSimulatedUdpSocket::State {
   webrtc::Thread* thread = nullptr;
   std::unique_ptr<webrtc::AsyncPacketSocket> socket;
@@ -1220,7 +913,7 @@ std::unique_ptr<webrtc::NetworkManager> NativeNetworkManagerProvider::Create()
     const noexcept {
   return EndpointClosed(endpoint_)
              ? nullptr
-             : std::make_unique<SimulatedNetworkManager>(endpoint_);
+             : std::make_unique<FixedNetworkManager>(endpoint_->ip);
 }
 const std::shared_ptr<NativeNetworkEndpoint::State>&
 NativeNetworkManagerProvider::endpoint() const noexcept {

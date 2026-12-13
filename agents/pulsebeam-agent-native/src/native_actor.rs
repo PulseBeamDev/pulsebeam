@@ -88,19 +88,19 @@ impl Config {
 /// future and reports an ordinary HTTP failure to core's existing retry policy.
 pub struct Host {
     http: Arc<dyn AsyncHttpClient>,
-    loopback: Option<crate::qualification_network::LoopbackInterfaces>,
+    loopback: bool,
 }
 impl Host {
     pub fn new(http: Box<dyn AsyncHttpClient>) -> Self {
         Self {
             http: Arc::from(http),
-            loopback: None,
+            loopback: false,
         }
     }
 
     /// Gather ICE candidates only on the real IPv4 and IPv6 loopback interfaces.
     pub fn with_loopback_interfaces(mut self) -> Self {
-        self.loopback = Some(crate::qualification_network::LoopbackInterfaces);
+        self.loopback = true;
         self
     }
 }

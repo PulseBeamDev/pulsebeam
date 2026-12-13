@@ -1707,129 +1707,6 @@ pub(super) mod ffi {
         ssl_max_version: i32,
     }
 
-    struct FfiNetworkHandle {
-        network: SharedPtr<NativeNetwork>,
-    }
-    struct FfiIpNetworkMask {
-        ip: Vec<u8>,
-        prefix_length: i32,
-    }
-    struct FfiDefaultLocalAddress {
-        present: bool,
-        ip: Vec<u8>,
-    }
-    struct FfiCallAdmissionStats {
-        has_call: bool,
-        live: bool,
-        clock_bounds: FfiClockTimeBounds,
-        rtp_arrival_rejections: u64,
-    }
-    struct FfiOwnedDnsStart {
-        status: u8,
-        query: UniquePtr<NativeDnsQuery>,
-    }
-    struct FfiOwnedDnsResult {
-        status: u8,
-        result: UniquePtr<NativeOwnedDnsResult>,
-    }
-    struct FfiOwnedSocketResult {
-        status: u8,
-        code: i32,
-        value: i32,
-        address: UniquePtr<NativeSocketAddress>,
-    }
-    struct FfiListenSubscriptionResult {
-        status: u8,
-        subscription: UniquePtr<NativeListenSocketSubscription>,
-    }
-    struct FfiSocketSubscriptionResult {
-        status: u8,
-        subscription: UniquePtr<NativePacketSocketSubscription>,
-    }
-    struct FfiSocketObservation {
-        kind: u8,
-        error: i32,
-        sent: FfiSocketSentPacket,
-        address: UniquePtr<NativeSocketAddress>,
-        packet: FfiSocketReceivedPacket,
-    }
-    struct FfiSocketTcpOptions {
-        options: i32,
-        alpn: Vec<FfiRtpByteString>,
-        curves: Vec<FfiRtpByteString>,
-        verifier: SharedPtr<NativeTlsVerifier>,
-    }
-    struct FfiSocketCreateRequest {
-        kind: u8,
-        local: UniquePtr<NativeSocketAddress>,
-        remote: UniquePtr<NativeSocketAddress>,
-        min_port: u16,
-        max_port: u16,
-        tcp: FfiSocketTcpOptions,
-    }
-    struct FfiSocketAcceptResult {
-        status: u8,
-        ticket: SharedPtr<NativePacketSocketAccept>,
-        socket: UniquePtr<NativeAcceptedPacketSocket>,
-    }
-    struct FfiSocketOptionResult {
-        code: i32,
-        value: i32,
-    }
-    struct FfiSocketPacketInfo {
-        included_in_feedback: bool,
-        included_in_allocation: bool,
-        is_media: bool,
-        packet_type: i32,
-        protocol: i32,
-        has_network_id: bool,
-        network_id: u16,
-        packet_size_bytes: usize,
-        turn_overhead_bytes: usize,
-        ip_overhead_bytes: usize,
-    }
-    struct FfiSocketPacketOptions {
-        dscp: i32,
-        ect_1: bool,
-        packet_id: i64,
-        extension_id: i32,
-        auth_key: Vec<u8>,
-        auth_tag_len: i32,
-        packet_index: i64,
-        info: FfiSocketPacketInfo,
-        batchable: bool,
-        last_packet_in_batch: bool,
-    }
-    struct FfiSocketSentPacket {
-        packet_id: i64,
-        send_time_ms: i64,
-        info: FfiSocketPacketInfo,
-    }
-    struct FfiSocketReceivedPacket {
-        payload: Vec<u8>,
-        address: UniquePtr<NativeSocketAddress>,
-        has_arrival: bool,
-        arrival_us: i64,
-        ecn: u8,
-        decryption: u8,
-    }
-    struct FfiInterfaceAddress {
-        ip: Vec<u8>,
-        flags: i32,
-    }
-    struct FfiNetworkCostGuess {
-        adapter: i32,
-        vpn: bool,
-        slice: i32,
-    }
-    struct FfiNetworkInterfaceInfo {
-        adapter_type: i32,
-        underlying_type_for_vpn: i32,
-        preference: i32,
-        available: bool,
-        slice: i32,
-    }
-
     struct FfiIceServer {
         uri: String,
         urls: Vec<String>,
@@ -2788,151 +2665,6 @@ pub(super) mod ffi {
         ) -> Vec<u16>;
         fn neteq_provider_sync_buffer_size(source: &RustNetEqProvider) -> i32;
         fn neteq_receive_time_safe(minimum: i64, maximum: i64, receive: i64) -> bool;
-        type RustDefaultLocalAddressProvider;
-        fn default_address_get(
-            source: &RustDefaultLocalAddressProvider,
-            family: i32,
-        ) -> FfiDefaultLocalAddress;
-        fn default_address_failed(source: &RustDefaultLocalAddressProvider) -> bool;
-        type RustMdnsResponder;
-        type RustMdnsCallback;
-        fn mdns_source_create(
-            source: &RustMdnsResponder,
-            ip: Vec<u8>,
-            completion: SharedPtr<NativeMdnsCompletion>,
-        ) -> bool;
-        fn mdns_source_remove(
-            source: &RustMdnsResponder,
-            ip: Vec<u8>,
-            completion: SharedPtr<NativeMdnsCompletion>,
-        ) -> bool;
-        fn mdns_source_failed(source: &RustMdnsResponder) -> bool;
-        fn mdns_source_any_failed(source: &RustMdnsResponder) -> bool;
-        fn mdns_source_retire(source: &RustMdnsResponder);
-        fn mdns_callback_bind(callback: &RustMdnsCallback, source: &RustMdnsResponder);
-        fn mdns_callback_fire(source: &RustMdnsCallback, ip: Vec<u8>, name: Vec<u8>, removed: bool);
-        type RustNetworkCallback;
-        fn network_callback_failed(source: &RustNetworkCallback) -> bool;
-        fn network_callback_fire(source: &RustNetworkCallback, network: SharedPtr<NativeNetwork>);
-        type RustManagerCallback;
-        fn manager_callback_fire(source: &RustManagerCallback);
-        type RustAcceptCreator;
-        fn listen_create_accepted(
-            source: &RustListenSocket,
-            creator: Box<RustAcceptCreator>,
-            ticket: SharedPtr<NativePacketSocketAccept>,
-        ) -> bool;
-        type RustListenCallback;
-        fn listen_callback_fire(
-            callback: &RustListenCallback,
-            source: &RustPacketSocket,
-            owned: UniquePtr<NativeOwnedPacketSocket>,
-        ) -> bool;
-        type RustSocketRole;
-        type RustSocketCallback;
-        fn socket_callback_fire(source: &RustSocketCallback, event: FfiSocketObservation) -> bool;
-        type RustPacketSocketFactory;
-        fn socket_factory_present(source: &RustPacketSocketFactory) -> bool;
-        fn socket_factory_create_packet(
-            source: &RustPacketSocketFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            resources: SharedPtr<NativePacketSocketResources>,
-            events: SharedPtr<NativePacketSocketEvents>,
-            request: FfiSocketCreateRequest,
-        ) -> Box<RustPacketSocket>;
-        fn socket_factory_create_listener(
-            source: &RustPacketSocketFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            resources: SharedPtr<NativePacketSocketResources>,
-            events: SharedPtr<NativeListenSocketEvents>,
-            request: FfiSocketCreateRequest,
-        ) -> Box<RustListenSocket>;
-        fn socket_factory_create_dns(
-            source: &RustPacketSocketFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            admitted: bool,
-        ) -> Box<RustAsyncDnsResolver>;
-        type RustListenSocket;
-        fn listen_socket_present(source: &RustListenSocket) -> bool;
-        fn listen_socket_failed(source: &RustListenSocket) -> bool;
-        fn listen_socket_state(source: &RustListenSocket) -> i32;
-        fn listen_socket_local(source: &RustListenSocket) -> UniquePtr<NativeSocketAddress>;
-        type RustPacketSocket;
-        fn packet_socket_present(source: &RustPacketSocket) -> bool;
-        fn packet_socket_source_failed(source: &RustPacketSocket) -> bool;
-        fn packet_socket_local(
-            source: &RustPacketSocket,
-            remote: bool,
-        ) -> UniquePtr<NativeSocketAddress>;
-        fn packet_socket_send(
-            source: &RustPacketSocket,
-            payload: Vec<u8>,
-            options: FfiSocketPacketOptions,
-        ) -> i32;
-        fn packet_socket_send_to(
-            source: &RustPacketSocket,
-            payload: Vec<u8>,
-            address: UniquePtr<NativeSocketAddress>,
-            options: FfiSocketPacketOptions,
-        ) -> i32;
-        fn packet_socket_close(source: &RustPacketSocket) -> i32;
-        fn packet_socket_state(source: &RustPacketSocket) -> i32;
-        fn packet_socket_get_option(
-            source: &RustPacketSocket,
-            option: i32,
-        ) -> FfiSocketOptionResult;
-        fn packet_socket_set_option(source: &RustPacketSocket, option: i32, value: i32) -> i32;
-        fn packet_socket_error(source: &RustPacketSocket) -> i32;
-        fn packet_socket_set_error(source: &RustPacketSocket, error: i32);
-        type RustNetworkManagerFactory;
-        type RustNetworkManager;
-        fn network_manager_factory_present(source: &RustNetworkManagerFactory) -> bool;
-        fn network_manager_create(
-            source: &RustNetworkManagerFactory,
-            trials: UniquePtr<NativeFieldTrials>,
-            changes: SharedPtr<NativeNetworkChange>,
-            errors: SharedPtr<NativeNetworkChange>,
-            resources: SharedPtr<NativeNetworkResources>,
-        ) -> Box<RustNetworkManager>;
-        fn network_manager_present(source: &RustNetworkManager) -> bool;
-        fn network_manager_failed(source: &RustNetworkManager) -> bool;
-        fn network_manager_initialize(source: &RustNetworkManager) -> bool;
-        fn network_manager_start(source: &RustNetworkManager);
-        fn network_manager_stop(source: &RustNetworkManager);
-        fn network_manager_networks(
-            source: &RustNetworkManager,
-            any: bool,
-        ) -> Vec<FfiNetworkHandle>;
-        fn network_manager_permission(source: &RustNetworkManager) -> bool;
-        fn network_manager_default_address(
-            source: &RustNetworkManager,
-            family: i32,
-        ) -> FfiDefaultLocalAddress;
-        fn network_manager_mdns(source: &RustNetworkManager) -> SharedPtr<NativeMdnsResponder>;
-        fn network_manager_dump(source: &RustNetworkManager);
-        fn network_manager_set_vpn(source: &RustNetworkManager, masks: Vec<FfiIpNetworkMask>);
-        type RustNetworkMonitorFactory;
-        type RustNetworkMonitor;
-        fn network_monitor_factory_present(factory: &RustNetworkMonitorFactory) -> bool;
-        fn network_monitor_create(
-            factory: &RustNetworkMonitorFactory,
-            trials: UniquePtr<NativeFieldTrials>,
-            changes: SharedPtr<NativeNetworkChange>,
-        ) -> Box<RustNetworkMonitor>;
-        fn network_monitor_present(monitor: &RustNetworkMonitor) -> bool;
-        fn network_monitor_start(monitor: &RustNetworkMonitor) -> bool;
-        fn network_monitor_stop(monitor: &RustNetworkMonitor);
-        fn network_monitor_info(
-            monitor: &RustNetworkMonitor,
-            name: &[u8],
-        ) -> FfiNetworkInterfaceInfo;
-        fn network_monitor_supports_binding(monitor: &RustNetworkMonitor) -> bool;
-        fn network_monitor_bind(
-            monitor: &RustNetworkMonitor,
-            socket: i32,
-            address: &[u8],
-            name: &[u8],
-        ) -> i32;
         type RustEventLogRetention;
         type RustEnvironmentFactoryRetention;
         type RustEnvironmentFactoryRandomness;
@@ -3056,71 +2788,6 @@ pub(super) mod ffi {
             framerate: u32,
         ) -> FfiVideoBitrateAllocation;
         fn video_bitrate_allocator_set_legacy(source: &RustVideoBitrateAllocator, enabled: bool);
-        type RustDnsCallback;
-        fn owned_dns_callback_fire(callback: Box<RustDnsCallback>);
-        fn async_dns_source_failed(source: &RustAsyncDnsResolver) -> bool;
-        fn async_dns_result_failed(source: &RustAsyncDnsResult) -> bool;
-        type RustAsyncDnsFactory;
-        type RustAsyncDnsResolver;
-        fn async_dns_factory_present(source: &RustAsyncDnsFactory) -> bool;
-        fn async_dns_factory_create(source: &RustAsyncDnsFactory) -> Box<RustAsyncDnsResolver>;
-        fn async_dns_factory_create_and_resolve(
-            source: &RustAsyncDnsFactory,
-            address: UniquePtr<NativeSocketAddress>,
-            has_family: bool,
-            family: i32,
-            completion: UniquePtr<NativeDnsResolutionCompletion>,
-        ) -> Box<RustAsyncDnsResolver>;
-        fn async_dns_start(
-            source: &RustAsyncDnsResolver,
-            address: UniquePtr<NativeSocketAddress>,
-            has_family: bool,
-            family: i32,
-            completion: UniquePtr<NativeDnsResolutionCompletion>,
-        );
-        type RustAsyncDnsResult;
-        fn async_dns_result_view(source: &RustAsyncDnsResolver) -> Box<RustAsyncDnsResult>;
-        fn async_dns_result_identity(source: &RustAsyncDnsResult) -> usize;
-        fn async_dns_result_error(source: &RustAsyncDnsResult) -> i32;
-        fn async_dns_result_address(
-            source: &RustAsyncDnsResult,
-            family: i32,
-        ) -> UniquePtr<NativeSocketAddress>;
-        type RustCertificateGenerator;
-        fn certificate_generator_present(source: &RustCertificateGenerator) -> bool;
-        fn certificate_generator_generate(
-            source: &RustCertificateGenerator,
-            params: FfiCertificateKeyParams,
-            has_expires: bool,
-            expires_ms: u64,
-            completion: UniquePtr<NativeCertificateCompletion>,
-        );
-        type RustLocalNetworkPermissionFactory;
-        type RustLocalNetworkPermission;
-        fn local_permission_factory_present(factory: &RustLocalNetworkPermissionFactory) -> bool;
-        fn local_permission_create(
-            factory: &RustLocalNetworkPermissionFactory,
-        ) -> Box<RustLocalNetworkPermission>;
-        fn local_permission_should_request(
-            permission: &RustLocalNetworkPermission,
-            address: UniquePtr<NativeSocketAddress>,
-        ) -> bool;
-        fn local_permission_request(
-            permission: &RustLocalNetworkPermission,
-            address: UniquePtr<NativeSocketAddress>,
-            completion: UniquePtr<NativeLocalNetworkPermissionCompletion>,
-        );
-        type RustTlsCertificateVerifier;
-        fn tls_certificate_verifier_present(verifier: &RustTlsCertificateVerifier) -> bool;
-        fn rust_tls_certificate_verifier_failed(verifier: &RustTlsCertificateVerifier) -> bool;
-        fn rust_tls_certificate_verify(
-            verifier: &RustTlsCertificateVerifier,
-            certificate: UniquePtr<NativeTlsCertificate>,
-        ) -> bool;
-        fn rust_tls_certificate_verify_chain(
-            verifier: &RustTlsCertificateVerifier,
-            chain: UniquePtr<NativeTlsCertificateChain>,
-        ) -> bool;
         type RustMetronome;
         fn metronome_present(source: &RustMetronome) -> bool;
         fn metronome_tick_period(source: &RustMetronome) -> i64;
@@ -3675,136 +3342,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/event_log.h");
         include!("pulsebeam-webrtc-sys/native/event_log_codec.h");
         include!("pulsebeam-webrtc-sys/native/network.h");
-        include!("pulsebeam-webrtc-sys/native/network_values.h");
-        include!("pulsebeam-webrtc-sys/native/packet_socket.h");
-        type NativeListenSocketEvents;
-        fn listen_socket_events_in_scope(
-            resources: SharedPtr<NativePacketSocketResources>,
-            standalone: bool,
-        ) -> SharedPtr<NativeListenSocketEvents>;
-        type NativeAcceptedPacketSocket;
-        type NativePacketSocketAccept;
-        fn accepted_socket_new(
-            source: Box<RustPacketSocket>,
-            events: SharedPtr<NativePacketSocketEvents>,
-            resources: SharedPtr<NativePacketSocketResources>,
-        ) -> UniquePtr<NativeAcceptedPacketSocket>;
-        fn listen_accept(
-            events: &NativeListenSocketEvents,
-            socket: UniquePtr<NativeAcceptedPacketSocket>,
-            post: bool,
-        ) -> FfiSocketAcceptResult;
-        fn listen_post_creator(
-            events: &NativeListenSocketEvents,
-            creator: Box<RustAcceptCreator>,
-        ) -> SharedPtr<NativePacketSocketAccept>;
-        fn listen_accept_prepared(
-            events: &NativeListenSocketEvents,
-            socket: UniquePtr<NativeAcceptedPacketSocket>,
-            ticket: SharedPtr<NativePacketSocketAccept>,
-        ) -> FfiSocketAcceptResult;
-        fn listen_accept_creation_failed(ticket: &NativePacketSocketAccept, retired: bool);
-        fn listen_accept_status(ticket: &NativePacketSocketAccept) -> u8;
-        fn listen_accept_cancel(ticket: &NativePacketSocketAccept) -> bool;
-        type NativePacketSocketScope;
-        fn packet_socket_scope_new() -> UniquePtr<NativePacketSocketScope>;
-        fn packet_socket_scope_resources(
-            scope: &NativePacketSocketScope,
-        ) -> SharedPtr<NativePacketSocketResources>;
-        type NativeOwnedListenSocket;
-        type NativeListenSocketSubscription;
-        fn owned_listen_socket_new(
-            source: Box<RustListenSocket>,
-            events: SharedPtr<NativeListenSocketEvents>,
-            scope: UniquePtr<NativePacketSocketScope>,
-            role: Box<RustSocketRole>,
-        ) -> UniquePtr<NativeOwnedListenSocket>;
-        fn listen_member_call(
-            events: &NativeListenSocketEvents,
-            address: bool,
-        ) -> FfiOwnedSocketResult;
-        fn listen_observe(
-            events: &NativeListenSocketEvents,
-            ownership: bool,
-            callback: Box<RustListenCallback>,
-        ) -> FfiListenSubscriptionResult;
-        fn listen_subscription_cancel(subscription: &NativeListenSocketSubscription) -> bool;
-        fn listen_subscription_active(subscription: &NativeListenSocketSubscription) -> bool;
-        fn owned_socket_into_accepted(
-            socket: UniquePtr<NativeOwnedPacketSocket>,
-            listener: SharedPtr<NativePacketSocketResources>,
-        ) -> UniquePtr<NativeAcceptedPacketSocket>;
-        type NativeOwnedPacketSocket;
-        fn owned_packet_socket_new(
-            source: Box<RustPacketSocket>,
-            events: SharedPtr<NativePacketSocketEvents>,
-            scope: UniquePtr<NativePacketSocketScope>,
-            role: Box<RustSocketRole>,
-        ) -> UniquePtr<NativeOwnedPacketSocket>;
-        fn socket_member_call(
-            events: &NativePacketSocketEvents,
-            operation: u8,
-            payload: &[u8],
-            address: UniquePtr<NativeSocketAddress>,
-            options: FfiSocketPacketOptions,
-            option: i32,
-            value: i32,
-        ) -> FfiOwnedSocketResult;
-        type NativePacketSocketSubscription;
-        fn socket_observe(
-            events: &NativePacketSocketEvents,
-            kind: u8,
-            legacy: bool,
-            callback: Box<RustSocketCallback>,
-        ) -> FfiSocketSubscriptionResult;
-        fn socket_subscription_cancel(subscription: &NativePacketSocketSubscription) -> bool;
-        fn socket_subscription_active(subscription: &NativePacketSocketSubscription) -> bool;
-        fn socket_subscription_bound(subscription: &NativePacketSocketSubscription) -> bool;
-        type NativePacketSocketResources;
-        type NativePacketSocketEvents;
-        fn packet_socket_resources_status(resources: &NativePacketSocketResources) -> u8;
-        fn packet_socket_events_in_scope(
-            resources: SharedPtr<NativePacketSocketResources>,
-        ) -> SharedPtr<NativePacketSocketEvents>;
-        fn packet_socket_events_retire(events: &NativePacketSocketEvents);
-        fn socket_event_simple(
-            events: &NativePacketSocketEvents,
-            kind: u8,
-            error: i32,
-            post: bool,
-        ) -> u8;
-        fn socket_event_received(
-            events: &NativePacketSocketEvents,
-            packet: FfiSocketReceivedPacket,
-            post: bool,
-        ) -> u8;
-        fn socket_event_sent(
-            events: &NativePacketSocketEvents,
-            packet: FfiSocketSentPacket,
-            post: bool,
-        ) -> u8;
-        fn socket_event_address(
-            events: &NativePacketSocketEvents,
-            address: UniquePtr<NativeSocketAddress>,
-            post: bool,
-        ) -> u8;
-        fn socket_copy_information(
-            events: &NativePacketSocketEvents,
-            size: usize,
-            info: &mut FfiSocketPacketInfo,
-        ) -> u8;
-        fn socket_provider_io_error() -> i32;
-        fn socket_received_packet_copy(
-            packet: &FfiSocketReceivedPacket,
-            decryption: u8,
-        ) -> FfiSocketReceivedPacket;
-        fn socket_received_packet_legacy(
-            payload: &[u8],
-            address: &NativeSocketAddress,
-            time_us: i64,
-        ) -> FfiSocketReceivedPacket;
-        type NativeNetworkChange;
-        fn network_change_notify(changes: &NativeNetworkChange) -> bool;
         include!("pulsebeam-webrtc-sys/native/codec.h");
         include!("pulsebeam-webrtc-sys/native/audio_processor.h");
         include!("pulsebeam-webrtc-sys/native/audio_echo_config.h");
@@ -4435,8 +3972,6 @@ pub(super) mod ffi {
             value: &[FfiRtpReceivedPacketInfo],
         ) -> Vec<FfiRtpReceivedPacketInfo>;
         include!("pulsebeam-webrtc-sys/native/peer.h");
-        include!("pulsebeam-webrtc-sys/native/local_network_permission.h");
-        include!("pulsebeam-webrtc-sys/native/async_dns.h");
         include!("pulsebeam-webrtc-sys/native/video_bitrate.h");
         include!("pulsebeam-webrtc-sys/native/scream_replay.h");
         fn replay_bwe(
@@ -4461,48 +3996,6 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             source: Box<RustFecControllerFactory>,
         ) -> u32;
-        type NativeDnsResolutionCompletion;
-        type NativeOwnedDnsResolver;
-        type NativeDnsResolverContext;
-        type NativeOwnedDnsResult;
-        type NativeDnsQuery;
-        fn owned_dns_new(
-            source: Box<RustAsyncDnsResolver>,
-            role: Box<RustSocketRole>,
-        ) -> UniquePtr<NativeOwnedDnsResolver>;
-        fn owned_dns_context(
-            resolver: &NativeOwnedDnsResolver,
-        ) -> SharedPtr<NativeDnsResolverContext>;
-        fn owned_dns_start(
-            context: &NativeDnsResolverContext,
-            address: &NativeSocketAddress,
-            has_family: bool,
-            family: i32,
-            callback: Box<RustDnsCallback>,
-        ) -> FfiOwnedDnsStart;
-        fn owned_dns_result(context: &NativeDnsResolverContext) -> FfiOwnedDnsResult;
-        fn owned_dns_result_call(
-            result: &NativeOwnedDnsResult,
-            address: bool,
-            family: i32,
-        ) -> FfiOwnedSocketResult;
-        fn owned_dns_query_cancel(query: &NativeDnsQuery) -> bool;
-        fn dns_resolution_complete(completion: &NativeDnsResolutionCompletion) -> u8;
-        include!("pulsebeam-webrtc-sys/native/certificate_generator.h");
-        type NativeCertificateCompletion;
-        fn certificate_complete_success(
-            completion: &NativeCertificateCompletion,
-            certificate: &NativeCertificate,
-        ) -> u8;
-        fn certificate_complete_failure(completion: &NativeCertificateCompletion) -> u8;
-        type NativeLocalNetworkPermissionCompletion;
-        fn local_permission_completion_clone(
-            completion: &NativeLocalNetworkPermissionCompletion,
-        ) -> UniquePtr<NativeLocalNetworkPermissionCompletion>;
-        fn local_permission_complete(
-            completion: &NativeLocalNetworkPermissionCompletion,
-            granted: bool,
-        ) -> bool;
         include!("pulsebeam-webrtc-sys/native/socket_address.h");
         type NativeSocketAddress;
         fn address_family(kind: u8) -> i32;
@@ -4537,16 +4030,6 @@ pub(super) mod ffi {
         fn socket_address_from_storage(bytes: &[u8], ipv4: bool) -> UniquePtr<NativeSocketAddress>;
         fn ip_address_from_storage(bytes: &[u8]) -> Vec<u8>;
         include!("pulsebeam-webrtc-sys/native/tls.h");
-        type NativeTlsVerifier;
-        fn tls_verifier_verify(
-            verifier: &NativeTlsVerifier,
-            certificate: &NativeTlsCertificate,
-        ) -> bool;
-        fn tls_verifier_verify_chain(
-            verifier: &NativeTlsVerifier,
-            chain: &NativeTlsCertificateChain,
-        ) -> bool;
-        fn tls_verifier_failed(verifier: &NativeTlsVerifier) -> bool;
         type NativeTlsCertificate;
         type NativeTlsCertificateChain;
         fn tls_certificate_from_pem(pem: &str) -> UniquePtr<NativeTlsCertificate>;
@@ -4706,101 +4189,6 @@ pub(super) mod ffi {
         type NativeSimulatedNetwork;
         type NativeNetworkEndpoint;
         type NativeNetworkManagerProvider;
-        type NativeNetwork;
-        type NativeNetworkResources;
-        type NativeManagerSubscription;
-        fn manager_observe(
-            resources: SharedPtr<NativeNetworkResources>,
-            kind: u8,
-            callback: Box<RustManagerCallback>,
-        ) -> UniquePtr<NativeManagerSubscription>;
-        fn manager_subscription_cancel(subscription: &NativeManagerSubscription) -> bool;
-        fn manager_subscription_active(subscription: &NativeManagerSubscription) -> bool;
-        fn manager_observation_retired(resources: &NativeNetworkResources) -> bool;
-        fn manager_observation_ready(resources: &NativeNetworkResources) -> bool;
-        fn manager_observation_notify(resources: &NativeNetworkResources, kind: u8) -> u8;
-        type NativeMdnsResponder;
-        type NativeMdnsCompletion;
-        fn mdns_responder_new(
-            resources: SharedPtr<NativeNetworkResources>,
-            source: Box<RustMdnsResponder>,
-        ) -> SharedPtr<NativeMdnsResponder>;
-        fn mdns_responder_retired(responder: &NativeMdnsResponder) -> bool;
-        fn mdns_responder_same(first: &NativeMdnsResponder, second: &NativeMdnsResponder) -> bool;
-        fn mdns_responder_failed(responder: &NativeMdnsResponder) -> bool;
-        fn mdns_responder_request(
-            responder: &NativeMdnsResponder,
-            ip: &[u8],
-            remove: bool,
-            callback: Box<RustMdnsCallback>,
-        ) -> u8;
-        fn mdns_complete(
-            completion: &NativeMdnsCompletion,
-            ip: &[u8],
-            name: &[u8],
-            removed: bool,
-        ) -> u8;
-        fn mdns_cancel(completion: &NativeMdnsCompletion) -> bool;
-        fn network_value_set_mdns(
-            network: &NativeNetwork,
-            provider: SharedPtr<NativeMdnsResponder>,
-        );
-        fn network_value_mdns(network: &NativeNetwork) -> SharedPtr<NativeMdnsResponder>;
-        type NativeNetworkSubscription;
-        fn network_value_subscribe(
-            network: SharedPtr<NativeNetwork>,
-            kind: u8,
-            callback: Box<RustNetworkCallback>,
-        ) -> UniquePtr<NativeNetworkSubscription>;
-        fn network_subscription_cancel(subscription: &NativeNetworkSubscription) -> bool;
-        fn network_subscription_failed(subscription: &NativeNetworkSubscription) -> bool;
-        type NativeNetworkMask;
-        type NativeDefaultLocalAddressProvider;
-        fn default_address_provider_new(
-            provider: Box<RustDefaultLocalAddressProvider>,
-        ) -> SharedPtr<NativeDefaultLocalAddressProvider>;
-        fn default_address_provider_get(
-            provider: &NativeDefaultLocalAddressProvider,
-            family: i32,
-        ) -> FfiDefaultLocalAddress;
-        fn default_address_provider_failed(provider: &NativeDefaultLocalAddressProvider) -> bool;
-        fn network_value_set_default_provider(
-            network: &NativeNetwork,
-            provider: SharedPtr<NativeDefaultLocalAddressProvider>,
-        );
-        fn network_value_default_provider(
-            network: &NativeNetwork,
-        ) -> SharedPtr<NativeDefaultLocalAddressProvider>;
-        fn network_value_new(
-            name: &[u8],
-            description: &[u8],
-            prefix: &[u8],
-            prefix_length: i32,
-            adapter: i32,
-        ) -> SharedPtr<NativeNetwork>;
-        fn network_value_clone(network: &NativeNetwork) -> SharedPtr<NativeNetwork>;
-        fn network_value_same(first: &NativeNetwork, second: &NativeNetwork) -> bool;
-        fn network_value_bytes(network: &NativeNetwork, field: u8) -> Vec<u8>;
-        fn network_value_info(network: &NativeNetwork, field: u8) -> i32;
-        fn network_value_set(network: &NativeNetwork, field: u8, value: i32) -> bool;
-        fn network_value_notify(network: &NativeNetwork, kind: u8) -> bool;
-        fn network_value_add_ip(network: &NativeNetwork, ip: &[u8], flags: i32);
-        fn network_value_ips(network: &NativeNetwork) -> Vec<FfiInterfaceAddress>;
-        fn network_value_set_ips(
-            network: &NativeNetwork,
-            ips: &[FfiInterfaceAddress],
-            already_changed: bool,
-        ) -> bool;
-        fn network_value_clear_ips(network: &NativeNetwork);
-        fn network_value_cost(network: &NativeNetwork, trials: &NativeFieldTrials) -> i32;
-        fn network_guess_cost(cost: i32) -> FfiNetworkCostGuess;
-        fn network_adapter_is_cellular(adapter: i32) -> bool;
-        fn network_make_key(name: &[u8], prefix: &[u8], prefix_length: i32) -> Vec<u8>;
-        fn network_adapter_from_name(name: &[u8]) -> i32;
-        fn network_mask_new(prefix: &[u8], length: i32) -> UniquePtr<NativeNetworkMask>;
-        fn network_mask_address(mask: &NativeNetworkMask) -> Vec<u8>;
-        fn network_mask_prefix_length(mask: &NativeNetworkMask) -> i32;
-        fn network_mask_equal(first: &NativeNetworkMask, second: &NativeNetworkMask) -> bool;
         type NativePacketSocketFactoryProvider;
         type NativeSimulatedUdpSocket;
         type NativeOutboundPacket;
@@ -7566,11 +6954,9 @@ pub(super) mod ffi {
             network_thread: &NativeThread,
             signaling_thread: &NativeThread,
             network_manager: *const NativeNetworkManagerProvider,
-            network_manager_factory: Box<RustNetworkManagerFactory>,
-            network_monitor_factory: Box<RustNetworkMonitorFactory>,
+            loopback_only: bool,
             fec_factory: Box<RustFecControllerFactory>,
             packet_socket_factory: *const NativePacketSocketFactoryProvider,
-            socket_factory: Box<RustPacketSocketFactory>,
             audio_encoder: *const NativeAudioEncoderFactory,
             audio_decoder: *const NativeAudioDecoderFactory,
             video_encoder: *const NativeVideoEncoderFactory,
@@ -7674,7 +7060,6 @@ pub(super) mod ffi {
             config: &NativePeerConfiguration,
             index: usize,
         ) -> SharedPtr<NativeCertificate>;
-        fn peer_call_admission_stats(peer: &NativePeerConnection) -> FfiCallAdmissionStats;
         fn peer_get_configuration(
             peer: &NativePeerConnection,
         ) -> UniquePtr<NativePeerConfiguration>;
@@ -7687,10 +7072,6 @@ pub(super) mod ffi {
             factory: &NativePeerConnectionFactory,
             config: &NativePeerConfiguration,
             field_trials: Box<RustFieldTrials>,
-            tls_verifier: Box<RustTlsCertificateVerifier>,
-            local_permission: Box<RustLocalNetworkPermissionFactory>,
-            certificate_generator: Box<RustCertificateGenerator>,
-            async_dns_factory: Box<RustAsyncDnsFactory>,
             video_bitrate_factory: Box<RustVideoBitrateAllocatorFactory>,
             error_kind: &mut u8,
             error: &mut String,

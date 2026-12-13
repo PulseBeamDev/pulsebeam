@@ -82,39 +82,3 @@ fn owned_tls_certificate_chain_digest_and_stats_preserve_native_values() {
     .join()
     .unwrap();
 }
-
-#[test]
-fn legacy_verification_default_uses_leaf_and_rejects_empty_chain() {
-    struct Legacy(Vec<u8>);
-    impl TlsCertificateVerifier for Legacy {
-        fn verify(&self, certificate: &TlsCertificate) -> bool {
-            certificate.to_der() == self.0
-        }
-    }
-    let certificate = TlsCertificate::from_pem(
-        &Certificate::generate(CertificateKeyParams::default(), None)
-            .unwrap()
-            .to_pem()
-            .certificate,
-    )
-    .unwrap();
-    let verifier = Legacy(certificate.to_der());
-    assert!(verifier.verify_chain(&TlsCertificateChain::from_certificate(certificate)));
-    assert!(!verifier.verify_chain(&TlsCertificateChain::default()));
-}
-
-#[test]
-fn selected_and_custom_tls_verifiers_cannot_silently_replace_one_another() {
-    struct Reject;
-    impl TlsCertificateVerifier for Reject {}
-    let mut session = Session::builder(SessionConfig::default()).build().unwrap();
-    let result = session.create_peer_with_dependencies(
-        RtcConfiguration {
-            turn_tls_ca_pem: Some("not a valid CA".into()),
-            ..RtcConfiguration::default()
-        },
-        PeerConnectionDependencies::default().tls_certificate_verifier(Reject),
-    );
-    assert_eq!(result.unwrap_err().kind, PeerErrorKind::InvalidParameter);
-    session.shutdown().unwrap();
-}

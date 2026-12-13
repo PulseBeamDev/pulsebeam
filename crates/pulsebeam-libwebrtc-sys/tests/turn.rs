@@ -5,7 +5,7 @@ mod tools;
 #[path = "support/turnserver.rs"]
 mod turnserver;
 
-use native_test_support::{CallbackState, Shared, pause_for_native_progress};
+use native_test_support::pause_for_native_progress;
 
 use std::{
     fs,
@@ -432,116 +432,6 @@ fn bad_turn_credentials_fail_without_relay_candidates() {
         "TURN authentication failure must surface as an ICE candidate error: {events:#?}"
     );
     peer.close().unwrap();
-}
-
-#[path = "common/panic_payload.rs"]
-mod panic_payload;
-
-#[test]
-fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
-    use pulsebeam_webrtc_sys::{
-        PeerConnectionDependencies, TlsCertificate, TlsCertificateChain, TlsCertificateVerifier,
-    };
-    type ObservedChains = Shared<CallbackState<Vec<TlsCertificateChain>>>;
-    struct Verify {
-        expected: Vec<u8>,
-        observed: ObservedChains,
-        permit: bool,
-        panic: bool,
-    }
-    impl TlsCertificateVerifier for Verify {
-        fn verify_chain(&self, chain: &TlsCertificateChain) -> bool {
-            self.observed.update(|chains| chains.push(chain.clone()));
-            if self.panic {
-                panic_payload::raise();
-            }
-            self.permit
-                && chain
-                    .get(0)
-                    .is_some_and(|leaf| leaf.to_der() == self.expected)
-        }
-    }
-    impl Drop for Verify {
-        fn drop(&mut self) {
-            if self.panic {
-                panic_payload::raise();
-            }
-        }
-    }
-    let hostname = String::from_utf8(tools::command("hostname").output().unwrap().stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
-    let fixture = FixtureCertificate::new(&hostname);
-    let expected = TlsCertificate::from_pem(&std::fs::read_to_string(&fixture.cert).unwrap())
-        .unwrap()
-        .to_der();
-    let (_server, _ip, port) = TurnServer::start_with_tls(Some((&fixture.cert, &fixture.key)));
-    let factory = PeerConnectionFactory::builder().build().unwrap();
-    for (permit, panic) in [(true, false), (false, false), (true, true)] {
-        let observed = ObservedChains::default();
-        let provider = Shared::new(Verify {
-            expected: expected.clone(),
-            observed: observed.clone(),
-            permit,
-            panic,
-        });
-        let weak = provider.downgrade();
-        let mut peer = factory
-            .create_peer_connection_with_dependencies(
-                PeerConfiguration {
-                    ice_servers: vec![IceServer {
-                        urls: vec![format!("turns:{hostname}:{port}?transport=tcp")],
-                        username: "alice".into(),
-                        password: "secret".into(),
-                    }],
-                    ice_transport_policy: IceTransportPolicy::RelayOnly,
-                    ..PeerConfiguration::default()
-                }
-                .into(),
-                PeerConnectionDependencies::default()
-                    .tls_certificate_verifier(provider.clone().into_arc()),
-            )
-            .unwrap();
-        drop(provider);
-        assert!(
-            weak.upgrade().is_some(),
-            "native peer must retain its provider"
-        );
-        let mut events = Vec::new();
-        let offer = succeeded(&peer, peer.create_offer().unwrap(), &mut events).unwrap();
-        succeeded(
-            &peer,
-            peer.set_local_description(offer).unwrap(),
-            &mut events,
-        );
-        let description = gathered(&peer, &mut events);
-        assert_eq!(
-            description.sdp.contains("typ relay"),
-            permit && !panic,
-            "{description:?}"
-        );
-        assert!(
-            !observed.read(Vec::is_empty),
-            "native TLS must invoke the verifier"
-        );
-        peer.close().unwrap();
-        drop(peer);
-        assert!(
-            weak.upgrade().is_none(),
-            "retired peer must release its provider"
-        );
-        let chains = observed.update(std::mem::take);
-        let expected = expected.clone();
-        std::thread::spawn(move || {
-            for chain in chains {
-                assert_eq!(chain.get(0).unwrap().to_der(), expected);
-                assert!(chain.stats().is_some());
-            }
-        })
-        .join()
-        .unwrap();
-    }
 }
 
 #[test]

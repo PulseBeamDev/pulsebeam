@@ -192,7 +192,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         slots: &[MediaSlot],
         specs: &[DataChannelSpec],
         bootstrap_av1_receiver: bool,
-        loopback: Option<crate::qualification_network::LoopbackInterfaces>,
+        loopback: bool,
     ) -> Result<Self, rtc::PeerError> {
         let mut profiles = HashMap::new();
         for profile in &config.video_publications {
@@ -207,12 +207,15 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         }
         let mut session =
             native_media::session(runtime, config.audio_input, config.video_input, loopback)?;
-        let mut peer_config = if loopback.is_some() {
+        let mut peer_config = if loopback {
             session.set_factory_options(rtc::FactoryOptions {
                 ignored_network_adapters: rtc::NetworkAdapterMask::NONE,
                 ..Default::default()
             })?;
-            crate::qualification_network::configuration()
+            let mut configuration = rtc::RtcConfiguration::default();
+            // Pinned native port_allocator.h: PORTALLOCATOR_ENABLE_IPV6.
+            configuration.options.port_allocator.flags |= 1 << 6;
+            configuration
         } else {
             rtc::PeerConfiguration::default().into()
         };
@@ -1435,7 +1438,7 @@ mod tests {
             }
         };
         let mut peer =
-            NativePeer::new(runtime, &config, generation, &slots, &specs, true, None).unwrap();
+            NativePeer::new(runtime, &config, generation, &slots, &specs, true, false).unwrap();
         let resources = loop {
             let progress = peer.progress().unwrap();
             let mut found = None;

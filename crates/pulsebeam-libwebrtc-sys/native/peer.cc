@@ -6,13 +6,8 @@
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/metronome.h"
-#include "pulsebeam-webrtc-sys/native/certificate_generator.h"
-#include "pulsebeam-webrtc-sys/native/async_dns.h"
-#include "pulsebeam-webrtc-sys/native/packet_socket.h"
 #include "pulsebeam-webrtc-sys/native/video_bitrate.h"
 #include "pulsebeam-webrtc-sys/native/fec.h"
-#include "pulsebeam-webrtc-sys/native/tls.h"
-#include "pulsebeam-webrtc-sys/native/local_network_permission.h"
 
 #include <array>
 #include <atomic>
@@ -20,7 +15,6 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
-#include "call/packet_receiver.h"
 #include <mutex>
 #include <optional>
 #include <set>
@@ -36,10 +30,8 @@
 
 #include "api/create_modular_peer_connection_factory.h"
 #include "api/environment/environment_factory.h"
-#include "p2p/base/basic_packet_socket_factory.h"
-#include "p2p/client/basic_port_allocator.h"
+#include "api/packet_socket_factory.h"
 #include "rtc_base/network.h"
-#include "rtc_base/network_monitor_factory.h"
 #include "api/crypto/crypto_options.h"
 #if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO)
 #include "api/audio/create_audio_device_module.h"
@@ -788,22 +780,9 @@ std::optional<webrtc::SdpType> SdpType(std::uint8_t value) {
   return std::nullopt;
 }
 
-// Private, source-pinned ownership association and binding admission diagnostics.
-// This is not an allocator registry or a whole-graph safety proof. No caller
-// API exposes MediaFactory or the borrowed native Call/PacketReceiver.
-struct CallObservation {
-  std::mutex mutex;
-  std::shared_ptr<EncodedFrameSelections> encoded_frames =
-      std::make_shared<EncodedFrameSelections>();
-  std::optional<webrtc::Environment> creation_environment;
-  FfiClockTimeBounds clock_bounds{};  // Exact retained SDK creation clock only.
-  bool live = false;
-  std::uint64_t rtp_arrival_rejections = 0;  // Saturating binding counter, not RTCStats.
-};
-
 struct PeerCallCreationContext {
   std::mutex mutex;
-  std::vector<std::shared_ptr<CallObservation>> pending;
+  std::vector<std::shared_ptr<EncodedFrameSelections>> pending;
 };
 
 // Construct and retire only inside the selected SDK signaling-thread operation.
@@ -813,7 +792,7 @@ struct PeerCallCreationContext {
 class PeerCallCreationScope final {
  public:
   PeerCallCreationScope(std::shared_ptr<PeerCallCreationContext> context,
-                        std::shared_ptr<CallObservation> observation)
+                        std::shared_ptr<EncodedFrameSelections> observation)
       : context_(std::move(context)) {
     std::lock_guard lock(context_->mutex);
     context_->pending.push_back(std::move(observation));
@@ -829,28 +808,11 @@ class PeerCallCreationScope final {
   std::shared_ptr<PeerCallCreationContext> context_;
 };
 
-// Own the real selected Call and preserve its stream pointers and implementations.
-// Stream/configuration observation and the Encode-prefix witness are NOT installed
-// here. In particular, creation_environment is an input snapshot, not an effective
-// allocator weight/capacity snapshot. RTP admission guards the actual Call
-// receiver precondition, not socket-wide packet metadata or control traffic.
-class ObservedCall final : public webrtc::Call, public webrtc::PacketReceiver {
+class ObservedCall final : public webrtc::Call {
  public:
   ObservedCall(std::unique_ptr<webrtc::Call> actual,
-               std::shared_ptr<CallObservation> observation,
-               const NativeEnvironment& environment)
-      : actual_(std::move(actual)), observation_(std::move(observation)) {
-    std::lock_guard lock(observation_->mutex);
-    observation_->creation_environment.emplace(environment.environment());
-    observation_->clock_bounds = environment_clock_time_bounds(environment);
-    observation_->live = true;
-  }
-  ~ObservedCall() override {
-    // The stock Call retires on its normal SDK sequence, before its observation.
-    actual_.reset();
-    std::lock_guard lock(observation_->mutex);
-    observation_->live = false;
-  }
+               std::shared_ptr<EncodedFrameSelections> frames)
+      : frames_(std::move(frames)), actual_(std::move(actual)) {}
   webrtc::AudioSendStream* CreateAudioSendStream(
       const webrtc::AudioSendStream::Config& config) override {
     return actual_->CreateAudioSendStream(config);
@@ -890,7 +852,7 @@ class ObservedCall final : public webrtc::Call, public webrtc::PacketReceiver {
     std::unique_ptr<SelectedFrameDecoderFactory> factory;
     if (config.decoder_factory) {
       factory = std::make_unique<SelectedFrameDecoderFactory>(
-          *config.decoder_factory, observation_->encoded_frames,
+          *config.decoder_factory, frames_,
           config.rtp.remote_ssrc);
       config.decoder_factory = factory.get();
     }
@@ -914,22 +876,7 @@ class ObservedCall final : public webrtc::Call, public webrtc::PacketReceiver {
       webrtc::scoped_refptr<webrtc::Resource> resource) override {
     actual_->AddAdaptationResource(std::move(resource));
   }
-  webrtc::PacketReceiver* Receiver() override { return this; }
-  void DeliverRtcpPacket(webrtc::CopyOnWriteBuffer packet) override {
-    actual_->Receiver()->DeliverRtcpPacket(std::move(packet));
-  }
-  void DeliverRtpPacket(webrtc::MediaType media_type, webrtc::RtpPacketReceived packet,
-                        webrtc::PacketReceiver::OnUndemuxablePacketHandler handler) override {
-    // Call requires a finite arrival before interpreting its numeric payload.
-    // All subsequent timestamp/history arithmetic remains SDK-owned.
-    if (!packet.arrival_time().IsFinite()) {
-      std::lock_guard lock(observation_->mutex);
-      if (observation_->rtp_arrival_rejections != std::numeric_limits<std::uint64_t>::max())
-        ++observation_->rtp_arrival_rejections;
-      return;
-    }
-    actual_->Receiver()->DeliverRtpPacket(media_type, std::move(packet), std::move(handler));
-  }
+  webrtc::PacketReceiver* Receiver() override { return actual_->Receiver(); }
   webrtc::RtpTransportControllerSendInterface* GetTransportControllerSend() override {
     return actual_->GetTransportControllerSend();
   }
@@ -969,21 +916,19 @@ class ObservedCall final : public webrtc::Call, public webrtc::PacketReceiver {
   }
 
  private:
-  std::unique_ptr<webrtc::Call> actual_;
-  std::shared_ptr<CallObservation> observation_;
+  std::shared_ptr<EncodedFrameSelections> frames_;
   // Config borrows this factory through asynchronous decoder retirement.
   std::unordered_map<webrtc::VideoReceiveStreamInterface*,
                      std::unique_ptr<SelectedFrameDecoderFactory>> decoder_factories_;
+  std::unique_ptr<webrtc::Call> actual_;
 };
 
 class ObservedMediaFactory final : public webrtc::MediaFactory {
  public:
   ObservedMediaFactory(std::unique_ptr<webrtc::MediaFactory> selected,
                        std::shared_ptr<PeerCallCreationContext> context,
-                       std::unique_ptr<NativeEnvironment> selected_environment,
                        std::optional<int> codec_core_budget)
       : codec_core_budget_(codec_core_budget),
-        selected_environment_(std::move(selected_environment)),
         selected_(std::move(selected)), context_(std::move(context)) {}
   std::unique_ptr<webrtc::MediaEngineInterface> CreateMediaEngine(
       const webrtc::Environment& environment,
@@ -1001,23 +946,18 @@ class ObservedMediaFactory final : public webrtc::MediaFactory {
     return selected_->CreateMediaEngine(environment, dependencies);
   }
   std::unique_ptr<webrtc::Call> CreateCall(webrtc::CallConfig config) override {
-    std::shared_ptr<CallObservation> observation;
+    std::shared_ptr<EncodedFrameSelections> observation;
     {
       std::lock_guard lock(context_->mutex);
       if (!context_->pending.empty()) observation = context_->pending.back();
     }
-    // Capture before delegation, without holding the context mutex across any
-    // selected provider. Never synchronously query signaling from this worker.
-    const auto environment = retain_environment_from_sdk(config.env, selected_environment_.get());
     auto actual = selected_->CreateCall(std::move(config));
     if (!actual || !observation) return actual;
-    return std::make_unique<ObservedCall>(
-        std::move(actual), std::move(observation), *environment);
+    return std::make_unique<ObservedCall>(std::move(actual), std::move(observation));
   }
 
  private:
   const std::optional<int> codec_core_budget_;
-  std::unique_ptr<NativeEnvironment> selected_environment_;
   std::unique_ptr<webrtc::MediaFactory> selected_;
   std::shared_ptr<PeerCallCreationContext> context_;
 };
@@ -1041,36 +981,7 @@ std::unique_ptr<webrtc::SessionDescriptionInterface> ParseDescription(
 
 }  // namespace
 
-// Base destruction order keeps the factory alive through manager teardown.
-namespace {
-struct NetworkMonitorOwner {
-  explicit NetworkMonitorOwner(std::unique_ptr<webrtc::NetworkMonitorFactory> value)
-      : monitor(std::move(value)) {}
-  std::unique_ptr<webrtc::NetworkMonitorFactory> monitor;
-};
-class OwnedMonitorNetworkManager final : private NetworkMonitorOwner,
-                                         public webrtc::BasicNetworkManager {
- public:
-  OwnedMonitorNetworkManager(const webrtc::Environment& env, webrtc::SocketFactory* sockets,
-      std::unique_ptr<webrtc::NetworkMonitorFactory> monitor)
-      : NetworkMonitorOwner(std::move(monitor)),
-        webrtc::BasicNetworkManager(env, sockets, NetworkMonitorOwner::monitor.get()) {}
-};
-class SharedLocalPermissionFactory final : public webrtc::LocalNetworkAccessPermissionFactoryInterface {
- public:
-  explicit SharedLocalPermissionFactory(std::shared_ptr<webrtc::LocalNetworkAccessPermissionFactoryInterface> factory)
-      : factory_(std::move(factory)) {}
-  std::unique_ptr<webrtc::LocalNetworkAccessPermissionInterface> Create() override {
-    return factory_->Create();
-  }
- private:
-  std::shared_ptr<webrtc::LocalNetworkAccessPermissionFactoryInterface> factory_;
-};
-}  // namespace
 struct NativePeerConnectionFactory::State {
-  std::optional<webrtc::Environment> allocator_environment;
-  webrtc::NetworkManager* allocator_network_manager = nullptr;
-  webrtc::PacketSocketFactory* allocator_socket_factory = nullptr;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   std::shared_ptr<ReadinessSignal> readiness;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
@@ -1082,7 +993,6 @@ struct NativePeerConnectionFactory::State {
   std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_encoder;
   std::unique_ptr<NativeAudioMixer> selected_audio_mixer;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
-  std::unique_ptr<CertificateGeneratorScope> certificate_generator_scope;
   std::shared_ptr<PeerCallCreationContext> call_creation;
   webrtc::Thread* network_thread = nullptr;
   webrtc::Thread* signaling_thread = nullptr;
@@ -1098,7 +1008,7 @@ struct NativePeerConnection::State {
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer;
   std::shared_ptr<EventState> events;
   std::unique_ptr<PeerObserver> observer;
-  std::shared_ptr<CallObservation> call_observation;
+  std::shared_ptr<EncodedFrameSelections> encoded_frames;
   webrtc::Thread* network_thread = nullptr;
   webrtc::Thread* signaling_thread = nullptr;
   webrtc::Thread* worker_thread = nullptr;
@@ -1112,12 +1022,7 @@ NativePeerConnectionFactory::NativePeerConnectionFactory(
     : state_(std::move(state)) {}
 NativePeerConnectionFactory::~NativePeerConnectionFactory() {
   if (state_ && state_->factory && state_->signaling_thread) {
-    state_->signaling_thread->BlockingCall([this] {
-      state_->factory = nullptr;
-      // Generator callbacks may outlive their peer. Retire on signaling only
-      // when the factory owner will release that queue, not on generator drop.
-      state_->certificate_generator_scope->Retire();
-    });
+    state_->signaling_thread->BlockingCall([this] { state_->factory = nullptr; });
   }
   if (state_ && state_->audio_device && state_->worker_thread) {
     // PulseAudio's ADM must also be destroyed on its construction thread.
@@ -1216,8 +1121,7 @@ NativePeerConnection::readiness() const noexcept {
 }
 std::shared_ptr<EncodedFrameSelection> NativePeerConnection::observe_encoded_frames(
     std::function<void(const webrtc::EncodedImage&, std::uint32_t)> callback) const {
-  if (!state_->call_observation) return nullptr;
-  return state_->call_observation->encoded_frames->Register(std::move(callback));
+  return state_->encoded_frames->Register(std::move(callback));
 }
 bool NativePeerConnection::reserve_encoded_receiver(
     const std::string& id) const noexcept {
@@ -1237,11 +1141,9 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeThread& network_thread,
     const NativeThread& signaling_thread,
     const NativeNetworkManagerProvider* network_manager,
-    rust::Box<RustNetworkManagerFactory> network_manager_factory,
-    rust::Box<RustNetworkMonitorFactory> network_monitor_factory,
+    bool loopback_only,
     rust::Box<RustFecControllerFactory> fec_factory,
     const NativePacketSocketFactoryProvider* packet_socket_factory,
-    rust::Box<RustPacketSocketFactory> socket_factory,
     const NativeAudioEncoderFactory* audio_encoder,
     const NativeAudioDecoderFactory* audio_decoder,
     const NativeVideoEncoderFactory* video_encoder,
@@ -1294,23 +1196,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       }
     }
   }
-  const bool custom_manager = network_manager_factory_present(*network_manager_factory);
-  if (network_manager && custom_manager) {
-    error = "endpoint network manager and manager factory are mutually exclusive";
-    return nullptr;
-  }
-  if ((network_manager || custom_manager) && network_monitor_factory_present(*network_monitor_factory)) {
-    error = "network manager and network monitor factory are mutually exclusive";
-    return nullptr;
-  }
-  dependencies.network_monitor_factory = network_monitor_factory_adapter(std::move(network_monitor_factory));
-  if (custom_manager) {
-    dependencies.network_manager = network_manager_factory_adapter(std::move(network_manager_factory),
-        dependencies.env->field_trials(), dependencies.network_thread);
-    if (!dependencies.network_manager) {
-      error = "selected network manager factory rejected creation or initialization";
-      return nullptr;
-    }
+  if (loopback_only) {
+    dependencies.network_manager = loopback_network_manager();
   } else if (network_manager) {
     dependencies.network_manager = network_manager->Create();
     if (!dependencies.network_manager) {
@@ -1318,19 +1205,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       return nullptr;
     }
   }
-  const bool custom_sockets = socket_factory_present(*socket_factory);
-  if (packet_socket_factory && custom_sockets) {
-    error = "endpoint and general socket factories are mutually exclusive";
-    return nullptr;
-  }
-  if (custom_sockets) {
-    dependencies.packet_socket_factory = socket_factory_adapter(std::move(socket_factory),
-        *dependencies.env, dependencies.network_thread);
-    if (!dependencies.packet_socket_factory) {
-      error = "selected general socket factory could not be installed on the network role";
-      return nullptr;
-    }
-  } else if (packet_socket_factory) {
+  if (packet_socket_factory) {
     dependencies.packet_socket_factory = packet_socket_factory->Create();
     if (!dependencies.packet_socket_factory) {
       error = "failed to create the packet socket factory";
@@ -1449,22 +1324,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   // Wrap the actual selected instance. Do not substitute engines, encoder stream
   // factories, default providers, or a newly constructed stock Call.
   dependencies.media_factory = std::make_unique<ObservedMediaFactory>(
-      std::move(dependencies.media_factory), call_creation, clone_environment(environment),
+      std::move(dependencies.media_factory), call_creation,
       codec_core_budget == 0 ? std::nullopt : std::optional<int>(codec_core_budget));
-  // Supply the same SDK defaults explicitly so per-peer public allocator
-  // injection can borrow them, including caller-selected network resources.
-  const auto allocator_environment = *dependencies.env;
-  if (!dependencies.network_manager) {
-    dependencies.network_manager = std::make_unique<OwnedMonitorNetworkManager>(
-        allocator_environment, dependencies.network_thread->socketserver(),
-        std::move(dependencies.network_monitor_factory));
-  }
-  if (!dependencies.packet_socket_factory) {
-    dependencies.packet_socket_factory = std::make_unique<webrtc::BasicPacketSocketFactory>(
-        dependencies.network_thread->socketserver());
-  }
-  auto* allocator_network_manager = dependencies.network_manager.get();
-  auto* allocator_socket_factory = dependencies.packet_socket_factory.get();
   auto factory =
       webrtc::CreateModularPeerConnectionFactory(std::move(dependencies));
   if (!factory) {
@@ -1488,9 +1349,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     });
   }
   auto state = std::make_unique<NativePeerConnectionFactory::State>();
-  state->allocator_environment = allocator_environment;
-  state->allocator_network_manager = allocator_network_manager;
-  state->allocator_socket_factory = allocator_socket_factory;
   state->readiness = readiness ? readiness->signal() : nullptr;
   state->headless_audio_device = std::move(headless_audio_device);
   state->audio_device = std::move(platform_audio_device);
@@ -1507,7 +1365,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->network_thread = network_thread.thread();
   state->signaling_thread = signaling_thread.thread();
   state->worker_thread = state->network_thread;
-  state->certificate_generator_scope = std::make_unique<CertificateGeneratorScope>(state->signaling_thread);
   return std::make_unique<NativePeerConnectionFactory>(std::move(state));
 }
 
@@ -2080,13 +1937,6 @@ std::shared_ptr<NativeCertificate> peer_configuration_certificate(const NativePe
   const auto& certificates = native.state()->configuration.certificates;
   return index < certificates.size() ? std::make_shared<NativeCertificate>(certificates[index]) : nullptr;
 }
-FfiCallAdmissionStats peer_call_admission_stats(const NativePeerConnection& peer) noexcept {
-  auto observation = peer.state()->call_observation;
-  if (!observation) return {};
-  std::lock_guard lock(observation->mutex);
-  return {observation->creation_environment.has_value(), observation->live,
-          observation->clock_bounds, observation->rtp_arrival_rejections};
-}
 std::unique_ptr<NativePeerConfiguration> peer_get_configuration(const NativePeerConnection& peer) noexcept {
   auto state = std::make_unique<NativePeerConfiguration::State>();
   state->configuration = peer.state()->peer->GetConfiguration();
@@ -2107,10 +1957,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory& factory,
     const NativePeerConfiguration& native,
     rust::Box<RustFieldTrials> field_trials,
-    rust::Box<RustTlsCertificateVerifier> tls_verifier,
-    rust::Box<RustLocalNetworkPermissionFactory> local_permission,
-    rust::Box<RustCertificateGenerator> certificate_generator,
-    rust::Box<RustAsyncDnsFactory> async_dns_factory,
     rust::Box<RustVideoBitrateAllocatorFactory> video_bitrate_factory,
     std::uint8_t& error_kind,
     rust::String& error) noexcept {
@@ -2130,19 +1976,7 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   auto observer = std::make_unique<PeerObserver>(events);
   webrtc::PeerConnectionDependencies dependencies(observer.get());
   dependencies.trials = field_trials_adapter(std::move(field_trials));
-  auto permission_factory = std::shared_ptr<webrtc::LocalNetworkAccessPermissionFactoryInterface>(
-      MakeLocalNetworkPermissionFactory(std::move(local_permission)));
-  if (permission_factory) {
-    dependencies.lna_permission_factory = std::make_unique<SharedLocalPermissionFactory>(permission_factory);
-  }
-  dependencies.cert_generator = certificate_generator_adapter(std::move(certificate_generator), *factory.state()->certificate_generator_scope);
-  dependencies.async_dns_resolver_factory = async_dns_factory_adapter(std::move(async_dns_factory));
   dependencies.video_bitrate_allocator_factory = video_bitrate_factory_adapter(std::move(video_bitrate_factory));
-  if (!turn_tls_ca_pem.empty() && tls_certificate_verifier_present(*tls_verifier)) {
-    error = "custom TLS verifier and selected TURN CA verifier occupy the same native dependency";
-    return nullptr;
-  }
-  dependencies.tls_cert_verifier = tls_certificate_verifier_adapter(std::move(tls_verifier));
   if (!turn_tls_ca_pem.empty()) {
     if (turn_tls_ca_pem.size() > INT_MAX) {
       error = "invalid TURN TLS CA certificate";
@@ -2158,29 +1992,14 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
       error = "invalid TURN TLS CA certificate";
       return nullptr;
     }
-    dependencies.tls_cert_verifier =
-        owned_native_tls_certificate_verifier_adapter(std::make_unique<TurnCaVerifier>(ca.release()));
+    dependencies.tls_cert_verifier = std::make_unique<TurnCaVerifier>(ca.release());
   }
-  auto call_observation = std::make_shared<CallObservation>();
+  auto encoded_frames = std::make_shared<EncodedFrameSelections>();
   using CreationResult = webrtc::RTCErrorOr<
       webrtc::scoped_refptr<webrtc::PeerConnectionInterface>>;
   std::optional<CreationResult> creation_result;
   factory.signaling_thread()->BlockingCall([&] {
-    PeerCallCreationScope scope(factory.state()->call_creation, call_observation);
-    if (permission_factory) {
-      // The pinned SDK's default allocator omits its LNA dependency. Inject
-      // the public SDK allocator with the same resources and shared provider,
-      // retaining the provider for both local ports and transport control.
-      webrtc::EnvironmentFactory allocator_env(*factory.state()->allocator_environment);
-      if (dependencies.trials) allocator_env.Set(dependencies.trials->CreateCopy());
-      dependencies.allocator = std::make_unique<webrtc::BasicPortAllocator>(
-          allocator_env.Create(), factory.state()->allocator_network_manager,
-          factory.state()->allocator_socket_factory, configuration.turn_customizer, nullptr,
-          std::make_unique<SharedLocalPermissionFactory>(permission_factory));
-      dependencies.allocator->SetPortRange(configuration.port_allocator_config.min_port,
-          configuration.port_allocator_config.max_port);
-      dependencies.allocator->set_flags(configuration.port_allocator_config.flags);
-    }
+    PeerCallCreationScope scope(factory.state()->call_creation, encoded_frames);
     creation_result.emplace(factory.state()->factory->CreatePeerConnectionOrError(
         configuration, std::move(dependencies)));
   });
@@ -2201,7 +2020,7 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   state->events = std::move(events);
   state->observer = std::move(observer);
   factory.state()->signaling_thread->BlockingCall([&] { state->observer->SetPeer(state->peer.get()); });
-  state->call_observation = std::move(call_observation);
+  state->encoded_frames = std::move(encoded_frames);
   state->network_thread = factory.state()->network_thread;
   state->signaling_thread = factory.state()->signaling_thread;
   state->worker_thread = state->network_thread;

@@ -528,10 +528,8 @@ impl Default for PeerConfiguration {
 /// Owned registrations only. Runtime-affine resources are added on the build thread.
 #[derive(Default)]
 pub(crate) struct FactorySettings {
-    pub(crate) network_manager_factory: Option<crate::NetworkManagerFactory>,
-    pub(crate) network_monitor_factory: Option<std::sync::Arc<dyn crate::NetworkMonitorFactory>>,
+    pub(crate) loopback_only: bool,
     pub(crate) fec_factory: Option<crate::FecControllerFactory>,
-    pub(crate) socket_factory: Option<crate::PacketSocketFactory>,
     pub(crate) audio_encoder: Option<AudioEncoderFactory>,
     pub(crate) audio_decoder: Option<AudioDecoderFactory>,
     pub(crate) video_encoder: Option<VideoEncoderFactoryHandle>,
@@ -647,13 +645,6 @@ impl PeerConnectionFactoryBuilder {
         self.decode_metronome(&crate::Metronome::from_provider(provider))
     }
 
-    /// Retain a caller-defined native monitor factory. Native creation rejects
-    /// combining this with a custom network manager, including controlled
-    /// networking. Monitor callbacks run on the native network thread.
-    pub fn network_monitor_factory(mut self, factory: impl crate::NetworkMonitorFactory) -> Self {
-        self.settings.network_monitor_factory = Some(std::sync::Arc::new(factory));
-        self
-    }
     /// Supply a caller-defined native event-log factory. This supersedes the
     /// built-in selection. Controlled factories require caller-controlled
     /// implementations of the logger and all retained output destinations.
@@ -722,35 +713,11 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    pub fn network_manager_factory(mut self, factory: &crate::NetworkManagerFactory) -> Self {
-        self.settings.network_manager_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_manager_provider(
-        self,
-        provider: impl crate::NetworkManagerFactoryProvider,
-    ) -> Self {
-        self.network_manager_factory(&crate::NetworkManagerFactory::from_provider(provider))
-    }
-
     pub fn network_manager(mut self, provider: NetworkManagerProvider) -> Self {
         self.network_manager = Some(provider);
         self
     }
 
-    /// Select a general factory. Products are created on the selected SDK
-    /// network role with its actual incoming Environment. Distinct from the
-    /// existing endpoint-backed packet_socket_factory selection.
-    pub fn socket_factory(mut self, factory: &crate::PacketSocketFactory) -> Self {
-        self.settings.socket_factory = Some(factory.clone());
-        self
-    }
-    pub fn socket_factory_provider(
-        self,
-        provider: impl crate::PacketSocketFactoryImplementation,
-    ) -> Self {
-        self.socket_factory(&crate::PacketSocketFactory::from_provider(provider))
-    }
     pub fn packet_socket_factory(mut self, provider: PacketSocketFactoryProvider) -> Self {
         self.packet_socket_factory = Some(provider);
         self
@@ -885,63 +852,12 @@ impl PeerConnectionFactoryBuilder {
                     .map_err(|e| native_build_error(e.to_string()))?,
             );
         }
-        if self.network_manager.is_some() && self.settings.network_manager_factory.is_some() {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "endpoint network manager and manager factory are mutually exclusive"
-                    .into(),
-            });
-        }
-        if (self.network_manager.is_some() || self.settings.network_manager_factory.is_some())
-            && self.settings.network_monitor_factory.is_some()
-        {
-            return Err(PeerError { kind: PeerErrorKind::InvalidParameter,
-                message: "network manager and network monitor factory are mutually exclusive native dependencies".into() });
-        }
-        if self.packet_socket_factory.is_some() && self.settings.socket_factory.is_some() {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "endpoint and general socket factories are mutually exclusive".into(),
-            });
-        }
-        let controlled_socket_factory = self
-            .settings
-            .socket_factory
-            .as_ref()
-            .is_some_and(crate::PacketSocketFactory::is_controlled);
-        if self
-            .settings
-            .socket_factory
-            .as_ref()
-            .is_some_and(crate::PacketSocketFactory::creation_failed)
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::NativeConstruction,
-                message: "socket factory capability query failed".into(),
-            });
-        }
-        if self.settings.socket_factory.is_some()
-            && controlled_socket_factory != self.controlled_driver.is_some()
+        if self.settings.loopback_only
+            && (self.network_manager.is_some() || self.packet_socket_factory.is_some())
         {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
-                message: "socket factory execution selection does not match the peer driver".into(),
-            });
-        }
-        let controlled_manager_factory = self.controlled_driver.is_some()
-            && self
-                .settings
-                .network_manager_factory
-                .as_ref()
-                .is_some_and(crate::NetworkManagerFactory::is_controlled);
-        if self.controlled_driver.is_some()
-            && self.settings.network_manager_factory.is_some()
-            && !controlled_manager_factory
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "controlled peers require a caller-controlled network manager factory"
-                    .into(),
+                message: "loopback ICE requires real sockets".into(),
             });
         }
         // Reserve before constructing any production queues or threads. This
@@ -991,16 +907,14 @@ impl PeerConnectionFactoryBuilder {
                 || self.network_thread.is_some()
                 || self.worker_thread.is_some()
                 || self.signaling_thread.is_some()
-                || !(controlled_manager_factory
-                    || self
-                        .network_manager
-                        .as_ref()
-                        .is_some_and(|provider| provider.is_controlled_by(driver)))
-                || !(controlled_socket_factory
-                    || self
-                        .packet_socket_factory
-                        .as_ref()
-                        .is_some_and(|provider| provider.is_controlled_by(driver)))
+                || !self
+                    .network_manager
+                    .as_ref()
+                    .is_some_and(|provider| provider.is_controlled_by(driver))
+                || !self
+                    .packet_socket_factory
+                    .as_ref()
+                    .is_some_and(|provider| provider.is_controlled_by(driver))
             {
                 return Err(PeerError {
                     kind: PeerErrorKind::InvalidParameter,
@@ -1115,13 +1029,7 @@ impl PeerConnectionFactoryBuilder {
                 network_thread.native(),
                 signaling_thread.native(),
                 optional_ptr(self.network_manager.as_ref().map(|value| value.native())),
-                Box::new(crate::RustNetworkManagerFactory(
-                    self.settings.network_manager_factory,
-                    environment.clone(),
-                )),
-                Box::new(crate::RustNetworkMonitorFactory(
-                    self.settings.network_monitor_factory,
-                )),
+                self.settings.loopback_only,
                 Box::new(crate::RustFecControllerFactory(
                     self.settings.fec_factory,
                     Some(environment.clone()),
@@ -1131,10 +1039,6 @@ impl PeerConnectionFactoryBuilder {
                         .as_ref()
                         .map(|value| value.native()),
                 ),
-                Box::new(crate::RustPacketSocketFactory(
-                    self.settings.socket_factory,
-                    environment.clone(),
-                )),
                 optional_ptr(
                     self.settings
                         .audio_encoder
@@ -1604,16 +1508,6 @@ impl PeerConnectionFactory {
             self.0.native.as_ref().expect("validated peer factory"),
             config.as_ref().expect("owned native configuration"),
             Box::new(crate::RustFieldTrials(dependencies.field_trials)),
-            crate::RustTlsCertificateVerifier::new(dependencies.tls_certificate_verifier),
-            crate::RustLocalNetworkPermissionFactory::new(
-                dependencies.local_network_permission_factory,
-            ),
-            Box::new(crate::RustCertificateGenerator(
-                dependencies.certificate_generator,
-            )),
-            Box::new(crate::RustAsyncDnsFactory(
-                dependencies.async_dns_resolver_factory,
-            )),
             Box::new(crate::RustVideoBitrateAllocatorFactory(
                 dependencies.video_bitrate_allocator_factory,
                 Some(self.0._environment.clone()),
@@ -2250,21 +2144,6 @@ impl Drop for PeerInner {
     }
 }
 
-/// Binding admission diagnostics for the actual Call owned by this peer.
-/// Counts are saturating and are not native RTCStats packet counters. A closed
-/// Call retains its observations; a peer with no created Call returns None.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CallAdmissionStats {
-    pub live: bool,
-    /// Durable bounds retained from the exact native Call creation clock.
-    /// None means its identity/bounds could not be established, not a sample.
-    pub clock_time_bounds: Option<crate::ClockTimeBounds>,
-    /// RTP rejected for a nonfinite arrival before SDK delivery.
-    /// Control/RTCP packets are not counted. Finite values are passed unchanged;
-    /// internal clock/history arithmetic remains libwebrtc's responsibility.
-    pub rtp_arrival_rejections: u64,
-}
-
 impl PeerConnection {
     /// Invoke native reconfiguration. The SDK posts application to its worker
     /// role and may restart estimation. Success is not proof of emitted probes.
@@ -2303,25 +2182,6 @@ impl PeerConnection {
             _ => unreachable!("native channel observer admission"),
         }
     }
-    pub fn call_admission_stats(&self) -> Option<CallAdmissionStats> {
-        let value = ffi::peer_call_admission_stats(self.inner.native());
-        let bounds = value.clock_bounds;
-        let clock_time_bounds = if bounds.known {
-            crate::FiniteTimestamp::from_microseconds(bounds.minimum_us)
-                .ok()
-                .zip(crate::FiniteTimestamp::from_microseconds(bounds.maximum_us).ok())
-                .and_then(|(minimum, maximum)| crate::ClockTimeBounds::new(minimum, maximum).ok())
-        } else {
-            None
-        };
-        value.has_call.then_some(CallAdmissionStats {
-            live: value.live,
-            clock_time_bounds,
-            rtp_arrival_rejections: value.rtp_arrival_rejections,
-        })
-    }
-    /// Native owning SCTP transport, absent before one is created. Repeated
-    /// getters and its DTLS associations share native observer registrations.
     /// Native MID lookup. No transport is guessed from a sender or SDP parse.
     pub fn dtls_transport_by_mid(&self, mid: &[u8]) -> Option<crate::DtlsTransport> {
         crate::DtlsTransport::from_native(

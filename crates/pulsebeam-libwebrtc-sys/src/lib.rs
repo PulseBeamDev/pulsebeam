@@ -4,13 +4,6 @@
     reason = "Native callback ownership and threaded WebRTC runtimes require synchronization; this is not shard-owned SFU state."
 )]
 
-mod async_dns;
-mod owned_dns_resolver;
-pub use owned_dns_resolver::{
-    DnsResolverContext, DnsResolverOperationError, DnsResolverQuery, OwnedDnsResolver,
-    OwnedDnsResolverResult,
-};
-pub(crate) use owned_dns_resolver::{RustDnsCallback, owned_dns_callback_fire};
 mod audio;
 mod audio_source_options;
 mod audio_source_view;
@@ -139,25 +132,6 @@ use audio_mixer_provider::{
     mixer_provider_remove,
 };
 mod certificate;
-mod certificate_generator;
-pub use async_dns::{
-    AsyncDnsResolver, AsyncDnsResolverFactory, AsyncDnsResolverFactoryProvider,
-    AsyncDnsResolverResult, DnsResolutionCompletion, DnsResolutionCompletionError,
-    DnsResolverResult,
-};
-pub(crate) use async_dns::{
-    RustAsyncDnsFactory, RustAsyncDnsResolver, RustAsyncDnsResult, async_dns_factory_create,
-    async_dns_factory_create_and_resolve, async_dns_factory_present, async_dns_result_address,
-    async_dns_result_error, async_dns_result_failed, async_dns_result_identity,
-    async_dns_result_view, async_dns_source_failed, async_dns_start,
-};
-pub use certificate_generator::{
-    CertificateCompletion, CertificateCompletionError, CertificateGenerator,
-    CertificateGeneratorProvider,
-};
-pub(crate) use certificate_generator::{
-    RustCertificateGenerator, certificate_generator_generate, certificate_generator_present,
-};
 mod codec;
 mod panic_payload;
 mod video_factory_values;
@@ -522,93 +496,8 @@ pub use event_log_values::*;
 mod execution;
 mod execution_resources;
 mod field_trials;
-mod mdns;
 mod network;
-mod network_monitor;
-pub use mdns::{
-    MdnsCompletionError, MdnsNameCompletion, MdnsOperationError, MdnsRemovalCompletion,
-    MdnsResponder, MdnsResponderProvider,
-};
-pub(crate) use mdns::{
-    RustMdnsCallback, RustMdnsResponder, mdns_callback_bind, mdns_callback_fire,
-    mdns_source_any_failed, mdns_source_create, mdns_source_failed, mdns_source_remove,
-    mdns_source_retire,
-};
-mod network_manager;
-pub use network_manager::{
-    NetworkEnumerationPermission, NetworkManager, NetworkManagerContext, NetworkManagerEvent,
-    NetworkManagerFactory, NetworkManagerFactoryProvider, NetworkManagerObservationError,
-    NetworkManagerObservationSource, NetworkManagerSignals, NetworkManagerStats,
-    NetworkManagerSubscription,
-};
-pub(crate) use network_manager::{
-    RustManagerCallback, RustNetworkManager, RustNetworkManagerFactory, manager_callback_fire,
-    network_manager_create, network_manager_default_address, network_manager_dump,
-    network_manager_factory_present, network_manager_failed, network_manager_initialize,
-    network_manager_mdns, network_manager_networks, network_manager_permission,
-    network_manager_present, network_manager_set_vpn, network_manager_start, network_manager_stop,
-};
-mod listen_socket;
-pub use listen_socket::{
-    AcceptedPacketSocket, ListenSocket, ListenSocketContext, ListenSocketEvents, ListenSocketState,
-    PacketSocketAcceptError, PacketSocketAcceptStatus, PacketSocketAcceptTicket,
-};
-pub(crate) use listen_socket::{
-    RustAcceptCreator, RustListenSocket, listen_create_accepted, listen_socket_failed,
-    listen_socket_local, listen_socket_present, listen_socket_state,
-};
-mod packet_socket_factory;
-pub use packet_socket_factory::{
-    PacketSocketFactory, PacketSocketFactoryImplementation, PacketSocketTcpOptions,
-};
-pub(crate) use packet_socket_factory::{
-    RustPacketSocketFactory, socket_factory_create_dns, socket_factory_create_listener,
-    socket_factory_create_packet, socket_factory_present,
-};
-mod owned_listen_socket;
-pub use owned_listen_socket::{ListenSocketSubscription, OwnedListenSocket};
-pub(crate) use owned_listen_socket::{RustListenCallback, listen_callback_fire};
-mod packet_socket_runtime;
-pub use packet_socket_runtime::{PacketSocketRole, PacketSocketRuntime, PacketSocketRuntimeError};
-mod owned_packet_socket;
-pub use owned_packet_socket::OwnedPacketSocket;
-pub(crate) use owned_packet_socket::RustSocketRole;
-mod packet_socket_observation;
-pub use packet_socket_observation::{
-    PacketSocketEvent, PacketSocketEventKind, PacketSocketSubscription,
-};
-pub(crate) use packet_socket_observation::{RustSocketCallback, socket_callback_fire};
-mod packet_socket;
-pub use packet_socket::{
-    PacketSocket, PacketSocketContext, PacketSocketEventError, PacketSocketEvents,
-    PacketSocketOptionError,
-};
-pub(crate) use packet_socket::{
-    RustPacketSocket, packet_socket_close, packet_socket_error, packet_socket_get_option,
-    packet_socket_local, packet_socket_present, packet_socket_send, packet_socket_send_to,
-    packet_socket_set_error, packet_socket_set_option, packet_socket_source_failed,
-    packet_socket_state,
-};
-mod packet_socket_values;
-pub use packet_socket_values::{
-    AsyncSocketPacketOptions, DscpCodePoint, EcnMarking, PacketDecryptionInfo, PacketInfo,
-    PacketInfoProtocol as SocketPacketInfoProtocol, PacketSocketFlags, PacketSocketOption,
-    PacketSocketState, PacketSocketValueError, PacketTimeUpdateParams,
-    PacketType as SocketPacketType, ReceivedIpPacket, SentPacketInfo,
-};
-mod network_values;
-pub use network_values::{
-    IpNetworkMask, Network, NetworkChangeInProgress, NetworkChangeKind, NetworkChangeSubscription,
-    NetworkCostGuess, NetworkValueError,
-};
-pub(crate) use network_values::{
-    RustNetworkCallback, network_callback_failed, network_callback_fire,
-};
-mod default_local_address;
-pub use default_local_address::{DefaultLocalAddressProvider, DefaultLocalAddressProviderHandle};
-pub(crate) use default_local_address::{
-    RustDefaultLocalAddressProvider, default_address_failed, default_address_get,
-};
+pub use network::{EcnMarking, NetworkAdapterType, NetworkSlice};
 mod ntp_time;
 pub use ntp_time::{NtpTime, Q32x32, Uq32x32};
 mod time_delta;
@@ -635,27 +524,9 @@ pub use clock::{Clock, ClockProvider, ClockTimeBounds, RealTimeClockUnavailable,
 pub(crate) use clock::{
     RustClockProvider, clock_provider_convert_ntp, clock_provider_current_time,
 };
-pub use network_monitor::{
-    NetworkAdapterType, NetworkBindingResult, NetworkChangeNotifier, NetworkInterfaceInfo,
-    NetworkMonitor, NetworkMonitorFactory, NetworkPreference, NetworkSlice, NetworkSocket,
-};
-pub(crate) use network_monitor::{
-    RustNetworkMonitor, RustNetworkMonitorFactory, network_monitor_bind, network_monitor_create,
-    network_monitor_factory_present, network_monitor_info, network_monitor_present,
-    network_monitor_start, network_monitor_stop, network_monitor_supports_binding,
-};
-mod local_network_permission;
 mod peer;
 mod peer_configuration;
 mod peer_dependencies;
-pub use local_network_permission::{
-    LocalNetworkPermission, LocalNetworkPermissionCompletion, LocalNetworkPermissionFactory,
-    LocalNetworkPermissionStatus,
-};
-pub(crate) use local_network_permission::{
-    RustLocalNetworkPermission, RustLocalNetworkPermissionFactory, local_permission_create,
-    local_permission_factory_present, local_permission_request, local_permission_should_request,
-};
 mod socket_address;
 pub use socket_address::{
     AddressFamily, AddressParseError, InterfaceAddress, IpAddress, IpAddressType, NativeSockAddr,
@@ -663,14 +534,7 @@ pub use socket_address::{
 };
 mod tls;
 pub use peer_dependencies::PeerConnectionDependencies;
-pub(crate) use tls::{
-    RustTlsCertificateVerifier, rust_tls_certificate_verifier_failed, rust_tls_certificate_verify,
-    rust_tls_certificate_verify_chain, tls_certificate_verifier_present,
-};
-pub use tls::{
-    SocketTlsVerifier, TlsCertificate, TlsCertificateChain, TlsCertificateStats,
-    TlsCertificateVerifier,
-};
+pub use tls::{TlsCertificate, TlsCertificateChain, TlsCertificateStats};
 mod production;
 mod sender_parameters;
 pub use sender_parameters::SenderParametersOperation;
@@ -853,14 +717,13 @@ pub use network::{
     ReceivedPacket, SimulatedNetwork, SimulatedUdpSocket,
 };
 pub use peer::{
-    BandwidthEstimationSettings, CallAdmissionStats, CandidatePairStats, ConnectionState,
-    DataChannelMessageDirection, DataChannelStats, IceCandidate, IceCandidateBytes,
-    IceGatheringState, IceServer, IceTransportPolicy, InboundRtpStats, OperationCompletion,
-    OperationId, OutboundRtpStats, PeerConfiguration, PeerConnection, PeerConnectionEvent,
-    PeerConnectionFactory, PeerConnectionFactoryBuilder, PeerDataChannelMessage, PeerDescriptions,
-    PeerError, PeerErrorBytes, PeerErrorKind, PeerEventObservation, PeerIceConnectionState,
-    PeerStatsRecord, PeerStatsSnapshot, SessionDescription, SessionDescriptionType, SignalingState,
-    TransportStats,
+    BandwidthEstimationSettings, CandidatePairStats, ConnectionState, DataChannelMessageDirection,
+    DataChannelStats, IceCandidate, IceCandidateBytes, IceGatheringState, IceServer,
+    IceTransportPolicy, InboundRtpStats, OperationCompletion, OperationId, OutboundRtpStats,
+    PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
+    PeerConnectionFactoryBuilder, PeerDataChannelMessage, PeerDescriptions, PeerError,
+    PeerErrorBytes, PeerErrorKind, PeerEventObservation, PeerIceConnectionState, PeerStatsRecord,
+    PeerStatsSnapshot, SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
 };
 pub use peer_configuration::{
     BundlePolicy, CandidateNetworkPolicy, ContinualGatheringPolicy, NativeTimeDelta, NetworkMask,

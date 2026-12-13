@@ -654,35 +654,9 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    /// Create sequence-bound manager products inside the native network role;
-    /// no local Network or manager handles are imported into the actor.
-    pub fn network_manager_factory(mut self, factory: &crate::NetworkManagerFactory) -> Self {
-        self.factory.network_manager_factory = Some(factory.clone());
-        self
-    }
-    pub fn network_manager_provider(
-        self,
-        provider: impl crate::NetworkManagerFactoryProvider,
-    ) -> Self {
-        self.network_manager_factory(&crate::NetworkManagerFactory::from_provider(provider))
-    }
-
-    /// Create local products inside the SDK network role; no !Send socket,
-    /// accepted product or context is imported into the actor.
-    pub fn socket_factory(mut self, factory: &crate::PacketSocketFactory) -> Self {
-        self.factory.socket_factory = Some(factory.clone());
-        self
-    }
-    pub fn socket_factory_provider(
-        self,
-        provider: impl crate::PacketSocketFactoryImplementation,
-    ) -> Self {
-        self.socket_factory(&crate::PacketSocketFactory::from_provider(provider))
-    }
-
-    /// Register an owned monitor factory with native network-thread callbacks.
-    pub fn network_monitor_factory(mut self, factory: impl crate::NetworkMonitorFactory) -> Self {
-        self.factory.network_monitor_factory = Some(Arc::new(factory));
+    /// Restrict qualification peers to the host's real loopback interfaces.
+    pub fn loopback_only(mut self) -> Self {
+        self.factory.loopback_only = true;
         self
     }
 
@@ -1029,15 +1003,6 @@ impl<R: SessionRuntime> Session<R> {
             return Err(error(PeerErrorKind::Closed, "peer is closed"));
         }
         Ok(peer.configuration())
-    }
-
-    /// Read binding RTP admission diagnostics without an SDK role hop. Remains
-    /// available after peer/session close while this session owns the peer.
-    pub fn peer_call_admission_stats(
-        &self,
-        peer: SessionPeerId,
-    ) -> Result<Option<crate::CallAdmissionStats>, PeerError> {
-        Ok(self.peer(peer)?.call_admission_stats())
     }
 
     pub fn set_peer_configuration(

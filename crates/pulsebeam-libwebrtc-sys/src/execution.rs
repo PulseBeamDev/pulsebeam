@@ -1035,10 +1035,6 @@ impl NetworkThread {
     pub fn worker_alias(&self) -> WorkerThread {
         WorkerThread::from_native(ffi::thread_alias(self.native()))
     }
-
-    pub(crate) fn into_native(mut self) -> cxx::UniquePtr<ffi::NativeThread> {
-        std::mem::replace(&mut self.native, cxx::UniquePtr::null())
-    }
 }
 
 /// One caller-owned, sequence-bound WebRTC thread for peer network, worker,
@@ -1053,13 +1049,6 @@ impl NetworkThread {
 /// ```
 #[derive(Clone)]
 pub struct ControlledPeerDriver(Rc<DriverInner>);
-#[derive(Clone)]
-pub(crate) struct WeakControlledPeerDriver(std::rc::Weak<DriverInner>);
-impl WeakControlledPeerDriver {
-    pub(crate) fn upgrade(&self) -> Option<ControlledPeerDriver> {
-        self.0.upgrade().map(ControlledPeerDriver)
-    }
-}
 
 // These are real ownership edges back to this driver's SDK graph, not IDs or
 // label-based joins. Weak edges avoid idle cycles. Only an enclosing native
@@ -1144,9 +1133,6 @@ struct DriverInner {
 }
 
 impl ControlledPeerDriver {
-    pub(crate) fn downgrade(&self) -> WeakControlledPeerDriver {
-        WeakControlledPeerDriver(Rc::downgrade(&self.0))
-    }
     fn from_inner(inner: DriverInner) -> Self {
         let value = Self(Rc::new(inner));
         CURRENT_DRIVER.with(|current| *current.borrow_mut() = Rc::downgrade(&value.0));

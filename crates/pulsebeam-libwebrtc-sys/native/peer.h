@@ -25,16 +25,9 @@ namespace pulsebeam::webrtc_sys {
 struct EncodedFrameSelection;
 struct RustMetronome;
 struct RustVideoFactoryEnvironment;
-struct RustCertificateGenerator;
-struct RustAsyncDnsFactory;
 struct RustVideoBitrateAllocatorFactory;
-struct RustNetworkMonitorFactory;
-struct RustNetworkManagerFactory;
-struct RustPacketSocketFactory;
 struct RustFecControllerFactory;
 struct RustFieldTrials;
-struct RustTlsCertificateVerifier;
-struct RustLocalNetworkPermissionFactory;
 struct FfiCertificateKeyParams;
 struct FfiCertificatePem;
 struct FfiCertificateData;
@@ -108,8 +101,6 @@ std::size_t peer_configuration_certificate_count(
 std::shared_ptr<NativeCertificate>
 peer_configuration_certificate(const NativePeerConfiguration &native,
                                std::size_t index) noexcept;
-struct FfiCallAdmissionStats;
-FfiCallAdmissionStats peer_call_admission_stats(const NativePeerConnection& peer) noexcept;
 std::unique_ptr<NativePeerConfiguration>
 peer_get_configuration(const NativePeerConnection &peer) noexcept;
 std::uint8_t peer_set_configuration(const NativePeerConnection &peer,
@@ -178,11 +169,9 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeEnvironment &environment, const NativeThread &network_thread,
     const NativeThread &signaling_thread,
     const NativeNetworkManagerProvider *network_manager,
-    rust::Box<RustNetworkManagerFactory> network_manager_factory,
-    rust::Box<RustNetworkMonitorFactory> network_monitor_factory,
+    bool loopback_only,
     rust::Box<RustFecControllerFactory> fec_factory,
     const NativePacketSocketFactoryProvider *packet_socket_factory,
-    rust::Box<RustPacketSocketFactory> socket_factory,
     const NativeAudioEncoderFactory *audio_encoder,
     const NativeAudioDecoderFactory *audio_decoder,
     const NativeVideoEncoderFactory *video_encoder,
@@ -246,10 +235,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory &factory,
     const NativePeerConfiguration &configuration,
     rust::Box<RustFieldTrials> field_trials,
-    rust::Box<RustTlsCertificateVerifier> tls_verifier,
-    rust::Box<RustLocalNetworkPermissionFactory> local_permission,
-    rust::Box<RustCertificateGenerator> certificate_generator,
-    rust::Box<RustAsyncDnsFactory> async_dns_factory,
     rust::Box<RustVideoBitrateAllocatorFactory> video_bitrate_factory,
     std::uint8_t &error_kind, rust::String &error) noexcept;
 

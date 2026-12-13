@@ -5,7 +5,6 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 LIFETIME_TESTS = [
     "event_log_lifecycle",
     "managed_pcm_teardown",
-    "packet_socket_lifecycle",
     "production_sdk_wake_drop",
     "provider_environment_retention",
     "provider_panic_boundaries",
@@ -31,7 +30,7 @@ def runtime_tests(sources, support, fixtures):
     names = [source[len("tests/"):-len(".rs")] for source in sources]
     for source, name in zip(sources, names):
         is_fixture = name == "turn"
-        tools = name in ["turn", "controlled_turn_tls", "installed_packet_socket"]
+        tools = name in ["turn", "controlled_turn_tls"]
         rust_test(
             name = name,
             crate_root = source,
