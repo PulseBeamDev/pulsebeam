@@ -350,15 +350,6 @@ fn application<R: SessionRuntime>(
         }
         assert!(call.sessions[1].attach_raw_video(receiver).is_err());
         assert!(call.sessions[1].attach_encoded_video(receiver).is_err());
-        assert!(
-            call.sessions[1]
-                .raw_video_sink_wants(receiver)
-                .unwrap()
-                .is_some()
-        );
-        call.sessions[1]
-            .update_raw_video_sink_wants(receiver, &VideoSinkWants::default())
-            .unwrap();
     } else {
         call.sessions[1].attach_raw_video(receiver).unwrap();
     }
@@ -503,13 +494,6 @@ fn application<R: SessionRuntime>(
                 "callback bytes and RTP identity must match actual native polling output"
             );
         }
-        let _ = call.sessions[1].try_raw_video_sink_event(receiver).unwrap();
-        assert_eq!(
-            call.sessions[1]
-                .dropped_raw_video_sink_events(receiver)
-                .unwrap(),
-            0
-        );
     }
     if matches!(
         mode,

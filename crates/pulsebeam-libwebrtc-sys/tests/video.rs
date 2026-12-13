@@ -6,8 +6,6 @@ use std::{
 
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
-#[path = "support/video_sink_wants.rs"]
-mod video_sink_wants;
 
 use pulsebeam_webrtc_sys::{
     CodecError, EncodedH264Input, EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoInput,

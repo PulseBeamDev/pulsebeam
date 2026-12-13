@@ -3,8 +3,9 @@
 #include <cstddef>
 #include <memory>
 #include "rust/cxx.h"
-namespace webrtc { class Clock; }
+namespace webrtc { class Clock; class Timestamp; }
 namespace pulsebeam::webrtc_sys {
+std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept;
 struct RustClockProvider;
 enum class ClockKind { Provider, Simulated, RealTime, RetainedSimulated, RetainedRealTime };
 class NativeEnvironment;

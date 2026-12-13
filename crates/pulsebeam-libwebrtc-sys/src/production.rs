@@ -76,11 +76,6 @@ resource_id!(
     SessionPeerId,
     SessionChannelId,
     SessionSourceId,
-    SessionTrackId,
-    SessionVideoSourceViewId,
-    SessionVideoSinkId,
-    SessionVideoSourceEncodedSinkId,
-    SessionVideoObserverId,
     SessionAudioSourceViewId,
     SessionAudioObserverId,
     SessionTransceiverId,
@@ -235,56 +230,6 @@ impl MediaSink {
     }
 }
 
-#[derive(Clone)]
-enum OwnedVideoSink {
-    Track(crate::VideoSink),
-    Source(crate::VideoSourceSink),
-}
-impl OwnedVideoSink {
-    fn wants(&self) -> Option<crate::VideoSinkWants> {
-        match self {
-            Self::Track(s) => s.wants(),
-            Self::Source(s) => s.wants(),
-        }
-    }
-    fn update_wants(&self, wants: &crate::VideoSinkWants) -> Result<(), PeerError> {
-        match self {
-            Self::Track(s) => s.update_wants(wants),
-            Self::Source(s) => s.update_wants(wants),
-        }
-    }
-    fn frame(&self) -> Option<crate::VideoFrame> {
-        match self {
-            Self::Track(s) => s.try_next_frame(),
-            Self::Source(s) => s.try_next_frame(),
-        }
-    }
-    fn event(&self) -> Option<crate::VideoSinkEvent> {
-        match self {
-            Self::Track(s) => s.try_next_event(),
-            Self::Source(s) => s.try_next_event(),
-        }
-    }
-    fn dropped_frames(&self) -> u64 {
-        match self {
-            Self::Track(s) => s.dropped_frames(),
-            Self::Source(s) => s.dropped_frames(),
-        }
-    }
-    fn dropped_events(&self) -> u64 {
-        match self {
-            Self::Track(s) => s.dropped_events(),
-            Self::Source(s) => s.dropped_events(),
-        }
-    }
-    fn close(&mut self) -> Result<(), PeerError> {
-        match self {
-            Self::Track(s) => s.close(),
-            Self::Source(s) => s.close(),
-        }
-    }
-}
-
 /// Owned peer notifications. Resource arrivals contain IDs, not local handles.
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -352,12 +297,6 @@ pub enum SessionEvent {
 /// assert_sync::<pulsebeam_webrtc_sys::Session>();
 /// ```
 pub struct Session<R: SessionRuntime = ThreadedRuntime> {
-    video_sinks: HashMap<SessionVideoSinkId, OwnedVideoSink>,
-    video_source_encoded_sinks:
-        HashMap<SessionVideoSourceEncodedSinkId, crate::VideoSourceEncodedSink>,
-    video_observers: HashMap<SessionVideoObserverId, crate::VideoObserver>,
-    video_source_views: HashMap<SessionVideoSourceViewId, crate::VideoSourceView>,
-    video_tracks: HashMap<SessionTrackId, crate::VideoTrack>,
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
@@ -762,11 +701,6 @@ impl<R: SessionRuntime> Session<R> {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             sources: HashMap::new(),
-            video_observers: HashMap::new(),
-            video_source_views: HashMap::new(),
-            video_sinks: HashMap::new(),
-            video_source_encoded_sinks: HashMap::new(),
-            video_tracks: HashMap::new(),
             audio_observers: HashMap::new(),
             audio_source_views: HashMap::new(),
             peers: HashMap::new(),
@@ -1279,419 +1213,6 @@ impl<R: SessionRuntime> Session<R> {
         let source = self.factory.create_video_source()?;
         self.sources.insert(id, Source::RawVideo(source));
         Ok(id)
-    }
-
-    fn retain_video_track(
-        &mut self,
-        track: crate::VideoTrack,
-    ) -> Result<SessionTrackId, PeerError> {
-        let id = SessionTrackId(next_id()?);
-        self.video_tracks.insert(id, track);
-        Ok(id)
-    }
-    pub fn create_source_track(
-        &mut self,
-        source: SessionSourceId,
-        name: &str,
-    ) -> Result<SessionTrackId, PeerError> {
-        self.check_open()?;
-        let track = self
-            .sources
-            .get(&source)
-            .ok_or_else(missing)?
-            .video_track(&self.factory, name)?;
-        self.retain_video_track(track)
-    }
-    pub fn sender_track(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Option<SessionTrackId>, PeerError> {
-        self.check_open()?;
-        let sender = &self.senders.get(&sender).ok_or_else(missing)?.value;
-        sender
-            .track()
-            .map(|track| self.retain_video_track(track))
-            .transpose()
-    }
-    pub fn receiver_track(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<SessionTrackId>, PeerError> {
-        self.check_open()?;
-        let receiver = &self.receivers.get(&receiver).ok_or_else(missing)?.value;
-        receiver
-            .track()
-            .map(|track| self.retain_video_track(track))
-            .transpose()
-    }
-    pub fn release_video_track(&mut self, id: SessionTrackId) {
-        self.video_tracks.remove(&id);
-    }
-    fn video_track_handle(&self, id: SessionTrackId) -> Result<&crate::VideoTrack, PeerError> {
-        self.video_tracks.get(&id).ok_or_else(missing)
-    }
-    fn retain_video_source_view(
-        &mut self,
-        view: crate::VideoSourceView,
-    ) -> Result<SessionVideoSourceViewId, PeerError> {
-        let id = SessionVideoSourceViewId(next_id()?);
-        self.video_source_views.insert(id, view);
-        Ok(id)
-    }
-    /// View a raw producer without creating another producer or exposing handles.
-    pub fn video_source_view(
-        &mut self,
-        source: SessionSourceId,
-    ) -> Result<SessionVideoSourceViewId, PeerError> {
-        self.check_open()?;
-        let Some(Source::RawVideo(source)) = self.sources.get(&source) else {
-            return Err(missing());
-        };
-        self.retain_video_source_view(source.as_view())
-    }
-    pub fn video_track_source_view(
-        &mut self,
-        track: SessionTrackId,
-    ) -> Result<Option<SessionVideoSourceViewId>, PeerError> {
-        self.check_open()?;
-        let view = self.video_track_handle(track)?.source();
-        view.map(|view| self.retain_video_source_view(view))
-            .transpose()
-    }
-    pub fn video_source_status(
-        &mut self,
-        view: SessionVideoSourceViewId,
-    ) -> Result<crate::VideoSourceStatus, PeerError> {
-        Ok(self
-            .video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .status())
-    }
-    /// Adapter admission refusals, distinct from native source statistics.
-    pub fn video_source_rejected_sink_requests(
-        &mut self,
-        view: SessionVideoSourceViewId,
-    ) -> Result<Option<u64>, PeerError> {
-        Ok(self
-            .video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .rejected_sink_requests())
-    }
-    /// Actual SDK interface equality; distinct proxies may share a producer.
-    pub fn video_source_views_same_interface(
-        &mut self,
-        a: SessionVideoSourceViewId,
-        b: SessionVideoSourceViewId,
-    ) -> Result<bool, PeerError> {
-        Ok(self
-            .video_source_views
-            .get(&a)
-            .ok_or_else(missing)?
-            .same_interface(self.video_source_views.get(&b).ok_or_else(missing)?))
-    }
-    /// Forward a native request, not a promise of a generated frame.
-    pub fn request_video_source_refresh(
-        &mut self,
-        view: SessionVideoSourceViewId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .request_refresh_frame();
-        Ok(())
-    }
-    pub fn generate_video_source_key_frame(
-        &mut self,
-        view: SessionVideoSourceViewId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .generate_key_frame();
-        Ok(())
-    }
-    pub fn process_video_source_constraints(
-        &mut self,
-        view: SessionVideoSourceViewId,
-        constraints: crate::VideoSourceConstraints,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .process_constraints(constraints);
-        Ok(())
-    }
-    pub fn request_video_track_refresh(&mut self, track: SessionTrackId) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_track_handle(track)?.request_refresh_frame();
-        Ok(())
-    }
-    pub fn video_track_status(
-        &mut self,
-        track: SessionTrackId,
-    ) -> Result<crate::VideoTrackStatus, PeerError> {
-        Ok(self.video_track_handle(track)?.status())
-    }
-    pub fn set_video_track_content_hint(
-        &mut self,
-        track: SessionTrackId,
-        hint: crate::VideoContentHint,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_track_handle(track)?.set_content_hint(hint);
-        Ok(())
-    }
-    pub fn observe_video_source_changes(
-        &mut self,
-        view: SessionVideoSourceViewId,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<SessionVideoObserverId, PeerError> {
-        self.check_open()?;
-        let observer = self
-            .video_source_views
-            .get(&view)
-            .ok_or_else(missing)?
-            .observe_changes(capacity)?;
-        let id = SessionVideoObserverId(next_id()?);
-        self.video_observers.insert(id, observer);
-        Ok(id)
-    }
-    pub fn observe_video_track_changes(
-        &mut self,
-        track: SessionTrackId,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<SessionVideoObserverId, PeerError> {
-        self.check_open()?;
-        let observer = self.video_track_handle(track)?.observe_changes(capacity)?;
-        let id = SessionVideoObserverId(next_id()?);
-        self.video_observers.insert(id, observer);
-        Ok(id)
-    }
-    pub fn try_video_observer_event(
-        &mut self,
-        id: SessionVideoObserverId,
-    ) -> Result<Option<crate::VideoObserverEvent>, PeerError> {
-        Ok(self
-            .video_observers
-            .get(&id)
-            .ok_or_else(missing)?
-            .try_next_event())
-    }
-    pub fn take_video_observer_dropped(
-        &mut self,
-        id: SessionVideoObserverId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .video_observers
-            .get(&id)
-            .ok_or_else(missing)?
-            .take_dropped_events())
-    }
-    pub fn close_video_observer(&mut self, id: SessionVideoObserverId) -> Result<(), PeerError> {
-        self.video_observers.get(&id).ok_or_else(missing)?.close();
-        Ok(())
-    }
-    pub fn release_video_observer(&mut self, id: SessionVideoObserverId) {
-        self.video_observers.remove(&id);
-    }
-    pub fn release_video_source_view(&mut self, id: SessionVideoSourceViewId) {
-        self.video_source_views.remove(&id);
-    }
-
-    pub fn attach_video_track_sink(
-        &mut self,
-        track: SessionTrackId,
-    ) -> Result<SessionVideoSinkId, PeerError> {
-        self.attach_video_track_sink_with_wants(track, &crate::VideoSinkWants::default())
-    }
-    pub fn attach_video_track_sink_with_wants(
-        &mut self,
-        track: SessionTrackId,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<SessionVideoSinkId, PeerError> {
-        self.check_open()?;
-        let id = SessionVideoSinkId(next_id()?);
-        let sink = self
-            .video_track_handle(track)?
-            .attach_sink_with_wants(wants)?;
-        self.video_sinks.insert(id, OwnedVideoSink::Track(sink));
-        Ok(id)
-    }
-    pub fn attach_video_source_sink(
-        &mut self,
-        source: SessionVideoSourceViewId,
-    ) -> Result<SessionVideoSinkId, PeerError> {
-        self.attach_video_source_sink_with_wants(source, &crate::VideoSinkWants::default())
-    }
-    /// A direct source registration, independent of receiver receive-mode
-    /// selection. Retains the source after its outer ID is released.
-    pub fn attach_video_source_sink_with_wants(
-        &mut self,
-        source: SessionVideoSourceViewId,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<SessionVideoSinkId, PeerError> {
-        self.check_open()?;
-        let id = SessionVideoSinkId(next_id()?);
-        let sink = self
-            .video_source_views
-            .get(&source)
-            .ok_or_else(missing)?
-            .attach_sink_with_wants(wants)?;
-        self.video_sinks.insert(id, OwnedVideoSink::Source(sink));
-        Ok(id)
-    }
-    /// Another owner of the same registration, not a second SDK attachment.
-    pub fn alias_video_sink(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<SessionVideoSinkId, PeerError> {
-        self.check_open()?;
-        let value = self.video_sinks.get(&sink).ok_or_else(missing)?.clone();
-        let id = SessionVideoSinkId(next_id()?);
-        self.video_sinks.insert(id, value);
-        Ok(id)
-    }
-    pub fn video_sink_wants(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<Option<crate::VideoSinkWants>, PeerError> {
-        Ok(self.video_sinks.get(&sink).ok_or_else(missing)?.wants())
-    }
-    pub fn update_video_sink_wants(
-        &mut self,
-        sink: SessionVideoSinkId,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.video_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .update_wants(wants)
-    }
-    pub fn try_video_sink_frame(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<Option<crate::VideoFrame>, PeerError> {
-        Ok(self.video_sinks.get(&sink).ok_or_else(missing)?.frame())
-    }
-    pub fn try_video_sink_event(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<Option<crate::VideoSinkEvent>, PeerError> {
-        Ok(self.video_sinks.get(&sink).ok_or_else(missing)?.event())
-    }
-    pub fn video_sink_dropped_frames(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .video_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .dropped_frames())
-    }
-    pub fn video_sink_dropped_events(
-        &mut self,
-        sink: SessionVideoSinkId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .video_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .dropped_events())
-    }
-    pub fn close_video_sink(&mut self, sink: SessionVideoSinkId) -> Result<(), PeerError> {
-        self.video_sinks.get_mut(&sink).ok_or_else(missing)?.close()
-    }
-    pub fn release_video_sink(&mut self, sink: SessionVideoSinkId) {
-        self.video_sinks.remove(&sink);
-    }
-
-    pub fn attach_video_source_encoded_output(
-        &mut self,
-        source: SessionVideoSourceViewId,
-    ) -> Result<SessionVideoSourceEncodedSinkId, PeerError> {
-        self.check_open()?;
-        let id = SessionVideoSourceEncodedSinkId(next_id()?);
-        let sink = self
-            .video_source_views
-            .get(&source)
-            .ok_or_else(missing)?
-            .attach_encoded_output()?;
-        self.video_source_encoded_sinks.insert(id, sink);
-        Ok(id)
-    }
-    pub fn alias_video_source_encoded_sink(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<SessionVideoSourceEncodedSinkId, PeerError> {
-        self.check_open()?;
-        let value = self
-            .video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .clone();
-        let id = SessionVideoSourceEncodedSinkId(next_id()?);
-        self.video_source_encoded_sinks.insert(id, value);
-        Ok(id)
-    }
-    pub fn try_video_source_encoded_frame(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<Option<crate::RecordableVideoFrame>, PeerError> {
-        Ok(self
-            .video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .try_next_frame())
-    }
-    pub fn try_video_source_encoded_event(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<Option<crate::VideoSinkEvent>, PeerError> {
-        Ok(self
-            .video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .try_next_event())
-    }
-    pub fn video_source_encoded_dropped_frames(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .dropped_frames())
-    }
-    pub fn video_source_encoded_dropped_events(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<u64, PeerError> {
-        Ok(self
-            .video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .dropped_events())
-    }
-    pub fn close_video_source_encoded_sink(
-        &mut self,
-        sink: SessionVideoSourceEncodedSinkId,
-    ) -> Result<(), PeerError> {
-        self.video_source_encoded_sinks
-            .get(&sink)
-            .ok_or_else(missing)?
-            .close();
-        Ok(())
-    }
-    pub fn release_video_source_encoded_sink(&mut self, sink: SessionVideoSourceEncodedSinkId) {
-        self.video_source_encoded_sinks.remove(&sink);
     }
 
     /// Capture an owning interface alias without creating another producer.
@@ -2888,18 +2409,11 @@ impl<R: SessionRuntime> Session<R> {
     }
 
     pub fn attach_raw_video(&mut self, receiver: SessionReceiverId) -> Result<(), PeerError> {
-        self.attach_raw_video_with_wants(receiver, &crate::VideoSinkWants::default())
-    }
-    pub fn attach_raw_video_with_wants(
-        &mut self,
-        receiver: SessionReceiverId,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<(), PeerError> {
         let track = self
             .receiver_without_sink(receiver)?
             .track()
             .ok_or_else(missing)?;
-        let sink = track.attach_sink_with_wants(wants)?;
+        let sink = track.attach_sink()?;
         self.media_sinks.insert(receiver, MediaSink::RawVideo(sink));
         Ok(())
     }
@@ -2937,23 +2451,6 @@ impl<R: SessionRuntime> Session<R> {
         }
     }
 
-    pub fn raw_video_sink_wants(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<crate::VideoSinkWants>, PeerError> {
-        let sink = self.raw_video_sink(receiver)?;
-        Ok(sink.wants())
-    }
-    pub fn update_raw_video_sink_wants(
-        &mut self,
-        receiver: SessionReceiverId,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let sink = self.raw_video_sink(receiver)?;
-        sink.update_wants(wants)
-    }
-
     pub fn attach_encoded_audio(&mut self, receiver: SessionReceiverId) -> Result<(), PeerError> {
         let sink = self
             .receiver_without_sink(receiver)?
@@ -2985,7 +2482,7 @@ impl<R: SessionRuntime> Session<R> {
         let track = receiver_ref.track().ok_or_else(missing)?;
         // Refuse unavailable decoded output BEFORE reserving the native
         // receiver-lifetime encoded observer. Later refusal drops this raw sink.
-        let raw = track.attach_sink_with_wants(&crate::VideoSinkWants::default())?;
+        let raw = track.attach_sink()?;
         let encoded = receiver_ref.attach_ordered_encoded_sink()?;
         self.media_sinks
             .insert(receiver, MediaSink::RawAndEncodedVideo { raw, encoded });
@@ -3069,22 +2566,6 @@ impl<R: SessionRuntime> Session<R> {
         Ok(sink.try_next_frame())
     }
     /// Pop a native raw-sink control callback without pumping native work.
-    pub fn try_raw_video_sink_event(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<crate::VideoSinkEvent>, PeerError> {
-        let sink = self.raw_video_sink(receiver)?;
-        Ok(sink.try_next_event())
-    }
-
-    pub fn dropped_raw_video_sink_events(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<u64, PeerError> {
-        let sink = self.raw_video_sink(receiver)?;
-        Ok(sink.dropped_events())
-    }
-
     pub fn try_audio_frame(
         &mut self,
         receiver: SessionReceiverId,
@@ -3168,15 +2649,6 @@ impl<R: SessionRuntime> Session<R> {
         }
         for source in self.sources.values_mut() {
             source.close()?;
-        }
-        for sink in self.video_sinks.values_mut() {
-            sink.close()?;
-        }
-        for sink in self.video_source_encoded_sinks.values() {
-            sink.close();
-        }
-        for observer in self.video_observers.values() {
-            observer.close();
         }
         for observer in self.audio_observers.values() {
             observer.close();

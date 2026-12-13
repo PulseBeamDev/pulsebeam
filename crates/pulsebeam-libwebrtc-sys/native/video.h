@@ -21,49 +21,9 @@ class NativePeerConnection;
 struct FfiRtpCodecRef;
 class NativeRtcError;
 class NativeVideoFrame;
-struct FfiVideoSourceStats;
-struct FfiVideoSinkEvent;
-struct FfiVideoSinkWants;
-struct FfiRecordableVideoFrame;
 struct FfiEncodedVideoFrame;
 struct FfiRtpHeaderExtension;
 
-class NativeVideoTrack;
-class NativeVideoSourceView final {
- public:
-  struct State;
-  explicit NativeVideoSourceView(std::unique_ptr<State> state) noexcept;
-  ~NativeVideoSourceView();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-class NativeVideoSource;
-class NativeVideoSourceEncodedSink final {
- public:
-  struct State;
-  explicit NativeVideoSourceEncodedSink(std::unique_ptr<State> state) noexcept;
-  ~NativeVideoSourceEncodedSink();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeVideoSourceEncodedSink> video_source_attach_encoded_output(const NativeVideoSourceView&) noexcept;
-FfiRecordableVideoFrame video_source_encoded_take_frame(const NativeVideoSourceEncodedSink&) noexcept;
-FfiVideoSinkEvent video_source_encoded_take_event(const NativeVideoSourceEncodedSink&) noexcept;
-std::uint64_t video_source_encoded_dropped_frames(const NativeVideoSourceEncodedSink&) noexcept;
-std::uint64_t video_source_encoded_dropped_events(const NativeVideoSourceEncodedSink&) noexcept;
-void video_source_encoded_close(const NativeVideoSourceEncodedSink&) noexcept;
-
-class NativeVideoObserver final {
- public:
-  struct State;
-  explicit NativeVideoObserver(std::unique_ptr<State> state) noexcept;
-  ~NativeVideoObserver();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
 class NativeScreenCapture final {
  public:
   struct State;
@@ -229,28 +189,6 @@ std::unique_ptr<NativeVideoSource> create_video_source(
     const NativePeerConnectionFactory& factory) noexcept;
 bool close_video_source(const NativeVideoSource& source) noexcept;
 std::uint8_t video_source_state(const NativeVideoSource& source) noexcept;
-std::uint64_t video_source_rejected_sink_requests(const NativeVideoSource& source) noexcept;
-bool video_source_view_rejected_sink_requests(const NativeVideoSourceView&, std::uint64_t&) noexcept;
-std::unique_ptr<NativeVideoSourceView> video_source_as_view(const NativeVideoSource& source) noexcept;
-std::unique_ptr<NativeVideoSourceView> video_track_source(const NativeVideoTrack& track, const NativePeerConnectionFactory& factory) noexcept;
-std::unique_ptr<NativeVideoSourceView> video_track_source_from_producer(const NativeVideoTrack&, const NativePeerConnectionFactory&, const NativeVideoSource&) noexcept;
-void video_source_view_request_refresh(const NativeVideoSourceView&) noexcept;
-void video_source_view_generate_key_frame(const NativeVideoSourceView&) noexcept;
-void video_source_view_process_constraints(const NativeVideoSourceView&,
-    bool, double, bool, double) noexcept;
-void video_track_request_refresh(const NativeVideoTrack&) noexcept;
-bool video_source_views_same_interface(const NativeVideoSourceView& a, const NativeVideoSourceView& b) noexcept;
-std::uint8_t video_source_view_state(const NativeVideoSourceView& source) noexcept;
-bool video_source_view_remote(const NativeVideoSourceView& source) noexcept;
-bool video_source_view_screencast(const NativeVideoSourceView& source) noexcept;
-std::int8_t video_source_view_denoising(const NativeVideoSourceView& source) noexcept;
-bool video_source_view_encoded_output(const NativeVideoSourceView& source) noexcept;
-FfiVideoSourceStats video_source_view_stats(const NativeVideoSourceView& source) noexcept;
-std::unique_ptr<NativeVideoObserver> video_source_view_observe(const NativeVideoSourceView& source, std::size_t capacity) noexcept;
-std::unique_ptr<NativeVideoObserver> video_track_observe(const NativeVideoTrack& track, const NativePeerConnectionFactory& factory, std::size_t capacity) noexcept;
-bool video_observer_take(const NativeVideoObserver& observer) noexcept;
-std::uint64_t video_observer_take_dropped(const NativeVideoObserver& observer) noexcept;
-void video_observer_close(const NativeVideoObserver& observer) noexcept;
 bool video_source_push_encoded_trigger(
     const NativeVideoSource& source, std::uint32_t width,
     std::uint32_t height, std::int64_t timestamp_us,
@@ -265,25 +203,15 @@ bool video_track_set_enabled(const NativeVideoTrack& track,
                              bool enabled) noexcept;
 std::uint8_t video_track_state(const NativeVideoTrack& track) noexcept;
 rust::String video_track_kind(const NativeVideoTrack& track) noexcept;
-std::uint8_t video_track_content_hint(const NativeVideoTrack& track) noexcept;
-void video_track_set_content_hint(const NativeVideoTrack& track, std::uint8_t hint) noexcept;
-FfiVideoSinkWants video_sink_default_wants() noexcept;
-std::unique_ptr<NativeVideoSink> video_track_attach_sink(
-    const NativeVideoTrack&, const NativeVideoSourceView&,
-    const FfiVideoSinkWants&, std::uint8_t&) noexcept;
 struct RustDecodedVideoObserver;
+std::unique_ptr<NativeVideoSink> video_track_attach_sink(
+    const NativeVideoTrack&, const NativePeerConnectionFactory&) noexcept;
 std::unique_ptr<NativeVideoSink> video_track_attach_observed_sink(
-    const NativeVideoTrack&, const NativeVideoSourceView&,
-    const FfiVideoSinkWants&, rust::Box<RustDecodedVideoObserver>, std::uint8_t&) noexcept;
-std::unique_ptr<NativeVideoSink> video_source_attach_sink(
-    const NativeVideoSourceView&, const FfiVideoSinkWants&, std::uint8_t&) noexcept;
-std::uint8_t video_sink_update_wants(const NativeVideoSink&, const FfiVideoSinkWants&) noexcept;
-FfiVideoSinkWants video_sink_wants(const NativeVideoSink&) noexcept;
+    const NativeVideoTrack&, const NativePeerConnectionFactory&,
+    rust::Box<RustDecodedVideoObserver>) noexcept;
 std::unique_ptr<NativeVideoFrame> video_sink_take_frame(
     const NativeVideoSink& sink) noexcept;
 std::uint64_t video_sink_dropped_frames(const NativeVideoSink& sink) noexcept;
-FfiVideoSinkEvent video_sink_take_event(const NativeVideoSink& sink) noexcept;
-std::uint64_t video_sink_dropped_events(const NativeVideoSink& sink) noexcept;
 bool close_video_sink(const NativeVideoSink& sink) noexcept;
 
 std::unique_ptr<NativeTransceiverList> peer_transceivers(

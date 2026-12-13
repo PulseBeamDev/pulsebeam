@@ -70,16 +70,19 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
         .build()
         .unwrap();
     let peer = session.create_peer(Default::default()).unwrap();
-    // Populate the expanded main resource graph before the final-owner SDK
-    // callback. A handoff that moves only the older peer/channel graph would
-    // drop these affine aliases on that callback stack or retain the factory.
+    // Leave live media on the graph transferred by the SDK callback.
     let pcm = session.create_pcm_source().unwrap();
-    let raw = session.create_raw_video_source().unwrap();
-    let video_track = session.create_source_track(raw, "retiring-video").unwrap();
     let _audio_view = session.audio_source_view(pcm).unwrap();
-    let video_view = session.video_source_view(raw).unwrap();
-    let _source_sink = session.attach_video_source_sink(video_view).unwrap();
-    let _track_sink = session.attach_video_track_sink(video_track).unwrap();
+    let raw = session.create_raw_video_source().unwrap();
+    session
+        .publish_video(
+            peer,
+            raw,
+            "retiring-video",
+            RtpTransceiverDirection::SendOnly,
+            &[],
+        )
+        .unwrap();
     // Drain setup before arming the final-owner waker for the SDK stats callback.
     let warmup = session.request_stats(peer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

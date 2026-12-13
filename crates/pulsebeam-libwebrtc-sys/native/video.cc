@@ -1,11 +1,5 @@
 #include "pulsebeam-webrtc-sys/native/video.h"
 #include "pulsebeam-webrtc-sys/native/video_sink_queue.h"
-#include "pulsebeam-webrtc-sys/native/video_source_controls.h"
-#include "pulsebeam-webrtc-sys/native/raw_video_source.h"
-#include "pulsebeam-webrtc-sys/native/video_sink_wants.h"
-#include "pulsebeam-webrtc-sys/native/source_encoded_video.h"
-#include "pc/video_rtp_track_source.h"
-#include "pc/video_track_source_proxy.h"
 #include "pc/session_description.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/rtc_error.h"
@@ -27,7 +21,7 @@
 
 #include "api/frame_transformer_interface.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"
-#include "pulsebeam-webrtc-sys/native/media_values.h"
+#include "pulsebeam-webrtc-sys/native/clock.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"
@@ -66,6 +60,18 @@
 namespace pulsebeam::webrtc_sys {
 
 namespace {
+
+class PushVideoSource : public webrtc::VideoTrackSource {
+ public:
+  PushVideoSource() : VideoTrackSource(false) {}
+  void Push(const webrtc::VideoFrame& frame) { broadcaster_.OnFrame(frame); }
+
+ private:
+  webrtc::VideoSourceInterface<webrtc::VideoFrame>* source() override {
+    return &broadcaster_;
+  }
+  webrtc::VideoBroadcaster broadcaster_;
+};
 
 #if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO) && !defined(WEBRTC_ANDROID) && !defined(WEBRTC_IOS)
 class ScreenFrameSink final : public webrtc::DesktopCapturer::Callback {
@@ -600,238 +606,12 @@ struct NativeCamera::State {
 struct NativeVideoSource::State {
   webrtc::scoped_refptr<PushVideoSource> source;
   webrtc::Thread* signaling_thread = nullptr;
-  webrtc::Thread* worker_thread = nullptr;
   std::atomic<bool> closed{false};
 };
 
 struct NativeVideoTrack::State {
   webrtc::scoped_refptr<webrtc::VideoTrackInterface> track;
 };
-
-struct NativeVideoSourceView::State {
-  webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source;
-  webrtc::scoped_refptr<PushVideoSource> producer;
-  webrtc::VideoBroadcaster* remote_broadcaster = nullptr;
-  webrtc::Thread* signaling = nullptr;
-  webrtc::Thread* worker = nullptr;
-};
-struct NativeVideoObserver::State final : webrtc::ObserverInterface {
-  webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source;
-  webrtc::scoped_refptr<webrtc::VideoTrackInterface> track;
-  webrtc::Thread* signaling = nullptr;
-  bool registered = false;  // signaling only
-  std::mutex mutex;
-  std::size_t capacity = 0;
-  std::size_t pending = 0;
-  std::uint64_t dropped = 0;
-  webrtc::NotifierInterface* notifier() const {
-    return source ? static_cast<webrtc::NotifierInterface*>(source.get())
-                  : static_cast<webrtc::NotifierInterface*>(track.get());
-  }
-  void OnChanged() override {
-    std::lock_guard lock(mutex);
-    if (pending < capacity) ++pending;
-    else if (dropped != std::numeric_limits<std::uint64_t>::max()) ++dropped;
-  }
-};
-NativeVideoSourceView::NativeVideoSourceView(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeVideoSourceView::~NativeVideoSourceView() {
-  state_->signaling->BlockingCall([&] {
-    state_->producer = nullptr;
-    state_->source = nullptr;
-  });
-}
-const std::unique_ptr<NativeVideoSourceView::State>& NativeVideoSourceView::state() const noexcept { return state_; }
-std::uint64_t video_source_rejected_sink_requests(const NativeVideoSource& source) noexcept {
-  return source.state()->source->broadcaster().RejectedRequests();
-}
-std::unique_ptr<NativeVideoSourceView> video_source_as_view(const NativeVideoSource& source) noexcept {
-  auto state = std::make_unique<NativeVideoSourceView::State>();
-  state->signaling = source.state()->signaling_thread;
-  state->worker = source.state()->worker_thread;
-  state->signaling->BlockingCall([&] {
-    state->source = source.state()->source;
-    state->producer = source.state()->source;
-  });
-  return std::make_unique<NativeVideoSourceView>(std::move(state));
-}
-std::unique_ptr<NativeVideoSourceView> video_track_source(const NativeVideoTrack& track, const NativePeerConnectionFactory& factory) noexcept {
-  auto state = std::make_unique<NativeVideoSourceView::State>();
-  state->signaling = factory.signaling_thread();
-  state->worker = factory.worker_thread();
-  state->signaling->BlockingCall([&] {
-    state->source = track.state()->track->GetSource();
-    if (!state->source) return;
-    // Closed safe-Rust construction: all tracks are SDK VideoTrack objects,
-    // whose GetSource returns this exact proxy specialization. Its immutable
-    // internal source is either our Push source or SDK VideoRtpTrackSource.
-    // No user SourceInterface/TrackInterface injection exists in this graph.
-    auto* internal = static_cast<webrtc::VideoTrackSourceProxyWithInternal<
-        webrtc::VideoTrackSourceInterface>*>(state->source.get())->internal();
-    if (internal->remote()) {
-      state->remote_broadcaster = static_cast<webrtc::VideoBroadcaster*>(
-          static_cast<webrtc::VideoRtpTrackSource*>(internal)->source());
-    } else {
-      state->producer = static_cast<PushVideoSource*>(internal);
-    }
-  });
-  if (!state->source) return nullptr;
-  return std::make_unique<NativeVideoSourceView>(std::move(state));
-}
-std::unique_ptr<NativeVideoSourceView> video_track_source_from_producer(
-    const NativeVideoTrack& track, const NativePeerConnectionFactory& factory,
-    const NativeVideoSource& source) noexcept {
-  auto view = video_track_source(track, factory);
-  if (view && view->state()->producer.get() != source.state()->source.get()) return nullptr;
-  return view;
-}
-bool video_source_view_rejected_sink_requests(
-    const NativeVideoSourceView& source, std::uint64_t& count) noexcept {
-  if (!source.state()->producer) return false;
-  count = source.state()->producer->broadcaster().RejectedRequests();
-  return true;
-}
-struct NativeVideoSourceEncodedSink::State {
-  webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source;
-  webrtc::Thread* worker = nullptr;
-  SourceEncodedFrameSink sink;
-  bool closed = false;
-};
-NativeVideoSourceEncodedSink::NativeVideoSourceEncodedSink(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeVideoSourceEncodedSink::~NativeVideoSourceEncodedSink() { video_source_encoded_close(*this); }
-const std::unique_ptr<NativeVideoSourceEncodedSink::State>&
-NativeVideoSourceEncodedSink::state() const noexcept { return state_; }
-std::unique_ptr<NativeVideoSourceEncodedSink> video_source_attach_encoded_output(
-    const NativeVideoSourceView& source) noexcept {
-  if (!source.state()->signaling->BlockingCall([&] {
-        return source.state()->source->SupportsEncodedOutput();
-      })) return nullptr;
-  auto state = std::make_unique<NativeVideoSourceEncodedSink::State>();
-  state->source = source.state()->source;
-  state->worker = source.state()->worker;
-  state->worker->BlockingCall([&] { state->source->AddEncodedSink(&state->sink); });
-  return std::make_unique<NativeVideoSourceEncodedSink>(std::move(state));
-}
-FfiRecordableVideoFrame video_source_encoded_take_frame(const NativeVideoSourceEncodedSink& sink) noexcept {
-  return sink.state()->sink.Take();
-}
-FfiVideoSinkEvent video_source_encoded_take_event(const NativeVideoSourceEncodedSink& sink) noexcept {
-  return sink.state()->sink.TakeEvent();
-}
-std::uint64_t video_source_encoded_dropped_frames(const NativeVideoSourceEncodedSink& sink) noexcept {
-  return sink.state()->sink.DroppedFrames();
-}
-std::uint64_t video_source_encoded_dropped_events(const NativeVideoSourceEncodedSink& sink) noexcept {
-  return sink.state()->sink.DroppedEvents();
-}
-void video_source_encoded_close(const NativeVideoSourceEncodedSink& sink) noexcept {
-  auto& state = *sink.state();
-  if (state.closed) return;
-  state.closed = true;
-  state.sink.Deactivate();
-  state.worker->BlockingCall([&] { state.source->RemoveEncodedSink(&state.sink); });
-}
-
-void video_source_view_request_refresh(const NativeVideoSourceView& view) noexcept {
-  RequestVideoSourceRefresh(*view.state()->source, *view.state()->worker);
-}
-void video_source_view_generate_key_frame(const NativeVideoSourceView& view) noexcept {
-  GenerateVideoSourceKeyFrame(*view.state()->source, *view.state()->worker);
-}
-void video_source_view_process_constraints(const NativeVideoSourceView& view,
-    bool has_min, double min, bool has_max, double max) noexcept {
-  webrtc::VideoTrackSourceConstraints constraints;
-  if (has_min) constraints.min_fps = min;
-  if (has_max) constraints.max_fps = max;
-  ProcessVideoSourceConstraints(*view.state()->source, *view.state()->worker, constraints);
-}
-void video_track_request_refresh(const NativeVideoTrack& track) noexcept {
-  track.state()->track->RequestRefreshFrame();
-}
-bool video_source_views_same_interface(const NativeVideoSourceView& a, const NativeVideoSourceView& b) noexcept {
-  return a.state()->source.get() == b.state()->source.get();
-}
-std::uint8_t video_source_view_state(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&] { return static_cast<std::uint8_t>(source.state()->source->state()); });
-}
-bool video_source_view_remote(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&] { return source.state()->source->remote(); });
-}
-bool video_source_view_screencast(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&] { return source.state()->source->is_screencast(); });
-}
-std::int8_t video_source_view_denoising(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&]() -> std::int8_t {
-    const auto value = source.state()->source->needs_denoising();
-    return value ? static_cast<std::int8_t>(*value) : -1;
-  });
-}
-bool video_source_view_encoded_output(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&] { return source.state()->source->SupportsEncodedOutput(); });
-}
-FfiVideoSourceStats video_source_view_stats(const NativeVideoSourceView& source) noexcept {
-  return source.state()->signaling->BlockingCall([&] {
-    FfiVideoSourceStats out;
-    webrtc::VideoTrackSourceInterface::Stats stats{};
-    if (source.state()->source->GetStats(&stats)) {
-      out.available = true;
-      out.input_width = stats.input_width;
-      out.input_height = stats.input_height;
-    }
-    return out;
-  });
-}
-NativeVideoObserver::NativeVideoObserver(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeVideoObserver::~NativeVideoObserver() {
-  video_observer_close(*this);
-  state_->signaling->BlockingCall([&] { state_->source = nullptr; state_->track = nullptr; });
-}
-const std::unique_ptr<NativeVideoObserver::State>& NativeVideoObserver::state() const noexcept { return state_; }
-std::unique_ptr<NativeVideoObserver> video_source_view_observe(const NativeVideoSourceView& source, std::size_t capacity) noexcept {
-  if (!capacity) return nullptr;
-  auto state = std::make_unique<NativeVideoObserver::State>();
-  state->signaling = source.state()->signaling;
-  state->capacity = capacity;
-  state->signaling->BlockingCall([&] {
-    state->source = source.state()->source;
-    state->notifier()->RegisterObserver(state.get());
-    state->registered = true;
-  });
-  return std::make_unique<NativeVideoObserver>(std::move(state));
-}
-std::unique_ptr<NativeVideoObserver> video_track_observe(const NativeVideoTrack& track, const NativePeerConnectionFactory& factory, std::size_t capacity) noexcept {
-  if (!capacity) return nullptr;
-  auto state = std::make_unique<NativeVideoObserver::State>();
-  state->signaling = factory.signaling_thread();
-  state->capacity = capacity;
-  state->signaling->BlockingCall([&] {
-    state->track = track.state()->track;
-    state->notifier()->RegisterObserver(state.get());
-    state->registered = true;
-  });
-  return std::make_unique<NativeVideoObserver>(std::move(state));
-}
-bool video_observer_take(const NativeVideoObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  if (!state.pending) return false;
-  --state.pending;
-  return true;
-}
-std::uint64_t video_observer_take_dropped(const NativeVideoObserver& observer) noexcept {
-  auto& state = *observer.state();
-  std::lock_guard lock(state.mutex);
-  return std::exchange(state.dropped, 0);
-}
-void video_observer_close(const NativeVideoObserver& observer) noexcept {
-  auto& state = *observer.state();
-  state.signaling->BlockingCall([&] {
-    if (!state.registered) return;
-    state.notifier()->UnregisterObserver(&state);
-    state.registered = false;
-  });
-}
 
 struct NativeEncodedVideoSink::State {
   webrtc::scoped_refptr<EncodedFrameCollector> collector;
@@ -840,9 +620,6 @@ struct NativeEncodedVideoSink::State {
 };
 
 struct NativeVideoSink::State {
-  webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source;
-  webrtc::scoped_refptr<PushVideoSource> producer;
-  webrtc::VideoBroadcaster* remote_broadcaster = nullptr;
   webrtc::Thread* worker = nullptr;
   webrtc::scoped_refptr<webrtc::VideoTrackInterface> track;
   std::unique_ptr<FrameSink> sink;
@@ -1279,7 +1056,6 @@ std::unique_ptr<NativeVideoSource> create_video_source(
     const NativePeerConnectionFactory& factory) noexcept {
   auto state = std::make_unique<NativeVideoSource::State>();
   state->signaling_thread = factory.signaling_thread();
-  state->worker_thread = factory.worker_thread();
   if (!state->signaling_thread) {
     return nullptr;
   }
@@ -1382,92 +1158,31 @@ std::uint8_t video_track_state(const NativeVideoTrack& track) noexcept {
 rust::String video_track_kind(const NativeVideoTrack& track) noexcept {
   return track.state()->track->kind();
 }
-std::uint8_t video_track_content_hint(const NativeVideoTrack& track) noexcept {
-  return static_cast<std::uint8_t>(track.state()->track->content_hint());
-}
-void video_track_set_content_hint(const NativeVideoTrack& track, std::uint8_t hint) noexcept {
-  // Closed SDK enum; only the four typed Rust variants cross this bridge.
-  track.state()->track->set_content_hint(static_cast<webrtc::VideoTrackInterface::ContentHint>(hint));
-}
 
 namespace {
-// Binding outcomes, not invented SDK errors: 0 invoked, 1 closed, 2 unsafe
-// alignment, 3 invalid target. The complete scope runs on the existing worker.
-std::uint8_t ApplySinkWants(NativeVideoSink::State& state,
-                            const webrtc::VideoSinkWants& wants) {
-  if (state.closed.load()) return 1;
-  auto apply = [&] {
-    if (state.track) state.track->AddOrUpdateSink(state.sink.get(), wants);
-    else state.source->AddOrUpdateSink(state.sink.get(), wants);
-  };
-  if (state.producer) {
-    return state.producer->broadcaster().AdmitAndApply(state.sink.get(), wants, apply) ? 0 : 2;
-  }
-  // Closed remote construction has only app raw sinks; both this preflight and
-  // application run on the same worker as every other raw mutation/replay.
-  if (!state.remote_broadcaster) return 3;
-  if (!RemoteBroadcasterObservation::Admits(*state.remote_broadcaster, state.sink.get(), wants)) return 2;
-  apply();
-  return 0;
-}
 std::unique_ptr<NativeVideoSink> AttachVideoSink(
-    const NativeVideoSourceView& view,
-    webrtc::scoped_refptr<webrtc::VideoTrackInterface> track,
-    const FfiVideoSinkWants& input, std::uint8_t& status,
+    const NativeVideoTrack& track, const NativePeerConnectionFactory& factory,
     std::optional<rust::Box<RustDecodedVideoObserver>> observer = std::nullopt) {
   auto state = std::make_unique<NativeVideoSink::State>();
-  state->source = view.state()->source;
-  state->producer = view.state()->producer;
-  state->remote_broadcaster = view.state()->remote_broadcaster;
-  state->worker = view.state()->worker;
-  state->track = std::move(track);
-  if (state->track && state->track->GetSource() != state->source.get()) {
-    status = 3;
-    return nullptr;
-  }
+  state->worker = factory.worker_thread();
+  state->track = track.state()->track;
   state->sink = std::make_unique<FrameSink>(std::move(observer));
-  const auto wants = ToVideoSinkWants(input);
-  status = state->worker->BlockingCall([&] { return ApplySinkWants(*state, wants); });
-  if (status != 0) return nullptr;
+  state->worker->BlockingCall([&] {
+    state->track->AddOrUpdateSink(state->sink.get(), webrtc::VideoSinkWants{});
+  });
   return std::make_unique<NativeVideoSink>(std::move(state));
 }
 }  // namespace
-FfiVideoSinkWants video_sink_default_wants() noexcept {
-  return FromVideoSinkWants(webrtc::VideoSinkWants{});
-}
+
 std::unique_ptr<NativeVideoSink> video_track_attach_sink(
-    const NativeVideoTrack& track, const NativeVideoSourceView& source,
-    const FfiVideoSinkWants& wants, std::uint8_t& status) noexcept {
-  return AttachVideoSink(source, track.state()->track, wants, status);
+    const NativeVideoTrack& track, const NativePeerConnectionFactory& factory) noexcept {
+  return AttachVideoSink(track, factory);
 }
 std::unique_ptr<NativeVideoSink> video_track_attach_observed_sink(
-    const NativeVideoTrack& track, const NativeVideoSourceView& source,
-    const FfiVideoSinkWants& wants, rust::Box<RustDecodedVideoObserver> observer,
-    std::uint8_t& status) noexcept {
-  return AttachVideoSink(source, track.state()->track, wants, status,
-                         std::make_optional(std::move(observer)));
+    const NativeVideoTrack& track, const NativePeerConnectionFactory& factory,
+    rust::Box<RustDecodedVideoObserver> observer) noexcept {
+  return AttachVideoSink(track, factory, std::move(observer));
 }
-std::unique_ptr<NativeVideoSink> video_source_attach_sink(
-    const NativeVideoSourceView& source, const FfiVideoSinkWants& wants,
-    std::uint8_t& status) noexcept {
-  return AttachVideoSink(source, nullptr, wants, status);
-}
-std::uint8_t video_sink_update_wants(const NativeVideoSink& sink,
-                                     const FfiVideoSinkWants& input) noexcept {
-  const auto wants = ToVideoSinkWants(input);
-  return sink.state()->worker->BlockingCall([&] { return ApplySinkWants(*sink.state(), wants); });
-}
-FfiVideoSinkWants video_sink_wants(const NativeVideoSink& sink) noexcept {
-  auto& state = *sink.state();
-  return state.worker->BlockingCall([&]() -> FfiVideoSinkWants {
-    if (state.closed.load()) return {};
-    auto wants = state.producer
-        ? state.producer->broadcaster().WantsForSink(state.sink.get())
-        : RemoteBroadcasterObservation::WantsForSink(*state.remote_broadcaster, state.sink.get());
-    return wants ? FromVideoSinkWants(*wants) : FfiVideoSinkWants{};
-  });
-}
-
 std::unique_ptr<NativeVideoFrame> video_sink_take_frame(
     const NativeVideoSink& sink) noexcept {
   return sink.state()->sink ? sink.state()->sink->Take() : nullptr;
@@ -1477,25 +1192,13 @@ std::uint64_t video_sink_dropped_frames(const NativeVideoSink& sink) noexcept {
   return sink.state()->sink ? sink.state()->sink->DroppedFrames() : 0;
 }
 
-FfiVideoSinkEvent video_sink_take_event(const NativeVideoSink& sink) noexcept {
-  return sink.state()->sink ? sink.state()->sink->TakeEvent() : FfiVideoSinkEvent{};
-}
-
-std::uint64_t video_sink_dropped_events(const NativeVideoSink& sink) noexcept {
-  return sink.state()->sink ? sink.state()->sink->DroppedEvents() : 0;
-}
-
 bool close_video_sink(const NativeVideoSink& sink) noexcept {
   auto& state = *sink.state();
   if (state.closed.exchange(true)) {
     return true;
   }
-  if (!state.source || !state.sink) return false;
   state.sink->Deactivate();
-  state.worker->BlockingCall([&] {
-    if (state.track) state.track->RemoveSink(state.sink.get());
-    else state.source->RemoveSink(state.sink.get());
-  });
+  state.worker->BlockingCall([&] { state.track->RemoveSink(state.sink.get()); });
   state.sink->RetireObserver();
   return true;
 }

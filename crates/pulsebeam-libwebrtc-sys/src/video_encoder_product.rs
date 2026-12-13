@@ -53,7 +53,7 @@ impl OwnedVideoEncoder {
         frame: &crate::VideoFrame,
         keyframe: bool,
     ) -> Result<i32, crate::CodecError> {
-        let frame = frame.to_native()?;
+        let frame = frame.to_native();
         Ok(ffi::video_encoder_product_encode(
             self.native.pin_mut(),
             frame.as_ref().ok_or(crate::CodecError::InvalidFrame)?,

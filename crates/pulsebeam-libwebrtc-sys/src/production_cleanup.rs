@@ -27,15 +27,10 @@ impl<R: SessionRuntime> Session<R> {
         // Move every Rc-containing field, not clones. Construction requires all
         // fields, so future resources cannot silently be omitted from handoff.
         Self {
-            video_source_encoded_sinks: std::mem::take(&mut self.video_source_encoded_sinks),
-            video_observers: std::mem::take(&mut self.video_observers),
-            video_source_views: std::mem::take(&mut self.video_source_views),
-            video_tracks: std::mem::take(&mut self.video_tracks),
             audio_observers: std::mem::take(&mut self.audio_observers),
             audio_source_views: std::mem::take(&mut self.audio_source_views),
             media_sinks: std::mem::take(&mut self.media_sinks),
             channels: std::mem::take(&mut self.channels),
-            video_sinks: std::mem::take(&mut self.video_sinks),
             transceivers: std::mem::take(&mut self.transceivers),
             senders: std::mem::take(&mut self.senders),
             receivers: std::mem::take(&mut self.receivers),

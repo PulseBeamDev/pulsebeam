@@ -777,7 +777,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
             .is_err()
     );
 
-    let (session, mut call, retained_video) = thread::spawn(move || {
+    let (session, mut call) = thread::spawn(move || {
         let mut session = session;
         let mut call = Call::default();
         call.negotiate(&mut session, peers);
@@ -785,130 +785,7 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         session.attach_raw_video(call.video.unwrap()).unwrap();
         assert!(session.attach_encoded_audio(call.audio.unwrap()).is_err());
         assert!(session.attach_encoded_video(call.video.unwrap()).is_err());
-        let local = session.video_source_view(raw).unwrap();
-        let local_track = session.sender_track(sender).unwrap().unwrap();
-        let installed = session
-            .video_track_source_view(local_track)
-            .unwrap()
-            .unwrap();
-        let installed_alias = session
-            .video_track_source_view(local_track)
-            .unwrap()
-            .unwrap();
-        assert!(
-            session
-                .video_source_views_same_interface(installed, installed_alias)
-                .unwrap()
-        );
-        session.release_video_source_view(installed_alias);
-        let remote_track = session
-            .receiver_track(call.video.unwrap())
-            .unwrap()
-            .unwrap();
-        let remote = session
-            .video_track_source_view(remote_track)
-            .unwrap()
-            .unwrap();
-        let defaults = pulsebeam_webrtc_sys::VideoSinkWants::default();
-        let mut receiver_wants = defaults.clone();
-        receiver_wants.resolution_alignment = 6;
-        receiver_wants.black_frames = true;
-        session
-            .update_raw_video_sink_wants(call.video.unwrap(), &receiver_wants)
-            .unwrap();
-        receiver_wants.black_frames = false; // SDK track override.
-        assert_eq!(
-            session.raw_video_sink_wants(call.video.unwrap()).unwrap(),
-            Some(receiver_wants)
-        );
-        let direct_wants = pulsebeam_webrtc_sys::VideoSinkWants {
-            resolution_alignment: 10,
-            target_pixel_count: Some(0),
-            ..defaults.clone()
-        };
-        let remote_sink = session
-            .attach_video_source_sink_with_wants(remote, &direct_wants)
-            .unwrap();
-        let remote_sink_alias = session.alias_video_sink(remote_sink).unwrap();
-        session.release_video_sink(remote_sink);
-        assert_eq!(
-            session.video_sink_wants(remote_sink_alias).unwrap(),
-            Some(direct_wants.clone())
-        );
-        let bad = pulsebeam_webrtc_sys::VideoSinkWants {
-            resolution_alignment: i32::MAX,
-            ..defaults.clone()
-        };
-        assert_eq!(
-            session
-                .update_video_sink_wants(remote_sink_alias, &bad)
-                .unwrap_err()
-                .kind,
-            PeerErrorKind::InvalidParameter
-        );
-        assert_eq!(
-            session.video_sink_wants(remote_sink_alias).unwrap(),
-            Some(direct_wants.clone())
-        );
-        let local_sink = session
-            .attach_video_source_sink_with_wants(local, &direct_wants)
-            .unwrap();
-        let track_sink = session.attach_video_track_sink(local_track).unwrap();
-        let local_status = session.video_source_status(local).unwrap();
-        let remote_status = session.video_source_status(remote).unwrap();
-        assert!(!local_status.remote && !local_status.supports_encoded_output);
-        assert!(remote_status.remote && remote_status.supports_encoded_output);
-        assert_eq!(
-            session.video_source_rejected_sink_requests(local).unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            session.video_source_rejected_sink_requests(remote).unwrap(),
-            None
-        );
-        for status in [local_status, remote_status] {
-            assert!(!status.is_screencast);
-            assert_eq!(status.needs_denoising, None);
-            assert_eq!(status.stats, None);
-        }
-        let cap = std::num::NonZeroUsize::new(2).unwrap();
-        let source_events = session
-            .observe_video_source_changes(installed, cap)
-            .unwrap();
-        let track_events = session
-            .observe_video_track_changes(local_track, cap)
-            .unwrap();
-        let remote_events = session.observe_video_source_changes(remote, cap).unwrap();
-        let receive_events = session
-            .observe_video_track_changes(remote_track, cap)
-            .unwrap();
-        session
-            .set_video_track_content_hint(local_track, VideoContentHint::Fluid)
-            .unwrap();
-        session
-            .set_video_track_content_hint(local_track, VideoContentHint::Detailed)
-            .unwrap();
-        let status = session.video_track_status(local_track).unwrap();
-        assert_eq!(status.kind, "video");
-        assert!(status.enabled);
-        assert_eq!(status.content_hint, VideoContentHint::Detailed);
-        // Keep the remote-track observer active after its track ID retires.
-        session.release_video_track(local_track);
-        session.release_video_track(remote_track);
-        (
-            session,
-            call,
-            (
-                local,
-                installed,
-                remote,
-                source_events,
-                track_events,
-                remote_events,
-                receive_events,
-                (local_sink, remote_sink_alias, track_sink),
-            ),
-        )
+        (session, call)
     })
     .join()
     .unwrap();
@@ -959,64 +836,6 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         assert_eq!((audio.sample_rate_hz, audio.channels), (48000, 1));
         assert_eq!(audio.samples.len(), audio.samples_per_channel as usize);
         let image = image.unwrap();
-        // Stock sources have not issued either control callback on this call.
-        // Frame receipt must not synthesize discarded/constraint notifications.
-        assert_eq!(
-            session
-                .try_raw_video_sink_event(call.video.unwrap())
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            session
-                .dropped_raw_video_sink_events(call.video.unwrap())
-                .unwrap(),
-            0
-        );
-        let (
-            local,
-            installed_view,
-            remote,
-            source_events,
-            track_events,
-            _,
-            _,
-            (local_sink, remote_sink, track_sink),
-        ) = retained_video;
-        for sink in [local_sink, track_sink] {
-            let frame = session
-                .try_video_sink_frame(sink)
-                .unwrap()
-                .expect("retained native local frame");
-            assert_eq!((frame.width, frame.height), (64, 48));
-            assert_eq!(frame.buffer.as_bytes()[0], 40);
-            assert_eq!(session.try_video_sink_event(sink).unwrap(), None);
-            assert_eq!(session.video_sink_dropped_events(sink).unwrap(), 0);
-        }
-        let direct_remote = session
-            .try_video_sink_frame(remote_sink)
-            .unwrap()
-            .expect("native decoded source frame");
-        assert_eq!((direct_remote.width, direct_remote.height), (64, 48));
-        assert!((35..=45).contains(&direct_remote.buffer.as_bytes()[0]));
-        for view in [local, installed_view, remote] {
-            // Exercise actual local/no-op and remote worker-proxied requests
-            // during the same live call, without claiming dispatch is delivery.
-            session.request_video_source_refresh(view).unwrap();
-            session.generate_video_source_key_frame(view).unwrap();
-            session
-                .process_video_source_constraints(
-                    view,
-                    VideoSourceConstraints {
-                        min_fps: Some(0.0),
-                        max_fps: None,
-                    },
-                )
-                .unwrap();
-            let status = session.video_source_status(view).unwrap();
-            assert_eq!(status.state, VideoSourceState::Live);
-            assert_eq!(status.stats, None); // Actual frames do not invent GetStats.
-        }
         assert_eq!((image.width, image.height), (64, 48));
         let average = image.buffer.as_bytes()[..64 * 48]
             .iter()
@@ -1060,22 +879,6 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         session.close_source(pcm).unwrap();
         assert!(session.push_pcm(pcm, &pcm_frame).is_err());
         session.close_source(raw).unwrap();
-        assert_eq!(
-            session.video_source_status(installed_view).unwrap().state,
-            VideoSourceState::Ended
-        );
-        assert_eq!(
-            session.video_source_status(local).unwrap().state,
-            VideoSourceState::Ended
-        );
-        assert_eq!(
-            session.take_video_observer_dropped(track_events).unwrap(),
-            1
-        );
-        session.close_video_observer(source_events).unwrap();
-        session.close_video_observer(track_events).unwrap();
-        session.release_video_source_view(local);
-        session.release_video_source_view(installed_view);
         assert!(session.push_raw_video(raw, &video(40, 0)).is_err());
         // Closing and replacing sinks must release their native reservation.
         session.close_media_sink(call.video.unwrap()).unwrap();
@@ -1151,59 +954,8 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
     .unwrap();
     thread::spawn(move || {
         let mut session = session;
-        let (
-            _,
-            _,
-            remote,
-            source_events,
-            track_events,
-            remote_events,
-            receive_events,
-            (local_sink, remote_sink, track_sink),
-        ) = retained_video;
-        for sink in [local_sink, remote_sink, track_sink] {
-            assert!(session.video_sink_wants(sink).unwrap().is_some());
-            session.close_video_sink(sink).unwrap();
-            assert_eq!(session.video_sink_wants(sink).unwrap(), None);
-            session.release_video_sink(sink);
-        }
         session.close_peer(peers[0]).unwrap();
         session.close_peer(peers[1]).unwrap();
-        assert_eq!(
-            session.video_source_status(remote).unwrap().state,
-            VideoSourceState::Ended
-        );
-        session.close_video_observer(remote_events).unwrap();
-        session.close_video_observer(receive_events).unwrap();
-        session.release_video_source_view(remote);
-        for observer in [source_events, remote_events] {
-            assert_eq!(
-                session.try_video_observer_event(observer).unwrap(),
-                Some(VideoObserverEvent::Changed)
-            );
-            assert_eq!(session.try_video_observer_event(observer).unwrap(), None);
-            session.release_video_observer(observer);
-        }
-        for _ in 0..2 {
-            assert_eq!(
-                session.try_video_observer_event(track_events).unwrap(),
-                Some(VideoObserverEvent::Changed)
-            );
-        }
-        assert_eq!(
-            session.try_video_observer_event(track_events).unwrap(),
-            None
-        );
-        session.release_video_observer(track_events);
-        assert_eq!(
-            session.try_video_observer_event(receive_events).unwrap(),
-            Some(VideoObserverEvent::Changed)
-        );
-        assert_eq!(
-            session.try_video_observer_event(receive_events).unwrap(),
-            None
-        );
-        session.release_video_observer(receive_events);
         session.shutdown().unwrap();
         session.shutdown().unwrap();
         drop(session);

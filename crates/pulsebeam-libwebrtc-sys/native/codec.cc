@@ -37,7 +37,6 @@
 #include "rtc_base/string_encode.h"
 #include "api/environment/environment_factory.h"
 #include "api/rtp_headers.h"
-#include "pulsebeam-webrtc-sys/native/media_values.h"
 #include "api/make_ref_counted.h"
 #include "api/frame_transformer_interface.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"

@@ -24,9 +24,6 @@ pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec
     let budgets = ffi::replay_bwe(environment.native(), clock.native(), steps);
     (budgets.len() == steps.len()).then_some(budgets)
 }
-pub use source_encoded_video::VideoCodecType;
-mod rtp_header_values;
-pub use rtp_header_values::{ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata};
 mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
 mod audio_encoder_values;
@@ -105,14 +102,10 @@ pub(crate) use clock::{
 mod peer;
 mod peer_dependencies;
 pub use peer_dependencies::PeerConnectionDependencies;
+mod decoded_video_observer;
 mod production;
 mod readiness;
-mod source_encoded_video;
 mod video;
-mod video_sink_wants;
-pub use source_encoded_video::{RecordableVideoFrame, VideoSourceEncodedSink};
-pub use video_sink_wants::{VideoSinkAggregates, VideoSinkFrameSize, VideoSinkWants};
-mod decoded_video_observer;
 pub use decoded_video_observer::{DecodedVideoFrameObservation, DecodedVideoFrameObserver};
 use decoded_video_observer::{RustDecodedVideoObserver, decoded_video_frame_observed};
 mod encoded_video_observer;
@@ -195,8 +188,7 @@ pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
     SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig, SessionEvent,
     SessionPeerId, SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId,
-    SessionSourceId, SessionTrackId, SessionTransceiverId, SessionVideoObserverId,
-    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, ThreadedRuntime,
+    SessionSourceId, SessionTransceiverId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{
@@ -207,10 +199,7 @@ pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, EncodedVideoSink, MediaType,
     ReceivedVideoFrame, RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpReceiver,
     RtpReceiverOperationError, RtpSender, RtpSenderOperationError, RtpTransceiver,
-    RtpTransceiverDirection, VideoContentHint, VideoObserver, VideoObserverEvent, VideoSink,
-    VideoSinkEvent, VideoSource, VideoSourceConstraints, VideoSourceSink, VideoSourceState,
-    VideoSourceStats, VideoSourceStatus, VideoSourceView, VideoTrack, VideoTrackState,
-    VideoTrackStatus,
+    RtpTransceiverDirection, VideoSink, VideoSource, VideoSourceState, VideoTrack, VideoTrackState,
 };
 
 mod bridge;

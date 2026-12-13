@@ -144,7 +144,7 @@ impl VideoFrame {
         })
     }
 
-    pub(crate) fn to_native(&self) -> Result<cxx::UniquePtr<ffi::NativeVideoFrame>, CodecError> {
+    pub(crate) fn to_native(&self) -> cxx::UniquePtr<ffi::NativeVideoFrame> {
         let info = ffi::FfiVideoFrameInfo {
             width: self.width,
             height: self.height,
@@ -152,12 +152,7 @@ impl VideoFrame {
             rtp_timestamp: self.rtp_timestamp,
             rotation: self.rotation as u16,
         };
-        let frame = ffi::video_frame_from_i420(info, self.buffer.as_bytes());
-        if frame.is_null() {
-            Err(CodecError::InvalidFrame)
-        } else {
-            Ok(frame)
-        }
+        ffi::video_frame_from_i420(info, self.buffer.as_bytes())
     }
 
     pub(crate) fn from_native(frame: &ffi::NativeVideoFrame) -> Result<Self, CodecError> {
@@ -958,7 +953,7 @@ mod tests {
         let original = VideoFrame::i420(19, 11, data, 12_345, 0xFEDC_BA98)
             .unwrap()
             .with_rotation(VideoRotation::Clockwise90);
-        let native = original.to_native().unwrap();
+        let native = original.to_native();
         let copied = VideoFrame::from_native(native.as_ref().unwrap()).unwrap();
         drop(native);
         assert_eq!(copied, original);

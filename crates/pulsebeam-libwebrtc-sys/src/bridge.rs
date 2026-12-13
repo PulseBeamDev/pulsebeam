@@ -135,31 +135,6 @@ pub(super) mod ffi {
         template_id: i32,
     }
 
-    struct FfiMediaHdrMetadata {
-        primary_r_x: f32,
-        primary_r_y: f32,
-        primary_g_x: f32,
-        primary_g_y: f32,
-        primary_b_x: f32,
-        primary_b_y: f32,
-        white_point_x: f32,
-        white_point_y: f32,
-        luminance_max: f32,
-        luminance_min: f32,
-        max_content_light_level: i32,
-        max_frame_average_light_level: i32,
-    }
-    struct FfiMediaColorSpace {
-        primaries: u8,
-        transfer: u8,
-        matrix: u8,
-        range: i32,
-        chroma_siting_horizontal: i32,
-        chroma_siting_vertical: i32,
-        has_hdr_metadata: bool,
-        hdr_metadata: FfiMediaHdrMetadata,
-    }
-
     struct FfiAudioCodecParameter {
         key: Vec<u8>,
         value: Vec<u8>,
@@ -712,57 +687,6 @@ pub(super) mod ffi {
         rotation: u16,
     }
 
-    struct FfiRecordableVideoFrame {
-        valid: bool,
-        has_buffer: bool,
-        data: Vec<u8>,
-        codec: i32,
-        key_frame: bool,
-        width: u32,
-        height: u32,
-        has_rotation: bool,
-        rotation: u16,
-        has_color_space: bool,
-        color_space: FfiMediaColorSpace,
-        render_time_us: i64,
-    }
-    struct FfiVideoSinkFrameSize {
-        width: i32,
-        height: i32,
-    }
-    struct FfiVideoSinkWants {
-        valid: bool,
-        rotation_applied: bool,
-        black_frames: bool,
-        max_pixel_count: i32,
-        has_target_pixel_count: bool,
-        target_pixel_count: i32,
-        max_framerate_fps: i32,
-        resolution_alignment: i32,
-        resolutions: Vec<FfiVideoSinkFrameSize>,
-        has_requested_resolution: bool,
-        requested_width: i32,
-        requested_height: i32,
-        is_active: bool,
-        has_aggregates: bool,
-        any_active_without_requested_resolution: bool,
-    }
-
-    struct FfiVideoSinkEvent {
-        valid: bool,
-        kind: u8,
-        has_min_fps: bool,
-        min_fps: f64,
-        has_max_fps: bool,
-        max_fps: f64,
-    }
-
-    struct FfiVideoSourceStats {
-        available: bool,
-        input_width: i32,
-        input_height: i32,
-    }
-
     struct FfiAudioSourceOptions {
         echo_cancellation: i8,
         auto_gain_control: i8,
@@ -897,10 +821,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/network.h");
         include!("pulsebeam-webrtc-sys/native/codec.h");
         include!("pulsebeam-webrtc-sys/native/raw_video_frame.h");
-        include!("pulsebeam-webrtc-sys/native/media_values.h");
-        fn media_hdr_validate(value: &FfiMediaHdrMetadata) -> bool;
-        fn media_color_space_string(value: &FfiMediaColorSpace) -> String;
-        fn media_color_space_set(value: &mut FfiMediaColorSpace, field: u8, candidate: u8) -> bool;
         include!("pulsebeam-webrtc-sys/native/peer.h");
         include!("pulsebeam-webrtc-sys/native/scream_replay.h");
         fn replay_bwe(
@@ -993,9 +913,6 @@ pub(super) mod ffi {
         fn peer_observe_channel_messages(peer: &NativePeerConnection, enabled: bool) -> u8;
         fn rtp_receiver_track_id(receiver: &NativeRtpReceiver, id: &mut Vec<u8>) -> bool;
         fn rtp_sender_set_track_enabled(sender: &NativeRtpSender, enabled: &mut bool) -> bool;
-        type NativeVideoSourceView;
-        type NativeVideoSourceEncodedSink;
-        type NativeVideoObserver;
         type NativeVideoTrack;
         type NativeAudioSource;
         type NativeAudioTrack;
@@ -1804,53 +1721,6 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeVideoSource>;
         fn close_video_source(source: &NativeVideoSource) -> bool;
         fn video_source_state(source: &NativeVideoSource) -> u8;
-        fn video_source_rejected_sink_requests(source: &NativeVideoSource) -> u64;
-        fn video_source_view_rejected_sink_requests(
-            source: &NativeVideoSourceView,
-            count: &mut u64,
-        ) -> bool;
-        fn video_source_as_view(source: &NativeVideoSource) -> UniquePtr<NativeVideoSourceView>;
-        fn video_track_source(
-            track: &NativeVideoTrack,
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeVideoSourceView>;
-        fn video_track_source_from_producer(
-            track: &NativeVideoTrack,
-            factory: &NativePeerConnectionFactory,
-            source: &NativeVideoSource,
-        ) -> UniquePtr<NativeVideoSourceView>;
-        fn video_source_view_request_refresh(source: &NativeVideoSourceView);
-        fn video_source_view_generate_key_frame(source: &NativeVideoSourceView);
-        fn video_source_view_process_constraints(
-            source: &NativeVideoSourceView,
-            has_min: bool,
-            min: f64,
-            has_max: bool,
-            max: f64,
-        );
-        fn video_track_request_refresh(track: &NativeVideoTrack);
-        fn video_source_views_same_interface(
-            a: &NativeVideoSourceView,
-            b: &NativeVideoSourceView,
-        ) -> bool;
-        fn video_source_view_state(source: &NativeVideoSourceView) -> u8;
-        fn video_source_view_remote(source: &NativeVideoSourceView) -> bool;
-        fn video_source_view_screencast(source: &NativeVideoSourceView) -> bool;
-        fn video_source_view_denoising(source: &NativeVideoSourceView) -> i8;
-        fn video_source_view_encoded_output(source: &NativeVideoSourceView) -> bool;
-        fn video_source_view_stats(source: &NativeVideoSourceView) -> FfiVideoSourceStats;
-        fn video_source_view_observe(
-            source: &NativeVideoSourceView,
-            capacity: usize,
-        ) -> UniquePtr<NativeVideoObserver>;
-        fn video_track_observe(
-            track: &NativeVideoTrack,
-            factory: &NativePeerConnectionFactory,
-            capacity: usize,
-        ) -> UniquePtr<NativeVideoObserver>;
-        fn video_observer_take(observer: &NativeVideoObserver) -> bool;
-        fn video_observer_take_dropped(observer: &NativeVideoObserver) -> u64;
-        fn video_observer_close(observer: &NativeVideoObserver);
         fn video_source_push_encoded_trigger(
             source: &NativeVideoSource,
             width: u32,
@@ -1870,45 +1740,17 @@ pub(super) mod ffi {
         fn video_track_set_enabled(track: &NativeVideoTrack, enabled: bool) -> bool;
         fn video_track_state(track: &NativeVideoTrack) -> u8;
         fn video_track_kind(track: &NativeVideoTrack) -> String;
-        fn video_track_content_hint(track: &NativeVideoTrack) -> u8;
-        fn video_track_set_content_hint(track: &NativeVideoTrack, hint: u8);
-        fn video_source_attach_encoded_output(
-            source: &NativeVideoSourceView,
-        ) -> UniquePtr<NativeVideoSourceEncodedSink>;
-        fn video_source_encoded_take_frame(
-            sink: &NativeVideoSourceEncodedSink,
-        ) -> FfiRecordableVideoFrame;
-        fn video_source_encoded_take_event(
-            sink: &NativeVideoSourceEncodedSink,
-        ) -> FfiVideoSinkEvent;
-        fn video_source_encoded_dropped_frames(sink: &NativeVideoSourceEncodedSink) -> u64;
-        fn video_source_encoded_dropped_events(sink: &NativeVideoSourceEncodedSink) -> u64;
-        fn video_source_encoded_close(sink: &NativeVideoSourceEncodedSink);
-        fn video_sink_default_wants() -> FfiVideoSinkWants;
         fn video_track_attach_sink(
             track: &NativeVideoTrack,
-            source: &NativeVideoSourceView,
-            wants: &FfiVideoSinkWants,
-            status: &mut u8,
+            factory: &NativePeerConnectionFactory,
         ) -> UniquePtr<NativeVideoSink>;
         fn video_track_attach_observed_sink(
             track: &NativeVideoTrack,
-            source: &NativeVideoSourceView,
-            wants: &FfiVideoSinkWants,
+            factory: &NativePeerConnectionFactory,
             observer: Box<RustDecodedVideoObserver>,
-            status: &mut u8,
         ) -> UniquePtr<NativeVideoSink>;
-        fn video_source_attach_sink(
-            source: &NativeVideoSourceView,
-            wants: &FfiVideoSinkWants,
-            status: &mut u8,
-        ) -> UniquePtr<NativeVideoSink>;
-        fn video_sink_update_wants(sink: &NativeVideoSink, wants: &FfiVideoSinkWants) -> u8;
-        fn video_sink_wants(sink: &NativeVideoSink) -> FfiVideoSinkWants;
         fn video_sink_take_frame(sink: &NativeVideoSink) -> UniquePtr<NativeVideoFrame>;
         fn video_sink_dropped_frames(sink: &NativeVideoSink) -> u64;
-        fn video_sink_take_event(sink: &NativeVideoSink) -> FfiVideoSinkEvent;
-        fn video_sink_dropped_events(sink: &NativeVideoSink) -> u64;
         fn close_video_sink(sink: &NativeVideoSink) -> bool;
         fn peer_transceivers(peer: &NativePeerConnection) -> UniquePtr<NativeTransceiverList>;
         fn rtp_sender_sends_dependency_descriptor(sender: &NativeRtpSender) -> bool;

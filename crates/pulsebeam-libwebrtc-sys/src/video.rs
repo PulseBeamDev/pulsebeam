@@ -72,56 +72,6 @@ impl VideoSourceState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VideoContentHint {
-    None,
-    Fluid,
-    Detailed,
-    Text,
-}
-impl VideoContentHint {
-    fn native(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Fluid => 1,
-            Self::Detailed => 2,
-            Self::Text => 3,
-        }
-    }
-    fn from_native(value: u8) -> Self {
-        match value {
-            0 => Self::None,
-            1 => Self::Fluid,
-            2 => Self::Detailed,
-            3 => Self::Text,
-            value => unreachable!("native adapter returned invalid content hint {value}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoSourceStats {
-    pub input_width: i32,
-    pub input_height: i32,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoSourceStatus {
-    pub state: VideoSourceState,
-    pub remote: bool,
-    pub is_screencast: bool,
-    pub needs_denoising: Option<bool>,
-    pub supports_encoded_output: bool,
-    pub stats: Option<VideoSourceStats>,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoTrackStatus {
-    pub id: String,
-    pub kind: String,
-    pub state: VideoTrackState,
-    pub enabled: bool,
-    pub content_hint: VideoContentHint,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoTrackState {
     Live,
     Ended,
@@ -477,19 +427,11 @@ impl VideoSource {
         VideoSourceState::from_native(ffi::video_source_state(self.native()))
     }
 
-    /// Source-adapter sink requests refused before an unsafe SDK update.
-    /// The saturating count includes internal SDK requests, not frame loss or
-    /// native source statistics. An unsafe opaque SDK update retires its source
-    /// registration, rather than retaining stale track-local expectations.
-    pub fn rejected_sink_requests(&self) -> u64 {
-        ffi::video_source_rejected_sink_requests(self.native())
-    }
-
     pub fn push_frame(&self, frame: &VideoFrame) -> Result<(), CodecError> {
         if self.state() == VideoSourceState::Ended {
             return Err(CodecError::Released);
         }
-        let native = frame.to_native()?;
+        let native = frame.to_native();
         ffi::video_source_push_frame(
             self.native(),
             native.as_ref().ok_or(CodecError::InvalidFrame)?,
@@ -504,18 +446,6 @@ impl VideoSource {
             .ok_or(CodecError::Released)
     }
 
-    /// An owning SDK interface view, not another frame producer.
-    pub fn as_view(&self) -> VideoSourceView {
-        VideoSourceView {
-            inner: Rc::new(VideoSourceViewInner {
-                native: ffi::video_source_as_view(self.native()),
-                _producer: Some(self.inner.clone()),
-                _track: None,
-                _factory: self.inner._factory.clone(),
-            }),
-        }
-    }
-
     pub(crate) fn uses_controlled_execution(&self) -> bool {
         self.inner._factory.uses_controlled_execution()
     }
@@ -526,213 +456,6 @@ impl VideoSource {
 
     pub(crate) fn native(&self) -> &ffi::NativeVideoSource {
         self.inner.native.as_ref().expect("validated video source")
-    }
-}
-
-/// Owning source interface access without another producer or a fabricated
-/// stop/push operation. A track view retains that exact track's origin.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::VideoSourceView>();
-/// ```
-#[derive(Clone)]
-pub struct VideoSourceView {
-    inner: Rc<VideoSourceViewInner>,
-}
-struct VideoSourceViewInner {
-    native: cxx::UniquePtr<ffi::NativeVideoSourceView>,
-    _producer: Option<Rc<SourceInner>>,
-    _track: Option<VideoTrack>,
-    _factory: Rc<FactoryInner>,
-}
-impl VideoSourceView {
-    /// Compare the actual SDK interface, not logical producer identity.
-    /// Different SDK track-source proxies can wrap the same producer.
-    pub fn same_interface(&self, other: &Self) -> bool {
-        ffi::video_source_views_same_interface(self.native(), other.native())
-    }
-    pub fn state(&self) -> VideoSourceState {
-        VideoSourceState::from_native(ffi::video_source_view_state(self.native()))
-    }
-    pub fn remote(&self) -> bool {
-        ffi::video_source_view_remote(self.native())
-    }
-    pub fn is_screencast(&self) -> bool {
-        ffi::video_source_view_screencast(self.native())
-    }
-    pub fn needs_denoising(&self) -> Option<bool> {
-        match ffi::video_source_view_denoising(self.native()) {
-            -1 => None,
-            0 => Some(false),
-            1 => Some(true),
-            value => unreachable!("invalid native denoising value {value}"),
-        }
-    }
-    pub fn supports_encoded_output(&self) -> bool {
-        ffi::video_source_view_encoded_output(self.native())
-    }
-    /// Register on the exact native source's recordable encoded output.
-    /// A false SDK SupportsEncodedOutput result is genuinely unsupported.
-    /// This does not reserve or replace the receiver transformer slot.
-    pub fn attach_encoded_output(&self) -> Result<crate::VideoSourceEncodedSink, PeerError> {
-        if !self.supports_encoded_output() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "native video source does not support encoded output".into(),
-            });
-        }
-        let native = ffi::video_source_attach_encoded_output(self.native());
-        if native.is_null() {
-            return Err(native_error("native source encoded sink creation failed"));
-        }
-        Ok(crate::VideoSourceEncodedSink::new(native, self.clone()))
-    }
-    /// Dispatch the native refresh request on the existing owner worker.
-    /// A source may implement this as a no-op; this does not promise a frame.
-    pub fn request_refresh_frame(&self) {
-        ffi::video_source_view_request_refresh(self.native());
-    }
-
-    /// Dispatch the native encoded-output keyframe request. The pinned local
-    /// push source implements this as a no-op, including when encoded output
-    /// is unavailable. No synthetic frame or success indication is produced.
-    pub fn generate_key_frame(&self) {
-        ffi::video_source_view_generate_key_frame(self.native());
-    }
-
-    /// Forward constraints unchanged through the native source interface.
-    /// The SDK source proxy dispatches this operation on its worker. Current
-    /// push/RTP sources inherit the SDK no-op; no applied limits or sink
-    /// callbacks are inferred from this request.
-    pub fn process_constraints(&self, constraints: VideoSourceConstraints) {
-        ffi::video_source_view_process_constraints(
-            self.native(),
-            constraints.min_fps.is_some(),
-            constraints.min_fps.unwrap_or(0.0),
-            constraints.max_fps.is_some(),
-            constraints.max_fps.unwrap_or(0.0),
-        );
-    }
-
-    /// Diagnostics from the actual retained producer, not source-ID matching
-    /// or a configuration echo. SDK-owned remote sources have no adapter count.
-    pub fn rejected_sink_requests(&self) -> Option<u64> {
-        let mut count = 0;
-        ffi::video_source_view_rejected_sink_requests(self.native(), &mut count).then_some(count)
-    }
-
-    /// Attach directly to this SDK source interface, independently of track
-    /// enabled-state rewriting. Aliases share the registration and event queue.
-    pub fn attach_sink(&self) -> Result<VideoSourceSink, PeerError> {
-        self.attach_sink_with_wants(&crate::VideoSinkWants::default())
-    }
-    pub fn attach_sink_with_wants(
-        &self,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<VideoSourceSink, PeerError> {
-        if self.remote() && self.inner._factory.encoded_video_receive_only() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "factory only receives encoded video; decoded sinks are unavailable"
-                    .into(),
-            });
-        }
-        let mut status = 0;
-        let native = ffi::video_source_attach_sink(self.native(), &wants.native(), &mut status);
-        if native.is_null() {
-            return Err(sink_operation_error(status));
-        }
-        Ok(VideoSourceSink {
-            inner: Rc::new(VideoSourceSinkInner {
-                native,
-                _source: self.clone(),
-            }),
-        })
-    }
-
-    pub fn stats(&self) -> Option<VideoSourceStats> {
-        let value = ffi::video_source_view_stats(self.native());
-        value.available.then_some(VideoSourceStats {
-            input_width: value.input_width,
-            input_height: value.input_height,
-        })
-    }
-    /// A fresh collection of SDK queries, not a cached or atomic snapshot.
-    pub fn status(&self) -> VideoSourceStatus {
-        VideoSourceStatus {
-            state: self.state(),
-            remote: self.remote(),
-            is_screencast: self.is_screencast(),
-            needs_denoising: self.needs_denoising(),
-            supports_encoded_output: self.supports_encoded_output(),
-            stats: self.stats(),
-        }
-    }
-    pub fn observe_changes(
-        &self,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<VideoObserver, PeerError> {
-        VideoObserver::new(
-            ffi::video_source_view_observe(self.native(), capacity.get()),
-            Some(self.clone()),
-            None,
-        )
-    }
-    fn native(&self) -> &ffi::NativeVideoSourceView {
-        self.inner
-            .native
-            .as_ref()
-            .expect("owning video source view")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VideoObserverEvent {
-    Changed,
-}
-/// A bounded owning native observer queue. Close unregisters synchronously,
-/// retaining accepted notifications and overflow counts for later consumption.
-#[derive(Clone)]
-pub struct VideoObserver {
-    inner: Rc<VideoObserverInner>,
-}
-struct VideoObserverInner {
-    native: cxx::UniquePtr<ffi::NativeVideoObserver>,
-    _source: Option<VideoSourceView>,
-    _track: Option<VideoTrack>,
-}
-impl VideoObserver {
-    fn new(
-        native: cxx::UniquePtr<ffi::NativeVideoObserver>,
-        source: Option<VideoSourceView>,
-        track: Option<VideoTrack>,
-    ) -> Result<Self, PeerError> {
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::NativeConstruction,
-                message: "native video observer creation failed".into(),
-            });
-        }
-        Ok(Self {
-            inner: Rc::new(VideoObserverInner {
-                native,
-                _source: source,
-                _track: track,
-            }),
-        })
-    }
-    pub fn try_next_event(&self) -> Option<VideoObserverEvent> {
-        ffi::video_observer_take(self.native()).then_some(VideoObserverEvent::Changed)
-    }
-    pub fn take_dropped_events(&self) -> u64 {
-        ffi::video_observer_take_dropped(self.native())
-    }
-    pub fn close(&self) {
-        ffi::video_observer_close(self.native());
-    }
-    fn native(&self) -> &ffi::NativeVideoObserver {
-        self.inner.native.as_ref().expect("owning video observer")
     }
 }
 
@@ -818,53 +541,6 @@ impl VideoTrack {
     pub fn kind(&self) -> String {
         ffi::video_track_kind(self.native())
     }
-    pub fn content_hint(&self) -> VideoContentHint {
-        VideoContentHint::from_native(ffi::video_track_content_hint(self.native()))
-    }
-    pub fn set_content_hint(&self, hint: VideoContentHint) {
-        ffi::video_track_set_content_hint(self.native(), hint.native());
-    }
-    pub fn status(&self) -> VideoTrackStatus {
-        VideoTrackStatus {
-            id: self.id(),
-            kind: self.kind(),
-            state: self.state(),
-            enabled: self.enabled(),
-            content_hint: self.content_hint(),
-        }
-    }
-    pub fn source(&self) -> Option<VideoSourceView> {
-        let native = match self.inner._source.as_ref() {
-            Some(source) => ffi::video_track_source_from_producer(
-                self.native(),
-                self.origin_factory().native(),
-                source.native.as_ref().expect("validated video source"),
-            ),
-            None => ffi::video_track_source(self.native(), self.origin_factory().native()),
-        };
-        (!native.is_null()).then(|| VideoSourceView {
-            inner: Rc::new(VideoSourceViewInner {
-                native,
-                _producer: None,
-                _track: Some(self.clone()),
-                _factory: self.origin_factory().clone(),
-            }),
-        })
-    }
-    pub fn observe_changes(
-        &self,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<VideoObserver, PeerError> {
-        VideoObserver::new(
-            ffi::video_track_observe(
-                self.native(),
-                self.origin_factory().native(),
-                capacity.get(),
-            ),
-            None,
-            Some(self.clone()),
-        )
-    }
     fn origin_factory(&self) -> &Rc<FactoryInner> {
         self.inner
             ._factory
@@ -888,21 +564,8 @@ impl VideoTrack {
         }
     }
 
-    /// Dispatch the track's native refresh request. Frame generation is up to
-    /// the source; dispatch does not promise delivery or advance a clock.
-    pub fn request_refresh_frame(&self) {
-        ffi::video_track_request_refresh(self.native());
-    }
-
     pub fn attach_sink(&self) -> Result<VideoSink, PeerError> {
-        self.attach_sink_with_wants(&crate::VideoSinkWants::default())
-    }
-
-    pub fn attach_sink_with_wants(
-        &self,
-        wants: &crate::VideoSinkWants,
-    ) -> Result<VideoSink, PeerError> {
-        self.attach_sink_impl(wants, None)
+        self.attach_sink_impl(None)
     }
 
     /// Observe actual decoded callbacks synchronously before polling retention
@@ -914,12 +577,11 @@ impl VideoTrack {
     ) -> Result<VideoSink, PeerError> {
         let observer =
             crate::decoded_video_observer::RustDecodedVideoObserver::new(Box::new(observer));
-        self.attach_sink_impl(&crate::VideoSinkWants::default(), Some(observer))
+        self.attach_sink_impl(Some(observer))
     }
 
     fn attach_sink_impl(
         &self,
-        wants: &crate::VideoSinkWants,
         observer: Option<(
             Box<crate::decoded_video_observer::RustDecodedVideoObserver>,
             crate::decoded_video_observer::ObserverStatus,
@@ -937,44 +599,23 @@ impl VideoTrack {
                     .into(),
             });
         }
-        let source = self
-            .source()
-            .ok_or_else(|| native_error("native video track has no source"))?;
-        let mut status = 0;
-        let (native, observer_status) = if let Some((observer, observer_status)) = observer {
+        let factory = self.origin_factory().native();
+        let (native, observer_status) = if let Some((observer, status)) = observer {
             (
-                ffi::video_track_attach_observed_sink(
-                    self.native(),
-                    source.native(),
-                    &wants.native(),
-                    observer,
-                    &mut status,
-                ),
-                Some(observer_status),
+                ffi::video_track_attach_observed_sink(self.native(), factory, observer),
+                Some(status),
             )
         } else {
-            (
-                ffi::video_track_attach_sink(
-                    self.native(),
-                    source.native(),
-                    &wants.native(),
-                    &mut status,
-                ),
-                None,
-            )
+            (ffi::video_track_attach_sink(self.native(), factory), None)
         };
         if native.is_null() {
-            Err(sink_operation_error(status))
-        } else {
-            Ok(VideoSink {
-                inner: Rc::new(VideoSinkInner {
-                    native,
-                    observer_status,
-                    _track: self.inner.clone(),
-                    _source: source,
-                }),
-            })
+            return Err(native_error("failed to attach video sink"));
         }
+        Ok(VideoSink {
+            native,
+            observer_status,
+            _track: self.inner.clone(),
+        })
     }
 
     pub(crate) fn mark_direct_encoded(&self, codec: DirectEncodedVideo) {
@@ -1050,170 +691,9 @@ pub struct ReceivedVideoFrame {
     pub frame: VideoFrame,
 }
 
-/// Native source constraints reported to a raw video sink. Optional zero and
-/// absence remain distinct; values are copied without normalization.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VideoSourceConstraints {
-    pub min_fps: Option<f64>,
-    pub max_fps: Option<f64>,
-}
-
-/// Owned non-frame callbacks. Frame output has its separate bounded queue.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum VideoSinkEvent {
-    DiscardedFrame,
-    ConstraintsChanged(VideoSourceConstraints),
-}
-
-impl VideoSinkEvent {
-    pub(crate) fn from_native(event: ffi::FfiVideoSinkEvent) -> Option<Self> {
-        if !event.valid {
-            return None;
-        }
-        Some(match event.kind {
-            0 => Self::DiscardedFrame,
-            1 => Self::ConstraintsChanged(VideoSourceConstraints {
-                min_fps: event.has_min_fps.then_some(event.min_fps),
-                max_fps: event.has_max_fps.then_some(event.max_fps),
-            }),
-            _ => unreachable!("native video sink returned an invalid callback kind"),
-        })
-    }
-}
-
-#[cfg(test)]
-mod video_sink_event_tests {
-    use super::*;
-
-    #[test]
-    fn control_callbacks_preserve_optional_and_floating_values() {
-        for bits in [
-            0,
-            0x8000000000000000,
-            0x7ff0000000000000,
-            0xfff0000000000000,
-            0x7ff8000000000123,
-        ] {
-            let event = VideoSinkEvent::from_native(ffi::FfiVideoSinkEvent {
-                valid: true,
-                kind: 1,
-                has_min_fps: true,
-                min_fps: f64::from_bits(bits),
-                has_max_fps: false,
-                max_fps: 0.0,
-            });
-            let Some(VideoSinkEvent::ConstraintsChanged(value)) = event else {
-                panic!("missing constraints callback");
-            };
-            assert_eq!(value.min_fps.unwrap().to_bits(), bits);
-            assert_eq!(value.max_fps, None);
-        }
-        assert_eq!(
-            VideoSinkEvent::from_native(ffi::FfiVideoSinkEvent {
-                valid: true,
-                kind: 1,
-                has_min_fps: false,
-                min_fps: 0.0,
-                has_max_fps: true,
-                max_fps: 0.0,
-            }),
-            Some(VideoSinkEvent::ConstraintsChanged(VideoSourceConstraints {
-                min_fps: None,
-                max_fps: Some(0.0),
-            })),
-        );
-    }
-
-    #[test]
-    fn discard_and_empty_callbacks_are_distinct() {
-        assert_eq!(
-            VideoSinkEvent::from_native(ffi::FfiVideoSinkEvent {
-                valid: true,
-                kind: 0,
-                has_min_fps: false,
-                min_fps: 0.0,
-                has_max_fps: false,
-                max_fps: 0.0,
-            }),
-            Some(VideoSinkEvent::DiscardedFrame),
-        );
-        assert_eq!(
-            VideoSinkEvent::from_native(ffi::FfiVideoSinkEvent {
-                valid: false,
-                kind: 0,
-                has_min_fps: false,
-                min_fps: 0.0,
-                has_max_fps: false,
-                max_fps: 0.0,
-            }),
-            None,
-        );
-    }
-}
-
-fn sink_operation_error(status: u8) -> PeerError {
-    match status {
-        1 => PeerError {
-            kind: PeerErrorKind::Closed,
-            message: "video sink registration is closed".into(),
-        },
-        2 => PeerError {
-            kind: PeerErrorKind::InvalidParameter,
-            message:
-                "sink alignment exceeds safe SDK signed arithmetic across independent sink removal"
-                    .into(),
-        },
-        _ => native_error("failed to bind native video sink target"),
-    }
-}
-fn registered_sink_wants(native: &ffi::NativeVideoSink) -> Option<crate::VideoSinkWants> {
-    let wants = ffi::video_sink_wants(native);
-    wants
-        .valid
-        .then(|| crate::VideoSinkWants::from_native(wants))
-}
 fn poll_raw_video_frame(native: &ffi::NativeVideoSink) -> Option<VideoFrame> {
     VideoFrame::from_native(ffi::video_sink_take_frame(native).as_ref()?).ok()
 }
-macro_rules! raw_video_sink_controls {
-    () => {
-        /// Read the actual SDK source registration, including track black-frame
-        /// rewriting. None means closed or retired, not cached submitted hints.
-        pub fn wants(&self) -> Option<crate::VideoSinkWants> {
-            registered_sink_wants(self.native())
-        }
-        /// Forward every native hint. Unsafe alignment is rejected atomically;
-        /// this does not promise the source honors adaptation requests.
-        pub fn update_wants(&self, wants: &crate::VideoSinkWants) -> Result<(), PeerError> {
-            let status = ffi::video_sink_update_wants(self.native(), &wants.native());
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(sink_operation_error(status))
-            }
-        }
-        /// Saturating intentional queue loss count, retained after close.
-        pub fn dropped_frames(&self) -> u64 {
-            ffi::video_sink_dropped_frames(self.native())
-        }
-        pub fn try_next_event(&self) -> Option<VideoSinkEvent> {
-            VideoSinkEvent::from_native(ffi::video_sink_take_event(self.native()))
-        }
-        pub fn dropped_events(&self) -> u64 {
-            ffi::video_sink_dropped_events(self.native())
-        }
-        /// Shared by aliases. Native removal is a callback barrier and clears
-        /// frame retention; queued control notifications remain observable.
-        pub fn close(&mut self) -> Result<(), PeerError> {
-            if ffi::close_video_sink(self.native()) {
-                Ok(())
-            } else {
-                Err(native_error("failed to detach video sink"))
-            }
-        }
-    };
-}
-
 /// A sequence-bound caller-polled video sink.
 ///
 /// At most four frames and 16 MiB of I420 data are retained. When full, the
@@ -1229,48 +709,43 @@ macro_rules! raw_video_sink_controls {
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<pulsebeam_webrtc_sys::VideoSink>();
 /// ```
-#[derive(Clone)]
 pub struct VideoSink {
-    inner: Rc<VideoSinkInner>,
-}
-struct VideoSinkInner {
     observer_status: Option<crate::decoded_video_observer::ObserverStatus>,
     // Detach before releasing the exact SDK target and originating factory.
     native: cxx::UniquePtr<ffi::NativeVideoSink>,
     _track: Rc<TrackInner>,
-    _source: VideoSourceView,
 }
 impl VideoSink {
     /// True after a synchronous decoded observer panicked and was retired.
     /// Polling queue loss is separate and remains available as dropped_frames.
     pub fn observer_failed(&self) -> bool {
-        self.inner
-            .observer_status
+        self.observer_status
             .as_ref()
             .is_some_and(|status| status.failed())
     }
 
     fn native(&self) -> &ffi::NativeVideoSink {
-        self.inner.native.as_ref().expect("validated video sink")
+        self.native.as_ref().expect("validated video sink")
     }
-    raw_video_sink_controls!();
+    pub fn dropped_frames(&self) -> u64 {
+        ffi::video_sink_dropped_frames(self.native())
+    }
+    pub fn close(&mut self) -> Result<(), PeerError> {
+        ffi::close_video_sink(self.native())
+            .then_some(())
+            .ok_or_else(|| native_error("failed to detach video sink"))
+    }
     pub fn try_next_received_frame(&self) -> Option<ReceivedVideoFrame> {
         self.try_next_frame().map(|frame| ReceivedVideoFrame {
             peer_id: self
-                .inner
                 ._track
                 ._peer
                 .as_ref()
                 .and_then(|peer| peer.controlled_id),
             track_id: ffi::video_track_id(
-                self.inner
-                    ._track
-                    .native
-                    .as_ref()
-                    .expect("validated video track"),
+                self._track.native.as_ref().expect("validated video track"),
             ),
             observed_at: self
-                .inner
                 ._track
                 ._peer
                 .as_ref()
@@ -1280,7 +755,6 @@ impl VideoSink {
     }
     pub fn try_next_frame(&self) -> Option<VideoFrame> {
         if self
-            .inner
             ._track
             ._peer
             .as_ref()
@@ -1288,37 +762,10 @@ impl VideoSink {
         {
             return None;
         }
-        if ffi::video_track_state(
-            self.inner
-                ._track
-                .native
-                .as_ref()
-                .expect("validated video track"),
-        ) == 1
+        if ffi::video_track_state(self._track.native.as_ref().expect("validated video track")) == 1
         {
             return None;
         }
-        poll_raw_video_frame(self.native())
-    }
-}
-
-/// A source-interface registration, not a track registration. Track enabled
-/// state does not rewrite its hints. Clone aliases the exact native sink,
-/// callback queue, close state and retained source dependency.
-#[derive(Clone)]
-pub struct VideoSourceSink {
-    inner: Rc<VideoSourceSinkInner>,
-}
-struct VideoSourceSinkInner {
-    native: cxx::UniquePtr<ffi::NativeVideoSink>,
-    _source: VideoSourceView,
-}
-impl VideoSourceSink {
-    fn native(&self) -> &ffi::NativeVideoSink {
-        self.inner.native.as_ref().expect("validated source sink")
-    }
-    raw_video_sink_controls!();
-    pub fn try_next_frame(&self) -> Option<VideoFrame> {
         poll_raw_video_frame(self.native())
     }
 }

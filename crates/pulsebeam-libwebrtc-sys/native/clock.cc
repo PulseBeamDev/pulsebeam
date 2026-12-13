@@ -10,6 +10,9 @@
 #include "system_wrappers/include/ntp_time.h"
 #include "rtc_base/time_utils.h"
 namespace pulsebeam::webrtc_sys {
+std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept {
+  return value.IsPlusInfinity() ? INT64_MAX : value.us_or(INT64_MIN);
+}
 namespace {
 constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
 constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
@@ -19,7 +22,7 @@ webrtc::Timestamp Timestamp(std::int64_t value) {
   return webrtc::Timestamp::Micros(value);
 }
 FfiClockValue Value(webrtc::Timestamp value) {
-  return {true, value.IsPlusInfinity() ? kMax : value.us_or(kMin)};
+  return {true, MediaTimestampBits(value)};
 }
 webrtc::TimeDelta Delta(std::int64_t value) {
   if (value == kMin) return webrtc::TimeDelta::MinusInfinity();

@@ -2,6 +2,7 @@
 #include "pulsebeam-webrtc-sys/src/lib.rs.h"
 
 #include <limits>
+#include <span>
 
 #include "api/video/i420_buffer.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
@@ -30,9 +31,10 @@ std::unique_ptr<NativeVideoFrame> video_frame_from_i420(
     return nullptr;
   const int w = info.width, h = info.height;
   const int cw = (w + 1) / 2;
-  const auto* u = data.data() + w * h;
-  const auto* v = u + cw * ((h + 1) / 2);
-  auto buffer = webrtc::I420Buffer::Copy(w, h, data.data(), w, u, cw, v, cw);
+  const std::span<const std::uint8_t> pixels(data.data(), data.size());
+  const auto u = pixels.subspan(w * h);
+  const auto v = u.subspan(cw * ((h + 1) / 2));
+  auto buffer = webrtc::I420Buffer::Copy(w, h, pixels.data(), w, u.data(), cw, v.data(), cw);
   return std::make_unique<NativeVideoFrame>(
       webrtc::VideoFrame::Builder()
           .set_video_frame_buffer(std::move(buffer))

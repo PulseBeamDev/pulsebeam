@@ -2849,17 +2849,10 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
             .collect();
         let source = factory.create_video_source().unwrap();
         let track = factory
-            .create_video_track("controlled-source-controls", &source)
+            .create_video_track("controlled-sink", &source)
             .unwrap();
-        for view in [source.as_view(), track.source().unwrap()] {
-            view.request_refresh_frame();
-            view.generate_key_frame();
-            view.process_constraints(VideoSourceConstraints {
-                min_fps: Some(0.0),
-                max_fps: None,
-            });
-        }
-        track.request_refresh_frame();
+        let mut sink = track.attach_sink().unwrap();
+        sink.close().unwrap();
         #[cfg(target_os = "linux")]
         {
             let threads_after: std::collections::BTreeSet<_> = std::fs::read_dir("/proc/self/task")
