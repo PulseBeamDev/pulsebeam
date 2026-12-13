@@ -825,7 +825,7 @@ impl Connection {
         if source.retired
             || !source.bound
             || source.handle.is_none()
-            || !matches!(&source.track, Track::Data(track) if track.fabric_source == Some(incarnation) && track.capture_clock == fabric.capture_clock)
+            || source.track.fabric_data_source() != Some(incarnation)
         {
             return None;
         }

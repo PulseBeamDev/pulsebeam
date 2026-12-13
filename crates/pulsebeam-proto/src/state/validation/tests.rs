@@ -19,7 +19,6 @@ fn publication() -> ResourceSpec {
         declaration: Some(resource_spec::Declaration::Publication(PublicationSpec {
             track_id: String::from("cursor"),
             kind: Some(publication_spec::Kind::Data(DataPublication {
-                capture_clock: None,
                 delivery: DataDelivery::Lossy as i32,
                 binding: Some(TrackBinding {
                     transport: Some(track_binding::Transport::SctpDataV1(SctpDataV1Parameters {

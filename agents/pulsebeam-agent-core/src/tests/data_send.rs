@@ -28,11 +28,7 @@ fn finished(agent: &mut Agent) -> Vec<(OperationId, Option<DataSendFailure>)> {
 
 fn claim(agent: &mut Agent, mode: DataDelivery) -> u64 {
     let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            spec: spec(mode),
-            record_dd: false,
-        })
+        .resource(ResourceCommand::DeclareDataPublication { spec: spec(mode) })
         .unwrap()
     else {
         panic!("data publication")
@@ -227,9 +223,7 @@ fn send_does_not_bypass_an_owned_declaration_or_binding() {
     let declaration = spec(DataDelivery::Unreliable);
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
             spec: declaration.clone(),
-            record_dd: false,
         })
         .unwrap()
     else {

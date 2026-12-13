@@ -931,8 +931,6 @@ pub(super) fn reconcile(
         let Some(state::track::Kind::Data(format)) = track.kind.as_ref() else {
             continue;
         };
-        let record_dd = format.record_dd;
-        let requires_capture_clock = format.capture_clock.is_some();
         if session.room_id.as_ref() == Some(&track.room_id)
             && session.participant_id == track.participant_id
         {
@@ -973,9 +971,6 @@ pub(super) fn reconcile(
                     PayloadState::Closed { .. } => release_payload(session, &resource, channel),
                 }
             }
-        }
-        if record_dd || requires_capture_clock {
-            continue;
         }
         preparing_web_bytes.insert(resource.clone());
         if let Some(binding) = payload(
@@ -1058,9 +1053,6 @@ pub(super) fn reconcile(
         let crate::TopicChannel::Publisher(publisher) = &registration else {
             continue;
         };
-        if resources.data_record_dd(&publisher.topic) {
-            continue;
-        }
         if let Some(binding) = payload(session, &resource, registration.clone(), None, ids, effects)
         {
             wanted.insert(
@@ -1071,7 +1063,6 @@ pub(super) fn reconcile(
                     state::publication_spec::Kind::Data(state::DataPublication {
                         delivery: publisher.mode.delivery() as i32,
                         binding: Some(binding),
-                        capture_clock: resources.data_capture_clock(&publisher.topic).cloned(),
                     }),
                 ),
             );

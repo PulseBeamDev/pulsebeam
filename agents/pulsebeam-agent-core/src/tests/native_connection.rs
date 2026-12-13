@@ -272,8 +272,6 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
                 delivery: crate::ffi::DataDelivery::Reliable,
                 sequence: 2,
                 data: b"A".to_vec(),
-                captured_at: None,
-                fragment_descriptors: None,
             }),
         }
     );
@@ -369,8 +367,6 @@ fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete
                 delivery: crate::ffi::DataDelivery::Unreliable,
                 sequence: 5,
                 data: b"c".to_vec(),
-                captured_at: None,
-                fragment_descriptors: None,
             })
         }
     );
@@ -423,8 +419,6 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
                 delivery: crate::ffi::DataDelivery::Latest,
                 sequence: 2,
                 data: b"B".to_vec(),
-                captured_at: None,
-                fragment_descriptors: None,
             })
         }
     );
@@ -542,8 +536,6 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
             delivery: crate::ffi::DataDelivery::Reliable,
             sequence,
             data,
-            captured_at: None,
-            fragment_descriptors: None,
         }),
     };
     assert_eq!(read(&mut sink), event(0, bytes));
@@ -559,51 +551,4 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
     assert_only_data_timers(&mut agent);
     assert_only_data_timers(&mut sink);
-}
-
-#[test]
-fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
-    use crate::ffi::{CaptureClock, CaptureTimestamp, DataSendOptions, ErrorCode};
-    let (mut agent, _, _) = control::publisher(DataDelivery::Latest);
-    let spec = TrackSpec::Data {
-        track_id: "state".into(),
-        delivery: DataDelivery::Latest,
-    };
-    let clock = CaptureClock {
-        id: "capture".into(),
-        epoch: 1,
-    };
-    let unsupported = |error| matches!(error, AgentError::OperationFailed(info) if info.code == ErrorCode::Unsupported);
-    for (capture_clock, record_dd) in [(Some(clock.clone()), false), (None, true)] {
-        assert!(unsupported(
-            agent
-                .resource(ResourceCommand::DeclareDataPublication {
-                    spec: spec.clone(),
-                    capture_clock,
-                    record_dd,
-                })
-                .unwrap_err()
-        ));
-    }
-    for options in [
-        DataSendOptions {
-            captured_at: Some(CaptureTimestamp {
-                clock,
-                nanos: 0,
-                uncertainty_ns: None,
-            }),
-            fragment_descriptors: None,
-        },
-        DataSendOptions {
-            captured_at: None,
-            fragment_descriptors: Some(Vec::new()),
-        },
-    ] {
-        assert!(unsupported(
-            agent
-                .send_data_with_options_at(spec.clone(), vec![1], Some(options), Duration::ZERO)
-                .unwrap_err()
-        ));
-    }
-    assert!(agent.next_effect_after_turn().is_none());
 }

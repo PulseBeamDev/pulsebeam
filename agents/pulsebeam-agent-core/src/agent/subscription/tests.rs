@@ -24,7 +24,6 @@ fn track(participant: &str, publication_id: &str) -> state::Track {
         kind: Some(state::track::Kind::Data(state::DataTrack {
             byte_record: true,
             delivery: state::DataDelivery::Lossy.into(),
-            ..Default::default()
         })),
     }
 }
@@ -39,11 +38,7 @@ fn data_spec() -> TrackSpec {
 fn publication() -> (Agent, Control, u64, state::ResourceRequest) {
     let (mut agent, control) = connected();
     let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::DeclareDataPublication {
-            spec: data_spec(),
-            capture_clock: None,
-            record_dd: false,
-        })
+        .resource(ResourceCommand::DeclareDataPublication { spec: data_spec() })
         .unwrap()
     else {
         panic!("publication owner")

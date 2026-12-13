@@ -43,17 +43,6 @@ pub fn validate_spec(spec: &ResourceSpec) -> Result {
                     validate_binding(video.binding.as_ref(), TrackKind::Video, true)
                 }
                 publication_spec::Kind::Data(data) => {
-                    if let Some(clock) = &data.capture_clock
-                        && (!valid_data_capture_clock(clock)
-                            || !matches!(
-                                data.binding
-                                    .as_ref()
-                                    .and_then(|binding| binding.transport.as_ref()),
-                                Some(track_binding::Transport::SctpDataV1(_))
-                            ))
-                    {
-                        return Err(ValidationError::Binding);
-                    }
                     validate_data_binding(data.binding.as_ref(), data.delivery)
                 }
             }
@@ -135,16 +124,7 @@ pub fn validate_track(track: &Track) -> Result {
             }
             Ok(())
         }
-        track::Kind::Data(data)
-            if known::<DataDelivery>(data.delivery)
-                && (!data.byte_record || data.capture_clock.is_none() && !data.record_dd)
-                && data
-                    .capture_clock
-                    .as_ref()
-                    .is_none_or(valid_data_capture_clock) =>
-        {
-            Ok(())
-        }
+        track::Kind::Data(data) if known::<DataDelivery>(data.delivery) => Ok(()),
         _ => Err(ValidationError::Format),
     }
 }
@@ -661,10 +641,6 @@ pub(crate) const fn mux_payload_type(pt: u32) -> bool {
 fn text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max
 }
-pub fn valid_data_capture_clock(clock: &DataV1CaptureClock) -> bool {
-    transport_text(&clock.id, 256)
-}
-
 fn transport_text(value: &str, max: usize) -> bool {
     text(value, max) && value.chars().all(|c| !c.is_whitespace() && !c.is_control())
 }

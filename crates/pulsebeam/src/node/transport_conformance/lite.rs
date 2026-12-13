@@ -429,8 +429,6 @@ impl Peer {
                             track_id: name.into(),
                             delivery: DataDelivery::Unreliable,
                         },
-                        capture_clock: None,
-                        record_dd: false,
                     })?
             else {
                 anyhow::bail!("missing Lite publication owner");

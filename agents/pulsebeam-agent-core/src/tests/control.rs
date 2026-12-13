@@ -77,7 +77,6 @@ fn data_track(name: &str, participant: &str, source: &str, delivery: i32) -> sta
         kind: Some(state::track::Kind::Data(state::DataTrack {
             byte_record: true,
             delivery,
-            ..Default::default()
         })),
     }
 }

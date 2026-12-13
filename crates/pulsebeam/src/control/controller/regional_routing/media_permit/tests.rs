@@ -58,7 +58,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     let publisher = PublisherAnchor {
         connection,
         publication: connection.fixture_publication(TrackKind::Data, "feed"),
-        emission: Emission::data(false),
+        emission: Emission::DATA,
         incarnation: NonZeroU64::new(7).unwrap(),
     };
     let source = WanSourceWindow {
@@ -72,9 +72,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         track_id: track.as_str().into(),
         kind: Some(Kind::Data(DataTrack {
             byte_record: false,
-            capture_clock: None,
             delivery: DataDelivery::Latest.into(),
-            record_dd: false,
         })),
     };
     let assertion = SourceAssertion {
@@ -250,9 +248,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     let mismatch = Track {
         kind: Some(Kind::Data(DataTrack {
             byte_record: false,
-            capture_clock: None,
             delivery: DataDelivery::Lossy.into(),
-            record_dd: false,
         })),
         ..descriptor.clone()
     };

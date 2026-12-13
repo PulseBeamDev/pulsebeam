@@ -158,10 +158,6 @@ message VideoTrack {
 message DataTrack {
   // Required transport delivery mode. No application message format is implied.
   DataDelivery delivery = 1;
-  // The immutable source clock for timestamped DATA records, when declared.
-  DataV1CaptureClock capture_clock = 2;
-  // This source may emit DATA_V1 record dependency descriptors.
-  bool record_dd = 3;
   // The source carries opaque byte records on the negotiated RTP profile.
   bool byte_record = 4;
 }
@@ -257,14 +253,11 @@ message VideoPublication {
 
 // Transport declaration only. Application payload protocols are independent.
 message DataPublication {
-  // Known nonzero mode; the prepared channel properties must agree.
+  // Known nonzero topic delivery mode.
   DataDelivery delivery = 1;
 
-  // Required prepared SCTP payload channel, never a reserved control ID.
+  // The prepared RTP or SCTP payload binding, never the control channel.
   TrackBinding binding = 2;
-
-  // Optional immutable source clock for DATA v1. It cannot change in place.
-  DataV1CaptureClock capture_clock = 3;
 }
 
 // Exact source and independently prepared receiver binding for one lifetime.
@@ -343,11 +336,6 @@ enum SelectorMatchStatus {
   SELECTOR_MATCH_STATUS_PENDING = 1;
   SELECTOR_MATCH_STATUS_COMPLETE = 2;
   SELECTOR_MATCH_STATUS_OVERFLOW = 3;
-}
-
-message DataV1CaptureClock {
-  string id = 1;
-  fixed64 epoch = 2;
 }
 
 enum ExecutionStatus {

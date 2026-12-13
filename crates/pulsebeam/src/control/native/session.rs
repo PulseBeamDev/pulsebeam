@@ -1618,8 +1618,6 @@ pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Trac
             guarantees_video_dd: video.guarantees_video_dd,
         }),
         Track::Data(data) => wire::track::Kind::Data(wire::DataTrack {
-            capture_clock: data.capture_clock.clone(),
-            record_dd: data.record_dd,
             byte_record: data.byte_record,
             delivery: match data.lane {
                 DataLane::Latest => wire::DataDelivery::Latest,

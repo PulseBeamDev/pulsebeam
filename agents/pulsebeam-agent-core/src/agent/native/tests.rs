@@ -1212,8 +1212,6 @@ fn received_resource_state_projects_prejoin_and_owner_local_intent() {
 
     let crate::ResourceResult::Owned { owner: publication } = agent
         .resource(crate::ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            record_dd: false,
             spec: crate::TrackSpec::Data {
                 track_id: "events".into(),
                 delivery: crate::DataDelivery::Reliable,

@@ -54,11 +54,7 @@ fn named_resources_project_their_own_prejoin_configuration() {
     };
     let publication = owner(
         &mut agent,
-        ResourceCommand::DeclareDataPublication {
-            spec: data.clone(),
-            capture_clock: None,
-            record_dd: false,
-        },
+        ResourceCommand::DeclareDataPublication { spec: data.clone() },
     );
     let subscription = owner(
         &mut agent,
@@ -255,8 +251,6 @@ fn owned_data_mailbox_pressure_projects_the_same_error_as_admission() {
     let handle = actor.handle(sender);
     let ResourceResult::Owned { owner } = handle
         .resource_now(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "chat".into(),
                 delivery: DataDelivery::Reliable,
@@ -292,8 +286,6 @@ fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
         let handle = actor.handle(sender);
         let ResourceResult::Owned { owner } = handle
             .resource_now(ResourceCommand::DeclareDataPublication {
-                capture_clock: None,
-                record_dd: false,
                 spec: TrackSpec::Data {
                     track_id: "chat".into(),
                     delivery: DataDelivery::Reliable,

@@ -48,7 +48,6 @@ fn source(publication: &str, delivery: state::DataDelivery) -> Outcome {
         kind: Some(state::track::Kind::Data(state::DataTrack {
             byte_record: true,
             delivery: delivery.into(),
-            ..Default::default()
         })),
     })
 }

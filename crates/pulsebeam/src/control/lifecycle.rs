@@ -895,7 +895,7 @@ impl TrackLifecycle {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let (incarnation, emission) = match track {
-            Track::Data(data) => (data.fabric_source?, Emission::data(data.record_dd)),
+            Track::Data(data) => (data.fabric_source?, Emission::DATA),
             Track::Audio(_) | Track::Video(_) => {
                 let [source] = self
                     .local_rtp_sources
@@ -1945,7 +1945,7 @@ impl TrackLifecycle {
         let data = match &desired.track {
             Track::Data(data) => data
                 .fabric_source
-                .map(|incarnation| (incarnation, None, Emission::data(data.record_dd))),
+                .map(|incarnation| (incarnation, None, Emission::DATA)),
             _ => None,
         };
         let sources = self

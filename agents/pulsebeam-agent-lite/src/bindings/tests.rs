@@ -436,7 +436,6 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
                     kind: Some(wire::track::Kind::Data(wire::DataTrack {
                         delivery: wire::DataDelivery::Ordered.into(),
                         byte_record: true,
-                        ..Default::default()
                     })),
                 },
             )),

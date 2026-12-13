@@ -445,7 +445,7 @@ impl Agent {
                         let Some(Kind::Data(data)) = &track.kind else {
                             return None;
                         };
-                        (data.byte_record && !data.record_dd).then_some(())?;
+                        data.byte_record.then_some(())?;
                         let mode = DataDelivery::from_delivery(data.delivery)?;
                         demand.accepts(mode).then_some((track, mode))
                     })

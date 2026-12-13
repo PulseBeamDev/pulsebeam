@@ -12,7 +12,7 @@ use super::ClaimRank;
 use crate::{
     entity::{ConnectionId, EndpointKey, PublicationKey, TrackId},
     media::Rid,
-    track::{DataLane, LayerQuality, SourceEncoding, Track as MediaTrack, TrackLayer, TrackMeta},
+    track::{LayerQuality, SourceEncoding, Track as MediaTrack, TrackLayer, TrackMeta},
 };
 
 #[derive(Clone, PartialEq)]
@@ -170,22 +170,12 @@ impl PublicationFact {
                 MediaTrack::Video(track)
             }
             track::Kind::Data(data) => {
-                let lane = match wire::DataDelivery::try_from(data.delivery).ok()? {
-                    wire::DataDelivery::Ordered => DataLane::Ordered,
-                    wire::DataDelivery::Latest => DataLane::Latest,
-                    wire::DataDelivery::Lossy => DataLane::Lossy,
-                    wire::DataDelivery::Unspecified => return None,
-                };
+                let lane = crate::control::native::data_lane(data.delivery).ok()?;
                 if data.byte_record {
-                    return Some(MediaTrack::byte_record(meta, lane, self.fabric_data_source));
+                    MediaTrack::byte_record(meta, lane, self.fabric_data_source)
+                } else {
+                    MediaTrack::native_data_publication(meta, lane, self.fabric_data_source)
                 }
-                MediaTrack::native_data_publication(
-                    meta,
-                    lane,
-                    self.fabric_data_source,
-                    data.capture_clock.clone(),
-                    data.record_dd,
-                )
             }
         })
     }
@@ -725,9 +715,7 @@ mod tests {
             track_id: "events".into(),
             kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
                 byte_record: false,
-                capture_clock: None,
                 delivery: pulsebeam_proto::state::DataDelivery::Lossy as i32,
-                record_dd: false,
             })),
         };
         let publication_fact = |descriptor| PublicationFact {
@@ -1018,9 +1006,7 @@ mod tests {
                     track_id: "conflict".into(),
                     kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
                         byte_record: false,
-                        capture_clock: None,
                         delivery: pulsebeam_proto::state::DataDelivery::Latest as i32,
-                        record_dd: false,
                     })),
                 },
                 fabric_data_source: None,

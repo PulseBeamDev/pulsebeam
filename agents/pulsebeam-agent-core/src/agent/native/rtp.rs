@@ -63,20 +63,6 @@ impl Channel {
 
 const RECORD_LIFETIME: Duration = Duration::from_secs(2);
 
-pub(in crate::agent) fn reject_metadata(requested: bool) -> Result<(), AgentError> {
-    if requested {
-        return Err(AgentError::OperationFailed(crate::ffi::ErrorInfo::new(
-            crate::ffi::ErrorCode::Unsupported,
-            "Browser RTP byte records do not support capture or fragment metadata",
-        )));
-    }
-    Ok(())
-}
-
-pub(in crate::agent) fn has_metadata(options: &crate::ffi::DataSendOptions) -> bool {
-    options.captured_at.is_some() || options.fragment_descriptors.is_some()
-}
-
 pub(in crate::agent) struct Sender {
     pub(super) channel: Channel,
     sender: message::Sender,

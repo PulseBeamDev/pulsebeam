@@ -96,8 +96,6 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
             track_id: "dict".into(),
             delivery: DataDelivery::Reliable,
         },
-        capture_clock: None,
-        record_dd: false,
     };
     let ResourceResult::Owned { owner } = agent.resource(declare()).unwrap() else {
         panic!("expected data publication")
@@ -445,7 +443,6 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
                     kind: Some(Kind::Data(wire::DataTrack {
                         delivery: wire::DataDelivery::Lossy.into(),
                         byte_record: true,
-                        ..Default::default()
                     })),
                 },
             )),

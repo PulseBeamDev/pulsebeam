@@ -276,7 +276,6 @@ pub(crate) fn resolve_media(
                     wire::publication_spec::Kind::Data(wire::DataPublication {
                         delivery,
                         binding: Some(binding),
-                        capture_clock: None,
                     })
                 }
                 _ => return Err(Invalid),

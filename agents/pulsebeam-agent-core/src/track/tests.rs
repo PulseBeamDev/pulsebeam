@@ -33,7 +33,6 @@ fn message(
     bytes: &[u8],
 ) -> TopicNotification {
     TopicNotification::Message(TopicMessage {
-        captured_at: None,
         room: "room".into(),
         topic: "events".into(),
         mode: delivery,
@@ -126,18 +125,8 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     let owner = resources.new_owner().unwrap();
     let spec = data(DataDelivery::Reliable);
     assert!(resources.is_empty());
-    resources
-        .declare_data_publication(owner, &spec, None, false)
-        .unwrap();
+    resources.declare_data_publication(owner, &spec).unwrap();
     assert!(!resources.is_empty());
-    let capture_clock = crate::ffi::CaptureClock {
-        id: "events-clock".into(),
-        epoch: 1,
-    };
-    assert_eq!(
-        resources.declare_data_publication(owner, &spec, Some(capture_clock.clone()), false),
-        Err(TrackResourceError::AlreadyOwned)
-    );
     let media_owner = resources.new_owner().unwrap();
     resources
         .claim_default_publication(media_owner, video("events"))
@@ -148,11 +137,9 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
         resources.retain_producer(&data(DataDelivery::Latest)),
         Err(TrackResourceError::AlreadyOwned)
     );
-    resources
-        .declare_data_publication(owner, &spec, None, false)
-        .unwrap();
+    resources.declare_data_publication(owner, &spec).unwrap();
     assert_eq!(
-        resources.declare_data_publication(owner, &data(DataDelivery::Latest), None, false),
+        resources.declare_data_publication(owner, &data(DataDelivery::Latest)),
         Err(TrackResourceError::AlreadyOwned)
     );
     assert_eq!(
@@ -164,7 +151,7 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     );
     let other = resources.new_owner().unwrap();
     assert_eq!(
-        resources.declare_data_publication(other, &data(DataDelivery::Latest), None, false),
+        resources.declare_data_publication(other, &data(DataDelivery::Latest)),
         Err(TrackResourceError::AlreadyOwned)
     );
     resources.release(owner);
@@ -172,19 +159,8 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     resources.release(media_owner);
     assert!(resources.is_empty());
     resources
-        .declare_data_publication(
-            other,
-            &data(DataDelivery::Latest),
-            Some(capture_clock),
-            false,
-        )
+        .declare_data_publication(other, &data(DataDelivery::Latest))
         .unwrap();
-    assert_eq!(
-        resources
-            .data_capture_clock("events")
-            .map(|clock| (clock.id.as_str(), clock.epoch)),
-        Some(("events-clock", 1))
-    );
     assert_eq!(
         resources.registrations().publishers,
         vec![TopicPublisher {
@@ -1193,8 +1169,6 @@ fn unreliable_receive_owners_filter_participants_rebind_and_keep_independent_byt
                 delivery: crate::ffi::DataDelivery::Unreliable,
                 sequence: 1,
                 data: vec![255, 0],
-                captured_at: None,
-                fragment_descriptors: None,
             })
         );
     }
@@ -1249,8 +1223,6 @@ fn exact_receive_references_share_until_the_last_owner_and_rooms_stay_distinct()
             delivery: crate::ffi::DataDelivery::Reliable,
             sequence: 0,
             data: b"a".to_vec(),
-            captured_at: None,
-            fragment_descriptors: None,
         })
     );
     resources.release_receiver(second);

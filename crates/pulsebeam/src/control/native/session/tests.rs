@@ -748,7 +748,6 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
             wire::PublicationSpec {
                 track_id: label.to_owned(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    capture_clock: None,
                     delivery: wire::DataDelivery::Ordered as i32,
                     binding: Some(wire::TrackBinding {
                         transport: Some(wire::track_binding::Transport::SctpDataV1(
@@ -851,9 +850,7 @@ fn source(reference: u64, label: &str) -> wire::Track {
         track_id: label.into(),
         kind: Some(wire::track::Kind::Data(wire::DataTrack {
             byte_record: false,
-            capture_clock: None,
             delivery: wire::DataDelivery::Latest as i32,
-            record_dd: false,
         })),
     }
 }
@@ -867,9 +864,7 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
     if let Some(wire::publication_spec::Kind::Data(data)) = &publication.kind {
         track.kind = Some(wire::track::Kind::Data(wire::DataTrack {
             byte_record: false,
-            capture_clock: data.capture_clock.clone(),
             delivery: data.delivery,
-            record_dd: false,
         }));
     }
     let enabled = spec.settings.as_ref().unwrap().enabled == Some(true);
@@ -1421,8 +1416,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             },
             lane,
             std::num::NonZeroU64::new(reference),
-            None,
-            false,
         );
         let observed = track_descriptor(&source).unwrap();
         assert_eq!(observed.publication_id, id.as_str());
@@ -1432,9 +1425,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             observed.kind,
             Some(wire::track::Kind::Data(wire::DataTrack {
                 byte_record: false,
-                capture_clock: None,
                 delivery: expected as i32,
-                record_dd: false,
             }))
         );
         let descriptor = observed;
@@ -1893,8 +1884,6 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
         },
         DataLane::Ordered,
         Some(core::num::NonZeroU64::MIN),
-        None,
-        false,
     );
     let request = |grant_revision, track_id: &str| wire::ControlSourceLookupRequest {
         request: 7,

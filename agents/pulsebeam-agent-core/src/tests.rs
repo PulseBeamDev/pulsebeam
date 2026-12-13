@@ -485,8 +485,6 @@ fn assert_data_read(
                 delivery: crate::ffi::DataDelivery::Unreliable,
                 sequence,
                 data: bytes.to_vec(),
-                captured_at: None,
-                fragment_descriptors: None,
             }),
         }
     );
@@ -4986,8 +4984,6 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
     let mut agent = Agent::new(config()).unwrap();
     assert_eq!(
         agent.resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            record_dd: false,
             spec: TrackSpec::Video {
                 track_id: "not-data".into(),
             },
@@ -4999,11 +4995,7 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
         delivery: DataDelivery::Reliable,
     };
     let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::DeclareDataPublication {
-            spec: first,
-            capture_clock: None,
-            record_dd: false,
-        })
+        .resource(ResourceCommand::DeclareDataPublication { spec: first })
         .unwrap()
     else {
         panic!("data publication")
@@ -5011,12 +5003,10 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
     assert_eq!(owner, 1);
     assert_eq!(
         agent.resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
             spec: TrackSpec::Data {
                 track_id: "same-label".into(),
                 delivery: DataDelivery::Latest,
             },
-            record_dd: false,
         }),
         Err(AgentError::InvalidResource(
             TrackResourceError::AlreadyOwned
@@ -5024,8 +5014,6 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
     );
     let ResourceResult::Owned { owner: next } = agent
         .resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "another-label".into(),
                 delivery: DataDelivery::Latest,
@@ -5067,11 +5055,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
             delivery: DataDelivery::Reliable,
         };
         let ResourceResult::Owned { owner } = agent
-            .resource(ResourceCommand::DeclareDataPublication {
-                spec,
-                capture_clock: None,
-                record_dd: false,
-            })
+            .resource(ResourceCommand::DeclareDataPublication { spec })
             .unwrap()
         else {
             panic!("data publication")
@@ -5092,9 +5076,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
     };
     assert_eq!(
         agent.resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
             spec: rejected.clone(),
-            record_dd: false,
         }),
         Err(AgentError::InvalidResource(
             TrackResourceError::PublicationCapacityExceeded
@@ -5106,11 +5088,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
         })
         .unwrap();
     let ResourceResult::Owned { owner: replacement } = agent
-        .resource(ResourceCommand::DeclareDataPublication {
-            spec: rejected,
-            capture_clock: None,
-            record_dd: false,
-        })
+        .resource(ResourceCommand::DeclareDataPublication { spec: rejected })
         .unwrap()
     else {
         panic!("replacement data publication")
@@ -5128,8 +5106,6 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
         .unwrap();
     let ResourceResult::Owned { owner: next } = agent
         .resource(ResourceCommand::DeclareDataPublication {
-            capture_clock: None,
-            record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "after-stale-release".into(),
                 delivery: DataDelivery::Unreliable,
@@ -5219,8 +5195,6 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
                     delivery: crate::ffi::DataDelivery::Unreliable,
                     sequence: 0,
                     data: vec![255, 0],
-                    captured_at: None,
-                    fragment_descriptors: None,
                 })
             }
         );

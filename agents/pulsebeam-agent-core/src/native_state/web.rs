@@ -49,9 +49,7 @@ fn intent(
             let (binding, delivery) = match publication.kind.as_ref() {
                 Some(Kind::Audio(value)) => (value.binding.as_ref(), None),
                 Some(Kind::Video(value)) => (value.binding.as_ref(), None),
-                Some(Kind::Data(value)) if value.capture_clock.is_none() => {
-                    (value.binding.as_ref(), Some(value.delivery))
-                }
+                Some(Kind::Data(value)) => (value.binding.as_ref(), Some(value.delivery)),
                 _ => return Err(invalid),
             };
             (

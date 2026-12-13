@@ -427,7 +427,6 @@ fn exact_lookup_fences_withdrawn_and_retired_sources() {
         kind: Some(wire::track::Kind::Data(wire::DataTrack {
             delivery: wire::DataDelivery::Ordered.into(),
             byte_record: true,
-            ..Default::default()
         })),
     };
     let reply = |client: &mut NativeState, request, grant_revision, participant, now| {
@@ -688,7 +687,6 @@ fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {
             wire::PublicationSpec {
                 track_id: "updates".into(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    capture_clock: None,
                     delivery: wire::DataDelivery::Ordered as i32,
                     binding: Some(binding(stream)),
                 })),

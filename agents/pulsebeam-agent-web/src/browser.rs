@@ -592,11 +592,7 @@ impl BrowserRuntime {
         agent_core::ffi::ErrorInfo,
     > {
         self.claim_observed_resource(
-            agent_core::ResourceCommand::DeclareDataPublication {
-                spec,
-                capture_clock: None,
-                record_dd: false,
-            },
+            agent_core::ResourceCommand::DeclareDataPublication { spec },
             |owner| self.data_publication_state_observer(owner),
         )
     }

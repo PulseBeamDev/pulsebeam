@@ -4420,7 +4420,6 @@ impl ClientContext {
                                 publication_id,
                                 sequence,
                                 data,
-                                captured_at,
                                 ..
                             },
                     }) => log.topics.push(TopicNotification::Message(TopicMessage {
@@ -4431,7 +4430,6 @@ impl ClientContext {
                         publication_id,
                         sequence,
                         payload: data,
-                        captured_at,
                     })),
                     Ok(DataUpdate::Event {
                         event:

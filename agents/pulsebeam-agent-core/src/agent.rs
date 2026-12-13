@@ -583,17 +583,7 @@ impl Agent {
         payload: Vec<u8>,
         now: Duration,
     ) -> Result<OperationId, AgentError> {
-        self.send_data_with_options_at(spec, payload, None, now)
-    }
-
-    pub fn send_data_with_options_at(
-        &mut self,
-        spec: crate::TrackSpec,
-        payload: Vec<u8>,
-        options: Option<crate::ffi::DataSendOptions>,
-        now: Duration,
-    ) -> Result<OperationId, AgentError> {
-        self.send_data_inner(spec, payload, options, now, None)
+        self.send_data_inner(spec, payload, now, None)
     }
 
     pub fn begin_owned_data_send(
@@ -637,7 +627,7 @@ impl Agent {
             track_id: track_id.into(),
             delivery,
         };
-        let result = self.send_data_inner(spec, payload, None, now, Some(receipt));
+        let result = self.send_data_inner(spec, payload, now, Some(receipt));
         let changed = match &result {
             Ok(_) if !pending => self.settle_owned_data_send(receipt, None),
             Err(
@@ -665,13 +655,10 @@ impl Agent {
         &mut self,
         spec: crate::TrackSpec,
         payload: Vec<u8>,
-        options: Option<crate::ffi::DataSendOptions>,
         now: Duration,
         receipt: Option<DataSendReceipt>,
     ) -> Result<OperationId, AgentError> {
         self.data_now = self.data_now.max(now);
-        let options = options.unwrap_or_default();
-        native::rtp::reject_metadata(native::rtp::has_metadata(&options))?;
         if let Some(failure) = &self.snapshot.terminal_failure {
             return Err(AgentError::OperationFailed(failure.into()));
         }
@@ -777,19 +764,13 @@ impl Agent {
                     after_generation,
                 }
             }
-            ResourceCommand::DeclareDataPublication {
-                spec,
-                capture_clock,
-                record_dd,
-            } => {
-                native::rtp::reject_metadata(record_dd || capture_clock.is_some())?;
+            ResourceCommand::DeclareDataPublication { spec } => {
                 self.resources.validate_data_publication_claim(&spec)?;
                 let mut owned = self.resources.registrations();
                 owned.publishers.push(spec.publisher()?);
                 self.merged_topics(owned)?;
                 let owner = self.resources.new_owner()?;
-                self.resources
-                    .declare_data_publication(owner, &spec, capture_clock, record_dd)?;
+                self.resources.declare_data_publication(owner, &spec)?;
                 ResourceResult::Owned { owner: owner.id() }
             }
             ResourceCommand::UpdatePublication { owner, present } => {

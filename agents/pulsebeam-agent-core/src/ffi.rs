@@ -118,7 +118,7 @@ pub struct TrackSelector {
     pub track_id: String,
 }
 
-/// Delivery policy for the negotiated Fabric DATA binding.
+/// Message continuity policy for a topic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum DataDelivery {
     #[default]
@@ -127,39 +127,11 @@ pub enum DataDelivery {
     Latest,
 }
 
-/// A source clock reference, not a claim that the clock is globally synchronized.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct CaptureClock {
-    pub id: String,
-    pub epoch: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct CaptureTimestamp {
-    pub clock: CaptureClock,
-    pub nanos: i64,
-    #[uniffi(default = None)]
-    pub uncertainty_ns: Option<u32>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct DataPublishOptions {
     /// Omission selects Reliable.
     #[uniffi(default = None)]
     pub delivery: Option<DataDelivery>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct DataFragmentDescriptor {
-    pub fragment_index: u16,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DataSendOptions {
-    pub captured_at: Option<CaptureTimestamp>,
-    /// Optional descriptors in strictly increasing DATA_V1 fragment index order.
-    pub fragment_descriptors: Option<Vec<DataFragmentDescriptor>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1556,7 +1528,6 @@ mod tests {
     fn notification_conversion_keeps_topic_payload_and_identity() {
         let notification =
             model::Notification::Topic(model::TopicNotification::Message(model::TopicMessage {
-                captured_at: None,
                 room: "room".into(),
                 topic: "chat".to_string(),
                 mode: model::DataDelivery::Reliable,

@@ -49,8 +49,6 @@ impl LocalDataTrack {
                 .core
                 .resource(ResourceCommand::DeclareDataPublication {
                     spec: self.address.spec.clone(),
-                    capture_clock: None,
-                    record_dd: false,
                 })?
         else {
             return Err(Error::Rtc("Core did not reserve a data publication".into()));

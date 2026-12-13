@@ -129,7 +129,6 @@ pub(crate) fn resolve_bytes(
             kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
                 delivery,
                 binding,
-                capture_clock: None,
             })),
         }),
         Action::Subscription(subscription) => Declaration::Subscription(wire::SubscriptionSpec {

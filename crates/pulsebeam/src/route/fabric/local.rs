@@ -80,20 +80,6 @@ impl Emission {
         ..Self::DATA
     };
 
-    pub(crate) const fn data(record_dd: bool) -> Self {
-        if record_dd {
-            let kind = ExtensionKind::DependencyDescriptor;
-            Self {
-                profile: Profile::Data,
-                mask: kind.bit(),
-                minimum_revision: kind.minimum_revision(),
-                required_av1_dd: false,
-            }
-        } else {
-            Self::DATA
-        }
-    }
-
     pub fn new(profile: Profile, extensions: &[ExtensionKind]) -> Option<Self> {
         let mut mask = 0;
         let mut minimum_revision = 0;

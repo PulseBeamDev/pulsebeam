@@ -150,10 +150,6 @@ pub enum DataEvent {
         delivery: crate::ffi::DataDelivery,
         sequence: u64,
         data: Vec<u8>,
-        #[uniffi(default = None)]
-        captured_at: Option<crate::ffi::CaptureTimestamp>,
-        #[uniffi(default = None)]
-        fragment_descriptors: Option<Vec<crate::ffi::DataFragmentDescriptor>>,
     },
     SourceFailed {
         participant_id: String,
@@ -195,8 +191,6 @@ impl DataEvent {
             delivery: subscriber.mode,
             sequence,
             data,
-            captured_at: None,
-            fragment_descriptors: None,
         }
     }
 
@@ -207,29 +201,12 @@ impl DataEvent {
                 track_id,
                 publication_id,
                 data,
-                captured_at,
-                fragment_descriptors,
                 ..
-            } => {
-                let descriptors = fragment_descriptors.as_ref().map_or(0, |items| {
-                    items
-                        .len()
-                        .saturating_mul(core::mem::size_of::<crate::ffi::DataFragmentDescriptor>())
-                        .saturating_add(
-                            items
-                                .iter()
-                                .map(|item| item.bytes.len())
-                                .fold(0_usize, usize::saturating_add),
-                        )
-                });
-                participant_id
-                    .len()
-                    .saturating_add(track_id.len())
-                    .saturating_add(publication_id.len())
-                    .saturating_add(data.len())
-                    .saturating_add(captured_at.as_ref().map_or(0, |stamp| stamp.clock.id.len()))
-                    .saturating_add(descriptors)
-            }
+            } => participant_id
+                .len()
+                .saturating_add(track_id.len())
+                .saturating_add(publication_id.len())
+                .saturating_add(data.len()),
             Self::SourceFailed { .. } => 0,
             Self::Discontinuity {
                 participant_id,
@@ -592,8 +569,6 @@ pub enum ResourceCommand {
     },
     DeclareDataPublication {
         spec: TrackSpec,
-        capture_clock: Option<crate::ffi::CaptureClock>,
-        record_dd: bool,
     },
     UpdatePublication {
         owner: u64,
@@ -748,8 +723,6 @@ pub struct TrackResources {
 struct OwnedDataPublication {
     owner: TrackOwner,
     delivery: DataDelivery,
-    capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
-    record_dd: bool,
     latest_send: u64,
     send_error: Option<(u64, crate::ffi::ErrorInfo)>,
 }
@@ -854,19 +827,6 @@ impl TrackResources {
         }
         publication.send_error = outcome;
         true
-    }
-
-    pub(crate) fn data_capture_clock(
-        &self,
-        track_id: &str,
-    ) -> Option<&pulsebeam_proto::state::DataV1CaptureClock> {
-        self.data_publications.get(track_id)?.capture_clock.as_ref()
-    }
-
-    pub(crate) fn data_record_dd(&self, track_id: &str) -> bool {
-        self.data_publications
-            .get(track_id)
-            .is_some_and(|publication| publication.record_dd)
     }
 
     pub(crate) fn data_receiver(
@@ -1001,31 +961,13 @@ impl TrackResources {
         &mut self,
         owner: TrackOwner,
         spec: &TrackSpec,
-        capture_clock: Option<crate::ffi::CaptureClock>,
-        record_dd: bool,
     ) -> Result<(), TrackResourceError> {
         spec.validate()?;
         let TrackSpec::Data { track_id, delivery } = spec else {
             return Err(TrackResourceError::WrongKind);
         };
-        let capture_clock = capture_clock.map(|clock| pulsebeam_proto::state::DataV1CaptureClock {
-            id: clock.id,
-            epoch: clock.epoch,
-        });
-        if capture_clock.as_ref().is_some_and(|clock| {
-            !pulsebeam_proto::state::validation::valid_data_capture_clock(clock)
-        }) {
-            return Err(ValidationError::Identifier {
-                field: "capture clock id",
-            }
-            .into());
-        }
         if let Some(current) = self.data_publications.get(track_id) {
-            return if current.owner == owner
-                && current.delivery == *delivery
-                && current.capture_clock == capture_clock
-                && current.record_dd == record_dd
-            {
+            return if current.owner == owner && current.delivery == *delivery {
                 Ok(())
             } else {
                 Err(TrackResourceError::AlreadyOwned)
@@ -1046,8 +988,6 @@ impl TrackResources {
             OwnedDataPublication {
                 owner,
                 delivery: *delivery,
-                capture_clock,
-                record_dd,
                 latest_send: 0,
                 send_error: None,
             },
@@ -2111,8 +2051,6 @@ impl TrackResources {
                             delivery: message.mode,
                             sequence: message.sequence,
                             data: message.payload.clone(),
-                            captured_at: None,
-                            fragment_descriptors: None,
                         },
                     );
                 }

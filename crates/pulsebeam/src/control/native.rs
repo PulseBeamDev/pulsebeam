@@ -117,7 +117,6 @@ pub(crate) enum ReceiveTransport {
 pub(crate) struct FabricDataReceiver {
     pub(crate) parameters: wire::SctpDataV1Parameters,
     pub(crate) incarnation: Option<std::num::NonZeroU64>,
-    pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
 }
 
 pub(crate) struct ReceiverPolicy {
@@ -194,20 +193,16 @@ fn receiver(
             Some(wire::track_binding::Transport::SctpDataV1(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
             let incarnation = match source.fabric_data_source() {
-                Some(source) if web && data.capture_clock.is_none() => Some(source),
+                Some(source) if web => Some(source),
                 None if data.byte_record => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
-            if data.record_dd {
-                return Err(wire::FailureCode::Incompatible);
-            }
             if !parameters.matches_delivery(data.delivery) {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
                 parameters: *parameters,
                 incarnation,
-                capture_clock: data.capture_clock.clone(),
             })))
         }
         (
@@ -271,7 +266,6 @@ pub(crate) struct DataPublication {
     pub(crate) track_id: TrackId,
     pub(crate) lane: DataLane,
     pub(crate) parameters: wire::SctpDataV1Parameters,
-    pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
     pub(crate) enabled: bool,
 }
 
@@ -293,12 +287,7 @@ pub(crate) enum Publication {
 impl Publication {
     pub(crate) fn execution_bytes(&self, spec_bytes: usize) -> usize {
         match self {
-            Self::Data(data) => Connection::native_data_execution_bytes(data.track_id.as_str())
-                .saturating_add(
-                    data.capture_clock
-                        .as_ref()
-                        .map_or(0, |clock| clock.id.len().saturating_mul(4)),
-                ),
+            Self::Data(data) => Connection::native_data_execution_bytes(data.track_id.as_str()),
             Self::Rtp(rtp) => Connection::native_rtp_execution_bytes(
                 spec_bytes,
                 rtp.binding.description().encodings.len(),
@@ -344,7 +333,6 @@ pub(crate) fn publication(
                     .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
                 lane,
                 parameters: *parameters,
-                capture_clock: data.capture_clock.clone(),
                 enabled,
             }))
         }

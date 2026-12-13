@@ -83,7 +83,6 @@ enum DataPublicationState {
 
 struct FabricPublisher {
     parameters: wire::SctpDataV1Parameters,
-    capture_clock: Option<wire::DataV1CaptureClock>,
     candidate: Option<PublicationKey>,
     source: Option<NonZeroU64>,
     direct: Option<DirectDataSource>,
@@ -461,7 +460,6 @@ impl Connection {
             track_id,
             lane,
             parameters,
-            capture_clock,
             enabled,
         } = plan;
         let Some(channel) =
@@ -472,7 +470,6 @@ impl Connection {
         };
         let fabric = Some(FabricPublisher {
             parameters,
-            capture_clock,
             candidate: None,
             source: None,
             direct: None,
@@ -797,22 +794,8 @@ impl Connection {
         let Some(admitted) = publication.admitted() else {
             return false;
         };
-        let data_v1_source = publication.fabric.as_ref().and_then(|fabric| fabric.source);
-        let capture_clock = publication
-            .fabric
-            .as_ref()
-            .and_then(|fabric| fabric.capture_clock.clone());
-        let track = if capture_clock.is_none() {
-            Track::byte_record(admitted.meta.clone(), publication.lane, data_v1_source)
-        } else {
-            Track::native_data_publication(
-                admitted.meta.clone(),
-                publication.lane,
-                data_v1_source,
-                capture_clock,
-                false,
-            )
-        };
+        let source = publication.fabric.as_ref().and_then(|fabric| fabric.source);
+        let track = Track::byte_record(admitted.meta.clone(), publication.lane, source);
         if first_admission {
             events.publish_track(track.clone());
         }

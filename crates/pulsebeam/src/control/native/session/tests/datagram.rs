@@ -173,8 +173,6 @@ fn complete_publication(
         },
         DataLane::Ordered,
         NonZeroU64::new(work.reference),
-        None,
-        false,
     );
     model
         .observe_completion(ExecutionCompletion {

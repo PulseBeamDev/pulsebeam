@@ -65,7 +65,6 @@ pub struct TopicSend {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicMessage {
-    pub captured_at: Option<crate::ffi::CaptureTimestamp>,
     pub room: String,
     pub topic: String,
     pub mode: DataDelivery,
