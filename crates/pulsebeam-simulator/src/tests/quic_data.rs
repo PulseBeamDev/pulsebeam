@@ -190,7 +190,7 @@ fn quic_key_picture_vp9_targets_decode_complete_pictures() {
 }
 
 #[test]
-fn quic_whole_vp9_preserves_encoded_units() {
+fn lite_whole_vp9_preserves_encoded_units() {
     run_media_witness(|_| Scenario::WholeVp9);
 }
 
@@ -534,12 +534,8 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
 }
 
 fn stage_rtp_source(publication_id: &str, mime: &str) -> pulsebeam_agent_core::RtpSource {
-    pulsebeam_agent_core::RtpSource::native_quic_baseline(
-        publication_id.into(),
-        "stage".into(),
-        mime,
-    )
-    .expect("stock native codec format")
+    pulsebeam_agent_core::RtpSource::stock(publication_id.into(), "stage".into(), mime)
+        .expect("stock native codec format")
 }
 
 fn stage_h264_source(publication_id: &str) -> pulsebeam_agent_core::RtpSource {
@@ -1175,6 +1171,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             | Scenario::MixedOpus { .. }
             | Scenario::MixedH264 { .. }
             | Scenario::Topics { .. }
+            | Scenario::WholeVp9
     ) {
         builder
     } else {

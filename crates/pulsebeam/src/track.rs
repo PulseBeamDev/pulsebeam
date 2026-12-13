@@ -1085,7 +1085,7 @@ mod fabric_video_monitor_tests {
         let Track::Video(video) = &mut track else {
             panic!("expected video")
         };
-        video.format = pulsebeam_proto::state::CodecFormat::native_quic_baseline("video/vp9");
+        video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
         let reader = video.clone();
         let publisher = PublisherAnchor {
             publication: video.meta.id,

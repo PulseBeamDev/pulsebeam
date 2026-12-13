@@ -152,6 +152,12 @@ impl Encoded {
         }
     }
 
+    pub fn whole(scope: MediaScope, codec: units::Codec) -> Self {
+        let mut reader = Self::new(scope, codec);
+        reader.decoder = reader.decoder.with_av1_whole_source();
+        reader
+    }
+
     pub fn poll(&mut self, at: Instant) -> Result<Option<units::Event<MediaScope>>, &'static str> {
         while let Some(released) = self.ordered.poll(at).map_err(|_| "clock regressed")? {
             let result = match released {

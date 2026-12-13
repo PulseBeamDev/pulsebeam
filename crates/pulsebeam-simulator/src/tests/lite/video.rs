@@ -55,16 +55,25 @@ async fn picture(
     client: &mut Client,
     reader: &mut packet_client::Encoded,
 ) -> Result<units::Unit<MediaScope>> {
+    let units::Event::Unit(unit) = encoded(client, reader).await? else {
+        anyhow::bail!("gap in local H.264 picture");
+    };
+    Ok(unit)
+}
+
+pub(in crate::tests) async fn encoded(
+    client: &mut Client,
+    reader: &mut packet_client::Encoded,
+) -> Result<units::Event<MediaScope>> {
     loop {
         if let Some(event) = reader
             .poll(Instant::now().into_std())
             .map_err(anyhow::Error::msg)?
         {
-            let units::Event::Unit(unit) = event else {
-                anyhow::bail!("gap in local H.264 picture");
-            };
-            ensure!(client.bindings()?.authorizes(unit.source));
-            return Ok(unit);
+            if let units::Event::Unit(unit) = &event {
+                ensure!(client.bindings()?.authorizes(unit.source));
+            }
+            return Ok(event);
         }
         let event = if let Some(deadline) = reader.ordered.deadline() {
             let Ok(event) = timeout_at(deadline.into(), next(client)).await else {
@@ -100,29 +109,42 @@ async fn send_picture(
         .packetize(0, sample.rtp_timestamp, sample.data.clone())
         .map_err(|error| anyhow::anyhow!("H.264 packetization: {error:?}"))?;
     for part in packets {
-        let mut packet = RtpPayload {
-            timestamp: part.timestamp,
-            marker: part.marker,
-            payload: part.payload.into(),
-            extensions: Vec::new(),
-        };
-        while let Err(rejected) = client
-            .bindings_mut()?
-            .sender(scope)
-            .submit(Instant::now().into(), packet)
-        {
-            ensure!(
-                rejected.reason == WriteError::WouldBlock,
-                "H.264 send: {:?}",
-                rejected.reason
-            );
-            packet = rejected.packet;
-            if let Ok(result) = timeout(Duration::from_millis(1), drive(client)).await {
-                result?;
-            }
-        }
+        submit(
+            client,
+            scope,
+            RtpPayload {
+                timestamp: part.timestamp,
+                marker: part.marker,
+                payload: part.payload.into(),
+                extensions: Vec::new(),
+            },
+        )
+        .await?;
     }
     drive(client).await
+}
+
+pub(in crate::tests) async fn submit(
+    client: &mut Client,
+    scope: MediaScope,
+    mut packet: RtpPayload,
+) -> Result<()> {
+    while let Err(rejected) = client
+        .bindings_mut()?
+        .sender(scope)
+        .submit(Instant::now().into(), packet)
+    {
+        ensure!(
+            rejected.reason == WriteError::WouldBlock,
+            "Lite RTP submission: {:?}",
+            rejected.reason
+        );
+        packet = rejected.packet;
+        if let Ok(result) = timeout(Duration::from_millis(1), drive(client)).await {
+            result?;
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::tests) async fn h264_exchange(

@@ -35,6 +35,15 @@ pub(crate) fn resolve_media(
     let PayloadFormat::Media { codec } = &profile.format else {
         return Err(Invalid);
     };
+    if codec.mime_type == "video/vp9"
+        && matches!(intent.action, Some(Action::Publication(_)))
+        && parameters
+            .encodings
+            .iter()
+            .any(|encoding| encoding.scalability_mode.is_none())
+    {
+        return Err(wire::FailureCode::Unsupported);
+    }
     let audio = wire::validation::validate_format(codec).map_err(|_| Invalid)?;
     let binding = Some(wire::TrackBinding {
         transport: Some(Transport::Rtp(parameters)),

@@ -44,7 +44,6 @@ impl ResolvedSource<'_> {
 pub(crate) struct ReceiverTarget {
     pub(crate) source: PublicationKey,
     pub(crate) source_room: String,
-    pub(crate) wait_for_source: bool,
 }
 
 pub(crate) enum PreparedResource {
@@ -186,13 +185,6 @@ pub(crate) fn receiver_target(
     Ok(ReceiverTarget {
         source,
         source_room: subscription.source_room.clone(),
-        wait_for_source: !matches!(
-            subscription
-                .binding
-                .as_ref()
-                .and_then(|binding| binding.transport.as_ref()),
-            Some(wire::track_binding::Transport::Rtp(_))
-        ),
     })
 }
 

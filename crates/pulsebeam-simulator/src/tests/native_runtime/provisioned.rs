@@ -243,7 +243,10 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
         Duration::from_millis(5),
         Duration::from_secs(20),
         root.path(),
-        RoutingFixture::DirectQuicPair,
+        match case {
+            QuicVideoCase::Whole(_) => RoutingFixture::Direct,
+            QuicVideoCase::Projected(_) => RoutingFixture::DirectQuicPair,
+        },
         None,
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
@@ -291,7 +294,7 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
         Ok(())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("two-node QUIC video: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("two-node video: {error:#}"))
 }
 
 fn provisioned_video_pair(

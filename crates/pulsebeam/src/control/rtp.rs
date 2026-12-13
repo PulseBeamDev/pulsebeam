@@ -63,7 +63,7 @@ pub(crate) fn quic_capabilities(directional_video_dd: bool) -> wire::RtpCapabili
     wire::RtpCapabilities {
         codecs: media
             .iter()
-            .filter_map(|mime| wire::CodecFormat::native_quic_baseline(mime))
+            .filter_map(|mime| wire::CodecFormat::stock(mime))
             .map(|format| wire::RtpCodecCapability {
                 format: Some(format),
                 ..Default::default()
@@ -74,6 +74,11 @@ pub(crate) fn quic_capabilities(directional_video_dd: bool) -> wire::RtpCapabili
 }
 
 pub(crate) fn capabilities() -> wire::RtpCapabilities {
+    use wire::RtpScalabilityMode::{L1t1, L1t3};
+    let feedback = wire::RtcpFeedback::TransportCc.as_str();
+    let mut h264 = video_capability("video/h264", feedback, [L1t1, L1t3]);
+    h264.feedback
+        .push(wire::RtcpFeedback::CcmFir.as_str().into());
     wire::RtpCapabilities {
         codecs: vec![
             wire::RtpCodecCapability {
@@ -82,33 +87,9 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
                 rtx_supported: false,
                 scalability_modes: vec![],
             },
-            wire::RtpCodecCapability {
-                format: Some(wire::CodecFormat::stock_h264()),
-                feedback: vec![
-                    wire::RtcpFeedback::TransportCc.as_str().into(),
-                    wire::RtcpFeedback::Nack.as_str().into(),
-                    wire::RtcpFeedback::NackPli.as_str().into(),
-                    wire::RtcpFeedback::CcmFir.as_str().into(),
-                ],
-                rtx_supported: true,
-                scalability_modes: vec![
-                    wire::RtpScalabilityMode::L1t1.as_str().into(),
-                    wire::RtpScalabilityMode::L1t3.as_str().into(),
-                ],
-            },
-            stock_av1_capability(wire::RtcpFeedback::TransportCc.as_str()),
-            wire::RtpCodecCapability {
-                format: wire::CodecFormat::native_quic_baseline("video/vp9"),
-                feedback: vec![
-                    wire::RtcpFeedback::TransportCc.as_str().into(),
-                    wire::RtcpFeedback::Nack.as_str().into(),
-                    wire::RtcpFeedback::NackPli.as_str().into(),
-                ],
-                rtx_supported: true,
-                scalability_modes: spatial_dd_modes()
-                    .map(|mode| mode.as_str().into())
-                    .collect(),
-            },
+            h264,
+            stock_av1_capability(feedback),
+            video_capability("video/vp9", feedback, spatial_dd_modes()),
         ],
         header_extensions: vec![
             wire::RtpHeaderExtensionType::RtpHeaderExtensionMid
@@ -154,36 +135,34 @@ pub(crate) fn bootstrap_capabilities(
     }
 }
 
-fn stock_av1_capability(packet_feedback: &str) -> wire::RtpCodecCapability {
+fn video_capability(
+    mime: &str,
+    packet_feedback: &str,
+    modes: impl IntoIterator<Item = wire::RtpScalabilityMode>,
+) -> wire::RtpCodecCapability {
     wire::RtpCodecCapability {
-        format: Some(wire::CodecFormat {
-            mime_type: "video/av1".into(),
-            clock_rate: 90_000,
-            channels: None,
-            parameters: STOCK_AV1_PARAMETERS
-                .iter()
-                .map(|&(name, value)| wire::CodecParameter {
-                    name: name.into(),
-                    value: value.into(),
-                })
-                .collect(),
-        }),
+        format: wire::CodecFormat::stock(mime),
         feedback: vec![
+            packet_feedback.into(),
             wire::RtcpFeedback::Nack.as_str().into(),
             wire::RtcpFeedback::NackPli.as_str().into(),
-            packet_feedback.into(),
         ],
         rtx_supported: true,
-        scalability_modes: std::iter::once(wire::RtpScalabilityMode::L1t1)
-            .chain(spatial_dd_modes())
-            .map(|mode| mode.as_str().into())
-            .collect(),
+        scalability_modes: modes.into_iter().map(|mode| mode.as_str().into()).collect(),
     }
 }
 
 fn spatial_dd_modes() -> std::array::IntoIter<wire::RtpScalabilityMode, 2> {
     use wire::RtpScalabilityMode::{L2t1, L3t1};
     [L2t1, L3t1].into_iter()
+}
+
+fn stock_av1_capability(feedback: &str) -> wire::RtpCodecCapability {
+    video_capability(
+        "video/av1",
+        feedback,
+        std::iter::once(wire::RtpScalabilityMode::L1t1).chain(spatial_dd_modes()),
+    )
 }
 
 fn av1_rfc8888_capabilities() -> wire::RtpCapabilities {

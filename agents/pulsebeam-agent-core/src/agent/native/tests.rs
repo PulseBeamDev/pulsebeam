@@ -973,7 +973,7 @@ fn quic_reserves_nonreused_payload_ids_without_rtc_effects() {
         .rtp
         .codecs
         .push(state::RtpCodecCapability {
-            format: state::CodecFormat::native_quic_baseline("video/vp9"),
+            format: state::CodecFormat::stock("video/vp9"),
             ..Default::default()
         });
     session
@@ -981,7 +981,7 @@ fn quic_reserves_nonreused_payload_ids_without_rtc_effects() {
         .rtp
         .codecs
         .push(state::RtpCodecCapability {
-            format: state::CodecFormat::native_quic_baseline("video/h264"),
+            format: state::CodecFormat::stock("video/h264"),
             ..Default::default()
         });
     assert!(quic_rtp_binding(session, &video, None, h264_dd, None, &mut ids).is_none());

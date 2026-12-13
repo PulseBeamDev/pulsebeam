@@ -15,7 +15,10 @@ pub(crate) fn select(
     offer: &DirectionalCapabilities,
 ) -> Result<(ProfileTable, RtpCapabilities), InvalidProfile> {
     offer.validate()?;
-    let edge = super::capabilities();
+    use wire::RtpScalabilityMode::{L1t1, L1t3};
+    let mut edge = super::capabilities();
+    edge.codecs
+        .push(super::video_capability("video/vp8", CCFB, [L1t1, L1t3]));
     let mut profiles = Vec::new();
     let mut rtc = RtpCapabilities {
         codecs: Vec::new(),

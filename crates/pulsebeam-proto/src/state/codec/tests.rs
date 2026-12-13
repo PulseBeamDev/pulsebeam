@@ -1465,7 +1465,7 @@ fn capability_identity_uses_typed_defaults_without_guessing_unsupported_formats(
         Err(ValidationError::Format)
     );
     whole.kind = Some(track::Kind::Video(VideoTrack {
-        format: CodecFormat::native_quic_baseline("video/av1"),
+        format: CodecFormat::stock("video/av1"),
         av1_whole_source: true,
         guarantees_video_dd: false,
     }));

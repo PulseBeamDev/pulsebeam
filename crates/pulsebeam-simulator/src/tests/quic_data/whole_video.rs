@@ -3,29 +3,22 @@ use std::{
     time::Duration,
 };
 
+use crate::tests::lite;
 use anyhow::{Context, Result, ensure};
 use pulsebeam_agent_core::media::units::{
     Access, Cause, Codec, Depacketizer, Dependency, Event, OrderedPacket,
 };
-use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-use pulsebeam_agent_quic::{
-    executor::{
-        rtp::{SendPacket, SendPacketError},
-        timed::{Policy, Receive},
-    },
-    fabric::Profile,
-};
+use pulsebeam_agent_core::{DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent};
+use pulsebeam_agent_lite::bindings::RtpPayload;
 use pulsebeam_rtc_simulation::{
     DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImage, EncodedImageFrameType,
     EncodedVideoBuffer, Environment, OwnedVideoDecoder, OwnedVideoDecoderSettings, RawVideoFrame,
     SdpVideoFormat, VideoDecoderFactoryHandle,
 };
-use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
+use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
-use super::{
-    DatagramAdmission, pinned_video, sim_placement, sim_quic_agent_with_placement, stage_rtp_source,
-};
+use super::{pinned_video, stage_rtp_source};
 
 const TRACK: &str = "whole-camera";
 const PICTURES: usize = 20;
@@ -39,12 +32,12 @@ pub(in crate::tests) enum Capture {
 }
 
 impl Capture {
-    fn format(self) -> (Profile, Codec, &'static str, &'static str) {
+    fn format(self) -> (Codec, &'static str, &'static str) {
         match self {
-            Self::H264 => (Profile::H264, Codec::H264, "video/h264", "H264"),
-            Self::Vp8 => (Profile::Vp8, Codec::Vp8, "video/vp8", "VP8"),
-            Self::Vp9 => (Profile::Vp9, Codec::Vp9, "video/vp9", "VP9"),
-            Self::Av1 => (Profile::Av1, Codec::Av1, "video/av1", "AV1"),
+            Self::H264 => (Codec::H264, "video/h264", "H264"),
+            Self::Vp8 => (Codec::Vp8, "video/vp8", "VP8"),
+            Self::Vp9 => (Codec::Vp9, "video/vp9", "VP9"),
+            Self::Av1 => (Codec::Av1, "video/av1", "AV1"),
         }
     }
 
@@ -87,14 +80,10 @@ pub(in crate::tests) async fn prove_whole_video(
     publisher_token: &str,
     viewer_token: &str,
 ) -> Result<()> {
-    let (profile, codec, mime, name) = case.format();
-    let connect = |endpoint: Endpoint, token| {
-        sim_quic_agent_with_placement(endpoint.placement, local, token, sim_placement)
-    };
-    let mut publisher = connect(source_edge, publisher_token)?;
-    publisher.configure_video_codec(TRACK, profile)?;
-    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
+    let (codec, mime, name) = case.format();
+    let intent = DesiredState {
+        revision: 2,
+        connected: true,
         publications: vec![PublicationIntent {
             slot: TRACK.into(),
             track_id: TRACK.into(),
@@ -102,22 +91,12 @@ pub(in crate::tests) async fn prove_whole_video(
             active: true,
         }],
         ..Default::default()
-    }))?;
-    publisher.command(AgentCommand::Join("stage".into()))?;
-    let source = timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(source) = publisher.rtp_publication(MediaKind::Video, TRACK) {
-                return anyhow::Ok(source);
-            }
-            publisher
-                .turn()
-                .await
-                .map_err(|e| anyhow::anyhow!("{name} publisher setup: {e:?}"))?;
-        }
-    })
-    .await
-    .with_context(|| format!("{name} publication not installed"))??;
-    ensure!(publisher.quic_peer() == Some(source_edge.edge));
+    };
+    let mut publisher =
+        lite::join_at(source_edge.placement, local, publisher_token, mime, intent).await?;
+    let target = LiteResource::MediaPublication(MediaSlot::LocalVideo(TRACK.into()));
+    let (source, id, _) = lite::installed(&mut publisher, &target).await?;
+    ensure!(publisher.bootstrap_peer == Some(source_edge.edge));
 
     let (wire, index) = case.wire();
     let mut capture =
@@ -159,105 +138,62 @@ pub(in crate::tests) async fn prove_whole_video(
     let send = async {
         let mut start = Instant::now();
         let mut next = start;
-        let mut sequence = 0_u32;
         let mut rtp_offset = 0_u32;
         let cycle_ticks = u32::try_from(expected.len())? * 3000;
         let cycle = Duration::from_micros(u64::from(cycle_ticks) * 1000 / 90);
         loop {
             for (elapsed, packet) in &packets {
                 let send_at = (start + *elapsed).max(next);
-                while Instant::now() < send_at {
-                    pulsebeam_runtime::select! {
-                        () = sleep_until(send_at) => break,
-                        result = publisher.turn() => result.map_err(|e| anyhow::anyhow!("{name} pacing: {e:?}"))?,
-                    }
+                if let Ok(result) = timeout_at(send_at, lite::drive(&mut publisher)).await {
+                    result?;
                 }
-                loop {
-                    match publisher.send_rtp(
-                        &source,
-                        SendPacket {
-                            sequence,
-                            timestamp: packet.timestamp.wrapping_add(rtp_offset),
-                            marker: packet.marker,
-                            extensions: &[],
-                            payload: packet.payload,
-                        },
-                    ) {
-                        Ok(()) => break,
-                        Err(SendPacketError::Datagram(
-                            DatagramAdmission::ControlTurn | DatagramAdmission::Full,
-                        )) => {}
-                        Err(e) => anyhow::bail!("{name} replay: {e:?}"),
-                    }
-                    publisher
-                        .turn()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{name} send progress: {e:?}"))?;
+                lite::submit(
+                    &mut publisher,
+                    source,
+                    RtpPayload {
+                        timestamp: packet.timestamp.wrapping_add(rtp_offset),
+                        marker: packet.marker,
+                        extensions: vec![],
+                        payload: packet.payload.to_vec().into(),
+                    },
+                )
+                .await?;
+                let admitted = Instant::now();
+                if admitted > send_at {
+                    start += admitted - send_at;
                 }
-                sequence = sequence.wrapping_add(1);
-                next = Instant::now() + Duration::from_millis(1);
+                next = admitted + Duration::from_millis(1);
             }
             start += cycle;
             rtp_offset = rtp_offset.wrapping_add(cycle_ticks);
         }
     };
     let receive = async {
-        let id = source.publication_id();
-        let mut receiver = connect(viewer_edge, viewer_token)?;
-        receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 1,
-            video: vec![pinned_video(id.to_owned())],
-            rtp_sources: vec![stage_rtp_source(id, mime)],
+        let intent = DesiredState {
+            revision: 2,
+            connected: true,
+            video: vec![pinned_video(id.clone())],
+            rtp_sources: vec![stage_rtp_source(&id, mime)],
             ..Default::default()
-        }))?;
-        receiver.command(AgentCommand::Join("stage".into()))?;
-        let binding = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(binding) = receiver.rtp_subscription(MediaKind::Video, id) {
-                    return anyhow::Ok(binding);
-                }
-                receiver
-                    .turn()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{name} receiver setup: {e:?}"))?;
-            }
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "{name} subscription not installed on {}: {:?}",
-                viewer_edge.edge,
-                receiver.snapshot()
-            )
-        })??;
-        ensure!(receiver.quic_peer() == Some(viewer_edge.edge));
-        receiver
-            .attach_encoded(
-                binding,
-                Policy::Freshness {
-                    reorder: Duration::from_millis(40),
-                    max_age: Duration::from_millis(250),
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("{name} encoded receive setup: {e:?}"))?;
-
+        };
+        let mut receiver =
+            lite::join_at(viewer_edge.placement, local, viewer_token, mime, intent).await?;
+        let (binding, observed, _) = lite::installed_within(
+            &mut receiver,
+            &LiteResource::VideoSubscription(0),
+            Duration::from_secs(5),
+        )
+        .await?;
+        ensure!(observed == id && receiver.bootstrap_peer == Some(viewer_edge.edge));
+        let mut reader = packet_client::Encoded::whole(binding, codec);
         let mut decoder = NativeDecoder::new(name)?;
         let mut index = 0;
         let mut previous = None;
         while index < PICTURES {
-            let event = loop {
-                if let Some(event) = receiver.next_encoded(binding) {
-                    break event;
-                }
-                receiver
-                    .turn()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{name} receive progress: {e:?}"))?;
-            };
-            let unit = match event {
-                Receive::Media(Event::Unit(unit)) => unit,
+            let unit = match lite::encoded(&mut receiver, &mut reader).await? {
+                Event::Unit(unit) => unit,
                 // A cold WAN branch can start in the middle of a picture.
-                Receive::Media(Event::Discontinuity(gap))
+                Event::Discontinuity(gap)
                     if index == 0 && matches!(gap.cause, Cause::MissingBoundary) =>
                 {
                     continue;

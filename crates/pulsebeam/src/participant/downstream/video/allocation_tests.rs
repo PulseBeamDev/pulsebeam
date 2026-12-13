@@ -98,7 +98,7 @@ fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
     let video = track.as_video_mut().unwrap();
     // A catalog clone may predate the authenticated WAN capability.
     assert!(!video.guarantees_video_dd);
-    video.format = pulsebeam_proto::state::CodecFormat::native_quic_baseline("video/vp9");
+    video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
     let publisher = PublisherAnchor {
         publication: video.meta.id,
         connection: video.meta.connection_id,

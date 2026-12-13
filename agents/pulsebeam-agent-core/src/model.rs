@@ -113,8 +113,8 @@ pub struct RtpSourceParameter {
 
 impl RtpSource {
     /// Describe a stock source by its out-of-band publication ID, room and MIME type.
-    pub fn native_quic_baseline(publication_id: String, room: String, mime: &str) -> Option<Self> {
-        let format = pulsebeam_proto::state::CodecFormat::native_quic_baseline(mime)?;
+    pub fn stock(publication_id: String, room: String, mime: &str) -> Option<Self> {
+        let format = pulsebeam_proto::state::CodecFormat::stock(mime)?;
         Some(Self::new(publication_id, room, format))
     }
 

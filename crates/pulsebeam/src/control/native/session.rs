@@ -1702,7 +1702,9 @@ impl NativeSession {
             return Err(failure(wire::FailureCode::Incompatible));
         }
         let Some(source) = source.filter(super::ResolvedSource::is_available) else {
-            if work.logical_owner.is_some() || !target.wait_for_source {
+            // Exact subscriptions can precede the peer's publication image.
+            // A selector, in contrast, must still name its resolved live source.
+            if work.logical_owner.is_some() {
                 return Err(failure(wire::FailureCode::ResourceGone));
             }
             let source = target.source;

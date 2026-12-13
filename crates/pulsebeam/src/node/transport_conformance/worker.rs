@@ -508,8 +508,7 @@ pub(super) async fn witness(
     let publication = source.publication_id().to_owned();
     let mut sources = Vec::new();
     let source_facts = |id: &str, mime: &str| -> Result<RtpSource> {
-        RtpSource::native_quic_baseline(id.into(), ROOM.into(), mime)
-            .context("native source format")
+        RtpSource::stock(id.into(), ROOM.into(), mime).context("native source format")
     };
     let mut rtp_sources = vec![source_facts(&publication, "audio/opus")?];
     for video in &VIDEO {

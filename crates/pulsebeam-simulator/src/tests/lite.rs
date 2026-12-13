@@ -17,7 +17,7 @@ use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 mod topics;
 pub(super) use topics::exchange as topic_exchange;
 mod video;
-pub(super) use video::{h264_exchange, video_samples};
+pub(super) use video::{encoded, h264_exchange, submit, video_samples};
 
 fn native(
     address: SocketAddr,
@@ -59,7 +59,17 @@ impl Signaling for Placement {
 }
 
 async fn join(address: SocketAddr, token: &str, intent: DesiredState) -> Result<Box<Client>> {
-    let mut client = Client::join(
+    join_at(address, address.ip(), token, "video/h264", intent).await
+}
+
+pub(super) async fn join_at(
+    address: SocketAddr,
+    local: std::net::IpAddr,
+    token: &str,
+    mime: &str,
+    intent: DesiredState,
+) -> Result<Box<Client>> {
+    let mut client = Client::join_with_video(
         &Placement,
         AgentConfig {
             endpoint: format!("https://{address}"),
@@ -68,8 +78,9 @@ async fn join(address: SocketAddr, token: &str, intent: DesiredState) -> Result<
             log_level: Default::default(),
         },
         "stage",
-        address.ip(),
+        local,
         JoinCheck::Ordinary,
+        pulsebeam_proto::state::CodecFormat::stock(mime).context("unsupported stock format")?,
     )
     .await?;
     client.command(AgentCommand::ReplaceDesired(intent))?;
@@ -79,7 +90,7 @@ async fn join(address: SocketAddr, token: &str, intent: DesiredState) -> Result<
     Ok(client)
 }
 
-async fn next(client: &mut Client) -> Result<Event> {
+pub(super) async fn next(client: &mut Client) -> Result<Event> {
     loop {
         match client.turn(Instant::now(), |_, _, event, update| Some((event, update)))? {
             Turn::Observed((event, update)) => {
@@ -107,17 +118,25 @@ async fn next(client: &mut Client) -> Result<Event> {
     }
 }
 
-async fn drive(client: &mut Client) -> Result<()> {
+pub(super) async fn drive(client: &mut Client) -> Result<()> {
     loop {
         next(client).await?;
     }
 }
 
-async fn installed(
+pub(super) async fn installed(
     client: &mut Client,
     target: &LiteResource,
 ) -> Result<(MediaScope, String, u32)> {
-    timeout(Duration::from_secs(2), async {
+    installed_within(client, target, Duration::from_secs(2)).await
+}
+
+pub(super) async fn installed_within(
+    client: &mut Client,
+    target: &LiteResource,
+    budget: Duration,
+) -> Result<(MediaScope, String, u32)> {
+    timeout(budget, async {
         loop {
             if let Some((_, live)) = client.bindings()?.live_target(target) {
                 return Ok((

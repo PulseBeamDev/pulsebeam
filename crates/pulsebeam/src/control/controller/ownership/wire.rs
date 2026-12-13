@@ -597,7 +597,7 @@ mod tests {
         let Some(track::Kind::Video(video)) = fact.descriptor.kind.as_mut() else {
             panic!("expected video");
         };
-        video.format = CodecFormat::native_quic_baseline("video/vp9");
+        video.format = CodecFormat::stock("video/vp9");
         assert!(matches!(encode(&endpoints, bare_vp9), Err(Error::Invalid)));
         let ladder = crate::rtp::monitor::MeasuredTargetLadder {
             context: crate::route::fabric::local::DecodeTargetRateContext {
@@ -653,7 +653,7 @@ mod tests {
         let Some(track::Kind::Video(video)) = fact.descriptor.kind.as_mut() else {
             panic!("expected video");
         };
-        video.format = CodecFormat::native_quic_baseline("video/vp8");
+        video.format = CodecFormat::stock("video/vp8");
         let image = encode(&endpoints, bare_vp8).unwrap();
         assert_eq!(
             decode_wan(&image).unwrap().wan.sources.as_ref(),

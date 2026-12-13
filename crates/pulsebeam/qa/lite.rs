@@ -56,11 +56,13 @@ pub enum JoinCheck {
 
 pub struct Client {
     ip: IpAddr,
+    video: wire::CodecFormat,
     pub agent: Agent,
     pub control: ResourceControl,
     pub carriers: BTreeMap<Generation, Carrier>,
     pub last_physical_delete: Option<HttpRequest>,
     pub clock_origin: Instant,
+    pub bootstrap_peer: Option<std::net::SocketAddr>,
 }
 
 pub type Carrier = packet_client::Leg<pulsebeam_udp::UdpSocket>;
@@ -73,13 +75,34 @@ impl Client {
         ip: IpAddr,
         check: JoinCheck,
     ) -> Result<Box<Self>> {
+        Self::join_with_video(
+            http,
+            config,
+            room,
+            ip,
+            check,
+            wire::CodecFormat::stock_h264(),
+        )
+        .await
+    }
+
+    pub async fn join_with_video(
+        http: &impl Signaling,
+        config: AgentConfig,
+        room: &str,
+        ip: IpAddr,
+        check: JoinCheck,
+        video: wire::CodecFormat,
+    ) -> Result<Box<Self>> {
         let mut peer = Box::new(Self {
             ip,
+            video,
             agent: Agent::new_lite(config)?,
             control: ResourceControl::default(),
             carriers: BTreeMap::new(),
             last_physical_delete: None,
             clock_origin: Instant::now(),
+            bootstrap_peer: None,
         });
         peer.command(AgentCommand::Join(room.into()))?;
         peer.lifecycle(http, check, false).await?;
@@ -103,7 +126,8 @@ impl Client {
         while let Some(effect) = self.agent.next_effect() {
             match effect {
                 Effect::Lite(LiteEffect::Prepare { generation }) => {
-                    let (socket, attempt, association) = Self::prepare(generation, self.ip).await?;
+                    let (socket, attempt, association) =
+                        Self::prepare(generation, self.ip, self.video.clone()).await?;
                     let capabilities = Box::new(attempt.capabilities().clone());
                     prepared = Some((socket, attempt));
                     self.event(HostEvent::Lite(LiteEvent::Prepared {
@@ -116,21 +140,18 @@ impl Client {
                 Effect::Http(HttpEffect::Request {
                     operation, request, ..
                 }) => {
-                    let expected = match request.method {
-                        HttpMethod::Post => 201,
-                        HttpMethod::Patch | HttpMethod::Delete => 204,
-                    };
                     ensure!(
                         !replacing || request.method != HttpMethod::Delete,
                         "replacement deleted its predecessor over HTTPS"
                     );
                     let response = http.exchange(&request).await?;
-                    ensure!(
-                        response.status == expected,
-                        "unexpected Lite HTTP status {}",
-                        response.status
-                    );
-                    if request.method == HttpMethod::Post {
+                    if request.method != HttpMethod::Post {
+                        ensure!(
+                            response.status == 204,
+                            "unexpected Lite HTTP status {}",
+                            response.status
+                        );
+                    } else if response.status == 201 {
                         let location = response
                             .headers
                             .iter()
@@ -149,7 +170,10 @@ impl Client {
                             body: Vec::new(),
                         });
                     }
-                    if check == JoinCheck::ReplayPost && request.method == HttpMethod::Post {
+                    if check == JoinCheck::ReplayPost
+                        && request.method == HttpMethod::Post
+                        && response.status == 201
+                    {
                         let repeated = http.exchange(&request).await?;
                         ensure!(
                             repeated.status == response.status
@@ -201,7 +225,11 @@ impl Client {
                             let at =
                                 udp::receive(&mut socket, &mut session, Instant::now().into())?;
                             match session.poll_output(at)? {
-                                Output::Send(write) => udp::submit(&mut socket, write)?,
+                                Output::Send(write) => {
+                                    let peer = write.datagram()?.remote;
+                                    udp::submit(&mut socket, write)?;
+                                    self.bootstrap_peer = Some(peer);
+                                }
                                 Output::Event(event) if event.connected() => {
                                     ensure!(
                                         check != JoinCheck::RefuseFingerprint,
@@ -271,7 +299,12 @@ impl Client {
                 Effect::Lite(LiteEffect::Reconcile { generation }) => {
                     self.install(generation)?;
                 }
-                Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
+                Effect::Timer(TimerEffect::Schedule { timer, after })
+                    if after.is_zero() || prepared.is_some() =>
+                {
+                    if !after.is_zero() {
+                        pulsebeam_runtime::time::sleep(after).await;
+                    }
                     self.event(HostEvent::Timer(TimerEvent::Fired { timer }))?;
                 }
                 Effect::Http(HttpEffect::Cancel { .. })
@@ -286,6 +319,7 @@ impl Client {
     async fn prepare(
         generation: Generation,
         ip: IpAddr,
+        video: wire::CodecFormat,
     ) -> Result<(
         pulsebeam_udp::UdpSocket,
         ClientAttempt,
@@ -311,13 +345,10 @@ impl Client {
                     ..Default::default()
                 },
                 wire::RtpCodecCapability {
-                    format: Some(wire::CodecFormat::stock_h264()),
+                    format: Some(video),
                     feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
                     rtx_supported: true,
-                    scalability_modes: vec![
-                        wire::RtpScalabilityMode::L1t1.as_str().into(),
-                        wire::RtpScalabilityMode::L1t3.as_str().into(),
-                    ],
+                    ..Default::default()
                 },
             ],
             header_extensions: vec![
@@ -333,7 +364,7 @@ impl Client {
         };
         let directional = DirectionCapabilities {
             rtp,
-            extension_forms: vec![ExtensionForm::OneByte],
+            extension_forms: vec![ExtensionForm::Mixed, ExtensionForm::OneByte],
             byte_record: Some(ByteRecordCapability {
                 clock_rate: wire::validation::BYTE_RECORD_CLOCK_RATE,
                 rtx_supported: true,

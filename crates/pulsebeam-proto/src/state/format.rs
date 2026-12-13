@@ -62,9 +62,9 @@ impl CodecFormat {
         }))
     }
 
-    /// Format envelope for a stock single-primary native QUIC media source.
+    /// Format envelope for a stock single-primary RTP source.
     /// A peer must still negotiate the codec and any required extensions.
-    pub fn native_quic_baseline(mime: &str) -> Option<Self> {
+    pub fn stock(mime: &str) -> Option<Self> {
         use codec_format::Codec;
         Some(match mime {
             "audio/opus" => Self::stock_opus(),

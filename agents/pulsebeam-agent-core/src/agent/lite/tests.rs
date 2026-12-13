@@ -223,6 +223,48 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
 }
 
 #[test]
+fn raw_video_resolves_only_an_unambiguous_send_format() {
+    let mut agent = agent();
+    agent
+        .command(AgentCommand::ReplaceDesired(DesiredState {
+            revision: 2,
+            connected: true,
+            publications: vec![PublicationIntent {
+                slot: "camera".into(),
+                kind: MediaKind::Video,
+                track_id: "video".into(),
+                active: true,
+            }],
+            ..Default::default()
+        }))
+        .unwrap();
+    let control = control(1);
+    let table = profiles();
+    let mut send = table.get(4, Direction::ClientToEdge).unwrap().clone();
+    let mut receive = table.get(3, Direction::EdgeToClient).unwrap().clone();
+    receive.format = PayloadFormat::Media {
+        codec: wire::CodecFormat::stock_h264(),
+    };
+    for mime in ["video/vp8", "video/vp9", "video/av1"] {
+        send.format = PayloadFormat::Media {
+            codec: wire::CodecFormat::stock(mime).unwrap(),
+        };
+        let agreed = ProfileTable::new(vec![receive.clone(), send.clone()]).unwrap();
+        let targets = agent.lite_targets(ROOM, "me", &agreed, &control);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].profile_id(), send.id);
+    }
+    receive.direction = Direction::ClientToEdge;
+    receive.payload_type = 112;
+    let ambiguous = ProfileTable::new(vec![receive, send]).unwrap();
+    assert!(
+        agent
+            .lite_targets(ROOM, "me", &ambiguous, &control)
+            .is_empty()
+    );
+}
+
+#[test]
 fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
     let profiles = profiles();
     let mut agent = agent();

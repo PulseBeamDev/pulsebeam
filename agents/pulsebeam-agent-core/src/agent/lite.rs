@@ -11,7 +11,6 @@ use pulsebeam_proto::{
 use super::{Agent, Session, Transport, lite_lifecycle::DataPublication};
 use crate::{
     DataDelivery, Generation, MediaKind, MediaSlot, TrackOwner, TrackSelector,
-    VideoCodecRequirement,
     resource_control::{BindingChange, Error, ResourceControl, TrackIntent, refusal_failure},
 };
 
@@ -321,12 +320,9 @@ impl Agent {
         };
         let mut targets = Vec::new();
         for desired in &self.desired.publications {
-            let video = self
-                .resources
-                .publication_video_codec(&desired.track_id)
-                .unwrap_or(VideoCodecRequirement::H264);
-            let Some(id) = profile(Direction::ClientToEdge, &|format| {
-                let PayloadFormat::Media { codec } = format else {
+            let requirement = self.resources.publication_video_codec(&desired.track_id);
+            let mut candidates = profiles.for_direction(Direction::ClientToEdge).filter(|p| {
+                let PayloadFormat::Media { codec } = &p.format else {
                     return false;
                 };
                 match desired.kind {
@@ -334,11 +330,18 @@ impl Agent {
                         codec.known_codec(),
                         Some(wire::codec_format::Codec::Opus(_))
                     ),
-                    MediaKind::Video => video.matches(codec),
+                    MediaKind::Video => {
+                        codec.mime_type.starts_with("video/")
+                            && requirement.is_none_or(|video| video.matches(codec))
+                    }
                 }
-            }) else {
+            });
+            // A raw publication has no encoder to choose for it. Never infer
+            // its payload syntax from the order of the negotiated profiles.
+            let (Some(selected), None) = (candidates.next(), candidates.next()) else {
                 continue;
             };
+            let id = selected.id;
             targets.push(publication(
                 LiteResource::MediaPublication(desired.media_slot()),
                 &desired.track_id,

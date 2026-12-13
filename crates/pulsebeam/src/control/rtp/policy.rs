@@ -51,7 +51,7 @@ pub(crate) fn publication(
                 .is_some_and(|encoding| encoding.rid.is_some())
         || parameters.encodings.iter().any(|encoding| {
             let mode = encoding.scalability_mode.as_deref();
-            if profile == Profile::Vp9 {
+            if profile == Profile::Vp9 && mode.is_some() {
                 return !dependency_descriptor || !spatial_dd_mode(mode);
             }
             mode.is_some_and(|mode| {
