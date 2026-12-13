@@ -486,8 +486,8 @@ std::unique_ptr<SimulatedAsyncTcpSocket> ConnectTcpSocket(
   std::lock_guard lock(network->mutex);
   const auto first = requested.port() == 0 ? 49152 : requested.port();
   const auto last = requested.port() == 0 ? 65535 : requested.port();
-  for (std::uint32_t port = first; port <= last; ++port) {
-    const webrtc::SocketAddress local(ip, static_cast<int>(port));
+  for (int port = first; port <= last; ++port) {
+    const webrtc::SocketAddress local(ip, port);
     const auto found = network->tcp_sockets.find(local);
     if (found != network->tcp_sockets.end() && !found->second.expired())
       continue;

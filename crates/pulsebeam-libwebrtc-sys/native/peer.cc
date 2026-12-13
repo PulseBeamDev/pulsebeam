@@ -1,5 +1,4 @@
 #include "pulsebeam-webrtc-sys/native/peer.h"
-#include "api/data_channel_event_observer_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/sctp_transport_interface.h"
 #include "pulsebeam-webrtc-sys/native/audio.h"
@@ -74,21 +73,15 @@ namespace {
 enum EventKind : std::uint8_t {
   kNoEvent = 0,
   kOperationComplete = 1,
-  kIceCandidate = 2,
   kConnectionState = 3,
   kSignalingState = 4,
   kIceGatheringState = 5,
-  kNegotiationNeeded = 6,
   kIceCandidateError = 7,
   kClosed = 8,
   kDataChannel = 9,
   kTrack = 10,
   kTrackRemoved = 11,
   kStatsReport = 12,
-  kLegacyIceConnectionState = 13,
-  kStandardizedIceConnectionState = 14,
-  kIceCandidateRemoved = 15,
-  kRenegotiationNeeded = 21, kIceReceiving = 22, kChannelMessage = 24,
 };
 
 constexpr std::uint8_t kClosedError = 255;
@@ -221,12 +214,10 @@ struct EventState {
   }
 
   static bool Advisory(std::uint8_t kind) {
-    return (kind >= kConnectionState && kind <= kNegotiationNeeded) ||
-        (kind >= kRenegotiationNeeded && kind <= kIceReceiving);
+    return kind >= kConnectionState && kind <= kIceGatheringState;
   }
   static std::size_t ControlBytes(const FfiPeerEvent& event) {
-    return event.channel_message.label.size() + event.channel_message.data.size() +
-           event.sdp.size() + event.sdp_mid.size() + event.candidate.size() +
+    return event.sdp.size() +
            event.address.size() + event.url.size() + event.message.size();
   }
   bool PushControlLocked(FfiPeerEvent event) {
@@ -463,35 +454,11 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
     state_->RemoveReceiver(std::move(receiver));
   }
 
-  void OnRenegotiationNeeded() override {
-    FfiPeerEvent event{}; event.kind = kRenegotiationNeeded; state_->Push(std::move(event));
-  }
-  void OnIceConnectionReceivingChange(bool receiving) override {
-    FfiPeerEvent event{}; event.kind = kIceReceiving; event.state = receiving; state_->Push(std::move(event));
-  }
-  void OnNegotiationNeededEvent(std::uint32_t event_id) override {
-    FfiPeerEvent event;
-    event.kind = kNegotiationNeeded;
-    event.event_id = event_id;
-    state_->Push(std::move(event));
-  }
-
   void OnConnectionChange(
       webrtc::PeerConnectionInterface::PeerConnectionState state) override {
     FfiPeerEvent event;
     event.kind = kConnectionState;
     event.state = static_cast<std::uint8_t>(state);
-    state_->Push(std::move(event));
-  }
-
-  void OnIceConnectionChange(webrtc::PeerConnectionInterface::IceConnectionState state) override {
-    FfiPeerEvent event; event.kind = kLegacyIceConnectionState;
-    event.ice_state = static_cast<std::int32_t>(state);
-    state_->Push(std::move(event));
-  }
-  void OnStandardizedIceConnectionChange(webrtc::PeerConnectionInterface::IceConnectionState state) override {
-    FfiPeerEvent event; event.kind = kStandardizedIceConnectionState;
-    event.ice_state = static_cast<std::int32_t>(state);
     state_->Push(std::move(event));
   }
 
@@ -503,26 +470,8 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
     state_->Push(std::move(event));
   }
 
-  void OnIceCandidate(const webrtc::IceCandidate* candidate) override {
-    if (candidate == nullptr) {
-      return;
-    }
-    FfiPeerEvent event;
-    event.kind = kIceCandidate;
-    event.sdp_mid = PeerTextBytes(candidate->sdp_mid());
-    event.sdp_mline_index = candidate->sdp_mline_index();
-    event.candidate = PeerTextBytes(candidate->ToString());
-    state_->Push(std::move(event));
-  }
-
-  void OnIceCandidateRemoved(const webrtc::IceCandidate* candidate) override {
-    if (!candidate) return;
-    FfiPeerEvent event; event.kind = kIceCandidateRemoved;
-    event.sdp_mid = PeerTextBytes(candidate->sdp_mid());
-    event.sdp_mline_index = candidate->sdp_mline_index();
-    event.candidate = PeerTextBytes(candidate->ToString());
-    state_->Push(std::move(event));
-  }
+  // PulseBeam signals the complete applied description, never trickled candidates.
+  void OnIceCandidate(const webrtc::IceCandidate*) override {}
 
   void OnIceCandidateError(const std::string& address,
                            int port,
@@ -539,25 +488,6 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
     state_->Push(std::move(event));
   }
 
- private:
-  std::shared_ptr<EventState> state_;
-};
-
-class PeerChannelMessageObserver : public webrtc::DataChannelEventObserverInterface {
- public:
-  explicit PeerChannelMessageObserver(std::shared_ptr<EventState> state) : state_(std::move(state)) {}
-  void OnMessage(const Message& message) override {
-    FfiPeerEvent event{}; event.kind = kChannelMessage;
-    auto& value = event.channel_message;
-    value.unix_timestamp_ms = message.unix_timestamp_ms();
-    value.datachannel_id = message.datachannel_id();
-    value.label = PeerTextBytes(message.label());
-    value.direction = static_cast<std::uint8_t>(message.direction());
-    value.data_type = static_cast<std::uint8_t>(message.data_type());
-    value.data.reserve(message.data().size());
-    for (auto byte : message.data()) value.data.push_back(byte);
-    state_->Push(std::move(event));
-  }
  private:
   std::shared_ptr<EventState> state_;
 };
@@ -837,7 +767,7 @@ class ObservedCall final : public webrtc::Call {
     return actual_->network_thread();
   }
   webrtc::TaskQueueBase* worker_thread() const override {
-    return actual_->worker_thread();
+    return actual_->network_thread();
   }
 
  private:
@@ -1560,10 +1490,6 @@ bool peer_restart_ice(const NativePeerConnection& peer) noexcept {
   });
 }
 
-bool peer_should_fire_negotiation_needed(const NativePeerConnection& peer,
-                                         std::uint32_t event_id) noexcept {
-  return peer.state()->peer->ShouldFireNegotiationNeededEvent(event_id);
-}
 
 static FfiDtlsStatus DtlsStatus(
     const webrtc::scoped_refptr<webrtc::DtlsTransportInterface>& transport) {
@@ -1621,26 +1547,6 @@ FfiSctpStatus peer_sctp_status(const NativePeerConnection& peer) noexcept {
   });
 }
 
-std::uint8_t peer_observe_channel_messages(const NativePeerConnection& peer, bool enabled) noexcept {
-  const auto& state = peer.state();
-  // A network callback may be entered while signaling is synchronously
-  // waiting for network. Do not reverse that invoke edge or pump SDK work.
-  if (state->network_thread->IsCurrent() && !state->signaling_thread->IsCurrent())
-    return 2;
-  const bool invoked = state->signaling_thread->BlockingCall([&] {
-    if (state->closed) return false;
-    std::unique_ptr<webrtc::DataChannelEventObserverInterface> observer;
-    if (enabled) observer = std::make_unique<PeerChannelMessageObserver>(state->events);
-    state->peer->SetDataChannelEventObserver(std::move(observer));
-    return true;
-  });
-  // SDK installation is posted to network. Fence ordinary caller replacement.
-  // Caller-owned controlled roles must execute their own posted SDK task;
-  // entering a nested pump here would introduce hidden progress.
-  if (invoked && !state->network_thread->IsCurrent())
-    state->network_thread->BlockingCall([] {});
-  return invoked ? 0 : 1;
-}
 std::uint8_t peer_set_local_description_auto(const NativePeerConnection& peer,
     std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
@@ -1704,25 +1610,6 @@ FfiPeerEvent peer_take_event(const NativePeerConnection& peer) noexcept {
 }
 FfiPeerEventObservation peer_event_observation(const NativePeerConnection& peer) noexcept {
   return peer.state()->events->Observation();
-}
-bool test_peer_candidate_observation(const NativePeerConnection &peer, rust::Slice<const std::uint8_t> mid, std::int32_t index, rust::Slice<const std::uint8_t> sdp, bool removed) noexcept {
-  auto candidate = webrtc::IceCandidate::Create(
-      std::string_view(reinterpret_cast<const char *>(mid.data()), mid.size()), index,
-      std::string_view(reinterpret_cast<const char *>(sdp.data()), sdp.size()));
-  if (!candidate) return false;
-  PeerObserver observer(peer.state()->events);
-  if (removed) observer.OnIceCandidateRemoved(candidate.get());
-  else observer.OnIceCandidate(candidate.get());
-  return true;
-}
-bool test_peer_ice_observations(const NativePeerConnection &peer, std::int32_t legacy, std::int32_t standardized, std::uint32_t repetitions) noexcept {
-  if (legacy < 0 || legacy > 7 || standardized < 0 || standardized > 7) return false;
-  PeerObserver observer(peer.state()->events);
-  for (std::uint32_t i = 0; i < repetitions; ++i) {
-    observer.OnIceConnectionChange(static_cast<webrtc::PeerConnectionInterface::IceConnectionState>(legacy));
-    observer.OnStandardizedIceConnectionChange(static_cast<webrtc::PeerConnectionInterface::IceConnectionState>(standardized));
-  }
-  return true;
 }
 // Binding-only unit hook: exercise the provided observer callback methods,
 // not a transport/media claim or a simulated native protocol implementation.

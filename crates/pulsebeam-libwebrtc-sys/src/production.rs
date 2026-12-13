@@ -23,11 +23,10 @@ use crate::{
     CodecError, DataChannel, DataChannelConfiguration, DataChannelError, DataChannelEvent,
     DataChannelMessage, DataChannelSendResult, EncodedAudioFrame, EncodedAudioSink,
     EncodedAudioSource, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoInput,
-    EncodedVideoSink, EncodedVideoSource, IceCandidate, OperationCompletion, OperationId,
-    PeerConnection, PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind,
-    PeerStatsSnapshot, RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpTransceiver,
-    RtpTransceiverDirection, SessionDescription, VideoCodecFormat, VideoRateControl,
-    readiness::Readiness,
+    EncodedVideoSink, EncodedVideoSource, OperationCompletion, OperationId, PeerConnection,
+    PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot,
+    RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverDirection,
+    SessionDescription, VideoCodecFormat, VideoRateControl, readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -234,23 +233,11 @@ impl MediaSink {
 /// Owned peer notifications. Resource arrivals contain IDs, not local handles.
 #[derive(Debug)]
 pub enum SessionEvent {
-    RenegotiationNeeded,
-    IceConnectionReceivingChanged(bool),
-    DataChannelMessage(crate::PeerDataChannelMessage),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
-    IceCandidate(IceCandidate),
-    IceCandidateBytes(crate::IceCandidateBytes),
-    IceCandidateRemoved(IceCandidate),
-    IceCandidateRemovedBytes(crate::IceCandidateBytes),
     ConnectionStateChanged(crate::ConnectionState),
     SignalingStateChanged(crate::SignalingState),
     IceGatheringStateChanged(crate::IceGatheringState),
-    IceConnectionStateChanged(crate::PeerIceConnectionState),
-    StandardizedIceConnectionStateChanged(crate::PeerIceConnectionState),
-    NegotiationNeeded {
-        event_id: u32,
-    },
     IceCandidateError {
         address: String,
         port: i32,
@@ -649,14 +636,6 @@ impl<R: SessionRuntime> Session<R> {
         self.check_open()?;
         self.peer(peer)?.restart_ice()
     }
-    pub fn should_fire_negotiation_needed(
-        &mut self,
-        peer: SessionPeerId,
-        event_id: u32,
-    ) -> Result<bool, PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.should_fire_negotiation_needed(event_id)
-    }
     pub fn set_local_description_auto(
         &mut self,
         peer: SessionPeerId,
@@ -690,15 +669,6 @@ impl<R: SessionRuntime> Session<R> {
     pub fn sctp_dtls_status(&self, peer: SessionPeerId) -> Result<Option<DtlsStatus>, PeerError> {
         let status = crate::ffi::peer_sctp_dtls_status(self.peer(peer)?.inner.native());
         Ok(DtlsStatus::from_native(status))
-    }
-    pub fn set_data_channel_message_observation(
-        &mut self,
-        peer: SessionPeerId,
-        enabled: bool,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peer(peer)?
-            .set_data_channel_message_observation(enabled)
     }
     pub fn create_answer(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::create_answer)
@@ -1540,34 +1510,6 @@ impl<R: SessionRuntime> Session<R> {
         Ok(self.senders.get(&sender).ok_or_else(missing)?.value.id())
     }
 
-    pub fn sender_media_type(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<crate::MediaType, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .media_type())
-    }
-
-    /// Initial encodings are independent complete SDK value copies, not a
-    /// GetParameters transaction or a reliable seed for a reused sender.
-    pub fn sender_initial_encodings(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Vec<crate::RtpEncodingParameters>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .init_send_encodings())
-    }
-
     /// Entire actual SDK snapshot; each successful SDK get starts a fresh
     /// transaction, invalidating older snapshots for a subsequent native set.
     pub fn get_sender_parameters(
@@ -1595,19 +1537,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .set_parameters(parameters)
     }
-    pub fn set_receiver_jitter_buffer_minimum_delay(
-        &mut self,
-        receiver: SessionReceiverId,
-        seconds: Option<f64>,
-    ) -> Result<(), crate::RtpReceiverOperationError> {
-        self.check_open()?;
-        self.receivers
-            .get(&receiver)
-            .ok_or_else(missing)?
-            .value
-            .set_jitter_buffer_minimum_delay(seconds)
-    }
-
     pub fn transceiver_applied_local_cname(
         &mut self,
         transceiver: SessionTransceiverId,
@@ -1699,32 +1628,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .value
             .stopping())
-    }
-
-    pub fn transceiver_receptive(
-        &mut self,
-        transceiver: SessionTransceiverId,
-    ) -> Result<bool, PeerError> {
-        Ok(self
-            .transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .receptive())
-    }
-
-    pub fn fired_direction(
-        &mut self,
-        transceiver: SessionTransceiverId,
-    ) -> Result<Option<crate::RtpTransceiverDirectionValue>, PeerError> {
-        Ok(self
-            .transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .fired_direction())
     }
 
     pub fn direction_value(
@@ -2138,93 +2041,13 @@ impl<R: SessionRuntime> Drop for Session<R> {
 #[cfg(test)]
 mod retention_tests {
     use super::*;
-    use crate::{ConnectionState, PeerIceConnectionState, SignalingState, ffi};
+    use crate::{SignalingState, ffi};
     use std::rc::Rc;
 
     fn threaded_peer() -> (Session, SessionPeerId) {
         let mut session = Session::new(SessionConfig::default()).unwrap();
         let peer = session.create_peer(Default::default()).unwrap();
         (session, peer)
-    }
-    #[test]
-    fn candidate_arrival_and_removal_keep_native_bytes_and_index_normalization() {
-        let (mut session, peer) = threaded_peer();
-        let mid = [0xff, 0];
-        let mut sdp = b"candidate:".to_vec();
-        sdp.push(0xfe);
-        sdp.extend_from_slice(b" 1 udp 123 127.0.0.1 10000 typ host");
-        for removed in [false, true] {
-            assert!(ffi::test_peer_candidate_observation(
-                session.peer(peer).unwrap().inner.native(),
-                &mid,
-                i32::MAX,
-                &sdp,
-                removed
-            ));
-            let bytes = match session.try_peer_event(peer).unwrap().unwrap() {
-                SessionEvent::IceCandidateBytes(bytes) if !removed => bytes,
-                SessionEvent::IceCandidateRemovedBytes(bytes) if removed => bytes,
-                event => panic!("unexpected native candidate observation: {event:?}"),
-            };
-            assert_eq!(bytes.sdp_mid, mid);
-            assert_eq!(bytes.sdp_mline_index, -1); // Actual SDK constructor normalization.
-            assert!(bytes.candidate.contains(&0xfe));
-        }
-        assert_eq!(
-            session
-                .peer_event_observation(peer)
-                .unwrap()
-                .retained_control_events,
-            0
-        );
-        session.close_peer(peer).unwrap();
-    }
-    #[test]
-    fn ice_callbacks_are_distinct_callback_time_controls_with_existing_bounds() {
-        let (mut session, peer) = threaded_peer();
-        assert!(ffi::test_peer_ice_observations(
-            session.peer(peer).unwrap().inner.native(),
-            2,
-            3,
-            200
-        ));
-        let observation = session.peer_event_observation(peer).unwrap();
-        assert_eq!(observation.retained_control_events, 128);
-        assert_eq!(observation.dropped_control_events, 272);
-        assert_eq!(
-            session.peer_connection_state(peer).unwrap(),
-            ConnectionState::New
-        );
-        for _ in 0..64 {
-            assert!(matches!(
-                session.try_peer_event(peer).unwrap(),
-                Some(SessionEvent::IceConnectionStateChanged(
-                    PeerIceConnectionState::Connected
-                ))
-            ));
-            assert!(matches!(
-                session.try_peer_event(peer).unwrap(),
-                Some(SessionEvent::StandardizedIceConnectionStateChanged(
-                    PeerIceConnectionState::Completed
-                ))
-            ));
-        }
-        assert!(session.try_peer_event(peer).unwrap().is_none());
-        assert_eq!(
-            session
-                .peer_event_observation(peer)
-                .unwrap()
-                .retained_control_events,
-            0
-        );
-        assert_eq!(
-            session
-                .peer_event_observation(peer)
-                .unwrap()
-                .admitted_operations,
-            0
-        );
-        session.close_peer(peer).unwrap();
     }
     #[test]
     fn arrival_id_collision_does_not_retire_pending_stats() {

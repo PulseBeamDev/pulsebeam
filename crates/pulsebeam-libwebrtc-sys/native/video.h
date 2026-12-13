@@ -259,9 +259,6 @@ bool rtp_transceiver_stopped(
 std::int32_t rtp_transceiver_media_type(
     const NativeRtpTransceiver& transceiver) noexcept;
 bool rtp_transceiver_stopping(const NativeRtpTransceiver& transceiver) noexcept;
-bool rtp_transceiver_receptive(const NativeRtpTransceiver& transceiver) noexcept;
-bool rtp_transceiver_fired_direction(
-    const NativeRtpTransceiver& transceiver, std::int32_t& direction) noexcept;
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
     const NativeRtpTransceiver& transceiver,
     rust::Slice<const FfiRtpCodecRef> values) noexcept;
@@ -281,7 +278,6 @@ bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpR
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept;
 bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept;
 std::uint32_t rtp_sender_ssrc(const NativeRtpSender& sender) noexcept;
-std::int32_t rtp_sender_media_type(const NativeRtpSender& sender) noexcept;
 rust::Vec<std::uint8_t> rtp_receiver_id_bytes(const NativeRtpReceiver&) noexcept;
 rust::String rtp_sender_id(const NativeRtpSender& sender) noexcept;
 std::unique_ptr<NativeRtcError> rtp_sender_generate_keyframe(

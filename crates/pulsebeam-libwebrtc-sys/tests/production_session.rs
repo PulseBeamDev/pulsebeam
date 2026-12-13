@@ -280,15 +280,6 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             }
         }
         for (_, receiver) in &observed.arrivals {
-            for delay in [Some(0.0), Some(f64::INFINITY), None] {
-                session
-                    .set_receiver_jitter_buffer_minimum_delay(*receiver, delay)
-                    .unwrap();
-            }
-            assert_eq!(
-                session.set_receiver_jitter_buffer_minimum_delay(*receiver, Some(f64::NAN)),
-                Err(pulsebeam_webrtc_sys::RtpReceiverOperationError::UnsafeDelayNaN)
-            );
             session.attach_encoded_audio(*receiver).unwrap();
         }
         for transceiver in outgoing
@@ -1459,11 +1450,6 @@ fn migrated_actor_preserves_native_signaling_choices() {
     .unwrap();
     thread::spawn(move || {
         let mut session = session;
-        assert!(
-            !session
-                .should_fire_negotiation_needed(alice, u32::MAX)
-                .unwrap()
-        );
         session.restart_ice(alice).unwrap();
         let operation = session.create_offer(alice).unwrap();
         let restart = finish(&mut session, alice, operation).unwrap();

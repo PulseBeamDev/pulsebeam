@@ -52,6 +52,7 @@ pub(super) mod ffi {
         num_temporal_layers: i32,
         has_scale_resolution_down_by: bool,
         scale_resolution_down_by: f64,
+        has_scale_resolution_down_to: bool,
         active: bool,
         has_scalability_mode: bool,
         scalability_mode: Vec<u8>,
@@ -77,10 +78,6 @@ pub(super) mod ffi {
     struct FfiRtpCodecParameter {
         key: Vec<u8>,
         value: Vec<u8>,
-    }
-    struct FfiRtpResolutionPair {
-        first: i32,
-        second: i32,
     }
     #[derive(Default)]
     struct FfiRtcEventPayload {
@@ -348,17 +345,7 @@ pub(super) mod ffi {
         pending_operations: u32,
     }
 
-    struct FfiPeerChannelMessage {
-        unix_timestamp_ms: i64,
-        datachannel_id: i32,
-        label: Vec<u8>,
-        direction: u8,
-        data_type: u8,
-        data: Vec<u8>,
-    }
     struct FfiPeerEvent {
-        channel_message: FfiPeerChannelMessage,
-        ice_state: i32,
         stats_report: UniquePtr<NativeRtcStatsReport>,
         stats_timestamp_us: i64,
         kind: u8,
@@ -366,14 +353,10 @@ pub(super) mod ffi {
         has_description: bool,
         sdp_type: u8,
         state: u8,
-        event_id: u32,
-        sdp_mline_index: i32,
         port: i32,
         error_code: i32,
         error_type: u8,
         sdp: Vec<u8>,
-        sdp_mid: Vec<u8>,
-        candidate: Vec<u8>,
         address: String,
         url: String,
         message: Vec<u8>,
@@ -650,7 +633,6 @@ pub(super) mod ffi {
         fn peer_dtls_status(peer: &NativePeerConnection, mid: &[u8]) -> FfiDtlsStatus;
         fn peer_sctp_status(peer: &NativePeerConnection) -> FfiSctpStatus;
         fn peer_sctp_dtls_status(peer: &NativePeerConnection) -> FfiDtlsStatus;
-        fn peer_observe_channel_messages(peer: &NativePeerConnection, enabled: bool) -> u8;
         fn rtp_receiver_track_id(receiver: &NativeRtpReceiver, id: &mut Vec<u8>) -> bool;
         fn rtp_sender_set_track_enabled(sender: &NativeRtpSender, enabled: &mut bool) -> bool;
         type NativeVideoTrack;
@@ -703,11 +685,6 @@ pub(super) mod ffi {
             error: &mut String,
         ) -> bool;
         fn rtp_sender_parameters_value(sender: &NativeRtpSender) -> UniquePtr<NativeRtpParameters>;
-        fn rtp_receiver_set_jitter_buffer_minimum_delay(
-            receiver: &NativeRtpReceiver,
-            present: bool,
-            seconds: f64,
-        ) -> bool;
         fn rtp_parameters_rtcp(value: &NativeRtpParameters) -> FfiRtcpParametersFields;
         fn rtp_parameters_encodings_len(value: &NativeRtpParameters) -> usize;
         fn rtp_parameters_encodings_get(
@@ -720,7 +697,6 @@ pub(super) mod ffi {
             element: &NativeRtpEncoding,
         );
         type NativeRtpEncoding;
-        type NativeRtpEncodingList;
         fn rtp_encoding_default() -> UniquePtr<NativeRtpEncoding>;
         fn rtp_encoding_clone(source: &NativeRtpEncoding) -> UniquePtr<NativeRtpEncoding>;
         fn rtp_encoding_assign(target: Pin<&mut NativeRtpEncoding>, source: &NativeRtpEncoding);
@@ -754,37 +730,7 @@ pub(super) mod ffi {
             present: bool,
             mode: &[u8],
         );
-        fn rtp_encoding_scale_to(value: &NativeRtpEncoding) -> UniquePtr<NativeRtpResolution>;
-        fn rtp_encoding_set_scale_to(
-            value: Pin<&mut NativeRtpEncoding>,
-            resolution: &NativeRtpResolution,
-        );
-        fn rtp_encoding_clear_scale_to(value: Pin<&mut NativeRtpEncoding>);
-        fn rtp_encoding_list_len(values: &NativeRtpEncodingList) -> usize;
-        fn rtp_encoding_list_get(
-            values: &NativeRtpEncodingList,
-            index: usize,
-        ) -> UniquePtr<NativeRtpEncoding>;
-        fn rtp_sender_initial_encodings(
-            sender: &NativeRtpSender,
-        ) -> UniquePtr<NativeRtpEncodingList>;
-
         fn rtp_media_type_string(type_code: i32, valid: &mut bool) -> String;
-        type NativeRtpResolution;
-        fn rtp_resolution_new(width: i32, height: i32) -> UniquePtr<NativeRtpResolution>;
-        fn rtp_resolution_clone(source: &NativeRtpResolution) -> UniquePtr<NativeRtpResolution>;
-        fn rtp_resolution_assign(
-            target: Pin<&mut NativeRtpResolution>,
-            source: &NativeRtpResolution,
-        );
-        fn rtp_resolution_equal(lhs: &NativeRtpResolution, rhs: &NativeRtpResolution) -> bool;
-        fn rtp_resolution_width(value: &NativeRtpResolution) -> i32;
-        fn rtp_resolution_height(value: &NativeRtpResolution) -> i32;
-        fn rtp_resolution_set_width(value: Pin<&mut NativeRtpResolution>, width: i32);
-        fn rtp_resolution_set_height(value: Pin<&mut NativeRtpResolution>, height: i32);
-        fn rtp_resolution_pixel_count(value: &NativeRtpResolution, valid: &mut bool) -> i32;
-        fn rtp_resolution_to_pair(value: &NativeRtpResolution) -> FfiRtpResolutionPair;
-
         include!("pulsebeam-webrtc-sys/native/stats.h");
         type NativeRtcStatsReport;
         fn rtc_stats_report_json(value: &NativeRtcStatsReport, bytes: &mut Vec<u8>) -> bool;
@@ -998,7 +944,6 @@ pub(super) mod ffi {
         fn peer_create_offer(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_create_answer(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_restart_ice(peer: &NativePeerConnection) -> bool;
-        fn peer_should_fire_negotiation_needed(peer: &NativePeerConnection, event_id: u32) -> bool;
         fn peer_set_local_description_auto(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_request_stats(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_request_sender_stats(
@@ -1033,19 +978,6 @@ pub(super) mod ffi {
         ) -> u8;
         fn peer_take_event(peer: &NativePeerConnection) -> FfiPeerEvent;
         fn peer_event_observation(peer: &NativePeerConnection) -> FfiPeerEventObservation;
-        fn test_peer_candidate_observation(
-            peer: &NativePeerConnection,
-            mid: &[u8],
-            index: i32,
-            sdp: &[u8],
-            removed: bool,
-        ) -> bool;
-        fn test_peer_ice_observations(
-            peer: &NativePeerConnection,
-            legacy: i32,
-            standardized: i32,
-            repetitions: u32,
-        ) -> bool;
         fn test_peer_control_observations(
             peer: &NativePeerConnection,
             message_bytes: u32,
@@ -1297,11 +1229,6 @@ pub(super) mod ffi {
         fn rtp_transceiver_stopped(transceiver: &NativeRtpTransceiver) -> bool;
         fn rtp_transceiver_media_type(transceiver: &NativeRtpTransceiver) -> i32;
         fn rtp_transceiver_stopping(transceiver: &NativeRtpTransceiver) -> bool;
-        fn rtp_transceiver_receptive(transceiver: &NativeRtpTransceiver) -> bool;
-        fn rtp_transceiver_fired_direction(
-            transceiver: &NativeRtpTransceiver,
-            direction: &mut i32,
-        ) -> bool;
         fn rtp_transceiver_mid(transceiver: &NativeRtpTransceiver, mid: &mut String) -> bool;
         fn peer_rtp_transceiver_applied_local_cname(
             peer: &NativePeerConnection,
@@ -1319,7 +1246,6 @@ pub(super) mod ffi {
         ) -> bool;
         fn media_type_to_string(kind: i32, name: &mut String) -> bool;
         fn rtp_sender_ssrc(sender: &NativeRtpSender) -> u32;
-        fn rtp_sender_media_type(sender: &NativeRtpSender) -> i32;
         fn rtp_sender_generate_keyframe(
             sender: &NativeRtpSender,
             peer: &NativePeerConnection,

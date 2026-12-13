@@ -33,8 +33,6 @@ struct Events {
     complete: HashMap<(SessionPeerId, OperationId), Option<SessionDescription>>,
     gathered: HashSet<SessionPeerId>,
     channels: Vec<(SessionPeerId, SessionChannelId, Vec<u8>)>,
-    messages: Vec<(SessionPeerId, PeerDataChannelMessage)>,
-    renegotiation: HashSet<SessionPeerId>,
     receivers: Vec<(SessionPeerId, SessionReceiverId)>,
 }
 impl Events {
@@ -42,10 +40,6 @@ impl Events {
         for peer in peers {
             while let Some(event) = session.try_peer_event(peer).unwrap() {
                 match event {
-                    SessionEvent::DataChannelMessage(value) => self.messages.push((peer, value)),
-                    SessionEvent::RenegotiationNeeded => {
-                        self.renegotiation.insert(peer);
-                    }
                     SessionEvent::Track { receiver, .. } => self.receivers.push((peer, receiver)),
                     SessionEvent::OperationComplete(done) => {
                         assert!(
@@ -114,10 +108,7 @@ impl Wake for NetworkDrop {
         self.owner.update(|owner| {
             if let Some(mut session) = owner.take() {
                 self.rejected.update(|rejected| {
-                    *rejected = session
-                        .set_data_channel_message_observation(self.peer, false)
-                        .err()
-                        .map(|e| e.kind);
+                    *rejected = session.close_peer(self.peer).err().map(|error| error.kind);
                 });
                 drop(session);
                 self.finished.set(true, Ordering::SeqCst);
@@ -132,15 +123,6 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         session.create_peer(PeerConfiguration::default()).unwrap(),
         session.create_peer(PeerConfiguration::default()).unwrap(),
     ];
-    for peer in peers {
-        session
-            .set_data_channel_message_observation(peer, true)
-            .unwrap();
-    }
-    let start = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
     let label = b"actor\xff\0".to_vec();
     let protocol = b"protocol\x80\0".to_vec();
     let outgoing = session
@@ -219,24 +201,6 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
             }
             if !completed || !received { wait(&mut session); }
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while events.messages.len() < 2 {
-            events.drain(&mut session, peers);
-            assert!(Instant::now() < deadline, "missing native send/receive observation");
-            if events.messages.len() < 2 {
-                wait_native_tick();
-            }
-        }
-        assert_eq!(events.messages.len(), 2);
-        for (peer, logged) in &events.messages {
-            assert_eq!(logged.label, expected_label);
-            assert_eq!(logged.message, message);
-            assert_eq!(logged.datachannel_id, session.channel_configuration(if *peer == peers[0] { outgoing } else { incoming }).unwrap().id.unwrap());
-            assert_eq!(logged.direction, if *peer == peers[0] { DataChannelMessageDirection::Send } else { DataChannelMessageDirection::Receive });
-            assert!(logged.unix_timestamp_ms >= start);
-            assert!(logged.unix_timestamp_ms <= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64);
-        }
-        assert!(events.renegotiation.contains(&peers[0]));
         let operation = session.request_stats(peers[1]).unwrap();
         assert!(session.request_stats(peers[1]).is_err());
         let snapshot = loop {
@@ -246,20 +210,19 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         };
         assert!(snapshot.records().iter().any(|record| matches!(record, PeerStatsRecord::DataChannel(value)
             if value.label.as_deref() == Some(expected_label.as_slice()) && value.protocol.as_deref() == Some(protocol.as_slice()) && value.bytes_received == Some(3))));
-        // Both directions/kinds, independent channel delivery and bounded log
-        // overflow. Disable fences callbacks but retains already-copied values.
         let reverse = DataChannelMessage::binary([0x80, 0, 0xff, 4]);
         assert_eq!(session.send(incoming, reverse.clone()).unwrap(), DataChannelSendResult::Sent);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            events.drain(&mut session, peers);
-            if events.messages.iter().filter(|(_, m)| m.message == reverse).count() == 2 { break; }
-            assert!(Instant::now() < deadline);
-            wait_native_tick();
+            match session.try_channel_event(outgoing).unwrap() {
+                Some(DataChannelEvent::Message(message)) => {
+                    assert_eq!(message, reverse);
+                    break;
+                }
+                Some(_) => continue,
+                None => wait(&mut session),
+            }
         }
-        let mut reverse_delivered = false;
-        while let Some(event) = session.try_channel_event(outgoing).unwrap() { if let DataChannelEvent::Message(m) = event { assert_eq!(m, reverse); reverse_delivered = true; } }
-        assert!(reverse_delivered);
         for peer in peers { events.drain(&mut session, peers); assert_eq!(session.peer_event_observation(peer).unwrap().dropped_control_events, 0); }
         let before = session.channel_counters(incoming).unwrap().messages_received;
         for i in 0..200_u16 {
@@ -269,26 +232,11 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
             assert!(Instant::now() < deadline);
             wait_native_tick();
         }
-        for peer in peers { session.set_data_channel_message_observation(peer, false).unwrap(); }
-        let copied = events.messages.len();
+        // Payloads are queued only on the channel. A burst cannot fill the
+        // peer control queue or evict an accepted operation result.
         events.drain(&mut session, peers);
-        assert!(events.messages.len() > copied, "disable discarded queued copies");
-        for peer in peers { assert!(session.peer_event_observation(peer).unwrap().dropped_control_events > 0); }
-        while session.try_channel_event(incoming).unwrap().is_some() {}
-        let before = session.channel_counters(incoming).unwrap().messages_received;
-        let disabled = DataChannelMessage::binary(b"disabled observer still delivers".to_vec());
-        assert_eq!(session.send(outgoing, disabled.clone()).unwrap(), DataChannelSendResult::Sent);
-        while session.channel_counters(incoming).unwrap().messages_received == before {
-            assert!(Instant::now() < deadline);
-            wait_native_tick();
-        }
-        events.drain(&mut session, peers);
-        assert!(!events.messages.iter().any(|(_, m)| m.message == disabled));
-        let mut disabled_delivered = false;
-        while let Some(event) = session.try_channel_event(incoming).unwrap() { if let DataChannelEvent::Message(m) = event { assert_eq!(m, disabled); disabled_delivered = true; } }
-        assert!(disabled_delivered);
+        for peer in peers { assert_eq!(session.peer_event_observation(peer).unwrap().dropped_control_events, 0); }
         for channel in [outgoing, incoming] { while session.try_channel_event(channel).unwrap().is_some() {} }
-        session.set_data_channel_message_observation(peers[0], true).unwrap();
         let owner = Shared::new(CallbackState::default());
         owner.update(|owner| *owner = Some(session));
         let finished = Shared::<CallbackFlag>::default();
@@ -321,8 +269,8 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         }
         assert_eq!(
             rejected.read(|kind| *kind),
-            Some(PeerErrorKind::UnsupportedOperation),
-            "did not enter the actual SDK network role"
+            Some(PeerErrorKind::InvalidState),
+            "callback attempted synchronous native teardown"
         );
         assert!(owner.read(Option::is_none));
         loop {

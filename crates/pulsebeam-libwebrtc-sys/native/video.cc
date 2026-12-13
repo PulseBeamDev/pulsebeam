@@ -1403,16 +1403,6 @@ std::int32_t rtp_transceiver_media_type(const NativeRtpTransceiver& transceiver)
 bool rtp_transceiver_stopping(const NativeRtpTransceiver& transceiver) noexcept {
   return transceiver.state()->transceiver->stopping();
 }
-bool rtp_transceiver_receptive(const NativeRtpTransceiver& transceiver) noexcept {
-  return transceiver.state()->transceiver->receptive();
-}
-bool rtp_transceiver_fired_direction(
-    const NativeRtpTransceiver& transceiver, std::int32_t& direction) noexcept {
-  const auto value = transceiver.state()->transceiver->fired_direction();
-  if (!value) return false;
-  direction = static_cast<std::int32_t>(*value);
-  return true;
-}
 std::unique_ptr<NativeRtcError> rtp_transceiver_set_codec_preferences_value(
     const NativeRtpTransceiver& transceiver,
     rust::Slice<const FfiRtpCodecRef> values) noexcept {
@@ -1518,11 +1508,6 @@ bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept {
   name = rust::String(value.data(), value.size());
   return true;
 }
-std::unique_ptr<NativeRtpEncodingList> rtp_sender_initial_encodings(const NativeRtpSender& sender) noexcept {
-  // The sender proxy executes this getter on signaling and returns SDK value
-  // copies. Subsequent list/value ownership has no engine origin affinity.
-  return std::make_unique<NativeRtpEncodingList>(sender.state()->sender->init_send_encodings());
-}
 namespace {
 bool VideoParameterConsumptionSafe(const std::vector<webrtc::RtpEncodingParameters>& encodings) {
   for (const auto& encoding : encodings) {
@@ -1557,14 +1542,10 @@ bool rtp_sender_set_parameters(const NativeRtpSender& sender,
 std::unique_ptr<NativeRtpParameters> rtp_sender_parameters_value(const NativeRtpSender& sender) noexcept {
   // NativeRtpSender holds the stock signaling-thread proxy; the blocking
   // getter returns the entire SDK value and starts its actual transaction.
-  // Do not consult/update the legacy overlay cache or call GetParameters twice.
   return std::make_unique<NativeRtpParameters>(sender.state()->sender->GetParameters());
 }
 std::uint32_t rtp_sender_ssrc(const NativeRtpSender& sender) noexcept {
   return sender.state()->sender->ssrc();
-}
-std::int32_t rtp_sender_media_type(const NativeRtpSender& sender) noexcept {
-  return static_cast<std::int32_t>(sender.state()->sender->media_type());
 }
 rust::String rtp_sender_id(const NativeRtpSender& sender) noexcept {
   return sender.state()->sender->id();
@@ -1589,16 +1570,6 @@ bool rtp_sender_set_video_track(const NativeRtpSender& sender,
 
 bool rtp_sender_clear_track(const NativeRtpSender& sender) noexcept {
   return sender.state()->sender->SetTrack(nullptr);
-}
-bool rtp_receiver_set_jitter_buffer_minimum_delay(
-    const NativeRtpReceiver& receiver, bool present, double seconds) noexcept {
-  // JitterBufferDelay::GetMs uses saturated_cast<int>, which CHECKs on NaN.
-  // Guard before even caching the value: consumption may happen after start.
-  // All other values retain native saturation/clamping and optionality.
-  if (present && std::isnan(seconds)) return false;
-  receiver.state()->receiver->SetJitterBufferMinimumDelay(
-      present ? std::optional<double>(seconds) : std::nullopt);
-  return true;
 }
 std::int32_t rtp_receiver_media_type(const NativeRtpReceiver& receiver) noexcept {
   return static_cast<std::int32_t>(receiver.state()->receiver->media_type());

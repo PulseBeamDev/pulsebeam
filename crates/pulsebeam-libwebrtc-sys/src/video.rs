@@ -466,6 +466,7 @@ pub(crate) enum LocalTrack {
 
 pub struct RtpSender {
     track: RefCell<Option<LocalTrack>>,
+    kind: MediaType,
     native: cxx::UniquePtr<ffi::NativeRtpSender>,
     pub(crate) peer: Rc<PeerInner>,
 }
@@ -566,25 +567,25 @@ impl PeerInner {
 }
 
 impl RtpSender {
-    /// Complete native initial encoding values, copied through the signaling
-    /// proxy. Their SDK fields/optionality and comparison are not a partial DTO.
-    pub fn init_send_encodings(&self) -> Vec<crate::RtpEncodingParameters> {
-        let list = ffi::rtp_sender_initial_encodings(self.native());
-        let list = list.as_ref().unwrap();
-        (0..ffi::rtp_encoding_list_len(list))
-            .map(|index| {
-                crate::RtpEncodingParameters::from_native(ffi::rtp_encoding_list_get(list, index))
-            })
-            .collect()
+    pub(crate) fn check_replacement(&self, kind: MediaType) -> Result<(), PeerError> {
+        if self.peer.closed.get() {
+            return Err(PeerError {
+                kind: PeerErrorKind::Closed,
+                message: "peer is closed".into(),
+            });
+        }
+        if self.kind != kind {
+            return Err(PeerError {
+                kind: PeerErrorKind::InvalidParameter,
+                message: "replacement kind does not match the sender".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Primary native SSRC; zero preserves the native not-yet-determined value.
     pub fn ssrc(&self) -> u32 {
         ffi::rtp_sender_ssrc(self.native())
-    }
-
-    pub fn media_type(&self) -> MediaType {
-        MediaType::from_native(ffi::rtp_sender_media_type(self.native()))
     }
 
     /// Actual SDK interface identity, independent of a track/protocol ID.
@@ -635,12 +636,7 @@ impl RtpSender {
     /// sender or its negotiated transceiver. Only tracks from the same factory
     /// are accepted. Renegotiate if the remote track identity must change.
     pub fn set_track(self: &Rc<Self>, track: Option<VideoTrack>) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
+        self.check_replacement(MediaType::Video)?;
         if let Some(track) = &track {
             self.validate_video_replacement(track)?;
         }
@@ -706,29 +702,19 @@ impl RtpSender {
             && track.is_direct_encoded()
         {
             let encodings = parameters.encodings();
-            let simulcast = track.is_direct_simulcast();
-            let temporal = track.is_direct_l1t3();
             track.validate_direct_encoding_count(encodings.len())?;
             for encoding in encodings {
-                let mode = encoding.scalability_mode_bytes();
-                if mode
-                    .as_deref()
-                    .is_some_and(|mode| !(temporal && mode == b"L1T3"))
-                    || (!simulcast
-                        && (encoding.scale_resolution_down_to().is_some()
-                            || encoding
-                                .scale_resolution_down_by()
-                                .is_some_and(|scale| scale != 1.0)))
-                    || encoding
-                        .num_temporal_layers()
-                        .is_some_and(|layers| layers != if temporal { 3 } else { 1 })
+                if !encoding
+                    .supports_direct_profile(track.is_direct_simulcast(), track.is_direct_l1t3())
                 {
                     return Err(fail(
                         PeerErrorKind::UnsupportedParameter,
                         "parameters are unsupported by the direct encoded source profile",
                     ));
                 }
-                if mode.as_deref() == Some(b"L1T3") && !self.allows_temporal_input() {
+                if encoding.scalability_mode_bytes().as_deref() == Some(b"L1T3")
+                    && !self.allows_temporal_input()
+                {
                     return Err(fail(
                         PeerErrorKind::UnsupportedParameter,
                         "direct L1T3 requires negotiated native dependency descriptors",
@@ -766,58 +752,9 @@ pub struct RtpReceiver {
     pub(crate) peer: Rc<PeerInner>,
 }
 
-/// A binding lifecycle failure or an unsafe receiver-delay consumption.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RtpReceiverOperationError {
-    Binding(PeerError),
-    /// Native jitter-delay conversion CHECKs when the cached delay is NaN.
-    UnsafeDelayNaN,
-}
-impl fmt::Display for RtpReceiverOperationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Binding(error) => error.fmt(f),
-            Self::UnsafeDelayNaN => {
-                f.write_str("native jitter-buffer delay conversion cannot consume NaN")
-            }
-        }
-    }
-}
-impl std::error::Error for RtpReceiverOperationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Binding(error) => Some(error),
-            Self::UnsafeDelayNaN => None,
-        }
-    }
-}
-impl From<PeerError> for RtpReceiverOperationError {
-    fn from(error: PeerError) -> Self {
-        Self::Binding(error)
-    }
-}
-
 impl RtpReceiver {
     pub fn same_resource(&self, other: &Self) -> bool {
         ffi::rtp_receiver_same_resource(self.native(), other.native())
-    }
-
-    /// Sets the native minimum playout delay in seconds. None restores the
-    /// native default; Some(0.0) remains an explicit zero. The SDK performs its
-    /// own saturation and 0..=10000-ms clamping, including for infinities and
-    /// negative values. Only NaN, which triggers a native CHECK, is rejected
-    /// before it can be cached for later stream start.
-    pub fn set_jitter_buffer_minimum_delay(
-        &self,
-        seconds: Option<f64>,
-    ) -> Result<(), RtpReceiverOperationError> {
-        ffi::rtp_receiver_set_jitter_buffer_minimum_delay(
-            self.native(),
-            seconds.is_some(),
-            seconds.unwrap_or(0.0),
-        )
-        .then_some(())
-        .ok_or(RtpReceiverOperationError::UnsafeDelayNaN)
     }
 
     pub(crate) fn from_native(
@@ -1099,6 +1036,7 @@ impl RtpTransceiver {
 
     pub fn sender(&self) -> RtpSender {
         RtpSender {
+            kind: self.media_type(),
             track: RefCell::default(),
             native: ffi::rtp_transceiver_sender(self.native()),
             peer: self.peer.clone(),
@@ -1120,20 +1058,6 @@ impl RtpTransceiver {
         ffi::rtp_transceiver_stopping(self.native())
     }
 
-    pub fn receptive(&self) -> bool {
-        ffi::rtp_transceiver_receptive(self.native())
-    }
-
-    /// Public SDK Chromium-oriented fired-direction metadata, without
-    /// conflating absence with any raw signed enum value.
-    pub fn fired_direction(&self) -> Option<crate::RtpTransceiverDirectionValue> {
-        let mut raw = 0;
-        ffi::rtp_transceiver_fired_direction(self.native(), &mut raw)
-            .then(|| crate::RtpTransceiverDirectionValue::from_raw(raw))
-    }
-
-    /// Full signed SDK direction metadata, including Stopped and unknown values.
-    /// This does not change the closed legacy set_direction consumer contract.
     pub fn direction_value(&self) -> crate::RtpTransceiverDirectionValue {
         crate::RtpTransceiverDirectionValue::from_raw(ffi::rtp_transceiver_direction_value(
             self.native(),

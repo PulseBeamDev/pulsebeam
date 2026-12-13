@@ -21,7 +21,10 @@ fn migrated_sender_observations_use_native_state() {
     assert!(!native_id.is_empty());
 
     let (mut session, mut initial) = std::thread::spawn(move || {
-        assert_eq!(session.sender_media_type(sender).unwrap(), MediaType::Audio);
+        assert_eq!(
+            session.transceiver_media_type(transceiver).unwrap(),
+            MediaType::Audio
+        );
         assert_eq!(session.sender_ssrc(sender).unwrap(), 0);
         assert_eq!(session.sender_native_id(sender).unwrap(), native_id);
         let error = session
@@ -32,7 +35,7 @@ fn migrated_sender_observations_use_native_state() {
         };
         assert_eq!(error.kind(), RtcErrorType::UnsupportedOperation);
         assert!(!error.message_bytes().is_empty());
-        let initial = session.sender_initial_encodings(sender).unwrap();
+        let initial = session.get_sender_parameters(sender).unwrap().encodings();
         assert_eq!(initial, vec![RtpEncodingParameters::default()]);
         (session, initial)
     })
@@ -41,7 +44,7 @@ fn migrated_sender_observations_use_native_state() {
 
     initial[0].set_max_bitrate_bps(Some(64_000));
     assert_eq!(
-        session.sender_initial_encodings(sender).unwrap()[0].max_bitrate_bps(),
+        session.get_sender_parameters(sender).unwrap().encodings()[0].max_bitrate_bps(),
         None
     );
     std::thread::spawn(move || {

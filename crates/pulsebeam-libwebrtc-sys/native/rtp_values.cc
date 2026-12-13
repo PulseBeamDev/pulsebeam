@@ -4,32 +4,6 @@
 #include "absl/strings/str_format.h"
 namespace pulsebeam::webrtc_sys {
 static_assert(std::numeric_limits<int>::digits == 31);
-std::unique_ptr<NativeRtpResolution> rtp_resolution_new(std::int32_t width, std::int32_t height) noexcept {
-  return std::make_unique<NativeRtpResolution>(webrtc::Resolution{width, height});
-}
-std::unique_ptr<NativeRtpResolution> rtp_resolution_clone(const NativeRtpResolution& source) noexcept { return std::make_unique<NativeRtpResolution>(source.value()); }
-void rtp_resolution_assign(NativeRtpResolution& target, const NativeRtpResolution& source) noexcept { target.value() = source.value(); }
-bool rtp_resolution_equal(const NativeRtpResolution& lhs, const NativeRtpResolution& rhs) noexcept { return lhs.value() == rhs.value(); }
-std::int32_t rtp_resolution_width(const NativeRtpResolution& value) noexcept { return value.value().width; }
-std::int32_t rtp_resolution_height(const NativeRtpResolution& value) noexcept { return value.value().height; }
-void rtp_resolution_set_width(NativeRtpResolution& value, std::int32_t width) noexcept { value.value().width = width; }
-void rtp_resolution_set_height(NativeRtpResolution& value, std::int32_t height) noexcept { value.value().height = height; }
-std::int32_t rtp_resolution_pixel_count(const NativeRtpResolution& value, bool& valid) noexcept {
-  // Widen only for a consumption-point overflow check. Negative/zero metadata
-  // remain constructible and all representable SDK products are accepted.
-  const auto product = static_cast<std::int64_t>(value.value().width) * static_cast<std::int64_t>(value.value().height);
-  valid = product >= std::numeric_limits<int>::min() && product <= std::numeric_limits<int>::max();
-  if (!valid) return 0;
-  return value.value().PixelCount();
-}
-FfiRtpResolutionPair rtp_resolution_to_pair(const NativeRtpResolution& value) noexcept {
-  const auto pair = value.value().ToPair();
-  FfiRtpResolutionPair output;
-  output.first = pair.first;
-  output.second = pair.second;
-  return output;
-}
-
 namespace {
 absl::string_view RtpView(rust::Slice<const std::uint8_t> bytes) noexcept { return {reinterpret_cast<const char*>(bytes.data()), bytes.size()}; }
 rust::Vec<std::uint8_t> RtpBytes(absl::string_view bytes) noexcept {
@@ -56,6 +30,7 @@ FfiRtpEncodingFields rtp_encoding_fields(const NativeRtpEncoding& value) noexcep
   out.has_max_framerate = sdk.max_framerate.has_value(); out.max_framerate = sdk.max_framerate.value_or(0);
   out.has_num_temporal_layers = sdk.num_temporal_layers.has_value(); out.num_temporal_layers = sdk.num_temporal_layers.value_or(0);
   out.has_scale_resolution_down_by = sdk.scale_resolution_down_by.has_value(); out.scale_resolution_down_by = sdk.scale_resolution_down_by.value_or(0);
+  out.has_scale_resolution_down_to = sdk.scale_resolution_down_to.has_value();
   out.active = sdk.active;
   out.has_scalability_mode = sdk.scalability_mode.has_value();
   if (sdk.scalability_mode) out.scalability_mode = RtpBytes(*sdk.scalability_mode);
@@ -73,11 +48,6 @@ void rtp_encoding_set_scalability_mode(NativeRtpEncoding& value, bool present, r
   if (!present) { value.value().scalability_mode.reset(); return; }
   const auto view = RtpView(mode); value.value().scalability_mode = std::string(view.data(), view.size());
 }
-std::unique_ptr<NativeRtpResolution> rtp_encoding_scale_to(const NativeRtpEncoding& value) noexcept { if (!value.value().scale_resolution_down_to) return nullptr; return std::make_unique<NativeRtpResolution>(*value.value().scale_resolution_down_to); }
-void rtp_encoding_set_scale_to(NativeRtpEncoding& value, const NativeRtpResolution& resolution) noexcept { value.value().scale_resolution_down_to = resolution.value(); }
-void rtp_encoding_clear_scale_to(NativeRtpEncoding& value) noexcept { value.value().scale_resolution_down_to.reset(); }
-std::size_t rtp_encoding_list_len(const NativeRtpEncodingList& values) noexcept { return values.value().size(); }
-std::unique_ptr<NativeRtpEncoding> rtp_encoding_list_get(const NativeRtpEncodingList& values, std::size_t index) noexcept { if (index >= values.value().size()) return nullptr; return std::make_unique<NativeRtpEncoding>(values.value()[index]); }
 
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_default() noexcept { return std::make_unique<NativeRtpTransceiverInit>(webrtc::RtpTransceiverInit()); }
 std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_clone(const NativeRtpTransceiverInit& source) noexcept { return std::make_unique<NativeRtpTransceiverInit>(source.value()); }

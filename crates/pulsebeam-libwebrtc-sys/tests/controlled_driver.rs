@@ -106,25 +106,6 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     assert_eq!(config.priority, Some(DataChannelPriority::Custom(67)));
     assert!(!config.reliable);
     assert!(!world.pump(1024).blocked);
-    let negotiation = std::iter::from_fn(|| session.try_peer_event(peer).unwrap())
-        .find_map(|event| {
-            if let SessionEvent::NegotiationNeeded { event_id } = event {
-                Some(event_id)
-            } else {
-                None
-            }
-        })
-        .expect("native negotiation event was not delivered");
-    assert!(
-        session
-            .should_fire_negotiation_needed(peer, negotiation)
-            .unwrap()
-    );
-    assert!(
-        !session
-            .should_fire_negotiation_needed(peer, u32::MAX)
-            .unwrap()
-    );
     let mut admitted = BTreeSet::new();
     for _ in 0..64 {
         admitted.insert(
@@ -189,11 +170,6 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         &mut session,
         peer,
         &mut events,
-    );
-    assert!(
-        !session
-            .should_fire_negotiation_needed(peer, negotiation)
-            .unwrap()
     );
     session.restart_ice(peer).unwrap();
     let mut init = RtpTransceiverInit::default();

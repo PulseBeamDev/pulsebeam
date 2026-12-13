@@ -133,8 +133,6 @@ std::uint8_t peer_create_offer(const NativePeerConnection &peer,
 std::uint8_t peer_create_answer(const NativePeerConnection &peer,
                                 std::uint64_t operation_id) noexcept;
 bool peer_restart_ice(const NativePeerConnection &peer) noexcept;
-bool peer_should_fire_negotiation_needed(const NativePeerConnection &peer,
-                                         std::uint32_t event_id) noexcept;
 std::uint8_t peer_set_local_description_auto(const NativePeerConnection &peer,
                                              std::uint64_t operation_id) noexcept;
 std::uint8_t peer_request_stats(const NativePeerConnection &peer,
@@ -161,13 +159,10 @@ struct FfiSctpStatus;
 FfiDtlsStatus peer_dtls_status(const NativePeerConnection&, rust::Slice<const std::uint8_t> mid) noexcept;
 FfiSctpStatus peer_sctp_status(const NativePeerConnection&) noexcept;
 FfiDtlsStatus peer_sctp_dtls_status(const NativePeerConnection&) noexcept;
-std::uint8_t peer_observe_channel_messages(const NativePeerConnection&, bool enabled) noexcept;
 FfiPeerEvent peer_take_event(const NativePeerConnection &peer) noexcept;
 FfiPeerEventObservation
 peer_event_observation(const NativePeerConnection &peer) noexcept;
 // Binding-only callback-retention unit hook, not transport evidence.
-bool test_peer_candidate_observation(const NativePeerConnection &peer, rust::Slice<const std::uint8_t> mid, std::int32_t index, rust::Slice<const std::uint8_t> sdp, bool removed) noexcept;
-bool test_peer_ice_observations(const NativePeerConnection &peer, std::int32_t legacy, std::int32_t standardized, std::uint32_t repetitions) noexcept;
 bool test_peer_control_observations(const NativePeerConnection &peer,
                                     std::uint32_t message_bytes,
                                     bool arrivals) noexcept;

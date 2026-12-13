@@ -43,7 +43,7 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
         );
         let sender = session.sender(transceiver).unwrap();
         assert!(session.set_sender_enabled(sender, true).is_err());
-        let installed = session.sender_initial_encodings(sender).unwrap();
+        let installed = session.get_sender_parameters(sender).unwrap().encodings();
         // Native audio drops all but the first encoding, then removes its RID.
         assert_eq!(
             installed.len(),
@@ -139,7 +139,7 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
     assert_eq!(
-        session.sender_initial_encodings(sender).unwrap()[0].max_bitrate_bps(),
+        session.get_sender_parameters(sender).unwrap().encodings()[0].max_bitrate_bps(),
         Some(48_000)
     );
     assert_eq!(
@@ -189,7 +189,7 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
         session.direction_value(transceiver).unwrap(),
         init.direction()
     );
-    let installed = session.sender_initial_encodings(sender).unwrap();
+    let installed = session.get_sender_parameters(sender).unwrap().encodings();
     assert_eq!(installed.len(), 2);
     assert_eq!(installed[0].rid_bytes(), b"main");
     assert_eq!(installed[0].max_bitrate_bps(), Some(256_000));
@@ -263,7 +263,6 @@ fn video_sender_updates_and_stop_preserve_the_negotiated_session_identity() {
     update(&mut session, sender, |encoding| {
         encoding.set_max_bitrate_bps(Some(150_000));
         encoding.set_scale_resolution_down_by(Some(2.0));
-        encoding.set_scale_resolution_down_to(Some(&Resolution::new(8, 8)));
         encoding.set_max_framerate(Some(24.0));
         encoding.set_active(false);
     })
@@ -271,20 +270,11 @@ fn video_sender_updates_and_stop_preserve_the_negotiated_session_identity() {
     let current = session.get_sender_parameters(sender).unwrap().encodings();
     assert_eq!(current[0].max_bitrate_bps(), Some(150_000));
     assert_eq!(current[0].scale_resolution_down_by(), Some(2.0));
-    assert_eq!(
-        current[0].scale_resolution_down_to(),
-        Some(Resolution::new(8, 8))
-    );
     assert_eq!(current[0].max_framerate(), Some(24.0));
     assert!(!current[0].active());
     assert!(
         update(&mut session, sender, |e| e
             .set_scale_resolution_down_by(Some(f64::NAN)))
-        .is_err()
-    );
-    assert!(
-        update(&mut session, sender, |e| e
-            .set_scale_resolution_down_to(Some(&Resolution::new(0, 8))))
         .is_err()
     );
     assert!(update(&mut session, sender, |e| e.set_rid("changed")).is_err());
@@ -293,16 +283,9 @@ fn video_sender_updates_and_stop_preserve_the_negotiated_session_identity() {
             .set_max_framerate(Some(f64::from(i32::MAX) + 1.0)))
         .is_err()
     );
-    assert!(
-        update(&mut session, sender, |e| e.set_scale_resolution_down_to(
-            Some(&Resolution::new(i32::MAX, 2))
-        ))
-        .is_err()
-    );
     update(&mut session, sender, |encoding| {
         encoding.set_active(true);
         encoding.set_scale_resolution_down_by(None);
-        encoding.set_scale_resolution_down_to(None);
         encoding.set_max_framerate(None);
     })
     .unwrap();

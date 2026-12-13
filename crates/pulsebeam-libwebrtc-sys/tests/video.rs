@@ -76,8 +76,12 @@ fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
     assert_eq!(
-        session.sender_initial_encodings(sender).unwrap(),
-        session.get_sender_parameters(sender).unwrap().encodings()
+        session
+            .get_sender_parameters(sender)
+            .unwrap()
+            .encodings()
+            .len(),
+        1
     );
     let receiver = connect(
         &mut session,
@@ -85,7 +89,6 @@ fn builtin_h264_encodes_and_decodes_over_real_peer_transport() {
         transceiver,
         &VideoCodecFormat::new("H264").with_parameter("packetization-mode", "1"),
     );
-    assert!(session.sender_initial_encodings(sender).unwrap().is_empty());
     let encodings = session.get_sender_parameters(sender).unwrap().encodings();
     session.request_keyframe(receiver).unwrap();
     session.attach_raw_video(receiver).unwrap();

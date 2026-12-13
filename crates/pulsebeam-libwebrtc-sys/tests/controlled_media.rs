@@ -29,7 +29,7 @@ const VP8: [&[u8]; 2] = [
 
 // Keep every logical SDP field and candidate attribute. Only credential and
 // certificate values are excluded from replay, not codec/stream negotiation,
-// addresses, ports, priorities, or the timing of candidate observations.
+// addresses, ports, priorities, or the timing of gathering completion.
 fn normalized_candidate(candidate: &str) -> String {
     let mut credential = false;
     candidate
@@ -236,12 +236,6 @@ impl Observations {
                     SessionEvent::ConnectionStateChanged(state) => {
                         format!("connection:{state:?}")
                     }
-                    SessionEvent::IceConnectionStateChanged(state) => {
-                        format!("ice-connection:{state:?}")
-                    }
-                    SessionEvent::StandardizedIceConnectionStateChanged(state) => {
-                        format!("standardized-ice-connection:{state:?}")
-                    }
                     SessionEvent::SignalingStateChanged(state) => {
                         format!("signaling:{state:?}")
                     }
@@ -278,39 +272,11 @@ impl Observations {
                             .unwrap();
                         format!("removed:{id}")
                     }
-                    SessionEvent::IceConnectionReceivingChanged(value) => {
-                        format!("ice-receiving:{value}")
-                    }
-                    SessionEvent::DataChannelMessage(message) => {
-                        format!(
-                            "channel-message:{}:{:?}:{:?}:{:?}",
-                            message.datachannel_id,
-                            message.direction,
-                            message.label,
-                            message.message
-                        )
-                    }
                     SessionEvent::DataChannel { channel, .. } => {
                         self.channels.push((who, channel));
                         "channel".into()
                     }
                     SessionEvent::Closed => "closed".into(),
-                    SessionEvent::IceCandidate(candidate) => format!(
-                        "candidate:{}:{}:{}",
-                        candidate.sdp_mid,
-                        candidate.sdp_mline_index,
-                        normalized_candidate(&candidate.candidate)
-                    ),
-                    SessionEvent::IceCandidateRemoved(candidate) => format!(
-                        "candidate-removed:{}:{}:{}",
-                        candidate.sdp_mid,
-                        candidate.sdp_mline_index,
-                        normalized_candidate(&candidate.candidate)
-                    ),
-                    SessionEvent::NegotiationNeeded { event_id } => {
-                        format!("negotiation-needed:{event_id}")
-                    }
-                    SessionEvent::RenegotiationNeeded => "renegotiation-needed".into(),
                     other => panic!("unexpected peer event: {other:?}"),
                 };
                 self.trace

@@ -38,7 +38,7 @@ pub use rtp_transceiver_init::RtpTransceiverInit;
 mod rtp_parameters;
 pub use rtp_parameters::{RtcpParameters, RtpParameters};
 mod rtp_values;
-pub use rtp_values::{Resolution, RtpEncodingParameters};
+pub use rtp_values::RtpEncodingParameters;
 mod rtc_error;
 pub use rtc_error::{RtcError, RtcErrorDetailType, RtcErrorType};
 mod encoded_video;
@@ -116,12 +116,11 @@ pub use network::{
     OutboundPacket, ReceivedPacket, SimulatedUdpSocket,
 };
 pub use peer::{
-    CandidatePairStats, ConnectionState, DataChannelMessageDirection, DataChannelStats,
-    IceCandidate, IceCandidateBytes, IceGatheringState, IceServer, IceTransportPolicy,
-    InboundRtpStats, OperationCompletion, OperationId, OutboundRtpStats, PeerConfiguration,
-    PeerDataChannelMessage, PeerDescriptions, PeerError, PeerErrorBytes, PeerErrorKind,
-    PeerEventObservation, PeerIceConnectionState, PeerStatsRecord, PeerStatsSnapshot,
-    SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
+    CandidatePairStats, ConnectionState, DataChannelStats, IceGatheringState, IceServer,
+    IceTransportPolicy, InboundRtpStats, OperationCompletion, OperationId, OutboundRtpStats,
+    PeerConfiguration, PeerDescriptions, PeerError, PeerErrorBytes, PeerErrorKind,
+    PeerEventObservation, PeerStatsRecord, PeerStatsSnapshot, SessionDescription,
+    SessionDescriptionType, SignalingState, TransportStats,
 };
 use peer::{PeerConnection, PeerConnectionFactory};
 pub use production::{
@@ -137,8 +136,7 @@ pub use video::{
 };
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, MediaType, RtpHeaderExtensionCapability,
-    RtpHeaderExtensionDirection, RtpReceiverOperationError, RtpSenderOperationError,
-    RtpTransceiverDirection,
+    RtpHeaderExtensionDirection, RtpSenderOperationError, RtpTransceiverDirection,
 };
 use video::{
     EncodedVideoSink, RtpReceiver, RtpSender, RtpTransceiver, VideoSink, VideoSource, VideoTrack,

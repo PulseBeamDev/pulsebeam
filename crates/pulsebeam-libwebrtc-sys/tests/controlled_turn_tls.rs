@@ -235,8 +235,15 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
     for iteration in 0..10_000 {
         assert!(!world.pump(1024).blocked);
         while let Some(event) = session.try_peer_event(peer).unwrap() {
-            if let SessionEvent::IceCandidate(candidate) = event {
-                relayed |= candidate.candidate.contains("typ relay");
+            if matches!(
+                event,
+                SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
+            ) {
+                let applied = session.descriptions(peer).unwrap();
+                relayed =
+                    applied.local().unwrap().sdp.lines().any(|line| {
+                        line.starts_with("a=candidate:") && line.contains(" typ relay")
+                    });
             }
         }
         while let Some(packet) = network.next_packet() {

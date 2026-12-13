@@ -4,35 +4,12 @@
 #include <optional>
 #include <utility>
 #include "api/rtp_parameters.h"
-#include <vector>
 #include "api/rtp_transceiver_interface.h"
-#include "api/video/resolution.h"
 #include "rust/cxx.h"
 namespace pulsebeam::webrtc_sys {
-struct FfiRtpResolutionPair;
-class NativeRtpResolution final {
- public:
-  explicit NativeRtpResolution(webrtc::Resolution value) : value_(value) {}
-  const webrtc::Resolution& value() const noexcept { return value_; }
-  webrtc::Resolution& value() noexcept { return value_; }
- private:
-  webrtc::Resolution value_;
-};
-std::unique_ptr<NativeRtpResolution> rtp_resolution_new(std::int32_t width, std::int32_t height) noexcept;
-std::unique_ptr<NativeRtpResolution> rtp_resolution_clone(const NativeRtpResolution& source) noexcept;
-void rtp_resolution_assign(NativeRtpResolution& target, const NativeRtpResolution& source) noexcept;
-bool rtp_resolution_equal(const NativeRtpResolution& lhs, const NativeRtpResolution& rhs) noexcept;
-std::int32_t rtp_resolution_width(const NativeRtpResolution& value) noexcept;
-std::int32_t rtp_resolution_height(const NativeRtpResolution& value) noexcept;
-void rtp_resolution_set_width(NativeRtpResolution& value, std::int32_t width) noexcept;
-void rtp_resolution_set_height(NativeRtpResolution& value, std::int32_t height) noexcept;
-std::int32_t rtp_resolution_pixel_count(const NativeRtpResolution& value, bool& valid) noexcept;
-FfiRtpResolutionPair rtp_resolution_to_pair(const NativeRtpResolution& value) noexcept;
-
 rust::String rtp_media_type_string(std::int32_t type, bool& valid) noexcept;
 struct FfiRtpEncodingFields;
 class NativeRtpSender;
-class NativeRtpReceiver;
 
 class NativeRtpEncoding final {
  public:
@@ -41,13 +18,6 @@ class NativeRtpEncoding final {
   webrtc::RtpEncodingParameters& value() noexcept { return value_; }
  private:
   webrtc::RtpEncodingParameters value_;
-};
-class NativeRtpEncodingList final {
- public:
-  explicit NativeRtpEncodingList(std::vector<webrtc::RtpEncodingParameters> value) : value_(std::move(value)) {}
-  const std::vector<webrtc::RtpEncodingParameters>& value() const noexcept { return value_; }
- private:
-  std::vector<webrtc::RtpEncodingParameters> value_;
 };
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_default() noexcept;
 std::unique_ptr<NativeRtpEncoding> rtp_encoding_clone(const NativeRtpEncoding& source) noexcept;
@@ -62,12 +32,6 @@ void rtp_encoding_set_scale_resolution_down_by(NativeRtpEncoding& value, bool pr
 void rtp_encoding_set_active(NativeRtpEncoding& value, bool input) noexcept;
 void rtp_encoding_set_rid(NativeRtpEncoding& value, rust::Slice<const std::uint8_t> rid) noexcept;
 void rtp_encoding_set_scalability_mode(NativeRtpEncoding& value, bool present, rust::Slice<const std::uint8_t> mode) noexcept;
-std::unique_ptr<NativeRtpResolution> rtp_encoding_scale_to(const NativeRtpEncoding& value) noexcept;
-void rtp_encoding_set_scale_to(NativeRtpEncoding& value, const NativeRtpResolution& resolution) noexcept;
-void rtp_encoding_clear_scale_to(NativeRtpEncoding& value) noexcept;
-std::size_t rtp_encoding_list_len(const NativeRtpEncodingList& values) noexcept;
-std::unique_ptr<NativeRtpEncoding> rtp_encoding_list_get(const NativeRtpEncodingList& values, std::size_t index) noexcept;
-std::unique_ptr<NativeRtpEncodingList> rtp_sender_initial_encodings(const NativeRtpSender& sender) noexcept;
 
 class NativeRtpTransceiverInit final {
  public:
@@ -111,7 +75,6 @@ class NativeRtpParameters final {
   webrtc::RtpParameters value_;
 };
 std::unique_ptr<NativeRtpParameters> rtp_sender_parameters_value(const NativeRtpSender& sender) noexcept;
-bool rtp_receiver_set_jitter_buffer_minimum_delay(const NativeRtpReceiver& receiver, bool present, double seconds) noexcept;
 struct FfiRtcpParametersFields;
 FfiRtcpParametersFields rtp_parameters_rtcp(const NativeRtpParameters& value) noexcept;
 std::size_t rtp_parameters_encodings_len(const NativeRtpParameters& value) noexcept;

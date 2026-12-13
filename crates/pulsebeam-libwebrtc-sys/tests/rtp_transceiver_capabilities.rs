@@ -53,8 +53,6 @@ fn codec_preferences_survive_refused_replacement_and_migration() {
         MediaType::Audio
     );
     assert!(!session.transceiver_stopping(transceiver).unwrap());
-    assert!(!session.transceiver_receptive(transceiver).unwrap());
-    assert_eq!(session.fired_direction(transceiver).unwrap(), None);
     assert_eq!(
         session.direction_value(transceiver).unwrap(),
         RtpTransceiverDirectionValue::SendOnly
@@ -118,8 +116,6 @@ fn codec_preferences_survive_refused_replacement_and_migration() {
             MediaType::Audio
         );
         assert!(!session.transceiver_stopping(transceiver).unwrap());
-        assert!(!session.transceiver_receptive(transceiver).unwrap());
-        assert_eq!(session.fired_direction(transceiver).unwrap(), None);
         assert_eq!(
             session.direction_value(transceiver).unwrap(),
             RtpTransceiverDirectionValue::SendOnly

@@ -42,47 +42,6 @@ impl SessionDescription {
         })
     }
 }
-/// Native legacy/standardized ICE state, separate from overall peer connection state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerIceConnectionState {
-    New,
-    Checking,
-    Connected,
-    Completed,
-    Failed,
-    Disconnected,
-    Closed,
-    Max,
-    Native(i32),
-}
-impl PeerIceConnectionState {
-    pub fn from_raw(value: i32) -> Self {
-        match value {
-            0 => Self::New,
-            1 => Self::Checking,
-            2 => Self::Connected,
-            3 => Self::Completed,
-            4 => Self::Failed,
-            5 => Self::Disconnected,
-            6 => Self::Closed,
-            7 => Self::Max,
-            value => Self::Native(value),
-        }
-    }
-    pub fn raw(self) -> i32 {
-        match self {
-            Self::New => 0,
-            Self::Checking => 1,
-            Self::Connected => 2,
-            Self::Completed => 3,
-            Self::Failed => 4,
-            Self::Disconnected => 5,
-            Self::Closed => 6,
-            Self::Max => 7,
-            Self::Native(value) => value,
-        }
-    }
-}
 /// An atomic snapshot of negotiated and in-progress local/remote SDP.
 /// Descriptions are copied on the signaling thread and owned by the caller.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -105,39 +64,6 @@ impl PeerDescriptions {
         self.pending_remote
             .as_ref()
             .or(self.current_remote.as_ref())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IceCandidate {
-    pub sdp_mid: String,
-    pub sdp_mline_index: i32,
-    pub candidate: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IceCandidateBytes {
-    pub sdp_mid: Vec<u8>,
-    pub sdp_mline_index: i32,
-    pub candidate: Vec<u8>,
-}
-impl From<IceCandidate> for IceCandidateBytes {
-    fn from(value: IceCandidate) -> Self {
-        Self {
-            sdp_mid: value.sdp_mid.into_bytes(),
-            sdp_mline_index: value.sdp_mline_index,
-            candidate: value.candidate.into_bytes(),
-        }
-    }
-}
-impl TryFrom<IceCandidateBytes> for IceCandidate {
-    type Error = std::string::FromUtf8Error;
-    fn try_from(value: IceCandidateBytes) -> Result<Self, Self::Error> {
-        Ok(Self {
-            sdp_mid: String::from_utf8(value.sdp_mid)?,
-            sdp_mline_index: value.sdp_mline_index,
-            candidate: String::from_utf8(value.candidate)?,
-        })
     }
 }
 
@@ -358,22 +284,6 @@ pub struct DataChannelStats {
     pub messages_received: Option<u64>,
     pub bytes_sent: Option<u64>,
     pub bytes_received: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DataChannelMessageDirection {
-    Send,
-    Receive,
-}
-/// Actual peer-wide SDK message-log callback. Native channel IDs are not
-/// session resource IDs, and labels do not establish resource identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerDataChannelMessage {
-    pub unix_timestamp_ms: i64,
-    pub datachannel_id: i32,
-    pub label: Vec<u8>,
-    pub direction: DataChannelMessageDirection,
-    pub message: crate::DataChannelMessage,
 }
 
 /// Binding-owned observation backlog, not native transport buffering.
@@ -998,25 +908,6 @@ impl Drop for PeerInner {
 }
 
 impl PeerConnection {
-    /// Install/replace the owning SDK peer-wide message observer. This does
-    /// not replace channel observers or provide message-consumption credit.
-    /// Disable fences network replacement from ordinary callers. Caller-owned
-    /// controlled roles must run their own posted SDK task. Calls from a native
-    /// network callback are rejected to avoid reversing a blocking invoke edge.
-    pub fn set_data_channel_message_observation(&self, enabled: bool) -> Result<(), PeerError> {
-        match ffi::peer_observe_channel_messages(self.native(), enabled) {
-            0 => Ok(()),
-            1 => Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer connection is closed".into(),
-            }),
-            2 => Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "observer replacement cannot block its own SDK network callback".into(),
-            }),
-            _ => unreachable!("native channel observer admission"),
-        }
-    }
     /// Add an audio or video transceiver without a sending track. All native
     /// initialization fields are forwarded, including stream IDs and initial
     /// encodings. Use a default init for the SDK's no-init overload semantics.
@@ -1091,18 +982,8 @@ impl PeerConnection {
                 .into());
             }
             for encoding in encodings {
-                if encoding
-                    .scalability_mode_bytes()
-                    .as_deref()
-                    .is_some_and(|mode| !(track.is_direct_l1t3() && mode == b"L1T3"))
-                    || (!track.is_direct_simulcast()
-                        && (encoding.scale_resolution_down_to().is_some()
-                            || encoding
-                                .scale_resolution_down_by()
-                                .is_some_and(|scale| scale != 1.0)))
-                    || encoding
-                        .num_temporal_layers()
-                        .is_some_and(|layers| layers != if track.is_direct_l1t3() { 3 } else { 1 })
+                if !encoding
+                    .supports_direct_profile(track.is_direct_simulcast(), track.is_direct_l1t3())
                 {
                     return Err(fail(
                         "initial encoding fields are unsupported by the direct source profile",
@@ -1306,22 +1187,6 @@ impl PeerConnection {
                 message: "peer connection is closed".into(),
             })
         }
-    }
-
-    /// Revalidate a queued `NegotiationNeeded` ID against the current native
-    /// operations chain and negotiation state before delivering it to a user.
-    /// A stale ID or a nonempty operations chain returns `false`.
-    pub fn should_fire_negotiation_needed(&self, event_id: u32) -> Result<bool, PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer connection is closed".into(),
-            });
-        }
-        Ok(ffi::peer_should_fire_negotiation_needed(
-            self.native(),
-            event_id,
-        ))
     }
 
     fn operation_admission(id: OperationId, status: u8) -> Result<OperationId, PeerError> {
@@ -1731,20 +1596,6 @@ pub(crate) fn observation(event: ffi::FfiPeerEvent) -> Option<SessionEvent> {
                 Ok(None)
             },
         })),
-        2 | 15 => {
-            let removed = event.kind == 15;
-            let bytes = IceCandidateBytes {
-                sdp_mid: event.sdp_mid,
-                sdp_mline_index: event.sdp_mline_index,
-                candidate: event.candidate,
-            };
-            Some(match IceCandidate::try_from(bytes.clone()) {
-                Ok(value) if removed => SessionEvent::IceCandidateRemoved(value),
-                Ok(value) => SessionEvent::IceCandidate(value),
-                Err(_) if removed => SessionEvent::IceCandidateRemovedBytes(bytes),
-                Err(_) => SessionEvent::IceCandidateBytes(bytes),
-            })
-        }
         3 => Some(SessionEvent::ConnectionStateChanged(connection_state(
             event.state,
         ))),
@@ -1754,15 +1605,6 @@ pub(crate) fn observation(event: ffi::FfiPeerEvent) -> Option<SessionEvent> {
         5 => Some(SessionEvent::IceGatheringStateChanged(gathering_state(
             event.state,
         ))),
-        13 => Some(SessionEvent::IceConnectionStateChanged(
-            PeerIceConnectionState::from_raw(event.ice_state),
-        )),
-        14 => Some(SessionEvent::StandardizedIceConnectionStateChanged(
-            PeerIceConnectionState::from_raw(event.ice_state),
-        )),
-        6 => Some(SessionEvent::NegotiationNeeded {
-            event_id: event.event_id,
-        }),
         7 => match String::from_utf8(event.message) {
             Ok(message) => Some(SessionEvent::IceCandidateError {
                 address: event.address,
@@ -1780,31 +1622,6 @@ pub(crate) fn observation(event: ffi::FfiPeerEvent) -> Option<SessionEvent> {
             }),
         },
         8 => Some(SessionEvent::Closed),
-        21 => Some(SessionEvent::RenegotiationNeeded),
-        22 => Some(SessionEvent::IceConnectionReceivingChanged(
-            event.state != 0,
-        )),
-        24 => {
-            let value = event.channel_message;
-            Some(SessionEvent::DataChannelMessage(PeerDataChannelMessage {
-                unix_timestamp_ms: value.unix_timestamp_ms,
-                datachannel_id: value.datachannel_id,
-                label: value.label,
-                direction: match value.direction {
-                    0 => DataChannelMessageDirection::Send,
-                    1 => DataChannelMessageDirection::Receive,
-                    _ => unreachable!("pinned message direction"),
-                },
-                message: crate::DataChannelMessage {
-                    kind: match value.data_type {
-                        0 => crate::DataChannelMessageKind::Text,
-                        1 => crate::DataChannelMessageKind::Binary,
-                        _ => unreachable!("pinned message type"),
-                    },
-                    bytes: value.data,
-                },
-            }))
-        }
         _ => unreachable!("native adapter returned an invalid peer event"),
     }
 }

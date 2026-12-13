@@ -675,18 +675,7 @@ impl crate::RtpSender {
     /// sender/transceiver. The accepted track retains its source and factory;
     /// renegotiate separately if the remote track identity must change.
     pub fn set_audio_track(self: &Rc<Self>, track: Option<AudioTrack>) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if self.media_type() != crate::MediaType::Audio {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "sender is not audio".into(),
-            });
-        }
+        self.check_replacement(crate::MediaType::Audio)?;
         if let Some(track) = &track
             && !track.belongs_to(&self.peer._factory)
         {

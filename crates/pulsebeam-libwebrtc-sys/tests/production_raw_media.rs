@@ -194,15 +194,6 @@ fn two_way_pcm(level: bool) {
         let sender = session.sender(outgoing).unwrap();
         let ssrc = session.sender_ssrc(sender).unwrap();
         let receiver = call.audio.unwrap();
-        for delay in [Some(-1.0), Some(f64::NEG_INFINITY), Some(f64::MAX), None] {
-            session
-                .set_receiver_jitter_buffer_minimum_delay(receiver, delay)
-                .unwrap();
-        }
-        assert_eq!(
-            session.set_receiver_jitter_buffer_minimum_delay(receiver, Some(f64::NAN)),
-            Err(RtpReceiverOperationError::UnsafeDelayNaN)
-        );
         check_pcm_interception(&mut session, sources[0], receiver, ssrc, level);
         assert_eq!(call.all_audio.len(), 2);
         for &(_, receiver, _) in &call.all_audio {
@@ -645,6 +636,12 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
         assert!(
             session
                 .replace_video_source(sender, Some(pcm), "wrong")
+                .is_err()
+        );
+        assert!(session.replace_audio_source(sender, None, "").is_err());
+        assert!(
+            session
+                .replace_video_source(audio_sender, None, "")
                 .is_err()
         );
         let replacement = session.create_raw_video_source().unwrap();

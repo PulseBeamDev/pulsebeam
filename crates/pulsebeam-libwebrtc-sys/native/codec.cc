@@ -930,7 +930,7 @@ rust::Vec<StockOpusPacket> encode_stock_opus(rust::Slice<const std::int16_t> pcm
   if (!encoder || encoder->NumChannels() != channels || encoder->SampleRateHz() != 48000 ||
       encoder->Num10MsFramesInNextPacket() != 2) return {};
   if (stereo) {
-    encoder->SetTargetBitrate(128000);
+    encoder->OnReceivedTargetAudioBitrate(128000);
     if (!encoder->SetDtx(false)) return {};
   }
   rust::Vec<StockOpusPacket> packets;
