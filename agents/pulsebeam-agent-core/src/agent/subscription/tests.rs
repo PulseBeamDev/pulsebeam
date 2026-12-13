@@ -5,7 +5,7 @@ use crate::ffi::{
 };
 use crate::tests::{
     RunReconciliation,
-    native_connection::{self, connected, observe, observe_catalog_frame},
+    native_connection::{self, connected, observe, receive_control_packet},
 };
 use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSelector, TrackSpec};
 use pulsebeam_proto::state::{self, codec};
@@ -278,7 +278,7 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     let final_state = agent.close_catalog_watch(watch).unwrap();
     assert_eq!(final_state.status, crate::ffi::WatchStatus::Closed);
     assert!(final_state.page.is_none());
-    observe_catalog_frame(&mut agent, generation, catalog, &late);
+    receive_control_packet(&mut agent, generation, catalog, &late);
     assert!(
         agent.catalog_watch_state(watch).is_none(),
         "late page reopened a released watch"
@@ -352,11 +352,11 @@ fn replay_catalog_watch(
                 if action == "query_page_2" {
                     let wrong_generation = agent.ids.generation();
                     assert_ne!(wrong_generation, generation);
-                    observe_catalog_frame(agent, wrong_generation, channel, &payload);
+                    receive_control_packet(agent, wrong_generation, channel, &payload);
                     assert_eq!(agent.catalog_watch_state(watch).unwrap(), visible);
                     recovered = Some(payload.clone());
                 }
-                observe_catalog_frame(agent, generation, channel, &payload);
+                receive_control_packet(agent, generation, channel, &payload);
                 let state = agent.catalog_watch_state(watch).unwrap();
                 assert_eq!(state.status, WatchStatus::Live);
                 assert_eq!(state.room, "catalog-source");
@@ -380,7 +380,7 @@ fn replay_catalog_watch(
                     assert_eq!(source.track_id, "events");
                     assert_eq!(source.kind, CatalogPublicationKind::Audio);
                     // A delayed old snapshot in this scope must not replace the current cut.
-                    observe_catalog_frame(
+                    receive_control_packet(
                         agent,
                         generation,
                         channel,

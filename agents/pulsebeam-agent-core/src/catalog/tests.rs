@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
-    TrackResources, observer::WatchStateObserver, resource_control::CatalogView,
-    tests::native_connection,
+    TrackResources,
+    observer::WatchStateObserver,
+    resource_control::CatalogView,
+    tests::{RunReconciliation, control},
 };
 use wire::control_catalog_result::Outcome;
 
@@ -107,20 +109,18 @@ fn open(catalogs: &mut Catalogs, resources: &mut TrackResources, room: &str) -> 
 
 #[test]
 fn agent_observes_partial_catalog_without_receive_demand() {
-    let (mut agent, generation, _) = native_connection::connected(Default::default());
-    let channel = agent.enable_shared_catalog(generation);
+    let (mut agent, control) = control::connected();
     let owner = agent
         .catalog_watch("room".into(), WatchConfig::default())
         .unwrap();
-    let requests = native_connection::catalog_requests(&mut agent, generation, channel);
-    let [request] = requests.as_slice() else {
+    let wire::datagram::Request::Catalog(request) = control.next(&mut agent) else {
         panic!("one catalog request")
     };
     let result = wire::ControlCatalogResult {
         query: request.query,
         request: request.request,
         outcome: Some(Outcome::Page(wire::ControlCatalogPage {
-            room: request.room.clone(),
+            room: request.room,
             view_revision: 1,
             records: vec![participant("publisher")],
             progress: Some(wire::control_catalog_page::Progress::NextCursor(vec![1])),
@@ -128,7 +128,7 @@ fn agent_observes_partial_catalog_without_receive_demand() {
     };
     let payload =
         wire::datagram::encode_catalog_result(&result, wire::datagram::MAX_CONTROL_BYTES).unwrap();
-    native_connection::observe_catalog_frame(&mut agent, generation, channel, &payload);
+    control.reply(&mut agent, payload.clone());
     let state = agent.catalog_watch_state(owner).unwrap();
     assert_eq!(state.status, WatchStatus::Partial);
     assert_eq!(state.page.unwrap().participants()[0].id, "publisher");
@@ -136,20 +136,23 @@ fn agent_observes_partial_catalog_without_receive_demand() {
     let closed = agent.close_catalog_watch(owner).unwrap();
     assert_eq!(closed.status, WatchStatus::Closed);
     assert!(closed.page.is_none());
-    assert!(native_connection::catalog_requests(&mut agent, generation, channel).is_empty());
-    native_connection::observe_catalog_frame(&mut agent, generation, channel, &payload);
+    while let Some(effect) = agent.next_effect_after_turn() {
+        assert!(
+            matches!(effect, crate::Effect::Timer(_)),
+            "unexpected work after close: {effect:?}"
+        );
+    }
+    control.reply(&mut agent, payload);
     assert!(agent.catalog_watch_state(owner).is_none());
 }
 
 #[test]
 fn failed_watch_projection_survives_until_terminal_notification_transfer_without_slot_history() {
-    let (mut agent, generation, _) = native_connection::connected(Default::default());
-    let channel = agent.enable_shared_catalog(generation);
+    let (mut agent, control) = control::connected();
     let owner = agent
         .catalog_watch("room".into(), WatchConfig::default())
         .unwrap();
-    let requests = native_connection::catalog_requests(&mut agent, generation, channel);
-    let [request] = requests.as_slice() else {
+    let wire::datagram::Request::Catalog(request) = control.next(&mut agent) else {
         panic!("one catalog request")
     };
     let result = wire::ControlCatalogResult {
@@ -162,7 +165,7 @@ fn failed_watch_projection_survives_until_terminal_notification_transfer_without
     };
     let payload =
         wire::datagram::encode_catalog_result(&result, wire::datagram::MAX_CONTROL_BYTES).unwrap();
-    native_connection::observe_catalog_frame(&mut agent, generation, channel, &payload);
+    control.reply(&mut agent, payload);
     let failed = agent.catalog_watch_state(owner).unwrap();
     assert_eq!(failed.status, WatchStatus::Failed);
     assert_eq!(

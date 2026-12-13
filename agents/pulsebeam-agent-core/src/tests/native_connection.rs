@@ -102,11 +102,11 @@ pub(crate) fn catalog_page(
     let payload =
         state::datagram::encode_catalog_result(&result, state::datagram::MAX_CONTROL_BYTES)
             .unwrap();
-    observe_catalog_frame(agent, generation, channel, &payload);
+    receive_control_packet(agent, generation, channel, &payload);
     payload
 }
 
-pub(crate) fn observe_catalog_frame(
+pub(crate) fn receive_control_packet(
     agent: &mut Agent,
     generation: Generation,
     channel: ChannelId,
@@ -341,6 +341,13 @@ pub(crate) const OFFER: &str =
     "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n";
 
 pub(crate) fn joining(topics: crate::TopicRegistrations) -> (Agent, Generation, ChannelId) {
+    joining_with_response(topics, create_response("p1", "unused", PARTICIPANT_URI))
+}
+
+pub(super) fn joining_with_response(
+    topics: crate::TopicRegistrations,
+    response: HttpResponse,
+) -> (Agent, Generation, ChannelId) {
     let mut agent = Agent::new(AgentConfig {
         endpoint: "https://sfu.test/".into(),
         token: "private-token".into(),
@@ -381,7 +388,6 @@ pub(crate) fn joining(topics: crate::TopicRegistrations) -> (Agent, Generation, 
         }))
         .unwrap();
     let (operation, _) = native_request(&mut agent, generation);
-    let response = crate::tests::create_response("p1", "unused", PARTICIPANT_URI);
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
@@ -400,6 +406,23 @@ pub(super) fn complete_initial_state(
     generation: Generation,
     channel: ChannelId,
 ) {
+    activate(agent, generation, channel);
+    observe(agent, generation, channel, vec![grant(1)]);
+    agent
+        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary: true,
+            payload: codec::encode_server(&state::ServerStateBatch {
+                records: Vec::new(),
+                initial_complete: true,
+            })
+            .unwrap(),
+        }))
+        .unwrap();
+}
+
+pub(super) fn activate(agent: &mut Agent, generation: Generation, channel: ChannelId) {
     agent
         .handle(HostEvent::Rtc(RtcEvent::Connected { generation }))
         .unwrap();
@@ -413,19 +436,6 @@ pub(super) fn complete_initial_state(
         .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
             generation,
             preparation: Ok(Default::default()),
-        }))
-        .unwrap();
-    observe(agent, generation, channel, vec![grant(1)]);
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                records: Vec::new(),
-                initial_complete: true,
-            })
-            .unwrap(),
         }))
         .unwrap();
 }
