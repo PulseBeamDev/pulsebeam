@@ -4,10 +4,7 @@ use crate::tests::{
     control::{Control, connected},
 };
 use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSpec};
-use state::{
-    control_source_lookup_result::Outcome,
-    datagram::{self, MAX_CONTROL_BYTES, Request},
-};
+use state::{control_source_lookup_result::Outcome, datagram::Request};
 
 fn receive(agent: &mut Agent, room: &str, participant: &str, delivery: DataDelivery) -> u64 {
     let ResourceResult::Owned { owner } = agent
@@ -206,25 +203,11 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
             track_id: "events".into(),
         };
 
-        control.reply(
+        control.selector_page(
             agent,
-            datagram::encode_selector_page_result(
-                &state::ControlSelectorPageResult {
-                    request: page.request,
-                    grant_revision: page.grant_revision,
-                    outcome: Some(state::control_selector_page_result::Outcome::Page(
-                        state::ControlSelectorPage {
-                            cut,
-                            offset: 0,
-                            total: u32::from(member),
-                            status: state::SelectorMatchStatus::Complete.into(),
-                            matches: member.then_some(address).into_iter().collect(),
-                        },
-                    )),
-                },
-                MAX_CONTROL_BYTES,
-            )
-            .unwrap(),
+            page,
+            cut,
+            member.then_some(address).into_iter().collect(),
         );
     };
     let deliver = |agent: &mut Agent, participant: &str, sequence| {

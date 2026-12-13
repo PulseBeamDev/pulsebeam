@@ -569,14 +569,11 @@ pub(crate) fn create_response(participant: &str, _etag: &str, uri: &str) -> Http
     }
 }
 
-fn update_response(participant: &str) -> HttpResponse {
-    let mut response = create_response(participant, "unused", "/other-physical-session");
-    let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    let mut value = value.as_object().unwrap().clone();
-    value.insert(
-        "connection_id".to_string(),
-        serde_json::Value::String("conn_00000000001R010000000000004".to_string()),
-    );
+fn update_response() -> HttpResponse {
+    let mut response = control::response();
+    response.headers[0].value = "/other-physical-session".into();
+    let mut value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    value["connection_id"] = "conn_00000000001R010000000000004".into();
     response.body = serde_json::to_vec(&value).unwrap();
     response
 }
@@ -605,7 +602,7 @@ fn next_effect(agent: &mut Agent) -> Effect {
 }
 
 fn native_request(agent: &mut Agent, generation: Generation) -> (OperationId, HttpRequest) {
-    let effect = next_effect(agent);
+    let effect = next_without_data_timer(agent);
     let Effect::Http(HttpEffect::Request {
         operation,
         generation: actual,
@@ -695,9 +692,9 @@ fn activate_connection(
         ConnectionState::ApplyingAnswer
     };
     let mut response = if agent.snapshot().connection_id.is_some() {
-        update_response("p1")
+        update_response()
     } else {
-        create_response("p1", "etag-1", PARTICIPANT_URI)
+        control::response()
     };
     if agent.snapshot().desired_room.is_none() {
         let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -716,7 +713,7 @@ fn activate_connection(
             generation,
             answer: "answer".to_string(),
             capabilities: BootstrapCapabilities {
-                web_resources: None,
+                web_resources: Some(control::bootstrap()),
                 rtp: Default::default(),
                 data_delivery: vec![
                     pulsebeam_proto::state::DataDelivery::Latest,
@@ -1912,12 +1909,11 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         channel(2),
     );
     activate_connection(&mut agent, first, original, channel(2));
-    native_connection::observe(
-        &mut agent,
-        first,
-        channel(2),
-        vec![native_connection::grant(1)],
-    );
+    control::Control {
+        generation: first,
+        channel: channel(2),
+    }
+    .authorize(&mut agent, 1);
     while let Some(effect) = agent.next_effect_after_turn() {
         assert!(!matches!(effect, Effect::Http(_)));
     }
@@ -2086,39 +2082,9 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
 
 #[test]
 fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() {
-    use pulsebeam_proto::state;
-    let (mut agent, old_generation, control) = native_connection::connected(Default::default());
-    native_connection::observe(
-        &mut agent,
-        old_generation,
-        control,
-        vec![
-            native_connection::confirmed(
-                state::resource_key::Key::Participant(state::Participant {
-                    participant_id: "remote".into(),
-                    room_id: "room".into(),
-                }),
-                0,
-                state::confirmed_state::Value::Participant(state::Participant {
-                    participant_id: "remote".into(),
-
-                    room_id: "room".into(),
-                }),
-            ),
-            native_connection::confirmed(
-                state::resource_key::Key::Publication("old-video".into()),
-                0,
-                state::confirmed_state::Value::Track(native_media::track(
-                    "old-video",
-                    "remote",
-                    "camera",
-                    MediaKind::Video,
-                )),
-            ),
-        ],
-    );
-    assert!(agent.snapshot().publications.contains_key("old-video"));
-    assert!(agent.snapshot().remote_tracks.contains_key("old-video"));
+    use pulsebeam_proto::state::{self, datagram::Request};
+    let (mut agent, incumbent) = control::connected();
+    let old_generation = incumbent.generation;
     let selector = agent
         .open_subscription_selector(SubscriptionSelector {
             participant_id: Some("remote".into()),
@@ -2126,65 +2092,49 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             ..Default::default()
         })
         .unwrap();
-    let restore_match = |agent: &mut Agent, generation, channel, track_id: &str| {
-        let declarations: Vec<_> = native_connection::drain_batches(agent, generation, channel)
-            .into_iter()
-            .flat_map(|batch| batch.records)
-            .filter_map(|record| {
-                let desired = record.desired?;
-                let state::desired_state::Value::Present(spec) = desired.value? else {
-                    return None;
-                };
-                matches!(
-                    &spec.declaration,
-                    Some(state::resource_spec::Declaration::SubscriptionSelector(_))
-                )
-                .then_some((record.owned, desired.revision, spec))
-            })
-            .collect();
-        let [(reference, revision, spec)] = declarations.as_slice() else {
-            panic!("expected one selector declaration: {declarations:?}");
+    let restore_match = |agent: &mut Agent, control: &control::Control, track_id: &str| {
+        let Request::Resource(request) = control.next(agent) else {
+            panic!("selector declaration")
         };
-        let Some(state::resource_spec::Declaration::SubscriptionSelector(shape)) =
-            &spec.declaration
-        else {
-            panic!("expected subscription selector declaration");
+        let intent = request.intent.as_ref().unwrap();
+        let Some(state::control_intent::Action::Selector(declaration)) = &intent.action else {
+            panic!("expected selector")
         };
+        let shape = declaration.spec.as_ref().unwrap();
         assert_eq!(shape.participant_id.as_deref(), Some("remote"));
         assert_eq!(shape.kind, Some(state::TrackKind::Video as i32));
         assert_eq!(shape.track_id, None);
-        native_connection::observe(
+        control.observe(
             agent,
-            generation,
-            channel,
-            vec![native_connection::confirmed(
-                state::resource_key::Key::Owned(*reference),
-                *revision,
-                state::confirmed_state::Value::SubscriptionSelector(Box::new(
-                    state::SubscriptionSelectorState {
-                        spec: Some(spec.as_ref().clone()),
-                        status: state::SelectorMatchStatus::Complete as i32,
-                        membership: Some(state::SelectorMembershipSpan {
-                            revision: 1,
-                            offset: 0,
-                            total: 1,
-                        }),
-                        matches: vec![state::LogicalSourceAddress {
-                            room: "room".into(),
-                            participant_id: "remote".into(),
-                            kind: state::TrackKind::Video as i32,
-                            track_id: track_id.into(),
-                        }],
-                    },
-                )),
-            )],
+            &request,
+            1,
+            state::control_result::Outcome::Selector(Default::default()),
         );
+        if control.generation != old_generation {
+            control.authorize(agent, 1);
+        }
+        let Request::Selector(page) = control.next(agent) else {
+            panic!("selector request")
+        };
+        assert_eq!(page.resource, intent.resource);
+        assert_eq!(page.revision, intent.revision);
+        let address = state::LogicalSourceAddress {
+            room: "room".into(),
+            participant_id: "remote".into(),
+            kind: state::TrackKind::Video as i32,
+            track_id: track_id.into(),
+        };
+        control.selector_page(agent, page, 1, vec![address.clone()]);
         let selected = agent.subscription_selector_state(selector).unwrap();
         assert_eq!(selected.status, SelectorStatus::Complete);
         assert!(matches!(selected.matches.as_slice(), [source] if source.track_id == track_id));
-        native_connection::drain_batches(agent, generation, channel);
+        let Request::SourceLookup(lookup) = control.next(agent) else {
+            panic!("subscriber lookup")
+        };
+        assert_eq!(lookup.source, Some(address));
+        assert_only_data_timers(agent);
     };
-    restore_match(&mut agent, old_generation, control, "camera");
+    restore_match(&mut agent, &incumbent, "camera");
     let ResourceResult::Publication { owner, slot, .. } = agent
         .resource(ResourceCommand::ClaimPublication {
             spec: TrackSpec::Video {
@@ -2210,7 +2160,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             generation: old_generation,
         }))
         .unwrap();
-    let replacement_generation = match next_effect(&mut agent) {
+    let replacement_generation = match next_without_data_timer(&mut agent) {
         Effect::Rtc(RtcEffect::CreateOffer {
             generation,
             data_channels,
@@ -2223,7 +2173,8 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
         effect => panic!("expected replacement offer, got {effect:?}"),
     };
     assert_ne!(replacement_generation, old_generation);
-    assert!(agent.snapshot().publications.contains_key("old-video"));
+    let cutoff = agent.subscription_selector_state(selector).unwrap();
+    assert!(cutoff.matches.is_empty());
     assert_eq!(agent.snapshot().generation, Some(old_generation));
     assert_eq!(agent.snapshot().room_id.as_deref(), Some("room"));
     let replacement_cid = channel(10);
@@ -2239,7 +2190,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             },
         }))
         .unwrap();
-    let update = match next_effect(&mut agent) {
+    let update = match next_without_data_timer(&mut agent) {
         Effect::Http(HttpEffect::Request {
             operation,
             generation: Some(actual_generation),
@@ -2257,7 +2208,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: update,
-            response: update_response("p1"),
+            response: update_response(),
         }))
         .unwrap();
     assert!(
@@ -2298,18 +2249,11 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     let pending = agent.subscription_selector_state(selector).unwrap();
     assert_eq!(pending.status, SelectorStatus::Pending);
     assert!(pending.matches.is_empty());
-    native_connection::observe(
-        &mut agent,
-        replacement_generation,
-        replacement_cid,
-        vec![native_connection::grant(1)],
-    );
-    restore_match(
-        &mut agent,
-        replacement_generation,
-        replacement_cid,
-        "new-camera",
-    );
+    let replacement = control::Control {
+        generation: replacement_generation,
+        channel: replacement_cid,
+    };
+    restore_match(&mut agent, &replacement, "new-camera");
     assert_eq!(agent.snapshot().generation, Some(replacement_generation));
     assert!(agent.snapshot().participants.is_empty());
     assert!(agent.snapshot().publications.is_empty());
@@ -2329,7 +2273,8 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
 
 #[test]
 fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt() {
-    let (mut agent, _, _) = native_connection::connected(Default::default());
+    let (mut agent, _) = control::connected();
+    assert_only_data_timers(&mut agent);
     let offer_replacement = |agent: &mut Agent, cid| {
         let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(agent) else {
             panic!("replacement offer")
@@ -2411,7 +2356,9 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt(
 
 #[test]
 fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
-    let (mut agent, old_generation, _) = native_connection::connected(Default::default());
+    let (mut agent, control) = control::connected();
+    let old_generation = control.generation;
+    assert_only_data_timers(&mut agent);
     agent
         .handle(HostEvent::Rtc(RtcEvent::Disconnected {
             generation: old_generation,
@@ -2433,7 +2380,7 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
             },
         }))
         .unwrap();
-    let update = match next_effect(&mut agent) {
+    let update = match next_without_data_timer(&mut agent) {
         Effect::Http(HttpEffect::Request { operation, .. }) => operation,
         effect => panic!("expected update, got {effect:?}"),
     };
@@ -3736,7 +3683,9 @@ fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
 
 #[test]
 fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activating() {
-    let (mut agent, old, control) = native_connection::connected(Default::default());
+    let (mut agent, control) = control::connected();
+    let old = control.generation;
+    let (wake, _) = next_data_wake(&mut agent);
     agent.command(AgentCommand::Reconnect).unwrap();
     let Effect::Rtc(RtcEffect::CreateOffer {
         generation: replacement,
@@ -3757,6 +3706,10 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
             },
         }))
         .unwrap();
+    assert_eq!(
+        next_effect(&mut agent),
+        Effect::Timer(TimerEffect::Cancel { timer: wake })
+    );
     let Effect::Http(HttpEffect::Request {
         operation, request, ..
     }) = next_effect(&mut agent)
@@ -3765,14 +3718,12 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
     };
     assert_eq!(request.method, HttpMethod::Post);
     let pending = agent.snapshot().clone();
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation: old,
-            channel: control,
-            binary: true,
-            payload: vec![0xff],
-        }))
-        .unwrap();
+    control.ownership(
+        &mut agent,
+        0,
+        1,
+        Some(pulsebeam_proto::state::CloseReason::ParticipantReplaced),
+    );
     assert_eq!(
         agent.snapshot(),
         &pending,
@@ -4459,7 +4410,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
         let (operation, request) = native_request(&mut agent, generation);
         let requested: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(requested["room"], room);
-        let mut response = create_response("participant", "unused", PARTICIPANT_URI);
+        let mut response = control::response();
         let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         body["room_id"] = room.into();
         response.body = serde_json::to_vec(&body).unwrap();
@@ -4473,31 +4424,15 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
             next_effect(&mut agent),
             Effect::Rtc(RtcEffect::ApplyAnswer { generation: actual, .. }) if actual == generation
         ));
-        for event in [
-            HostEvent::Rtc(RtcEvent::Connected { generation }),
-            HostEvent::DataChannel(DataChannelEvent::Opened {
-                generation,
-                channel: control,
-            }),
-            HostEvent::Rtc(RtcEvent::AnswerApplied {
-                generation,
-                preparation: Ok(Default::default()),
-            }),
-            HostEvent::DataChannel(DataChannelEvent::Message {
-                generation,
-                channel: control,
-                binary: true,
-                payload: pulsebeam_proto::state::codec::encode_server(
-                    &pulsebeam_proto::state::ServerStateBatch {
-                        records: vec![native_connection::grant(1)],
-                        initial_complete: true,
-                    },
-                )
-                .unwrap(),
-            }),
-        ] {
-            agent.handle(event).unwrap();
+        native_connection::activate(&mut agent, generation, control);
+        assert!(
+            matches!(next_without_data_timer(&mut agent),Effect::Rtc(RtcEffect::AllocateMedia{generation:actual,allocations,..}) if actual==generation && allocations.len()==1 && allocations[0].slot==MediaSlot::LocalVideo(slot.clone()))
+        );
+        control::Control {
+            generation,
+            channel: control,
         }
+        .authorize(&mut agent, 1);
         assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
         assert_eq!(agent.snapshot().room_id.as_deref(), Some(room));
         assert_eq!(
@@ -4519,14 +4454,13 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
         let subscription = agent.video_subscription_state(receiver).unwrap();
         assert!(!subscription.closed);
         assert_eq!(subscription.selector, pinned);
-        let catalog = agent.enable_shared_catalog(generation);
-        let requests = native_connection::catalog_requests(&mut agent, generation, catalog);
+        let requests = native_connection::catalog_requests(&mut agent, generation, control);
         let [request] = requests.as_slice() else {
             panic!("one replay of the pinned Watch, got {requests:?}");
         };
         assert_eq!(request.room, "main");
         assert!(request.cursor.is_empty());
-        native_connection::catalog_page(&mut agent, generation, catalog, request);
+        native_connection::catalog_page(&mut agent, generation, control, request);
         let watch_state = agent.catalog_watch_state(watch).unwrap();
         assert_eq!(watch_state.room, "main");
         assert_eq!(watch_state.limit, 7);
@@ -4548,12 +4482,11 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
             ] {
                 agent.handle(event).unwrap();
             }
-            native_connection::observe(
-                &mut agent,
-                old_generation,
-                old_control,
-                vec![native_connection::grant(99)],
-            );
+            control::Control {
+                generation: old_generation,
+                channel: old_control,
+            }
+            .ownership(&mut agent, 1, 99, None);
             assert_eq!(agent.snapshot(), &before);
             assert_eq!(agent.pipe_state(input), Some(pipe.clone()));
             assert_eq!(

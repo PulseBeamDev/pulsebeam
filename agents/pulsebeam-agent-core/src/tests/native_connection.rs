@@ -22,29 +22,6 @@ pub(crate) fn observe(
         .unwrap();
 }
 
-pub(crate) fn drain_batches(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) -> Vec<state::ClientStateBatch> {
-    let mut batches = Vec::new();
-    while let Some(effect) = agent.next_effect_after_turn() {
-        if let Effect::DataChannel(DataChannelEffect::Send {
-            operation,
-            generation: actual_generation,
-            channel: actual_channel,
-            payload,
-            ..
-        }) = effect
-        {
-            assert_eq!((actual_generation, actual_channel), (generation, channel));
-            batches.push(codec::decode_client(&payload).unwrap());
-            acknowledge_send(agent, generation, channel, operation);
-        }
-    }
-    batches
-}
-
 pub(crate) fn catalog_requests(
     agent: &mut Agent,
     generation: Generation,

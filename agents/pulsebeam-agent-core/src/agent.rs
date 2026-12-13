@@ -3611,35 +3611,6 @@ impl Agent {
         true
     }
 
-    #[cfg(test)]
-    pub(crate) fn enable_shared_catalog(&mut self, generation: Generation) -> ChannelId {
-        use pulsebeam_proto::native_lite::WebResourceBootstrap;
-        use std::num::{NonZeroU16, NonZeroU64};
-
-        let channel = self.ids.channel();
-        let active = self.active.legacy_fixture_mut();
-        active.web_resource_channel = Some(channel);
-        active
-            .state
-            .enable_web(
-                generation.get(),
-                WebResourceBootstrap {
-                    generation: NonZeroU64::MIN,
-                    media_packet_bytes: NonZeroU16::new(1200).unwrap(),
-                    profiles: Vec::new(),
-                },
-                self.data_now,
-            )
-            .unwrap();
-        active
-            .state
-            .catalog_control_mut()
-            .unwrap()
-            .set_catalog_scope(generation.get(), Some(NonZeroU64::MIN), self.data_now)
-            .unwrap();
-        channel
-    }
-
     fn reconcile_current(&mut self) {
         if self.snapshot.terminal_failure.is_some() || self.closing.is_some() {
             return;

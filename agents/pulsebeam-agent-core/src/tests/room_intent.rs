@@ -133,8 +133,9 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
         (true, true, 401),
     ] {
         let (mut agent, incumbent) = if replacement {
-            let (agent, generation, _) = native_connection::connected(Default::default());
-            (agent, Some(generation))
+            let (mut agent, control) = control::connected();
+            assert_only_data_timers(&mut agent);
+            (agent, Some(control.generation))
         } else {
             (Agent::new(config()).unwrap(), None)
         };
@@ -250,7 +251,12 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
                 })
             );
         }
-        assert!(agent.next_effect_after_turn().is_none());
+        control::Control {
+            generation,
+            channel: channel(1),
+        }
+        .authorize(&mut agent, 1);
+        assert_only_data_timers(&mut agent);
         let before = agent.snapshot().clone();
         agent
             .handle(HostEvent::Http(HttpEvent::Response {

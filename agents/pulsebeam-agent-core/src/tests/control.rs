@@ -23,17 +23,19 @@ pub(crate) fn connected() -> (Agent, Control) {
 pub(super) fn response() -> HttpResponse {
     let mut response = create_response("p1", "unused", PARTICIPANT_URI);
     let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    body["resources"] = serde_json::to_value(WebResourceBootstrap {
+    body["resources"] = serde_json::to_value(bootstrap()).unwrap();
+    response.body = serde_json::to_vec(&body).unwrap();
+    response
+}
+pub(super) fn bootstrap() -> WebResourceBootstrap {
+    WebResourceBootstrap {
         generation: NonZeroU64::MIN,
         media_packet_bytes: NonZeroU16::new(1200).unwrap(),
         profiles: vec![
             RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
             RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
         ],
-    })
-    .unwrap();
-    response.body = serde_json::to_vec(&body).unwrap();
-    response
+    }
 }
 
 pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
@@ -321,6 +323,35 @@ impl Control {
         native_connection::receive_control_packet(agent, self.generation, self.channel, &body);
     }
 
+    pub(crate) fn selector_page(
+        &self,
+        agent: &mut Agent,
+        page: state::ControlSelectorPageRequest,
+        cut: u64,
+        matches: Vec<state::LogicalSourceAddress>,
+    ) {
+        assert_eq!((page.offset, page.cut), (0, 0));
+        self.reply(
+            agent,
+            datagram::encode_selector_page_result(
+                &state::ControlSelectorPageResult {
+                    request: page.request,
+                    grant_revision: page.grant_revision,
+                    outcome: Some(state::control_selector_page_result::Outcome::Page(
+                        state::ControlSelectorPage {
+                            cut,
+                            offset: 0,
+                            total: matches.len().try_into().unwrap(),
+                            status: state::SelectorMatchStatus::Complete.into(),
+                            matches,
+                        },
+                    )),
+                },
+                MAX_CONTROL_BYTES,
+            )
+            .unwrap(),
+        );
+    }
     pub(crate) fn lookup(
         &self,
         agent: &mut Agent,
