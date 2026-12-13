@@ -902,7 +902,8 @@ rust_test(
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     size = "medium",
-    tags = ["cpu:2"],
+    # Real ICE and picture deadlines must not compete with local Siso compiles.
+    tags = ["cpu:2", "resources:webrtc_gn:1"],
 )
 
 rust_test(
