@@ -497,12 +497,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     ) -> Result<Self, CodecError> {
         Ok(self.video_encoder_factory(&crate::VideoEncoderFactoryHandle::from_provider(provider)?))
     }
-    pub fn video_decoder_provider(
-        self,
-        provider: impl crate::VideoDecoderFactoryProvider,
-    ) -> Result<Self, CodecError> {
-        Ok(self.video_decoder_factory(&crate::VideoDecoderFactoryHandle::from_provider(provider)?))
-    }
     /// Register a worker-sequence encode metronome without importing a local
     /// native handle into the actor's captive resource graph.
     pub fn encode_metronome(mut self, metronome: &crate::Metronome) -> Self {

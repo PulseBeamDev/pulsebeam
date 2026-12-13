@@ -74,44 +74,6 @@ fn factory_callback_and_destructor_panics_do_not_cross_cxx() {
     assert_eq!(dropped.get(Ordering::SeqCst), 1);
 }
 
-struct PanickingDecoderFactory(Shared<CallbackCount>);
-impl VideoDecoderFactory for PanickingDecoderFactory {
-    fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        std::panic::panic_any(PanickingPayload)
-    }
-    fn query_support(
-        &self,
-        _: &VideoCodecFormat,
-        _: bool,
-        _: Option<VideoResolution>,
-    ) -> CodecSupport {
-        panic!("poisoned decoder factory must not be queried");
-    }
-    fn create(&self, _: &VideoCodecFormat) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        panic!("poisoned decoder factory must not create");
-    }
-}
-impl Drop for PanickingDecoderFactory {
-    fn drop(&mut self) {
-        self.0.increment(Ordering::SeqCst);
-        panic!("decoder factory destructor");
-    }
-}
-#[test]
-fn decoder_factory_panics_do_not_cross_cxx() {
-    let dropped = Shared::<CallbackCount>::default();
-    let factory = VideoDecoderFactoryHandle::new(PanickingDecoderFactory(dropped.clone())).unwrap();
-    assert!(factory.try_supported_format_values().is_err());
-    assert!(factory.try_supported_format_values().is_err());
-    assert!(
-        !factory
-            .query_support(&VideoCodecFormat::new("VP8"), false, None)
-            .supported
-    );
-    drop(factory);
-    assert_eq!(dropped.get(Ordering::SeqCst), 1);
-}
-
 #[test]
 fn actual_factory_query_preserves_absent_present_empty_and_present_mode() {
     let calls = Shared::<CallbackState<Vec<Option<String>>>>::default();

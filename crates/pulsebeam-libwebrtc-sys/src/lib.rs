@@ -16,17 +16,15 @@ mod audio_processing;
 mod codec;
 mod panic_payload;
 mod video_factory_values;
-#[cfg(test)]
-mod video_factory_values_tests;
-pub(crate) use codec::{decoder_factory_clone, encoder_factory_clone};
+pub(crate) use codec::encoder_factory_clone;
 pub use ffi::{ReplayAction, ReplayBudget, ReplayStep};
 pub(crate) use video_factory_values::{
     RustVideoFactoryEnvironment, video_factory_environment_clone,
     video_factory_environment_from_sdk, video_factory_environment_native,
 };
 pub use video_factory_values::{
-    VideoCodecCreationContext, VideoDecoderFactoryProvider, VideoEncoderFactoryProvider,
-    VideoFactoryFailureObserver, VideoFactoryQueryError,
+    VideoCodecCreationContext, VideoEncoderFactoryProvider, VideoFactoryFailureObserver,
+    VideoFactoryQueryError,
 };
 
 /// Controlled comparison with the SDK's own controller. Each feedback step
@@ -116,8 +114,7 @@ pub use video_encoder_values::{
 };
 mod video_decoder_values;
 pub use video_decoder_values::{
-    OwnedVideoDecoderInfo, OwnedVideoDecoderSettings, VideoDecoderInfoFields,
-    VideoDecoderSettingsFields, VideoDecoderSettingsValueError,
+    OwnedVideoDecoderSettings, VideoDecoderSettingsFields, VideoDecoderSettingsValueError,
 };
 mod video_codec_values;
 pub use video_codec_values::{
@@ -215,11 +212,7 @@ pub use decoded_video_observer::{DecodedVideoFrameObservation, DecodedVideoFrame
 use decoded_video_observer::{RustDecodedVideoObserver, decoded_video_frame_observed};
 mod encoded_video_observer;
 pub(crate) use codec::{
-    RustVideoDecoder, RustVideoDecoderFactory, RustVideoEncoder, RustVideoEncoderFactory,
-    decoder_configure_value, decoder_decode, decoder_decode_value, decoder_factory_create,
-    decoder_factory_formats, decoder_factory_query, decoder_get_info_value,
-    decoder_implementation_name, decoder_is_valid, decoder_register_callback,
-    decoder_register_callback_value, decoder_release, encoder_encode, encoder_encode_value,
+    RustVideoEncoder, RustVideoEncoderFactory, encoder_encode, encoder_encode_value,
     encoder_factory_create, encoder_factory_formats, encoder_factory_implementations,
     encoder_factory_query, encoder_factory_report_codec_info_failure,
     encoder_factory_report_feedback_failure, encoder_get_info_value, encoder_init,
@@ -260,12 +253,11 @@ pub use audio::{
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
-    DecodedImageCallback, DecoderStatistics, EncodedImageCallback, EncodedVideoCodec,
-    EncodedVideoFrame, EncodedVideoMetadata, Nv12Planes, VideoCodecFormat, VideoDecoder,
-    VideoDecoderFactory, VideoDecoderFactoryHandle, VideoDecoderInfo, VideoDecoderSettings,
-    VideoEncoder, VideoEncoderFactory, VideoEncoderFactoryHandle, VideoEncoderInfo,
-    VideoEncoderSettings, VideoFrame, VideoFrameBuffer, VideoFrameType, VideoPlane,
-    VideoRateControl, VideoResolution, VideoRotation, VideoScalabilityMode, VideoSimulcastStream,
+    DecoderStatistics, EncodedImageCallback, EncodedVideoCodec, EncodedVideoFrame,
+    EncodedVideoMetadata, Nv12Planes, VideoCodecFormat, VideoDecoderFactoryHandle, VideoEncoder,
+    VideoEncoderFactory, VideoEncoderFactoryHandle, VideoEncoderInfo, VideoEncoderSettings,
+    VideoFrame, VideoFrameBuffer, VideoFrameType, VideoPlane, VideoRateControl, VideoResolution,
+    VideoRotation, VideoScalabilityMode, VideoSimulcastStream,
 };
 pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
 pub use data_channel::{

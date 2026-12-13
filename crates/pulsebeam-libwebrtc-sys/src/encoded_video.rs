@@ -467,7 +467,7 @@ impl EncodedH264Input {
     /// pixels; decoded sinks remain rejected. Closing interception does not
     /// enable decoded delivery, and a closed encoded sink cannot be reattached.
     pub fn encoded_receive_factory(&self) -> Result<crate::VideoDecoderFactoryHandle, CodecError> {
-        crate::VideoDecoderFactoryHandle::encoded_receive(self.format.clone())
+        crate::VideoDecoderFactoryHandle::encoded_receive(&self.format)
     }
 
     pub fn create_source_with_profile(

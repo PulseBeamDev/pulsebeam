@@ -453,12 +453,6 @@ pub struct VideoEncoderSettings {
     pub simulcast_streams: Vec<VideoSimulcastStream>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoDecoderSettings {
-    pub cores: u32,
-    pub max_resolution: Option<VideoResolution>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoRateControl {
     /// Effective encoder allocation, after any native bitrate adjustment.
@@ -533,12 +527,6 @@ impl VideoEncoderInfo {
         result.set_fields(fields);
         result
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoDecoderInfo {
-    pub implementation_name: String,
-    pub hardware_accelerated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -641,58 +629,6 @@ pub trait VideoEncoderFactory: Send + Sync + 'static {
         &self,
         context: crate::VideoCodecCreationContext,
     ) -> Result<Box<dyn VideoEncoder>, CodecError> {
-        self.create_value(&context.format)
-    }
-}
-
-pub trait VideoDecoderFactory: Send + Sync + 'static {
-    fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        Vec::new()
-    }
-    /// Complete owning SDK declarations; override for the full byte/field domain.
-    fn supported_format_values(&self) -> Vec<crate::SdpVideoFormat> {
-        self.supported_formats()
-            .iter()
-            .map(crate::SdpVideoFormat::from)
-            .collect()
-    }
-    fn query_support_legacy_value(
-        &self,
-        format: &crate::SdpVideoFormat,
-        reference_scaling: bool,
-    ) -> Result<CodecSupport, crate::VideoFactoryQueryError> {
-        self.query_support_value(format, reference_scaling, None)
-    }
-    fn query_support_value(
-        &self,
-        format: &crate::SdpVideoFormat,
-        reference_scaling: bool,
-        resolution: Option<&crate::Resolution>,
-    ) -> Result<CodecSupport, crate::VideoFactoryQueryError> {
-        Ok(self.query_support(
-            &VideoCodecFormat::try_from(format)?,
-            reference_scaling,
-            crate::video_factory_values::legacy_resolution(resolution)?,
-        ))
-    }
-
-    fn query_support(
-        &self,
-        format: &VideoCodecFormat,
-        reference_scaling: bool,
-        resolution: Option<VideoResolution>,
-    ) -> CodecSupport;
-    fn create(&self, format: &VideoCodecFormat) -> Result<Box<dyn VideoDecoder>, CodecError>;
-    fn create_value(
-        &self,
-        format: &crate::SdpVideoFormat,
-    ) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        self.create(&VideoCodecFormat::try_from(format).map_err(CodecError::FormatProjection)?)
-    }
-    fn create_with_context(
-        &self,
-        context: crate::VideoCodecCreationContext,
-    ) -> Result<Box<dyn VideoDecoder>, CodecError> {
         self.create_value(&context.format)
     }
 }
@@ -888,120 +824,6 @@ pub trait VideoEncoder: Send + 'static {
     }
 }
 
-pub trait VideoDecoder: Send + 'static {
-    fn configure(&mut self, _settings: VideoDecoderSettings) -> Result<(), CodecError> {
-        Err(CodecError::UnsupportedFormat)
-    }
-    /// Complete SDK configuration. Override for full-value products. The default
-    /// is an explicit compatibility projection to the older provider contract;
-    /// negative dimensions/cores cannot be represented and are refused, not clamped.
-    fn configure_value(
-        &mut self,
-        settings: crate::OwnedVideoDecoderSettings,
-    ) -> Result<bool, CodecError> {
-        let fields = settings.fields();
-        let cores =
-            u32::try_from(fields.number_of_cores).map_err(|_| CodecError::InvalidConfiguration)?;
-        let width =
-            u32::try_from(fields.max_render_width).map_err(|_| CodecError::InvalidConfiguration)?;
-        let height = u32::try_from(fields.max_render_height)
-            .map_err(|_| CodecError::InvalidConfiguration)?;
-        self.configure(VideoDecoderSettings {
-            cores,
-            max_resolution: resolution(width != 0 && height != 0, width, height),
-        })?;
-        Ok(true)
-    }
-    /// Separate deprecated SDK name operation. Native C strings cannot contain
-    /// interior NULs; their bytes need not be UTF-8. The SDK default is unknown.
-    fn implementation_name(&self) -> Result<std::ffi::CString, CodecError> {
-        Ok(c"unknown".to_owned())
-    }
-    /// Fresh complete info, including byte-preserving native names.
-    fn info_value(&self) -> Result<crate::OwnedVideoDecoderInfo, CodecError> {
-        let legacy = self.info();
-        let mut result = crate::OwnedVideoDecoderInfo::default();
-        result.set_fields(crate::VideoDecoderInfoFields {
-            implementation_name: legacy.implementation_name.into_bytes(),
-            is_hardware_accelerated: legacy.hardware_accelerated,
-        });
-        Ok(result)
-    }
-    fn register_callback(&mut self) -> Result<(), CodecError> {
-        Ok(())
-    }
-    /// Native registration, including explicit null. Retained callback aliases
-    /// become retired before replacement/release; they never target a new slot.
-    fn register_callback_value(
-        &mut self,
-        _callback: Option<DecodedImageCallback>,
-    ) -> Result<i32, CodecError> {
-        self.register_callback().map(|()| CODEC_OK)
-    }
-    /// Complete owning input and exact SDK integer result. This default is an
-    /// explicit projection to the older provider contract, which cannot carry
-    /// render time or additional encoded metadata. Override for full dispatch.
-    fn decode_value(
-        &mut self,
-        frame: crate::EncodedImage,
-        render_time_ms: i64,
-        callback: DecodedImageCallback,
-    ) -> Result<i32, CodecError> {
-        self.decode_with_missing_frames_value(frame, false, render_time_ms, callback)
-    }
-    /// Independent deprecated overload; the SDK-provided missing flag is not
-    /// inferred from payload contents. Override to observe it and render time.
-    fn decode_with_missing_frames_value(
-        &mut self,
-        frame: crate::EncodedImage,
-        _missing_frames: bool,
-        _render_time_ms: i64,
-        callback: DecodedImageCallback,
-    ) -> Result<i32, CodecError> {
-        let metadata = frame.metadata();
-        let frame_type = match metadata.frame_type {
-            crate::EncodedImageFrameType::Key => VideoFrameType::Key,
-            crate::EncodedImageFrameType::Delta => VideoFrameType::Delta,
-            _ => return Err(CodecError::InvalidFrame),
-        };
-        let qp = if metadata.qp == -1 {
-            None
-        } else {
-            Some(u8::try_from(metadata.qp).map_err(|_| CodecError::InvalidFrame)?)
-        };
-        self.decode(
-            EncodedVideoFrame {
-                data: frame.to_vec(),
-                width: metadata.width,
-                height: metadata.height,
-                rtp_timestamp: metadata.rtp_timestamp,
-                frame_type,
-                qp,
-            },
-            callback,
-        )
-        .map(|()| CODEC_OK)
-    }
-    fn decode(
-        &mut self,
-        _frame: EncodedVideoFrame,
-        _callback: DecodedImageCallback,
-    ) -> Result<(), CodecError> {
-        Err(CodecError::UnsupportedFormat)
-    }
-    /// Exact native Release result; default is the legacy unit-status projection.
-    fn release_value(&mut self) -> Result<i32, CodecError> {
-        self.release().map(|()| CODEC_OK)
-    }
-    fn release(&mut self) -> Result<(), CodecError>;
-    fn info(&self) -> VideoDecoderInfo {
-        VideoDecoderInfo {
-            implementation_name: "unknown".into(),
-            hardware_accelerated: false,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct EncodedImageCallback {
     native: cxx::SharedPtr<ffi::NativeEncodedImageCallback>,
@@ -1114,100 +936,6 @@ impl EncodedImageCallback {
     }
 }
 
-#[derive(Clone)]
-pub struct DecodedImageCallback {
-    native: cxx::SharedPtr<ffi::NativeDecodedImageCallback>,
-}
-
-// SAFETY: a registration-specific slot counts admitted calls and retires before
-// releasing the borrowed SDK target. No bridge lock spans native invocation.
-unsafe impl Send for DecodedImageCallback {}
-unsafe impl Sync for DecodedImageCallback {}
-
-impl DecodedImageCallback {
-    pub fn same_registration(&self, other: &Self) -> bool {
-        match (self.native.as_ref(), other.native.as_ref()) {
-            (Some(a), Some(b)) => ffi::decoded_callback_same(a, b),
-            _ => false,
-        }
-    }
-    pub fn is_retired(&self) -> bool {
-        self.native
-            .as_ref()
-            .is_none_or(ffi::decoded_callback_retired)
-    }
-    fn full_frame(
-        &self,
-        frame: &mut crate::RawVideoFrame,
-        overload: u8,
-        time_ms: i64,
-        optional_time_ms: Option<i32>,
-        qp: Option<u8>,
-    ) -> Result<i32, CodecError> {
-        let native = self
-            .native
-            .as_ref()
-            .ok_or(CodecError::CallbackUnavailable)?;
-        let result = ffi::decoded_callback_frame(
-            native,
-            frame.native.pin_mut(),
-            overload,
-            time_ms,
-            optional_time_ms.is_some(),
-            optional_time_ms.unwrap_or(0),
-            qp.is_some(),
-            qp.unwrap_or(0),
-        );
-        if result.invoked {
-            Ok(result.status)
-        } else {
-            Err(CodecError::CallbackUnavailable)
-        }
-    }
-    /// Actual basic callback and exact native integer result. Native mutations
-    /// of the frame remain visible to this caller.
-    pub fn decoded(&self, frame: &mut crate::RawVideoFrame) -> Result<i32, CodecError> {
-        self.full_frame(frame, 0, 0, None, None)
-    }
-    /// Independent native int64 overload. Engine consumers apply their own
-    /// documented negative/legacy narrowing behavior; no time is synthesized.
-    pub fn decoded_with_time(
-        &self,
-        frame: &mut crate::RawVideoFrame,
-        decode_time_ms: i64,
-    ) -> Result<i32, CodecError> {
-        self.full_frame(frame, 1, decode_time_ms, None, None)
-    }
-    /// Native optional-time/QP overload is void. Success here means invocation,
-    /// not an invented native output status or wire acknowledgement.
-    pub fn decoded_with_metadata(
-        &self,
-        frame: &mut crate::RawVideoFrame,
-        decode_time_ms: Option<i32>,
-        qp: Option<u8>,
-    ) -> Result<(), CodecError> {
-        self.full_frame(frame, 2, 0, decode_time_ms, qp).map(|_| ())
-    }
-    /// Explicit compatibility path for the old packed-I420 frame value.
-    pub fn emit(&self, frame: &VideoFrame) -> Result<(), CodecError> {
-        let native = self
-            .native
-            .as_ref()
-            .ok_or(CodecError::CallbackUnavailable)?;
-        ffi::decoded_callback_emit(
-            native,
-            frame.buffer.as_bytes(),
-            frame.width,
-            frame.height,
-            frame.timestamp_us,
-            frame.rtp_timestamp,
-            frame.rotation as u16,
-        )
-        .then_some(())
-        .ok_or(CodecError::Released)
-    }
-}
-
 pub struct RustVideoEncoderFactory {
     state: Arc<RustVideoEncoderFactoryState>,
 }
@@ -1229,33 +957,8 @@ pub(crate) fn encoder_factory_clone(
         state: source.state.clone(),
     })
 }
-pub struct RustVideoDecoderFactory {
-    state: Arc<RustVideoDecoderFactoryState>,
-}
-pub struct RustVideoDecoderFactoryState {
-    provider: Option<Box<dyn VideoDecoderFactory>>,
-    terminal: AtomicBool,
-    failure: crate::VideoFactoryFailureObserver,
-}
-impl std::ops::Deref for RustVideoDecoderFactory {
-    type Target = RustVideoDecoderFactoryState;
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
-}
-pub(crate) fn decoder_factory_clone(
-    source: &RustVideoDecoderFactory,
-) -> Box<RustVideoDecoderFactory> {
-    Box::new(RustVideoDecoderFactory {
-        state: source.state.clone(),
-    })
-}
 pub struct RustVideoEncoder {
     codec: Option<Box<dyn VideoEncoder>>,
-    terminal: AtomicBool,
-}
-pub struct RustVideoDecoder {
-    codec: Option<Box<dyn VideoDecoder>>,
     terminal: AtomicBool,
 }
 
@@ -1279,20 +982,7 @@ impl Drop for RustVideoEncoderFactoryState {
         }
     }
 }
-impl Drop for RustVideoDecoderFactoryState {
-    fn drop(&mut self) {
-        if !contained_video_drop(self.provider.take()) {
-            self.failure
-                .report(crate::VideoFactoryQueryError::ProviderPanicked);
-        }
-    }
-}
 impl Drop for RustVideoEncoder {
-    fn drop(&mut self) {
-        contained_video_drop(self.codec.take());
-    }
-}
-impl Drop for RustVideoDecoder {
     fn drop(&mut self) {
         contained_video_drop(self.codec.take());
     }
@@ -1303,20 +993,23 @@ struct EncoderFactoryInner {
     direct_encoded: Option<crate::video::DirectEncodedVideo>,
     failure: Option<crate::VideoFactoryFailureObserver>,
 }
+enum DecoderSelection {
+    Stock,
+    ObservedVp8,
+    Encoded,
+}
 struct DecoderFactoryInner {
     native: cxx::UniquePtr<ffi::NativeVideoDecoderFactory>,
-    builtin_vp8: bool,
-    encoded_receive_only: Option<VideoCodecFormat>,
-    failure: Option<crate::VideoFactoryFailureObserver>,
+    selection: DecoderSelection,
 }
 
 // SAFETY: the provider is Send + Sync and native factory methods only perform shared calls.
 unsafe impl Send for EncoderFactoryInner {}
 // SAFETY: see the Send rationale; provider discovery and creation accept shared access.
 unsafe impl Sync for EncoderFactoryInner {}
-// SAFETY: the provider is Send + Sync and native factory methods only perform shared calls.
+// SAFETY: the native decoder factories are immutable and synchronize observations.
 unsafe impl Send for DecoderFactoryInner {}
-// SAFETY: see the Send rationale; provider discovery and creation accept shared access.
+// SAFETY: discovery and creation share the same thread-safe factory.
 unsafe impl Sync for DecoderFactoryInner {}
 
 #[derive(Clone)]
@@ -1425,138 +1118,50 @@ impl VideoEncoderFactoryHandle {
     }
 }
 
-// Wire-format registration remains separate from decoded-pixel capability.
-// This sink decoder lets libwebrtc's native reference finder and frame buffer
-// select ordered encoded frames for the track's recordable-frame callback. It
-// reports successful consumption but never fabricates a decoded image.
-struct EncodedReceiveFactory(VideoCodecFormat);
-
-struct EncodedReceiveSinkDecoder;
-
-fn same_video_codec(left: &VideoCodecFormat, right: &VideoCodecFormat) -> bool {
-    if left.name == "H264" && right.name == "H264" {
-        crate::SdpVideoFormat::from(left).is_same_codec(&crate::SdpVideoFormat::from(right))
-    } else {
-        left.name == right.name && left.parameters == right.parameters
-    }
-}
-
-impl VideoDecoder for EncodedReceiveSinkDecoder {
-    fn configure(&mut self, _: VideoDecoderSettings) -> Result<(), CodecError> {
-        Ok(())
-    }
-
-    fn decode(&mut self, _: EncodedVideoFrame, _: DecodedImageCallback) -> Result<(), CodecError> {
-        Ok(())
-    }
-
-    fn release(&mut self) -> Result<(), CodecError> {
-        Ok(())
-    }
-
-    fn info(&self) -> VideoDecoderInfo {
-        VideoDecoderInfo {
-            implementation_name: "native-ordered-encoded-sink".into(),
-            hardware_accelerated: false,
-        }
-    }
-}
-impl VideoDecoderFactory for EncodedReceiveFactory {
-    fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        vec![self.0.clone()]
-    }
-    fn query_support(
-        &self,
-        format: &VideoCodecFormat,
-        reference_scaling: bool,
-        _: Option<VideoResolution>,
-    ) -> CodecSupport {
-        CodecSupport {
-            supported: !reference_scaling && same_video_codec(format, &self.0),
-            power_efficient: false,
-        }
-    }
-    fn create(&self, format: &VideoCodecFormat) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        if !same_video_codec(format, &self.0) {
-            return Err(CodecError::UnsupportedFormat);
-        }
-        Ok(Box::new(EncodedReceiveSinkDecoder))
-    }
-}
-
 impl VideoDecoderFactoryHandle {
     /// Select all built-in video decoders available in the pinned artifact.
     /// This is not the single-thread VP8-only selection used by controlled
     /// media. Codec discovery and support stay native and artifact-dependent.
     pub fn builtin() -> Result<Self, CodecError> {
-        let native = ffi::new_builtin_video_decoder_factory();
-        if native.is_null() {
-            Err(CodecError::ConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(DecoderFactoryInner {
-                native,
-                builtin_vp8: false,
-                encoded_receive_only: None,
-                failure: None,
-            })))
-        }
+        Self::from_native(
+            ffi::new_builtin_video_decoder_factory(),
+            DecoderSelection::Stock,
+        )
     }
 
-    pub(crate) fn encoded_receive(format: VideoCodecFormat) -> Result<Self, CodecError> {
-        let mut handle = Self::new(EncodedReceiveFactory(format.clone()))?;
-        Arc::get_mut(&mut handle.0)
-            .expect("new factory has one owner")
-            .encoded_receive_only = Some(format);
-        Ok(handle)
+    fn from_native(
+        native: cxx::UniquePtr<ffi::NativeVideoDecoderFactory>,
+        selection: DecoderSelection,
+    ) -> Result<Self, CodecError> {
+        if native.is_null() {
+            return Err(CodecError::ConstructionFailed);
+        }
+        Ok(Self(Arc::new(DecoderFactoryInner { native, selection })))
+    }
+
+    pub(crate) fn encoded_receive(format: &VideoCodecFormat) -> Result<Self, CodecError> {
+        Self::from_native(
+            ffi::new_encoded_receive_factory(crate::SdpVideoFormat::from(format).native()),
+            DecoderSelection::Encoded,
+        )
     }
 
     pub(crate) fn is_encoded_receive_only(&self) -> bool {
-        self.0.encoded_receive_only.is_some()
+        matches!(self.0.selection, DecoderSelection::Encoded)
     }
 
     /// Select the pinned real libvpx VP8 software decoder, with no other codecs
     /// or hardware fallback. The pinned decoder uses one libvpx thread.
     pub fn builtin_vp8() -> Result<Self, CodecError> {
-        let native = ffi::new_builtin_vp8_decoder_factory();
-        if native.is_null() {
-            Err(CodecError::ConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(DecoderFactoryInner {
-                native,
-                builtin_vp8: true,
-                encoded_receive_only: None,
-                failure: None,
-            })))
-        }
+        Self::from_native(
+            ffi::new_builtin_vp8_decoder_factory(),
+            DecoderSelection::ObservedVp8,
+        )
     }
 
-    /// Observations of actual native configure/decode/output calls. Custom
-    /// Rust decoder providers do not produce these builtin-codec observations.
     pub fn decoder_statistics(&self) -> Option<DecoderStatistics> {
-        self.0
-            .builtin_vp8
+        matches!(self.0.selection, DecoderSelection::ObservedVp8)
             .then(|| DecoderStatistics::from(ffi::video_decoder_statistics(self.native())))
-    }
-
-    pub fn new(provider: impl VideoDecoderFactory) -> Result<Self, CodecError> {
-        let failure = crate::VideoFactoryFailureObserver::default();
-        let native = ffi::new_video_decoder_factory(Box::new(RustVideoDecoderFactory {
-            state: Arc::new(RustVideoDecoderFactoryState {
-                provider: Some(Box::new(provider)),
-                terminal: AtomicBool::new(false),
-                failure: failure.clone(),
-            }),
-        }));
-        if native.is_null() {
-            Err(CodecError::ConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(DecoderFactoryInner {
-                native,
-                builtin_vp8: false,
-                encoded_receive_only: None,
-                failure: Some(failure),
-            })))
-        }
     }
     pub fn supported_format_values(&self) -> Vec<crate::SdpVideoFormat> {
         crate::video_codec_values::sdp_video_formats_from_list(ffi::video_decoder_formats_value(
@@ -1590,9 +1195,6 @@ impl VideoDecoderFactoryHandle {
             supported: result.supported,
             power_efficient: result.power_efficient,
         }
-    }
-    pub fn failure_observer(&self) -> Option<crate::VideoFactoryFailureObserver> {
-        self.0.failure.clone()
     }
     pub(crate) fn native(&self) -> &ffi::NativeVideoDecoderFactory {
         self.0.native.as_ref().expect("validated decoder factory")
@@ -1846,32 +1448,6 @@ impl From<ffi::FfiDecoderStatistics> for DecoderStatistics {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CodecTestResult {
-    pub status: i32,
-    pub encoded_frames: u32,
-    pub decoded_frames: u32,
-    pub checksum: u64,
-}
-
-impl VideoEncoderFactoryHandle {
-    #[cfg(test)]
-    fn test_roundtrip(&self, decoder: &VideoDecoderFactoryHandle, frames: u32) -> CodecTestResult {
-        let result = ffi::test_codec_roundtrip(self.native(), decoder.native(), frames);
-        CodecTestResult {
-            status: result.status,
-            encoded_frames: result.encoded_frames,
-            decoded_frames: result.decoded_frames,
-            checksum: result.checksum,
-        }
-    }
-    #[cfg(test)]
-    fn test_cross_thread_lifecycle(&self) -> bool {
-        ffi::test_encoder_factory_cross_thread(self.native())
-    }
-}
-
 fn dimensions(width: u32, height: u32) -> Result<(usize, usize), CodecError> {
     if width == 0 || height == 0 {
         return Err(CodecError::InvalidFrame);
@@ -1973,9 +1549,6 @@ fn from_ffi_format_ref(format: &ffi::FfiCodecFormat) -> VideoCodecFormat {
             })
             .collect(),
     }
-}
-fn resolution(has: bool, width: u32, height: u32) -> Option<VideoResolution> {
-    has.then_some(VideoResolution { width, height })
 }
 fn status(result: Result<(), CodecError>) -> i32 {
     match result {
@@ -2397,299 +1970,9 @@ fn encoder_info_to_ffi(info: VideoEncoderInfo) -> ffi::FfiEncoderInfo {
     }
 }
 
-pub(crate) fn decoder_factory_formats(
-    factory: &RustVideoDecoderFactory,
-) -> cxx::UniquePtr<ffi::NativeSdpVideoFormatList> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    if factory.terminal.load(Ordering::Acquire) {
-        return crate::video_factory_values::native_failed_formats();
-    }
-    match catch_unwind(AssertUnwindSafe(|| {
-        factory
-            .provider
-            .as_ref()
-            .expect("live video factory provider")
-            .supported_format_values()
-    })) {
-        Ok(formats) => crate::video_factory_values::native_formats(formats),
-        Err(payload) => {
-            factory.terminal.store(true, Ordering::Release);
-            factory
-                .failure
-                .report(crate::VideoFactoryQueryError::ProviderPanicked);
-            discard_panic_payload(payload);
-            crate::video_factory_values::native_failed_formats()
-        }
-    }
-}
-pub(crate) fn decoder_factory_query(
-    factory: &RustVideoDecoderFactory,
-    format: cxx::UniquePtr<ffi::NativeSdpVideoFormat>,
-    reference_scaling: bool,
-    resolution: cxx::UniquePtr<ffi::NativeRtpResolution>,
-    legacy: bool,
-) -> ffi::FfiVideoFactorySupport {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    use crate::VideoFactoryQueryError;
-    if factory.terminal.load(Ordering::Acquire) {
-        return crate::video_factory_values::ffi_support(Err(
-            VideoFactoryQueryError::ProviderPanicked,
-        ));
-    }
-    let format = crate::SdpVideoFormat::from_native(format);
-    let resolution = (!resolution.is_null()).then(|| crate::Resolution::from_native(resolution));
-    let result = match catch_unwind(AssertUnwindSafe(|| {
-        let provider = factory
-            .provider
-            .as_ref()
-            .expect("live video factory provider");
-        if legacy {
-            provider.query_support_legacy_value(&format, reference_scaling)
-        } else {
-            provider.query_support_value(&format, reference_scaling, resolution.as_ref())
-        }
-    })) {
-        Ok(result) => result,
-        Err(payload) => {
-            factory.terminal.store(true, Ordering::Release);
-            discard_panic_payload(payload);
-            Err(VideoFactoryQueryError::ProviderPanicked)
-        }
-    };
-    if let Err(error) = result {
-        factory.failure.report(error);
-    }
-    crate::video_factory_values::ffi_support(result)
-}
-pub(crate) fn decoder_factory_create(
-    factory: &RustVideoDecoderFactory,
-    environment: cxx::UniquePtr<ffi::NativeEnvironment>,
-    retention: &crate::video_factory_values::RustVideoFactoryEnvironment,
-    format: cxx::UniquePtr<ffi::NativeSdpVideoFormat>,
-) -> Box<RustVideoDecoder> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    if factory.terminal.load(Ordering::Acquire) {
-        return Box::new(RustVideoDecoder {
-            codec: None,
-            terminal: AtomicBool::new(true),
-        });
-    }
-    let context = crate::VideoCodecCreationContext {
-        environment: crate::Environment::from_sdk(environment, Some(&retention.0)),
-        format: crate::SdpVideoFormat::from_native(format),
-    };
-    match catch_unwind(AssertUnwindSafe(|| {
-        factory
-            .provider
-            .as_ref()
-            .expect("live video factory provider")
-            .create_with_context(context)
-    })) {
-        Ok(Ok(codec)) => Box::new(RustVideoDecoder {
-            codec: Some(codec),
-            terminal: AtomicBool::new(false),
-        }),
-        Ok(Err(error)) => {
-            if let CodecError::FormatProjection(error) = error {
-                factory.failure.report(error);
-            }
-            Box::new(RustVideoDecoder {
-                codec: None,
-                terminal: AtomicBool::new(false),
-            })
-        }
-        Err(payload) => {
-            discard_panic_payload(payload);
-            factory.terminal.store(true, Ordering::Release);
-            Box::new(RustVideoDecoder {
-                codec: None,
-                terminal: AtomicBool::new(true),
-            })
-        }
-    }
-}
-pub(crate) fn decoder_is_valid(decoder: &RustVideoDecoder) -> bool {
-    decoder.codec.is_some() && !decoder.terminal.load(Ordering::Acquire)
-}
-fn with_decoder(
-    decoder: &mut RustVideoDecoder,
-    operation: impl FnOnce(&mut dyn VideoDecoder) -> Result<(), CodecError>,
-) -> i32 {
-    with_decoder_status(decoder, |codec| operation(codec).map(|()| CODEC_OK))
-}
-fn with_decoder_status(
-    decoder: &mut RustVideoDecoder,
-    operation: impl FnOnce(&mut dyn VideoDecoder) -> Result<i32, CodecError>,
-) -> i32 {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    if decoder.terminal.load(Ordering::Acquire) {
-        return CODEC_ERROR;
-    }
-    let Some(codec) = decoder.codec.as_deref_mut() else {
-        return CODEC_UNINITIALIZED;
-    };
-    match catch_unwind(AssertUnwindSafe(|| operation(codec))) {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => status(Err(error)),
-        Err(payload) => {
-            discard_panic_payload(payload);
-            decoder.terminal.store(true, Ordering::Release);
-            CODEC_ERROR
-        }
-    }
-}
-pub(crate) fn decoder_configure_value(
-    decoder: &mut RustVideoDecoder,
-    settings: cxx::UniquePtr<ffi::NativeVideoDecoderSettings>,
-) -> bool {
-    let Some(settings) = crate::OwnedVideoDecoderSettings::from_native(settings) else {
-        return false;
-    };
-    let mut configured = false;
-    let status = with_decoder(decoder, |codec| {
-        configured = codec.configure_value(settings)?;
-        Ok(())
-    });
-    status == CODEC_OK && configured
-}
-pub(crate) fn decoder_implementation_name(decoder: &RustVideoDecoder, valid: &mut bool) -> Vec<u8> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    *valid = false;
-    let Some(codec) = decoder
-        .codec
-        .as_deref()
-        .filter(|_| !decoder.terminal.load(Ordering::Acquire))
-    else {
-        return Vec::new();
-    };
-    match catch_unwind(AssertUnwindSafe(|| codec.implementation_name())) {
-        Ok(Ok(name)) => {
-            *valid = true;
-            name.into_bytes()
-        }
-        Ok(Err(_)) => Vec::new(),
-        Err(payload) => {
-            discard_panic_payload(payload);
-            decoder.terminal.store(true, Ordering::Release);
-            Vec::new()
-        }
-    }
-}
-pub(crate) fn decoder_get_info_value(
-    decoder: &RustVideoDecoder,
-) -> cxx::UniquePtr<ffi::NativeVideoDecoderInfo> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    let Some(codec) = decoder
-        .codec
-        .as_deref()
-        .filter(|_| !decoder.terminal.load(Ordering::Acquire))
-    else {
-        return cxx::UniquePtr::null();
-    };
-    match catch_unwind(AssertUnwindSafe(|| codec.info_value())) {
-        Ok(Ok(info)) => info.into_native(),
-        Ok(Err(_)) => cxx::UniquePtr::null(),
-        Err(payload) => {
-            discard_panic_payload(payload);
-            decoder.terminal.store(true, Ordering::Release);
-            cxx::UniquePtr::null()
-        }
-    }
-}
-pub(crate) fn decoder_register_callback_value(
-    decoder: &mut RustVideoDecoder,
-    callback: cxx::SharedPtr<ffi::NativeDecodedImageCallback>,
-) -> i32 {
-    let callback = (!callback.is_null()).then_some(DecodedImageCallback { native: callback });
-    with_decoder_status(decoder, |codec| codec.register_callback_value(callback))
-}
-pub(crate) fn decoder_decode_value(
-    decoder: &mut RustVideoDecoder,
-    frame: cxx::UniquePtr<ffi::NativeEncodedImage>,
-    missing_overload: bool,
-    missing: bool,
-    render_time_ms: i64,
-    callback: cxx::SharedPtr<ffi::NativeDecodedImageCallback>,
-) -> i32 {
-    if frame.is_null() {
-        return CODEC_PARAMETER;
-    }
-    let frame = crate::EncodedImage::from_native(frame);
-    with_decoder_status(decoder, |codec| {
-        let callback = DecodedImageCallback { native: callback };
-        if missing_overload {
-            codec.decode_with_missing_frames_value(frame, missing, render_time_ms, callback)
-        } else {
-            codec.decode_value(frame, render_time_ms, callback)
-        }
-    })
-}
-pub(crate) fn decoder_register_callback(decoder: &mut RustVideoDecoder) -> i32 {
-    with_decoder(decoder, |c| c.register_callback())
-}
-pub(crate) fn decoder_decode(
-    decoder: &mut RustVideoDecoder,
-    frame: cxx::UniquePtr<ffi::NativeEncodedVideoFrame>,
-    callback: cxx::SharedPtr<ffi::NativeDecodedImageCallback>,
-) -> i32 {
-    let Some(native) = frame.as_ref() else {
-        return CODEC_PARAMETER;
-    };
-    let frame = EncodedVideoFrame {
-        data: ffi::native_encoded_frame_data(native),
-        width: ffi::native_encoded_frame_width(native),
-        height: ffi::native_encoded_frame_height(native),
-        rtp_timestamp: ffi::native_encoded_frame_rtp_timestamp(native),
-        frame_type: if ffi::native_encoded_frame_key(native) {
-            VideoFrameType::Key
-        } else {
-            VideoFrameType::Delta
-        },
-        qp: u8::try_from(ffi::native_encoded_frame_qp(native)).ok(),
-    };
-    with_decoder(decoder, |c| {
-        c.decode(frame, DecodedImageCallback { native: callback })
-    })
-}
-pub(crate) fn decoder_release(decoder: &mut RustVideoDecoder) -> i32 {
-    let result = with_decoder_status(decoder, |c| c.release_value());
-    // Healthy SDK products remain available for Configure after Release.
-    if decoder.terminal.load(Ordering::Acquire) && !contained_video_drop(decoder.codec.take()) {
-        return CODEC_ERROR;
-    }
-    result
-}
-#[cfg(test)]
-fn decoder_get_info(decoder: &RustVideoDecoder) -> ffi::FfiDecoderInfo {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    decoder
-        .codec
-        .as_deref()
-        .filter(|_| !decoder.terminal.load(Ordering::Acquire))
-        .and_then(|c| match catch_unwind(AssertUnwindSafe(|| c.info())) {
-            Ok(info) => Some(info),
-            Err(payload) => {
-                discard_panic_payload(payload);
-                decoder.terminal.store(true, Ordering::Release);
-                None
-            }
-        })
-        .map_or_else(
-            || ffi::FfiDecoderInfo {
-                implementation_name: "failed Rust decoder".into(),
-                hardware_accelerated: false,
-            },
-            |i| ffi::FfiDecoderInfo {
-                implementation_name: i.implementation_name,
-                hardware_accelerated: i.hardware_accelerated,
-            },
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     #[test]
     fn native_rate_allocation_preserves_unset_and_explicit_zero_cells() {
@@ -2801,59 +2084,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    struct PanicDropDecoder {
-        drops: Arc<std::sync::atomic::AtomicUsize>,
-        info_calls: Arc<std::sync::atomic::AtomicUsize>,
-    }
-    impl VideoDecoder for PanicDropDecoder {
-        fn configure(&mut self, _: VideoDecoderSettings) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn decode(
-            &mut self,
-            _: EncodedVideoFrame,
-            _: DecodedImageCallback,
-        ) -> Result<(), CodecError> {
-            Err(CodecError::Released)
-        }
-        fn release(&mut self) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn info(&self) -> VideoDecoderInfo {
-            self.info_calls.fetch_add(1, Ordering::SeqCst);
-            panic!("decoder info");
-        }
-    }
-    impl Drop for PanicDropDecoder {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::SeqCst);
-            panic!("decoder destructor");
-        }
-    }
     #[test]
-    fn decoder_release_and_poisoned_info_contain_destructor_failure() {
-        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut decoder = RustVideoDecoder {
-            codec: Some(Box::new(PanicDropDecoder {
-                drops: drops.clone(),
-                info_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            })),
-            terminal: AtomicBool::new(true),
-        };
-        assert_eq!(
-            decoder_get_info(&decoder).implementation_name,
-            "failed Rust decoder"
-        );
-        // Poisoned release still retires the product, without invoking release
-        // on its partially failed provider or letting its Drop escape CXX.
-        assert_eq!(decoder_release(&mut decoder), CODEC_ERROR);
-        assert!(decoder.codec.is_none());
-        drop(decoder);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn info_panics_poison_each_product_before_any_later_provider_call() {
+    fn info_panic_poisons_encoder_before_another_provider_call() {
         let encoder_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let encoder_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let encoder = RustVideoEncoder {
@@ -2875,172 +2107,10 @@ mod tests {
         assert_eq!(encoder_calls.load(Ordering::SeqCst), 1);
         drop(encoder);
         assert_eq!(encoder_drops.load(Ordering::SeqCst), 1);
-        let decoder_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let decoder_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let decoder = RustVideoDecoder {
-            codec: Some(Box::new(PanicDropDecoder {
-                drops: decoder_drops.clone(),
-                info_calls: decoder_calls.clone(),
-            })),
-            terminal: AtomicBool::new(false),
-        };
-        assert_eq!(
-            decoder_get_info(&decoder).implementation_name,
-            "failed Rust decoder"
-        );
-        assert!(decoder.terminal.load(Ordering::Acquire));
-        assert_eq!(
-            decoder_get_info(&decoder).implementation_name,
-            "failed Rust decoder"
-        );
-        assert_eq!(decoder_calls.load(Ordering::SeqCst), 1);
-        drop(decoder);
-        assert_eq!(decoder_drops.load(Ordering::SeqCst), 1);
     }
 
-    const MASK: u8 = 0xa5;
     fn h264() -> VideoCodecFormat {
         VideoCodecFormat::new("H264").with_parameter("profile-level-id", "42e01f")
-    }
-
-    struct Factory {
-        fail_create: bool,
-        panic_create: bool,
-        panic_encode: bool,
-        saved: Arc<Mutex<Option<EncodedImageCallback>>>,
-    }
-    impl VideoEncoderFactory for Factory {
-        fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-            vec![h264()]
-        }
-        fn query_support(
-            &self,
-            f: &VideoCodecFormat,
-            _: Option<&str>,
-            _: Option<VideoResolution>,
-        ) -> CodecSupport {
-            CodecSupport {
-                supported: f.name.eq_ignore_ascii_case("H264"),
-                power_efficient: false,
-            }
-        }
-        fn create(&self, f: &VideoCodecFormat) -> Result<Box<dyn VideoEncoder>, CodecError> {
-            if self.panic_create {
-                panic!("test provider panic")
-            }
-            if self.fail_create || !f.name.eq_ignore_ascii_case("H264") {
-                Err(CodecError::UnsupportedFormat)
-            } else {
-                Ok(Box::new(TestEncoder {
-                    panic_encode: self.panic_encode,
-                    saved: self.saved.clone(),
-                }))
-            }
-        }
-    }
-    struct TestEncoder {
-        panic_encode: bool,
-        saved: Arc<Mutex<Option<EncodedImageCallback>>>,
-    }
-    impl VideoEncoder for TestEncoder {
-        fn initialize(&mut self, _: VideoEncoderSettings) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn encode(
-            &mut self,
-            frame: VideoFrame,
-            types: &[VideoFrameType],
-            callback: EncodedImageCallback,
-        ) -> Result<(), CodecError> {
-            if self.panic_encode {
-                panic!("test encode panic")
-            }
-            *self.saved.lock().unwrap() = Some(callback.clone());
-            let mut data = frame.buffer.into_bytes();
-            for b in &mut data {
-                *b ^= MASK;
-            }
-            callback.emit(&EncodedVideoFrame {
-                data,
-                width: frame.width,
-                height: frame.height,
-                rtp_timestamp: frame.rtp_timestamp,
-                frame_type: types.first().copied().unwrap_or(VideoFrameType::Delta),
-                qp: Some(23),
-            })
-        }
-        fn set_rates(&mut self, _: VideoRateControl) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn release(&mut self) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn info(&self) -> VideoEncoderInfo {
-            VideoEncoderInfo {
-                implementation_name: "test-only reversible H264-shaped encoder".into(),
-                hardware_accelerated: false,
-                supports_native_handle: false,
-                supports_simulcast: false,
-                fps_allocation: Some([vec![255], vec![], vec![], vec![], vec![]]),
-            }
-        }
-    }
-    struct DecoderFactory;
-    impl VideoDecoderFactory for DecoderFactory {
-        fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-            vec![h264()]
-        }
-        fn query_support(
-            &self,
-            f: &VideoCodecFormat,
-            _: bool,
-            _: Option<VideoResolution>,
-        ) -> CodecSupport {
-            CodecSupport {
-                supported: f.name.eq_ignore_ascii_case("H264"),
-                power_efficient: false,
-            }
-        }
-        fn create(&self, f: &VideoCodecFormat) -> Result<Box<dyn VideoDecoder>, CodecError> {
-            if f.name.eq_ignore_ascii_case("H264") {
-                Ok(Box::new(TestDecoder))
-            } else {
-                Err(CodecError::UnsupportedFormat)
-            }
-        }
-    }
-    struct TestDecoder;
-    impl VideoDecoder for TestDecoder {
-        fn configure(&mut self, _: VideoDecoderSettings) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn decode(
-            &mut self,
-            frame: EncodedVideoFrame,
-            callback: DecodedImageCallback,
-        ) -> Result<(), CodecError> {
-            let mut data = frame.data;
-            for b in &mut data {
-                *b ^= MASK;
-            }
-            let decoded = VideoFrame::i420(
-                frame.width,
-                frame.height,
-                data,
-                i64::from(frame.rtp_timestamp) * 1000,
-                frame.rtp_timestamp,
-            )?;
-            callback.emit(&decoded)
-        }
-        fn release(&mut self) -> Result<(), CodecError> {
-            Ok(())
-        }
-        fn info(&self) -> VideoDecoderInfo {
-            VideoDecoderInfo {
-                implementation_name: "test-only reversible H264-shaped decoder".into(),
-                hardware_accelerated: false,
-            }
-        }
     }
 
     #[test]
@@ -3254,95 +2324,6 @@ mod tests {
     }
 
     #[test]
-    fn real_virtual_factories_roundtrip_multiple_frames_and_release_callbacks() {
-        let saved = Arc::new(Mutex::new(None));
-        let encoder = VideoEncoderFactoryHandle::new(Factory {
-            fail_create: false,
-            panic_create: false,
-            panic_encode: false,
-            saved: saved.clone(),
-        })
-        .unwrap();
-        let decoder = VideoDecoderFactoryHandle::new(DecoderFactory).unwrap();
-        assert_eq!(encoder.supported_formats(), vec![h264()]);
-        assert!(
-            encoder
-                .query_support(
-                    &h264(),
-                    None,
-                    Some(VideoResolution {
-                        width: 16,
-                        height: 16
-                    })
-                )
-                .supported
-        );
-        assert!(
-            !encoder
-                .query_support(&VideoCodecFormat::new("AV1"), None, None)
-                .supported
-        );
-        assert!(AudioEncoderFactory::builtin().unwrap().is_available());
-        assert!(AudioDecoderFactory::builtin().unwrap().is_available());
-        let result = encoder.test_roundtrip(&decoder, 4);
-        assert_eq!(
-            (result.status, result.encoded_frames, result.decoded_frames),
-            (0, 4, 4)
-        );
-        assert_ne!(result.checksum, 0);
-        assert_eq!(
-            saved
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .emit(&EncodedVideoFrame {
-                    data: vec![1],
-                    width: 1,
-                    height: 1,
-                    rtp_timestamp: 9,
-                    frame_type: VideoFrameType::Delta,
-                    qp: None
-                }),
-            Err(CodecError::Released)
-        );
-        assert!(encoder.test_cross_thread_lifecycle());
-    }
-
-    #[test]
-    fn construction_failure_and_provider_panic_are_terminal_errors() {
-        let saved = Arc::new(Mutex::new(None));
-        let decoder = VideoDecoderFactoryHandle::new(DecoderFactory).unwrap();
-        let failed = VideoEncoderFactoryHandle::new(Factory {
-            fail_create: true,
-            panic_create: false,
-            panic_encode: false,
-            saved: saved.clone(),
-        })
-        .unwrap();
-        assert!(failed.test_roundtrip(&decoder, 1).status < 0);
-        let panicked = VideoEncoderFactoryHandle::new(Factory {
-            fail_create: false,
-            panic_create: true,
-            panic_encode: false,
-            saved,
-        })
-        .unwrap();
-        assert!(panicked.test_roundtrip(&decoder, 1).status < 0);
-        assert!(panicked.try_supported_format_values().is_err());
-        assert!(panicked.failure_observer().unwrap().failure().is_some());
-
-        let panicked_during_encode = VideoEncoderFactoryHandle::new(Factory {
-            fail_create: false,
-            panic_create: false,
-            panic_encode: true,
-            saved: Arc::new(Mutex::new(None)),
-        })
-        .unwrap();
-        assert!(panicked_during_encode.test_roundtrip(&decoder, 2).status < 0);
-    }
-
-    #[test]
     fn i420_buffers_roundtrip_native_samples_and_reject_invalid_lengths() {
         assert_eq!(
             VideoFrameBuffer::i420(4, 4, vec![0; 23]),
@@ -3369,6 +2350,5 @@ mod tests {
         assert_send_sync::<AudioEncoderFactory>();
         assert_send_sync::<AudioDecoderFactory>();
         assert_send_sync::<EncodedImageCallback>();
-        assert_send_sync::<DecodedImageCallback>();
     }
 }

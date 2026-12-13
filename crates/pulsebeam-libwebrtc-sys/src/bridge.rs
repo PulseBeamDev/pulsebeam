@@ -147,10 +147,6 @@ pub(super) mod ffi {
         cores: i32,
         codec_type: i32,
     }
-    struct FfiOwnedVideoDecoderInfo {
-        implementation_name: Vec<u8>,
-        hardware_accelerated: bool,
-    }
     struct FfiSdpVideoFormatFields {
         name: Vec<u8>,
         parameters: Vec<FfiRtpCodecParameter>,
@@ -728,11 +724,6 @@ pub(super) mod ffi {
         temporal_up_switch: bool,
     }
 
-    struct FfiDecoderInfo {
-        implementation_name: String,
-        hardware_accelerated: bool,
-    }
-
     struct FfiScreenSource {
         id: i64,
         name: String,
@@ -946,14 +937,6 @@ pub(super) mod ffi {
         thread_mismatches: u64,
     }
 
-    #[allow(dead_code)]
-    struct FfiCodecTestResult {
-        status: i32,
-        encoded_frames: u32,
-        decoded_frames: u32,
-        checksum: u64,
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     enum AudioDeviceLayer {
         Headless,
@@ -1033,7 +1016,6 @@ pub(super) mod ffi {
         fn rust_field_trials_lookup(view: &RustFieldTrials, key: &str) -> String;
         fn rust_field_trials_copy(view: &RustFieldTrials) -> Box<RustFieldTrials>;
         type RustVideoEncoderFactory;
-        type RustVideoDecoderFactory;
         type RustVideoFactoryEnvironment;
         fn video_factory_environment_clone(
             source: &RustVideoFactoryEnvironment,
@@ -1045,9 +1027,7 @@ pub(super) mod ffi {
             source: UniquePtr<NativeEnvironment>,
         ) -> Box<RustVideoFactoryEnvironment>;
         fn encoder_factory_clone(source: &RustVideoEncoderFactory) -> Box<RustVideoEncoderFactory>;
-        fn decoder_factory_clone(source: &RustVideoDecoderFactory) -> Box<RustVideoDecoderFactory>;
         type RustVideoEncoder;
-        type RustVideoDecoder;
 
         fn run_task(task: Box<RustTask>);
 
@@ -1113,27 +1093,6 @@ pub(super) mod ffi {
         fn encoder_get_info_value(encoder: &RustVideoEncoder) -> UniquePtr<NativeVideoEncoderInfo>;
         fn encoder_factory_report_codec_info_failure(factory: &RustVideoEncoderFactory);
 
-        fn decoder_factory_formats(
-            factory: &RustVideoDecoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn decoder_factory_query(
-            factory: &RustVideoDecoderFactory,
-            format: UniquePtr<NativeSdpVideoFormat>,
-            reference_scaling: bool,
-            resolution: UniquePtr<NativeRtpResolution>,
-            legacy: bool,
-        ) -> FfiVideoFactorySupport;
-        fn decoder_factory_create(
-            factory: &RustVideoDecoderFactory,
-            environment: UniquePtr<NativeEnvironment>,
-            retention: &RustVideoFactoryEnvironment,
-            format: UniquePtr<NativeSdpVideoFormat>,
-        ) -> Box<RustVideoDecoder>;
-        fn decoder_is_valid(decoder: &RustVideoDecoder) -> bool;
-        fn decoder_configure_value(
-            decoder: &mut RustVideoDecoder,
-            settings: UniquePtr<NativeVideoDecoderSettings>,
-        ) -> bool;
         type RustEncodedImageSink;
         fn encoded_sink_provider_frame(
             provider: &RustEncodedImageSink,
@@ -1158,27 +1117,6 @@ pub(super) mod ffi {
             qp: u8,
             status: &mut i32,
         ) -> UniquePtr<NativeRawVideoFrame>;
-        fn decoder_register_callback_value(
-            decoder: &mut RustVideoDecoder,
-            callback: SharedPtr<NativeDecodedImageCallback>,
-        ) -> i32;
-        fn decoder_decode_value(
-            decoder: &mut RustVideoDecoder,
-            frame: UniquePtr<NativeEncodedImage>,
-            missing_overload: bool,
-            missing: bool,
-            render_time_ms: i64,
-            callback: SharedPtr<NativeDecodedImageCallback>,
-        ) -> i32;
-        fn decoder_register_callback(decoder: &mut RustVideoDecoder) -> i32;
-        fn decoder_decode(
-            decoder: &mut RustVideoDecoder,
-            frame: UniquePtr<NativeEncodedVideoFrame>,
-            callback: SharedPtr<NativeDecodedImageCallback>,
-        ) -> i32;
-        fn decoder_release(decoder: &mut RustVideoDecoder) -> i32;
-        fn decoder_implementation_name(decoder: &RustVideoDecoder, valid: &mut bool) -> Vec<u8>;
-        fn decoder_get_info_value(decoder: &RustVideoDecoder) -> UniquePtr<NativeVideoDecoderInfo>;
     }
 
     #[derive(Default)]
@@ -1242,10 +1180,6 @@ pub(super) mod ffi {
         y: i32,
         width: i32,
         height: i32,
-    }
-    struct FfiDecodedCallbackResult {
-        invoked: bool,
-        status: i32,
     }
     struct FfiEncodedLayerSize {
         index: i32,
@@ -1715,13 +1649,6 @@ pub(super) mod ffi {
             format: &NativeSdpVideoFormat,
             status: &mut i32,
         ) -> UniquePtr<NativeVideoDecoderProduct>;
-        fn video_decoder_product_info(
-            product: &NativeVideoDecoderProduct,
-        ) -> UniquePtr<NativeVideoDecoderInfo>;
-        fn video_decoder_product_implementation_name(
-            product: &NativeVideoDecoderProduct,
-            valid: &mut bool,
-        ) -> Vec<u8>;
         unsafe fn video_decoder_product_register_callback(
             product: Pin<&mut NativeVideoDecoderProduct>,
             sink: *const NativeDecodedImageSink,
@@ -1729,8 +1656,6 @@ pub(super) mod ffi {
         fn video_decoder_product_decode(
             product: Pin<&mut NativeVideoDecoderProduct>,
             frame: &NativeEncodedImage,
-            missing_overload: bool,
-            missing: bool,
             render_time_ms: i64,
             valid: &mut bool,
         ) -> i32;
@@ -1853,7 +1778,6 @@ pub(super) mod ffi {
         type NativeVideoFrame;
         type NativeEncodedVideoFrame;
         type NativeEncodedImageCallback;
-        type NativeDecodedImageCallback;
         type NativePeerConnectionFactory;
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
         type NativePeerConnection;
@@ -1881,7 +1805,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/video_metadata.h");
         include!("pulsebeam-webrtc-sys/native/video_codec_values.h");
         type NativeVideoDecoderSettings;
-        type NativeVideoDecoderInfo;
         type NativeVideoEncoderInfo;
         type NativeCodecSpecificInfo;
         fn codec_specific_new() -> UniquePtr<NativeCodecSpecificInfo>;
@@ -1998,24 +1921,6 @@ pub(super) mod ffi {
             target: Pin<&mut NativeVideoDecoderSettings>,
             fields: FfiOwnedVideoDecoderSettings,
         ) -> i32;
-        fn video_decoder_info_new() -> UniquePtr<NativeVideoDecoderInfo>;
-        fn video_decoder_info_clone(
-            source: &NativeVideoDecoderInfo,
-        ) -> UniquePtr<NativeVideoDecoderInfo>;
-        fn video_decoder_info_assign(
-            target: Pin<&mut NativeVideoDecoderInfo>,
-            source: &NativeVideoDecoderInfo,
-        );
-        fn video_decoder_info_fields(source: &NativeVideoDecoderInfo) -> FfiOwnedVideoDecoderInfo;
-        fn video_decoder_info_set_fields(
-            target: Pin<&mut NativeVideoDecoderInfo>,
-            fields: FfiOwnedVideoDecoderInfo,
-        );
-        fn video_decoder_info_equal(
-            left: &NativeVideoDecoderInfo,
-            right: &NativeVideoDecoderInfo,
-        ) -> bool;
-        fn video_decoder_info_string(value: &NativeVideoDecoderInfo) -> Vec<u8>;
         type NativeSdpVideoFormat;
         type NativeSdpVideoFormatList;
         fn sdp_video_format_new(name: &[u8]) -> UniquePtr<NativeSdpVideoFormat>;
@@ -2650,8 +2555,8 @@ pub(super) mod ffi {
         fn new_video_encoder_factory(
             factory: Box<RustVideoEncoderFactory>,
         ) -> UniquePtr<NativeVideoEncoderFactory>;
-        fn new_video_decoder_factory(
-            factory: Box<RustVideoDecoderFactory>,
+        fn new_encoded_receive_factory(
+            format: &NativeSdpVideoFormat,
         ) -> UniquePtr<NativeVideoDecoderFactory>;
         fn new_builtin_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
         fn new_opus_carrier_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
@@ -2795,39 +2700,6 @@ pub(super) mod ffi {
             qp: i32,
             metadata: &FfiEncodedVideoMetadata,
         ) -> bool;
-        fn decoded_callback_frame(
-            callback: &NativeDecodedImageCallback,
-            frame: Pin<&mut NativeRawVideoFrame>,
-            overload: u8,
-            time_ms: i64,
-            has_time: bool,
-            optional_time_ms: i32,
-            has_qp: bool,
-            qp: u8,
-        ) -> FfiDecodedCallbackResult;
-        fn decoded_callback_retired(callback: &NativeDecodedImageCallback) -> bool;
-        fn decoded_callback_same(
-            a: &NativeDecodedImageCallback,
-            b: &NativeDecodedImageCallback,
-        ) -> bool;
-        fn decoded_callback_emit(
-            callback: &NativeDecodedImageCallback,
-            data: &[u8],
-            width: u32,
-            height: u32,
-            timestamp_us: i64,
-            rtp_timestamp: u32,
-            rotation: u16,
-        ) -> bool;
-        #[allow(dead_code)]
-        fn test_codec_roundtrip(
-            encoder: &NativeVideoEncoderFactory,
-            decoder: &NativeVideoDecoderFactory,
-            frames: u32,
-        ) -> FfiCodecTestResult;
-        #[allow(dead_code)]
-        fn test_encoder_factory_cross_thread(factory: &NativeVideoEncoderFactory) -> bool;
-
         unsafe fn new_peer_connection_factory(
             environment: &NativeEnvironment,
             network_thread: &NativeThread,

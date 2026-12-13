@@ -98,7 +98,6 @@ rust::Vec<std::uint8_t> video_encoder_info_string(const NativeVideoEncoderInfo&,
 FfiVideoResolutionBitrateLimits video_encoder_info_limits(const NativeVideoEncoderInfo&, std::int32_t pixels, bool& valid, bool& found) noexcept;
 bool video_resolution_bitrate_limits_equal(FfiVideoResolutionBitrateLimits, FfiVideoResolutionBitrateLimits) noexcept;
 struct FfiOwnedVideoDecoderSettings;
-struct FfiOwnedVideoDecoderInfo;
 class NativeVideoDecoderSettings final {
 public:
   NativeVideoDecoderSettings() = default;
@@ -108,27 +107,11 @@ public:
 private:
   webrtc::VideoDecoder::Settings value_;
 };
-class NativeVideoDecoderInfo final {
-public:
-  NativeVideoDecoderInfo() = default;
-  explicit NativeVideoDecoderInfo(webrtc::VideoDecoder::DecoderInfo value) : value_(std::move(value)) {}
-  const webrtc::VideoDecoder::DecoderInfo &value() const noexcept { return value_; }
-  webrtc::VideoDecoder::DecoderInfo &value() noexcept { return value_; }
-private:
-  webrtc::VideoDecoder::DecoderInfo value_;
-};
 std::unique_ptr<NativeVideoDecoderSettings> video_decoder_settings_new() noexcept;
 std::unique_ptr<NativeVideoDecoderSettings> video_decoder_settings_clone(const NativeVideoDecoderSettings &) noexcept;
 void video_decoder_settings_assign(NativeVideoDecoderSettings &, const NativeVideoDecoderSettings &) noexcept;
 FfiOwnedVideoDecoderSettings video_decoder_settings_fields(const NativeVideoDecoderSettings &) noexcept;
 std::int32_t video_decoder_settings_set_fields(NativeVideoDecoderSettings &, FfiOwnedVideoDecoderSettings) noexcept;
-std::unique_ptr<NativeVideoDecoderInfo> video_decoder_info_new() noexcept;
-std::unique_ptr<NativeVideoDecoderInfo> video_decoder_info_clone(const NativeVideoDecoderInfo &) noexcept;
-void video_decoder_info_assign(NativeVideoDecoderInfo &, const NativeVideoDecoderInfo &) noexcept;
-FfiOwnedVideoDecoderInfo video_decoder_info_fields(const NativeVideoDecoderInfo &) noexcept;
-void video_decoder_info_set_fields(NativeVideoDecoderInfo &, FfiOwnedVideoDecoderInfo) noexcept;
-bool video_decoder_info_equal(const NativeVideoDecoderInfo &, const NativeVideoDecoderInfo &) noexcept;
-rust::Vec<std::uint8_t> video_decoder_info_string(const NativeVideoDecoderInfo &) noexcept;
 struct FfiSdpVideoFormatFields;
 struct FfiRtpCodecParameter;
 class NativeSdpVideoFormat final {

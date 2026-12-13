@@ -44,26 +44,6 @@ pub trait VideoEncoderFactoryProvider: Send + Sync + 'static {
         context: VideoCodecCreationContext,
     ) -> Result<Box<dyn crate::VideoEncoder>, crate::CodecError>;
 }
-pub trait VideoDecoderFactoryProvider: Send + Sync + 'static {
-    fn query_support_legacy(
-        &self,
-        format: &SdpVideoFormat,
-        reference_scaling: bool,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.query_support(format, reference_scaling, None)
-    }
-    fn supported_formats(&self) -> Vec<SdpVideoFormat>;
-    fn query_support(
-        &self,
-        format: &SdpVideoFormat,
-        reference_scaling: bool,
-        resolution: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError>;
-    fn create(
-        &self,
-        context: VideoCodecCreationContext,
-    ) -> Result<Box<dyn crate::VideoDecoder>, crate::CodecError>;
-}
 struct OwnedEncoderFactory<T>(T);
 impl<T: VideoEncoderFactoryProvider> crate::VideoEncoderFactory for OwnedEncoderFactory<T> {
     fn query_support_legacy_value(
@@ -107,47 +87,6 @@ impl<T: VideoEncoderFactoryProvider> crate::VideoEncoderFactory for OwnedEncoder
         &self,
         _: &VideoCodecFormat,
     ) -> Result<Box<dyn crate::VideoEncoder>, crate::CodecError> {
-        unreachable!("owned factory uses creation-context dispatch")
-    }
-}
-struct OwnedDecoderFactory<T>(T);
-impl<T: VideoDecoderFactoryProvider> crate::VideoDecoderFactory for OwnedDecoderFactory<T> {
-    fn query_support_legacy_value(
-        &self,
-        format: &SdpVideoFormat,
-        reference_scaling: bool,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.query_support_legacy(format, reference_scaling)
-    }
-    fn supported_format_values(&self) -> Vec<SdpVideoFormat> {
-        self.0.supported_formats()
-    }
-    fn query_support_value(
-        &self,
-        format: &SdpVideoFormat,
-        reference_scaling: bool,
-        resolution: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.query_support(format, reference_scaling, resolution)
-    }
-    fn create_with_context(
-        &self,
-        context: VideoCodecCreationContext,
-    ) -> Result<Box<dyn crate::VideoDecoder>, crate::CodecError> {
-        self.0.create(context)
-    }
-    fn query_support(
-        &self,
-        _: &VideoCodecFormat,
-        _: bool,
-        _: Option<VideoResolution>,
-    ) -> CodecSupport {
-        unreachable!("owned factory uses native full-value dispatch")
-    }
-    fn create(
-        &self,
-        _: &VideoCodecFormat,
-    ) -> Result<Box<dyn crate::VideoDecoder>, crate::CodecError> {
         unreachable!("owned factory uses creation-context dispatch")
     }
 }
@@ -490,11 +429,6 @@ impl VideoDecoderFactoryHandle {
                 true,
             )
         })
-    }
-    pub fn from_provider(
-        provider: impl VideoDecoderFactoryProvider,
-    ) -> Result<Self, crate::CodecError> {
-        Self::new(OwnedDecoderFactory(provider))
     }
     pub fn query_support_value(
         &self,

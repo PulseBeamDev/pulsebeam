@@ -1206,9 +1206,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
         : std::make_unique<BorrowedVideoEncoderFactory>(*video_encoder, environment);
   }
   if (video_decoder) {
-    dependencies.video_decoder_factory = video_decoder->rust_factory()
-        ? video_decoder->CreateAdapter(video_retention)
-        : std::make_unique<BorrowedVideoDecoderFactory>(*video_decoder);
+    dependencies.video_decoder_factory = std::make_unique<BorrowedVideoDecoderFactory>(*video_decoder);
   }
   auto processing_selection = std::make_shared<AudioProcessingSelection>();
   std::optional<webrtc::AudioProcessing::Config> requested_processing;

@@ -701,12 +701,6 @@ impl PeerConnectionFactoryBuilder {
     ) -> Result<Self, crate::CodecError> {
         Ok(self.video_encoder_factory(VideoEncoderFactoryHandle::from_provider(provider)?))
     }
-    pub fn video_decoder_provider(
-        self,
-        provider: impl crate::VideoDecoderFactoryProvider,
-    ) -> Result<Self, crate::CodecError> {
-        Ok(self.video_decoder_factory(VideoDecoderFactoryHandle::from_provider(provider)?))
-    }
     pub fn video_encoder_factory(mut self, factory: VideoEncoderFactoryHandle) -> Self {
         self.settings.video_encoder = Some(factory);
         self

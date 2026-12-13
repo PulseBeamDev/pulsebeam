@@ -484,20 +484,6 @@ std::int32_t video_decoder_settings_set_fields(NativeVideoDecoderSettings &targe
   target.value() = value;
   return 0;
 }
-std::unique_ptr<NativeVideoDecoderInfo> video_decoder_info_new() noexcept { return std::make_unique<NativeVideoDecoderInfo>(); }
-std::unique_ptr<NativeVideoDecoderInfo> video_decoder_info_clone(const NativeVideoDecoderInfo &source) noexcept {
-  return std::make_unique<NativeVideoDecoderInfo>(source.value());
-}
-void video_decoder_info_assign(NativeVideoDecoderInfo &target, const NativeVideoDecoderInfo &source) noexcept { target.value() = source.value(); }
-FfiOwnedVideoDecoderInfo video_decoder_info_fields(const NativeVideoDecoderInfo &source) noexcept {
-  return {Bytes(source.value().implementation_name), source.value().is_hardware_accelerated};
-}
-void video_decoder_info_set_fields(NativeVideoDecoderInfo &target, FfiOwnedVideoDecoderInfo fields) noexcept {
-  target.value().implementation_name = Text(fields.implementation_name);
-  target.value().is_hardware_accelerated = fields.hardware_accelerated;
-}
-bool video_decoder_info_equal(const NativeVideoDecoderInfo &left, const NativeVideoDecoderInfo &right) noexcept { return left.value() == right.value(); }
-rust::Vec<std::uint8_t> video_decoder_info_string(const NativeVideoDecoderInfo &value) noexcept { return Bytes(value.value().ToString()); }
 bool SdpVideoFormatStringSafe(const webrtc::SdpVideoFormat &value) noexcept {
   for (auto mode : value.scalability_modes)
     if (static_cast<std::uint8_t>(mode) >= webrtc::kScalabilityModeCount)

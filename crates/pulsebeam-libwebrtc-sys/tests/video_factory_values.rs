@@ -46,34 +46,6 @@ impl VideoEncoderFactoryProvider for Encoder {
         Err(CodecError::ConstructionFailed)
     }
 }
-struct Decoder(Shared<CallbackState<Vec<Query>>>);
-impl VideoDecoderFactoryProvider for Decoder {
-    fn supported_formats(&self) -> Vec<SdpVideoFormat> {
-        vec![format()]
-    }
-    fn query_support(
-        &self,
-        format: &SdpVideoFormat,
-        reference_scaling: bool,
-        resolution: Option<&Resolution>,
-    ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.update(|calls| {
-            calls.push(Query {
-                format: format.fields(),
-                mode: None,
-                resolution: resolution.map(Resolution::to_pair),
-                reference_scaling,
-            });
-        });
-        Ok(CodecSupport {
-            supported: !reference_scaling,
-            power_efficient: reference_scaling,
-        })
-    }
-    fn create(&self, _: VideoCodecCreationContext) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        Err(CodecError::ConstructionFailed)
-    }
-}
 #[test]
 fn owning_queries_preserve_all_bytes_raw_modes_optionals_and_signed_geometry() {
     let calls = Shared::<CallbackState<Vec<Query>>>::default();
@@ -135,31 +107,6 @@ fn owning_queries_preserve_all_bytes_raw_modes_optionals_and_signed_geometry() {
         );
     });
     assert_eq!(factory.failure_observer().unwrap().failure(), None);
-    let calls = Shared::<CallbackState<Vec<Query>>>::default();
-    let decoder = VideoDecoderFactoryHandle::from_provider(Decoder(calls.clone())).unwrap();
-    assert_eq!(
-        decoder
-            .query_support_value(&input, true, Some(&resolution))
-            .unwrap(),
-        CodecSupport {
-            supported: false,
-            power_efficient: true
-        }
-    );
-    calls.read(|calls| {
-        assert_eq!(
-            *calls,
-            vec![Query {
-                format: expected,
-                mode: None,
-                resolution: Some((i32::MIN, i32::MAX)),
-                reference_scaling: true
-            }]
-        );
-    });
-    let snapshot = decoder.supported_format_values();
-    drop(decoder);
-    assert_eq!(snapshot[0], input);
 }
 struct Legacy;
 impl VideoEncoderFactory for Legacy {

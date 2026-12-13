@@ -3082,7 +3082,7 @@ fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str, codec_
         .set_metadata(&metadata)
         .expect("reassembled keyframe metadata");
     let status = decoder
-        .decode_with_missing_frames(&image, false, 0)
+        .decode(&image, 0)
         .expect("decode reassembled keyframe");
     assert!(
         status >= 0,
