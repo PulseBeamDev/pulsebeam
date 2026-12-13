@@ -4,7 +4,7 @@ use crate::participant::policy::{
     PublicationExecution, ReceiverExecution, ReceiverRtpConfiguration, VideoPolicy,
 };
 use crate::track::{DataLane, Track};
-use pulsebeam_proto::{data_control::SubscriberBinding, prelude::Message as _, state as wire};
+use pulsebeam_proto::{prelude::Message as _, state as wire};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 use super::rtp::policy;
@@ -21,8 +21,8 @@ pub(crate) use super::permissions::ResourcePermissions;
 
 pub(crate) use session::track_descriptor;
 pub(crate) use session::{
-    DataBranchIds, ExecutionAction, ExecutionCommand, InputError, LookupInterestChange,
-    NativeSession, OutputError, Preparation, failure,
+    ExecutionAction, ExecutionCommand, InputError, LookupInterestChange, NativeSession,
+    OutputError, Preparation, failure,
 };
 
 pub(crate) struct ReceiverTarget {
@@ -116,7 +116,7 @@ pub(crate) enum ReceiveTransport {
 
 pub(crate) struct FabricDataReceiver {
     pub(crate) parameters: wire::SctpDataV1Parameters,
-    pub(crate) endpoint: Option<SubscriberBinding>,
+    pub(crate) incarnation: Option<std::num::NonZeroU64>,
     pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
 }
 
@@ -176,7 +176,7 @@ fn receiver(
     source: &Track,
     track: &wire::Track,
     rtp: Option<super::rtp::Admission<'_>>,
-    branches: Option<&DataBranchIds>,
+    web: bool,
 ) -> Result<(ReceiveTransport, ReceiverPolicy), wire::FailureCode> {
     let Some(wire::resource_spec::Declaration::Subscription(subscription)) = &spec.declaration
     else {
@@ -193,13 +193,8 @@ fn receiver(
             Some(wire::track::Kind::Data(data)),
             Some(wire::track_binding::Transport::SctpDataV1(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
-            let endpoint = match source.fabric_data_source() {
-                Some(source) if data.capture_clock.is_none() => Some(SubscriberBinding {
-                    source,
-                    branch: branches
-                        .ok_or(wire::FailureCode::Incompatible)?
-                        .allocate()?,
-                }),
+            let incarnation = match source.fabric_data_source() {
+                Some(source) if web && data.capture_clock.is_none() => Some(source),
                 None if data.byte_record => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
@@ -211,7 +206,7 @@ fn receiver(
             }
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
                 parameters: *parameters,
-                endpoint,
+                incarnation,
                 capture_clock: data.capture_clock.clone(),
             })))
         }

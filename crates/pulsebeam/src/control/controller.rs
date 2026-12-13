@@ -755,7 +755,6 @@ pub struct ControllerActor {
     // Removed from the live registry but still retaining a terminal transport.
     retiring_native: std::collections::HashMap<ConnectionId, native_service::RetiringNative>,
     source_lookup_index: native_service::SourceLookupIndex,
-    data_branches: super::native::DataBranchIds,
     catalog: catalog::CatalogRuntime,
     native_ready_tx: mailbox::Sender<ConnectionId>,
     native_ready_rx: mailbox::Receiver<ConnectionId>,
@@ -843,7 +842,6 @@ impl ControllerActor {
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
             source_lookup_index: native_service::SourceLookupIndex::default(),
-            data_branches: super::native::DataBranchIds::default(),
             catalog: catalog::CatalogRuntime::default(),
             native_ready_tx,
             native_ready_rx,
@@ -4939,7 +4937,6 @@ mod replacement_tests {
                 native_connections: std::collections::HashMap::new(),
                 retiring_native: std::collections::HashMap::new(),
                 source_lookup_index: native_service::SourceLookupIndex::default(),
-                data_branches: crate::control::native::DataBranchIds::default(),
                 catalog: catalog::CatalogRuntime::default(),
                 native_ready_tx,
                 native_ready_rx,
@@ -5324,7 +5321,6 @@ mod replacement_tests {
                 )
             );
         }
-        let branches = crate::control::native::DataBranchIds::default();
         for id in 1..=3 {
             assert_eq!(ready_rx.try_recv().unwrap(), connection);
             assert!(ready_rx.try_recv().is_err());
@@ -5332,7 +5328,6 @@ mod replacement_tests {
             handler
                 .service(
                     1,
-                    &branches,
                     |_, _| None,
                     |address| {
                         calls += 1;

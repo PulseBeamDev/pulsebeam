@@ -2159,8 +2159,8 @@ fn native_loopback_admission(
 
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn maximum_native_data_packet_crosses_capped_dtls13_udp() {
-    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, maximum_data_packet};
+async fn large_binary_message_crosses_capped_dtls13_udp() {
+    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, large_binary_message};
     use pulsebeam_rtc::{
         DataChannelEvent, DataMessage, Event, NetworkInput, Output, TransmitTarget,
     };
@@ -2198,20 +2198,7 @@ async fn maximum_native_data_packet_crosses_capped_dtls13_udp() {
     receive_capped_fixture_udp(&mut edge, client_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
     receive_capped_fixture_udp(&mut client, edge_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
 
-    let record = maximum_data_packet();
-    use pulsebeam_core::fabric::{
-        Profile,
-        packet::{Agreement, Offer},
-    };
-    let offer = Offer::current(Profile::Data, 0x000c);
-    let packet = Agreement::negotiate(Profile::Data, offer, offer)
-        .unwrap()
-        .decode(&record)
-        .unwrap();
-    assert_eq!(
-        packet.payload().len(),
-        pulsebeam_proto::data_record::MAX_RECORD_BYTES
-    );
+    let record = large_binary_message();
     assert_eq!(
         data.send(DataChannelMessage {
             kind: DataChannelMessageKind::Binary,
@@ -2290,12 +2277,12 @@ async fn maximum_native_data_packet_crosses_capped_dtls13_udp() {
                 [native_peak, edge_peak]
                     .into_iter()
                     .all(|bytes| matches!(bytes, 1_206 | 1_210)),
-                "maximum protected DATA writes on the qualified local pair: {native_peak}, {edge_peak}"
+                "protected binary writes on the qualified local pair: {native_peak}, {edge_peak}"
             );
             return;
         }
     }
-    panic!("maximum DATA record did not arrive on both sides of the capped pair");
+    panic!("binary message did not arrive on both sides of the capped pair");
 }
 
 #[cfg(feature = "transport-conformance")]

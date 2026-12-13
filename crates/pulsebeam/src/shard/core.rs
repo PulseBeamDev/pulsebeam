@@ -1879,7 +1879,7 @@ impl ShardExecution {
             return;
         };
         let branch = (|| {
-            if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+            if self.runtime.fabric_incarnation(source) != Some(prepared.incarnation) {
                 return None;
             }
             let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {

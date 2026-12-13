@@ -25,7 +25,7 @@ pub(super) struct NativeReceivers {
 
 pub(crate) struct ReceiverStage {
     pub(crate) source: crate::entity::PublicationKey,
-    pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
+    pub(crate) incarnation: std::num::NonZeroU64,
     pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
 }
 
@@ -822,7 +822,7 @@ impl Connection {
             return None;
         }
         let fabric = receiver.fabric.as_ref()?;
-        let endpoint = fabric.endpoint?;
+        let incarnation = fabric.incarnation?;
         let source = self
             .native_receivers
             .sources
@@ -830,7 +830,7 @@ impl Connection {
         if source.retired
             || !source.bound
             || source.handle.is_none()
-            || !matches!(&source.track, Track::Data(track) if track.fabric_source == Some(endpoint.source) && track.capture_clock == fabric.capture_clock)
+            || !matches!(&source.track, Track::Data(track) if track.fabric_source == Some(incarnation) && track.capture_clock == fabric.capture_clock)
         {
             return None;
         }
@@ -839,7 +839,7 @@ impl Connection {
             .bind_rtp_data(installation, fabric.parameters)?;
         Some(ReceiverStage {
             source: receiver.source,
-            endpoint,
+            incarnation,
             installation,
         })
     }
@@ -948,7 +948,7 @@ impl Connection {
             || !receiver.opened
             || receiver.retiring
             || source.profile() != pulsebeam_core::fabric::Profile::ByteRecord
-            || source.data_incarnation() != fabric.endpoint.map(|endpoint| endpoint.source)
+            || source.data_incarnation() != fabric.incarnation
         {
             return None;
         }

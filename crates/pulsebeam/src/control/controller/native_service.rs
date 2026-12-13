@@ -745,7 +745,6 @@ impl ControllerActor {
             .and_then(|()| {
                 native.service(
                     unix_now,
-                    &self.data_branches,
                     |source_room, track| {
                         let source_room = self.source_room(connection, source_room)?;
                         self.lifecycle.source_for_connection(

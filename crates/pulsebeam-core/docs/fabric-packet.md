@@ -14,7 +14,7 @@ All multibyte fields are big-endian. Offsets are in bytes.
 | --- | --- | --- |
 | 0 | 1 | Profile ID |
 | 1 | 1 | Flags: bit 0 is the marker; bit 1 selects two-byte extension headers. Other bits must be zero. |
-| 2 | 4 | Full 32-bit packet sequence, independent of DATA `unit_seq` |
+| 2 | 4 | Full 32-bit packet sequence, independent of application message numbering |
 | 6 | 4 | Full 32-bit media timestamp, in the profile clock and wrapping modulo 2³² |
 | 10 | 2 | Extension block length in bytes |
 | 12 | Variable | Extension block, followed immediately by the payload to the end of the image |
@@ -26,9 +26,12 @@ There is no padding. The entire image is at most 1,280 bytes. This is a logical 
 | 96 | Opus RTP payload | 48 kHz |
 | 97 | H.264 RTP payload | 90 kHz |
 | 98 | AV1 RTP payload (existing Fabric assignment, not a native endpoint capability) | 90 kHz |
-| 99 | Descriptor-free `DATA_V1` record | 90 kHz |
+| 99 | Peer Data | 90 kHz |
+| 100 | VP8 RTP payload | 90 kHz |
+| 101 | VP9 RTP payload | 90 kHz |
+| 102 | Topic RTP payload | 90 kHz |
 
-A media payload must be nonempty. The RTP marker is profile-specific; for DATA it identifies the last fragment and must agree with the record. A DATA payload is 22 to 1,058 bytes: 22 bytes of record header, up to 12 bytes of capture-clock fields, and up to 1,024 bytes of fragment data. Any dependency descriptor is in extension 2, not duplicated in the DATA payload. DATA capture nanoseconds and uncertainty refer to the installed source clock; extension 3 is a separate timestamp and may coexist with both. See the [DATA record codec](../../pulsebeam-proto/src/data_record.rs) for the existing record layout and fragment rules. Native transport slicing does not change those rules or identify a new DATA fragment.
+The marker is profile-specific. Topic endpoints interpret it as the end of a message. Fabric does not decode message fragments or exchange application receipts.
 
 ## Extension registry
 

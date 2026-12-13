@@ -3010,18 +3010,9 @@ fn mono_opus() -> SdpAudioFormat {
     format
 }
 
-pub fn maximum_data_packet() -> [u8; 1_186] {
-    let mut image = [0; 1_186];
-    image[..14].copy_from_slice(&[99, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 116, 2, 96]);
-    image[14..110].fill(0xc0);
-    image[110..112].copy_from_slice(&[3, 16]);
-    image[112..128].fill(0x24);
-    image[128..150].copy_from_slice(&[
-        0x50, 0x44, 1, 3, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 4, 0, 0, 0, 4, 0,
-    ]);
-    image[150..158].copy_from_slice(&(-50_i64).to_be_bytes());
-    image[162..].fill(0xa3);
-    image
+// Exercises SCTP fragmentation near the protected datagram limit, independent of the application protocol.
+pub fn large_binary_message() -> [u8; 1_186] {
+    [0xa3; 1_186]
 }
 
 pub fn stock_opus_packet() -> Vec<u8> {

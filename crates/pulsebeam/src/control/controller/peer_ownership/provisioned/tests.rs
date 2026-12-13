@@ -8,7 +8,6 @@ use pulsebeam_core::{
     fabric::{self, FabricPacket, Header, Profile},
 };
 use pulsebeam_link::{LinkControl, LinkError};
-use pulsebeam_proto::data_record::{Header as DataHeader, Record};
 use pulsebeam_runtime::{net::tcp, sync::CancellationToken, task, time};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 
@@ -460,20 +459,6 @@ async fn send_data(
     .await
     .expect("pinned WAN send window was not accepted");
     let payload = b"regional data delivery";
-    let record = Record::new(
-        DataHeader {
-            unit_seq: 1,
-            index: 0,
-            count: 1,
-            unit_len: u32::try_from(payload.len()).unwrap(),
-            capture: None,
-        },
-        payload,
-        None,
-    )
-    .unwrap();
-    let mut bytes = vec![0; record.encoded_len()];
-    record.write(&mut bytes).unwrap();
     let packet = FabricPacket::new(
         Header {
             profile: Profile::Data,
@@ -482,7 +467,7 @@ async fn send_data(
             timestamp: 1,
         },
         &[],
-        bytes.into_boxed_slice(),
+        payload.to_vec().into_boxed_slice(),
     )
     .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start, packet.clone()));

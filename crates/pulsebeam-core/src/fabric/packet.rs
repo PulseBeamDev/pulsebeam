@@ -74,17 +74,6 @@ pub struct Agreement {
 }
 
 impl Agreement {
-    /// Native DATA capture comes from the bound payload clock, not the ACT extension.
-    pub const fn native_data(dependency_descriptor: bool) -> Self {
-        let dd = ExtensionKind::DependencyDescriptor.bit();
-        Self {
-            profile: Profile::Data,
-            revision: REGISTRY_REVISION,
-            extensions: if dependency_descriptor { dd } else { 0 },
-            requires_video_dd: false,
-        }
-    }
-
     pub fn negotiate(profile: Profile, a: Offer, b: Offer) -> Result<Self, WireError> {
         let revision = a.max_revision.min(b.max_revision).min(REGISTRY_REVISION);
         if a.major != MAJOR || b.major != MAJOR || revision < a.min_revision.max(b.min_revision) {

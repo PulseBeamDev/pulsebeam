@@ -875,7 +875,7 @@ rust_test(
         "regional_control_is_ready_before_pinned_wan_media_delivery",
         "filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket",
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
-        "maximum_native_data_packet_crosses_capped_dtls13_udp",
+        "large_binary_message_crosses_capped_dtls13_udp",
         "stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth",
         "stock_av1_crosses_shard_mailbox_and_decodes_without_primary_growth",
         "stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth",

@@ -157,24 +157,6 @@ const STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PUBLICATIONS: usize = 64;
 const SELECT_WORK: usize = 32;
 
-/// One local controller namespace for DATA branch incarnations. The publisher
-/// observes branches across subscriber sessions, so session-local counters alias.
-#[derive(Default)]
-pub(crate) struct DataBranchIds(std::cell::Cell<u64>);
-
-impl DataBranchIds {
-    pub(super) fn allocate(&self) -> Result<std::num::NonZeroU64, wire::FailureCode> {
-        let next = self
-            .0
-            .get()
-            .checked_add(1)
-            .and_then(std::num::NonZeroU64::new)
-            .ok_or(wire::FailureCode::CapacityExceeded)?;
-        self.0.set(next.get());
-        Ok(next)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct NativeSession {
     connection_identity: Option<(ProjectId, ConnectionId)>,
@@ -893,7 +875,6 @@ impl NativeSession {
             unix_now,
             capabilities.map(crate::control::rtp::Admission::fixture),
             |_, track| source(track),
-            &DataBranchIds::default(),
         )
     }
 
@@ -903,9 +884,8 @@ impl NativeSession {
         unix_now: u64,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
-        branches: &DataBranchIds,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        match self.compile_execution_in_room(work, rtp, source, branches) {
+        match self.compile_execution_in_room(work, rtp, source) {
             Ok(ExecutionCommand {
                 action:
                     ExecutionAction::Prepare {
@@ -953,7 +933,6 @@ impl NativeSession {
             work,
             capabilities.map(crate::control::rtp::Admission::fixture),
             |_, track| source(track),
-            &DataBranchIds::default(),
         )
     }
 
@@ -962,7 +941,6 @@ impl NativeSession {
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
-        branches: &DataBranchIds,
     ) -> Result<ExecutionCommand, wire::Failure> {
         use crate::control::native::PreparedResource;
         self.preparation_spec(work)
@@ -979,7 +957,7 @@ impl NativeSession {
         let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
             PreparedResource::Publication(publication)
         } else {
-            PreparedResource::Receiver(self.prepare_receiver(work, rtp, source, branches)?)
+            PreparedResource::Receiver(self.prepare_receiver(work, rtp, source)?)
         };
         if let Some(owned) = self
             .rows
@@ -1028,7 +1006,6 @@ impl NativeSession {
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
-        branches: &DataBranchIds,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
         use crate::control::native::{ReceiveTransport, Receiver, ReceiverPreparation};
         let spec = self
@@ -1081,17 +1058,13 @@ impl NativeSession {
         {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
-        let (transport, policy) = super::receiver(
-            spec,
-            source,
-            &track,
-            rtp,
-            self.reserves_web_resource_keys.then_some(branches),
-        )
-        .map_err(|code| wire::Failure {
-            diagnostic: "native receiver transport preparation failed".to_owned(),
-            ..failure(code)
-        })?;
+        let (transport, policy) =
+            super::receiver(spec, source, &track, rtp, self.reserves_web_resource_keys).map_err(
+                |code| wire::Failure {
+                    diagnostic: "native receiver transport preparation failed".to_owned(),
+                    ..failure(code)
+                },
+            )?;
         let plan = Receiver {
             source_room: source.meta().room,
             source: source.clone(),

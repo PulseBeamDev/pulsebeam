@@ -48,20 +48,6 @@ pub mod state {
             }
         }
 
-        pub fn payload_channel<A>(
-            self,
-            association: A,
-        ) -> Option<crate::data_endpoint::Channel<A>> {
-            use core::num::{NonZeroU16, NonZeroU64};
-            self.format()?;
-            let stream = self.stream_id?;
-            Some(crate::data_endpoint::Channel {
-                association,
-                stream: NonZeroU16::new(u16::try_from(stream).ok()?)?,
-                incarnation: NonZeroU64::new(self.channel_incarnation)?,
-            })
-        }
-
         pub fn matches_delivery(self, delivery: i32) -> bool {
             use crate::data_endpoint::{Delivery, Format};
             matches!(
@@ -113,9 +99,7 @@ pub mod state {
 }
 
 pub mod catalog;
-pub mod data_control;
 pub mod data_endpoint;
-pub mod data_record;
 #[cfg(feature = "json")]
 pub mod native_lite;
 pub mod rtp_extensions {

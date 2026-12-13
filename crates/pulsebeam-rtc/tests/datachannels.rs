@@ -132,7 +132,7 @@ fn local_and_remote_channels_preserve_messages_and_close() {
     );
 
     let smallest = [0x11; 22];
-    let largest = support::maximum_data_packet();
+    let largest = support::large_binary_message();
     let multi_packet = [7; 8_000];
     for payload in [&smallest[..], &largest[..], &multi_packet[..]] {
         fixture.peer_send(true, payload);

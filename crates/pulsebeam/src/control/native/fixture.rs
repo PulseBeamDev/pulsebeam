@@ -106,7 +106,6 @@ pub(crate) fn execution_handoff(
 pub(crate) struct NativeControl {
     handler: StateProtocolHandler,
     ready: pulsebeam_queue::Receiver<ConnectionId>,
-    data_branches: super::DataBranchIds,
 }
 
 pub(crate) fn web_bootstrap(
@@ -139,14 +138,7 @@ impl NativeControl {
                 super::ResourcePermissions::RoomBound,
             )
             .unwrap();
-        (
-            Self {
-                handler,
-                ready,
-                data_branches: super::DataBranchIds::default(),
-            },
-            endpoint,
-        )
+        (Self { handler, ready }, endpoint)
     }
 
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
@@ -176,7 +168,6 @@ impl NativeControl {
         self.handler
             .service(
                 now,
-                &self.data_branches,
                 |_, id| source(id),
                 |_| std::task::Poll::Ready(None),
                 |_, _, _, _| None,

@@ -415,7 +415,6 @@ impl StateProtocolHandler {
     pub(in crate::control) fn service<'a>(
         &mut self,
         unix_now: u64,
-        branches: &super::DataBranchIds,
         source_in_room: impl Fn(&str, PublicationKey) -> Option<&'a Track>,
         lookup_source: impl FnOnce(
             &pulsebeam_proto::state::LogicalSourceAddress,
@@ -507,7 +506,6 @@ impl StateProtocolHandler {
                         compiler: self.compiler.as_ref(),
                     }),
                 &source_in_room,
-                branches,
             )? {
                 self.retain(command)?;
             } else {
