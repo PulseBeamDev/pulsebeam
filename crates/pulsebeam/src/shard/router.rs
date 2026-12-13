@@ -1993,7 +1993,7 @@ impl ShardRuntime {
             return Some((track, Some(encoding)));
         }
         (source.fanout.branch_target(branch.branch).is_some()
-            && self.can_project_network_vp9(branch.source))
+            && self.projected_network_track(branch.source).is_some())
         .then_some((source.track, None))
     }
 
@@ -2046,12 +2046,14 @@ impl ShardRuntime {
         })
     }
 
-    pub(super) fn can_project_network_vp9(&self, source: FabricSourceHandle) -> bool {
-        self.is_windowed_network_fabric_source(source)
-            && self.fabric_emission(source).is_some_and(|emission| {
-                emission.profile() == pulsebeam_core::fabric::Profile::Vp9
-                    && emission.carries_video_dd()
-            })
+    pub(super) fn projected_network_track(
+        &self,
+        source: FabricSourceHandle,
+    ) -> Option<TrackHandle> {
+        let bound = self.fabric_sources.get(&source)?;
+        (self.is_windowed_network_fabric_source(source)
+            && bound.fanout.emission().supports_wan_video_projection())
+        .then_some(bound.track)
     }
 
     pub(super) fn retire_unbound_network_video_branch(
@@ -2995,7 +2997,7 @@ impl ShardRuntime {
         authorized: impl FnMut(ParticipantHandle) -> bool,
     ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
         let bound = self.fabric_sources.get(&source)?;
-        if !self.can_project_network_vp9(source)
+        if self.projected_network_track(source).is_none()
             && !matches!(
                 &bound.ingress,
                 FabricIngress::Publisher {

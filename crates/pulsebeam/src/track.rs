@@ -804,6 +804,28 @@ impl VideoTrack {
             .map(|lease| lease.ladder)
     }
 
+    // A temporal structure describes one encoding. Spatial costs and target
+    // restrictions still require the measured, leased WAN ladder.
+    pub(crate) fn observe_temporal_structure(&self, facts: StreamFacts) {
+        if !self.guarantees_video_dd || self.uses_spatial_dd() {
+            return;
+        }
+        let current = self.stats.0.load();
+        let &[(encoding, previous)] = current.layers.as_slice() else {
+            return;
+        };
+        let mut stats = previous;
+        stats.temporal_only = true;
+        stats.decode_target_heights = facts.decode_target_heights.unwrap_or_default();
+        stats.decode_targets = facts.decode_targets.unwrap_or(1).max(1);
+        if stats != previous {
+            self.stats.0.store(Arc::new(VideoStatsSnapshot {
+                layers: vec![(encoding, stats)],
+                ..Default::default()
+            }));
+        }
+    }
+
     pub(crate) fn refresh_wan_video_budget(
         &self,
         incarnation: std::num::NonZeroU64,

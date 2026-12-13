@@ -943,8 +943,19 @@ impl ShardCore {
                 {
                     self.execution.pipeline.push_network_media_repair(interest);
                 }
+                let projected = self.execution.runtime.projected_network_track(source);
+                if let (Some(track), Some(facts)) = (projected, report.dd_structure)
+                    && facts.temporal_only == Some(true)
+                    && let Some(publication) = self.execution.runtime.publication_id(track)
+                {
+                    for member in self.execution.runtime.fabric_subscribers(track) {
+                        if let Some(receiver) = self.execution.registry.resolve_mut(member) {
+                            receiver.observe_temporal_structure(track, publication, facts);
+                        }
+                    }
+                }
                 self.execution.drain_fabric_rtp(source, now);
-                if profile == pulsebeam_core::fabric::Profile::Vp9 {
+                if projected.is_some() {
                     self.execution
                         .refresh_after_fabric_offer(source, now, &report);
                 }
@@ -3435,8 +3446,10 @@ impl ShardExecution {
         };
         let track_source = self.runtime.fabric_source_for_track(track);
         let project_wan = managed
-            && profile == pulsebeam_core::fabric::Profile::Vp9
-            && track_source.is_some_and(|source| self.runtime.can_project_network_vp9(source));
+            && (profile == pulsebeam_core::fabric::Profile::Vp9
+                || receiver.requests_decode_target(mid))
+            && track_source
+                .is_some_and(|source| self.runtime.projected_network_track(source).is_some());
         let whole = track_source
             .filter(|&source| !project_wan && self.runtime.fabric_dd_source(source).is_none());
         let selected = whole
@@ -3526,7 +3539,7 @@ impl ShardExecution {
                 return;
             }
             if project_wan {
-                // The whole-stream reservation is not used by a managed VP9
+                // The whole-stream reservation is not used by a managed video
                 // viewer. Remove it before reserving the projected branch.
                 self.runtime
                     .retire_unbound_network_video_branch(source, destination);
@@ -3545,7 +3558,7 @@ impl ShardExecution {
                 tracing::debug!(
                     ?destination,
                     ?selected,
-                    "WAN VP9 projection branch unavailable"
+                    "WAN video projection branch unavailable"
                 );
             }
             return;
@@ -3567,7 +3580,7 @@ impl ShardExecution {
                 ?destination,
                 ?branch,
                 ?selected,
-                "Staged WAN VP9 projection"
+                "Staged WAN video projection"
             );
             if let Some(interest) = self.runtime.network_media_refresh(source, Instant::now()) {
                 self.pipeline
@@ -3917,7 +3930,11 @@ impl ShardExecution {
         if !self.fabric_refresh_receiver_authorized(destination) {
             return;
         }
-        if self.runtime.can_project_network_vp9(branch.source()) {
+        if self
+            .runtime
+            .projected_network_track(branch.source())
+            .is_some()
+        {
             if let Some(interest) = self.runtime.network_media_refresh(branch.source(), now) {
                 self.pipeline
                     .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));

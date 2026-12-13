@@ -1129,6 +1129,32 @@ impl Connection {
                 })
     }
 
+    pub(crate) fn observe_temporal_structure(
+        &self,
+        track: TrackHandle,
+        publication: PublicationKey,
+        facts: crate::rtp::normalize::StreamFacts,
+    ) {
+        if let Some(source) = self.native_receivers.sources.get(publication.as_bytes())
+            && source.handle == Some(track)
+            && !source.retired
+            && let Some(video) = source.track.as_video()
+        {
+            video.observe_temporal_structure(facts);
+        }
+    }
+
+    pub(crate) fn requests_decode_target(&self, mid: Mid) -> bool {
+        self.native_receivers
+            .mids
+            .get(&mid)
+            .and_then(|key| self.native_receivers.receivers.get(key))
+            .is_some_and(|receiver| {
+                matches!(&receiver.transport, ReceiveTransport::Rtp(rtp)
+                if rtp.video_options.as_ref().is_some_and(|video| video.exact_target.is_some()))
+            })
+    }
+
     pub(super) fn ready_fabric_receiver_fid(&self, mid: Mid, primary: u32) -> Option<[u32; 2]> {
         let receiver = self
             .native_receivers
