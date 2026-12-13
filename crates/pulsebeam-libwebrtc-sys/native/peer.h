@@ -105,7 +105,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkEndpoint *endpoint,
     bool loopback_only,
     bool pcm_audio,
-    const NativeVideoEncoderFactory &video_encoder,
+    std::unique_ptr<NativeVideoEncoderFactory> video_encoder,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
     const NativeReadiness *readiness,

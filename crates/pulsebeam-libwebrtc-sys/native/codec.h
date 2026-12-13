@@ -16,9 +16,6 @@
 namespace webrtc {
 class FrameTransformerInterface;
 class VideoFrame;
-class Environment;
-struct SdpVideoFormat;
-class VideoEncoder;
 class VideoDecoderFactory;
 class VideoEncoderFactory;
 } // namespace webrtc
@@ -30,7 +27,6 @@ struct StockOpusPacket;
 class NativeEnvironment;
 struct FfiEncodedVideoMetadata;
 struct RustVideoEncoderFactory;
-struct Environment;
 
 class NativeEncodedVideoFrame final {
 public:
@@ -73,40 +69,30 @@ struct RustEncodedImageSink;
 struct StockVideoEncoding;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const FfiCodecFormat &, StockVideoEncoding,
+    const FfiCodecFormat &, StockVideoEncoding,
     rust::Box<RustEncodedImageSink>) noexcept;
 bool encoded_callback_dropped(const NativeEncodedImageCallback&, std::uint32_t, std::int32_t, bool) noexcept;
 std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeVideoFrame&, bool) noexcept;
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct &) noexcept;
-class NativeVideoDecoderFactory;
 std::unique_ptr<NativeVideoFrame> video_decoder_product_decode(
     NativeVideoDecoderProduct&, rust::Slice<const std::uint8_t>,
     std::uint32_t timestamp, bool keyframe, std::int32_t& status) noexcept;
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const FfiCodecFormat &) noexcept;
+    const FfiCodecFormat &) noexcept;
 std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &) noexcept;
 
 class NativeVideoEncoderFactory final {
 public:
   explicit NativeVideoEncoderFactory(
-      std::unique_ptr<webrtc::VideoEncoderFactory> factory,
-      bool builtin_factory) noexcept;
+      std::unique_ptr<webrtc::VideoEncoderFactory> factory) noexcept;
   ~NativeVideoEncoderFactory();
   webrtc::VideoEncoderFactory &factory() const noexcept;
-  bool builtin_factory() const noexcept { return builtin_factory_; }
+  std::unique_ptr<webrtc::VideoEncoderFactory> take() && noexcept;
 
 private:
   std::unique_ptr<webrtc::VideoEncoderFactory> factory_;
-  bool builtin_factory_;
 };
-// Preserve the actual SDK encoder and all virtual behavior. Only the closed
-// builtin producer tag plus exact bound Environment can acquire runtime scope.
-std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
-    const NativeVideoEncoderFactory&, const NativeEnvironment&,
-    const webrtc::Environment&, const webrtc::SdpVideoFormat&,
-    std::unique_ptr<webrtc::VideoEncoder>) noexcept;
-
 class NativeVideoDecoderFactory final {
 public:
   explicit NativeVideoDecoderFactory(

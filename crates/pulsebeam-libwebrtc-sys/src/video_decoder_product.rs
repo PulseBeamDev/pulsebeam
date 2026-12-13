@@ -32,7 +32,6 @@ impl VideoDecoderFactoryHandle {
         let native = ffi::video_decoder_create_product(
             self.native(),
             environment.native(),
-            Box::new(environment.clone()),
             &crate::codec::to_ffi_format(format),
         );
         if native.is_null() {

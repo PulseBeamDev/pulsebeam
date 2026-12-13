@@ -12,8 +12,8 @@ use std::{
 
 use crate::{
     CodecError, EncodedVideoCodec, EncodedVideoMetadata, PeerConnectionFactory, PeerError,
-    PeerErrorKind, VideoCodecFormat, VideoEncoderFactoryHandle, VideoRateControl, VideoSource,
-    VideoTrack, codec::VideoEncoderSettings, ffi,
+    PeerErrorKind, VideoCodecFormat, VideoRateControl, VideoSource, VideoTrack,
+    codec::VideoEncoderSettings, ffi,
 };
 
 const MAX_PENDING: usize = 16;
@@ -308,10 +308,8 @@ impl EncodedVideoProfile {
     }
 }
 
-#[derive(Clone)]
-pub struct EncodedVideoInput {
-    broker: Arc<Mutex<Broker>>,
-    encoder: VideoEncoderFactoryHandle,
+pub(crate) struct EncodedVideoInput {
+    factory: InputFactory,
     format: VideoCodecFormat,
     maximum: EncodedVideoProfile,
 }
@@ -388,19 +386,12 @@ impl EncodedVideoInput {
         if !matches!(format.name.as_str(), "H264" | "VP8" | "AV1") {
             return Err(CodecError::UnsupportedFormat);
         }
-        let broker = Arc::new(Mutex::new(Broker::default()));
-        let encoder = VideoEncoderFactoryHandle::new_direct_encoded(
-            InputFactory {
-                broker: broker.clone(),
+        Ok(Self {
+            factory: InputFactory {
+                broker: Arc::new(Mutex::new(Broker::default())),
                 temporal_fps,
                 simulcast,
             },
-            &format,
-            temporal_fps.is_some(),
-        )?;
-        Ok(Self {
-            broker,
-            encoder,
             format,
             maximum: match (simulcast, temporal_fps.is_some()) {
                 (false, false) => EncodedVideoProfile::L1T1,
@@ -411,8 +402,12 @@ impl EncodedVideoInput {
         })
     }
 
-    pub fn encoder_factory(&self) -> VideoEncoderFactoryHandle {
-        self.encoder.clone()
+    pub(crate) fn encoder_factory(&self) -> cxx::UniquePtr<ffi::NativeVideoEncoderFactory> {
+        ffi::new_video_encoder_factory(
+            Box::new(self.factory.clone()),
+            &crate::codec::to_ffi_format(&self.format),
+            self.maximum.temporal(),
+        )
     }
 
     pub(crate) fn default_profile(&self) -> EncodedVideoProfile {
@@ -437,15 +432,10 @@ impl EncodedVideoInput {
                 message: "profile is not supported by this installed input factory".into(),
             });
         }
-        if !factory.uses_video_encoder(&self.encoder) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "factory is not configured with this encoded video input".into(),
-            });
-        }
         let source = factory.create_video_source()?;
         let id = {
             let mut broker = self
+                .factory
                 .broker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -457,7 +447,7 @@ impl EncodedVideoInput {
         };
         Ok(EncodedVideoSource {
             source,
-            broker: self.broker.clone(),
+            broker: self.factory.broker.clone(),
             format: self.format.clone(),
             profile,
             id,
@@ -785,6 +775,7 @@ fn h264_format(profile_level_id: &str) -> VideoCodecFormat {
         .with_parameter("profile-level-id", profile_level_id)
 }
 
+#[derive(Clone)]
 pub(crate) struct InputFactory {
     broker: Arc<Mutex<Broker>>,
     temporal_fps: Option<[u8; 3]>,

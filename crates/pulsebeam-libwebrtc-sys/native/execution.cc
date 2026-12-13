@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "api/candidate.h"
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
@@ -198,70 +199,6 @@ struct NativeTaskQueueFactory::State {
   std::map<CooperativeTaskQueue*, std::size_t> running;
   std::map<CooperativeTaskQueue*, bool> deleted;
 };
-
-struct NativeEnvironment::State {
-  explicit State(webrtc::Environment value,
-      std::shared_ptr<NativeTaskQueueFactory::State> queues = nullptr) noexcept
-      : queues(std::move(queues)), environment(std::move(value)) {}
-
-  // Exact selected scheduler metadata, not inferred from a clock or queue name.
-  // The SDK Environment (including a bound scope ticket) dies before this alias.
-  std::shared_ptr<NativeTaskQueueFactory::State> queues;
-  webrtc::Environment environment;
-};
-
-struct NativeBuiltinVp8Execution::State {
-  std::shared_ptr<NativeTaskQueueFactory::State> queues;
-  std::shared_ptr<NativeRuntimeRetirement> owner;
-  webrtc::Environment environment;
-  int cores = 0;
-  bool construction_failed = false;
-};
-namespace {
-thread_local NativeBuiltinVp8Execution::State* current_builtin_vp8 = nullptr;
-}
-NativeBuiltinVp8Execution::NativeBuiltinVp8Execution(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeBuiltinVp8Execution::~NativeBuiltinVp8Execution() = default;
-void NativeBuiltinVp8Execution::SetCores(int cores) noexcept {
-  RTC_CHECK(state_->queues->creator == std::this_thread::get_id());
-  // Retain the actual SDK Settings input, including invalid values. Validation
-  // and native thread-count/complexity policy remain the SDK's responsibility.
-  state_->cores = cores;
-}
-std::shared_ptr<NativeBuiltinVp8Execution> builtin_vp8_execution(
-    const NativeEnvironment& selected, const webrtc::Environment& actual,
-    bool& valid) noexcept {
-  valid = true;
-  const auto& queues = selected.state()->queues;
-  if (!queues || !queues->cooperative()) return nullptr;
-  auto selected_sdk = selected.environment();
-  std::shared_ptr<NativeRuntimeRetirement> owner;
-  {
-    auto& registry = runtime_retirement_internal::registry();
-    std::lock_guard lock(registry.mutex);
-    auto found = registry.factories.find(&selected_sdk.task_queue_factory());
-    if (found != registry.factories.end()) owner = found->second.lock();
-  }
-  if (!owner) return nullptr;
-  valid = queues->creator == std::this_thread::get_id() &&
-      &actual.task_queue_factory() == &selected_sdk.task_queue_factory() &&
-      &actual.clock() == &selected_sdk.clock();
-  {
-    std::lock_guard lock(queues->clock->retirement_mutex);
-    valid = valid && queues->clock->retirement.lock() == owner;
-  }
-  if (!valid) return nullptr;
-  return std::make_shared<NativeBuiltinVp8Execution>(
-      std::make_unique<NativeBuiltinVp8Execution::State>(queues, std::move(owner), actual, 0));
-}
-NativeBuiltinVp8Scope::NativeBuiltinVp8Scope(
-    const std::shared_ptr<NativeBuiltinVp8Execution>& execution) noexcept
-    : previous_(current_builtin_vp8) {
-  if (execution) RTC_CHECK(execution->state_->queues->creator == std::this_thread::get_id());
-  current_builtin_vp8 = execution ? execution->state_.get() : nullptr;
-}
-NativeBuiltinVp8Scope::~NativeBuiltinVp8Scope() { current_builtin_vp8 = previous_; }
 
 namespace {
 std::shared_ptr<NativeTaskQueueFactory::State> MakeCooperativeState(
@@ -459,9 +396,6 @@ void CooperativeTaskQueue::PostDelayedTaskImpl(
 }
 
 void CooperativeTaskQueue::Run(absl::AnyInvocable<void() &&> task) noexcept {
-  // Nested pumping enters another task, not another frame of the suspended
-  // encoder. Only that task's own builtin lifecycle guard may lend provenance.
-  NativeBuiltinVp8Scope encoder_scope(nullptr);
   CurrentTaskQueueSetter current(identity_);
   std::move(task)();
   task = nullptr;
@@ -514,17 +448,6 @@ NativeTaskQueueFactory::~NativeTaskQueueFactory() = default;
 const std::shared_ptr<NativeTaskQueueFactory::State>&
 NativeTaskQueueFactory::state() const noexcept {
   return state_;
-}
-
-NativeEnvironment::NativeEnvironment(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeEnvironment::~NativeEnvironment() = default;
-const std::unique_ptr<NativeEnvironment::State>& NativeEnvironment::state()
-    const noexcept {
-  return state_;
-}
-webrtc::Environment NativeEnvironment::environment() const noexcept {
-  return state_->environment;
 }
 
 NativeProductionLease::~NativeProductionLease() {
@@ -747,46 +670,31 @@ std::unique_ptr<NativeEnvironment> create_environment(
   } else {
     environment_factory.Set(std::make_unique<SharedTaskQueueFactory>(factory.state()));
   }
-  return std::make_unique<NativeEnvironment>(
-      std::make_unique<NativeEnvironment::State>(environment_factory.Create(),
-          factory.state()));
+  return std::make_unique<NativeEnvironment>(environment_factory.Create());
 }
 
 std::unique_ptr<NativeEnvironment> rtc_event_log_factory_environment(const webrtc::Environment& environment) noexcept {
-  return std::make_unique<NativeEnvironment>(std::make_unique<NativeEnvironment::State>(environment));
+  return std::make_unique<NativeEnvironment>(environment);
 }
 
 std::unique_ptr<NativeEnvironment> bind_driver_environment(
-    const NativeDriverThread& driver, const NativeEnvironment& environment,
-    rust::Box<RustRuntimeEnvironmentRetention> retained) noexcept {
+    const NativeDriverThread& driver, const NativeEnvironment& environment) noexcept {
   if (!driver.thread() || !driver.thread()->IsCurrent()) return nullptr;
   auto original = environment.environment();
-  auto owner = driver.state()->retirement;
-  {
-    auto& registry = runtime_retirement_internal::registry();
-    std::lock_guard lock(registry.mutex);
-    auto found = registry.factories.find(&original.task_queue_factory());
-    // Clock association alone does not prove that this particular Environment
-    // owns a scope ticket. Bind unowned siblings even when clocks match.
-    if (found != registry.factories.end() && found->second.lock() == owner)
-      return clone_environment(environment);
-  }
-  const auto id = owner->Retain([retained = std::move(retained)]() mutable {
-    // Destroy the entire original Rust/native dependency set on the creator.
-    // It contains no Rc driver; the closing driver owns the retirement table.
-    (void)retained;
-  });
-  webrtc::EnvironmentFactory scoped(original);
+  // Copying the original storage leaf would let a foreign last alias race
+  // creator-side teardown. Only the bound factory owns that leaf.
+  webrtc::EnvironmentFactory scoped;
+  scoped.Set(&original.clock());
+  scoped.Set(&original.field_trials());
+  scoped.Set(&original.event_log());
   scoped.Set(std::make_unique<RuntimeBoundTaskQueueFactory>(
-      original.task_queue_factory(), owner, id));
-  return std::make_unique<NativeEnvironment>(
-      std::make_unique<NativeEnvironment::State>(scoped.Create(), environment.state()->queues));
+      std::move(original), driver.state()->retirement));
+  return std::make_unique<NativeEnvironment>(scoped.Create());
 }
 
 std::unique_ptr<NativeEnvironment> clone_environment(
     const NativeEnvironment& environment) noexcept {
-  return std::make_unique<NativeEnvironment>(
-      std::make_unique<NativeEnvironment::State>(*environment.state()));
+  return std::make_unique<NativeEnvironment>(environment.environment());
 }
 bool environment_uses_system_clock(const NativeEnvironment& environment) noexcept {
   return &environment.environment().clock() == webrtc::Clock::GetRealTimeClock();

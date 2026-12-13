@@ -75,7 +75,6 @@ pub(crate) use event_log::{
     RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_log,
     rust_event_log_present,
 };
-pub(crate) use execution::RustRuntimeEnvironmentRetention;
 pub use field_trials::{FieldTrials, FieldTrialsError};
 pub(crate) use readiness::{RustReadiness, notify_readiness};
 

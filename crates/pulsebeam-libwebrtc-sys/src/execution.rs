@@ -7,17 +7,6 @@ const NO_DEADLINE: i64 = i64::MIN;
 pub const MAX_CONTROLLED_TIME: Duration =
     Duration::from_micros((u32::MAX as u64 - 2_208_988_800) * 1_000_000 + 999_999);
 
-// This box owns only Environment dependencies, never the Rc driver. The native
-// creator table retains it until all SDK copies release their scope ticket.
-pub(crate) struct RustRuntimeEnvironmentRetention {
-    environment: Option<Environment>,
-}
-impl Drop for RustRuntimeEnvironmentRetention {
-    fn drop(&mut self) {
-        let environment = self.environment.take();
-        let _ = crate::provider_panic::catch_provider(|| drop(environment));
-    }
-}
 fn duration_micros(duration: Duration) -> Option<i64> {
     i64::try_from(duration.as_micros()).ok()
 }
@@ -197,22 +186,15 @@ impl Environment {
     }
 
     pub(crate) fn bind_driver(
-        &self,
+        mut self,
         driver: &ControlledPeerDriver,
     ) -> Result<Self, BuildEnvironmentError> {
-        let native = ffi::bind_driver_environment(
-            driver.native(),
-            self.native(),
-            Box::new(RustRuntimeEnvironmentRetention {
-                environment: Some(self.clone()),
-            }),
-        );
+        let native = ffi::bind_driver_environment(driver.native(), self.native());
         if native.is_null() {
             return Err(BuildEnvironmentError::WrongThread);
         }
-        let mut result = self.clone();
-        result.native = native;
-        Ok(result)
+        self.native = native;
+        Ok(self)
     }
 
     pub(crate) fn uses_controlled_clock(&self, clock: &ManualClock) -> bool {

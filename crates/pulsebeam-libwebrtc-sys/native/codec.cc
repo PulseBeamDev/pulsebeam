@@ -113,7 +113,6 @@ FfiVideoBitrateAllocation AllocationFields(const webrtc::VideoBitrateAllocation&
   return result;
 }
 
-using VideoCreationRetention = std::shared_ptr<rust::Box<Environment>>;
 class RustEncoder final : public webrtc::VideoEncoder {
   class Call final {
    public:
@@ -314,115 +313,13 @@ int32_t RustEncoder::Release() {
   released_ = true;
   return encoder_release(*encoder_);
 }
-namespace {
-// A lifecycle/context delegate, not an encoder implementation. Native codec
-// decisions, error values, metadata and output remain the SDK encoder's own.
-class ScopedBuiltinVp8Encoder final : public webrtc::VideoEncoder {
- public:
-  ScopedBuiltinVp8Encoder(std::unique_ptr<webrtc::VideoEncoder> encoder,
-      std::shared_ptr<NativeBuiltinVp8Execution> execution)
-      : execution_(std::move(execution)), encoder_(std::move(encoder)) {}
-  ~ScopedBuiltinVp8Encoder() override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_.reset();
-  }
-  void SetFecControllerOverride(webrtc::FecControllerOverride* value) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->SetFecControllerOverride(value);
-  }
-  int32_t InitEncode(const webrtc::VideoCodec* codec, int32_t cores, size_t payload) override {
-    execution_->SetCores(cores);
-    NativeBuiltinVp8Scope scope(execution_);
-    return encoder_->InitEncode(codec, cores, payload);
-  }
-  int InitEncode(const webrtc::VideoCodec* codec, const Settings& settings) override {
-    execution_->SetCores(settings.number_of_cores);
-    NativeBuiltinVp8Scope scope(execution_);
-    return encoder_->InitEncode(codec, settings);
-  }
-  int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    callback_.target = callback;
-    return encoder_->RegisterEncodeCompleteCallback(callback ? &callback_ : nullptr);
-  }
-  int32_t Release() override {
-    NativeBuiltinVp8Scope scope(execution_);
-    return encoder_->Release();
-  }
-  int32_t Encode(const webrtc::VideoFrame& frame,
-      const std::vector<webrtc::VideoFrameType>* types) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    return encoder_->Encode(frame, types);
-  }
-  void SetRates(const RateControlParameters& parameters) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->SetRates(parameters);
-  }
-  void SetComplexity(std::span<const webrtc::VideoCodecComplexity> complexity,
-      ComplexityControlMode mode) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->SetComplexity(complexity, mode);
-  }
-  void OnPacketLossRateUpdate(float value) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->OnPacketLossRateUpdate(value);
-  }
-  void OnRttUpdate(int64_t value) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->OnRttUpdate(value);
-  }
-  void OnLossNotification(const LossNotification& value) override {
-    NativeBuiltinVp8Scope scope(execution_);
-    encoder_->OnLossNotification(value);
-  }
-  EncoderInfo GetEncoderInfo() const override {
-    NativeBuiltinVp8Scope scope(execution_);
-    return encoder_->GetEncoderInfo();
-  }
- private:
-  class Callback final : public webrtc::EncodedImageCallback {
-   public:
-    Result OnEncodedImage(const webrtc::EncodedImage& image,
-        const webrtc::CodecSpecificInfo* info) override {
-      // Do not lend encoder provenance to application/SDK observer code or
-      // unrelated nested products, including native decoders.
-      NativeBuiltinVp8Scope scope(nullptr);
-      return target->OnEncodedImage(image, info);
-    }
-    void OnFrameDropped(uint32_t timestamp, int spatial, bool end) override {
-      NativeBuiltinVp8Scope scope(nullptr);
-      target->OnFrameDropped(timestamp, spatial, end);
-    }
-    webrtc::EncodedImageCallback* target = nullptr;
-  };
-  std::shared_ptr<NativeBuiltinVp8Execution> execution_;
-  Callback callback_;
-  std::unique_ptr<webrtc::VideoEncoder> encoder_;
-};
-}  // namespace
-std::unique_ptr<webrtc::VideoEncoder> retain_builtin_encoder_execution(
-    const NativeVideoEncoderFactory& factory, const NativeEnvironment& selected,
-    const webrtc::Environment& actual, const webrtc::SdpVideoFormat& format,
-    std::unique_ptr<webrtc::VideoEncoder> encoder) noexcept {
-  if (!encoder || !factory.builtin_factory() || !absl::EqualsIgnoreCase(format.name, "VP8")) return encoder;
-  bool valid;
-  auto execution = builtin_vp8_execution(selected, actual, valid);
-  if (!valid) return nullptr;  // Never substitute native OS services on mismatch.
-  if (!execution) return encoder;  // An unbound/native-only environment.
-  return std::make_unique<ScopedBuiltinVp8Encoder>(std::move(encoder), std::move(execution));
-}
-
 struct NativeVideoEncoderProduct::State final : webrtc::EncodedImageCallback {
-  VideoCreationRetention retention;
-  std::unique_ptr<NativeEnvironment> environment_owner;
   webrtc::Environment environment;
   rust::Box<RustEncodedImageSink> observer;
   std::unique_ptr<webrtc::VideoEncoder> encoder;
   bool registered = false;
-  State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner,
-        rust::Box<RustEncodedImageSink> sink)
-      : retention(std::move(retained)), environment_owner(std::move(owner)),
-        environment(environment_owner->environment()), observer(std::move(sink)) {}
+  State(webrtc::Environment env, rust::Box<RustEncodedImageSink> sink)
+      : environment(std::move(env)), observer(std::move(sink)) {}
   ~State() override { if (registered) Release(); }
 
   int32_t Release() {
@@ -454,7 +351,7 @@ const NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() const
 NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<Environment> retained, const FfiCodecFormat& input,
+    const FfiCodecFormat& input,
     StockVideoEncoding config, rust::Box<RustEncodedImageSink> sink) noexcept {
   const auto format = ToNative(input);
   if (config.width < 16 || config.width > 1280 || config.width % 2 ||
@@ -480,13 +377,11 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
   codec.minBitrate = std::min(config.bitrate_kbps, 100u);
   codec.maxBitrate = config.max_bitrate_kbps;
   codec.maxFramerate = 30;
-  auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
   auto state = std::make_unique<NativeVideoEncoderProduct::State>(
-      std::move(retention), clone_environment(environment), std::move(sink));
+      environment.environment(), std::move(sink));
   // The builtin Create checks codec membership and constructs its adapter.
   // Unlike Query/Init, it does not invoke FuzzyMatch's format diagnostics.
-  state->encoder = retain_builtin_encoder_execution(factory, *state->environment_owner,
-      state->environment, format, factory.factory().Create(state->environment, format));
+  state->encoder = factory.factory().Create(state->environment, format);
   if (!state->encoder || state->encoder->RegisterEncodeCompleteCallback(state.get()) != WEBRTC_VIDEO_CODEC_OK)
     return nullptr;
   state->registered = true;
@@ -510,8 +405,6 @@ std::int32_t video_encoder_product_release(NativeVideoEncoderProduct& product) n
 }
 
 struct NativeVideoDecoderProduct::State final : webrtc::DecodedImageCallback {
-  VideoCreationRetention retention;
-  std::unique_ptr<NativeEnvironment> environment_owner;
   webrtc::Environment environment;
   std::unique_ptr<NativeVideoFrame> picture;
   std::unique_ptr<webrtc::VideoDecoder> decoder;
@@ -528,9 +421,7 @@ struct NativeVideoDecoderProduct::State final : webrtc::DecodedImageCallback {
     return status == WEBRTC_VIDEO_CODEC_OK ? released : status;
   }
   ~State() override { if (registered) Release(); }
-  State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner)
-      : retention(std::move(retained)), environment_owner(std::move(owner)),
-        environment(environment_owner->environment()) {}
+  explicit State(webrtc::Environment env) : environment(std::move(env)) {}
 };
 NativeVideoDecoderProduct::NativeVideoDecoderProduct(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
@@ -539,13 +430,12 @@ const NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() const
 NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &factory, const NativeEnvironment &environment,
-    rust::Box<Environment> retained, const FfiCodecFormat &input) noexcept {
+    const FfiCodecFormat &input) noexcept {
   const auto format = ToNative(input);
   const auto type = webrtc::PayloadStringToCodecType(format.name);
   if (type != webrtc::kVideoCodecH264 && type != webrtc::kVideoCodecAV1 &&
       type != webrtc::kVideoCodecVP8 && type != webrtc::kVideoCodecVP9) return nullptr;
-  auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
-  auto state = std::make_unique<NativeVideoDecoderProduct::State>(retention, clone_environment(environment));
+  auto state = std::make_unique<NativeVideoDecoderProduct::State>(environment.environment());
   state->decoder = factory.factory().Create(state->environment, format);
   webrtc::VideoDecoder::Settings settings;
   settings.set_codec_type(type);
@@ -576,12 +466,15 @@ std::int32_t video_decoder_product_release(NativeVideoDecoderProduct& product) n
 }
 
 NativeVideoEncoderFactory::NativeVideoEncoderFactory(
-    std::unique_ptr<webrtc::VideoEncoderFactory> factory, bool builtin_factory) noexcept
-    : factory_(std::move(factory)), builtin_factory_(builtin_factory) {}
+    std::unique_ptr<webrtc::VideoEncoderFactory> factory) noexcept
+    : factory_(std::move(factory)) {}
 NativeVideoEncoderFactory::~NativeVideoEncoderFactory() = default;
 webrtc::VideoEncoderFactory &
 NativeVideoEncoderFactory::factory() const noexcept {
   return *factory_;
+}
+std::unique_ptr<webrtc::VideoEncoderFactory> NativeVideoEncoderFactory::take() && noexcept {
+  return std::move(factory_);
 }
 NativeVideoDecoderFactory::NativeVideoDecoderFactory(
     std::unique_ptr<webrtc::VideoDecoderFactory> factory) noexcept
@@ -596,7 +489,7 @@ std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
                           const FfiCodecFormat& format, bool temporal) noexcept {
   return std::make_unique<NativeVideoEncoderFactory>(
-      std::make_unique<RustEncoderFactory>(std::move(factory), ToNative(format), temporal), false);
+      std::make_unique<RustEncoderFactory>(std::move(factory), ToNative(format), temporal));
 }
 namespace {
 // One completed emission, including legacy emissions without a declared level.
@@ -908,7 +801,7 @@ webrtc::scoped_refptr<webrtc::AudioEncoderFactory> opus_carrier_factory(
 std::unique_ptr<NativeVideoEncoderFactory>
 new_builtin_video_encoder_factory() noexcept {
   auto factory = webrtc::CreateBuiltinVideoEncoderFactory();
-  return factory ? std::make_unique<NativeVideoEncoderFactory>(std::move(factory), true) : nullptr;
+  return factory ? std::make_unique<NativeVideoEncoderFactory>(std::move(factory)) : nullptr;
 }
 
 std::unique_ptr<NativeVideoDecoderFactory>

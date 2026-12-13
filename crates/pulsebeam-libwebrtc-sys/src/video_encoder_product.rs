@@ -3,7 +3,7 @@ use crate::{Environment, VideoCodecFormat, VideoEncoderFactoryHandle, ffi};
 use std::{fmt, marker::PhantomData, rc::Rc};
 
 /// Move-only native encoder on its construction sequence. Its actual creation
-/// Environment, Rust leases and selected factory outlive native teardown.
+/// Environment and selected factory outlive native teardown.
 /// This local product is not an actor-importable handle.
 ///
 /// ```compile_fail
@@ -32,7 +32,6 @@ impl VideoEncoderFactoryHandle {
         let native = ffi::video_encoder_create_product(
             self.native(),
             environment.native(),
-            Box::new(environment.clone()),
             &crate::codec::to_ffi_format(format),
             encoding,
             Box::new(crate::RustEncodedImageSink::new(observe)),

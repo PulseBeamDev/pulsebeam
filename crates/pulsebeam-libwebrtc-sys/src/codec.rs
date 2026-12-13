@@ -422,24 +422,8 @@ impl VideoEncoderFactoryHandle {
         }
     }
 
-    pub(crate) fn new_direct_encoded(
-        input: crate::encoded_video::InputFactory,
-        format: &VideoCodecFormat,
-        temporal: bool,
-    ) -> Result<Self, CodecError> {
-        let native =
-            ffi::new_video_encoder_factory(Box::new(input), &to_ffi_format(format), temporal);
-        if native.is_null() {
-            Err(CodecError::ConstructionFailed)
-        } else {
-            Ok(Self(Arc::new(EncoderFactoryInner { native })))
-        }
-    }
     pub(crate) fn native(&self) -> &ffi::NativeVideoEncoderFactory {
         self.0.native.as_ref().expect("validated encoder factory")
-    }
-    pub(crate) fn same_provider(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

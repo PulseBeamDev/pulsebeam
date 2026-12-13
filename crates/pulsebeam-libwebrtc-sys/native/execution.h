@@ -3,9 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
-
-#include "absl/functional/any_invocable.h"
+#include <utility>
 #include "api/environment/environment.h"
 #include "api/field_trials_view.h"
 #include "rust/cxx.h"
@@ -13,12 +11,10 @@
 namespace webrtc {
 class Thread;
 class Timestamp;
-class TaskQueueBase;
 }
 
 namespace pulsebeam::webrtc_sys {
 
-struct RustRuntimeEnvironmentRetention;
 struct RustReadiness;
 using NativeFieldTrials = webrtc::FieldTrialsView;
 struct RustRtcEventLog;
@@ -100,46 +96,12 @@ class NativeTaskQueueFactory final {
 
 class NativeEnvironment final {
  public:
-  struct State;
-
-  explicit NativeEnvironment(std::unique_ptr<State> state) noexcept;
-  ~NativeEnvironment();
-
-  NativeEnvironment(const NativeEnvironment&) = delete;
-  NativeEnvironment& operator=(const NativeEnvironment&) = delete;
-
-  const std::unique_ptr<State>& state() const noexcept;
-  webrtc::Environment environment() const noexcept;
+  explicit NativeEnvironment(webrtc::Environment environment) noexcept
+      : environment_(std::move(environment)) {}
+  webrtc::Environment environment() const noexcept { return environment_; }
 
  private:
-  std::unique_ptr<State> state_;
-};
-
-// Binding-internal provenance for the actual builtin VP8 encoder. This owns
-// native Environment aliases only, never a Rust driver/Rc executor. Resolution
-// requires an exact selected service identity and a bound cooperative factory.
-class NativeBuiltinVp8Execution final {
- public:
-  struct State;
-  explicit NativeBuiltinVp8Execution(std::unique_ptr<State> state) noexcept;
-  ~NativeBuiltinVp8Execution();
-  void SetCores(int cores) noexcept;
- private:
-  friend class NativeBuiltinVp8Scope;
-  std::unique_ptr<State> state_;
-};
-std::shared_ptr<NativeBuiltinVp8Execution> builtin_vp8_execution(
-    const NativeEnvironment& selected, const webrtc::Environment& actual,
-    bool& valid) noexcept;
-class NativeBuiltinVp8Scope final {
- public:
-  explicit NativeBuiltinVp8Scope(
-      const std::shared_ptr<NativeBuiltinVp8Execution>& execution) noexcept;
-  ~NativeBuiltinVp8Scope();
-  NativeBuiltinVp8Scope(const NativeBuiltinVp8Scope&) = delete;
-  NativeBuiltinVp8Scope& operator=(const NativeBuiltinVp8Scope&) = delete;
- private:
-  NativeBuiltinVp8Execution::State* previous_;
+  webrtc::Environment environment_;
 };
 
 class NativeDriverThread final {
@@ -189,8 +151,7 @@ std::unique_ptr<NativeEnvironment> create_environment(
     rust::Box<RustRtcEventLog> event_log) noexcept;
 bool environment_uses_system_clock(const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeEnvironment> bind_driver_environment(
-    const NativeDriverThread& driver, const NativeEnvironment& environment,
-    rust::Box<RustRuntimeEnvironmentRetention> retained) noexcept;
+    const NativeDriverThread& driver, const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeEnvironment> clone_environment(
     const NativeEnvironment& environment) noexcept;
 std::int64_t MediaTimestampBits(webrtc::Timestamp value) noexcept;

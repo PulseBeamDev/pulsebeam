@@ -36,7 +36,6 @@ impl<R: SessionRuntime> Session<R> {
             retirement: self.retirement.take(),
             runtime: self.runtime.take(),
             peers: std::mem::take(&mut self.peers),
-            input: self.input.take(),
             factory: self.factory.take(),
             readiness: self.readiness.clone(),
             closed: self.closed,

@@ -3,7 +3,7 @@ use std::{cell::Cell, fmt, rc::Rc};
 use crate::audio::{AudioSource, AudioTrack, EncodedAudioSource};
 
 use crate::{
-    ControlledPeerDriver, Environment, SessionEvent, VideoEncoderFactoryHandle, ffi,
+    ControlledPeerDriver, EncodedVideoInput, Environment, SessionEvent, ffi,
     video::{RtpSender, RtpTransceiver, RtpTransceiverDirection, VideoSource, VideoTrack},
 };
 
@@ -392,7 +392,7 @@ impl FactorySettings {
         environment: crate::EnvironmentBuilder,
         readiness: std::sync::Arc<crate::readiness::Readiness>,
         pcm_audio: bool,
-        video_encoder: VideoEncoderFactoryHandle,
+        input: Option<EncodedVideoInput>,
     ) -> Result<PeerConnectionFactory, PeerError> {
         let driver = controlled.as_ref().map(|binding| &binding.driver);
         let _turn = driver.map(ControlledPeerDriver::owner_turn);
@@ -450,9 +450,13 @@ impl FactorySettings {
         let event_log_factory = self.event_log_factory.map(|factory| {
             ffi::new_rtc_event_log_factory(Box::new(crate::RustRtcEventLogFactory(Some(factory))))
         });
-        // SAFETY: construction borrows live inputs, copies callback owners and
-        // creates its network dependencies from the endpoint's shared state.
-        // FactoryInner retains the driver, environment and video factory.
+        let video_encoder = input.as_ref().map_or_else(
+            ffi::new_builtin_video_encoder_factory,
+            EncodedVideoInput::encoder_factory,
+        );
+        // SAFETY: the SDK takes the encoder factory, copies callback owners and
+        // creates network dependencies from the endpoint's shared state.
+        // FactoryInner retains the driver, environment and matching input.
         let native = unsafe {
             ffi::new_peer_connection_factory(
                 environment.native(),
@@ -464,7 +468,7 @@ impl FactorySettings {
                 ),
                 self.loopback_only,
                 pcm_audio,
-                video_encoder.native(),
+                video_encoder,
                 self.audio_layer,
                 optional_ptr(
                     event_log_factory
@@ -495,7 +499,7 @@ impl FactorySettings {
             _environment: environment,
             _controlled_driver: driver.cloned(),
             pcm_audio,
-            video_encoder,
+            input,
             _production_lease: production_lease,
         });
         if let Some(driver) = &inner._controlled_driver {
@@ -509,7 +513,7 @@ pub(crate) struct FactoryInner {
     native: cxx::UniquePtr<ffi::NativePeerConnectionFactory>,
     _environment: Environment,
     pcm_audio: bool,
-    video_encoder: VideoEncoderFactoryHandle,
+    input: Option<EncodedVideoInput>,
     // Keep the actual controlled role alive through retained provider drops.
     _controlled_driver: Option<ControlledPeerDriver>,
     // Last to drop, after native factory, role threads and retained providers.
@@ -734,8 +738,8 @@ impl PeerConnectionFactory {
         source.belongs_to(&self.0)
     }
 
-    pub(crate) fn uses_video_encoder(&self, encoder: &VideoEncoderFactoryHandle) -> bool {
-        self.0.video_encoder.same_provider(encoder)
+    pub(crate) fn encoded_input(&self) -> Option<&EncodedVideoInput> {
+        self.0.input.as_ref()
     }
 
     pub fn create_audio_source(&self) -> Result<AudioSource, PeerError> {

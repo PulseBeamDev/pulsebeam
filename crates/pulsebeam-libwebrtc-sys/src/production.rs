@@ -292,7 +292,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     receivers: HashMap<SessionReceiverId, Resource<RtpReceiver>>,
     sources: HashMap<SessionSourceId, Source>,
     peers: HashMap<SessionPeerId, PeerConnection>,
-    input: Option<EncodedVideoInput>,
     factory: cleanup::CaptiveFactory,
     readiness: Arc<Readiness>,
     closed: bool,
@@ -545,17 +544,13 @@ impl<R: SessionRuntime> Session<R> {
             })
             .transpose()
             .map_err(codec_error)?;
-        let video_encoder = match &input {
-            Some(input) => input.encoder_factory(),
-            None => crate::VideoEncoderFactoryHandle::builtin().map_err(codec_error)?,
-        };
         let readiness = Arc::new(Readiness::default());
         let factory = factory.build(
             runtime::controlled(&runtime)?,
             environment,
             readiness.clone(),
             pcm_audio,
-            video_encoder,
+            input,
         )?;
         // Only the threaded runtime reserves a cleanup worker. Managed
         // construction and final teardown never start that background role.
@@ -568,7 +563,6 @@ impl<R: SessionRuntime> Session<R> {
             receivers: HashMap::new(),
             sources: HashMap::new(),
             peers: HashMap::new(),
-            input,
             factory: cleanup::CaptiveFactory::new(factory),
             readiness,
             closed: false,
@@ -969,8 +963,8 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<SessionSourceId, PeerError> {
         self.check_open()?;
         let source = self
-            .input
-            .as_ref()
+            .factory
+            .encoded_input()
             .ok_or_else(missing)?
             .create_profile_source_with_readiness(
                 &self.factory,
@@ -983,7 +977,7 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn create_video_source(&mut self) -> Result<SessionSourceId, PeerError> {
         self.check_open()?;
-        let input = self.input.as_ref().ok_or_else(|| {
+        let input = self.factory.encoded_input().ok_or_else(|| {
             error(
                 PeerErrorKind::InvalidState,
                 "session has no encoded video format",

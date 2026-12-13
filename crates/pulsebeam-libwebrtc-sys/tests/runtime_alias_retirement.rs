@@ -65,13 +65,18 @@ fn exercise_native_alias_teardown(panic_on_drop: bool) {
 
     // This thread is an explicit test caller, not a library executor. It only
     // releases an SDK-supported Send+Sync value; it never pumps managed work.
-    thread::spawn(move || drop(alias)).join().unwrap();
-    assert!(provider_drops.read(Vec::is_empty));
-    if !panic_on_drop {
+    let release = thread::spawn(move || drop(alias));
+    if panic_on_drop {
+        drop(world);
+        release.join().unwrap();
+    } else {
+        release.join().unwrap();
+        assert!(provider_drops.read(Vec::is_empty));
         world.pump(1024);
         assert_eq!(world.now(), Duration::from_secs(7));
+        provider_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
+        drop(world);
     }
-    drop(world);
     provider_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
 
     // Final native-dependent teardown must restore the process hooks.

@@ -593,41 +593,6 @@ class StatsObserver : public webrtc::RTCStatsCollectorCallback {
   std::uint64_t operation_id_;
 };
 
-class BorrowedVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
- public:
-  explicit BorrowedVideoEncoderFactory(
-      const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment) noexcept
-      : factory_(factory), environment_(clone_environment(environment)) {}
-
-  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return factory_.factory().GetSupportedFormats();
-  }
-  std::vector<webrtc::SdpVideoFormat> GetImplementations() const override {
-    return factory_.factory().GetImplementations();
-  }
-  std::unique_ptr<webrtc::VideoEncoderFactory::EncoderSelectorInterface>
-  GetEncoderSelector() const override {
-    return factory_.factory().GetEncoderSelector();
-  }
-  CodecSupport QueryCodecSupport(
-      const webrtc::SdpVideoFormat& format,
-      std::optional<std::string> scalability_mode,
-      std::optional<webrtc::Resolution> resolution) const override {
-    return factory_.factory().QueryCodecSupport(format, scalability_mode,
-                                                resolution);
-  }
-  std::unique_ptr<webrtc::VideoEncoder> Create(
-      const webrtc::Environment& environment,
-      const webrtc::SdpVideoFormat& format) override {
-    return retain_builtin_encoder_execution(factory_, *environment_, environment, format,
-        factory_.factory().Create(environment, format));
-  }
-
- private:
-  const NativeVideoEncoderFactory& factory_;
-  std::unique_ptr<NativeEnvironment> environment_;
-};
-
 std::optional<webrtc::SdpType> SdpType(std::uint8_t value) {
   if (value <= static_cast<std::uint8_t>(webrtc::SdpType::kRollback)) {
     return static_cast<webrtc::SdpType>(value);
@@ -980,7 +945,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkEndpoint* endpoint,
     bool loopback_only,
     bool pcm_audio,
-    const NativeVideoEncoderFactory& video_encoder,
+    std::unique_ptr<NativeVideoEncoderFactory> video_encoder,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
     const NativeReadiness* readiness,
@@ -1086,8 +1051,11 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     dependencies.audio_encoder_factory = opus_carrier_factory(state->opus_transformer);
     dependencies.audio_decoder_factory = webrtc::CreateAudioDecoderFactory<webrtc::AudioDecoderOpus>();
   }
-  dependencies.video_encoder_factory =
-      std::make_unique<BorrowedVideoEncoderFactory>(video_encoder, environment);
+  if (!video_encoder) {
+    error = "video encoder factory construction failed";
+    return nullptr;
+  }
+  dependencies.video_encoder_factory = std::move(*video_encoder).take();
   dependencies.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
   if (driver) {
     // Controlled Calls must not select a different codec worker count per host.

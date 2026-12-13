@@ -451,9 +451,7 @@ pub(super) mod ffi {
         fn rust_event_log_log(logger: &RustRtcEventLog, event: &NativeRtcEvent);
         type RustReadiness;
         fn notify_readiness(readiness: &RustReadiness);
-        type RustRuntimeEnvironmentRetention;
         type RustVideoEncoderFactory;
-        type Environment;
         type RustVideoEncoder;
 
         fn encoder_factory_create(factory: &RustVideoEncoderFactory) -> Box<RustVideoEncoder>;
@@ -579,7 +577,6 @@ pub(super) mod ffi {
         fn video_encoder_create_product(
             factory: &NativeVideoEncoderFactory,
             environment: &NativeEnvironment,
-            retention: Box<Environment>,
             format: &FfiCodecFormat,
             encoding: StockVideoEncoding,
             sink: Box<RustEncodedImageSink>,
@@ -594,7 +591,6 @@ pub(super) mod ffi {
         fn video_decoder_create_product(
             factory: &NativeVideoDecoderFactory,
             environment: &NativeEnvironment,
-            retention: Box<Environment>,
             format: &FfiCodecFormat,
         ) -> UniquePtr<NativeVideoDecoderProduct>;
         fn video_decoder_product_decode(
@@ -773,7 +769,6 @@ pub(super) mod ffi {
         fn bind_driver_environment(
             driver: &NativeDriverThread,
             environment: &NativeEnvironment,
-            retained: Box<RustRuntimeEnvironmentRetention>,
         ) -> UniquePtr<NativeEnvironment>;
         fn clone_environment(environment: &NativeEnvironment) -> UniquePtr<NativeEnvironment>;
         fn environment_timestamp(environment: &NativeEnvironment) -> i64;
@@ -891,7 +886,7 @@ pub(super) mod ffi {
             endpoint: *const NativeNetworkEndpoint,
             loopback_only: bool,
             pcm_audio: bool,
-            video_encoder: &NativeVideoEncoderFactory,
+            video_encoder: UniquePtr<NativeVideoEncoderFactory>,
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
             readiness: *const NativeReadiness,
