@@ -3,7 +3,7 @@ use pulsebeam_agent_core::{DataEvent, TopicSubscriber, ffi::PublicationExecution
 
 #[test]
 fn mixed_topic_lifetimes() {
-    crate::tests::quic_data::run_topics();
+    crate::tests::lite_media::run_topics();
 }
 
 pub(in crate::tests) async fn exchange(

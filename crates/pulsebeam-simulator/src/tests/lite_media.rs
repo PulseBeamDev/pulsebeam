@@ -5,12 +5,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam::node::{IceTcpConfig, NodeBuilder};
-use pulsebeam_agent_quic::transport::{self, DatagramAdmission};
 use pulsebeam_core::auth::{
     DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID, KeyRegistry,
     KeyRegistryEntry,
 };
-use pulsebeam_proto::native_quic;
 use pulsebeam_runtime::{
     net::tcp::TcpListener,
     rand::{self, SeedableRng},
@@ -33,32 +31,17 @@ fn lite_opus_uses_negotiated_rtp_binding_and_timing() {
 }
 
 #[test]
-#[allow(
-    clippy::expect_used,
-    reason = "failed-path fixture must recover within its virtual deadline"
-)]
-fn quic_mobility_replaces_failed_path_using_authenticated_placement() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    // The blackholed UDP path is declared lost at the negotiated 15s idle timeout.
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(25))
-        .hosts([host])
-        .expect("valid simulation topology");
-    sim.start(host, async {
-        witness(Scenario::FailedPath).await?;
-        Ok(())
-    })
-    .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
-        .expect("authenticated QUIC replacement");
+fn lite_mobility_replaces_failed_path_using_authenticated_placement() {
+    run_media_witness(|_| Scenario::FailedPath);
 }
 
 #[test]
 #[ignore = "collected by the admission refinement gate"]
-fn quic_install_witness() -> Result<()> {
-    super::common::publish_install_witness(
-        "quic",
-        quic_mobility_replaces_failed_path_using_authenticated_placement,
-    )
+fn lite_install_witness() -> Result<()> {
+    super::common::publish_install_witness(|| {
+        lite_mobility_replaces_failed_path_using_authenticated_placement();
+        Ok(serde_json::json!({ "carrier": "lite" }))
+    })
 }
 
 #[test]
@@ -207,6 +190,7 @@ fn run_media_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let scenario = scenario(host);
     let (stop, timeout) = match scenario {
+        Scenario::FailedPath => (25, 10),
         Scenario::MixedH264 { .. }
         | Scenario::MixedOpus { .. }
         | Scenario::Topics { .. }
@@ -335,189 +319,6 @@ fn replay_scenario(host: std::net::IpAddr, scenario: Scenario) {
             .unwrap()
             .unwrap();
     });
-}
-
-use super::http_client::sim_placement;
-
-fn sim_quic_agent_with_placement<F, Fut>(
-    address: SocketAddr,
-    local: std::net::IpAddr,
-    token: &str,
-    placement: F,
-) -> Result<pulsebeam_agent_quic::executor::host::Agent>
-where
-    F: Fn(pulsebeam_agent_core::HttpRequest) -> Fut + 'static,
-    Fut: std::future::Future<Output = Option<pulsebeam_agent_core::HttpResponse>> + 'static,
-{
-    use pulsebeam_agent_core::AgentConfig;
-    use pulsebeam_agent_quic::executor::host::Agent;
-    Ok(Agent::new(
-        AgentConfig {
-            endpoint: format!("https://{address}"),
-            token: token.into(),
-            retry: Default::default(),
-            log_level: Default::default(),
-        },
-        local,
-    )
-    .map_err(|error| anyhow::anyhow!("QUIC Agent startup: {error:?}"))?
-    .with_sim_http(placement))
-}
-
-async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str) -> Result<()> {
-    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-    use pulsebeam_sim_net::net::UdpSocket;
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
-    };
-
-    let proxy = Rc::new(UdpSocket::bind(SocketAddr::new(edge.ip(), 0)).await?);
-    let proxy_address = proxy.local_addr()?;
-    let mtu = Rc::new(Cell::new(usize::from(transport::UDP_PAYLOAD_BYTES)));
-    let held = Rc::new(RefCell::new(None));
-    let (relay, path_mtu, delayed) = (proxy.clone(), mtu.clone(), held.clone());
-    let proxy_task = tokio::task::spawn_local(async move {
-        let mut peer = None;
-        let mut bytes = [0; 2048];
-        loop {
-            let (len, source) = relay.recv_from(&mut bytes).await?;
-            let payload = bytes.get(..len).context("QUIC proxy packet size")?;
-            if len > path_mtu.get() {
-                if source != edge && len > 1_000 && delayed.borrow().is_none() {
-                    delayed.replace(Some(payload.to_vec()));
-                }
-                continue;
-            }
-            if source == edge {
-                if let Some(peer) = peer {
-                    relay.send_to(payload, peer).await?;
-                }
-            } else {
-                peer = Some(source);
-                relay.send_to(payload, edge).await?;
-            }
-        }
-        #[allow(
-            unreachable_code,
-            reason = "transport proxy ends when the fixture aborts it"
-        )]
-        anyhow::Ok(())
-    });
-    let continuations = Rc::new(Cell::new(0_u32));
-    let seen = continuations.clone();
-    let mut agent = sim_quic_agent_with_placement(address, edge.ip(), token, move |request| {
-        let seen = seen.clone();
-        async move {
-            if request.method != pulsebeam_agent_core::HttpMethod::Post {
-                return sim_placement(request).await;
-            }
-            let inputs: native_quic::Create = serde_json::from_slice(&request.body).ok()?;
-            let mut response = sim_placement(request).await?;
-            if response.status != 201 {
-                return Some(response);
-            }
-            if inputs.successor_receipt.is_some() {
-                seen.set(seen.get().saturating_add(1));
-            } else {
-                let mut bootstrap: native_quic::Bootstrap =
-                    serde_json::from_slice(&response.body).ok()?;
-                bootstrap.endpoints = vec![proxy_address];
-                response.body = serde_json::to_vec(&bootstrap).ok()?;
-            }
-            Some(response)
-        }
-    })?;
-    agent.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        publications: vec![PublicationIntent {
-            slot: "voice".into(),
-            track_id: "voice".into(),
-            kind: MediaKind::Audio,
-            active: true,
-        }],
-        ..Default::default()
-    }))?;
-    agent.command(AgentCommand::Join("stage".into()))?;
-    let (initial_generation, initial_publication) = loop {
-        ensure!(
-            agent.snapshot().terminal_failure.is_none(),
-            "initial QUIC path: {:?}",
-            agent.snapshot().terminal_failure
-        );
-        if let Some(publication) = agent.opus_publication_id("voice") {
-            break (
-                agent
-                    .snapshot()
-                    .generation
-                    .context("initial QUIC generation")?,
-                publication.to_owned(),
-            );
-        }
-        agent
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("first QUIC path: {error:?}"))?;
-    };
-    // A smaller old path holds one in-flight packet. Then it loses reachability entirely.
-    mtu.set(1_000);
-    let old_payload = [0xf8; 1024];
-    loop {
-        use pulsebeam_agent_quic::executor::host::OpusSendError;
-        match agent.send_opus("voice", 960, false, &old_payload) {
-            Ok(()) => break,
-            Err(OpusSendError::Datagram(
-                DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-            )) => {}
-            Err(error) => anyhow::bail!("old-path payload admission: {error:?}"),
-        }
-        agent
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("old-path control turn: {error:?}"))?;
-    }
-    let wait_held = async {
-        while held.borrow().is_none() {
-            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-        }
-    };
-    pulsebeam_runtime::select! {
-        result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), wait_held) => result.context("no packet held by reduced old path MTU")?,
-        error = async { loop { if let Err(error) = agent.turn().await { break error; } } } => anyhow::bail!("old-path drive: {error:?}"),
-    }
-    mtu.set(0);
-    let replacement = loop {
-        ensure!(
-            agent.snapshot().terminal_failure.is_none(),
-            "replacement QUIC path: {:?}",
-            agent.snapshot().terminal_failure
-        );
-        if agent.snapshot().generation != Some(initial_generation)
-            && let Some(publication) = agent.opus_publication_id("voice")
-        {
-            ensure!(
-                publication != initial_publication,
-                "replacement reused retired media lifetime"
-            );
-            ensure!(
-                continuations.get() == 1,
-                "replacement did not use one accepted continuation"
-            );
-            break publication.to_owned();
-        }
-        agent
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("replacement QUIC path: {error:?}"))?;
-    };
-    let stale = held.take().context("held old-path packet")?;
-    proxy.send_to(&stale, edge).await?;
-    // Allow the shard to process the old packet while the replacement remains live.
-    pulsebeam_runtime::time::sleep(Duration::from_millis(20)).await;
-    ensure!(agent.opus_publication_id("voice") == Some(replacement.as_str()));
-    proxy_task.abort();
-    let _ = proxy_task.await;
-    Ok(())
 }
 
 fn stage_rtp_source(publication_id: &str, mime: &str) -> pulsebeam_agent_core::RtpSource {
@@ -1009,11 +810,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms();
-    let builder = if matches!(scenario, Scenario::FailedPath) {
-        builder.with_native_quic()
-    } else {
-        builder
-    };
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -1124,7 +920,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             .await;
         }
         if let Scenario::FailedPath = scenario {
-            return failed_path_exchange(address, edge, &credential).await;
+            return super::lite::mobility::exchange(address, edge, &credential).await;
         }
         super::lite::opus_exchange(address, &credential, &subscriber_token).await
     }

@@ -403,7 +403,7 @@ WITNESSES = {
     "//crates/pulsebeam-simulator:regional_replay_contract": ("simulation", (REGIONAL_MANIFEST,)),
     "//crates/pulsebeam-simulator:regional_discovery_reconnect": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
-        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"quic-install-witness\.json",
+        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"lite-install-witness\.json",
     )),
     "//crates/pulsebeam-simulator:mixed_topics": ("simulation", (SIM_MANIFEST,)),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),

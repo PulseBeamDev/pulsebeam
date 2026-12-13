@@ -1314,7 +1314,7 @@ fn steady_subscription_keeps_requested_source_decodable_test() {
 #[test]
 fn estimate_follows_a_sliding_link_without_riding_the_queue_test() {
     use super::native_state::spatial_vp9::{CapacityTracking, Check};
-    super::quic_data::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
+    super::lite_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
         receiver_ip,
         profile: CapacityTracking::Ramp,
     });
@@ -1324,7 +1324,7 @@ fn estimate_follows_a_sliding_link_without_riding_the_queue_test() {
 #[test]
 fn estimate_survives_an_oscillating_lossy_link_test() {
     use super::native_state::spatial_vp9::{CapacityTracking, Check};
-    super::quic_data::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
+    super::lite_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
         receiver_ip,
         profile: CapacityTracking::Oscillation,
     });

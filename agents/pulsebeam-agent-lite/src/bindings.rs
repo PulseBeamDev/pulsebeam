@@ -848,8 +848,16 @@ impl Bindings {
 
     /// Recheck scoped authority at the final writer offer.
     pub fn poll_output(&mut self, at: Instant) -> Result<pump::Output<'_>, pump::Error> {
-        self.session
-            .poll_authorized(at, |scope| authorizes(&self.slots, scope))
+        let output = self
+            .session
+            .poll_authorized(at, |scope| authorizes(&self.slots, scope))?;
+        if matches!(output, pump::Output::Closed(_)) {
+            // A terminal RTC cannot accept removal patches during successor fencing.
+            self.closed = true;
+            self.by_primary.clear();
+            self.slots.clear();
+        }
+        Ok(output)
     }
 
     /// Fence the whole predecessor before allowing a successor to drive media.

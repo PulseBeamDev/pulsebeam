@@ -4327,7 +4327,6 @@ dependencies = [
  "pulsebeam-agent-core",
  "pulsebeam-agent-lite",
  "pulsebeam-agent-native",
- "pulsebeam-agent-quic",
  "pulsebeam-core",
  "pulsebeam-link",
  "pulsebeam-membership",

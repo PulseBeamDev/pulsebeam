@@ -23,7 +23,7 @@ use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 use crate::tests::{
     common::media_claims::{self, MediaClaim},
-    quic_data::{dd_video::Graph, whole_video::Capture},
+    lite_media::{dd_video::Graph, whole_video::Capture},
 };
 
 mod public_rtc;
@@ -75,45 +75,21 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
         Ok(())
     })?;
 
-    let mut logs = tempfile::tempfile()?;
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_current_span(false)
-            .with_span_list(false)
-            .with_writer(logs.try_clone()?)
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                meta.target() == "pulsebeam::admission_refinement"
-            })),
-    );
-    let result = tracing::subscriber::with_default(subscriber, || {
+    crate::tests::common::publish_install_witness(|| {
         let result = run_sim_or_timeout(&mut sim, Duration::from_secs(28));
         drop(sim);
-        result
-    });
-    logs.rewind()?;
-    let mut records = String::new();
-    logs.read_to_string(&mut records)?;
-    result.map_err(|error| anyhow::anyhow!("real takeover failed: {error:#}\n{records}"))?;
-    let (incumbent, candidate) = witness
-        .borrow_mut()
-        .take()
-        .context("missing takeover result")?;
-    let events = records
-        .lines()
-        .map(|line| Ok(serde_json::from_str::<Value>(line)?["fields"].clone()))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    println!(
-        "[admission-refinement] {}",
-        json!({
+        result.map_err(|error| anyhow::anyhow!("real takeover failed: {error:#}"))?;
+        let (incumbent, candidate) = witness
+            .borrow_mut()
+            .take()
+            .context("missing takeover result")?;
+        Ok(json!({
             "incumbent": incumbent,
             "candidate": candidate,
             "peers": [{"node": nodes[1].0.to_string(), "incarnation": nodes[1].1.get()}],
             "shards": (0..SHARDS).collect::<Vec<_>>(),
-            "events": events,
-        })
-    );
-    Ok(())
+        }))
+    })
 }
 
 #[test]
@@ -224,7 +200,7 @@ enum LiteVideoCase {
 }
 
 fn prove_provisioned_lite_video(case: LiteVideoCase) -> anyhow::Result<()> {
-    use crate::tests::quic_data::{
+    use crate::tests::lite_media::{
         dd_video::prove_projected_video,
         whole_video::{Endpoint, prove_whole_video},
     };
@@ -390,8 +366,8 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         20
     };
     use crate::tests::{
+        lite_media::dd_video::{Replay, connect_publisher, replay},
         native_state::spatial_vp9::{Check, check_viewer_isolation, receive},
-        quic_data::dd_video::{Replay, connect_publisher, replay},
     };
 
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
@@ -726,8 +702,8 @@ async fn observe_shared_hop_opus(
 fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()> {
     use crate::tests::{
         common::native::NativeHost,
+        lite_media::dd_video::{Replay, connect_publisher, replay},
         native_state::spatial_vp9::{Check, receive},
-        quic_data::dd_video::{Replay, connect_publisher, replay},
     };
 
     let seed = std::env::var("PULSEBEAM_SIM_SEED")

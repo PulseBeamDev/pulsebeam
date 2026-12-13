@@ -41,7 +41,6 @@ pulsebeam = { path = "../pulsebeam", features = ["sim"] }
 pulsebeam-agent-native = { path = "../../agents/pulsebeam-agent-native", features = ["sim"] }
 pulsebeam-agent-core = { path = "../../agents/pulsebeam-agent-core" }
 pulsebeam-agent-lite = { path = "../../agents/pulsebeam-agent-lite" }
-pulsebeam-agent-quic = { path = "../../agents/pulsebeam-agent-quic", features = ["executor", "sim"] }
 pulsebeam-core = { path = "../pulsebeam-core" }
 pulsebeam-link = { path = "../pulsebeam-link" }
 pulsebeam-proto = { path = "../pulsebeam-proto" }

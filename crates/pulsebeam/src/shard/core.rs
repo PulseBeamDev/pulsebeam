@@ -4699,6 +4699,9 @@ impl ShardExecution {
         } = pending;
         let candidate = config.connection_id;
         let carrier = match config.profile {
+            crate::control::controller::SignalingProtocol::State if config.rtc.sdp.is_none() => {
+                "lite"
+            }
             crate::control::controller::SignalingProtocol::State => "native-rtc",
             _ => "rtc",
         };

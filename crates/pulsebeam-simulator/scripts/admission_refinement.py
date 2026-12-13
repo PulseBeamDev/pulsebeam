@@ -12,7 +12,7 @@ import tempfile
 CASE = "tests::native_runtime::provisioned::provisioned_admission_refinement_witness"
 CARRIERS = {
     "rtc": "tests::native_state::plain_rtc_install_witness",
-    "quic": "tests::quic_data::quic_install_witness",
+    "lite": "tests::lite_media::lite_install_witness",
 }
 PREFIX = "[admission-refinement] "
 
@@ -46,10 +46,6 @@ def install_chain(records, candidate, carrier):
             "commit did not consume the selected reservation")
     require(install["accepted"] is True and install["carrier"] == carrier,
             f"missing {carrier} shard installation")
-    if carrier == "quic":
-        serial = submit.get("association")
-        require(type(serial) is int and serial > 0 and serial == install.get("association"),
-                "installation changed the selected QUIC association")
     require(records.index(reserve) < records.index(submit) < records.index(install) < records.index(commit),
             "installation must follow submission and precede commit")
     return reserve, commit
@@ -61,9 +57,20 @@ def carrier_trace(witness, carrier):
     joined = {e["candidate"] for e in records if e["event"] == "reserved"}
     candidates = [e["candidate"] for e in records if e["event"] == "shard_install"
                   and e["candidate"] in joined and e["carrier"] == carrier and e["accepted"] is True]
-    require(len(set(candidates)) >= (2 if carrier == "quic" else 1), f"missing joined {carrier} install")
-    for candidate in candidates:
-        install_chain(records, candidate, carrier)
+    require(len(set(candidates)) == (2 if carrier == "lite" else 1), f"unexpected joined {carrier} installs")
+    chains = [install_chain(records, candidate, carrier) for candidate in candidates]
+    if carrier == "lite":
+        (_, first), (second, _) = chains
+        # The edge expires the failed path before the client times out. The
+        # successor presents its receipt but has no live predecessor to fence.
+        prior = [e for e in records if e.get("predecessor") == first["candidate"]]
+        cutoff = one(prior, "cutoff_observed")
+        retired = one(prior, "retired")
+        require(cutoff["accepted"] is True and cutoff["generation"] == retired["generation"]
+                and cutoff["shard"] == first["shard"]
+                and records.index(first) < records.index(cutoff) < records.index(retired) < records.index(second)
+                and first["project"] == second["project"] and first["transport"] != second["transport"],
+                "Lite replacement did not follow the failed transport's cutoff")
     return candidates
 
 
@@ -325,7 +332,7 @@ def main():
         records = witness["events"]
         index = next(i for i, e in enumerate(records)
                      if e["event"] == "shard_install" and e["candidate"] == candidate)
-        field, wrong = ("association", 0) if carrier == "quic" else ("transport", "different-incarnation")
+        field, wrong = "transport", "different-incarnation"
         changed = {**records[index], field: wrong}
         try:
             carrier_trace({**witness, "events": records[:index] + [changed] + records[index + 1:]}, carrier)

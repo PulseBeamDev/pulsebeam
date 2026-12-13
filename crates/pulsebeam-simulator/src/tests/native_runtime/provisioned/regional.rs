@@ -565,8 +565,8 @@ enum ProtectionCase {
 
 fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     use crate::tests::{
+        lite_media::dd_video::{Graph, Replay, TRACK, connect_dd_publisher, replay},
         native_state::spatial_vp9::{expect_height, open_logical_h264},
-        quic_data::dd_video::{Graph, Replay, TRACK, connect_dd_publisher, replay},
     };
     use SimRegionalRole::{Edge, Router};
     use pulsebeam::entity::{ProjectRoomKey, PublicationKey, RoomId, TrackKind};

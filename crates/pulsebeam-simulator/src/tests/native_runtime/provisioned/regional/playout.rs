@@ -19,7 +19,7 @@ use crate::tests::{
         native::callback_clock,
         provenance::inspect_event,
     },
-    quic_data::dd_video::{H264BasePicture, PROTECTED_H264_MARKER},
+    lite_media::dd_video::{H264BasePicture, PROTECTED_H264_MARKER},
 };
 
 // Fixture envelope: L1T3 H264, 2 Mb/s reserved per independent arm, 5 ms

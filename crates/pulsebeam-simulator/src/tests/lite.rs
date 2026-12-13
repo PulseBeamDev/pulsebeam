@@ -14,6 +14,7 @@ use pulsebeam_agent_lite::{
 };
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 
+pub(super) mod mobility;
 mod topics;
 pub(super) use topics::exchange as topic_exchange;
 mod video;

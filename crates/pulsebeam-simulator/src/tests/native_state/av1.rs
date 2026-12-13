@@ -400,7 +400,7 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
     edge: SocketAddr,
     token: &str,
 ) -> anyhow::Result<()> {
-    use crate::tests::quic_data::dd_video::{Cadence, prove_dd_cadence};
+    use crate::tests::lite_media::dd_video::{Cadence, prove_dd_cadence};
 
     let (mut publisher, transceiver, source, mut parameters) =
         connect_in_room(host, address, "av1-source", "stage", true, true).await?;
@@ -426,7 +426,7 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
         Ok(())
     };
     let receive = prove_dd_cadence(
-        crate::tests::quic_data::whole_video::Endpoint {
+        crate::tests::lite_media::whole_video::Endpoint {
             placement: address,
             edge,
         },

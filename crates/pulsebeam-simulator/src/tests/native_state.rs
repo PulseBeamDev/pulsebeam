@@ -367,8 +367,9 @@ fn native_opus_resource_lifetime_same_shard() {
 #[test]
 #[ignore = "collected by the admission refinement gate"]
 fn plain_rtc_install_witness() -> anyhow::Result<()> {
-    super::common::publish_install_witness("rtc", || {
-        sdp::prove_joined_rtc_install().expect("room-joined WHIP installation");
+    super::common::publish_install_witness(|| {
+        sdp::prove_joined_rtc_install()?;
+        Ok(serde_json::json!({ "carrier": "rtc" }))
     })
 }
 
