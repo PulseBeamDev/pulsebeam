@@ -50,25 +50,6 @@ unsafe impl Send for AudioEncoderInner {}
 // SAFETY: no encoder, buffer or mutable environment reference escapes.
 unsafe impl Sync for AudioEncoderInner {}
 
-// One-shot factory handoff preparation. Native storage is dropped before the
-// Rust environment lease, so backend destruction cannot outlive randomness.
-// The eventual SDK adapter must forward through this exact guarded product,
-// not detach its encoder or infer Opus provenance from the requested format.
-pub(crate) struct AudioEncoderTransfer {
-    pub(crate) native: cxx::UniquePtr<ffi::NativeAudioEncoder>,
-    pub(crate) _environment: Environment,
-}
-
-// SAFETY: the complete original product/environment remains owned; SDK shared
-// owners expose only const Rust borrows and all backend calls use its mutex.
-unsafe impl Send for AudioEncoderTransfer {}
-unsafe impl Sync for AudioEncoderTransfer {}
-pub(crate) fn audio_encoder_transfer_native(
-    source: &AudioEncoderTransfer,
-) -> &ffi::NativeAudioEncoder {
-    source.native.as_ref().expect("owned encoder handoff")
-}
-
 /// A live owning encoder. Clones name the same serialized native product.
 #[derive(Clone)]
 pub struct AudioEncoder(Arc<AudioEncoderInner>);
@@ -83,24 +64,8 @@ impl AudioEncoder {
             _environment: environment,
         }))
     }
-    pub(crate) fn try_into_factory_transfer(self) -> Result<AudioEncoderTransfer, Self> {
-        match Arc::try_unwrap(self.0) {
-            Ok(inner) => Ok(AudioEncoderTransfer {
-                native: inner.native,
-                _environment: inner._environment,
-            }),
-            Err(inner) => Err(Self(inner)),
-        }
-    }
     fn native(&self) -> &ffi::NativeAudioEncoder {
         self.0.native.as_ref().expect("validated audio encoder")
-    }
-    /// First rejected SDK forwarding control, independently retained after
-    /// product retirement. Direct Rust controls report their own Result errors.
-    pub fn sdk_failure_observer(&self) -> crate::AudioEncoderSdkFailureObserver {
-        crate::AudioEncoderSdkFailureObserver::from_native(ffi::audio_encoder_sdk_failure_observer(
-            self.native(),
-        ))
     }
     pub fn sample_rate_hz(&self) -> i32 {
         ffi::audio_encoder_info(self.native()).sample_rate_hz

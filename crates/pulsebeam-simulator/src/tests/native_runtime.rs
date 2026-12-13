@@ -157,9 +157,7 @@ struct ExchangeReport {
 pub(super) fn stock_opus_fixture() -> &'static [OpusFrame] {
     static FIXTURE: OnceLock<Vec<OpusFrame>> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        use pulsebeam_rtc_simulation::{
-            AudioEncoderFactory, AudioEncoderOptions, Environment, SdpAudioFormat,
-        };
+        use pulsebeam_rtc_simulation::{AudioEncoderFactory, Environment, SdpAudioFormat};
         use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 
         let reference = [QualityAudioSource::Zero, QualityAudioSource::One].map(|source| {
@@ -172,14 +170,7 @@ pub(super) fn stock_opus_fixture() -> &'static [OpusFrame] {
         let mut format = SdpAudioFormat::new(b"opus".to_vec(), 48_000, 2);
         format.parameters.insert(b"stereo".to_vec(), b"1".to_vec());
         let encoder = factory
-            .create(
-                &environment,
-                &format,
-                &AudioEncoderOptions {
-                    payload_type: 111,
-                    codec_pair_id: None,
-                },
-            )
+            .create(&environment, &format, 111)
             .expect("native Opus encoder creation")
             .expect("stock Opus support");
         assert_eq!(encoder.channels(), 2);

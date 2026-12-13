@@ -1,7 +1,7 @@
 use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
-    AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, AudioEncoderOptions,
-    AudioEncoderOutput, AudioNetworkAdaptationStatistics, CodecError, Environment, SdpAudioFormat,
+    AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, AudioEncoderOutput,
+    AudioNetworkAdaptationStatistics, CodecError, Environment, SdpAudioFormat,
 };
 
 #[test]
@@ -43,18 +43,15 @@ fn selected_encoder_query_and_creation_preserve_native_dispatch() {
     assert!(factory.query_encoder(&unknown).unwrap().is_none());
     let opus = SdpAudioFormat::new(b"OpUs".to_vec(), 48000, 2);
     let environment = Environment::builder().build().unwrap();
-    let invalid_payload = AudioEncoderOptions {
-        payload_type: 128,
-        codec_pair_id: None,
-    };
+    let invalid_payload = 128;
     assert!(matches!(
-        factory.create(&environment, &opus, &invalid_payload),
+        factory.create(&environment, &opus, invalid_payload),
         Err(CodecError::InvalidConfiguration)
     ));
     // A payload range restriction must not turn an unsupported format into an error.
     assert!(
         factory
-            .create(&environment, &unknown, &invalid_payload)
+            .create(&environment, &unknown, invalid_payload)
             .unwrap()
             .is_none()
     );
@@ -62,7 +59,7 @@ fn selected_encoder_query_and_creation_preserve_native_dispatch() {
     let canonical = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
     assert!(
         carrier
-            .create(&environment, &canonical, &invalid_payload)
+            .create(&environment, &canonical, invalid_payload)
             .unwrap()
             .is_some()
     );
@@ -81,12 +78,9 @@ fn selected_encoder_query_and_creation_preserve_native_dispatch() {
         .parameters
         .insert(b"channel_mapping".to_vec(), b"255,255".to_vec());
     assert!(factory.query_encoder(&multi).unwrap().is_some());
-    let options = AudioEncoderOptions {
-        payload_type: 111,
-        codec_pair_id: None,
-    };
+    let payload_type = 111;
     assert!(matches!(
-        factory.create(&environment, &multi, &options),
+        factory.create(&environment, &multi, payload_type),
         Err(CodecError::InvalidConfiguration)
     ));
     multi
@@ -115,14 +109,14 @@ fn selected_encoder_query_and_creation_preserve_native_dispatch() {
 fn stock_fallback_channel_narrowing_preserves_unsupported_results() {
     let factory = AudioEncoderFactory::builtin().unwrap();
     let environment = Environment::builder().build().unwrap();
-    let options = AudioEncoderOptions::default();
+    let payload_type = -1;
     for name in [b"L16".as_slice(), b"unknown"] {
         for channels in [i32::MAX as usize + 1, usize::MAX] {
             let format = SdpAudioFormat::new(name.to_vec(), 48000, channels);
             assert!(factory.query_encoder(&format).unwrap().is_none());
             assert!(
                 factory
-                    .create(&environment, &format, &options)
+                    .create(&environment, &format, payload_type)
                     .unwrap()
                     .is_none()
             );
@@ -132,7 +126,7 @@ fn stock_fallback_channel_narrowing_preserves_unsupported_results() {
     assert!(factory.query_encoder(&valid).unwrap().is_some());
     assert!(
         factory
-            .create(&environment, &valid, &options)
+            .create(&environment, &valid, payload_type)
             .unwrap()
             .is_some()
     );
@@ -144,12 +138,9 @@ fn owning_pcm_encoder_preserves_packet_state_metadata_and_environment() {
     let mut environment = Environment::builder().build().unwrap();
     let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
     // G711 has no Opus payload assertion; standalone metadata retains the full int.
-    let options = AudioEncoderOptions {
-        payload_type: 200,
-        codec_pair_id: None,
-    };
+    let payload_type = 200;
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     let clone = encoder.clone();
@@ -204,12 +195,9 @@ fn opus_bitrate_trial_guard_rejects_only_the_affected_targets() {
     let environment = Environment::builder().field_trials(trials).build().unwrap();
     let factory = AudioEncoderFactory::builtin().unwrap();
     let format = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
-    let options = AudioEncoderOptions {
-        payload_type: 111,
-        codec_pair_id: None,
-    };
+    let payload_type = 111;
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     let original = encoder.target_bitrate_bps();
@@ -258,12 +246,9 @@ fn native_provider_copies_memoize_the_first_field_trial_group() {
         .unwrap();
     let factory = AudioEncoderFactory::builtin().unwrap();
     let format = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
-    let options = AudioEncoderOptions {
-        payload_type: 111,
-        codec_pair_id: None,
-    };
+    let payload_type = 111;
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     let copy = environment.field_trials().clone();
@@ -283,13 +268,10 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
     };
     let factory = AudioEncoderFactory::builtin().unwrap();
     let format = SdpAudioFormat::new(b"opus".to_vec(), 48000, 2);
-    let options = AudioEncoderOptions {
-        payload_type: 111,
-        codec_pair_id: None,
-    };
+    let payload_type = 111;
     let default = Environment::builder().build().unwrap();
     let encoder = factory
-        .create(&default, &format, &options)
+        .create(&default, &format, payload_type)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -303,7 +285,7 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
     let clock = ManualClock::new(std::time::Duration::ZERO).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     encoder
@@ -336,7 +318,7 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
         .build()
         .unwrap();
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     // A current sample cannot substitute for the clock's complete retaining range.
@@ -352,12 +334,9 @@ fn allocation_preserves_current_sdk_fields_and_checks_target_domain() {
     let environment = Environment::builder().build().unwrap();
     let factory = AudioEncoderFactory::builtin().unwrap();
     let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
-    let options = AudioEncoderOptions {
-        payload_type: 111,
-        codec_pair_id: None,
-    };
+    let payload_type = 111;
     let encoder = factory
-        .create(&environment, &format, &options)
+        .create(&environment, &format, payload_type)
         .unwrap()
         .unwrap();
     let mut allocation = BitrateAllocationUpdate {
@@ -388,9 +367,6 @@ fn allocation_preserves_current_sdk_fields_and_checks_target_domain() {
 
 #[test]
 fn encoder_values_are_public_owned_and_preserve_absence() {
-    let options = AudioEncoderOptions::default();
-    assert_eq!(options.payload_type, -1);
-    assert!(options.codec_pair_id.is_none());
     let output = AudioEncoderOutput::default();
     assert!(output.bytes.is_empty());
     assert!(output.info.redundant.is_empty());

@@ -1,83 +1,8 @@
 //! Owning current decoder and parsed-frame resources. Obsolete raw Decode,
 //! DecodeRedundant and unsized DecodePlc entry points are intentionally omitted.
-use std::{
-    cmp::Ordering,
-    fmt,
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
+use std::{fmt, sync::Arc};
 
 use crate::{Environment, ffi};
-
-struct AudioCodecPairIdInner {
-    native: cxx::UniquePtr<ffi::NativeAudioCodecPairId>,
-    numeric: u64,
-}
-// SAFETY: the SDK pair ID is an immutable copyable uint64 value. Only const
-// reads and copies into native optionals are exposed.
-unsafe impl Send for AudioCodecPairIdInner {}
-// SAFETY: see Send; clones share immutable identity, not a mutable generator.
-unsafe impl Sync for AudioCodecPairIdInner {}
-
-/// A native-generated codec-pair identity. Numeric representation, equality,
-/// ordering and hash are stable; no arbitrary numeric reconstruction exists.
-/// The SDK's process-wide generator allows at most 2^63 creations per process.
-#[derive(Clone)]
-pub struct AudioCodecPairId(Arc<AudioCodecPairIdInner>);
-impl AudioCodecPairId {
-    pub fn create() -> Self {
-        let native = ffi::audio_codec_pair_id_create();
-        let numeric =
-            ffi::audio_codec_pair_id_numeric(native.as_ref().expect("native codec pair ID"));
-        Self(Arc::new(AudioCodecPairIdInner { native, numeric }))
-    }
-    /// Independent SDK value copy of this identity, without consuming another
-    /// process-global generated ID. Useful for owning callback option copies.
-    pub fn copy_value(&self) -> Self {
-        Self::from_native(ffi::audio_codec_pair_id_copy(
-            self.0.native.as_ref().unwrap(),
-        ))
-    }
-    pub(crate) fn from_native(native: cxx::UniquePtr<ffi::NativeAudioCodecPairId>) -> Self {
-        let numeric =
-            ffi::audio_codec_pair_id_numeric(native.as_ref().expect("owned codec pair ID"));
-        Self(Arc::new(AudioCodecPairIdInner { native, numeric }))
-    }
-    pub fn numeric_representation(&self) -> u64 {
-        self.0.numeric
-    }
-    pub(crate) fn native(&self) -> &cxx::UniquePtr<ffi::NativeAudioCodecPairId> {
-        &self.0.native
-    }
-}
-impl fmt::Debug for AudioCodecPairId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AudioCodecPairId")
-            .field(&self.0.numeric)
-            .finish()
-    }
-}
-impl PartialEq for AudioCodecPairId {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.numeric == other.0.numeric
-    }
-}
-impl Eq for AudioCodecPairId {}
-impl PartialOrd for AudioCodecPairId {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for AudioCodecPairId {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.numeric.cmp(&other.0.numeric)
-    }
-}
-impl Hash for AudioCodecPairId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.numeric.hash(state);
-    }
-}
 
 /// Exact native decoder speech tag, including future unknown values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,40 +65,7 @@ unsafe impl Sync for AudioDecoderInner {}
 /// A live owning decoder. Clones name the same serialized native product.
 #[derive(Clone)]
 pub struct AudioDecoder(Arc<AudioDecoderInner>);
-// Keep the complete native decoder wrapper/state and the Rust environment
-// lease together. Parsed Rust frames retain the same Arc and prevent handoff;
-// native shared-State owners are also gated before preparing the handoff.
-pub(crate) struct AudioDecoderTransfer {
-    pub(crate) native: cxx::UniquePtr<ffi::NativeAudioDecoder>,
-    pub(crate) _environment: Environment,
-}
-// SAFETY: same complete guarded native product and retaining environment as
-// AudioDecoderInner. SDK owners only expose const Rust borrows; native methods
-// and frame lifetime operations share the original decoder-state mutex.
-unsafe impl Send for AudioDecoderTransfer {}
-unsafe impl Sync for AudioDecoderTransfer {}
-pub(crate) fn audio_decoder_transfer_native(
-    source: &AudioDecoderTransfer,
-) -> &ffi::NativeAudioDecoder {
-    source.native.as_ref().expect("owned decoder handoff")
-}
 impl AudioDecoder {
-    pub(crate) fn try_into_factory_transfer(self) -> Result<AudioDecoderTransfer, Self> {
-        match Arc::try_unwrap(self.0) {
-            Ok(inner) => {
-                if !ffi::audio_decoder_factory_transfer_ready(
-                    inner.native.as_ref().expect("owning decoder"),
-                ) {
-                    return Err(Self(Arc::new(inner)));
-                }
-                Ok(AudioDecoderTransfer {
-                    native: inner.native,
-                    _environment: inner._environment,
-                })
-            }
-            Err(inner) => Err(Self(inner)),
-        }
-    }
     pub(crate) fn from_native(
         native: cxx::UniquePtr<ffi::NativeAudioDecoder>,
         environment: Environment,

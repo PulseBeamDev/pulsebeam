@@ -293,7 +293,7 @@ fn run_mono_and_stereo_opus_sources(receiver_stereo: bool) {
     assert_eq!(
         PeerConnectionFactory::builder()
             .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
-            .native_audio(true)
+            .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
             .build()
             .err()
             .unwrap()

@@ -2174,26 +2174,11 @@ struct NativeAudioEncoder::State {
   const std::vector<float> bitrate_multipliers;
   const bool packet_loss_clock_safe;
   std::optional<std::size_t> overhead_bytes;
-  // A forwarding envelope owns this exact origin through its Rust transfer.
-  // Never infer a backend type from metadata or cast the envelope as OpusImpl.
-  const NativeAudioEncoder* forwarded_origin = nullptr;
-  std::shared_ptr<NativeAudioEncoderFailureObserver::State> sdk_failure =
-      std::make_shared<NativeAudioEncoderFailureObserver::State>();
 };
 NativeAudioEncoder::NativeAudioEncoder(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
 NativeAudioEncoder::~NativeAudioEncoder() = default;
 NativeAudioEncoder::State& NativeAudioEncoder::state() const noexcept {
-  return state_->forwarded_origin ? state_->forwarded_origin->state() : *state_;
-}
-webrtc::AudioEncoder& NativeAudioEncoder::sdk_encoder() const noexcept { return *state_->encoder; }
-bool NativeAudioEncoder::forwarding() const noexcept { return state_->forwarded_origin != nullptr; }
-std::unique_ptr<webrtc::AudioEncoder> NativeAudioEncoder::take_sdk_encoder() noexcept {
-  if (!forwarding()) return nullptr;
-  return std::move(state_->encoder);
-}
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_observer(
-    const NativeAudioEncoder& encoder) noexcept {
-  return std::make_unique<NativeAudioEncoderFailureObserver>(encoder.state().sdk_failure);
+  return *state_;
 }
 std::uint32_t audio_encoder_sdk_failure(const NativeAudioEncoderFailureObserver& source) noexcept {
   return source.state()->first.load(std::memory_order_acquire);
@@ -2236,19 +2221,11 @@ static FfiAudioEncoderCreation CreateAudioEncoderWithOptions(const NativeAudioEn
   return result;
 }
 FfiAudioEncoderCreation audio_encoder_create(const NativeAudioEncoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format, std::int32_t payload_type,
-    const std::unique_ptr<NativeAudioCodecPairId>& pair_id) noexcept {
+    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
+    std::int32_t payload_type) noexcept {
   webrtc::AudioEncoderFactory::Options options;
   options.payload_type = payload_type;
-  if (pair_id) options.codec_pair_id = pair_id->value();
   return CreateAudioEncoderWithOptions(factory, environment, format, options);
-}
-FfiAudioEncoderCreation audio_encoder_create_with_options(const NativeAudioEncoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    const NativeAudioEncoderOptions& options) noexcept {
-  // Pass an actual SDK value copy into Create, including exact optional ID.
-  // Reuse only admission/product ownership, not a Rust field projection.
-  return CreateAudioEncoderWithOptions(factory, environment, format, options.value());
 }
 FfiAudioEncoderInfo audio_encoder_info(const NativeAudioEncoder& encoder) noexcept {
   auto& state = encoder.state();
@@ -2460,7 +2437,6 @@ bool audio_encoder_set_receiver_frame_length_range(const NativeAudioEncoder& enc
 }
 
 namespace {
-using AudioEncoderRetention = std::shared_ptr<rust::Box<AudioEncoderTransfer>>;
 struct InstalledAudioEncoderContext {
   std::shared_ptr<NativeProductionLease> production_clock_lease;
   std::shared_ptr<rust::Box<RustVideoFactoryEnvironment>> rust_dependencies;
@@ -2471,12 +2447,11 @@ struct InstalledAudioEncoderContext {
 };
 class RetainedAudioEncoder final : public webrtc::AudioEncoder {
  public:
-  explicit RetainedAudioEncoder(AudioEncoderRetention owner) : owner_(std::move(owner)) {}
   RetainedAudioEncoder(std::unique_ptr<NativeAudioEncoder> owner,
       std::shared_ptr<InstalledAudioEncoderContext> context)
       : installed_context_(std::move(context)), installed_owner_(std::move(owner)) {}
   const NativeAudioEncoder& original() const {
-    return installed_owner_ ? *installed_owner_ : audio_encoder_transfer_native(**owner_);
+    return *installed_owner_;
   }
   int SampleRateHz() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->SampleRateHz(); }
   std::size_t NumChannels() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->NumChannels(); }
@@ -2545,32 +2520,13 @@ class RetainedAudioEncoder final : public webrtc::AudioEncoder {
  private:
   void Reject(std::uint8_t operation, std::uint8_t error) const {
     std::uint32_t empty = 0;
-    original().state().sdk_failure->first.compare_exchange_strong(empty,
+    installed_context_->failure->first.compare_exchange_strong(empty,
         (std::uint32_t{operation} << 8) | error, std::memory_order_acq_rel);
   }
   // Destroy the exact mutable product before its native/Rust dependency leases.
   const std::shared_ptr<InstalledAudioEncoderContext> installed_context_;
   const std::unique_ptr<NativeAudioEncoder> installed_owner_;
-  AudioEncoderRetention owner_;
 };
-} // namespace
-std::unique_ptr<webrtc::AudioEncoder> audio_encoder_forward_to_sdk(
-    rust::Box<AudioEncoderTransfer> owner) noexcept {
-  return std::make_unique<RetainedAudioEncoder>(
-      std::make_shared<rust::Box<AudioEncoderTransfer>>(std::move(owner)));
-}
-std::unique_ptr<NativeAudioEncoder> audio_encoder_forward_product(
-    rust::Box<AudioEncoderTransfer> owner) noexcept {
-  const auto& original = audio_encoder_transfer_native(*owner);
-  auto env = original.state().environment;
-  auto forwarded = audio_encoder_forward_to_sdk(std::move(owner));
-  auto state = std::make_unique<NativeAudioEncoder::State>(std::move(env), std::move(forwarded),
-      false, std::vector<float>{}, FfiClockTimeBounds{});
-  state->forwarded_origin = &original; // Retained by the SDK envelope, not a registry.
-  return std::make_unique<NativeAudioEncoder>(std::move(state));
-}
-
-namespace {
 class InstalledAudioEncoderFactory : public webrtc::AudioEncoderFactory {
  public:
   explicit InstalledAudioEncoderFactory(std::shared_ptr<InstalledAudioEncoderContext> context)
@@ -2598,7 +2554,6 @@ class InstalledAudioEncoderFactory : public webrtc::AudioEncoderFactory {
         FromNative(format), options, bounds);
     if (!created.valid) { Observe(9, 1); return nullptr; }
     if (!created.encoder) return nullptr;
-    created.encoder->state().sdk_failure = context_->failure;
     return std::make_unique<RetainedAudioEncoder>(std::move(created.encoder), context_);
   }
  private:
@@ -2645,153 +2600,6 @@ std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failu
   return std::make_unique<NativeAudioEncoderFailureObserver>(factory.state()->failure);
 }
 
-namespace {
-class CallerAudioEncoderFactory : public webrtc::AudioEncoderFactory {
- public:
-  explicit CallerAudioEncoderFactory(rust::Box<RustAudioEncoderFactoryCall> source) : source_(std::move(source)) {}
-  // Owner serialization and Rust SDK-scope reentry admission precede this
-  // stack borrow. No scoped request/environment/receipt survives the operation.
-  class CallScope {
-   public:
-    CallScope(CallerAudioEncoderFactory& factory, const RustAudioEncoderFactoryCall& source)
-        : factory_(factory), previous_(factory.active_) { factory_.active_ = &source; }
-    ~CallScope() { factory_.active_ = previous_; }
-    CallScope(const CallScope&) = delete;
-    CallScope& operator=(const CallScope&) = delete;
-   private:
-    CallerAudioEncoderFactory& factory_;
-    const RustAudioEncoderFactoryCall* previous_;
-  };
-  std::vector<webrtc::AudioCodecSpec> GetSupportedEncoders() override {
-    std::vector<webrtc::AudioCodecSpec> result;
-    for (const auto& value : audio_caller_encoder_formats_callback(source())) {
-      result.push_back({ToNative(value.format), AudioInfo(value.info)});
-    }
-    return result;
-  }
-  std::optional<webrtc::AudioCodecInfo> QueryAudioEncoder(const webrtc::SdpAudioFormat& format) override {
-    const auto value = audio_caller_encoder_query_callback(source(), FromNative(format));
-    if (!value.valid || !value.present) return std::nullopt;
-    return AudioInfo(value.info);
-  }
-  std::unique_ptr<webrtc::AudioEncoder> Create(const webrtc::Environment& environment,
-      const webrtc::SdpAudioFormat& format, Options options) override {
-    // Do not Query or normalize the caller's independent Create disposition.
-    auto selected = audio_caller_encoder_environment(source());
-    auto product = audio_caller_encoder_create_callback(source(),
-        retain_environment_from_sdk(environment, selected.get()), FromNative(format),
-        std::make_unique<NativeAudioEncoderOptions>(std::move(options)));
-    if (!product) return nullptr; // Explicit Rust receipt distinguishes failures.
-    if (!product->forwarding()) {
-      audio_caller_encoder_transfer_failed(source());
-      return nullptr;
-    }
-    return product->take_sdk_encoder(); // Move envelope, retain original inside it.
-  }
- private:
-  const RustAudioEncoderFactoryCall& source() const { return active_ ? *active_ : *source_; }
-  rust::Box<RustAudioEncoderFactoryCall> source_;
-  const RustAudioEncoderFactoryCall* active_ = nullptr;
-};
-std::unique_ptr<NativeAudioEncoder> WrapCallerEncoder(std::unique_ptr<webrtc::AudioEncoder> encoder) {
-  if (!encoder) return nullptr;
-  // This private factory only returns RetainedAudioEncoder, not a guessed
-  // concrete codec. Keep its directly owned original state/provenance intact.
-  const auto& original = static_cast<const RetainedAudioEncoder&>(*encoder).original();
-  auto env = original.state().environment;
-  auto state = std::make_unique<NativeAudioEncoder::State>(std::move(env), std::move(encoder),
-      false, std::vector<float>{}, FfiClockTimeBounds{});
-  state->forwarded_origin = &original;
-  return std::make_unique<NativeAudioEncoder>(std::move(state));
-}
-} // namespace
-rust::Vec<FfiAudioCodecSpec> audio_caller_encoder_formats(rust::Box<RustAudioEncoderFactoryCall> source) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioEncoderFactory>(std::move(source));
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& value : factory->GetSupportedEncoders()) result.push_back({FromNative(value.format), FromNative(value.info)});
-  return result;
-}
-FfiAudioEncoderQuery audio_caller_encoder_query(rust::Box<RustAudioEncoderFactoryCall> source,
-    const FfiSdpAudioFormat& format) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioEncoderFactory>(std::move(source));
-  FfiAudioEncoderQuery result{};
-  const auto info = factory->QueryAudioEncoder(ToNative(format));
-  result.valid = true; // Callback error is held in the explicit per-call receipt.
-  if (info) { result.present = true; result.info = FromNative(*info); }
-  return result;
-}
-std::unique_ptr<NativeAudioEncoder> audio_caller_encoder_create(rust::Box<RustAudioEncoderFactoryCall> source,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    const NativeAudioEncoderOptions& options) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioEncoderFactory>(std::move(source));
-  return WrapCallerEncoder(factory->Create(environment.environment(), ToNative(format), options.value()));
-}
-struct NativeCallerAudioEncoderFactory::State {
-  explicit State(rust::Box<RustAudioEncoderFactoryCall> source)
-      : factory(webrtc::make_ref_counted<CallerAudioEncoderFactory>(std::move(source))) {}
-  webrtc::scoped_refptr<CallerAudioEncoderFactory> factory;
-};
-NativeCallerAudioEncoderFactory::NativeCallerAudioEncoderFactory(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeCallerAudioEncoderFactory::~NativeCallerAudioEncoderFactory() = default;
-std::unique_ptr<NativeCallerAudioEncoderFactory> audio_caller_encoder_factory_new(rust::Box<RustAudioEncoderFactoryCall> source) noexcept {
-  return std::make_unique<NativeCallerAudioEncoderFactory>(std::make_unique<NativeCallerAudioEncoderFactory::State>(std::move(source)));
-}
-rust::Vec<FfiAudioCodecSpec> audio_caller_encoder_factory_formats(const NativeCallerAudioEncoderFactory& handle,
-    const RustAudioEncoderFactoryCall& source) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioEncoderFactory::CallScope call(factory, source);
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& value : factory.GetSupportedEncoders()) result.push_back({FromNative(value.format), FromNative(value.info)});
-  return result;
-}
-FfiAudioEncoderQuery audio_caller_encoder_factory_query(const NativeCallerAudioEncoderFactory& handle,
-    const RustAudioEncoderFactoryCall& source, const FfiSdpAudioFormat& format) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioEncoderFactory::CallScope call(factory, source);
-  FfiAudioEncoderQuery result{};
-  const auto info = factory.QueryAudioEncoder(ToNative(format));
-  result.valid = true; // Binding errors are in this operation's Rust receipt.
-  if (info) { result.present = true; result.info = FromNative(*info); }
-  return result;
-}
-std::unique_ptr<NativeAudioEncoder> audio_caller_encoder_factory_create(const NativeCallerAudioEncoderFactory& handle,
-    const RustAudioEncoderFactoryCall& source, const NativeEnvironment& environment,
-    const FfiSdpAudioFormat& format, const NativeAudioEncoderOptions& options) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioEncoderFactory::CallScope call(factory, source);
-  return WrapCallerEncoder(factory.Create(environment.environment(), ToNative(format), options.value()));
-}
-
-FfiAudioEncoderOutput audio_encoder_forward_encode_sdk(const NativeAudioEncoder& source,
-    std::uint32_t timestamp, rust::Slice<const std::int16_t> audio,
-    rust::Slice<const std::uint8_t> prefix) noexcept {
-  FfiAudioEncoderOutput result{};
-  result.status = 2;
-  if (!source.forwarding()) return result;
-  const auto& sdk = source.sdk_encoder();
-  const auto rate = sdk.SampleRateHz();
-  const auto channels = sdk.NumChannels();
-  if (rate <= 0 || channels == 0 || channels > std::numeric_limits<std::size_t>::max() /
-      static_cast<std::size_t>(rate) || audio.size() != channels * rate / 100) {
-    result.status = 1;
-    return result;
-  }
-  webrtc::Buffer encoded(prefix.data(), prefix.size());
-  const auto info = source.sdk_encoder().Encode(timestamp,
-      std::span<const std::int16_t>(audio.data(), audio.size()), &encoded);
-  if (encoded.size() < prefix.size() || encoded.size() - prefix.size() != info.encoded_bytes) return result;
-  result.primary = FromNative(static_cast<const webrtc::AudioEncoder::EncodedInfoLeaf&>(info));
-  for (const auto& leaf : info.redundant) result.redundant.push_back(FromNative(leaf));
-  for (const auto byte : encoded) result.bytes.push_back(byte);
-  result.status = 0;
-  return result;
-}
-void audio_encoder_forward_target_sdk(const NativeAudioEncoder& source, std::int32_t bitrate) noexcept {
-  if (source.forwarding()) source.sdk_encoder().OnReceivedTargetAudioBitrate(bitrate);
-}
-void audio_encoder_forward_loss_sdk(const NativeAudioEncoder& source, float fraction) noexcept {
-  if (source.forwarding()) source.sdk_encoder().OnReceivedUplinkPacketLossFraction(fraction);
-}
 struct NativeAudioDecoder::State {
   State(webrtc::Environment env, std::unique_ptr<webrtc::AudioDecoder> value,
         OwnedAudioDecoderKind selected)
@@ -2804,10 +2612,6 @@ struct NativeAudioDecoder::State {
   OwnedAudioDecoderKind kind;
   const std::size_t channels;
   const int sample_rate;
-  // Actual SDK forwarded-frame owners, shared by nested forwarding layers.
-  // These frames may retain the Rust lease without creating a State reference.
-  std::shared_ptr<std::atomic<std::size_t>> forwarded_frames =
-      std::make_shared<std::atomic<std::size_t>>(0);
 };
 struct NativeDecodableAudioFrame::State {
   std::shared_ptr<NativeAudioDecoder::State> decoder;
@@ -2820,283 +2624,6 @@ NativeAudioDecoder::~NativeAudioDecoder() = default;
 const std::shared_ptr<NativeAudioDecoder::State>& NativeAudioDecoder::state() const noexcept {
   return state_;
 }
-std::size_t audio_decoder_forwarded_frame_count(const NativeAudioDecoder& decoder) noexcept {
-  return decoder.state()->forwarded_frames->load(std::memory_order_acquire);
-}
-bool audio_decoder_factory_transfer_ready(const NativeAudioDecoder& decoder) noexcept {
-  const auto& state = decoder.state();
-  std::lock_guard lock(state->mutex);
-  return state.use_count() == 1 && state->decoder != nullptr &&
-      state->forwarded_frames->load(std::memory_order_acquire) == 0;
-}
-namespace {
-using AudioDecoderRetention = std::shared_ptr<rust::Box<AudioDecoderTransfer>>;
-NativeAudioDecoder::State& RetainedDecoderState(const AudioDecoderRetention& owner) {
-  return *audio_decoder_transfer_native(**owner).state();
-}
-
-// These are real SDK frames from the original decoder, not reconstructed
-// payloads or inferred metadata. Keep their original backend and Rust lease
-// alive even after the SDK forwarding decoder itself has been destroyed.
-class RetainedAudioDecoderFrame final : public webrtc::AudioDecoder::EncodedAudioFrame {
- public:
-  RetainedAudioDecoderFrame(AudioDecoderRetention owner,
-      std::unique_ptr<webrtc::AudioDecoder::EncodedAudioFrame> frame)
-      : owner_(std::move(owner)), frame_(std::move(frame)) {
-    RetainedDecoderState(owner_).forwarded_frames->fetch_add(1, std::memory_order_release);
-  }
-  ~RetainedAudioDecoderFrame() override {
-    auto& state = RetainedDecoderState(owner_);
-    std::lock_guard lock(state.mutex);
-    // Frame destruction precedes owner/backend/lease destruction and shares
-    // the same backend mutex as decode, reset and other forwarded operations.
-    frame_.reset();
-    state.forwarded_frames->fetch_sub(1, std::memory_order_release);
-  }
-  std::size_t Duration() const override {
-    auto& state = RetainedDecoderState(owner_);
-    std::lock_guard lock(state.mutex);
-    return frame_->Duration();
-  }
-  bool IsDtxPacket() const override {
-    auto& state = RetainedDecoderState(owner_);
-    std::lock_guard lock(state.mutex);
-    return frame_->IsDtxPacket();
-  }
-  std::optional<DecodeResult> Decode(std::span<std::int16_t> decoded) const override {
-    auto& state = RetainedDecoderState(owner_);
-    std::lock_guard lock(state.mutex);
-    if (decoded_) return std::nullopt;
-    decoded_ = true;
-    // The SDK caller supplies the span under EncodedAudioFrame's capacity
-    // contract. Safe Rust uses the existing stock-origin bound in frame_decode.
-    // Do not replace it with a guessed universal decoder capacity.
-    return frame_->Decode(decoded);
-  }
- private:
-  AudioDecoderRetention owner_;
-  std::unique_ptr<webrtc::AudioDecoder::EncodedAudioFrame> frame_;
-  mutable bool decoded_ = false;
-};
-
-class RetainedAudioDecoder final : public webrtc::AudioDecoder {
- public:
-  explicit RetainedAudioDecoder(AudioDecoderRetention owner) : owner_(std::move(owner)) {}
-  const NativeAudioDecoder::State& original_state() const { return source(); }
-  std::vector<ParseResult> ParsePayload(webrtc::Buffer&& payload, std::uint32_t timestamp) override {
-    auto& state = source();
-    std::lock_guard lock(state.mutex);
-    auto parsed = state.decoder->ParsePayload(std::move(payload), timestamp);
-    for (auto& value : parsed) {
-      if (value.frame) value.frame = std::make_unique<RetainedAudioDecoderFrame>(owner_, std::move(value.frame));
-    }
-    return parsed;
-  }
-  void GeneratePlc(std::size_t samples, webrtc::BufferT<std::int16_t>* audio) override {
-    auto& state = source(); std::lock_guard lock(state.mutex);
-    state.decoder->GeneratePlc(samples, audio);
-  }
-  void Reset() override {
-    auto& state = source(); std::lock_guard lock(state.mutex); state.decoder->Reset();
-  }
-  int ErrorCode() override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->ErrorCode();
-  }
-  int PacketDuration(const std::uint8_t* data, std::size_t size) const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->PacketDuration(data, size);
-  }
-  int PacketDurationRedundant(const std::uint8_t* data, std::size_t size) const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->PacketDurationRedundant(data, size);
-  }
-  bool PacketHasFec(const std::uint8_t* data, std::size_t size) const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->PacketHasFec(data, size);
-  }
-  int SampleRateHz() const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->SampleRateHz();
-  }
-  std::size_t Channels() const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->Channels();
-  }
-  // Preserve SDK-internal compatibility virtuals. These are NOT public Rust
-  // raw-output APIs and do not relax their original caller-buffer contracts.
-  bool HasDecodePlc() const override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->HasDecodePlc();
-  }
-  std::size_t DecodePlc(std::size_t frames, std::int16_t* decoded) override {
-    auto& state = source(); std::lock_guard lock(state.mutex); return state.decoder->DecodePlc(frames, decoded);
-  }
- protected:
-  int DecodeInternal(const std::uint8_t* data, std::size_t size, int rate,
-      std::int16_t* decoded, SpeechType* speech) override {
-    auto& state = source(); std::lock_guard lock(state.mutex);
-    // The forwarding instance's nonvirtual Decode already performs the SDK
-    // capacity check. Repeat native delegation without a second invented cap.
-    return state.decoder->Decode(data, size, rate, std::numeric_limits<std::size_t>::max(), decoded, speech);
-  }
-  int DecodeRedundantInternal(const std::uint8_t* data, std::size_t size, int rate,
-      std::int16_t* decoded, SpeechType* speech) override {
-    auto& state = source(); std::lock_guard lock(state.mutex);
-    return state.decoder->DecodeRedundant(data, size, rate, std::numeric_limits<std::size_t>::max(), decoded, speech);
-  }
- private:
-  NativeAudioDecoder::State& source() const { return RetainedDecoderState(owner_); }
-  AudioDecoderRetention owner_;
-};
-} // namespace
-std::unique_ptr<webrtc::AudioDecoder> audio_decoder_forward_to_sdk(
-    rust::Box<AudioDecoderTransfer> transfer) noexcept {
-  if (!audio_decoder_factory_transfer_ready(audio_decoder_transfer_native(*transfer))) return nullptr;
-  return std::make_unique<RetainedAudioDecoder>(
-      std::make_shared<rust::Box<AudioDecoderTransfer>>(std::move(transfer)));
-}
-std::unique_ptr<NativeAudioDecoder> audio_decoder_forward_product(
-    rust::Box<AudioDecoderTransfer> transfer) noexcept {
-  const auto& source = audio_decoder_transfer_native(*transfer).state();
-  auto env = source->environment;
-  const auto kind = source->kind;
-  auto frames = source->forwarded_frames;
-  auto decoder = audio_decoder_forward_to_sdk(std::move(transfer));
-  if (!decoder) return nullptr;
-  auto state = std::make_shared<NativeAudioDecoder::State>(std::move(env), std::move(decoder), kind);
-  state->forwarded_frames = std::move(frames);
-  return std::make_unique<NativeAudioDecoder>(std::move(state));
-}
-namespace {
-// A real refcounted SDK factory used by one-shot drivers or a persistent owner.
-// Scoped requests retain inputs and independent receipts only for synchronous
-// operations. The SDK owner retains its Rust registration, not last-call state;
-// it is not a global registry or an installable unproved dependency.
-class CallerAudioDecoderFactory : public webrtc::AudioDecoderFactory {
- public:
-  explicit CallerAudioDecoderFactory(rust::Box<RustAudioDecoderFactoryCall> source)
-      : source_(std::move(source)) {}
-  class CallScope {
-   public:
-    CallScope(CallerAudioDecoderFactory& factory, const RustAudioDecoderFactoryCall& source)
-        : factory_(factory), previous_(factory.active_) { factory_.active_ = &source; }
-    ~CallScope() { factory_.active_ = previous_; }
-    CallScope(const CallScope&) = delete;
-    CallScope& operator=(const CallScope&) = delete;
-   private:
-    CallerAudioDecoderFactory& factory_;
-    const RustAudioDecoderFactoryCall* previous_;
-  };
-  std::vector<webrtc::AudioCodecSpec> GetSupportedDecoders() override {
-    std::vector<webrtc::AudioCodecSpec> result;
-    for (const auto& value : audio_caller_decoder_formats_callback(source())) {
-      // Discovery is observation, not an admission to the voice engine.
-      result.push_back({ToNative(value.format), AudioInfo(value.info)});
-    }
-    return result;
-  }
-  bool IsSupportedDecoder(const webrtc::SdpAudioFormat& format) override {
-    return audio_caller_decoder_supported_callback(source(), FromNative(format));
-  }
-  std::unique_ptr<webrtc::AudioDecoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format) override {
-    return CreateOwned(env, format, false, std::nullopt);
-  }
-  std::unique_ptr<webrtc::AudioDecoder> Create(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format,
-      std::optional<webrtc::AudioCodecPairId> pair) override {
-    return CreateOwned(env, format, true, pair);
-  }
- private:
-  const RustAudioDecoderFactoryCall& source() const { return active_ ? *active_ : *source_; }
-  std::unique_ptr<webrtc::AudioDecoder> CreateOwned(const webrtc::Environment& env,
-      const webrtc::SdpAudioFormat& format, bool compatibility,
-      std::optional<webrtc::AudioCodecPairId> pair) {
-    auto selected = audio_caller_decoder_environment(source());
-    auto product = audio_caller_decoder_create_callback(source(),
-        retain_environment_from_sdk(env, selected.get()), FromNative(format), compatibility,
-        pair ? std::make_unique<NativeAudioCodecPairId>(*pair) : nullptr);
-    if (!product) return nullptr; // Rust receipt distinguishes failure from None.
-    if (!audio_decoder_factory_transfer_ready(*product)) {
-      audio_caller_decoder_transfer_failed(source(), compatibility);
-      return nullptr;
-    }
-    // The private Rust callback constructs a RetainedAudioDecoder envelope.
-    // Move that SDK envelope, NOT its original backend: the complete original
-    // product, provenance, mutex and Rust environment lease remain inside it.
-    return std::move(product->state()->decoder);
-  }
-  rust::Box<RustAudioDecoderFactoryCall> source_;
-  const RustAudioDecoderFactoryCall* active_ = nullptr;
-};
-std::unique_ptr<NativeAudioDecoder> WrapCallerDecoder(std::unique_ptr<webrtc::AudioDecoder> decoder) {
-  if (!decoder) return nullptr;
-  // Exact private RetainedAudioDecoder constructor provenance, never a codec
-  // name or discovery capability. Keep original state and frame-counter lease.
-  const auto& origin = static_cast<const RetainedAudioDecoder&>(*decoder).original_state();
-  auto env = origin.environment;
-  const auto kind = origin.kind;
-  auto frames = origin.forwarded_frames;
-  auto state = std::make_shared<NativeAudioDecoder::State>(std::move(env), std::move(decoder), kind);
-  state->forwarded_frames = std::move(frames);
-  return std::make_unique<NativeAudioDecoder>(std::move(state));
-}
-} // namespace
-rust::Vec<FfiAudioCodecSpec> audio_caller_decoder_formats(
-    rust::Box<RustAudioDecoderFactoryCall> source) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioDecoderFactory>(std::move(source));
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& value : factory->GetSupportedDecoders()) {
-    result.push_back({FromNative(value.format), FromNative(value.info)});
-  }
-  return result;
-}
-bool audio_caller_decoder_supported(rust::Box<RustAudioDecoderFactoryCall> source,
-    const FfiSdpAudioFormat& format) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioDecoderFactory>(std::move(source));
-  return factory->IsSupportedDecoder(ToNative(format));
-}
-std::unique_ptr<NativeAudioDecoder> audio_caller_decoder_create(
-    rust::Box<RustAudioDecoderFactoryCall> source, const NativeEnvironment& environment,
-    const FfiSdpAudioFormat& format, bool compatibility,
-    const std::unique_ptr<NativeAudioCodecPairId>& pair) noexcept {
-  auto factory = webrtc::make_ref_counted<CallerAudioDecoderFactory>(std::move(source));
-  const auto native = ToNative(format);
-  auto decoder = compatibility
-      ? factory->Create(environment.environment(), native,
-          pair ? std::optional<webrtc::AudioCodecPairId>(pair->value()) : std::nullopt)
-      : factory->Create(environment.environment(), native);
-  return WrapCallerDecoder(std::move(decoder));
-}
-struct NativeCallerAudioDecoderFactory::State {
-  explicit State(rust::Box<RustAudioDecoderFactoryCall> source)
-      : factory(webrtc::make_ref_counted<CallerAudioDecoderFactory>(std::move(source))) {}
-  webrtc::scoped_refptr<CallerAudioDecoderFactory> factory;
-};
-NativeCallerAudioDecoderFactory::NativeCallerAudioDecoderFactory(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeCallerAudioDecoderFactory::~NativeCallerAudioDecoderFactory() = default;
-std::unique_ptr<NativeCallerAudioDecoderFactory> audio_caller_decoder_factory_new(rust::Box<RustAudioDecoderFactoryCall> source) noexcept {
-  return std::make_unique<NativeCallerAudioDecoderFactory>(std::make_unique<NativeCallerAudioDecoderFactory::State>(std::move(source)));
-}
-rust::Vec<FfiAudioCodecSpec> audio_caller_decoder_factory_formats(const NativeCallerAudioDecoderFactory& handle,
-    const RustAudioDecoderFactoryCall& source) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioDecoderFactory::CallScope call(factory, source);
-  rust::Vec<FfiAudioCodecSpec> result;
-  for (const auto& value : factory.GetSupportedDecoders()) result.push_back({FromNative(value.format), FromNative(value.info)});
-  return result;
-}
-bool audio_caller_decoder_factory_supported(const NativeCallerAudioDecoderFactory& handle,
-    const RustAudioDecoderFactoryCall& source, const FfiSdpAudioFormat& format) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioDecoderFactory::CallScope call(factory, source);
-  return factory.IsSupportedDecoder(ToNative(format));
-}
-std::unique_ptr<NativeAudioDecoder> audio_caller_decoder_factory_create(const NativeCallerAudioDecoderFactory& handle,
-    const RustAudioDecoderFactoryCall& source, const NativeEnvironment& environment,
-    const FfiSdpAudioFormat& format, bool compatibility,
-    const std::unique_ptr<NativeAudioCodecPairId>& pair) noexcept {
-  auto& factory = *handle.state()->factory;
-  CallerAudioDecoderFactory::CallScope call(factory, source);
-  const auto native = ToNative(format);
-  return WrapCallerDecoder(compatibility
-      ? factory.Create(environment.environment(), native, pair ? std::optional<webrtc::AudioCodecPairId>(pair->value()) : std::nullopt)
-      : factory.Create(environment.environment(), native));
-}
 NativeDecodableAudioFrame::NativeDecodableAudioFrame(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
 NativeDecodableAudioFrame::~NativeDecodableAudioFrame() {
@@ -3108,36 +2635,8 @@ const NativeDecodableAudioFrame::State& NativeDecodableAudioFrame::state() const
   return *state_;
 }
 
-NativeAudioCodecPairId::NativeAudioCodecPairId() noexcept
-    : value_(webrtc::AudioCodecPairId::Create()) {}
-NativeAudioCodecPairId::NativeAudioCodecPairId(webrtc::AudioCodecPairId value) noexcept
-    : value_(value) {}
-std::unique_ptr<NativeAudioCodecPairId> audio_codec_pair_id_copy(const NativeAudioCodecPairId &source) noexcept {
-  return std::make_unique<NativeAudioCodecPairId>(source.value());
-}
-const webrtc::AudioCodecPairId& NativeAudioCodecPairId::value() const noexcept { return value_; }
-std::unique_ptr<NativeAudioCodecPairId> audio_codec_pair_id_create() noexcept {
-  return std::make_unique<NativeAudioCodecPairId>();
-}
-std::uint64_t audio_codec_pair_id_numeric(const NativeAudioCodecPairId& id) noexcept {
-  return id.value().NumericRepresentation();
-}
-
-std::unique_ptr<NativeAudioEncoderOptions> audio_encoder_options_default() noexcept { return std::make_unique<NativeAudioEncoderOptions>(); }
-std::unique_ptr<NativeAudioEncoderOptions> audio_encoder_options_copy(const NativeAudioEncoderOptions &source) noexcept { return std::make_unique<NativeAudioEncoderOptions>(source.value()); }
-void audio_encoder_options_assign(NativeAudioEncoderOptions &target, const NativeAudioEncoderOptions &source) noexcept { target.value() = source.value(); }
-std::int32_t audio_encoder_options_payload_type(const NativeAudioEncoderOptions &source) noexcept { return source.value().payload_type; }
-void audio_encoder_options_set_payload_type(NativeAudioEncoderOptions &target, std::int32_t value) noexcept { target.value().payload_type = value; }
-std::unique_ptr<NativeAudioCodecPairId> audio_encoder_options_pair_id(const NativeAudioEncoderOptions &source) noexcept {
-  return source.value().codec_pair_id ? std::make_unique<NativeAudioCodecPairId>(*source.value().codec_pair_id) : nullptr;
-}
-void audio_encoder_options_set_pair_id(NativeAudioEncoderOptions &target, const std::unique_ptr<NativeAudioCodecPairId> &id) noexcept {
-  target.value().codec_pair_id = id ? std::optional<webrtc::AudioCodecPairId>(id->value()) : std::nullopt;
-}
-
-static FfiAudioDecoderCreation CreateAudioDecoder(const NativeAudioDecoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    bool compatibility, std::optional<webrtc::AudioCodecPairId> pair_id) noexcept {
+FfiAudioDecoderCreation audio_decoder_create(const NativeAudioDecoderFactory& factory,
+    const NativeEnvironment& environment, const FfiSdpAudioFormat& format) noexcept {
   FfiAudioDecoderCreation result{};
   const auto supported = audio_decoder_supported(factory, format);
   if (supported < 0) return result;
@@ -3157,8 +2656,7 @@ static FfiAudioDecoderCreation CreateAudioDecoder(const NativeAudioDecoderFactor
     kind = OwnedAudioDecoderKind::G711;
   }
   auto env = environment.environment();
-  auto decoder = compatibility ? factory.factory()->Create(env, native, pair_id)
-                               : factory.factory()->Create(env, native);
+  auto decoder = factory.factory()->Create(env, native);
   // Preserve every native null result, including zero-stream multiopus and
   // allocation failure. A supported description need not construct a decoder.
   if (!decoder) return result;
@@ -3171,16 +2669,6 @@ static FfiAudioDecoderCreation CreateAudioDecoder(const NativeAudioDecoderFactor
   result.decoder = std::make_unique<NativeAudioDecoder>(
       std::make_shared<NativeAudioDecoder::State>(std::move(env), std::move(decoder), kind));
   return result;
-}
-FfiAudioDecoderCreation audio_decoder_create(const NativeAudioDecoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format) noexcept {
-  return CreateAudioDecoder(factory, environment, format, false, std::nullopt);
-}
-FfiAudioDecoderCreation audio_decoder_create_with_pair_id(const NativeAudioDecoderFactory& factory,
-    const NativeEnvironment& environment, const FfiSdpAudioFormat& format,
-    const std::unique_ptr<NativeAudioCodecPairId>& pair_id) noexcept {
-  return CreateAudioDecoder(factory, environment, format, true,
-      pair_id ? std::optional<webrtc::AudioCodecPairId>(pair_id->value()) : std::nullopt);
 }
 std::int32_t audio_decoder_sample_rate(const NativeAudioDecoder& decoder) noexcept {
   return decoder.state()->sample_rate;
@@ -3302,295 +2790,6 @@ FfiDecodedAudio audio_frame_decode(const NativeDecodableAudioFrame& frame) noexc
   result.speech_type = static_cast<std::int32_t>(decoded->speech_type);
   result.status = 1;
   return result;
-}
-
-namespace {
-// A standalone leaf, not an AudioDecoder with stubbed legacy virtuals. The Rust
-// lease retains the real caller decoder/frame state, including its environment.
-class CallerSdkEncodedAudioFrame final : public webrtc::AudioDecoder::EncodedAudioFrame {
- public:
-  explicit CallerSdkEncodedAudioFrame(rust::Box<RustCallerAudioFrameCall> source) : source_(std::move(source)) {}
-  // Only the private SDK Parse driver retires this exact leaf after extracting
-  // the original Rust lease; no pointer or envelope escapes its native decoder.
-  rust::Box<RustCallerAudioFrameCall> TakeSource() { return std::move(source_); }
-  std::size_t Duration() const override { return audio_caller_frame_duration_callback(*source_); }
-  bool IsDtxPacket() const override { return audio_caller_frame_dtx_callback(*source_); }
-  std::optional<DecodeResult> Decode(std::span<std::int16_t> decoded) const override {
-    if (attempted_) {
-      audio_caller_frame_guard_error(*source_, 2);
-      return std::nullopt;
-    }
-    attempted_ = true;
-    // Also defend raw native spans before Rust/DSP dispatch. Safe Rust callers
-    // already supply representable exclusive slices. A capacity refusal does
-    // not consume the shared Rust attempt; this one-shot SDK object is retired.
-    if (decoded.size() > static_cast<std::size_t>(PTRDIFF_MAX) / sizeof(std::int16_t)) {
-      audio_caller_frame_guard_error(*source_, 0);
-      return std::nullopt;
-    }
-    const auto output = audio_caller_frame_decode_callback(*source_, decoded.size());
-    if (output.status == 0) return std::nullopt; // Receipt distinguishes Err/None.
-    // Pinned non-fixed enum {1,2} has a defined cast range [0,3], including
-    // unnamed native values. Preserve those, not an arbitrary named-tag-only
-    // whitelist; an unbounded Rust i32 cannot be cast before this guard.
-    static_assert(webrtc::AudioDecoder::kSpeech == 1 && webrtc::AudioDecoder::kComfortNoise == 2);
-    if (output.status != 1 || output.samples.size() > decoded.size() ||
-        output.speech_type < 0 || output.speech_type > 3) {
-      audio_caller_frame_guard_error(*source_, 1);
-      return std::nullopt;
-    }
-    const auto speech = static_cast<webrtc::AudioDecoder::SpeechType>(output.speech_type);
-    // Validate everything before the first write. Failure/None cannot corrupt
-    // the caller prefix; successful short/empty output need not fill the span.
-    if (!output.samples.empty()) std::copy(output.samples.begin(), output.samples.end(), decoded.begin());
-    return DecodeResult{output.samples.size(), speech};
-  }
- private:
-  rust::Box<RustCallerAudioFrameCall> source_;
-  mutable bool attempted_ = false;
-};
-class CallerSdkAudioDecoder final : public webrtc::AudioDecoder {
- public:
-  explicit CallerSdkAudioDecoder(rust::Box<RustCallerAudioDecoderCall> source) : source_(std::move(source)) {}
-  class CallScope {
-   public:
-    CallScope(CallerSdkAudioDecoder& decoder, const RustCallerAudioDecoderCall& source)
-        : decoder_(decoder), previous_(decoder.active_) { decoder_.active_ = &source; }
-    ~CallScope() { decoder_.active_ = previous_; }
-    CallScope(const CallScope&) = delete;
-    CallScope& operator=(const CallScope&) = delete;
-   private:
-    CallerSdkAudioDecoder& decoder_;
-    const RustCallerAudioDecoderCall* previous_;
-  };
-  int SampleRateHz() const override { return audio_caller_decoder_scalar_callback(source(), 0); }
-  std::size_t Channels() const override { return audio_caller_decoder_channels_callback(source()); }
-  void Reset() override { audio_caller_decoder_reset_callback(source()); }
-  int ErrorCode() override { return audio_caller_decoder_scalar_callback(source(), 1); }
-  int PacketDuration(const std::uint8_t* encoded, std::size_t size) const override {
-    return audio_caller_decoder_packet_duration_callback(source(), Payload(encoded, size), false);
-  }
-  int PacketDurationRedundant(const std::uint8_t* encoded, std::size_t size) const override {
-    return audio_caller_decoder_packet_duration_callback(source(), Payload(encoded, size), true);
-  }
-  bool PacketHasFec(const std::uint8_t* encoded, std::size_t size) const override {
-    return audio_caller_decoder_packet_fec_callback(source(), Payload(encoded, size));
-  }
-  std::vector<ParseResult> ParsePayload(webrtc::Buffer&& payload, std::uint32_t timestamp) override {
-    rust::Vec<std::uint8_t> bytes;
-    bytes.reserve(payload.size());
-    for (const auto byte : payload) bytes.push_back(byte);
-    auto parsed = audio_caller_decoder_parse_callback(source(), std::move(bytes), timestamp);
-    std::vector<ParseResult> result;
-    result.reserve(parsed.size());
-    for (auto& item : parsed) {
-      std::unique_ptr<EncodedAudioFrame> frame;
-      if (audio_caller_parsed_frame_present(*item.transfer)) {
-        // rust::Vec drops its shared elements as Rust values: never leave a
-        // moved-from/null rust::Box in their Box<T> fields. Swap with a valid
-        // absent transfer before moving the now C++-local owning box.
-        auto owner = audio_caller_parsed_frame_null(source());
-        std::swap(owner, item.transfer);
-        frame = std::make_unique<CallerSdkEncodedAudioFrame>(audio_caller_parsed_frame_bind(std::move(owner)));
-      }
-      result.emplace_back(item.timestamp, item.priority, std::move(frame));
-    }
-    return result;
-  }
-  void GeneratePlc(std::size_t requested, webrtc::BufferT<std::int16_t>* buffer) override {
-    const auto prefix_size = buffer->size();
-    static const std::int16_t empty = 0; // Non-null storage for an empty slice, never PCM.
-    const auto prefix = rust::Slice<const std::int16_t>(prefix_size ? buffer->data() : &empty, prefix_size);
-    const auto output = audio_caller_decoder_plc_callback(source(), requested, prefix);
-    if (!output.valid) return; // This operation's receipt refuses apparent no-output success.
-    if (output.samples.size() < prefix_size ||
-        output.samples.size() - prefix_size > audio_caller_decoder_plc_capacity(source()) ||
-        (prefix_size && !std::equal(buffer->data(), buffer->data() + prefix_size, output.samples.begin()))) {
-      audio_caller_decoder_plc_invalid(source());
-      return;
-    }
-    const auto appended = output.samples.size() - prefix_size;
-    if (appended) buffer->AppendData(output.samples.data() + prefix_size, appended);
-  }
-  const RustCallerAudioDecoderCall& source() const { return active_ ? *active_ : *source_; }
- protected:
-  int DecodeInternal(const std::uint8_t*, std::size_t, int, std::int16_t*, SpeechType*) override {
-    // Human-approved explicit incompatibility: do not read payload or touch
-    // unsized PCM/speech pointers, do not invent CNG/PLC or choose another DSP.
-    // Base redundant routing reaches this same refusal. Legacy PLC defaults
-    // remain native false/zero. This is not installed internal-CNG support.
-    audio_caller_decoder_compatibility_refused(source());
-    return -1;
-  }
- private:
-  static rust::Slice<const std::uint8_t> Payload(const std::uint8_t* data, std::size_t size) {
-    static const std::uint8_t empty = 0; // Empty span needs valid Rust slice storage.
-    return {size ? data : &empty, size};
-  }
-  rust::Box<RustCallerAudioDecoderCall> source_;
-  const RustCallerAudioDecoderCall* active_ = nullptr;
-};
-} // namespace
-std::size_t audio_caller_frame_sdk_duration(rust::Box<RustCallerAudioFrameCall> source) noexcept {
-  CallerSdkEncodedAudioFrame frame(std::move(source));
-  const webrtc::AudioDecoder::EncodedAudioFrame& sdk = frame;
-  return sdk.Duration();
-}
-bool audio_caller_frame_sdk_dtx(rust::Box<RustCallerAudioFrameCall> source) noexcept {
-  CallerSdkEncodedAudioFrame frame(std::move(source));
-  const webrtc::AudioDecoder::EncodedAudioFrame& sdk = frame;
-  return sdk.IsDtxPacket();
-}
-FfiAudioFrameDecodeInto audio_caller_frame_sdk_decode(rust::Box<RustCallerAudioFrameCall> source,
-    rust::Slice<std::int16_t> output) noexcept {
-  CallerSdkEncodedAudioFrame frame(std::move(source));
-  const webrtc::AudioDecoder::EncodedAudioFrame& sdk = frame;
-  const auto decoded = sdk.Decode(std::span<std::int16_t>(output.data(), output.size()));
-  FfiAudioFrameDecodeInto result{};
-  if (decoded) {
-    result.present = true;
-    result.num_decoded_samples = decoded->num_decoded_samples;
-    result.speech_type = static_cast<std::int32_t>(decoded->speech_type);
-  }
-  return result;
-}
-
-std::int32_t audio_caller_decoder_sdk_scalar(rust::Box<RustCallerAudioDecoderCall> source, std::uint8_t kind) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  webrtc::AudioDecoder& sdk = decoder;
-  return kind == 0 ? sdk.SampleRateHz() : sdk.ErrorCode();
-}
-std::size_t audio_caller_decoder_sdk_channels(rust::Box<RustCallerAudioDecoderCall> source) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  const webrtc::AudioDecoder& sdk = decoder;
-  return sdk.Channels();
-}
-void audio_caller_decoder_sdk_reset(rust::Box<RustCallerAudioDecoderCall> source) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  webrtc::AudioDecoder& sdk = decoder;
-  sdk.Reset();
-}
-std::int32_t audio_caller_decoder_sdk_packet_duration(rust::Box<RustCallerAudioDecoderCall> source,
-    rust::Slice<const std::uint8_t> encoded, bool redundant) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  const webrtc::AudioDecoder& sdk = decoder;
-  return redundant ? sdk.PacketDurationRedundant(encoded.data(), encoded.size()) : sdk.PacketDuration(encoded.data(), encoded.size());
-}
-bool audio_caller_decoder_sdk_packet_fec(rust::Box<RustCallerAudioDecoderCall> source,
-    rust::Slice<const std::uint8_t> encoded) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  const webrtc::AudioDecoder& sdk = decoder;
-  return sdk.PacketHasFec(encoded.data(), encoded.size());
-}
-namespace {
-rust::Vec<FfiCallerParsedAudioFrame> ParseCallerDecoderSdk(CallerSdkAudioDecoder& decoder,
-    rust::Slice<const std::uint8_t> encoded, std::uint32_t timestamp) {
-  webrtc::AudioDecoder& sdk = decoder;
-  webrtc::Buffer payload(encoded.data(), encoded.size());
-  auto parsed = sdk.ParsePayload(std::move(payload), timestamp);
-  rust::Vec<FfiCallerParsedAudioFrame> result;
-  result.reserve(parsed.size());
-  for (auto& item : parsed) {
-    // Exact private constructor provenance: this decoder only creates the
-    // caller leaf above; no guessed decoder kind/format or stock frame bound.
-    auto owner = item.frame ? audio_caller_parsed_frame_from_sdk(
-        static_cast<CallerSdkEncodedAudioFrame&>(*item.frame).TakeSource())
-        : audio_caller_parsed_frame_null(decoder.source());
-    result.push_back({item.timestamp, item.priority, std::move(owner)});
-  }
-  // Every native frame retires here before its SDK decoder can retire; returned
-  // Rust leases independently retain actual caller decoder/environment state.
-  return result;
-}
-FfiAudioPlc GenerateCallerDecoderPlcSdk(CallerSdkAudioDecoder& decoder,
-    std::size_t requested, rust::Slice<const std::int16_t> prefix) {
-  webrtc::AudioDecoder& sdk = decoder;
-  webrtc::BufferT<std::int16_t> buffer(prefix.data(), prefix.size());
-  sdk.GeneratePlc(requested, &buffer);
-  FfiAudioPlc result{};
-  result.valid = true; // Callback/guard error remains in the independent receipt.
-  result.samples.reserve(buffer.size());
-  for (const auto sample : buffer) result.samples.push_back(sample);
-  return result;
-}
-} // namespace
-rust::Vec<FfiCallerParsedAudioFrame> audio_caller_decoder_sdk_parse(rust::Box<RustCallerAudioDecoderCall> source,
-    rust::Slice<const std::uint8_t> encoded, std::uint32_t timestamp) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  return ParseCallerDecoderSdk(decoder, encoded, timestamp);
-}
-FfiAudioPlc audio_caller_decoder_sdk_plc(rust::Box<RustCallerAudioDecoderCall> source,
-    std::size_t requested, rust::Slice<const std::int16_t> prefix) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  return GenerateCallerDecoderPlcSdk(decoder, requested, prefix);
-}
-std::int32_t audio_caller_decoder_sdk_legacy_refusal(rust::Box<RustCallerAudioDecoderCall> source,
-    bool redundant, rust::Slice<std::int16_t> output, std::int32_t& speech) noexcept {
-  CallerSdkAudioDecoder decoder(std::move(source));
-  webrtc::AudioDecoder& sdk = decoder;
-  auto native_speech = webrtc::AudioDecoder::kComfortNoise;
-  const auto result = redundant ? sdk.DecodeRedundant(nullptr, 0, 8000, output.size() * sizeof(std::int16_t), output.data(), &native_speech)
-      : sdk.Decode(nullptr, 0, 8000, output.size() * sizeof(std::int16_t), output.data(), &native_speech);
-  speech = static_cast<std::int32_t>(native_speech);
-  return result;
-}
-
-struct NativeCallerAudioDecoderProduct::State {
-  explicit State(rust::Box<RustCallerAudioDecoderCall> source)
-      : decoder(std::make_unique<CallerSdkAudioDecoder>(std::move(source))) {}
-  std::unique_ptr<CallerSdkAudioDecoder> decoder;
-};
-NativeCallerAudioDecoderProduct::NativeCallerAudioDecoderProduct(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeCallerAudioDecoderProduct::~NativeCallerAudioDecoderProduct() = default;
-std::unique_ptr<NativeCallerAudioDecoderProduct> audio_caller_decoder_product_new(rust::Box<RustCallerAudioDecoderCall> source) noexcept {
-  return std::make_unique<NativeCallerAudioDecoderProduct>(std::make_unique<NativeCallerAudioDecoderProduct::State>(std::move(source)));
-}
-std::int32_t audio_caller_decoder_product_scalar(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source, std::uint8_t kind) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  webrtc::AudioDecoder& sdk = decoder;
-  return kind == 0 ? sdk.SampleRateHz() : sdk.ErrorCode();
-}
-std::size_t audio_caller_decoder_product_channels(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  const webrtc::AudioDecoder& sdk = decoder;
-  return sdk.Channels();
-}
-void audio_caller_decoder_product_reset(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  webrtc::AudioDecoder& sdk = decoder;
-  sdk.Reset();
-}
-std::int32_t audio_caller_decoder_product_duration(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source, rust::Slice<const std::uint8_t> encoded, bool redundant) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  const webrtc::AudioDecoder& sdk = decoder;
-  return redundant ? sdk.PacketDurationRedundant(encoded.data(), encoded.size()) : sdk.PacketDuration(encoded.data(), encoded.size());
-}
-bool audio_caller_decoder_product_fec(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source, rust::Slice<const std::uint8_t> encoded) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  const webrtc::AudioDecoder& sdk = decoder;
-  return sdk.PacketHasFec(encoded.data(), encoded.size());
-}
-rust::Vec<FfiCallerParsedAudioFrame> audio_caller_decoder_product_parse(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source, rust::Slice<const std::uint8_t> encoded, std::uint32_t timestamp) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  return ParseCallerDecoderSdk(decoder, encoded, timestamp);
-}
-FfiAudioPlc audio_caller_decoder_product_plc(const NativeCallerAudioDecoderProduct& owner,
-    const RustCallerAudioDecoderCall& source, std::size_t requested, rust::Slice<const std::int16_t> prefix) noexcept {
-  auto& decoder = *owner.state()->decoder;
-  CallerSdkAudioDecoder::CallScope call(decoder, source);
-  return GenerateCallerDecoderPlcSdk(decoder, requested, prefix);
 }
 
 rust::Vec<std::uint8_t> audio_format_description(const FfiSdpAudioFormat& format) noexcept {

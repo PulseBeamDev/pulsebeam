@@ -97,14 +97,7 @@ fn application<R: SessionRuntime>(runtime: R, format: &SdpAudioFormat) -> Observ
     let encoders = AudioEncoderFactory::builtin().unwrap();
     let decoders = AudioDecoderFactory::builtin().unwrap();
     let encoder = encoders
-        .create(
-            &environment,
-            format,
-            &AudioEncoderOptions {
-                payload_type: 111,
-                codec_pair_id: None,
-            },
-        )
+        .create(&environment, format, 111)
         .unwrap()
         .expect("directly constructible native encoder, despite no advertisement");
     let decoder = decoders

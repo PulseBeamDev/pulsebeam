@@ -45,8 +45,6 @@ struct FfiAudioEncoderOutput;
 struct FfiBitrateAllocationUpdate;
 struct FfiParsedAudioFrames;
 struct FfiDecodedAudio;
-struct FfiAudioFrameDecodeInto;
-struct FfiCallerParsedAudioFrame;
 struct FfiAudioPacketInfo;
 struct FfiAudioPlc;
 class NativeEnvironment;
@@ -250,11 +248,6 @@ public:
   explicit NativeAudioEncoder(std::unique_ptr<State> state) noexcept;
   ~NativeAudioEncoder();
   State &state() const noexcept;
-  // Stored SDK envelope; state() resolves its exact original guarded backend.
-  webrtc::AudioEncoder &sdk_encoder() const noexcept;
-  bool forwarding() const noexcept;
-  // Consumes only a privately constructed forwarding envelope, not its origin.
-  std::unique_ptr<webrtc::AudioEncoder> take_sdk_encoder() noexcept;
 
 private:
   std::unique_ptr<State> state_;
@@ -268,7 +261,6 @@ public:
 private:
   std::shared_ptr<State> state_;
 };
-std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_observer(const NativeAudioEncoder &) noexcept;
 std::uint32_t audio_encoder_sdk_failure(const NativeAudioEncoderFailureObserver &) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> audio_encoder_sdk_failure_clone(const NativeAudioEncoderFailureObserver &) noexcept;
 class NativeInstalledAudioEncoderFactory final {
@@ -287,40 +279,6 @@ std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_installed_encoder_fact
 std::unique_ptr<NativeAudioEncoderFailureObserver> audio_installed_encoder_failure_observer(
     const NativeInstalledAudioEncoderFactory&) noexcept;
 
-struct AudioEncoderTransfer;
-std::unique_ptr<webrtc::AudioEncoder> audio_encoder_forward_to_sdk(rust::Box<AudioEncoderTransfer>) noexcept;
-std::unique_ptr<NativeAudioEncoder> audio_encoder_forward_product(rust::Box<AudioEncoderTransfer>) noexcept;
-struct RustAudioEncoderFactoryCall;
-class NativeAudioEncoderOptions;
-rust::Vec<FfiAudioCodecSpec> audio_caller_encoder_formats(rust::Box<RustAudioEncoderFactoryCall>) noexcept;
-FfiAudioEncoderQuery audio_caller_encoder_query(rust::Box<RustAudioEncoderFactoryCall>, const FfiSdpAudioFormat &) noexcept;
-std::unique_ptr<NativeAudioEncoder> audio_caller_encoder_create(rust::Box<RustAudioEncoderFactoryCall>,
-    const NativeEnvironment &, const FfiSdpAudioFormat &, const NativeAudioEncoderOptions &) noexcept;
-// Persistent standalone caller factories. State owns one refcounted SDK
-// adapter and its Rust registration. No SDK factory accessor/peer selection is
-// exposed: each synchronous operation uses a scoped, independently owned call.
-// Rust owners enforce serialization and same-registration requests. Raw C++
-// callers must likewise serialize and keep matching call borrows alive.
-class NativeCallerAudioEncoderFactory final {
-public:
-  struct State;
-  explicit NativeCallerAudioEncoderFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeCallerAudioEncoderFactory();
-  const std::unique_ptr<State> &state() const noexcept { return state_; }
-private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeCallerAudioEncoderFactory> audio_caller_encoder_factory_new(rust::Box<RustAudioEncoderFactoryCall>) noexcept;
-rust::Vec<FfiAudioCodecSpec> audio_caller_encoder_factory_formats(const NativeCallerAudioEncoderFactory &, const RustAudioEncoderFactoryCall &) noexcept;
-FfiAudioEncoderQuery audio_caller_encoder_factory_query(const NativeCallerAudioEncoderFactory &, const RustAudioEncoderFactoryCall &, const FfiSdpAudioFormat &) noexcept;
-std::unique_ptr<NativeAudioEncoder> audio_caller_encoder_factory_create(const NativeCallerAudioEncoderFactory &, const RustAudioEncoderFactoryCall &,
-    const NativeEnvironment &, const FfiSdpAudioFormat &, const NativeAudioEncoderOptions &) noexcept;
-// Private regression witnesses that enter the actual SDK forwarding virtuals.
-FfiAudioEncoderOutput audio_encoder_forward_encode_sdk(const NativeAudioEncoder &,
-    std::uint32_t timestamp, rust::Slice<const std::int16_t> audio, rust::Slice<const std::uint8_t> prefix) noexcept;
-void audio_encoder_forward_target_sdk(const NativeAudioEncoder &, std::int32_t bitrate) noexcept;
-void audio_encoder_forward_loss_sdk(const NativeAudioEncoder &, float fraction) noexcept;
-
 class NativeAudioDecoderFactory final {
 public:
   struct State;
@@ -333,36 +291,6 @@ private:
   std::unique_ptr<State> state_;
 };
 
-class NativeAudioCodecPairId final {
-public:
-  NativeAudioCodecPairId() noexcept;
-  explicit NativeAudioCodecPairId(webrtc::AudioCodecPairId value) noexcept;
-  const webrtc::AudioCodecPairId &value() const noexcept;
-
-private:
-  webrtc::AudioCodecPairId value_;
-};
-std::unique_ptr<NativeAudioCodecPairId> audio_codec_pair_id_create() noexcept;
-std::unique_ptr<NativeAudioCodecPairId> audio_codec_pair_id_copy(const NativeAudioCodecPairId &) noexcept;
-std::uint64_t
-audio_codec_pair_id_numeric(const NativeAudioCodecPairId &id) noexcept;
-
-class NativeAudioEncoderOptions final {
-public:
-  NativeAudioEncoderOptions() = default;
-  explicit NativeAudioEncoderOptions(webrtc::AudioEncoderFactory::Options value) : value_(std::move(value)) {}
-  const webrtc::AudioEncoderFactory::Options &value() const noexcept { return value_; }
-  webrtc::AudioEncoderFactory::Options &value() noexcept { return value_; }
-private:
-  webrtc::AudioEncoderFactory::Options value_;
-};
-std::unique_ptr<NativeAudioEncoderOptions> audio_encoder_options_default() noexcept;
-std::unique_ptr<NativeAudioEncoderOptions> audio_encoder_options_copy(const NativeAudioEncoderOptions &) noexcept;
-void audio_encoder_options_assign(NativeAudioEncoderOptions &, const NativeAudioEncoderOptions &) noexcept;
-std::int32_t audio_encoder_options_payload_type(const NativeAudioEncoderOptions &) noexcept;
-void audio_encoder_options_set_payload_type(NativeAudioEncoderOptions &, std::int32_t) noexcept;
-std::unique_ptr<NativeAudioCodecPairId> audio_encoder_options_pair_id(const NativeAudioEncoderOptions &) noexcept;
-void audio_encoder_options_set_pair_id(NativeAudioEncoderOptions &, const std::unique_ptr<NativeAudioCodecPairId> &) noexcept;
 
 // Current owning decoder/frame resources, not the obsolete raw Decode/Plc API.
 class NativeAudioDecoder final {
@@ -375,37 +303,6 @@ public:
 private:
   std::shared_ptr<State> state_;
 };
-// Non-consuming handoff preflight, not permission to detach the backend or
-// discard its environment/provenance. Native parsed-frame owners must be gone.
-bool audio_decoder_factory_transfer_ready(const NativeAudioDecoder &decoder) noexcept;
-std::size_t audio_decoder_forwarded_frame_count(const NativeAudioDecoder &decoder) noexcept;
-struct AudioDecoderTransfer;
-// Actual SDK-derived product, retaining the complete native wrapper and Rust
-// environment lease. Not permission to install an arbitrary factory/consumer.
-std::unique_ptr<webrtc::AudioDecoder> audio_decoder_forward_to_sdk(rust::Box<AudioDecoderTransfer> owner) noexcept;
-std::unique_ptr<NativeAudioDecoder> audio_decoder_forward_product(rust::Box<AudioDecoderTransfer> owner) noexcept;
-struct RustAudioDecoderFactoryCall;
-rust::Vec<FfiAudioCodecSpec> audio_caller_decoder_formats(rust::Box<RustAudioDecoderFactoryCall> source) noexcept;
-bool audio_caller_decoder_supported(rust::Box<RustAudioDecoderFactoryCall> source, const FfiSdpAudioFormat &format) noexcept;
-std::unique_ptr<NativeAudioDecoder> audio_caller_decoder_create(rust::Box<RustAudioDecoderFactoryCall> source,
-    const NativeEnvironment &environment, const FfiSdpAudioFormat &format,
-    bool compatibility, const std::unique_ptr<NativeAudioCodecPairId> &pair) noexcept;
-
-class NativeCallerAudioDecoderFactory final {
-public:
-  struct State;
-  explicit NativeCallerAudioDecoderFactory(std::unique_ptr<State> state) noexcept;
-  ~NativeCallerAudioDecoderFactory();
-  const std::unique_ptr<State> &state() const noexcept { return state_; }
-private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeCallerAudioDecoderFactory> audio_caller_decoder_factory_new(rust::Box<RustAudioDecoderFactoryCall>) noexcept;
-rust::Vec<FfiAudioCodecSpec> audio_caller_decoder_factory_formats(const NativeCallerAudioDecoderFactory &, const RustAudioDecoderFactoryCall &) noexcept;
-bool audio_caller_decoder_factory_supported(const NativeCallerAudioDecoderFactory &, const RustAudioDecoderFactoryCall &, const FfiSdpAudioFormat &) noexcept;
-std::unique_ptr<NativeAudioDecoder> audio_caller_decoder_factory_create(const NativeCallerAudioDecoderFactory &, const RustAudioDecoderFactoryCall &,
-    const NativeEnvironment &, const FfiSdpAudioFormat &, bool compatibility, const std::unique_ptr<NativeAudioCodecPairId> &) noexcept;
-
 class NativeDecodableAudioFrame final {
 public:
   struct State;
@@ -420,10 +317,6 @@ FfiAudioDecoderCreation
 audio_decoder_create(const NativeAudioDecoderFactory &factory,
                      const NativeEnvironment &environment,
                      const FfiSdpAudioFormat &format) noexcept;
-FfiAudioDecoderCreation audio_decoder_create_with_pair_id(
-    const NativeAudioDecoderFactory &factory,
-    const NativeEnvironment &environment, const FfiSdpAudioFormat &format,
-    const std::unique_ptr<NativeAudioCodecPairId> &pair_id) noexcept;
 std::int32_t
 audio_decoder_sample_rate(const NativeAudioDecoder &decoder) noexcept;
 std::size_t audio_decoder_channels(const NativeAudioDecoder &decoder) noexcept;
@@ -446,43 +339,6 @@ audio_frame_duration(const NativeDecodableAudioFrame &frame) noexcept;
 bool audio_frame_is_dtx(const NativeDecodableAudioFrame &frame) noexcept;
 FfiDecodedAudio
 audio_frame_decode(const NativeDecodableAudioFrame &frame) noexcept;
-// Standalone actual SDK EncodedAudioFrame virtuals. The owned Rust call retains
-// the caller frame/decoder lease and a fresh receipt; no native decoder or NetEq
-// installation is implied. Decode uses the supplied span, never a stock bound.
-struct RustCallerAudioFrameCall;
-std::size_t audio_caller_frame_sdk_duration(rust::Box<RustCallerAudioFrameCall>) noexcept;
-bool audio_caller_frame_sdk_dtx(rust::Box<RustCallerAudioFrameCall>) noexcept;
-FfiAudioFrameDecodeInto audio_caller_frame_sdk_decode(rust::Box<RustCallerAudioFrameCall>, rust::Slice<std::int16_t> output) noexcept;
-struct RustCallerAudioDecoderCall;
-std::int32_t audio_caller_decoder_sdk_scalar(rust::Box<RustCallerAudioDecoderCall>, std::uint8_t kind) noexcept;
-std::size_t audio_caller_decoder_sdk_channels(rust::Box<RustCallerAudioDecoderCall>) noexcept;
-void audio_caller_decoder_sdk_reset(rust::Box<RustCallerAudioDecoderCall>) noexcept;
-std::int32_t audio_caller_decoder_sdk_packet_duration(rust::Box<RustCallerAudioDecoderCall>, rust::Slice<const std::uint8_t>, bool redundant) noexcept;
-bool audio_caller_decoder_sdk_packet_fec(rust::Box<RustCallerAudioDecoderCall>, rust::Slice<const std::uint8_t>) noexcept;
-rust::Vec<FfiCallerParsedAudioFrame> audio_caller_decoder_sdk_parse(rust::Box<RustCallerAudioDecoderCall>, rust::Slice<const std::uint8_t>, std::uint32_t timestamp) noexcept;
-FfiAudioPlc audio_caller_decoder_sdk_plc(rust::Box<RustCallerAudioDecoderCall>, std::size_t requested, rust::Slice<const std::int16_t> prefix) noexcept;
-// Persistent standalone SDK decoder. Rust owner enforces same-root requests,
-// serialized dispatch and synchronous borrows; raw C++ callers must do likewise.
-// No native decoder accessor or factory/NetEq selection is exposed.
-class NativeCallerAudioDecoderProduct final {
-public:
-  struct State;
-  explicit NativeCallerAudioDecoderProduct(std::unique_ptr<State> state) noexcept;
-  ~NativeCallerAudioDecoderProduct();
-  const std::unique_ptr<State> &state() const noexcept { return state_; }
-private:
-  std::unique_ptr<State> state_;
-};
-std::unique_ptr<NativeCallerAudioDecoderProduct> audio_caller_decoder_product_new(rust::Box<RustCallerAudioDecoderCall>) noexcept;
-std::int32_t audio_caller_decoder_product_scalar(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &, std::uint8_t kind) noexcept;
-std::size_t audio_caller_decoder_product_channels(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &) noexcept;
-void audio_caller_decoder_product_reset(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &) noexcept;
-std::int32_t audio_caller_decoder_product_duration(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &, rust::Slice<const std::uint8_t>, bool redundant) noexcept;
-bool audio_caller_decoder_product_fec(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &, rust::Slice<const std::uint8_t>) noexcept;
-rust::Vec<FfiCallerParsedAudioFrame> audio_caller_decoder_product_parse(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &, rust::Slice<const std::uint8_t>, std::uint32_t timestamp) noexcept;
-FfiAudioPlc audio_caller_decoder_product_plc(const NativeCallerAudioDecoderProduct &, const RustCallerAudioDecoderCall &, std::size_t requested, rust::Slice<const std::int16_t> prefix) noexcept;
-// Private regression witness only; not a public Rust legacy Decode surface.
-std::int32_t audio_caller_decoder_sdk_legacy_refusal(rust::Box<RustCallerAudioDecoderCall>, bool redundant, rust::Slice<std::int16_t>, std::int32_t &speech) noexcept;
 
 std::unique_ptr<NativeVideoEncoderFactory>
 new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory) noexcept;
@@ -516,11 +372,7 @@ audio_encoder_query(const NativeAudioEncoderFactory &factory,
 FfiAudioEncoderCreation audio_encoder_create(
     const NativeAudioEncoderFactory &factory,
     const NativeEnvironment &environment, const FfiSdpAudioFormat &format,
-    std::int32_t payload_type,
-    const std::unique_ptr<NativeAudioCodecPairId> &pair_id) noexcept;
-FfiAudioEncoderCreation audio_encoder_create_with_options(
-    const NativeAudioEncoderFactory &factory, const NativeEnvironment &environment,
-    const FfiSdpAudioFormat &format, const NativeAudioEncoderOptions &options) noexcept;
+    std::int32_t payload_type) noexcept;
 FfiAudioEncoderInfo
 audio_encoder_info(const NativeAudioEncoder &encoder) noexcept;
 FfiAudioEncoderRange

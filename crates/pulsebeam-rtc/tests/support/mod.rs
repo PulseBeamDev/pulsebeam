@@ -25,19 +25,19 @@ use pulsebeam_rtc::{
     RtcConnection, RtpPacket, RtpWrite, SdpOffer, TransmitTarget, WriteError,
 };
 use pulsebeam_rtc_simulation::{
-    AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ControlledSimulatedNetwork,
-    DataChannelConfiguration, DataChannelMessage, DataChannelMessageKind, DataChannelSendResult,
-    DataChannelState, DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedAudioFrame,
-    EncodedImage, EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit,
-    EncodedVideoBuffer, EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials,
-    ManagedRuntime, NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress,
-    NetworkEndpoint, NetworkError, OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings,
-    PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame,
-    RawVideoPlaneKind, RawVideoSamples, RtpHeaderExtensionDirection, RtpTransceiverDirection,
-    SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent,
-    SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld,
-    SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer, explicit_offer,
-    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
+    AudioDecoderFactory, AudioEncoderFactory, ControlledSimulatedNetwork, DataChannelConfiguration,
+    DataChannelMessage, DataChannelMessageKind, DataChannelSendResult, DataChannelState,
+    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage,
+    EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer,
+    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime,
+    NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError,
+    OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
+    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
+    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session,
+    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
+    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
+    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
+    stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -2941,14 +2941,7 @@ pub fn stock_opus_packet() -> Vec<u8> {
     let env = Environment::builder().build().expect("encoder environment");
     let factory = AudioEncoderFactory::builtin().expect("stock encoder factory");
     let encoder = factory
-        .create(
-            &env,
-            &mono_opus(),
-            &AudioEncoderOptions {
-                payload_type: 111,
-                codec_pair_id: None,
-            },
-        )
+        .create(&env, &mono_opus(), 111)
         .expect("stock Opus encoder")
         .expect("mono Opus support");
     let pcm: Vec<i16> = (0..480)

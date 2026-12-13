@@ -48,7 +48,6 @@ rtc_static_library("pulsebeam") {
   ]
   sources = [
     "pulsebeam-webrtc-sys/native/audio.cc",
-    "pulsebeam-webrtc-sys/native/audio_device.cc",
     "pulsebeam-webrtc-sys/native/clock.cc",
     "pulsebeam-webrtc-sys/native/codec.cc",
     "pulsebeam-webrtc-sys/native/data_channel.cc",

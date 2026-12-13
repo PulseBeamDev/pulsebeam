@@ -1,7 +1,7 @@
 use native_test_support::Shared;
 use pulsebeam_webrtc_sys::{
-    AudioCodecPairId, AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioSpeechType,
-    CodecError, DecodableAudioFrame, Environment, FieldTrials, SdpAudioFormat,
+    AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioSpeechType, CodecError,
+    DecodableAudioFrame, Environment, FieldTrials, SdpAudioFormat,
 };
 
 fn opus(stereo: bool) -> SdpAudioFormat {
@@ -65,39 +65,6 @@ fn owning_factory_creation_preserves_optional_native_results_and_parser_errors()
     // IsSupportedDecoder accepts this, but libopus's constructor returns null.
     assert!(factory.is_supported_decoder(&multi).unwrap());
     assert!(factory.create(&env, &multi).unwrap().is_none());
-}
-
-#[test]
-fn pair_identity_is_native_generated_and_both_factory_overloads_remain_callable() {
-    fn send_sync<T: Send + Sync>() {}
-    send_sync::<AudioCodecPairId>();
-    let id = AudioCodecPairId::create();
-    let other = AudioCodecPairId::create();
-    let retained = id.clone();
-    assert_eq!(id, retained);
-    assert_ne!(id, other);
-    assert_eq!(
-        id.cmp(&other),
-        id.numeric_representation()
-            .cmp(&other.numeric_representation())
-    );
-    let env = Environment::builder().build().unwrap();
-    for factory in [
-        AudioDecoderFactory::builtin().unwrap(),
-        AudioDecoderFactory::builtin_opus().unwrap(),
-    ] {
-        for pair in [None, Some(&id)] {
-            let decoder = factory
-                .create_with_codec_pair_id(&env, &opus(false), pair)
-                .unwrap()
-                .unwrap();
-            assert_eq!((decoder.sample_rate_hz(), decoder.channels()), (48_000, 1));
-        }
-    }
-    drop((id, other));
-    std::thread::spawn(move || retained.numeric_representation())
-        .join()
-        .unwrap();
 }
 
 #[test]

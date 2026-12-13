@@ -1,9 +1,9 @@
 #![allow(clippy::expect_used, reason = "controlled test world invariants")]
 
 pub use pulsebeam_webrtc_sys::{
-    AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ConnectionState,
-    ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent, DataChannelMessage,
-    DataChannelMessageKind, DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
+    AudioDecoderFactory, AudioEncoderFactory, ConnectionState, ControlledSimulatedNetwork,
+    DataChannelConfiguration, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,
+    DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
     DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage, EncodedImageFrameType,
     EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer, EncodedVideoCodec,
     EncodedVideoMetadata, Environment, FieldTrials, IceGatheringState, ManagedRuntime, MediaType,

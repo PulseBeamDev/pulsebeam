@@ -466,16 +466,6 @@ pub(super) mod ffi {
         speech_type: i32,
         samples: Vec<i16>,
     }
-    struct FfiAudioFrameDecodeInto {
-        present: bool,
-        num_decoded_samples: usize,
-        speech_type: i32,
-    }
-    struct FfiCallerParsedAudioFrame {
-        timestamp: u32,
-        priority: i32,
-        transfer: Box<RustCallerParsedFrame>,
-    }
     struct FfiAudioPacketInfo {
         valid: bool,
         duration: i32,
@@ -1112,69 +1102,16 @@ pub(super) mod ffi {
         checksum: u64,
     }
 
-    struct FfiAudioDevicePcm {
-        frames: usize,
-        bytes_per_frame: usize,
-        channels: usize,
-        rate: i64,
-        bits: i32,
-        delay_ms: u32,
-        clock_drift: i32,
-        mic_level: u32,
-        key_pressed: bool,
-        capture_time_present: bool,
-        capture_time_ns: i64,
-    }
-    struct FfiAudioDeviceCallbackResult {
-        failed: bool,
-        status: i32,
-        frames: usize,
-        mic_level: u32,
-        elapsed_ms: i64,
-        ntp_ms: i64,
-    }
-    struct FfiNativeAudioDeviceCreation {
-        layer: u8,
-    }
-    struct FfiAudioDeviceResult {
-        status: i32,
-        int_value: u32,
-        bool_value: bool,
-    }
-    struct FfiAudioDeviceName {
-        status: i32,
-        name: Vec<u8>,
-        guid: Vec<u8>,
-    }
-    struct FfiAudioDeviceStatistics {
-        present: bool,
-        synthesized_samples_duration_s: f64,
-        synthesized_samples_events: u64,
-        total_samples_duration_s: f64,
-        total_playout_delay_s: f64,
-        total_samples_count: u64,
-        dropped_samples_duration_s: f64,
-        dropped_samples_events: u64,
-        total_capture_samples_duration_s: f64,
-        total_capture_delay_s: f64,
-        total_capture_samples_count: u64,
+    #[derive(Debug, PartialEq, Eq)]
+    enum AudioDeviceLayer {
+        Headless,
+        PlatformDefault,
+        LinuxAlsa,
+        LinuxPulse,
+        Dummy,
     }
     extern "Rust" {
         fn copy_native_bytes(data: &[u8]) -> Vec<u8>;
-        type RustAudioDeviceCallbacks;
-        fn audio_device_callbacks_dispose(callbacks: &mut RustAudioDeviceCallbacks);
-        fn audio_device_callbacks_invalid(callbacks: &RustAudioDeviceCallbacks, operation: u8);
-        fn audio_device_recorded(
-            callbacks: &RustAudioDeviceCallbacks,
-            pcm: FfiAudioDevicePcm,
-            data: &[u8],
-        ) -> FfiAudioDeviceCallbackResult;
-        fn audio_device_render(
-            callbacks: &RustAudioDeviceCallbacks,
-            pcm: FfiAudioDevicePcm,
-            pull: bool,
-            data: &mut [u8],
-        ) -> FfiAudioDeviceCallbackResult;
         type RustDesktopMemoryFactory;
         type RustDesktopMemoryLease;
         fn desktop_memory_factory_present(source: &RustDesktopMemoryFactory) -> bool;
@@ -1217,98 +1154,6 @@ pub(super) mod ffi {
             rotation: u16,
             capture_time: i64,
         ) -> i32;
-        type RustCallerAudioDecoderCall;
-        type RustCallerParsedFrame;
-        fn audio_caller_decoder_scalar_callback(
-            source: &RustCallerAudioDecoderCall,
-            kind: u8,
-        ) -> i32;
-        fn audio_caller_decoder_channels_callback(source: &RustCallerAudioDecoderCall) -> usize;
-        fn audio_caller_decoder_reset_callback(source: &RustCallerAudioDecoderCall);
-        fn audio_caller_decoder_packet_duration_callback(
-            source: &RustCallerAudioDecoderCall,
-            encoded: &[u8],
-            redundant: bool,
-        ) -> i32;
-        fn audio_caller_decoder_packet_fec_callback(
-            source: &RustCallerAudioDecoderCall,
-            encoded: &[u8],
-        ) -> bool;
-        fn audio_caller_decoder_parse_callback(
-            source: &RustCallerAudioDecoderCall,
-            encoded: Vec<u8>,
-            timestamp: u32,
-        ) -> Vec<FfiCallerParsedAudioFrame>;
-        fn audio_caller_parsed_frame_present(source: &RustCallerParsedFrame) -> bool;
-        fn audio_caller_parsed_frame_bind(
-            source: Box<RustCallerParsedFrame>,
-        ) -> Box<RustCallerAudioFrameCall>;
-        fn audio_caller_parsed_frame_from_sdk(
-            source: Box<RustCallerAudioFrameCall>,
-        ) -> Box<RustCallerParsedFrame>;
-        fn audio_caller_parsed_frame_null(
-            source: &RustCallerAudioDecoderCall,
-        ) -> Box<RustCallerParsedFrame>;
-        fn audio_caller_decoder_plc_callback(
-            source: &RustCallerAudioDecoderCall,
-            requested: usize,
-            prefix: &[i16],
-        ) -> FfiAudioPlc;
-        fn audio_caller_decoder_plc_capacity(source: &RustCallerAudioDecoderCall) -> usize;
-        fn audio_caller_decoder_compatibility_refused(source: &RustCallerAudioDecoderCall);
-        fn audio_caller_decoder_plc_invalid(source: &RustCallerAudioDecoderCall);
-        type RustCallerAudioFrameCall;
-        fn audio_caller_frame_duration_callback(source: &RustCallerAudioFrameCall) -> usize;
-        fn audio_caller_frame_dtx_callback(source: &RustCallerAudioFrameCall) -> bool;
-        fn audio_caller_frame_decode_callback(
-            source: &RustCallerAudioFrameCall,
-            capacity: usize,
-        ) -> FfiDecodedAudio;
-        fn audio_caller_frame_guard_error(source: &RustCallerAudioFrameCall, kind: u8);
-        type RustAudioEncoderFactoryCall;
-        fn audio_caller_encoder_environment(
-            source: &RustAudioEncoderFactoryCall,
-        ) -> UniquePtr<NativeEnvironment>;
-        fn audio_caller_encoder_formats_callback(
-            source: &RustAudioEncoderFactoryCall,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_encoder_query_callback(
-            source: &RustAudioEncoderFactoryCall,
-            format: FfiSdpAudioFormat,
-        ) -> FfiAudioEncoderQuery;
-        fn audio_caller_encoder_create_callback(
-            source: &RustAudioEncoderFactoryCall,
-            environment: UniquePtr<NativeEnvironment>,
-            format: FfiSdpAudioFormat,
-            options: UniquePtr<NativeAudioEncoderOptions>,
-        ) -> UniquePtr<NativeAudioEncoder>;
-        fn audio_caller_encoder_transfer_failed(source: &RustAudioEncoderFactoryCall);
-        type RustAudioDecoderFactoryCall;
-        fn audio_caller_decoder_environment(
-            source: &RustAudioDecoderFactoryCall,
-        ) -> UniquePtr<NativeEnvironment>;
-        fn audio_caller_decoder_formats_callback(
-            source: &RustAudioDecoderFactoryCall,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_decoder_supported_callback(
-            source: &RustAudioDecoderFactoryCall,
-            format: FfiSdpAudioFormat,
-        ) -> bool;
-        fn audio_caller_decoder_create_callback(
-            source: &RustAudioDecoderFactoryCall,
-            environment: UniquePtr<NativeEnvironment>,
-            format: FfiSdpAudioFormat,
-            compatibility: bool,
-            pair: UniquePtr<NativeAudioCodecPairId>,
-        ) -> UniquePtr<NativeAudioDecoder>;
-        fn audio_caller_decoder_transfer_failed(
-            source: &RustAudioDecoderFactoryCall,
-            compatibility: bool,
-        );
-        type AudioEncoderTransfer;
-        fn audio_encoder_transfer_native(source: &AudioEncoderTransfer) -> &NativeAudioEncoder;
-        type AudioDecoderTransfer;
-        fn audio_decoder_transfer_native(source: &AudioDecoderTransfer) -> &NativeAudioDecoder;
         type RustFrameTransformerProvider;
         fn frame_transformer_provider_transform(
             provider: &RustFrameTransformerProvider,
@@ -1901,38 +1746,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/event_log.h");
         include!("pulsebeam-webrtc-sys/native/network.h");
         include!("pulsebeam-webrtc-sys/native/codec.h");
-        include!("pulsebeam-webrtc-sys/native/audio_device.h");
-        type NativeAudioDevice;
-        type NativeAudioTransport;
-        fn audio_transport_new(
-            callbacks: Box<RustAudioDeviceCallbacks>,
-        ) -> UniquePtr<NativeAudioTransport>;
-        fn audio_device_register_transport(
-            device: Pin<&mut NativeAudioDevice>,
-            transport: UniquePtr<NativeAudioTransport>,
-            error: &mut u8,
-        ) -> i32;
-        fn audio_device_from_factory(
-            factory: &NativePeerConnectionFactory,
-        ) -> UniquePtr<NativeAudioDevice>;
-        fn audio_device_new(
-            environment: &NativeEnvironment,
-            worker: &NativeThread,
-            layer: u8,
-            error: &mut u8,
-        ) -> UniquePtr<NativeAudioDevice>;
-        fn audio_device_call(
-            device: Pin<&mut NativeAudioDevice>,
-            operation: u8,
-            argument: u32,
-        ) -> FfiAudioDeviceResult;
-        fn audio_device_name(
-            device: Pin<&mut NativeAudioDevice>,
-            recording: bool,
-            index: u16,
-        ) -> FfiAudioDeviceName;
-        fn audio_device_statistics(device: Pin<&mut NativeAudioDevice>)
-        -> FfiAudioDeviceStatistics;
         include!("pulsebeam-webrtc-sys/native/video_codec_callbacks.h");
         type NativeDecodedImageSink;
         type NativeEncodedImageSink;
@@ -2170,74 +1983,7 @@ pub(super) mod ffi {
         type NativeAudioEncoder;
         type NativeAudioDecoderFactory;
         type NativeAudioDecoder;
-        fn audio_decoder_factory_transfer_ready(decoder: &NativeAudioDecoder) -> bool;
-        fn audio_decoder_forwarded_frame_count(decoder: &NativeAudioDecoder) -> usize;
-        fn audio_decoder_forward_product(
-            owner: Box<AudioDecoderTransfer>,
-        ) -> UniquePtr<NativeAudioDecoder>;
-        type NativeCallerAudioDecoderFactory;
-        fn audio_caller_decoder_factory_new(
-            owner: Box<RustAudioDecoderFactoryCall>,
-        ) -> UniquePtr<NativeCallerAudioDecoderFactory>;
-        fn audio_caller_decoder_factory_formats(
-            handle: &NativeCallerAudioDecoderFactory,
-            call: &RustAudioDecoderFactoryCall,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_decoder_factory_supported(
-            handle: &NativeCallerAudioDecoderFactory,
-            call: &RustAudioDecoderFactoryCall,
-            format: &FfiSdpAudioFormat,
-        ) -> bool;
-        fn audio_caller_decoder_factory_create(
-            handle: &NativeCallerAudioDecoderFactory,
-            call: &RustAudioDecoderFactoryCall,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            compatibility: bool,
-            pair: &UniquePtr<NativeAudioCodecPairId>,
-        ) -> UniquePtr<NativeAudioDecoder>;
-        fn audio_caller_decoder_formats(
-            source: Box<RustAudioDecoderFactoryCall>,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_decoder_supported(
-            source: Box<RustAudioDecoderFactoryCall>,
-            format: &FfiSdpAudioFormat,
-        ) -> bool;
-        fn audio_caller_decoder_create(
-            source: Box<RustAudioDecoderFactoryCall>,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            compatibility: bool,
-            pair: &UniquePtr<NativeAudioCodecPairId>,
-        ) -> UniquePtr<NativeAudioDecoder>;
         type NativeDecodableAudioFrame;
-        type NativeAudioCodecPairId;
-        type NativeAudioEncoderOptions;
-        fn audio_encoder_options_default() -> UniquePtr<NativeAudioEncoderOptions>;
-        fn audio_encoder_options_copy(
-            source: &NativeAudioEncoderOptions,
-        ) -> UniquePtr<NativeAudioEncoderOptions>;
-        fn audio_encoder_options_assign(
-            target: Pin<&mut NativeAudioEncoderOptions>,
-            source: &NativeAudioEncoderOptions,
-        );
-        fn audio_encoder_options_payload_type(source: &NativeAudioEncoderOptions) -> i32;
-        fn audio_encoder_options_set_payload_type(
-            target: Pin<&mut NativeAudioEncoderOptions>,
-            value: i32,
-        );
-        fn audio_encoder_options_pair_id(
-            source: &NativeAudioEncoderOptions,
-        ) -> UniquePtr<NativeAudioCodecPairId>;
-        fn audio_encoder_options_set_pair_id(
-            target: Pin<&mut NativeAudioEncoderOptions>,
-            pair: &UniquePtr<NativeAudioCodecPairId>,
-        );
-        fn audio_codec_pair_id_create() -> UniquePtr<NativeAudioCodecPairId>;
-        fn audio_codec_pair_id_copy(
-            source: &NativeAudioCodecPairId,
-        ) -> UniquePtr<NativeAudioCodecPairId>;
-        fn audio_codec_pair_id_numeric(id: &NativeAudioCodecPairId) -> u64;
         type NativeRawVideoFrame;
         type NativeRawVideoBuffer;
         type NativeWritableI420;
@@ -3383,66 +3129,12 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             format: &FfiSdpAudioFormat,
             payload_type: i32,
-            pair_id: &UniquePtr<NativeAudioCodecPairId>,
-        ) -> FfiAudioEncoderCreation;
-        fn audio_encoder_create_with_options(
-            factory: &NativeAudioEncoderFactory,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            options: &NativeAudioEncoderOptions,
         ) -> FfiAudioEncoderCreation;
         type NativeAudioEncoderFailureObserver;
-        fn audio_encoder_sdk_failure_observer(
-            encoder: &NativeAudioEncoder,
-        ) -> UniquePtr<NativeAudioEncoderFailureObserver>;
         fn audio_encoder_sdk_failure(source: &NativeAudioEncoderFailureObserver) -> u32;
         fn audio_encoder_sdk_failure_clone(
             source: &NativeAudioEncoderFailureObserver,
         ) -> UniquePtr<NativeAudioEncoderFailureObserver>;
-        fn audio_encoder_forward_product(
-            source: Box<AudioEncoderTransfer>,
-        ) -> UniquePtr<NativeAudioEncoder>;
-        type NativeCallerAudioEncoderFactory;
-        fn audio_caller_encoder_factory_new(
-            owner: Box<RustAudioEncoderFactoryCall>,
-        ) -> UniquePtr<NativeCallerAudioEncoderFactory>;
-        fn audio_caller_encoder_factory_formats(
-            handle: &NativeCallerAudioEncoderFactory,
-            call: &RustAudioEncoderFactoryCall,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_encoder_factory_query(
-            handle: &NativeCallerAudioEncoderFactory,
-            call: &RustAudioEncoderFactoryCall,
-            format: &FfiSdpAudioFormat,
-        ) -> FfiAudioEncoderQuery;
-        fn audio_caller_encoder_factory_create(
-            handle: &NativeCallerAudioEncoderFactory,
-            call: &RustAudioEncoderFactoryCall,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            options: &NativeAudioEncoderOptions,
-        ) -> UniquePtr<NativeAudioEncoder>;
-        fn audio_caller_encoder_formats(
-            source: Box<RustAudioEncoderFactoryCall>,
-        ) -> Vec<FfiAudioCodecSpec>;
-        fn audio_caller_encoder_query(
-            source: Box<RustAudioEncoderFactoryCall>,
-            format: &FfiSdpAudioFormat,
-        ) -> FfiAudioEncoderQuery;
-        fn audio_caller_encoder_create(
-            source: Box<RustAudioEncoderFactoryCall>,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            options: &NativeAudioEncoderOptions,
-        ) -> UniquePtr<NativeAudioEncoder>;
-        fn audio_encoder_forward_encode_sdk(
-            source: &NativeAudioEncoder,
-            timestamp: u32,
-            audio: &[i16],
-            prefix: &[u8],
-        ) -> FfiAudioEncoderOutput;
-        fn audio_encoder_forward_target_sdk(source: &NativeAudioEncoder, bitrate: i32);
-        fn audio_encoder_forward_loss_sdk(source: &NativeAudioEncoder, fraction: f32);
         fn audio_encoder_info(encoder: &NativeAudioEncoder) -> FfiAudioEncoderInfo;
         fn audio_encoder_frame_length_range(encoder: &NativeAudioEncoder) -> FfiAudioEncoderRange;
         fn audio_encoder_bitrate_range(encoder: &NativeAudioEncoder) -> FfiAudioEncoderRange;
@@ -3481,12 +3173,6 @@ pub(super) mod ffi {
             environment: &NativeEnvironment,
             format: &FfiSdpAudioFormat,
         ) -> FfiAudioDecoderCreation;
-        fn audio_decoder_create_with_pair_id(
-            factory: &NativeAudioDecoderFactory,
-            environment: &NativeEnvironment,
-            format: &FfiSdpAudioFormat,
-            pair_id: &UniquePtr<NativeAudioCodecPairId>,
-        ) -> FfiAudioDecoderCreation;
         fn audio_decoder_sample_rate(decoder: &NativeAudioDecoder) -> i32;
         fn audio_decoder_channels(decoder: &NativeAudioDecoder) -> usize;
         fn audio_decoder_reset(decoder: &NativeAudioDecoder);
@@ -3508,83 +3194,6 @@ pub(super) mod ffi {
         fn audio_frame_duration(frame: &NativeDecodableAudioFrame) -> usize;
         fn audio_frame_is_dtx(frame: &NativeDecodableAudioFrame) -> bool;
         fn audio_frame_decode(frame: &NativeDecodableAudioFrame) -> FfiDecodedAudio;
-        fn audio_caller_frame_sdk_duration(source: Box<RustCallerAudioFrameCall>) -> usize;
-        fn audio_caller_frame_sdk_dtx(source: Box<RustCallerAudioFrameCall>) -> bool;
-        fn audio_caller_frame_sdk_decode(
-            source: Box<RustCallerAudioFrameCall>,
-            output: &mut [i16],
-        ) -> FfiAudioFrameDecodeInto;
-        type NativeCallerAudioDecoderProduct;
-        fn audio_caller_decoder_product_new(
-            owner: Box<RustCallerAudioDecoderCall>,
-        ) -> UniquePtr<NativeCallerAudioDecoderProduct>;
-        fn audio_caller_decoder_product_scalar(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-            kind: u8,
-        ) -> i32;
-        fn audio_caller_decoder_product_channels(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-        ) -> usize;
-        fn audio_caller_decoder_product_reset(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-        );
-        fn audio_caller_decoder_product_duration(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-            encoded: &[u8],
-            redundant: bool,
-        ) -> i32;
-        fn audio_caller_decoder_product_fec(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-            encoded: &[u8],
-        ) -> bool;
-        fn audio_caller_decoder_product_parse(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-            encoded: &[u8],
-            timestamp: u32,
-        ) -> Vec<FfiCallerParsedAudioFrame>;
-        fn audio_caller_decoder_product_plc(
-            owner: &NativeCallerAudioDecoderProduct,
-            call: &RustCallerAudioDecoderCall,
-            requested: usize,
-            prefix: &[i16],
-        ) -> FfiAudioPlc;
-        fn audio_caller_decoder_sdk_scalar(
-            source: Box<RustCallerAudioDecoderCall>,
-            kind: u8,
-        ) -> i32;
-        fn audio_caller_decoder_sdk_channels(source: Box<RustCallerAudioDecoderCall>) -> usize;
-        fn audio_caller_decoder_sdk_reset(source: Box<RustCallerAudioDecoderCall>);
-        fn audio_caller_decoder_sdk_packet_duration(
-            source: Box<RustCallerAudioDecoderCall>,
-            encoded: &[u8],
-            redundant: bool,
-        ) -> i32;
-        fn audio_caller_decoder_sdk_packet_fec(
-            source: Box<RustCallerAudioDecoderCall>,
-            encoded: &[u8],
-        ) -> bool;
-        fn audio_caller_decoder_sdk_parse(
-            source: Box<RustCallerAudioDecoderCall>,
-            encoded: &[u8],
-            timestamp: u32,
-        ) -> Vec<FfiCallerParsedAudioFrame>;
-        fn audio_caller_decoder_sdk_plc(
-            source: Box<RustCallerAudioDecoderCall>,
-            requested: usize,
-            prefix: &[i16],
-        ) -> FfiAudioPlc;
-        fn audio_caller_decoder_sdk_legacy_refusal(
-            source: Box<RustCallerAudioDecoderCall>,
-            redundant: bool,
-            output: &mut [i16],
-            speech: &mut i32,
-        ) -> i32;
         fn audio_format_description(format: &FfiSdpAudioFormat) -> Vec<u8>;
         fn audio_codec_info_description(info: &FfiAudioCodecInfo) -> Vec<u8>;
         fn audio_codec_info_has_fixed_bitrate(info: &FfiAudioCodecInfo, valid: &mut bool) -> bool;
@@ -3718,9 +3327,7 @@ pub(super) mod ffi {
             video_decoder: *const NativeVideoDecoderFactory,
             video_creation_environment: Box<RustVideoFactoryEnvironment>,
             production_system_clock: bool,
-            native_audio: bool,
-            native_audio_creation: &FfiNativeAudioDeviceCreation,
-            audio_device_module: UniquePtr<NativeAudioDevice>,
+            audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
             encode_metronome: Box<RustMetronome>,
             decode_metronome: Box<RustMetronome>,

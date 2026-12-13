@@ -3003,7 +3003,7 @@ fn controlled_configuration_rejects_mismatched_endpoints_before_work() {
         #[cfg(feature = "native")]
         {
             let error = builder()
-                .native_audio(true)
+                .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
                 .build()
                 .err()
                 .expect("encoded carrier admitted with a PCM microphone");

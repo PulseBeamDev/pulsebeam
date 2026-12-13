@@ -50,12 +50,23 @@ feature unification and per-dependency flavor labels do not select native code.
 Tests requiring physical devices or external services are not default acceptance.
 Other target platforms are not yet supported by the Bazel integration.
 
-Owned audio encoders use the selected stock factory implementation. The unused
-custom audio network adaptor (ANA) integration and its private controller-state
-access have been removed, including the encoder/product ANA enable/disable APIs.
-Production PCM and encoded-Opus paths retain their owned encoder lifetimes and
-report rejected SDK controls through the encoder failure observer without
-poisoning unrelated source submissions.
+## Select audio input
+
+Sessions default to headless PCM. Set `SessionBuilder::audio_processing` to
+configure libwebrtc's built-in processor for the factory. Injected PCM has no
+render delay or microphone gain feedback, so it cannot use echo cancellation
+or adaptive analog gain. Mixing and jitter-buffer playout stay in libwebrtc.
+
+With the native flavor, select an `AudioDeviceLayer` using
+`SessionBuilder::native_audio`. The factory opens the selected backend on its
+worker. Initialization failure fails the build rather than selecting a different
+device. Enumerate and select devices on the session before publishing a
+microphone track.
+
+For already encoded Opus, use `SessionBuilder::encoded_audio` instead of PCM,
+processing or device capture. Both PCM and encoded input retain the selected
+encoder's dependencies through teardown. The encoder failure observer reports
+rejected SDK controls independently of source submission.
 
 ## Prepared media facts
 

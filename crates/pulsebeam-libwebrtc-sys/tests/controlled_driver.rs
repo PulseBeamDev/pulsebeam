@@ -65,7 +65,7 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         PeerConnectionFactory::builder()
             .environment(environment.clone())
             .controlled_driver(&driver)
-            .native_audio(true)
+            .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
             .build()
             .is_err()
     );

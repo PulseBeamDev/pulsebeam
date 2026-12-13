@@ -12,24 +12,7 @@ pub use audio_source_options::{
     AudioTrackStatus,
 };
 pub use audio_source_view::{AudioObserver, AudioObserverEvent, AudioSourceView};
-mod audio_device_callbacks;
 mod audio_processing;
-pub use audio_device_callbacks::{
-    AudioDeviceCallbackFailure, AudioDeviceCallbackFailureKind, AudioDeviceCallbackFailureObserver,
-    AudioDeviceCallbackOperation, AudioDeviceCapture, AudioDeviceCaptureResult, AudioDevicePcmSpec,
-    AudioDevicePlayoutResult, AudioDeviceRenderTiming, AudioTransport, AudioTransportProvider,
-};
-use audio_device_callbacks::{
-    RustAudioDeviceCallbacks, audio_device_callbacks_dispose, audio_device_callbacks_invalid,
-    audio_device_recorded, audio_device_render,
-};
-#[cfg(all(feature = "native", target_os = "linux"))]
-mod audio_device;
-#[cfg(all(feature = "native", target_os = "linux"))]
-pub use audio_device::{
-    AudioDeviceCreationConfig, AudioDeviceError, AudioDeviceLayer, AudioDeviceModule,
-    AudioDeviceName, AudioDeviceStatistics, InstalledAudioDevice,
-};
 mod codec;
 mod panic_payload;
 mod video_factory_values;
@@ -95,84 +78,24 @@ mod rtp_packet_values;
 pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
 mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
-mod audio_encoder_factory_sdk;
-pub use audio_encoder_factory_sdk::CallerAudioEncoderFactory;
-pub(crate) use audio_encoder_factory_sdk::{
-    RustAudioEncoderFactoryCall, audio_caller_encoder_create_callback,
-    audio_caller_encoder_environment, audio_caller_encoder_formats_callback,
-    audio_caller_encoder_query_callback, audio_caller_encoder_transfer_failed,
-};
-mod audio_decoder_factory_sdk;
-pub use audio_decoder_factory_sdk::CallerAudioDecoderFactory;
-pub(crate) use audio_decoder_factory_sdk::{
-    RustAudioDecoderFactoryCall, audio_caller_decoder_create_callback,
-    audio_caller_decoder_environment, audio_caller_decoder_formats_callback,
-    audio_caller_decoder_supported_callback, audio_caller_decoder_transfer_failed,
-};
-#[cfg(test)]
-mod audio_decoder_forwarding_tests;
-#[cfg(test)]
-mod audio_encoder_forwarding_tests;
-mod audio_factory_provider;
-#[cfg(test)]
-mod audio_factory_transfer_tests;
-pub use audio_factory_provider::{
-    AudioDecoderCreationContext, AudioDecoderFactoryProvider, AudioDecoderFactoryRegistration,
-    AudioEncoderCreationContext, AudioEncoderFactoryProvider, AudioEncoderFactoryRegistration,
-    AudioFactoryError, AudioFactoryFailureKind, AudioFactoryFailureObserver, AudioFactoryOperation,
-};
-mod audio_encoder_options;
-pub use audio_encoder_options::OwnedAudioEncoderOptions;
 mod audio_encoder_values;
 pub use audio_encoder_values::{
     AudioEncodedInfo, AudioEncodedInfoLeaf, AudioEncoderApplication, AudioEncoderBitrateRange,
-    AudioEncoderCodecType, AudioEncoderFrameLengthRange, AudioEncoderOptions, AudioEncoderOutput,
+    AudioEncoderCodecType, AudioEncoderFrameLengthRange, AudioEncoderOutput,
     AudioNetworkAdaptationStatistics,
 };
 pub use audio_encoder_values::{BitrateAllocationUpdate, DataSize};
 mod audio_encoder;
 pub use audio_encoder::{AudioEncoder, AudioEncoderError};
-pub(crate) use audio_encoder::{AudioEncoderTransfer, audio_encoder_transfer_native};
-mod audio_decoder_product_sdk;
-pub use audio_decoder_product_sdk::CallerAudioDecoderSdk;
-pub(crate) use audio_decoder_product_sdk::{
-    RustCallerAudioDecoderCall, RustCallerParsedFrame, audio_caller_decoder_channels_callback,
-    audio_caller_decoder_compatibility_refused, audio_caller_decoder_packet_duration_callback,
-    audio_caller_decoder_packet_fec_callback, audio_caller_decoder_parse_callback,
-    audio_caller_decoder_plc_callback, audio_caller_decoder_plc_capacity,
-    audio_caller_decoder_plc_invalid, audio_caller_decoder_reset_callback,
-    audio_caller_decoder_scalar_callback, audio_caller_parsed_frame_bind,
-    audio_caller_parsed_frame_from_sdk, audio_caller_parsed_frame_null,
-    audio_caller_parsed_frame_present,
-};
-mod audio_decoder_frame_sdk;
-pub use audio_decoder_frame_sdk::AudioDecoderFrameDecodeResult;
-pub(crate) use audio_decoder_frame_sdk::{
-    RustCallerAudioFrameCall, audio_caller_frame_decode_callback, audio_caller_frame_dtx_callback,
-    audio_caller_frame_duration_callback, audio_caller_frame_guard_error,
-};
-mod audio_decoder_provider;
-pub use audio_decoder_provider::{
-    AudioDecoderFrameProduct, AudioDecoderFrameProvider, AudioDecoderProductError,
-    AudioDecoderProductFailureKind, AudioDecoderProductFailureObserver,
-    AudioDecoderProductOperation, AudioDecoderProvider, AudioDecoderProviderParseResult,
-    CallerAudioDecoder, CallerDecodableAudioFrame, CallerParsedAudioFrame,
-};
-mod audio_encoder_provider;
-pub use audio_encoder_provider::{
-    AudioEncoderProductError, AudioEncoderProductFailureKind, AudioEncoderProductFailureObserver,
-    AudioEncoderProductOperation, AudioEncoderProvider, CallerAudioEncoder,
-};
 mod audio_encoder_sdk_failure;
 pub use audio_encoder_sdk_failure::{
     AudioEncoderSdkFailure, AudioEncoderSdkFailureObserver, AudioEncoderSdkOperation,
 };
 mod audio_decoder;
 pub use audio_decoder::{
-    AudioCodecPairId, AudioDecoder, AudioDecoderError, AudioPacketInfo, AudioSpeechType,
-    DecodableAudioFrame, DecodedAudio, ParsedAudioFrame,
+    AudioDecoder, AudioDecoderError, AudioPacketInfo, AudioSpeechType, DecodableAudioFrame,
+    DecodedAudio, ParsedAudioFrame,
 };
-pub(crate) use audio_decoder::{AudioDecoderTransfer, audio_decoder_transfer_native};
 mod configuration;
 mod data_channel;
 mod video_encoder_selector;
@@ -436,6 +359,8 @@ pub use execution::{
     TaskQueue, TaskQueueFactory, ThreadStartError, WorkerThread, WorldAcquireError,
 };
 pub use execution_resources::{CodecCoreBudget, ExecutionResources, InvalidCodecCoreBudget};
+#[cfg(feature = "native")]
+pub use ffi::AudioDeviceLayer;
 pub use ffi::SrtpPreference;
 pub use network::{
     ControlledSimulatedNetwork, NetworkAddress, NetworkEndpoint, NetworkError,

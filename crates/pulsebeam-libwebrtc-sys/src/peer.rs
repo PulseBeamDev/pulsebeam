@@ -196,7 +196,6 @@ pub enum PeerErrorKind {
     NativeConstruction,
     DescriptionNotUtf8,
     UnrepresentableCodecCapability,
-    AudioDeviceAdmission,
 }
 
 /// Exact owned native error bytes when text projection is unavailable.
@@ -505,6 +504,12 @@ impl Default for PeerConfiguration {
     }
 }
 
+impl Default for ffi::AudioDeviceLayer {
+    fn default() -> Self {
+        Self::Headless
+    }
+}
+
 /// Owned registrations only. Runtime-affine resources are added on the build thread.
 #[derive(Default)]
 pub(crate) struct FactorySettings {
@@ -513,8 +518,7 @@ pub(crate) struct FactorySettings {
     pub(crate) audio_decoder: Option<AudioDecoderFactory>,
     pub(crate) video_encoder: Option<VideoEncoderFactoryHandle>,
     pub(crate) video_decoder: Option<VideoDecoderFactoryHandle>,
-    pub(crate) native_audio: bool,
-    pub(crate) native_audio_creation: Option<ffi::FfiNativeAudioDeviceCreation>,
+    pub(crate) audio_layer: ffi::AudioDeviceLayer,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
     pub(crate) encode_metronome: Option<crate::Metronome>,
     pub(crate) decode_metronome: Option<crate::Metronome>,
@@ -574,8 +578,6 @@ pub struct PeerConnectionFactoryBuilder {
     controlled_driver: Option<ControlledPeerDriver>,
     network_manager: Option<NetworkManagerProvider>,
     packet_socket_factory: Option<PacketSocketFactoryProvider>,
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    audio_device_module: Option<crate::AudioDeviceModule>,
     options: crate::FactoryOptions,
     readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
 }
@@ -669,43 +671,15 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    /// Use the native artifact's platform recording and playout device module
-    /// instead of the default headless device. Core artifacts reject this at
-    /// factory construction; native artifacts can still fail if platform
-    /// device initialization is unavailable. No device is opened by default.
+    /// Select a platform backend on the factory worker. Device selection
+    /// does not start capture. Without a selection, audio is headless.
     #[cfg(feature = "native")]
-    pub fn native_audio(mut self, enabled: bool) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            self.audio_device_module = None;
-        }
-        self.settings.native_audio = enabled;
+    pub fn native_audio(mut self, layer: crate::AudioDeviceLayer) -> Self {
+        self.settings.audio_layer = layer;
         self
     }
 
-    /// Create WebRTC's software audio processing module with the requested
-    /// initial AEC, noise suppression and gain-control configuration. This
-    /// affects decoded PCM, never directly supplied encoded Opus packets.
-    /// Explicit Linux/native backend and actual SDK creation method. Construction
-    /// occurs on the retained factory worker; nullable and Init errors are not
-    /// replaced with a headless/default device. Does not start recording.
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    pub fn native_audio_device(mut self, config: crate::AudioDeviceCreationConfig) -> Self {
-        self.audio_device_module = None;
-        self.settings.native_audio = true;
-        self.settings.native_audio_creation = Some(config.ffi());
-        self
-    }
-    /// Transfer the exact owning ADM and adopt its retained worker. Do not also
-    /// supply a different worker. The SDK applies its ordinary Init/default
-    /// device/stereo/processing options and replaces the audio transport; inspect
-    /// or configure the actual installed module after construction.
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    pub fn audio_device_module(mut self, module: crate::AudioDeviceModule) -> Self {
-        self.settings.native_audio = true;
-        self.audio_device_module = Some(module);
-        self
-    }
+    /// Configure the built-in processing module for PCM capture.
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {
         self.settings.audio_processing = Some(config);
         self
@@ -747,10 +721,6 @@ impl PeerConnectionFactoryBuilder {
             .controlled_driver
             .as_ref()
             .map(ControlledPeerDriver::owner_turn);
-        #[cfg(all(feature = "native", target_os = "linux"))]
-        if self.audio_device_module.is_some() && self.worker_thread.is_some() {
-            return Err(PeerError { kind: PeerErrorKind::AudioDeviceAdmission, message: "an owning ADM adopts its construction worker; a separate factory worker is incompatible".into() });
-        }
         // Native media needs both video factory dependencies. An omitted side
         // keeps the stock default, independently of the explicitly selected
         // side. This is construction-time selection, never Create fallback.
@@ -798,7 +768,8 @@ impl PeerConnectionFactoryBuilder {
                     .into(),
             });
         }
-        if (self.settings.native_audio || self.settings.audio_processing.is_some())
+        let device = self.settings.audio_layer != ffi::AudioDeviceLayer::Headless;
+        if (device || self.settings.audio_processing.is_some())
             && self
                 .settings
                 .audio_encoder
@@ -815,7 +786,8 @@ impl PeerConnectionFactoryBuilder {
             None => Environment::builder().build().map_err(native_build_error)?,
         };
         if let Some(driver) = &self.controlled_driver {
-            if !driver.is_current()
+            if device
+                || !driver.is_current()
                 || !environment.uses_controlled_clock(driver.clock())
                 || self.network_thread.is_some()
                 || self.worker_thread.is_some()
@@ -831,7 +803,7 @@ impl PeerConnectionFactoryBuilder {
             {
                 return Err(PeerError {
                     kind: PeerErrorKind::InvalidParameter,
-                    message: "controlled peers need their creator thread, matching cooperative clock/queues and packet providers, and no separate WebRTC threads".into(),
+                    message: "controlled peers require headless audio, their creator thread, matching cooperative clock/queues and packet providers, and no separate WebRTC threads".into(),
                 });
             }
         } else if self
@@ -860,21 +832,6 @@ impl PeerConnectionFactoryBuilder {
             (None, Some(driver)) => NetworkThread::from_native(driver.borrow_thread()),
             (None, None) => NetworkThread::start().map_err(native_build_error)?,
         };
-        #[cfg(all(feature = "native", target_os = "linux"))]
-        let (audio_device_module, device_worker, audio_device_environment) =
-            match self.audio_device_module {
-                Some(module) => {
-                    let (native, worker, environment) = module.into_factory();
-                    (native, Some(worker), Some(environment))
-                }
-                None => (cxx::UniquePtr::null(), None, None),
-            };
-        #[cfg(not(all(feature = "native", target_os = "linux")))]
-        let (audio_device_module, device_worker, audio_device_environment) = (
-            cxx::UniquePtr::<ffi::NativeAudioDevice>::null(),
-            None::<WorkerThread>,
-            None::<Environment>,
-        );
         let worker_thread = match (self.worker_thread, &self.controlled_driver) {
             (Some(thread), Some(_)) => thread,
             (Some(thread), None) => {
@@ -889,15 +846,6 @@ impl PeerConnectionFactoryBuilder {
             (None, Some(driver)) => WorkerThread::from_native(driver.borrow_thread()),
             (None, None) => network_thread.worker_alias(),
         };
-        if device_worker
-            .as_ref()
-            .is_some_and(|worker| !worker.aliases_network_thread(&network_thread))
-        {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "the selected audio device worker must alias the selected network thread in the pinned SDK".into(),
-            });
-        }
         let signaling_thread = match (self.signaling_thread, &self.controlled_driver) {
             (Some(thread), _) => thread,
             (None, Some(driver)) => SignalingThread::from_native(driver.borrow_thread()),
@@ -954,12 +902,7 @@ impl PeerConnectionFactoryBuilder {
                 ),
                 Box::new(crate::RustVideoFactoryEnvironment(environment.clone())),
                 environment.uses_system_clock() && production_lease.is_some(),
-                self.settings.native_audio,
-                &self
-                    .settings
-                    .native_audio_creation
-                    .unwrap_or(ffi::FfiNativeAudioDeviceCreation { layer: 0 }),
-                audio_device_module,
+                self.settings.audio_layer,
                 optional_ptr(
                     event_log_factory
                         .as_ref()
@@ -993,11 +936,7 @@ impl PeerConnectionFactoryBuilder {
         };
         if native.is_null() {
             return Err(PeerError {
-                kind: if message.starts_with("owning ADM admission") {
-                    PeerErrorKind::AudioDeviceAdmission
-                } else {
-                    PeerErrorKind::NativeConstruction
-                },
+                kind: PeerErrorKind::NativeConstruction,
                 message,
             });
         }
@@ -1008,7 +947,6 @@ impl PeerConnectionFactoryBuilder {
         let inner = Rc::new(FactoryInner {
             native,
             _environment: environment,
-            _audio_device_environment: audio_device_environment,
             _worker_thread: worker_thread,
             _network_thread: network_thread,
             _signaling_thread: signaling_thread,
@@ -1031,7 +969,6 @@ impl PeerConnectionFactoryBuilder {
 pub(crate) struct FactoryInner {
     native: cxx::UniquePtr<ffi::NativePeerConnectionFactory>,
     _environment: Environment,
-    _audio_device_environment: Option<Environment>,
     // The alias wrapper must be retired before its owning network thread.
     _worker_thread: WorkerThread,
     _network_thread: NetworkThread,
@@ -1186,15 +1123,6 @@ impl PeerConnectionFactory {
 
     /// First rejected installed encoder control or unsafe factory operation.
     /// The observer retains only the shared failure record and survives retirement.
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    pub fn audio_device_module(
-        &self,
-    ) -> Result<crate::InstalledAudioDevice, crate::AudioDeviceError> {
-        crate::InstalledAudioDevice::from_native(
-            ffi::audio_device_from_factory(self.native()),
-            self.0.clone(),
-        )
-    }
     pub fn audio_encoder_failure_observer(&self) -> crate::AudioEncoderSdkFailureObserver {
         crate::AudioEncoderSdkFailureObserver::from_native(
             ffi::factory_audio_encoder_failure_observer(self.native()),

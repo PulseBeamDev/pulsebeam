@@ -3,7 +3,7 @@
 #include "api/dtls_transport_interface.h"
 #include "api/sctp_transport_interface.h"
 #include "pulsebeam-webrtc-sys/native/audio.h"
-#include "pulsebeam-webrtc-sys/native/audio_device.h"
+#include "api/audio/audio_device.h"
 #include "pulsebeam-webrtc-sys/native/live_frame_transformer.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/metronome.h"
@@ -937,7 +937,6 @@ struct NativePeerConnectionFactory::State {
   std::shared_ptr<ReadinessSignal> readiness;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
   webrtc::scoped_refptr<webrtc::AudioDeviceModule> audio_device;
-  std::unique_ptr<NativeAudioDevice> selected_audio_device;
   webrtc::scoped_refptr<webrtc::AudioProcessing> audio_processing;
   FfiAudioProcessingConfig processing_config{};
   std::unique_ptr<NativeInstalledAudioEncoderFactory> audio_encoder;
@@ -979,11 +978,6 @@ NativePeerConnectionFactory::~NativePeerConnectionFactory() {
   if (state_ && state_->audio_device && state_->worker_thread) {
     // PulseAudio's ADM must also be destroyed on its construction thread.
     state_->worker_thread->BlockingCall([this] { state_->audio_device = nullptr; });
-  }
-  if (state_ && state_->selected_audio_device) {
-    // Release the final standalone retention and its callback registrations on
-    // the original worker, while Rust still retains that worker/environment.
-    state_->selected_audio_device.reset();
   }
 }
 const std::unique_ptr<NativePeerConnectionFactory::State>&
@@ -1098,9 +1092,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeVideoDecoderFactory* video_decoder,
     rust::Box<RustVideoFactoryEnvironment> video_creation_environment,
     bool production_system_clock,
-    bool native_audio,
-    const FfiNativeAudioDeviceCreation& native_audio_creation,
-    std::unique_ptr<NativeAudioDevice> audio_device_module,
+    AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
     rust::Box<RustMetronome> encode_metronome,
     rust::Box<RustMetronome> decode_metronome,
@@ -1109,7 +1101,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const FfiAudioProcessingConfig& processing,
     rust::String& error) noexcept {
   if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
-  if (audio_device_module && !native_audio) { error = "owning ADM admission: explicit native selection required"; return nullptr; }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
   dependencies.encode_metronome = metronome_adapter(std::move(encode_metronome));
@@ -1160,34 +1151,30 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   // explicit opt-in and is never linked by the core bridge.
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
   webrtc::scoped_refptr<webrtc::AudioDeviceModule> platform_audio_device;
-  if (native_audio) {
+  if (audio_layer != AudioDeviceLayer::Headless) {
 #if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO)
+    using Adm = webrtc::AudioDeviceModule;
+    Adm::AudioLayer layer;
+    switch (audio_layer) {
+      case AudioDeviceLayer::PlatformDefault: layer = Adm::kPlatformDefaultAudio; break;
+      case AudioDeviceLayer::LinuxAlsa: layer = Adm::kLinuxAlsaAudio; break;
+      case AudioDeviceLayer::LinuxPulse: layer = Adm::kLinuxPulseAudio; break;
+      case AudioDeviceLayer::Dummy: layer = Adm::kDummyAudio; break;
+      default: error = "unknown native audio backend"; return nullptr;
+    }
     worker_thread->BlockingCall([&] {
-      if (audio_device_module) {
-        if (audio_device_module->worker() == worker_thread) platform_audio_device = audio_device_module->module();
-      } else {
-        const auto layer = static_cast<webrtc::AudioDeviceModule::AudioLayer>(native_audio_creation.layer);
-        platform_audio_device = webrtc::CreateAudioDeviceModule(*dependencies.env, layer);
-      }
+      platform_audio_device = webrtc::CreateAudioDeviceModule(*dependencies.env, layer);
     });
-    if (!platform_audio_device && audio_device_module) { error = "owning ADM admission: missing module or construction worker mismatch"; return nullptr; }
     if (!platform_audio_device) {
-      error = "native audio device module unavailable: selected SDK factory returned null (layer=" + std::to_string(native_audio_creation.layer) + ")";
+      error = "native audio device module unavailable for the selected backend";
       return nullptr;
     }
     // WebRtcVoiceEngine::Init calls adm_helpers::Init on the worker and
     // RTC_CHECKs the result. Fail gracefully before constructing a peer on
     // hosts without a usable sound service instead of aborting the process.
-    std::int32_t initialization_status = -1; bool active_handoff = false;
-    worker_thread->BlockingCall([&] {
-      active_handoff = audio_device_module && platform_audio_device->Initialized() &&
-          (platform_audio_device->Playing() || platform_audio_device->Recording());
-      if (!active_handoff) initialization_status = platform_audio_device->Initialized() ? 0 : platform_audio_device->Init();
+    const auto initialization_status = worker_thread->BlockingCall([&] {
+      return platform_audio_device->Init();
     });
-    if (active_handoff) {
-      worker_thread->BlockingCall([&] { platform_audio_device = nullptr; });
-      error = "owning ADM admission: stop recording and playout before engine transport handoff"; return nullptr;
-    }
     if (initialization_status != 0) {
       // The PulseAudio backend checks destructor thread affinity as well.
       worker_thread->BlockingCall([&] {
@@ -1262,8 +1249,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   state->readiness = readiness ? readiness->signal() : nullptr;
   state->headless_audio_device = std::move(headless_audio_device);
   state->audio_device = std::move(platform_audio_device);
-  if (audio_device_module) audio_device_module->installed();
-  state->selected_audio_device = std::move(audio_device_module);
   state->audio_processing = std::move(processing_selection->module);
   state->processing_config = processing;
   state->audio_encoder = std::move(installed_audio_encoder);

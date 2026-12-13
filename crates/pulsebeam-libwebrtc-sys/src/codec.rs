@@ -1682,45 +1682,13 @@ impl AudioEncoderFactory {
         &self,
         environment: &crate::Environment,
         format: &crate::SdpAudioFormat,
-        options: &crate::AudioEncoderOptions,
+        payload_type: i32,
     ) -> Result<Option<crate::AudioEncoder>, CodecError> {
-        let absent = cxx::UniquePtr::null();
-        let pair_id = options
-            .codec_pair_id
-            .as_ref()
-            .map_or(&absent, crate::AudioCodecPairId::native);
         let result = ffi::audio_encoder_create(
             self.native(),
             environment.native(),
             &format.to_native(),
-            options.payload_type,
-            pair_id,
-        );
-        if !result.valid {
-            return Err(CodecError::InvalidConfiguration);
-        }
-        if result.encoder.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(crate::AudioEncoder::from_native(
-            result.encoder,
-            environment.clone(),
-        )))
-    }
-    /// Create using an independently owned SDK Options value, without projecting
-    /// it through Rust fields. Backend-specific admission and native unsupported
-    /// results are the same as `create`; the supplied options remain unmodified.
-    pub fn create_with_options(
-        &self,
-        environment: &crate::Environment,
-        format: &crate::SdpAudioFormat,
-        options: &crate::OwnedAudioEncoderOptions,
-    ) -> Result<Option<crate::AudioEncoder>, CodecError> {
-        let result = ffi::audio_encoder_create_with_options(
-            self.native(),
-            environment.native(),
-            &format.to_native(),
-            options.native(),
+            payload_type,
         );
         if !result.valid {
             return Err(CodecError::InvalidConfiguration);
@@ -1798,32 +1766,6 @@ impl AudioDecoderFactory {
     ) -> Result<Option<crate::AudioDecoder>, CodecError> {
         let value =
             ffi::audio_decoder_create(self.native(), environment.native(), &format.to_native());
-        Self::created_decoder(value, environment)
-    }
-
-    /// Call the distinct deprecated factory overload with exact optional pair
-    /// identity. This does not expose the unsafe obsolete decoder decode APIs.
-    pub fn create_with_codec_pair_id(
-        &self,
-        environment: &crate::Environment,
-        format: &crate::SdpAudioFormat,
-        codec_pair_id: Option<&crate::AudioCodecPairId>,
-    ) -> Result<Option<crate::AudioDecoder>, CodecError> {
-        let absent = cxx::UniquePtr::null();
-        let pair_id = codec_pair_id.map_or(&absent, crate::AudioCodecPairId::native);
-        let value = ffi::audio_decoder_create_with_pair_id(
-            self.native(),
-            environment.native(),
-            &format.to_native(),
-            pair_id,
-        );
-        Self::created_decoder(value, environment)
-    }
-
-    fn created_decoder(
-        value: ffi::FfiAudioDecoderCreation,
-        environment: &crate::Environment,
-    ) -> Result<Option<crate::AudioDecoder>, CodecError> {
         if !value.valid {
             return Err(CodecError::InvalidConfiguration);
         }

@@ -10,7 +10,10 @@ use pulsebeam_webrtc_sys::{
 fn native_audio_opt_in_is_a_device_independent_smoke() {
     // The opt-in is only public for native artifacts. Native can still be
     // unavailable on CI without recording/playout services or hardware.
-    match PeerConnectionFactory::builder().native_audio(true).build() {
+    match PeerConnectionFactory::builder()
+        .native_audio(pulsebeam_webrtc_sys::AudioDeviceLayer::PlatformDefault)
+        .build()
+    {
         Ok(factory) => {
             for recording in [true, false] {
                 match factory.audio_devices(recording) {

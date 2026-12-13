@@ -32,13 +32,12 @@ class NativeRtpReceiver;
 struct FfiFactoryOptions;
 enum class SrtpPreference : std::uint8_t;
 struct FfiAudioDevice;
-struct FfiNativeAudioDeviceCreation;
+enum class AudioDeviceLayer : std::uint8_t;
 struct FfiAudioProcessingConfig;
 class NativeAudioEncoderFailureObserver;
 struct FfiDescriptionSnapshot;
 struct FfiPeerEvent;
 struct FfiPeerEventObservation;
-class NativeAudioDevice;
 class NativeAudioDecoderFactory;
 class NativeAudioEncoderFactory;
 class NativeDataChannel;
@@ -121,7 +120,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeVideoEncoderFactory *video_encoder,
     const NativeVideoDecoderFactory *video_decoder,
     rust::Box<RustVideoFactoryEnvironment> video_creation_environment,
-    bool production_system_clock, bool native_audio, const FfiNativeAudioDeviceCreation& native_audio_creation, std::unique_ptr<NativeAudioDevice> audio_device_module,
+    bool production_system_clock, AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
     rust::Box<RustMetronome> encode_metronome,
     rust::Box<RustMetronome> decode_metronome, const NativeReadiness *readiness,

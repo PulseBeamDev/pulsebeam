@@ -1,6 +1,6 @@
 //! Owning values for the pinned AudioEncoder and AudioEncoderFactory contracts.
 //! Representability is separate from operation-specific native preconditions.
-use crate::{AudioCodecPairId, DataRate, TimeDelta};
+use crate::{DataRate, TimeDelta};
 
 /// Native byte count. Finite native construction requires nonnegative values
 /// strictly between its sentinel endpoints; both infinities remain expressible.
@@ -87,22 +87,6 @@ pub struct AudioEncoderOutput {
     pub info: AudioEncodedInfo,
 }
 
-/// Native Create options. Pair IDs may link multiple encoders and decoders;
-/// callers and providers must not assume a one-to-one pairing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AudioEncoderOptions {
-    pub payload_type: i32,
-    pub codec_pair_id: Option<AudioCodecPairId>,
-}
-impl Default for AudioEncoderOptions {
-    fn default() -> Self {
-        Self {
-            payload_type: -1,
-            codec_pair_id: None,
-        }
-    }
-}
-
 /// All optional Audio Network Adaptation statistics. Absence means the
 /// corresponding controller is disabled or has no reported statistic, not zero.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -184,30 +168,11 @@ mod tests {
         assert!(leaf.speech);
         assert!(!leaf.send_even_if_empty);
         assert_eq!(leaf.payload_type, 0);
-        assert_eq!(AudioEncoderOptions::default().payload_type, -1);
-        assert!(AudioEncoderOptions::default().codec_pair_id.is_none());
         assert!(
             AudioNetworkAdaptationStatistics::default()
                 .uplink_packet_loss_fraction
                 .is_none()
         );
         assert_eq!(AudioEncoderOutput::default().info.primary, leaf);
-    }
-    #[test]
-    fn options_retain_native_pair_identity() {
-        let id = AudioCodecPairId::create();
-        let options = AudioEncoderOptions {
-            payload_type: 111,
-            codec_pair_id: Some(id.clone()),
-        };
-        assert_eq!(options.clone().codec_pair_id.unwrap(), id);
-        let copied = id.copy_value();
-        assert_eq!(copied, id);
-        let numeric = copied.numeric_representation();
-        drop(options);
-        drop(id);
-        std::thread::spawn(move || assert_eq!(copied.numeric_representation(), numeric))
-            .join()
-            .unwrap();
     }
 }
