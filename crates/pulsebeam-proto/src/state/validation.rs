@@ -1,8 +1,7 @@
 //! Stateless wire validity. Authority, cross-record revision order, lifetime
 //! reservations and adapter capability checks belong to their connection owner.
 
-use alloc::{collections::BTreeSet, string::String};
-use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use alloc::collections::BTreeSet;
 
 use super::*;
 
@@ -27,20 +26,6 @@ pub const MAX_SELECTOR_MATCHES: usize = 100;
 pub const MAX_SELECTOR_SLICE_MATCHES: usize = 16;
 
 pub fn validate_client_batch(batch: &ClientStateBatch) -> Result {
-    validate_client_batch_for(batch, BindingProfile::Rtc)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BindingProfile {
-    #[default]
-    Rtc,
-    Quic,
-}
-
-pub(super) fn validate_client_batch_for(
-    batch: &ClientStateBatch,
-    profile: BindingProfile,
-) -> Result {
     if batch.records.len() > codec::MAX_RECORDS || batch.records.is_empty() {
         return Err(ValidationError::Batch);
     }
@@ -60,7 +45,7 @@ pub(super) fn validate_client_batch_for(
                 desired.revision
             }
             (None, Some(report)) if record.owned < report.revision => {
-                validate_execution_report_for(report, profile)?;
+                validate_execution_report(report)?;
                 report.revision
             }
             _ => return Err(ValidationError::Desired),
@@ -76,13 +61,6 @@ pub(super) fn validate_client_batch_for(
 }
 
 pub fn validate_server_batch(batch: &ServerStateBatch) -> Result {
-    validate_server_batch_for(batch, BindingProfile::Rtc)
-}
-
-pub(super) fn validate_server_batch_for(
-    batch: &ServerStateBatch,
-    profile: BindingProfile,
-) -> Result {
     if batch.records.len() > codec::MAX_RECORDS
         || batch.records.is_empty() && !batch.initial_complete
     {
@@ -99,7 +77,7 @@ pub(super) fn validate_server_batch_for(
             .confirmed
             .as_ref()
             .ok_or(ValidationError::Confirmed)?;
-        validate_confirmed(key, confirmed, profile)?;
+        validate_confirmed(key, confirmed)?;
     }
     Ok(())
 }
@@ -116,11 +94,7 @@ fn validate_key(key: &resource_key::Key) -> Result {
     }
 }
 
-fn validate_confirmed(
-    key: &resource_key::Key,
-    confirmed: &ConfirmedState,
-    profile: BindingProfile,
-) -> Result {
+fn validate_confirmed(key: &resource_key::Key, confirmed: &ConfirmedState) -> Result {
     use confirmed_state::Value;
     use resource_key::Key;
     let owned = matches!(key, Key::Owned(_));
@@ -135,13 +109,13 @@ fn validate_confirmed(
             if confirmed.evaluated_revision < *reference {
                 return Err(ValidationError::Confirmed);
             }
-            validate_live_for(live, profile)
+            validate_live(live)
         }
         (Key::Owned(reference), Some(Value::LogicalSubscription(subscription))) => {
             if confirmed.evaluated_revision < *reference {
                 return Err(ValidationError::Confirmed);
             }
-            validate_logical_subscription_for(subscription, profile)
+            validate_logical_subscription(subscription)
         }
         (Key::Owned(reference), Some(Value::SubscriptionSelector(selector))) => {
             if confirmed.evaluated_revision < *reference {
@@ -199,10 +173,6 @@ pub(super) fn valid_successor_receipt(receipt: &SuccessorReceipt) -> bool {
 }
 
 pub fn validate_spec(spec: &ResourceSpec) -> Result {
-    validate_spec_for(spec, BindingProfile::Rtc)
-}
-
-pub fn validate_spec_for(spec: &ResourceSpec, profile: BindingProfile) -> Result {
     let settings = spec.settings.as_ref().ok_or(ValidationError::Settings)?;
     if settings.enabled.is_none() {
         return Err(ValidationError::Settings);
@@ -214,10 +184,10 @@ pub fn validate_spec_for(spec: &ResourceSpec, profile: BindingProfile) -> Result
             }
             match publication.kind.as_ref().ok_or(ValidationError::Binding)? {
                 publication_spec::Kind::Audio(audio) => {
-                    validate_binding(audio.binding.as_ref(), TrackKind::Audio, true, profile)
+                    validate_binding(audio.binding.as_ref(), TrackKind::Audio, true)
                 }
                 publication_spec::Kind::Video(video) => {
-                    validate_binding(video.binding.as_ref(), TrackKind::Video, true, profile)
+                    validate_binding(video.binding.as_ref(), TrackKind::Video, true)
                 }
                 publication_spec::Kind::Data(data) => {
                     if let Some(clock) = &data.capture_clock
@@ -226,15 +196,12 @@ pub fn validate_spec_for(spec: &ResourceSpec, profile: BindingProfile) -> Result
                                 data.binding
                                     .as_ref()
                                     .and_then(|binding| binding.transport.as_ref()),
-                                Some(
-                                    track_binding::Transport::SctpDataV1(_)
-                                        | track_binding::Transport::QuicDataV1(_)
-                                )
+                                Some(track_binding::Transport::SctpDataV1(_))
                             ))
                     {
                         return Err(ValidationError::Binding);
                     }
-                    validate_data_binding(data.binding.as_ref(), data.delivery, profile)
+                    validate_data_binding(data.binding.as_ref(), data.delivery)
                 }
             }
         }
@@ -262,7 +229,7 @@ pub fn validate_spec_for(spec: &ResourceSpec, profile: BindingProfile) -> Result
             let kind =
                 TrackKind::try_from(subscription.kind).map_err(|_| ValidationError::Binding)?;
             validate_receive_settings(settings, kind)?;
-            validate_binding(subscription.binding.as_ref(), kind, false, profile)
+            validate_binding(subscription.binding.as_ref(), kind, false)
         }
     }
 }
@@ -338,12 +305,8 @@ fn validate_discovery_format(format: Option<&CodecFormat>, audio: bool) -> Resul
 }
 
 pub fn validate_live(live: &LiveResource) -> Result {
-    validate_live_for(live, BindingProfile::Rtc)
-}
-
-fn validate_live_for(live: &LiveResource, profile: BindingProfile) -> Result {
     let spec = live.spec.as_ref().ok_or(ValidationError::Confirmed)?;
-    validate_spec_for(spec, profile)?;
+    validate_spec(spec)?;
     if matches!(
         spec.declaration,
         Some(
@@ -541,13 +504,6 @@ pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
 }
 
 pub fn validate_logical_subscription(subscription: &LogicalSubscriptionState) -> Result {
-    validate_logical_subscription_for(subscription, BindingProfile::Rtc)
-}
-
-fn validate_logical_subscription_for(
-    subscription: &LogicalSubscriptionState,
-    profile: BindingProfile,
-) -> Result {
     let spec = subscription
         .spec
         .as_ref()
@@ -579,33 +535,27 @@ fn validate_logical_subscription_for(
             (Some(data), Some(offer))
                 if offer.endpoint().is_some() && data.capture_clock == offer.capture_clock => {}
             (None, None) => {}
-            (Some(_), None)
-                if profile == BindingProfile::Rtc && subscription.execution.is_none() => {}
+            (Some(_), None) if subscription.execution.is_none() => {}
             _ => return Err(ValidationError::Binding),
         }
         match &subscription.execution {
             Some(logical_subscription_state::Execution::Installed(binding)) => {
                 if matches!(
                     binding.transport,
-                    Some(
-                        track_binding::Transport::SctpDataV1(_)
-                            | track_binding::Transport::QuicDataV1(_)
-                    )
+                    Some(track_binding::Transport::SctpDataV1(_))
                 ) != data.is_some()
                 {
                     return Err(ValidationError::Binding);
                 }
                 if let Some(data) = data {
-                    validate_data_binding(Some(binding), data.delivery, profile)?;
-                    if data.record_dd
-                        && !matches!(binding.transport, Some(track_binding::Transport::QuicDataV1(parameters)) if parameters.record_dd)
-                    {
+                    validate_data_binding(Some(binding), data.delivery)?;
+                    if data.record_dd {
                         return Err(ValidationError::Binding);
                     }
                 } else {
                     let kind =
                         TrackKind::try_from(address.kind).map_err(|_| ValidationError::Binding)?;
-                    validate_binding(Some(binding), kind, false, profile)?;
+                    validate_binding(Some(binding), kind, false)?;
                     validate_receiver_format(Some(binding), track)?;
                 }
             }
@@ -638,7 +588,7 @@ fn track_kind(kind: &track::Kind) -> i32 {
 fn matches_data_format(binding: Option<&TrackBinding>, source: &DataTrack) -> bool {
     match binding.and_then(|binding| binding.transport.as_ref()) {
         Some(track_binding::Transport::SctpDataV1(parameters)) => {
-            !source.record_dd && DataV1Binding::Sctp(*parameters).matches_delivery(source.delivery)
+            !source.record_dd && parameters.matches_delivery(source.delivery)
         }
         _ => is_byte_record_binding(binding) == source.byte_record,
     }
@@ -658,7 +608,6 @@ fn validate_receiver_format(binding: Option<&TrackBinding>, track: &Track) -> Re
 fn validate_source_format(binding: Option<&TrackBinding>, format: Option<&CodecFormat>) -> Result {
     let codec = match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::Rtp(rtp)) => rtp.codec.as_ref(),
-        Some(track_binding::Transport::QuicRtp(rtp)) => rtp.codec.as_ref(),
         _ => return Err(ValidationError::Binding),
     };
     match (codec.and_then(|c| c.format.as_ref()), format) {
@@ -682,19 +631,12 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
 }
 
 pub fn validate_execution_report(report: &ExecutionReport) -> Result {
-    validate_execution_report_for(report, BindingProfile::Rtc)
-}
-
-pub fn validate_execution_report_for(report: &ExecutionReport, profile: BindingProfile) -> Result {
     match report.outcome.as_ref() {
         Some(execution_report::Outcome::Failure(failure)) => validate_failure(failure),
         Some(execution_report::Outcome::LogicalReceiver(report)) if report.source_revision != 0 => {
             match report.outcome.as_ref() {
                 Some(logical_receiver_report::Outcome::Prepared(binding))
-                    if binding
-                        .transport
-                        .as_ref()
-                        .is_some_and(|transport| binding_profile(transport) == profile) =>
+                    if binding.transport.is_some() =>
                 {
                     Ok(())
                 }
@@ -708,55 +650,23 @@ pub fn validate_execution_report_for(report: &ExecutionReport, profile: BindingP
     }
 }
 
-fn validate_data_binding(
-    binding: Option<&TrackBinding>,
-    delivery: i32,
-    profile: BindingProfile,
-) -> Result {
+fn validate_data_binding(binding: Option<&TrackBinding>, delivery: i32) -> Result {
     if is_byte_record_binding(binding) {
-        if profile != BindingProfile::Rtc || !known::<DataDelivery>(delivery) {
+        if !known::<DataDelivery>(delivery) {
             return Err(ValidationError::Binding);
         }
-        return validate_binding(binding, TrackKind::Data, true, profile);
+        return validate_binding(binding, TrackKind::Data, true);
     }
     let data = binding
-        .and_then(DataV1Binding::from_track)
+        .and_then(SctpDataV1Parameters::from_track)
         .ok_or(ValidationError::Binding)?;
-    (matches!(
-        (profile, data),
-        (BindingProfile::Rtc, DataV1Binding::Sctp(_))
-            | (BindingProfile::Quic, DataV1Binding::Quic(_))
-    ) && data.matches_delivery(delivery))
-    .then_some(())
-    .ok_or(ValidationError::Binding)
+    data.matches_delivery(delivery)
+        .then_some(())
+        .ok_or(ValidationError::Binding)
 }
 
-fn binding_profile(transport: &track_binding::Transport) -> BindingProfile {
-    use track_binding::Transport::*;
-    match transport {
-        Rtp(_) | SctpDataV1(_) => BindingProfile::Rtc,
-        QuicDataV1(_) | QuicRtp(_) => BindingProfile::Quic,
-    }
-}
-
-fn validate_binding(
-    binding: Option<&TrackBinding>,
-    kind: TrackKind,
-    publication: bool,
-    profile: BindingProfile,
-) -> Result {
-    match binding
-        .and_then(|b| b.transport.as_ref())
-        .filter(|transport| binding_profile(transport) == profile)
-    {
-        Some(track_binding::Transport::QuicDataV1(parameters))
-            if kind == TrackKind::Data && parameters.format().is_some() =>
-        {
-            Ok(())
-        }
-        Some(track_binding::Transport::QuicRtp(parameters)) => {
-            QuicRtpBinding::compile(parameters, kind)?.validate_video_dd_direction(publication)
-        }
+fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
+    match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::SctpDataV1(sctp))
             if kind == TrackKind::Data && sctp.format().is_some() =>
         {
@@ -764,97 +674,6 @@ fn validate_binding(
         }
         Some(track_binding::Transport::Rtp(rtp)) => validate_rtp(rtp, kind, publication),
         _ => Err(ValidationError::Binding),
-    }
-}
-
-/// Wire-valid, single-encoding QUIC RTP binding. Installation still requires
-/// capability negotiation and authorization by the association owner.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct QuicRtpBinding<'a> {
-    id: NonZeroU16,
-    incarnation: NonZeroU64,
-    ssrc: NonZeroU32,
-    payload_type: u8,
-    format: &'a CodecFormat,
-    feedback: &'a [String],
-    video_dd: Option<QuicVideoDd>,
-}
-
-impl<'a> QuicRtpBinding<'a> {
-    pub fn compile(rtp: &'a QuicRtpParameters, kind: TrackKind) -> Result<Self> {
-        let id = u16::try_from(rtp.binding_id)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or(ValidationError::Binding)?;
-        let incarnation = NonZeroU64::new(rtp.incarnation).ok_or(ValidationError::Binding)?;
-        let ssrc = NonZeroU32::new(rtp.primary_ssrc).ok_or(ValidationError::Binding)?;
-        let codec = rtp.codec.as_ref().ok_or(ValidationError::Binding)?;
-        let pt = codec
-            .payload_type
-            .filter(|&pt| mux_payload_type(pt))
-            .and_then(|pt| u8::try_from(pt).ok())
-            .ok_or(ValidationError::Binding)?;
-        if codec.rtx_payload_type.is_some() || !unique_text(&codec.feedback, 32, 128) {
-            return Err(ValidationError::Binding);
-        }
-        let format = codec.format.as_ref().ok_or(ValidationError::Format)?;
-        validate_format(format)?;
-        let video_dd = rtp
-            .video_dd
-            .map(|value| QuicVideoDd::try_from(value).map_err(|_| ValidationError::Binding))
-            .transpose()?;
-        if let Some(dd) = video_dd {
-            if kind != TrackKind::Video || dd == QuicVideoDd::Unspecified {
-                return Err(ValidationError::Binding);
-            }
-            VideoMode::for_format(format, RtpScalabilityMode::L1t1.as_str())?;
-        } else {
-            match (kind, format.known_codec()) {
-                (TrackKind::Audio, Some(codec_format::Codec::Opus(_)))
-                    if !video_feedback(&codec.feedback) => {}
-                _ => return Err(ValidationError::Format),
-            }
-        }
-        Ok(Self {
-            id,
-            incarnation,
-            ssrc,
-            payload_type: pt,
-            format,
-            feedback: &codec.feedback,
-            video_dd,
-        })
-    }
-
-    pub const fn id(self) -> NonZeroU16 {
-        self.id
-    }
-    pub const fn incarnation(self) -> NonZeroU64 {
-        self.incarnation
-    }
-    pub const fn ssrc(self) -> NonZeroU32 {
-        self.ssrc
-    }
-    pub const fn payload_type(self) -> u8 {
-        self.payload_type
-    }
-    pub const fn format(self) -> &'a CodecFormat {
-        self.format
-    }
-    pub const fn feedback(self) -> &'a [String] {
-        self.feedback
-    }
-    pub const fn video_dd(self) -> Option<QuicVideoDd> {
-        self.video_dd
-    }
-
-    pub fn validate_video_dd_direction(self, publication: bool) -> Result {
-        match (publication, self.video_dd) {
-            (_, None | Some(QuicVideoDd::Absent))
-            | (true, Some(QuicVideoDd::Emit))
-            | (false, Some(QuicVideoDd::Accept | QuicVideoDd::Require)) => Ok(()),
-            _ => Err(ValidationError::Binding),
-        }
     }
 }
 
@@ -1056,8 +875,6 @@ pub fn bindings_equivalent(left: Option<&TrackBinding>, right: Option<&TrackBind
         left.and_then(|v| v.transport.as_ref()),
         right.and_then(|v| v.transport.as_ref()),
     ) {
-        (Some(Transport::QuicDataV1(left)), Some(Transport::QuicDataV1(right))) => left == right,
-        (Some(Transport::QuicRtp(left)), Some(Transport::QuicRtp(right))) => left == right,
         (Some(Transport::SctpDataV1(left)), Some(Transport::SctpDataV1(right))) => left == right,
         (Some(Transport::Rtp(left)), Some(Transport::Rtp(right))) => {
             left.mid == right.mid

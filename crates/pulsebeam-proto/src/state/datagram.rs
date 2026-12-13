@@ -76,16 +76,6 @@ fn first_tag(mut payload: &[u8]) -> Option<u32> {
 const CATALOG_REQUEST: u32 = 10;
 const CATALOG_RESULT: u32 = 14;
 
-// Only QUIC shares a frame kind with ordered State. Choose its lane by
-// tag even for malformed catalog messages, never by trying both decoders.
-pub fn is_catalog_request(payload: &[u8]) -> bool {
-    first_tag(payload) == Some(CATALOG_REQUEST)
-}
-
-pub fn is_catalog_result(payload: &[u8]) -> bool {
-    first_tag(payload) == Some(CATALOG_RESULT)
-}
-
 macro_rules! direction {
     ($name:ident { $($tag:pat => $arm:ident($body:ty), $validate:ident, $encode:ident, $decode:ident;)+ }) => {
         pub enum $name {

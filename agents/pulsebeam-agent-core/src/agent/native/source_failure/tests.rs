@@ -246,23 +246,21 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
         }
     };
     let deliver = |agent: &mut Agent, participant: &str, sequence| {
-        Agent::deliver_completed_data(
-            &mut agent.resources,
-            &agent.selectors,
-            &agent.active.legacy_fixture().state,
-            &mut agent.notifications,
-            &crate::TopicSubscriber {
-                room: "room".into(),
-                participant_id: participant.into(),
-                topic: "events".into(),
-                mode: DataDelivery::Reliable,
-            },
+        let subscriber = crate::TopicSubscriber {
+            room: "room".into(),
+            participant_id: participant.into(),
+            topic: "events".into(),
+            mode: DataDelivery::Reliable,
+        };
+        let state = &agent.active.legacy_fixture().state;
+        let _ = agent.resources.receive_data_event(
+            &subscriber,
             "publication",
-            crate::data_v1::AssembledUnit {
-                unit_seq: sequence,
-                captured_at: None,
-                bytes: vec![42],
-                fragment_descriptors: vec![],
+            crate::DataEvent::message(&subscriber, "publication", sequence, vec![42]),
+            |owner| {
+                agent
+                    .selectors
+                    .contains_data_match(owner, state, &subscriber)
             },
         );
     };
@@ -380,15 +378,11 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
         mode: DataDelivery::Reliable,
     };
     assert_eq!(
-        agent.resources.receive_data_v1(
+        agent.resources.receive_data_event(
             &registration,
             "original",
-            crate::data_v1::AssembledUnit {
-                unit_seq: 7,
-                captured_at: None,
-                bytes: b"old".to_vec(),
-                fragment_descriptors: vec![],
-            }
+            crate::DataEvent::message(&registration, "original", 7, b"old".to_vec()),
+            |_| false
         ),
         [owner]
     );

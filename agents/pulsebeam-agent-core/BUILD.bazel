@@ -1,4 +1,3 @@
-load("//tools:kani.bzl", "standalone_kani_test")
 load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "crate_edition")
 load("//tools:wasm-deps.bzl", "all_crate_deps")
@@ -70,17 +69,6 @@ rust_shared_library(
 )
 
 test_suite(name = "data_mode_proof", tests = [":unit_tests"])
-
-standalone_kani_test(
-    name = "data_assembly_proof",
-    main = "qa/data_assembly_contract.py",
-    sources = {
-        "adapter": "src/data_v1.rs",
-        "harness": "qa/data_assembly_proof.rs",
-        "leaf": "src/data_v1/assembly.rs",
-    },
-    deps = ["//tools:kani_runner"],
-)
 
 verus_proof_test(
     name = "session_effect_transition_proof",

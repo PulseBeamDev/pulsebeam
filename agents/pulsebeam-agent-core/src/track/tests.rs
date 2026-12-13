@@ -1263,15 +1263,6 @@ fn exact_receive_references_share_until_the_last_owner_and_rooms_stay_distinct()
     assert_eq!(resources.registrations().subscribers[0].room, "room-b");
 }
 
-fn data_set_unit(sequence: u64) -> crate::data_v1::AssembledUnit {
-    crate::data_v1::AssembledUnit {
-        unit_seq: sequence,
-        captured_at: None,
-        bytes: vec![42],
-        fragment_descriptors: vec![],
-    }
-}
-
 fn data_set_source(participant: &str, mode: DataDelivery) -> TopicSubscriber {
     TopicSubscriber {
         room: "room".into(),
@@ -1302,10 +1293,10 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
         (&replacement, "B", 2),
     ] {
         assert_eq!(
-            resources.receive_admitted_data_v1(
+            resources.receive_data_event(
                 source,
                 publication,
-                data_set_unit(sequence),
+                DataEvent::message(source, publication, sequence, vec![42]),
                 |target| target == owner,
             ),
             [owner.id()]
@@ -1313,7 +1304,12 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
     }
     assert!(
         resources
-            .receive_admitted_data_v1(&old, "A", data_set_unit(9), |target| target == owner,)
+            .receive_data_event(
+                &old,
+                "A",
+                DataEvent::message(&old, "A", 9, vec![42]),
+                |target| target == owner,
+            )
             .is_empty()
     );
     let label = |event: DataEvent| match event {
@@ -1364,7 +1360,12 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
     assert_eq!(resources.read(unrelated).unwrap(), None);
     assert!(
         resources
-            .receive_admitted_data_v1(&old, "A", data_set_unit(10), |target| target == owner,)
+            .receive_data_event(
+                &old,
+                "A",
+                DataEvent::message(&old, "A", 10, vec![42]),
+                |target| target == owner,
+            )
             .is_empty()
     );
     assert_eq!(resources.read(owner).unwrap(), None);
@@ -1379,16 +1380,23 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
     for index in 0..=DATA_RECEIVE_CAPACITY {
         let publication = format!("publication-{index}");
         assert_eq!(
-            resources
-                .receive_admitted_data_v1(&source, &publication, data_set_unit(0), |target| target
-                    == owner,),
+            resources.receive_data_event(
+                &source,
+                &publication,
+                DataEvent::message(&source, &publication, 0, vec![42]),
+                |target| target == owner,
+            ),
             [owner.id()]
         );
         while resources.read(owner).unwrap().is_some() {}
     }
     assert_eq!(
-        resources.receive_admitted_data_v1(&source, "overflow", data_set_unit(0), |target| target
-            == owner,),
+        resources.receive_data_event(
+            &source,
+            "overflow",
+            DataEvent::message(&source, "overflow", 0, vec![42]),
+            |target| target == owner,
+        ),
         [owner.id()]
     );
     assert!(
@@ -1397,7 +1405,12 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
     );
     assert!(
         resources
-            .receive_admitted_data_v1(&source, "fresh", data_set_unit(0), |target| target == owner,)
+            .receive_data_event(
+                &source,
+                "fresh",
+                DataEvent::message(&source, "fresh", 0, vec![42]),
+                |target| target == owner,
+            )
             .is_empty()
     );
 }

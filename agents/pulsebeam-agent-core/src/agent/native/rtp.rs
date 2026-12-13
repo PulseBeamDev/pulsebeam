@@ -205,16 +205,12 @@ pub(super) fn drain(
             });
         }
         if let Some(record) = assembly.record {
-            deliver(DataEvent::Message {
-                participant_id: subscriber.participant_id.clone(),
-                track_id: subscriber.topic.clone(),
-                publication_id: publication.into(),
-                delivery: subscriber.mode,
-                sequence: record.sequence,
-                data: record.bytes,
-                captured_at: None,
-                fragment_descriptors: None,
-            });
+            deliver(DataEvent::message(
+                subscriber,
+                publication,
+                record.sequence,
+                record.bytes,
+            ));
         }
     }
 }

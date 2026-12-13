@@ -9,83 +9,6 @@ use pulsebeam_proto::state;
 
 pub(super) const STATE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
-impl LegacySession {
-    pub(super) fn reliable_subscriber_control_deadline(&self) -> Option<Duration> {
-        if !self.reliable_data_enabled || self.signaling_terminal {
-            return None;
-        }
-        self.payloads
-            .values()
-            .filter(|physical| current_reliable_source(&self.state, physical).is_some())
-            .filter_map(|physical| {
-                let receiver = physical.data_v1_receiver.as_ref()?;
-                receiver
-                    .receipt_deadline()
-                    .into_iter()
-                    .chain(receiver.repair_deadline())
-                    .min()
-            })
-            .min()
-    }
-
-    pub(super) fn next_reliable_subscriber_control(
-        &mut self,
-        now: Duration,
-    ) -> Option<crate::data_v1::ReceiverReceipt> {
-        if !self.reliable_data_enabled || self.signaling_terminal {
-            return None;
-        }
-        for physical in self.payloads.values_mut() {
-            if current_reliable_source(&self.state, physical).is_some()
-                && let Some(receiver) = &mut physical.data_v1_receiver
-            {
-                if let Ok(Some(control)) = receiver.next_receipt_control(now) {
-                    return Some(control);
-                }
-                if let Ok(Some(control)) = receiver.next_repair_control(now) {
-                    return Some(crate::data_v1::ReceiverReceipt::Send(control));
-                }
-            }
-        }
-        None
-    }
-}
-
-fn native_capture_epoch(active: &LegacySession, owned: u64) -> Option<u64> {
-    let resource = active.state.resource_for_reference(owned)?;
-    let physical = active
-        .payloads
-        .get(active.payload_resources.get(resource)?)?;
-    let live = active.state.eligible(resource)?;
-    if !matches!(physical.sender, Some(PayloadSender::Quic(_)))
-        || !physical.current_data_publisher(active.generation, live)
-    {
-        return None;
-    }
-    let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()? else {
-        return None;
-    };
-    let clock = track.capture_clock.as_ref()?;
-    (clock.id == state::codec::NATIVE_CAPTURE_CLOCK_ID).then_some(clock.epoch)
-}
-
-fn current_reliable_source<'a>(
-    state: &'a NativeState,
-    physical: &PayloadChannel,
-) -> Option<&'a state::Track> {
-    if physical.state != PayloadState::Active
-        || !matches!(physical.data_v1, state::DataV1Binding::Quic(_))
-        || physical.data_v1.delivery() != state::DataV1Delivery::Reliable as i32
-    {
-        return None;
-    }
-    let (offer, current) = state.logical_offer(&physical.resource)?;
-    if physical.offer != Some(offer) || !installed_payload(physical, current) {
-        return None;
-    }
-    current.source.as_ref()
-}
-
 pub(super) struct PayloadChannel {
     pub resource: Resource,
     pub registration: crate::TopicChannel,
@@ -93,37 +16,13 @@ pub(super) struct PayloadChannel {
     pub state: PayloadState,
     pub restart: bool,
     pub offer: Option<Offer>,
-    pub(super) data_v1: state::DataV1Binding,
-    pub(super) data_v1_receiver: Option<Box<crate::data_v1::ReceiveChannel>>,
+    pub(super) data_v1: state::SctpDataV1Parameters,
     pub(super) rtp_receiver: Option<Box<crate::message::Receiver>>,
-    pub(super) sender: Option<PayloadSender>,
-}
-
-pub(super) enum PreparedPayload {
-    Sctp(rtp::Channel),
-    Quic(
-        crate::data_v1::Channel,
-        pulsebeam_proto::data_endpoint::Delivery,
-    ),
-}
-
-pub(super) enum PayloadSender {
-    Rtp(Box<rtp::Sender>),
-    Quic(Box<crate::data_v1::SendChannel>),
-}
-
-impl PayloadSender {
-    pub(super) fn wake_deadline(&self, now: Duration) -> Option<Duration> {
-        match self {
-            Self::Rtp(sender) => sender.deadline(),
-            Self::Quic(sender) => sender.wake_deadline(now),
-        }
-    }
+    pub(super) sender: Option<Box<rtp::Sender>>,
 }
 
 impl PayloadChannel {
     pub(super) fn clear_receiver(&mut self) {
-        self.data_v1_receiver = None;
         self.rtp_receiver = None;
     }
 
@@ -133,72 +32,21 @@ impl PayloadChannel {
         channel_id: ChannelId,
         logical: &state::LogicalSubscriptionState,
         prepared: Option<&crate::PreparedDataChannel>,
-        control: Option<(u64, ChannelId)>,
     ) {
-        use core::num::NonZeroU64;
-        use pulsebeam_proto::data_endpoint::{Binding, Delivery, Endpoint};
-
         if !installed_payload(self, logical) {
             self.clear_receiver();
             return;
         }
-        if self.data_v1_receiver.is_some() || self.rtp_receiver.is_some() {
+        if self.rtp_receiver.is_some() {
             return;
         }
-        if let state::DataV1Binding::Sctp(parameters) = self.data_v1 {
-            self.rtp_receiver = prepared
-                .and_then(|prepared| {
-                    rtp::Channel::prepare(channel_id, generation, parameters, prepared)
-                })
-                .and_then(|channel| rtp::receiver(channel, &self.registration))
-                .map(Box::new);
-            return;
-        }
-        let confirmed = || {
-            let parameters = self.data_v1;
-            let offer = logical.data_v1.as_ref()?;
-            let state::logical_subscription_state::Execution::Installed(accepted) =
-                logical.execution.as_ref()?
-            else {
-                return None;
-            };
-            let binding = Binding {
-                channel: parameters.payload_channel(generation)?,
-                format: parameters.format()?,
-                endpoint: Endpoint::Subscriber(offer.endpoint()?),
-            };
-            Some((binding, accepted, offer))
-        };
-        let Some((binding, accepted, offer)) = confirmed() else {
-            return;
-        };
-        let Ok(channel) =
-            crate::data_v1::Channel::from_confirmed(channel_id, binding, prepared, accepted)
-        else {
-            return;
-        };
-        let receiver = || {
-            let clock = offer
-                .capture_clock
-                .as_ref()
-                .map(|clock| crate::ffi::CaptureClock {
-                    id: clock.id.clone(),
-                    epoch: clock.epoch,
-                });
-            if binding.format.delivery() == Delivery::Reliable {
-                let (owned, signaling) = control?;
-                crate::data_v1::ReceiveChannel::new_reliable(
-                    channel,
-                    clock,
-                    NonZeroU64::new(owned)?,
-                    signaling,
-                )
-                .ok()
-            } else {
-                crate::data_v1::ReceiveChannel::new(channel, clock).ok()
-            }
-        };
-        self.data_v1_receiver = receiver().map(Box::new);
+        let parameters = self.data_v1;
+        self.rtp_receiver = prepared
+            .and_then(|prepared| {
+                rtp::Channel::prepare(channel_id, generation, parameters, prepared)
+            })
+            .and_then(|channel| rtp::receiver(channel, &self.registration))
+            .map(Box::new);
     }
 
     pub(super) fn data_publisher(
@@ -207,43 +55,12 @@ impl PayloadChannel {
         channel_id: ChannelId,
         live: &state::LiveResource,
         prepared: Option<&crate::PreparedDataChannel>,
-        control: Option<(core::num::NonZeroU64, ChannelId)>,
-    ) -> Option<&mut PayloadSender> {
-        use pulsebeam_proto::data_endpoint::Delivery;
-        let channel =
-            self.prepared_publisher(generation, channel_id, live, prepared, control.is_some())?;
-        if self.sender.is_none() {
-            self.sender = Some(match channel {
-                PreparedPayload::Sctp(channel) => {
-                    PayloadSender::Rtp(Box::new(rtp::Sender::new(channel)))
-                }
-                PreparedPayload::Quic(channel, delivery) => {
-                    let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()?
-                    else {
-                        return None;
-                    };
-                    let clock =
-                        track
-                            .capture_clock
-                            .as_ref()
-                            .map(|clock| crate::ffi::CaptureClock {
-                                id: clock.id.clone(),
-                                epoch: clock.epoch,
-                            });
-                    let sender = if delivery == Delivery::Reliable {
-                        let (owned, signaling) = control?;
-                        crate::data_v1::SendChannel::new_reliable(
-                            channel, clock, 0, owned, signaling,
-                        )
-                    } else {
-                        crate::data_v1::SendChannel::new(channel, clock, 0)
-                    }
-                    .ok()?;
-                    PayloadSender::Quic(Box::new(sender))
-                }
-            });
-        }
-        self.sender.as_mut()
+    ) -> Option<&mut rtp::Sender> {
+        let channel = self.prepared_publisher(generation, channel_id, live, prepared)?;
+        Some(
+            self.sender
+                .get_or_insert_with(|| Box::new(rtp::Sender::new(channel))),
+        )
     }
 
     pub(super) fn prepared_publisher(
@@ -252,30 +69,12 @@ impl PayloadChannel {
         channel: ChannelId,
         live: &state::LiveResource,
         prepared: Option<&crate::PreparedDataChannel>,
-        has_control: bool,
-    ) -> Option<PreparedPayload> {
-        use pulsebeam_proto::data_endpoint::Delivery;
-        let accepted = self.accepted_publisher(live)?;
+    ) -> Option<rtp::Channel> {
+        self.accepted_publisher(live)?;
         if self.sender.is_some() && !self.current_data_publisher(generation, live) {
             return None;
         }
-        match self.data_v1 {
-            state::DataV1Binding::Sctp(parameters) => Some(PreparedPayload::Sctp(
-                rtp::Channel::prepare(channel, generation, parameters, prepared?)?,
-            )),
-            state::DataV1Binding::Quic(_) => {
-                let binding = self.quic_publisher_binding(generation, live)?;
-                let delivery = binding.format.delivery();
-                if delivery == Delivery::Reliable && !has_control {
-                    return None;
-                }
-                Some(PreparedPayload::Quic(
-                    crate::data_v1::Channel::from_confirmed(channel, binding, prepared, accepted)
-                        .ok()?,
-                    delivery,
-                ))
-            }
-        }
+        rtp::Channel::prepare(channel, generation, self.data_v1, prepared?)
     }
 
     pub(super) fn current_data_publisher(
@@ -283,53 +82,16 @@ impl PayloadChannel {
         generation: Generation,
         live: &state::LiveResource,
     ) -> bool {
-        if self.accepted_publisher(live).is_none() {
-            return false;
-        }
-        match (&self.sender, self.data_v1) {
-            (Some(PayloadSender::Rtp(sender)), state::DataV1Binding::Sctp(parameters)) => {
-                sender.channel.matches_binding(generation, parameters)
-            }
-            (Some(PayloadSender::Quic(sender)), state::DataV1Binding::Quic(_)) => self
-                .quic_publisher_binding(generation, live)
-                .is_some_and(|binding| sender.matches_binding(binding)),
-            _ => false,
-        }
+        self.accepted_publisher(live).is_some()
+            && self
+                .sender
+                .as_ref()
+                .is_some_and(|sender| sender.channel.matches_binding(generation, self.data_v1))
     }
 
-    pub(super) fn settle_data_sender(
-        &mut self,
-        generation: Generation,
-        now: core::time::Duration,
-        retiring: bool,
-        notifications: &mut VecDeque<Notification>,
-    ) {
-        let Some(sender) = &mut self.sender else {
-            return;
-        };
-        let sender = match sender {
-            PayloadSender::Rtp(sender) => {
-                sender.expire(now, retiring);
-                return;
-            }
-            PayloadSender::Quic(sender) => sender,
-        };
-        let crate::TopicChannel::Publisher(publisher) = &self.registration else {
-            return;
-        };
-        sender.expire(now);
-        if let Some(source) = sender.reliable_source() {
-            while let Some(unit_seq) = sender.take_unconfirmed(now, retiring) {
-                notifications.push_back(Notification::ReliableData {
-                    track_id: publisher.topic.clone(),
-                    generation,
-                    source: source.get(),
-                    event: crate::ffi::ReliablePublishEvent::AdmissionUnknown { unit_seq },
-                });
-            }
-        }
-        if retiring {
-            sender.discard_unit();
+    pub(super) fn settle_data_sender(&mut self, now: Duration, retiring: bool) {
+        if let Some(sender) = &mut self.sender {
+            sender.expire(now, retiring);
         }
     }
 
@@ -350,29 +112,6 @@ impl PayloadChannel {
         };
         let accepted = data.binding.as_ref()?;
         (*accepted == self.binding()).then_some(accepted)
-    }
-
-    fn quic_publisher_binding(
-        &self,
-        generation: Generation,
-        live: &state::LiveResource,
-    ) -> Option<pulsebeam_proto::data_endpoint::Binding<Generation>> {
-        use core::num::NonZeroU64;
-        use pulsebeam_proto::{
-            data_control::PublisherBinding,
-            data_endpoint::{Binding, Endpoint},
-        };
-        let state::DataV1Binding::Quic(parameters) = self.data_v1 else {
-            return None;
-        };
-        let parameters = state::DataV1Binding::Quic(parameters);
-        Some(Binding {
-            channel: parameters.payload_channel(generation)?,
-            format: parameters.format()?,
-            endpoint: Endpoint::Publisher(PublisherBinding {
-                source: NonZeroU64::new(live.data_v1_source?)?,
-            }),
-        })
     }
 
     fn binding(&self) -> state::TrackBinding {
@@ -825,7 +564,6 @@ fn reconcile_logical_media(
     slot: &MediaSlot,
     resource: &Resource,
     desired: &state::ResourceSpec,
-    ids: &mut IdGenerator,
 ) -> Result<(), SignalingError> {
     let Some((offer, logical)) = session.state.logical_source_offer(resource) else {
         return Ok(());
@@ -861,42 +599,6 @@ fn reconcile_logical_media(
         return Ok(());
     }
     session.media_blocked.remove(slot);
-    if session.state.binding_profile() == state::validation::BindingProfile::Quic {
-        if logical.execution.is_some() || session.state.logical_receiver_reported(offer) {
-            return Ok(());
-        }
-        let format = want
-            .allocation
-            .format
-            .as_ref()
-            .filter(|format| {
-                session.capabilities.rtp.codecs.iter().any(|codec| {
-                    codec.format.as_ref().is_some_and(|supported| {
-                        state::validation::formats_equivalent(supported, format)
-                    })
-                })
-            })
-            .cloned();
-        let video = slot.kind() == crate::MediaKind::Video;
-        if let Some(binding) = format
-            .and_then(|format| build_quic_rtp_binding(session, format, video, true, None, ids))
-        {
-            return session.state.report_logical_receiver(
-                resource,
-                offer,
-                state::logical_receiver_report::Outcome::Prepared(binding),
-            );
-        }
-        block_media(
-            session,
-            slot.clone(),
-            want.clone(),
-            state::FailureCode::Incompatible,
-            "QUIC RTP receiver cannot bind the selected format",
-        );
-        media.insert(slot.clone(), want);
-        return Ok(());
-    }
     if !session.media_leases.contains_key(slot)
         && !session
             .media_allocation
@@ -1028,53 +730,32 @@ fn payload(
     resource: &Resource,
     registration: crate::TopicChannel,
     offer: Option<Offer>,
-    format: (state::DataV1Delivery, bool),
+    data_v1: state::DataV1Delivery,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) -> Option<state::TrackBinding> {
-    let (data_v1, record_dd) = format;
-    use state::validation::BindingProfile;
-    let quic = session.state.binding_profile() == BindingProfile::Quic;
     let channel = if let Some(channel) = session.payload_resources.get(resource).copied() {
         let physical = session.payloads.get(&channel)?;
         if physical.registration != registration
             || physical.offer != offer
             || physical.state != PayloadState::Active
-            || physical.data_v1.delivery() != data_v1 as i32
-            || matches!(physical.data_v1, state::DataV1Binding::Quic(p) if p.record_dd != record_dd)
+            || physical.data_v1.delivery != data_v1 as i32
         {
             return None;
         }
         channel
     } else {
-        let capacity = if quic {
-            const MAX_PER_DIRECTION: usize = 64;
-            let publisher = matches!(registration, crate::TopicChannel::Publisher(_));
-            let count = session
-                .payloads
-                .values()
-                .filter(|physical| {
-                    matches!(physical.registration, crate::TopicChannel::Publisher(_)) == publisher
-                })
-                .count();
-            if count >= MAX_PER_DIRECTION {
-                return None;
-            }
-            u32::from(u16::MAX) + 1
-        } else {
-            session
-                .data_preparations
-                .get(&session.signaling_channel)?
-                .as_ref()
-                .ok()?
-                .association_max_channels?
-                .min(u32::from(u16::MAX))
-        };
-        let stream = if !quic
-            && session
-                .reusable_streams
-                .first()
-                .is_some_and(|stream| u32::from(*stream) < capacity)
+        let capacity = session
+            .data_preparations
+            .get(&session.signaling_channel)?
+            .as_ref()
+            .ok()?
+            .association_max_channels?
+            .min(u32::from(u16::MAX));
+        let stream = if session
+            .reusable_streams
+            .first()
+            .is_some_and(|stream| u32::from(*stream) < capacity)
         {
             session.reusable_streams.pop_first()?
         } else {
@@ -1095,22 +776,12 @@ fn payload(
             }
         };
         let packet_format = pulsebeam_proto::data_endpoint::FABRIC_PACKET;
-        let parameters = if quic {
-            state::DataV1Binding::Quic(state::QuicDataV1Parameters {
-                binding_id: u32::from(stream),
-                packet_format,
-                incarnation: channel.get(),
-                delivery: data_v1 as i32,
-                record_dd,
-            })
-        } else {
-            state::DataV1Binding::Sctp(state::SctpDataV1Parameters {
-                stream_id: Some(u32::from(stream)),
-                packet_format,
-                channel_incarnation: channel.get(),
-                rtp_ssrc: u32::try_from(channel.get()).ok()?,
-                delivery: data_v1 as i32,
-            })
+        let parameters = state::SctpDataV1Parameters {
+            stream_id: Some(u32::from(stream)),
+            packet_format,
+            channel_incarnation: channel.get(),
+            rtp_ssrc: u32::try_from(channel.get()).ok()?,
+            delivery: data_v1 as i32,
         };
         session.payloads.insert(
             channel,
@@ -1122,30 +793,24 @@ fn payload(
                 restart: false,
                 offer,
                 data_v1: parameters,
-                data_v1_receiver: None,
                 rtp_receiver: None,
                 sender: None,
             },
         );
         session.payload_resources.insert(resource.clone(), channel);
-        if !quic {
-            effects.push_back(Effect::Rtc(RtcEffect::CreateDataChannel {
-                generation: session.generation,
-                channel,
-                specification: DataChannelSpec {
-                    label: format!("native/payload/{}", channel.get()),
-                    ordered: false,
-                    reliability: DataChannelReliability::MaxRetransmits(0),
-                    negotiated_id: Some(stream),
-                },
-            }));
-        }
+        effects.push_back(Effect::Rtc(RtcEffect::CreateDataChannel {
+            generation: session.generation,
+            channel,
+            specification: DataChannelSpec {
+                label: format!("native/payload/{}", channel.get()),
+                ordered: false,
+                reliability: DataChannelReliability::MaxRetransmits(0),
+                negotiated_id: Some(stream),
+            },
+        }));
         channel
     };
     let physical = session.payloads.get(&channel)?;
-    if quic {
-        return Some(physical.binding());
-    }
     let prepared = session.data_preparations.get(&channel)?.as_ref().ok()?;
     if prepared.stream_id != physical.stream
         || !prepared.negotiated
@@ -1176,148 +841,6 @@ pub(super) fn project_retired_receivers(session: &LegacySession, snapshot: &mut 
     changed
 }
 
-fn quic_rtp_binding(
-    session: &mut LegacySession,
-    resource: &Resource,
-    source: Option<&str>,
-    profile: Option<super::quic::PublicationProfile>,
-    disclosed: Option<&crate::RtpSource>,
-    ids: &mut IdGenerator,
-) -> Option<state::TrackBinding> {
-    use super::quic::PublicationProfile;
-    use state::{publication_spec::Kind, resource_spec::Declaration, track_binding::Transport};
-    if let Some(spec) = session.state.target_spec(resource) {
-        let binding = match spec.declaration.as_ref()? {
-            Declaration::Publication(publication) if source.is_none() => {
-                match publication.kind.as_ref()? {
-                    Kind::Audio(audio) => audio.binding.as_ref()?,
-                    Kind::Video(video) => video.binding.as_ref()?,
-                    _ => return None,
-                }
-            }
-            Declaration::Subscription(subscription)
-                if source == Some(subscription.publication_id.as_str()) =>
-            {
-                subscription.binding.as_ref()?
-            }
-            _ => return None,
-        };
-        return matches!(binding.transport, Some(Transport::QuicRtp(_))).then(|| binding.clone());
-    }
-    let video = match resource {
-        Resource::Publication {
-            kind: state::TrackKind::Video,
-            ..
-        }
-        | Resource::Reception(MediaSlot::RemoteVideo(_)) => true,
-        Resource::Publication {
-            kind: state::TrackKind::Audio,
-            ..
-        }
-        | Resource::Reception(MediaSlot::RemoteAudio(_)) => false,
-        _ => return None,
-    };
-    let supported = || {
-        session
-            .capabilities
-            .rtp
-            .codecs
-            .iter()
-            .filter_map(|codec| codec.format.as_ref())
-    };
-    let disclosed_format = disclosed
-        .filter(|facts| source == Some(facts.publication_id.as_str()))
-        .map(crate::RtpSource::format);
-    let format = match source {
-        Some(source) => {
-            let format = if let Some(track) = session.state.source(source) {
-                match (video, track.kind.as_ref()?) {
-                    (false, state::track::Kind::Audio(track)) => track.format.as_ref()?,
-                    (true, state::track::Kind::Video(track)) => track.format.as_ref()?,
-                    _ => return None,
-                }
-            } else {
-                let format = disclosed_format.as_ref()?;
-                let prefix = if video { "video/" } else { "audio/" };
-                format.mime_type.starts_with(prefix).then_some(format)?
-            };
-            supported()
-                .any(|candidate| state::validation::formats_equivalent(candidate, format))
-                .then_some(format)?
-        }
-        None => match profile {
-            Some(PublicationProfile::Video { mime, .. }) if video => {
-                supported().find(|format| {
-                    format.mime_type == mime && state::VideoMode::for_format(format, "L1T1").is_ok()
-                })?
-            }
-            Some(PublicationProfile::Video { .. }) => return None,
-            None => supported().find(|format| {
-                matches!(
-                    (video, format.known_codec()),
-                    (false, Some(state::codec_format::Codec::Opus(_)))
-                        | (true, Some(state::codec_format::Codec::H264(_)))
-                )
-            })?,
-        },
-    };
-    build_quic_rtp_binding(
-        session,
-        format.clone(),
-        video,
-        source.is_some(),
-        profile,
-        ids,
-    )
-}
-
-fn build_quic_rtp_binding(
-    session: &mut LegacySession,
-    format: state::CodecFormat,
-    video: bool,
-    receiving: bool,
-    profile: Option<super::quic::PublicationProfile>,
-    ids: &mut IdGenerator,
-) -> Option<state::TrackBinding> {
-    use super::quic::PublicationProfile;
-    use state::track_binding::Transport;
-    let video_dd = match format.mime_type.as_str() {
-        "audio/opus" => None,
-        "video/h264" | "video/vp8" | "video/vp9" | "video/av1"
-            if session.quic_directional_video_dd =>
-        {
-            state::VideoMode::for_format(&format, "L1T1").ok()?;
-            let direction = if receiving {
-                state::QuicVideoDd::Accept
-            } else if matches!(
-                profile,
-                Some(PublicationProfile::Video { emits_dd: true, .. })
-            ) {
-                state::QuicVideoDd::Emit
-            } else {
-                state::QuicVideoDd::Absent
-            };
-            Some(direction as i32)
-        }
-        _ => return None,
-    };
-    let id = u16::try_from(session.next_stream).ok()?;
-    session.next_stream = session.next_stream.checked_add(1)?;
-    Some(state::TrackBinding {
-        transport: Some(Transport::QuicRtp(state::QuicRtpParameters {
-            binding_id: u32::from(id),
-            incarnation: ids.channel().get(),
-            primary_ssrc: u32::from(id),
-            video_dd,
-            codec: Some(state::RtpCodecParameters {
-                payload_type: Some(if video { 102 } else { 111 }),
-                format: Some(format),
-                ..Default::default()
-            }),
-        })),
-    })
-}
-
 pub(super) fn video_receive(video: &crate::VideoSubscription) -> state::resource_settings::Receive {
     state::resource_settings::Receive::Video(state::VideoReceiveOptions {
         max_height: (video.height != 0).then_some(video.height),
@@ -1333,7 +856,6 @@ pub(super) fn reconcile(
     logs: &mut crate::logging::LogBuffer,
     desired: &DesiredState,
     resources: &crate::track::TrackResources,
-    quic_publication_profiles: &BTreeMap<String, super::quic::PublicationProfile>,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) -> Result<(), SignalingError> {
@@ -1353,22 +875,16 @@ pub(super) fn reconcile(
             kind: wire_kind,
             track_id: value.track_id.clone(),
         };
-        let binding = if session.state.binding_profile() == state::validation::BindingProfile::Quic
-        {
-            let profile = quic_publication_profiles.get(&value.track_id).copied();
-            quic_rtp_binding(session, &resource, None, profile, None, ids)
+        let video_codec = if kind == crate::MediaKind::Video {
+            resources.publication_video_codec(&value.track_id)
         } else {
-            let video_codec = if kind == crate::MediaKind::Video {
-                resources.publication_video_codec(&value.track_id)
-            } else {
-                None
-            };
-            if let Some(mut want) = media_want(session, resource.clone(), &slot, None) {
-                want.allocation.video_codec = video_codec;
-                media.insert(slot.clone(), want);
-            }
-            rtp(session, logs, &resource, &slot, None, video_codec)
+            None
         };
+        if let Some(mut want) = media_want(session, resource.clone(), &slot, None) {
+            want.allocation.video_codec = video_codec;
+            media.insert(slot.clone(), want);
+        }
+        let binding = rtp(session, logs, &resource, &slot, None, video_codec);
         if let Some(binding) = binding {
             let kind = if kind == crate::MediaKind::Audio {
                 state::publication_spec::Kind::Audio(state::AudioPublication {
@@ -1390,7 +906,7 @@ pub(super) fn reconcile(
             let spec = logical_subscription(selector, state::TrackKind::Video, receive);
             let lookup = Resource::LogicalReception(slot.clone());
             if !web {
-                reconcile_logical_media(session, &mut media, &slot, &lookup, &spec, ids)?;
+                reconcile_logical_media(session, &mut media, &slot, &lookup, &spec)?;
             }
             wanted.insert(lookup, spec);
             if !web {
@@ -1405,32 +921,6 @@ pub(super) fn reconcile(
         };
         let track = &track;
         let resource = Resource::Reception(slot.clone());
-        if session.state.binding_profile() == state::validation::BindingProfile::Quic {
-            let disclosed = desired
-                .rtp_sources
-                .iter()
-                .find(|source| source.publication_id == *track);
-            if let Some(source_room) = session
-                .state
-                .source(track)
-                .map(|track| track.room_id.clone())
-                .or_else(|| disclosed.map(|source| source.room.clone()))
-                && let Some(binding) =
-                    quic_rtp_binding(session, &resource, Some(track), None, disclosed, ids)
-            {
-                wanted.insert(
-                    resource,
-                    subscription(
-                        track.clone(),
-                        source_room,
-                        state::TrackKind::Video,
-                        binding,
-                        receive,
-                    ),
-                );
-            }
-            continue;
-        }
         if let Some(want) = media_want(session, resource.clone(), &slot, Some(track)) {
             media.insert(slot.clone(), want);
         }
@@ -1485,22 +975,6 @@ pub(super) fn reconcile(
             assigned.push((*index, source.clone()));
         }
     }
-    let quic = session.state.binding_profile() == state::validation::BindingProfile::Quic;
-    if quic {
-        for resource in session.state.resources() {
-            if let Resource::Reception(MediaSlot::RemoteAudio(index)) = resource
-                && let Some(state::resource_spec::Declaration::Subscription(subscription)) = session
-                    .state
-                    .target_spec(resource)
-                    .and_then(|spec| spec.declaration.as_ref())
-            {
-                occupied.insert(*index);
-                if audio.remove(&subscription.publication_id) {
-                    assigned.push((*index, subscription.publication_id.clone()));
-                }
-            }
-        }
-    }
     for (resource, live) in session.state.owned() {
         if let Resource::Reception(MediaSlot::RemoteAudio(index)) = resource
             && !occupied.contains(index)
@@ -1544,29 +1018,6 @@ pub(super) fn reconcile(
     for (index, id) in assigned {
         let slot = MediaSlot::RemoteAudio(index);
         let resource = Resource::Reception(slot.clone());
-        if quic {
-            let disclosed = desired
-                .rtp_sources
-                .iter()
-                .find(|source| source.publication_id == id);
-            let Some(room) = session
-                .state
-                .source(&id)
-                .map(|track| track.room_id.clone())
-                .or_else(|| disclosed.map(|source| source.room.clone()))
-            else {
-                continue;
-            };
-            if let Some(binding) =
-                quic_rtp_binding(session, &resource, Some(&id), None, disclosed, ids)
-            {
-                wanted.insert(
-                    resource,
-                    subscription(id, room, state::TrackKind::Audio, binding, audio_options()),
-                );
-            }
-            continue;
-        }
         if let Some(want) = media_want(session, resource.clone(), &slot, Some(&id)) {
             media.insert(slot.clone(), want);
         }
@@ -1595,7 +1046,7 @@ pub(super) fn reconcile(
             let slot = MediaSlot::RemoteAudio(index);
             let resource = Resource::LogicalReception(slot.clone());
             let spec = logical_subscription(selector, state::TrackKind::Audio, audio_options());
-            reconcile_logical_media(session, &mut media, &slot, &resource, &spec, ids)?;
+            reconcile_logical_media(session, &mut media, &slot, &resource, &spec)?;
             wanted.insert(resource, spec);
         }
     }
@@ -1663,11 +1114,7 @@ pub(super) fn reconcile(
             let Some(physical) = session.payloads.get_mut(&channel) else {
                 continue;
             };
-            if physical.offer != Some(offer)
-                && matches!(physical.data_v1, state::DataV1Binding::Quic(_))
-            {
-                retire_quic_payload(session, &resource, channel, effects);
-            } else if physical.offer != Some(offer) || physical.restart {
+            if physical.offer != Some(offer) || physical.restart {
                 // A routed source can return with the same offer after the edge
                 // retired its binding. Only SID reuse needs the reset barrier.
                 session.payload_resources.remove(&resource);
@@ -1695,7 +1142,7 @@ pub(super) fn reconcile(
                 &resource,
                 crate::TopicChannel::Subscriber(registration),
                 Some(offer),
-                (mode, false),
+                mode,
                 ids,
                 effects,
             ) {
@@ -1706,7 +1153,7 @@ pub(super) fn reconcile(
             }
             continue;
         }
-        if record_dd && !session.quic_data_record_dd {
+        if record_dd {
             session.state.report_logical_receiver(
                 &resource,
                 offer,
@@ -1722,7 +1169,7 @@ pub(super) fn reconcile(
             &resource,
             crate::TopicChannel::Subscriber(registration.clone()),
             Some(offer),
-            (mode, record_dd),
+            mode,
             ids,
             effects,
         ) {
@@ -1745,9 +1192,6 @@ pub(super) fn reconcile(
         .collect::<Vec<_>>();
     for (resource, channel) in replaced {
         session.state.stage(resource.clone(), None)?;
-        if retire_quic_payload(session, &resource, channel, effects) {
-            continue;
-        }
         let Some(physical) = session.payloads.get_mut(&channel) else {
             continue;
         };
@@ -1778,9 +1222,7 @@ pub(super) fn reconcile(
         .collect::<Vec<_>>();
     for (resource, channel) in released {
         session.state.stage(resource.clone(), None)?;
-        if retire_quic_payload(session, &resource, channel, effects)
-            || session.state.retaining(&resource)
-        {
+        if session.state.retaining(&resource) {
             continue;
         }
         let Some(physical) = session.payloads.get_mut(&channel) else {
@@ -1807,8 +1249,7 @@ pub(super) fn reconcile(
         let Some(mode) = data_v1_delivery(publisher.mode, session.reliable_data_enabled) else {
             continue;
         };
-        let record_dd = resources.data_record_dd(&publisher.topic);
-        if record_dd && !session.quic_data_record_dd {
+        if resources.data_record_dd(&publisher.topic) {
             continue;
         }
         if let Some(binding) = payload(
@@ -1816,7 +1257,7 @@ pub(super) fn reconcile(
             &resource,
             registration.clone(),
             None,
-            (mode, record_dd),
+            mode,
             ids,
             effects,
         ) {
@@ -2022,8 +1463,7 @@ pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource
     else {
         return false;
     };
-    (physical.data_v1_receiver.is_some() || physical.rtp_receiver.is_some())
-        && installed_data_source(&session.state, physical).is_some()
+    physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
 }
 
 fn installed_data_source<'a>(
@@ -2057,27 +1497,6 @@ fn installed_payload(physical: &PayloadChannel, state: &state::LogicalSubscripti
     physical.state == PayloadState::Active
         && matches!(&state.execution, Some(state::logical_subscription_state::Execution::Installed(binding))
             if *binding == physical.binding())
-}
-
-fn retire_quic_payload(
-    session: &mut LegacySession,
-    resource: &Resource,
-    channel: ChannelId,
-    effects: &mut VecDeque<Effect>,
-) -> bool {
-    if !session
-        .payloads
-        .get(&channel)
-        .is_some_and(|physical| matches!(physical.data_v1, state::DataV1Binding::Quic(_)))
-    {
-        return false;
-    }
-    effects.push_back(Effect::Quic(crate::QuicEffect::RetireData {
-        generation: session.generation,
-        channel,
-    }));
-    release_payload(session, resource, channel);
-    true
 }
 
 pub(super) fn release_payload(
@@ -2343,13 +1762,10 @@ impl Agent {
         let readiness = self.active.as_ref().and_then(Session::legacy).map_or(
             SourceReadiness::Ready,
             |active| {
-                if active.state.binding_profile() == state::validation::BindingProfile::Quic
-                    && target.and_then(|track_id| self.resources.publication_video_codec(track_id))
-                        == Some(crate::VideoCodecRequirement::Av1)
-                    || active
-                        .media_leases
-                        .get(slot)
-                        .is_some_and(|lease| lease.retirement_failed)
+                if active
+                    .media_leases
+                    .get(slot)
+                    .is_some_and(|lease| lease.retirement_failed)
                     || active
                         .media_wanted
                         .get(slot)
@@ -2839,277 +2255,12 @@ impl Agent {
         );
     }
 
-    fn apply_reliable_data_control(
-        &mut self,
-        control: state::NativeDataControl,
-    ) -> Result<(), AgentError> {
-        use crate::data_v1::{PublisherControl, ReceiverControl};
-        use crate::ffi::ReliablePublishEvent;
-        use state::native_data_control::Endpoint;
-        let active = self
-            .active
-            .as_mut()
-            .and_then(Session::legacy_mut)
-            .filter(|active| active.reliable_data_enabled && !active.signaling_terminal)
-            .ok_or(SignalingError::Malformed)?;
-        let (owned, publisher) = match &control.endpoint {
-            Some(Endpoint::Subscriber(frame)) => (frame.owned, false),
-            Some(Endpoint::Publisher(frame)) => (frame.owned, true),
-            None => return Ok(()),
-        };
-        let Some(channel) = active
-            .state
-            .resource_for_reference(owned)
-            .and_then(|resource| active.payload_resources.get(resource))
-        else {
-            return Ok(());
-        };
-        let Some(physical) = active.payloads.get_mut(channel) else {
-            return Ok(());
-        };
-        if publisher {
-            let generation = active.scope.generation;
-            if !active
-                .state
-                .eligible(&physical.resource)
-                .is_some_and(|live| physical.current_data_publisher(generation, live))
-            {
-                return Ok(());
-            }
-            let (Some(PayloadSender::Quic(sender)), crate::TopicChannel::Publisher(registration)) =
-                (&mut physical.sender, &physical.registration)
-            else {
-                return Ok(());
-            };
-            let Some(source) = sender.reliable_source() else {
-                return Ok(());
-            };
-            if !self.desired.topics.publishers.contains(registration) {
-                return Ok(());
-            }
-            let signaling = active.signaling_channel;
-            let event = match sender.handle_publisher_control(
-                generation,
-                signaling,
-                control,
-                self.data_now,
-            ) {
-                Ok(PublisherControl::Admitted { unit_seq }) => {
-                    ReliablePublishEvent::SourceAdmitted { unit_seq }
-                }
-                Ok(PublisherControl::Delivery(outcome)) => ReliablePublishEvent::Delivery {
-                    unit_seq: outcome.unit_seq,
-                    branch: outcome.branch.get(),
-                    outcome: outcome.outcome.into(),
-                },
-                Ok(PublisherControl::Reply(response)) => {
-                    if self.pending_signal.is_none() && self.signal_retry.is_none() {
-                        let bytes = state::codec::encode_data_control(&response)
-                            .map_err(|_| SignalingError::Encode)?;
-                        self.send_native_signal(generation, signaling, bytes, false);
-                    }
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            };
-            self.notifications.push_back(Notification::ReliableData {
-                track_id: registration.topic.clone(),
-                generation,
-                source: source.get(),
-                event,
-            });
-            return Ok(());
-        }
-        let Some(source) = current_reliable_source(&active.state, physical) else {
-            return Ok(());
-        };
-        let (Some(receiver), crate::TopicChannel::Subscriber(subscriber)) =
-            (&mut physical.data_v1_receiver, &physical.registration)
-        else {
-            return Ok(());
-        };
-        let (generation, signaling) = (active.scope.generation, active.signaling_channel);
-        if let Ok(ReceiverControl::Expected {
-            response,
-            assembled,
-        }) = receiver.handle_control(generation, signaling, control, self.data_now)
-        {
-            if let Some(unit) = assembled {
-                Self::deliver_completed_data(
-                    &mut self.resources,
-                    &self.selectors,
-                    &active.state,
-                    &mut self.notifications,
-                    subscriber,
-                    &source.publication_id,
-                    unit,
-                );
-            }
-            // The parent retries expectations; never queue a stale outcome behind State.
-            if self.pending_signal.is_none() && self.signal_retry.is_none() {
-                let bytes = state::codec::encode_data_control(&response)
-                    .map_err(|_| SignalingError::Encode)?;
-                self.send_native_signal(generation, signaling, bytes, false);
-            }
-        }
-        Ok(())
-    }
-
-    /// Native host hook. Call only when the environment supplies the same
-    /// monotonic clock as its internal DATA capture provider.
-    #[doc(hidden)]
-    pub fn native_clock_probe(&mut self, now: core::time::Duration) {
-        use state::{
-            NativeClockControl, NativeClockEnable, NativeClockExchange,
-            codec::{ClockDirection, encode_clock_control},
-            native_clock_exchange::Message,
-        };
-        if self.pending_signal.is_some() || self.signal_retry.is_some() {
-            return;
-        }
-        let Some(active) = self
-            .active
-            .as_ref()
-            .and_then(Session::legacy)
-            .filter(|active| !active.signaling_terminal)
-        else {
-            return;
-        };
-        let previous = self
-            .native_probe
-            .filter(|(generation, _, _)| *generation == active.generation);
-        if previous
-            .is_some_and(|(_, _, at)| now.saturating_sub(at) < core::time::Duration::from_secs(1))
-        {
-            return;
-        }
-        let candidates = || {
-            active.payload_resources.keys().filter_map(|resource| {
-                let owned = active.state.reference(resource)?;
-                let epoch = native_capture_epoch(active, owned)?;
-                Some((owned, epoch))
-            })
-        };
-        let cursor = previous.map_or(0, |(_, owned, _)| owned);
-        let Some((owned, clock_epoch)) = candidates()
-            .filter(|(owned, _)| *owned > cursor)
-            .min()
-            .or_else(|| candidates().min())
-        else {
-            return;
-        };
-        let Ok(bytes) = encode_clock_control(
-            &NativeClockControl {
-                exchange: Some(NativeClockExchange {
-                    owned,
-                    clock_epoch,
-                    message: Some(Message::Enable(NativeClockEnable {})),
-                }),
-            },
-            ClockDirection::ClientToServer,
-        ) else {
-            return;
-        };
-        let (generation, channel) = (active.generation, active.signaling_channel);
-        self.native_probe = Some((generation, owned, now));
-        self.send_native_signal(generation, channel, bytes, false);
-    }
-
-    /// Native host hook for a binary control message from the current RTC
-    /// generation. The clock sampler is never invoked for ordinary State.
-    #[doc(hidden)]
-    pub fn try_native_clock_frame(
-        &mut self,
-        generation: Generation,
-        channel: ChannelId,
-        payload: &[u8],
-        mut sample: impl FnMut() -> Option<i64>,
-    ) -> bool {
-        use state::{
-            NativeClockControl, NativeClockExchange, NativeClockReply,
-            codec::{ClockDirection, decode_clock_control_frame, encode_clock_control},
-            native_clock_exchange::Message,
-        };
-        let Some(active) = self
-            .active
-            .as_ref()
-            .and_then(Session::legacy)
-            .filter(|active| {
-                active.generation == generation
-                    && active.signaling_channel == channel
-                    && !active.signaling_terminal
-            })
-        else {
-            return false;
-        };
-        let Some(result) = decode_clock_control_frame(payload, ClockDirection::ServerToClient)
-        else {
-            return false;
-        };
-        if let Ok(frame) = result
-            && let Some(NativeClockExchange {
-                owned,
-                clock_epoch,
-                message: Some(Message::Challenge(challenge)),
-            }) = frame.exchange
-            && self
-                .native_probe
-                .is_some_and(|(current, probing, _)| current == generation && probing == owned)
-            && native_capture_epoch(active, owned) == Some(clock_epoch)
-            && self.pending_signal.is_none()
-            && self.signal_retry.is_none()
-            && let Some(received_nanos) = sample()
-            && let Some(sent_nanos) = sample()
-            && let Ok(bytes) = encode_clock_control(
-                &NativeClockControl {
-                    exchange: Some(NativeClockExchange {
-                        owned,
-                        clock_epoch,
-                        message: Some(Message::Reply(NativeClockReply {
-                            nonce: challenge.nonce,
-                            received_nanos,
-                            sent_nanos,
-                        })),
-                    }),
-                },
-                ClockDirection::ClientToServer,
-            )
-        {
-            self.send_native_signal(generation, channel, bytes, false);
-        }
-        true
-    }
-
     pub(super) fn apply_native(&mut self, payload: &[u8]) -> Result<(), AgentError> {
-        if self.transport == Transport::Quic && state::datagram::is_catalog_result(payload) {
-            let change = self
-                .active
-                .as_mut()
-                .and_then(Session::legacy_mut)
-                .and_then(|active| {
-                    let generation = active.generation.get();
-                    active
-                        .state
-                        .receive_quic_catalog(generation, payload, self.data_now)
-                });
-            return self.apply_native_changes(change.into_iter().collect());
-        }
-        let decoded = self
-            .active
-            .as_ref()
-            .and_then(Session::legacy)
-            .ok_or(SignalingError::Invalid("inactive Session"))?
-            .state
-            .decode_frame(payload)
-            .map_err(|_| SignalingError::Malformed)?;
+        let decoded =
+            state::codec::decode_server_frame(payload).map_err(|_| SignalingError::Malformed)?;
         let batch = match decoded {
             state::codec::NativeFrame::State(batch) => batch,
-            state::codec::NativeFrame::Data(control) => {
-                if self.transport == Transport::Quic {
-                    return self.apply_reliable_data_control(control);
-                }
-                return Ok(());
-            }
+            state::codec::NativeFrame::Data(_) => return Ok(()),
         };
         let changes = self
             .active
@@ -3463,9 +2614,8 @@ impl Agent {
                             && let Some(physical) = active.payloads.get_mut(&channel)
                         {
                             if installed_data_source(&active.state, physical).is_some() {
-                                if physical.rtp_receiver.is_none()
-                                    && let state::DataV1Binding::Sctp(parameters) = physical.data_v1
-                                {
+                                if physical.rtp_receiver.is_none() {
+                                    let parameters = physical.data_v1;
                                     physical.rtp_receiver = active
                                         .data_preparations
                                         .get(&channel)
@@ -3484,7 +2634,7 @@ impl Agent {
                             }
                             let retired_current = retired_binding
                                 .as_deref()
-                                .and_then(state::DataV1Binding::from_track)
+                                .and_then(state::SctpDataV1Parameters::from_track)
                                 == Some(physical.data_v1);
                             if evaluates_current || retired_current {
                                 physical.clear_receiver();
@@ -3524,18 +2674,9 @@ impl Agent {
                                     channel,
                                     logical,
                                     prepared,
-                                    active
-                                        .reliable_data_enabled
-                                        .then_some((offer.reference, active.signaling_channel)),
                                 );
                                 continue;
                             }
-                            if retire_quic_payload(active, &resource, channel, &mut self.effects) {
-                                continue;
-                            }
-                            let Some(physical) = active.payloads.get_mut(&channel) else {
-                                continue;
-                            };
                             physical.clear_receiver();
                             if physical.state == PayloadState::Active {
                                 physical.state = PayloadState::Closing;
@@ -3550,10 +2691,6 @@ impl Agent {
                         if let Some(state::confirmed_state::Value::Absent(absent)) =
                             &confirmed.value
                         {
-                            if retire_quic_payload(active, &resource, channel, &mut self.effects) {
-                                self.intent_dirty = true;
-                                continue;
-                            }
                             if let Some(physical) = active.payloads.get_mut(&channel) {
                                 let reason = absent.reason;
                                 physical.restart =

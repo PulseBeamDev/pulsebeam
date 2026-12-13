@@ -932,7 +932,7 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
     else {
         panic!("DATA execution plan")
     };
-    assert_eq!(data.parameters, wire::DataV1Binding::Sctp(parameters));
+    assert_eq!(data.parameters, parameters);
     assert!(matches!(
         crate::control::native::publication(&spec(wire::DataDelivery::Latest, sctp.clone()), None),
         Err(wire::FailureCode::InvalidConfiguration)
@@ -948,7 +948,7 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
     assert!(
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
         ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data)), .. }
-            if data.parameters == wire::DataV1Binding::Sctp(parameters))
+            if data.parameters == parameters)
     );
 }
 

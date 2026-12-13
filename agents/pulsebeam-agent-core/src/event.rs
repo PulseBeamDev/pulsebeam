@@ -5,59 +5,10 @@ use crate::{ChannelId, Generation, HttpResponse, OfferResources, OperationId, Ti
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     Rtc(RtcEvent),
-    Quic(QuicEvent),
     Lite(crate::LiteEvent),
     Http(HttpEvent),
     Timer(TimerEvent),
     DataChannel(DataChannelEvent),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum QuicEvent {
-    Accepted {
-        generation: Generation,
-        connection_id: String,
-        participant_id: String,
-        room: Option<String>,
-        capabilities: Vec<u8>,
-        directional_video_dd: bool,
-        data_record_dd: bool,
-    },
-    Control {
-        generation: Generation,
-        payload: Vec<u8>,
-    },
-    ControlSent {
-        generation: Generation,
-        operation: OperationId,
-    },
-    Data {
-        generation: Generation,
-        binding: core::num::NonZeroU16,
-        payload: Vec<u8>,
-    },
-    PictureLoss {
-        generation: Generation,
-        binding: core::num::NonZeroU16,
-        media_ssrc: core::num::NonZeroU32,
-    },
-    DataSent {
-        generation: Generation,
-        channel: ChannelId,
-        operation: OperationId,
-        result: Result<(), String>,
-    },
-    TransportLost {
-        generation: Generation,
-        failure: crate::Failure,
-    },
-    AdmissionFailed {
-        generation: Generation,
-        failure: crate::Failure,
-    },
-    Closed {
-        generation: Generation,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

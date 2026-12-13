@@ -509,9 +509,7 @@ impl Agent {
     }
 
     pub(super) fn cancel_credential_work(&mut self, pending: Renewal) {
-        if self.transport != Transport::Quic
-            && let Some(operation) = pending.operation
-        {
+        if let Some(operation) = pending.operation {
             self.effects
                 .push_back(Effect::Http(HttpEffect::Cancel { operation }));
         }

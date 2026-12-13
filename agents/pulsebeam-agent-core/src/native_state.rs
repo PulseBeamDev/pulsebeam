@@ -275,9 +275,7 @@ impl ParticipantKey {
 }
 
 pub(crate) struct NativeState {
-    profile: validation::BindingProfile,
     web: Option<web::WebResources>,
-    quic_catalog: Option<crate::resource_control::ResourceControl>,
     revision: u64,
     subscription_grant: u64,
     targets: BTreeMap<Resource, Target>,
@@ -306,31 +304,13 @@ impl NativeState {
         memory_limit: usize,
         self_participant: impl Into<Option<wire::Participant>>,
     ) -> Result<Self, SignalingError> {
-        Self::with_profile(
-            memory_limit,
-            self_participant,
-            validation::BindingProfile::Rtc,
-        )
-    }
-
-    pub(crate) fn binding_profile(&self) -> validation::BindingProfile {
-        self.profile
-    }
-
-    pub(crate) fn with_profile(
-        memory_limit: usize,
-        self_participant: impl Into<Option<wire::Participant>>,
-        profile: validation::BindingProfile,
-    ) -> Result<Self, SignalingError> {
         let self_participant = self_participant.into();
         if let Some(participant) = &self_participant {
             validation::validate_participant(participant)
                 .map_err(|_| SignalingError::Invalid("bootstrap participant"))?;
         }
         Ok(Self {
-            profile,
             web: None,
-            quic_catalog: None,
             revision: 0,
             subscription_grant: 0,
             targets: BTreeMap::new(),
@@ -355,29 +335,6 @@ impl NativeState {
         })
     }
 
-    pub(crate) fn decode_frame(
-        &self,
-        frame: &[u8],
-    ) -> Result<codec::NativeFrame<wire::ServerStateBatch>, codec::DecodeError> {
-        match self.profile {
-            validation::BindingProfile::Rtc => codec::decode_server_frame(frame),
-            validation::BindingProfile::Quic => {
-                if let Some(control) = codec::decode_data_control_frame(frame) {
-                    control.map(codec::NativeFrame::Data)
-                } else {
-                    codec::decode_quic_server(frame).map(codec::NativeFrame::State)
-                }
-            }
-        }
-    }
-
-    fn encode_batch(&self, batch: &wire::ClientStateBatch) -> Result<Vec<u8>, codec::EncodeError> {
-        match self.profile {
-            validation::BindingProfile::Rtc => codec::encode_client(batch),
-            validation::BindingProfile::Quic => codec::encode_quic_client(batch),
-        }
-    }
-
     pub(crate) fn stage(
         &mut self,
         resource: Resource,
@@ -387,14 +344,14 @@ impl NativeState {
             return Err(SignalingError::Invalid("terminal Session"));
         }
         if let Some(spec) = &spec {
-            validation::validate_spec_for(spec, self.profile)
+            validation::validate_spec(spec)
                 .map_err(|_| SignalingError::Invalid("resource spec"))?;
             if !resource.matches_spec(spec) {
                 return Err(SignalingError::Invalid("resource correlation"));
             }
             if !self.check_web_spec(&resource, spec)? {
                 // Reserve representability with the largest revision/ref encodings.
-                self.encode_batch(&wire::ClientStateBatch {
+                codec::encode_client(&wire::ClientStateBatch {
                     records: alloc::vec![desired_record(u64::MAX, u64::MAX, Some(spec.clone()))],
                 })
                 .map_err(|_| SignalingError::Encode)?;
@@ -545,13 +502,6 @@ impl NativeState {
         self.queue_execution(reference, wire::execution_report::Outcome::Failure(failure))
     }
 
-    pub(crate) fn logical_receiver_reported(&self, offer: Offer) -> bool {
-        self.owned
-            .get(&offer.reference)
-            .and_then(|owned| owned.reported_offer)
-            .is_some_and(|(revision, _)| revision == offer.source_revision)
-    }
-
     pub(crate) fn report_logical_receiver(
         &mut self,
         resource: &Resource,
@@ -601,9 +551,9 @@ impl NativeState {
             revision: u64::MAX,
             outcome: Some(outcome),
         });
-        validation::validate_execution_report_for(&report, self.profile)
+        validation::validate_execution_report(&report)
             .map_err(|_| SignalingError::Invalid("execution report"))?;
-        self.encode_batch(&wire::ClientStateBatch {
+        codec::encode_client(&wire::ClientStateBatch {
             records: alloc::vec![wire::ClientStateRecord {
                 owned: reference,
                 desired: None,
@@ -775,7 +725,7 @@ impl NativeState {
         if batch.records.is_empty() {
             return Ok(None);
         }
-        self.encode_batch(&batch)
+        codec::encode_client(&batch)
             .map(Some)
             .map_err(|_| SignalingError::Encode)
     }
@@ -827,9 +777,8 @@ impl NativeState {
         if self.terminal {
             return Ok(Vec::new());
         }
-        let codec::NativeFrame::State(batch) = self
-            .decode_frame(frame)
-            .map_err(|_| SignalingError::Malformed)?
+        let codec::NativeFrame::State(batch) =
+            codec::decode_server_frame(frame).map_err(|_| SignalingError::Malformed)?
         else {
             return Err(SignalingError::Malformed);
         };
@@ -1494,11 +1443,6 @@ impl NativeState {
 
     pub(crate) fn reference(&self, resource: &Resource) -> Option<u64> {
         self.targets.get(resource)?.reference
-    }
-
-    pub(crate) fn resource_for_reference(&self, reference: u64) -> Option<&Resource> {
-        let resource = &self.owned.get(&reference)?.resource;
-        (self.reference(resource) == Some(reference)).then_some(resource)
     }
 
     pub(crate) fn confirmed(&self, resource: &Resource) -> Option<&wire::ConfirmedState> {

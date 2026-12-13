@@ -72,11 +72,11 @@ ADMISSION = "crates/pulsebeam/qa/admission/"
 ADMISSION_SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
                     "ObservedCutoffMatchesAttempt")
 SERIAL_SOURCE = "crates/pulsebeam-core/src/rtp_serial.rs"
-ASSEMBLY = "agents/pulsebeam-agent-core/"
+AGENT_CORE = "agents/pulsebeam-agent-core/"
 # Pin evidence owners and claims, not the test inventory. Bazel supplies the latter in the BEP.
 PROOFS = {
     "//agents/pulsebeam-agent-core:session_effect_transition_proof": Proof(
-        "verus", (ASSEMBLY + "src/session_effect.rs", ASSEMBLY + "qa/session_effect_proof.rs"),
+        "verus", (AGENT_CORE + "src/session_effect.rs", AGENT_CORE + "qa/session_effect_proof.rs"),
         VERUS_FLAGS, VERUS_TOOLS, (
             "session_effect_step: generation and operation fences, installation credit, partial/coalesced evaluation, cutoff and stable repair descent",
         )),
@@ -232,16 +232,6 @@ PROOFS = {
         ("projection acceptance", "projection preserves credential and binding", "scope does not widen",
          "scoped grants are not discarded", "fresh join denied", "existing identity denied", "renewal removes join",
          "roomless presence", "bound non-join allowed", "room binding decisive", "expiry boundary decisive")),
-    "//agents/pulsebeam-agent-core:data_assembly_proof": Proof("kani", (
-        ASSEMBLY + "qa/data_assembly_proof.rs", ASSEMBLY + "src/data_v1.rs", ASSEMBLY + "src/data_v1/assembly.rs"),
-        (*KANI_FLAGS, "--unwind", "6", *KANI_TARGET, "exact_completion", "placement_and_credit"), KANI_TOOLS,
-        ("only an exact live assembly moves bytes and creates the matching receipt",
-         "a completed slot cannot issue a second receipt", "a complete 64-fragment receipt is reachable",
-         "unreliable completion is reachable", "one valid fragment missing on a live expectation",
-         "exact expiry is reachable", "only a new valid fragment changes the indexed byte range and bit",
-         "every fragment has one distinct bit and its exact wire-offset span",
-         "unit and byte admission are exact without wrapping", "fresh fragment placement", "identical replay",
-         "conflicting replay", "last full-size fragment", "exact credit fill", "one unit of credit over limit")),
     "//crates/pulsebeam-clock:affine_time_proof": Proof("rational", tuple(
         f"crates/pulsebeam-clock/{path}" for path in (
             "qa/affine_time_proof.py", "src/domain/affine_time.vectors", "src/domain.rs",

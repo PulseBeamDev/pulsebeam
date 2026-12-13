@@ -9,76 +9,12 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Rtc(RtcEffect),
-    Quic(QuicEffect),
     Lite(crate::LiteEffect),
     Http(HttpEffect),
     Timer(TimerEffect),
     DataChannel(DataChannelEffect),
     PublicationInput(crate::PublicationInputControl),
     MediaObservation(crate::MediaObservationControl),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum QuicEffect {
-    Admit(QuicAdmit),
-    Close {
-        generation: Generation,
-    },
-    SendControl {
-        generation: Generation,
-        operation: OperationId,
-        payload: Vec<u8>,
-    },
-    SendData(QuicDataSend),
-    RetireData {
-        generation: Generation,
-        channel: ChannelId,
-    },
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct QuicDataSend {
-    pub generation: Generation,
-    pub channel: ChannelId,
-    pub binding: core::num::NonZeroU16,
-    pub record_dd: bool,
-    pub operation: OperationId,
-    pub payload: Vec<u8>,
-}
-
-impl core::fmt::Debug for QuicDataSend {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("QuicDataSend")
-            .field("generation", &self.generation)
-            .field("channel", &self.channel)
-            .field("binding", &self.binding)
-            .field("operation", &self.operation)
-            .field("bytes", &self.payload.len())
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct QuicAdmit {
-    pub generation: Generation,
-    pub room: Option<String>,
-    pub endpoints: Vec<core::net::SocketAddr>,
-    pub initial_dcid: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
-    pub leaf_sha256: [u8; 32],
-    pub attach_ticket: [u8; 32],
-    pub fabric: [u8; 6],
-    pub deadline: Duration,
-}
-
-impl core::fmt::Debug for QuicAdmit {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("QuicAdmit")
-            .field("generation", &self.generation)
-            .field("endpoints", &self.endpoints)
-            .field("deadline", &self.deadline)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

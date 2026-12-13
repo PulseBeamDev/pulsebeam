@@ -166,7 +166,7 @@ pub enum DataEvent {
         #[uniffi(default = None)]
         captured_at: Option<crate::ffi::CaptureTimestamp>,
         #[uniffi(default = None)]
-        fragment_descriptors: Option<Vec<crate::data_v1::DataFragmentDescriptor>>,
+        fragment_descriptors: Option<Vec<crate::ffi::DataFragmentDescriptor>>,
     },
     SourceFailed {
         participant_id: String,
@@ -195,6 +195,24 @@ pub enum DataUpdate {
 }
 
 impl DataEvent {
+    pub(crate) fn message(
+        subscriber: &TopicSubscriber,
+        publication: &str,
+        sequence: u64,
+        data: Vec<u8>,
+    ) -> Self {
+        Self::Message {
+            participant_id: subscriber.participant_id.clone(),
+            track_id: subscriber.topic.clone(),
+            publication_id: publication.into(),
+            delivery: subscriber.mode,
+            sequence,
+            data,
+            captured_at: None,
+            fragment_descriptors: None,
+        }
+    }
+
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Message {
@@ -209,9 +227,7 @@ impl DataEvent {
                 let descriptors = fragment_descriptors.as_ref().map_or(0, |items| {
                     items
                         .len()
-                        .saturating_mul(
-                            core::mem::size_of::<crate::data_v1::DataFragmentDescriptor>(),
-                        )
+                        .saturating_mul(core::mem::size_of::<crate::ffi::DataFragmentDescriptor>())
                         .saturating_add(
                             items
                                 .iter()
@@ -2025,37 +2041,6 @@ impl TrackResources {
                 }
             })
             .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn receive_data_v1(
-        &mut self,
-        subscriber: &TopicSubscriber,
-        publication_id: &str,
-        unit: crate::data_v1::AssembledUnit,
-    ) -> Vec<u64> {
-        self.receive_admitted_data_v1(subscriber, publication_id, unit, |_| false)
-    }
-
-    pub(crate) fn receive_admitted_data_v1(
-        &mut self,
-        subscriber: &TopicSubscriber,
-        publication_id: &str,
-        unit: crate::data_v1::AssembledUnit,
-        set_contains_source: impl FnMut(TrackOwner) -> bool,
-    ) -> Vec<u64> {
-        let event = DataEvent::Message {
-            participant_id: subscriber.participant_id.clone(),
-            track_id: subscriber.topic.clone(),
-            publication_id: publication_id.to_owned(),
-            delivery: subscriber.mode,
-            sequence: unit.unit_seq,
-            data: unit.bytes,
-            captured_at: unit.captured_at,
-            fragment_descriptors: (!unit.fragment_descriptors.is_empty())
-                .then_some(unit.fragment_descriptors),
-        };
-        self.receive_data_event(subscriber, publication_id, event, set_contains_source)
     }
 
     pub(crate) fn receive_data_event(

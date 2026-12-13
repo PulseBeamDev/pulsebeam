@@ -97,7 +97,6 @@ test_suite(
 qa_test_gate(
     tiers = [":check", ":fast", ":slow", ":formal"],
     formal_tests = [
-        "//agents/pulsebeam-agent-core:data_assembly_proof",
         "//agents/pulsebeam-agent-core:session_effect_transition_proof",
         "//crates/pulsebeam:admission_credit_proof",
         "//crates/pulsebeam:admission_model",

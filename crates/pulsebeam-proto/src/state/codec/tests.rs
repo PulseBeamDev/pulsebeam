@@ -257,8 +257,7 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
 }
 
 #[test]
-fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
-    use track_binding::Transport;
+fn data_binding_requires_a_negotiated_transport() {
     let mut batch = publication(1);
     let Some(desired_state::Value::Present(spec)) = desired(&mut batch).value.as_mut() else {
         panic!("publication fixture")
@@ -270,20 +269,6 @@ fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
     let Some(publication_spec::Kind::Data(data)) = publication.kind.as_mut() else {
         panic!("DATA fixture")
     };
-    let binding = TrackBinding {
-        transport: Some(Transport::QuicDataV1(QuicDataV1Parameters {
-            binding_id: 7,
-            packet_format: crate::data_endpoint::FABRIC_PACKET,
-            incarnation: 9,
-            delivery: DataV1Delivery::Unreliable as i32,
-            record_dd: false,
-        })),
-    };
-    let quic_bytes = binding.encode_to_vec();
-    assert_eq!(
-        quic_bytes,
-        [0x22, 15, 8, 7, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1, 56, 1]
-    );
     let retired = TrackBinding::decode(&[0x12, 2, 8, 1][..]).unwrap();
     assert!(retired.transport.is_none());
     let active = data.binding.replace(retired);
@@ -300,119 +285,6 @@ fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
     };
     data.binding = active;
     assert_eq!(validation::validate_spec(spec), Ok(()));
-    assert_eq!(
-        validation::validate_spec_for(spec, validation::BindingProfile::Quic),
-        Err(ValidationError::Binding)
-    );
-    let Some(resource_spec::Declaration::Publication(publication)) = spec.declaration.as_mut()
-    else {
-        panic!("publication fixture")
-    };
-    let Some(publication_spec::Kind::Data(data)) = publication.kind.as_mut() else {
-        panic!("DATA fixture")
-    };
-    let mut capable = binding;
-    let Some(Transport::QuicDataV1(parameters)) = capable.transport.as_mut() else {
-        panic!("QUIC DATA binding fixture");
-    };
-    parameters.record_dd = true;
-    assert_eq!(
-        capable.encode_to_vec(),
-        [
-            0x22, 17, 8, 7, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1, 40, 1, 56, 1
-        ]
-    );
-    data.binding = Some(capable);
-    assert_eq!(
-        validation::validate_spec_for(spec, validation::BindingProfile::Quic),
-        Ok(())
-    );
-    assert_eq!(
-        validation::validate_spec(spec),
-        Err(ValidationError::Binding)
-    );
-    let encoded = encode_quic_client(&batch).unwrap();
-    assert_eq!(decode_quic_client(&encoded), Ok(batch));
-}
-
-#[test]
-fn quic_rtp_binding_compiles_opus_coordinates_without_rtc_fields() {
-    use validation::QuicRtpBinding;
-
-    let mut parameters = QuicRtpParameters {
-        binding_id: 7,
-        incarnation: 9,
-        primary_ssrc: 11,
-        video_dd: None,
-        codec: Some(RtpCodecParameters {
-            payload_type: Some(111),
-            format: Some(CodecFormat::from(codec_format::Codec::Opus(
-                OpusParameters::default(),
-            ))),
-            ..Default::default()
-        }),
-    };
-    let binding = QuicRtpBinding::compile(&parameters, TrackKind::Audio).unwrap();
-    assert_eq!(binding.id().get(), 7);
-    assert_eq!(binding.incarnation().get(), 9);
-    assert_eq!(binding.ssrc().get(), 11);
-    assert_eq!(binding.payload_type(), 111);
-    assert_eq!(binding.format().clock_rate, 48_000);
-    assert!(binding.feedback().is_empty());
-    assert_eq!(
-        QuicRtpBinding::compile(&parameters, TrackKind::Video),
-        Err(ValidationError::Format)
-    );
-
-    parameters.video_dd = Some(QuicVideoDd::Emit as i32);
-    assert_eq!(
-        QuicRtpBinding::compile(&parameters, TrackKind::Audio),
-        Err(ValidationError::Binding)
-    );
-    parameters.video_dd = None;
-    parameters.codec.as_mut().unwrap().payload_type = Some(72);
-    assert_eq!(
-        QuicRtpBinding::compile(&parameters, TrackKind::Audio),
-        Err(ValidationError::Binding)
-    );
-}
-
-#[test]
-fn h264_requires_an_explicit_directional_video_dd_contract() {
-    use validation::QuicRtpBinding;
-
-    let mut parameters = QuicRtpParameters {
-        binding_id: 7,
-        incarnation: 9,
-        primary_ssrc: 11,
-        video_dd: None,
-        codec: Some(RtpCodecParameters {
-            payload_type: Some(102),
-            format: Some(CodecFormat::from(codec_format::Codec::H264(
-                H264Parameters::default(),
-            ))),
-            ..Default::default()
-        }),
-    };
-    assert!(QuicRtpBinding::compile(&parameters, TrackKind::Video).is_err());
-    for (declared, publish, subscribe) in [
-        (QuicVideoDd::Absent, true, true),
-        (QuicVideoDd::Emit, true, false),
-        (QuicVideoDd::Accept, false, true),
-        (QuicVideoDd::Require, false, true),
-    ] {
-        parameters.video_dd = Some(declared as i32);
-        let binding = QuicRtpBinding::compile(&parameters, TrackKind::Video).unwrap();
-        assert_eq!(binding.validate_video_dd_direction(true).is_ok(), publish);
-        assert_eq!(
-            binding.validate_video_dd_direction(false).is_ok(),
-            subscribe
-        );
-    }
-    for unsupported in [0, 127] {
-        parameters.video_dd = Some(unsupported);
-        assert!(QuicRtpBinding::compile(&parameters, TrackKind::Video).is_err());
-    }
 }
 
 #[test]
@@ -653,36 +525,6 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
         validation::validate_logical_subscription(state),
         Err(ValidationError::Binding)
     );
-    let mut quic = QuicDataV1Parameters {
-        binding_id: 5,
-        packet_format: crate::data_endpoint::FABRIC_PACKET,
-        incarnation: 9,
-        delivery: DataV1Delivery::Unreliable as i32,
-        record_dd: false,
-    };
-    let mut quic_batch = |quic| {
-        let Some(confirmed_state::Value::LogicalSubscription(state)) = with_dd.records[0]
-            .confirmed
-            .as_mut()
-            .unwrap()
-            .value
-            .as_mut()
-        else {
-            panic!("logical subscription fixture");
-        };
-        state.execution = Some(logical_subscription_state::Execution::Installed(
-            TrackBinding {
-                transport: Some(track_binding::Transport::QuicDataV1(quic)),
-            },
-        ));
-        encode_quic_server(&with_dd)
-    };
-    assert_eq!(
-        quic_batch(quic),
-        Err(EncodeError::Validation(ValidationError::Binding))
-    );
-    quic.record_dd = true;
-    assert!(quic_batch(quic).is_ok());
 
     let mut missing_source = subscription.clone();
     missing_source.source = None;

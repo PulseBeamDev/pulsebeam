@@ -222,7 +222,7 @@ pub(crate) fn receiver(
             if data.record_dd {
                 return Err(wire::FailureCode::Incompatible);
             }
-            if !wire::DataV1Binding::Sctp(*parameters).matches_delivery(data.delivery) {
+            if !parameters.matches_delivery(data.delivery) {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
@@ -291,7 +291,7 @@ fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire:
 pub(crate) struct DataPublication {
     pub(crate) track_id: TrackId,
     pub(crate) lane: DataLane,
-    pub(crate) parameters: wire::DataV1Binding,
+    pub(crate) parameters: wire::SctpDataV1Parameters,
     pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
     pub(crate) enabled: bool,
 }
@@ -357,7 +357,6 @@ pub(crate) fn publication(
             else {
                 return Err(wire::FailureCode::Unsupported);
             };
-            let parameters = wire::DataV1Binding::Sctp(*parameters);
             if !parameters.matches_delivery(data.delivery) {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
@@ -365,7 +364,7 @@ pub(crate) fn publication(
                 track_id: TrackId::new(&declaration.track_id)
                     .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
                 lane,
-                parameters,
+                parameters: *parameters,
                 capture_clock: data.capture_clock.clone(),
                 enabled,
             }))

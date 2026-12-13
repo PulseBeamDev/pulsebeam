@@ -635,43 +635,10 @@ message TrackBinding {
   reserved 2;
   reserved "sctp";
 
-  // Exactly one negotiated transport. QUIC arms are never sent to RTC peers.
   oneof transport {
     RtpParameters rtp = 1;
     SctpDataV1Parameters sctp_data_v1 = 3;
-    QuicDataV1Parameters quic_data_v1 = 4;
-    QuicRtpParameters quic_rtp = 5;
   }
-}
-
-message QuicDataV1Parameters {
-  uint32 binding_id = 1;
-  reserved 2;
-  reserved "version";
-  fixed64 incarnation = 3;
-  DataV1Delivery delivery = 4;
-  // Opt in only after both peers advertise DATA dependency descriptor carriage.
-  bool record_dd = 5;
-  uint32 packet_format = 7; // Required; 1 selects DATA-profile FabricPacket.
-}
-
-message QuicRtpParameters {
-  reserved 5;
-
-  uint32 binding_id = 1;
-  fixed64 incarnation = 2;
-  RtpCodecParameters codec = 3;
-  fixed32 primary_ssrc = 4;
-  // Required for video, with directional DD capability on both peers. Absent for audio.
-  optional QuicVideoDd video_dd = 6;
-}
-
-enum QuicVideoDd {
-  QUIC_VIDEO_DD_UNSPECIFIED = 0;
-  QUIC_VIDEO_DD_ABSENT = 1;
-  QUIC_VIDEO_DD_EMIT = 2;
-  QUIC_VIDEO_DD_ACCEPT = 3;
-  QUIC_VIDEO_DD_REQUIRE = 4;
 }
 
 // One client-allocated negotiated payload channel, independent of DTLS role.

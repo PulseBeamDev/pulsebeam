@@ -1493,9 +1493,6 @@ impl RuntimeInner {
                 BrowserHost::new(self).publication_input_state(&control.state());
             }
             Effect::MediaObservation(control) => self.observation_control(control),
-            Effect::Quic(_) => self
-                .logger
-                .warn(LOG_TARGET, "browser host received a QUIC effect"),
             Effect::Lite(_) => self
                 .logger
                 .warn(LOG_TARGET, "browser host received a Lite effect"),

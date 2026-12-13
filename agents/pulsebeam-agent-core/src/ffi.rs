@@ -149,11 +149,17 @@ pub struct DataPublishOptions {
     pub delivery: Option<DataDelivery>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DataFragmentDescriptor {
+    pub fragment_index: u16,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DataSendOptions {
     pub captured_at: Option<CaptureTimestamp>,
     /// Optional descriptors in strictly increasing DATA_V1 fragment index order.
-    pub fragment_descriptors: Option<Vec<crate::data_v1::DataFragmentDescriptor>>,
+    pub fragment_descriptors: Option<Vec<DataFragmentDescriptor>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -625,16 +631,6 @@ pub enum ReliableDelivery {
     Confirmed,
     Failed,
     Unknown,
-}
-
-impl From<crate::data_v1::TerminalDelivery> for ReliableDelivery {
-    fn from(value: crate::data_v1::TerminalDelivery) -> Self {
-        match value {
-            crate::data_v1::TerminalDelivery::Confirmed => Self::Confirmed,
-            crate::data_v1::TerminalDelivery::Failed => Self::Failed,
-            crate::data_v1::TerminalDelivery::Unknown => Self::Unknown,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

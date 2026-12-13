@@ -144,10 +144,9 @@ fn prepared(agent: &mut Agent, generation: Generation, ufrag: &str) {
 fn effects(agent: &mut Agent) -> Vec<Effect> {
     let effects: Vec<_> = core::iter::from_fn(|| agent.next_effect()).collect();
     assert!(
-        !effects.iter().any(|effect| matches!(
-            effect,
-            Effect::Rtc(_) | Effect::Quic(_) | Effect::DataChannel(_)
-        )),
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Rtc(_) | Effect::DataChannel(_))),
         "{effects:?}"
     );
     effects
