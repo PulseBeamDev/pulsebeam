@@ -26,7 +26,7 @@ use crate::media::{
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
 use crate::participant::signaling::{SignalingOutput, SignalingWrite, SignalingWriter};
-use crate::rtp::{Codec as RtpCodec, Frequency, RtpExtensions, RtpPacket};
+use crate::rtp::{RtpExtensions, RtpPacket};
 use crate::track::SourceEncoding;
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
@@ -200,17 +200,10 @@ struct InputObservation {
     source_shard: crate::id::ShardId,
     tcp_flow: Option<TcpFlowId>,
 }
-struct InboundPayload {
-    payload_type: u8,
-    codec: RtpCodec,
-    frequency: Frequency,
-}
 struct Encoding {
     mid: Mid,
     rid: Option<Rid>,
-    payloads: Box<[InboundPayload]>,
-    sequence: Option<u64>,
-    timestamp: Option<u64>,
+    payload_types: Box<[u8]>,
     pending_fabric_report: Option<pulsebeam_rtc::SenderReport>,
     fabric_claimed: bool,
 }
@@ -955,36 +948,22 @@ impl RtcDriver {
         ) else {
             return;
         };
-        let payloads: Box<[_]> = info
-            .payloads
-            .iter()
-            .filter_map(|payload| {
-                let codec = match (info.kind, payload.name.as_ref()) {
-                    (pulsebeam_rtc::MediaKind::Audio, "opus") => RtpCodec::Opus,
-                    (pulsebeam_rtc::MediaKind::Video, "h264") => RtpCodec::H264,
-                    _ => return None,
-                };
-                Some(InboundPayload {
-                    payload_type: payload.payload_type,
-                    codec,
-                    frequency: Frequency::from_nonzero(std::num::NonZeroU32::new(
-                        payload.clock_rate,
-                    )?),
-                })
-            })
-            .collect();
-        if payloads.is_empty() {
+        if info.payloads.is_empty() {
             return;
         }
-        self.encodings.entry(info.ssrc.into()).or_insert(Encoding {
-            mid,
-            rid,
-            payloads,
-            sequence: None,
-            timestamp: None,
-            pending_fabric_report: None,
-            fabric_claimed: false,
-        });
+        self.encodings
+            .entry(info.ssrc.into())
+            .or_insert_with(|| Encoding {
+                mid,
+                rid,
+                payload_types: info
+                    .payloads
+                    .iter()
+                    .map(|payload| payload.payload_type)
+                    .collect(),
+                pending_fabric_report: None,
+                fabric_claimed: false,
+            });
     }
     pub(super) fn rtp_receive_binding(
         &self,
@@ -1120,41 +1099,25 @@ impl RtcDriver {
     pub(crate) fn retire_encoding(&mut self, ssrc: u32) {
         self.encodings.remove(&ssrc.into());
     }
-    pub(crate) fn convert_rtp(
+    pub(super) fn accepts_primary(
         &mut self,
-        rtp: pulsebeam_rtc::RtpPacket,
+        header: &pulsebeam_rtc::RtpHeader,
         mid: Mid,
         rid: Option<Rid>,
-    ) -> Option<RtpPacket> {
-        let encoding = self.encodings.get_mut(&rtp.header.ssrc.into())?;
-        if encoding.mid != mid || encoding.rid.is_some_and(|known| Some(known) != rid) {
-            return None;
-        }
-        let payload = encoding
-            .payloads
-            .iter()
-            .find(|payload| payload.payload_type == rtp.header.payload_type)?;
-        let frequency = payload.frequency;
-        let kind = payload.codec;
-        // Leave room for packets from the preceding cycle at startup.
-        let sequence = match encoding.sequence {
-            None => (1 << 16) + u64::from(rtp.header.sequence),
-            Some(high) => pulsebeam_core::rtp_serial::extend_u16(rtp.header.sequence, high).ok()?,
+    ) -> bool {
+        let Some(encoding) = self.encodings.get_mut(&header.ssrc.into()) else {
+            return false;
         };
-        let timestamp = match encoding.timestamp {
-            None => (1 << 32) + u64::from(rtp.header.timestamp),
-            Some(high) => {
-                pulsebeam_core::rtp_serial::extend_u32(rtp.header.timestamp, high).ok()?
-            }
-        };
-        let packet = RtpPacket::from_rtc(rtp, kind, frequency, sequence, timestamp, rid)?;
-        encoding.sequence = Some(encoding.sequence.unwrap_or(sequence).max(sequence));
-        encoding.timestamp = Some(encoding.timestamp.unwrap_or(timestamp).max(timestamp));
-        if encoding.rid.is_none() {
-            encoding.rid = rid;
+        if encoding.mid != mid
+            || encoding.rid.is_some_and(|known| Some(known) != rid)
+            || !encoding.payload_types.contains(&header.payload_type)
+        {
+            return false;
         }
-        Some(packet)
+        encoding.rid = rid;
+        true
     }
+
     pub(super) fn defer_fabric_sender_report(&mut self, report: pulsebeam_rtc::SenderReport) {
         if let Some(encoding) = self.encodings.get_mut(&report.ssrc.into())
             && !encoding.fabric_claimed
@@ -1620,69 +1583,41 @@ mod tests {
         assert_eq!(transport.claim_fabric_sender_report(0, mid), Some(report));
         transport.defer_fabric_sender_report(report);
         assert_eq!(transport.claim_fabric_sender_report(0, mid), None);
-        let packet = pulsebeam_rtc::RtpPacket {
-            position: 65535,
-            arrival: report.arrival,
-            header: pulsebeam_rtc::RtpHeader {
-                sequence: 65535,
-                timestamp: 2400,
-                ssrc: 0,
-                payload_type: 111,
-                marker: true,
-            },
-            payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-            extensions: vec![],
+        let mut header = pulsebeam_rtc::RtpHeader {
+            sequence: 65535,
+            timestamp: 2400,
+            ssrc: 0,
+            payload_type: 111,
+            marker: true,
         };
-        let ingress = transport.convert_rtp(packet.clone(), mid, None).unwrap();
-        assert_eq!(
-            ingress.rtp_ts,
-            crate::rtp::MediaTime::new((1u64 << 32) + 2400, Frequency::FORTY_EIGHT_KHZ)
-        );
-        assert!(
-            transport
-                .convert_rtp(packet.clone(), Mid::from("other"), None)
-                .is_none()
-        );
-        let mut next = packet.clone();
-        next.header.sequence = 0;
-        next.header.timestamp = 2400 + (1 << 31);
-        assert!(transport.convert_rtp(next.clone(), mid, None).is_none());
-        next.header.timestamp = 3360;
-        next.header.sequence = 0x7fff;
-        assert!(transport.convert_rtp(next.clone(), mid, None).is_none());
-        next.header.sequence = 0;
-        let wrapped = transport.convert_rtp(next, mid, None).unwrap();
-        assert_eq!(*wrapped.seq_no, 2 << 16);
-        let late = transport.convert_rtp(packet.clone(), mid, None).unwrap();
-        assert_eq!(late.seq_no, ingress.seq_no);
-        assert_eq!(late.rtp_ts, ingress.rtp_ts);
-        let mut wrong_pt = packet.clone();
-        wrong_pt.header.payload_type = 112;
+        assert!(transport.accepts_primary(&header, mid, None));
+        assert!(!transport.accepts_primary(&header, Mid::from("other"), None));
         let rid = Rid::new("late").unwrap();
-        assert!(transport.convert_rtp(wrong_pt, mid, Some(rid)).is_none());
-        let ingress = transport
-            .convert_rtp(packet.clone(), mid, Some(rid))
-            .unwrap();
-        assert_eq!(ingress.ext_vals.rid, Some(rid));
-        assert!(transport.convert_rtp(packet.clone(), mid, None).is_none());
-        assert!(
-            transport
-                .convert_rtp(packet.clone(), mid, Some(Rid::new("other").unwrap()))
-                .is_none()
-        );
+        header.payload_type = 112;
+        assert!(!transport.accepts_primary(&header, mid, Some(rid)));
+        header.payload_type = 111;
+        assert!(transport.accepts_primary(&header, mid, Some(rid)));
+        assert!(!transport.accepts_primary(&header, mid, None));
+        assert!(!transport.accepts_primary(&header, mid, Some(Rid::new("other").unwrap())));
         transport.retire_encoding(0);
         transport.register_encoding(info(1, 112, "opus", MediaKind::Audio));
-        assert!(transport.convert_rtp(packet.clone(), mid, None).is_none());
-        let mut replacement = packet;
-        replacement.header.ssrc = 1;
-        replacement.header.payload_type = 112;
-        assert!(transport.convert_rtp(replacement, mid, None).is_some());
+        assert!(!transport.accepts_primary(&header, mid, Some(rid)));
+        header.ssrc = 1;
+        header.payload_type = 112;
+        assert!(transport.accepts_primary(&header, mid, None));
         transport.defer_fabric_sender_report(pulsebeam_rtc::SenderReport { ssrc: 1, ..report });
         transport.retire_encoding(1);
         transport.register_encoding(info(1, 112, "opus", MediaKind::Audio));
         assert_eq!(transport.claim_fabric_sender_report(1, mid), None);
         transport.register_encoding(info(2, 96, "vp8", MediaKind::Video));
-        assert!(!transport.encodings.contains_key(&2.into()));
+        header.ssrc = 2;
+        header.payload_type = 96;
+        assert!(transport.accepts_primary(&header, mid, None));
+        transport.defer_fabric_sender_report(pulsebeam_rtc::SenderReport { ssrc: 2, ..report });
+        assert_eq!(
+            transport.claim_fabric_sender_report(2, mid).unwrap().ssrc,
+            2
+        );
     }
 
     #[test]

@@ -221,10 +221,8 @@ impl StreamNormalizer {
         }
     }
 
-    pub(crate) fn learn_vla_index(&mut self, pkt: &RtpPacket) {
-        if let Some(vla) = pkt.ext_vals.video_layers_allocation() {
-            self.vla_index = Some(vla.current_simulcast_stream_index);
-        }
+    pub(crate) fn learn_vla_index(&mut self, vla: &pulsebeam_core::vla::VideoLayersAllocation) {
+        self.vla_index = Some(vla.current_simulcast_stream_index);
     }
 
     #[allow(
@@ -236,7 +234,9 @@ impl StreamNormalizer {
         pkt: &mut RtpPacket,
         parse_error: &mut Option<DdReadError>,
     ) -> Option<StreamFacts> {
-        self.learn_vla_index(pkt);
+        if let Some(vla) = pkt.ext_vals.video_layers_allocation() {
+            self.learn_vla_index(vla);
+        }
         let timestamp = pkt.rtp_ts.numer();
         self.highest_timestamp = self.highest_timestamp.max(timestamp);
         let own_height = pkt.ext_vals.video_layers_allocation().and_then(|vla| {

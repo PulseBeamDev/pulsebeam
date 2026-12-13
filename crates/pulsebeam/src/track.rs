@@ -611,21 +611,29 @@ impl TrackMonitor {
     /// Measure the authenticated primary stream for allocation. Fabric owns
     /// dependency qualification and delivery independently of these samples.
     /// Returns whether this live encoding still needs a geometry declaration.
-    pub(crate) fn measure_fabric(&mut self, rid: Option<Rid>, packet: &RtpPacket) -> bool {
+    pub(crate) fn measure_fabric(
+        &mut self,
+        rid: Option<Rid>,
+        packet: &pulsebeam_rtc::RtpPacket,
+    ) -> bool {
         let Some(index) = self
             .encodings
             .iter()
-            .position(|encoding| encoding.encoding.matches(packet.ssrc, rid))
+            .position(|encoding| encoding.encoding.matches(packet.header.ssrc.into(), rid))
         else {
             return false;
         };
         // VP9 spatial target identities and rates come from DD and admitted
         // bytes. A VLA declaration must not override their geometry or liveness.
         if !self.measure_spatial_dd
-            && let Some(vla) = packet.ext_vals.video_layers_allocation().cloned()
+            && let Some(vla) = packet
+                .extensions
+                .iter()
+                .find(|ext| ext.uri.as_ref() == pulsebeam_core::vla::URI)
+                .and_then(|ext| pulsebeam_core::vla::VideoLayersAllocation::parse(&ext.value).ok())
         {
             if let Some(encoding) = self.encodings.get_mut(index) {
-                encoding.normalizer.learn_vla_index(packet);
+                encoding.normalizer.learn_vla_index(&vla);
             }
             for encoding in &mut self.encodings {
                 encoding.apply_vla(&vla);
@@ -634,7 +642,11 @@ impl TrackMonitor {
         let Some(encoding) = self.encodings.get_mut(index) else {
             return false;
         };
-        encoding.monitor.process_transport_packet(packet);
+        encoding.monitor.observe_primary(
+            packet.arrival.into(),
+            packet.position,
+            packet.payload.len(),
+        );
         let stats = encoding.monitor.stats();
         !stats.is_inactive() && stats.observed_height == 0 && stats.decode_target_heights[0] == 0
     }

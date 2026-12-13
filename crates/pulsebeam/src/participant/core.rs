@@ -2263,13 +2263,13 @@ impl Connection {
             .and_then(|binding| binding.publisher_source)
             .is_some_and(|source| self.fabric_source_authorized(source))
             && let Some(route) = self.native_rtp.ingress_route(ssrc, mid, rid)
-            && let Some(incoming) = self.transport.convert_rtp(rtp, mid, rid)
+            && self.transport.accepts_primary(&rtp.header, mid, rid)
             && let Some(binding) = self.media_ingress.get_mut(&ssrc)
             && binding.loss_measurement.admits(sequence)
             && let Some(track) = self.upstream.track_mut(route.upstream_slot)
-            && track.monitor.measure_fabric(rid, &incoming)
+            && track.monitor.measure_fabric(rid, &rtp)
             && self.native_rtp.requires_dd_fabric(ssrc)
-            && binding.geometry_refresh_due(incoming.arrival_ts)
+            && binding.geometry_refresh_due(rtp.arrival.into())
         {
             self.enqueue_remote_keyframe(
                 (route.publication_id, route.encoding),

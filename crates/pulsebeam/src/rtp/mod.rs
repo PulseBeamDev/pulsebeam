@@ -21,7 +21,7 @@ pub mod conformance;
 #[cfg(test)]
 mod fanout_storage;
 
-use crate::media::{Rid, SeqNo, Ssrc};
+use crate::media::{SeqNo, Ssrc};
 use pulsebeam_runtime::time::Instant;
 #[allow(
     clippy::disallowed_types,
@@ -38,12 +38,6 @@ pub const VIDEO_FREQUENCY: Frequency = Frequency::NINETY_KHZ;
 pub const AUDIO_FREQUENCY: Frequency = Frequency::FORTY_EIGHT_KHZ;
 pub(crate) const PLAYOUT_DELAY_URI: &str =
     "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
-
-#[derive(Debug, Clone, Copy)]
-pub enum Codec {
-    H264,
-    Opus,
-}
 
 #[derive(Clone, Debug)]
 pub struct AudioRtpPacket {
@@ -114,72 +108,6 @@ impl Default for RtpPacket {
 }
 
 impl RtpPacket {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "copy the RTC payload into a shard-local immutable snapshot"
-    )]
-    pub fn from_rtc(
-        rtp: pulsebeam_rtc::RtpPacket,
-        codec: Codec,
-        frequency: Frequency,
-        sequence: u64,
-        timestamp: u64,
-        rid: Option<Rid>,
-    ) -> Option<Self> {
-        let nal = match codec {
-            Codec::H264 => h264::classify(&rtp.payload),
-            Codec::Opus => h264::NalFlags::empty(),
-        };
-        let mut ext_vals = RtpExtensions {
-            rid,
-            ..Default::default()
-        };
-        let mut opaque = Vec::new();
-        for extension in rtp.extensions {
-            match extension.uri.as_ref() {
-                pulsebeam_core::dd::URI | pulsebeam_core::dd::WEBRTC_URI => {
-                    if extension.value.len() > pulsebeam_core::dd::MAX_DD_LEN {
-                        return None;
-                    }
-                    ext_vals.set_raw_descriptor(pulsebeam_core::dd::RawDependencyDescriptor(
-                        extension.value.iter().copied().collect(),
-                    ));
-                }
-                pulsebeam_core::vla::URI => {
-                    if let Ok(vla) =
-                        pulsebeam_core::vla::VideoLayersAllocation::parse(&extension.value)
-                    {
-                        ext_vals.set_video_layers_allocation(vla);
-                    }
-                }
-                "urn:ietf:params:rtp-hdrext:ssrc-audio-level" => {
-                    ext_vals.audio_level = extension
-                        .value
-                        .first()
-                        .and_then(|level| i8::try_from(level & 0x7f).ok())
-                        .map(i8::saturating_neg);
-                    opaque.push(extension);
-                }
-                PLAYOUT_DELAY_URI => {}
-                _ => opaque.push(extension),
-            }
-        }
-        ext_vals.opaque = opaque.into();
-        Some(Self {
-            ssrc: rtp.header.ssrc.into(),
-            marker: rtp.header.marker,
-            ext_vals,
-            seq_no: sequence.into(),
-            rtp_ts: MediaTime::new(timestamp, frequency),
-            arrival_ts: rtp.arrival.into(),
-            is_keyframe: matches!(codec, Codec::Opus) || nal.idr(),
-            is_frame_start: true,
-            nal,
-            reported_height: 0,
-            payload: Arc::from(rtp.payload.as_ref()),
-        })
-    }
-
     pub fn to_transit(&self) -> Self {
         Self {
             payload: self.payload.clone(),
