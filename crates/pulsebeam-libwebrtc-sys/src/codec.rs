@@ -736,13 +736,6 @@ impl VideoEncoderLossNotification {
     }
 }
 pub trait VideoEncoder: Send + 'static {
-    /// Native default is a no-op. Borrowed aliases retire on replacement/release.
-    fn set_fec_controller_override(
-        &mut self,
-        _value: Option<crate::FecControllerOverride>,
-    ) -> Result<(), CodecError> {
-        Ok(())
-    }
     /// Full native initialization with exact integer result. The default is an
     /// explicit checked compatibility projection to the legacy provider API.
     fn initialize_value(
@@ -2310,16 +2303,6 @@ fn encoder_settings_from_ffi(s: ffi::FfiEncoderSettings) -> VideoEncoderSettings
             })
             .collect(),
     }
-}
-pub(crate) fn encoder_set_fec_override(
-    encoder: &mut RustVideoEncoder,
-    value: cxx::SharedPtr<ffi::NativeFecOverride>,
-) -> i32 {
-    with_encoder(encoder, |c| {
-        c.set_fec_controller_override(
-            (!value.is_null()).then(|| crate::FecControllerOverride::borrowed(value)),
-        )
-    })
 }
 pub(crate) fn encoder_init_value(
     encoder: &mut RustVideoEncoder,

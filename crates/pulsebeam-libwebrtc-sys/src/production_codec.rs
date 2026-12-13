@@ -369,43 +369,6 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?
             .register_callback(callback))
     }
-    pub fn create_fec_override(
-        &mut self,
-        provider: Arc<dyn FecControllerOverrideProvider>,
-    ) -> Result<SessionFecOverrideId, PeerError> {
-        self.check_open()?;
-        let id = SessionFecOverrideId(next_id()?);
-        self.fec_overrides
-            .insert(id, FecControllerOverride::from_shared(provider));
-        Ok(id)
-    }
-    pub fn set_video_encoder_fec_override(
-        &mut self,
-        encoder: SessionVideoEncoderId,
-        callback: Option<SessionFecOverrideId>,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let callback = callback
-            .map(|id| self.fec_overrides.get(&id).ok_or_else(missing))
-            .transpose()?;
-        self.video_encoders
-            .get_mut(&encoder)
-            .ok_or_else(missing)?
-            .set_fec_controller_override(callback);
-        Ok(())
-    }
-    pub fn fec_override_allowed(
-        &mut self,
-        callback: SessionFecOverrideId,
-        allowed: bool,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.fec_overrides
-            .get(&callback)
-            .ok_or_else(missing)?
-            .set_fec_allowed(allowed)
-            .map_err(codec_error)
-    }
     pub fn invoke_encoded_image_callback(
         &mut self,
         callback: SessionEncodedImageCallbackId,
@@ -478,17 +441,6 @@ impl<R: SessionRuntime> Session<R> {
                 qp,
             );
         Ok(())
-    }
-    pub fn fec_override_failure_observer(
-        &mut self,
-        callback: SessionFecOverrideId,
-    ) -> Result<Option<VideoCodecCallbackFailureObserver>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .fec_overrides
-            .get(&callback)
-            .ok_or_else(missing)?
-            .failure_observer())
     }
     pub fn create_factory_video_encoder_selector(
         &mut self,
@@ -956,21 +908,6 @@ impl<R: SessionRuntime> Session<R> {
             .get(&id)
             .ok_or_else(missing)?
             .failure_observer())
-    }
-    pub fn release_fec_override(&mut self, id: SessionFecOverrideId) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.fec_overrides.remove(&id).ok_or_else(missing)?;
-        Ok(())
-    }
-    pub fn alias_fec_override(
-        &mut self,
-        source: SessionFecOverrideId,
-    ) -> Result<SessionFecOverrideId, PeerError> {
-        self.check_open()?;
-        let value = self.fec_overrides.get(&source).ok_or_else(missing)?.clone();
-        let id = SessionFecOverrideId(next_id()?);
-        self.fec_overrides.insert(id, value);
-        Ok(id)
     }
     pub fn release_video_encoder_selector(
         &mut self,

@@ -115,12 +115,6 @@ impl OwnedVideoEncoder {
             Err(crate::CodecError::CallbackUnavailable)
         }
     }
-    pub fn set_fec_controller_override(&mut self, value: Option<&crate::FecControllerOverride>) {
-        ffi::video_encoder_product_fec(
-            self.native.pin_mut(),
-            value.map_or_else(cxx::SharedPtr::null, |v| v.native.clone()),
-        );
-    }
     /// Exact nullable registration. The actual product retains this callback
     /// independently of the caller handle through Release and native teardown.
     pub fn register_callback(&mut self, callback: Option<&crate::EncodedImageCallbackSink>) -> i32 {

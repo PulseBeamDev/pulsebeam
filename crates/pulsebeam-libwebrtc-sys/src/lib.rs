@@ -137,6 +137,7 @@ mod video_factory_values;
 #[cfg(test)]
 mod video_factory_values_tests;
 pub(crate) use codec::{decoder_factory_clone, encoder_factory_clone};
+pub use ffi::{ReplayAction, ReplayBudget, ReplayStep};
 pub(crate) use video_factory_values::{
     RustVideoFactoryEnvironment, video_factory_environment_clone,
     video_factory_environment_from_sdk, video_factory_environment_native,
@@ -145,20 +146,6 @@ pub use video_factory_values::{
     VideoCodecCreationContext, VideoDecoderFactoryProvider, VideoEncoderFactoryProvider,
     VideoFactoryFailureObserver, VideoFactoryQueryError,
 };
-mod fec;
-pub use fec::{
-    FecCallbackOperation, FecController, FecControllerCreation, FecControllerEnvironment,
-    FecControllerFactory, FecControllerFactoryProvider, FecEncodedFrameType, FecEncodingData,
-    FecMaskType, FecProtectionCallback, FecProtectionCallbackError, FecProtectionParams,
-    FecProtectionResponse, FecRateUpdate,
-};
-pub(crate) use fec::{
-    RustFecCompletion, RustFecController, RustFecControllerFactory, fec_async_complete,
-    fec_controller_builtin, fec_controller_create, fec_controller_set_callback,
-    fec_controller_set_encoding, fec_controller_set_method, fec_controller_update_encoded,
-    fec_controller_update_rates, fec_controller_use_mask, fec_factory_present,
-};
-pub use ffi::{ReplayAction, ReplayBudget, ReplayStep};
 
 /// Controlled comparison with the SDK's own controller. Each feedback step
 /// reports one 1200-byte receipt and optionally one earlier first-time loss.
@@ -373,12 +360,11 @@ mod video_codec_callbacks;
 mod video_decoder_product;
 pub use video_codec_callbacks::{
     DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImageCallbackProvider,
-    EncodedImageCallbackSink, FecControllerOverride, FecControllerOverrideProvider,
-    VideoCodecCallbackFailureObserver,
+    EncodedImageCallbackSink, VideoCodecCallbackFailureObserver,
 };
 pub(crate) use video_codec_callbacks::{
-    RustDecodedImageSink, RustEncodedImageSink, RustFecOverride, decoded_sink_provider_invoke,
-    encoded_sink_provider_dropped, encoded_sink_provider_frame, fec_override_provider_allowed,
+    RustDecodedImageSink, RustEncodedImageSink, decoded_sink_provider_invoke,
+    encoded_sink_provider_dropped, encoded_sink_provider_frame,
 };
 pub use video_decoder_product::{OwnedVideoDecoder, VideoDecoderCreationError};
 mod codec_specific_info;
@@ -600,8 +586,7 @@ pub(crate) use codec::{
     encoder_factory_report_feedback_failure, encoder_factory_selector, encoder_get_info_value,
     encoder_init, encoder_init_value, encoder_is_valid, encoder_loss_notification,
     encoder_packet_loss, encoder_register_callback, encoder_register_callback_value,
-    encoder_release, encoder_rtt, encoder_set_fec_override, encoder_set_rates,
-    encoder_set_rates_value,
+    encoder_release, encoder_rtt, encoder_set_rates, encoder_set_rates_value,
 };
 pub use event_log::{
     EventLogEnvironment, EventLogStopCompletion, RtcEvent, RtcEventKind, RtcEventLogFactory,
@@ -696,15 +681,14 @@ pub use production::{
     SessionCameraDeviceInfoId, SessionCameraOptionsId, SessionChannelId, SessionConfig,
     SessionDecodedImageCallbackId, SessionDesktopMetadataId, SessionDesktopOptionsId,
     SessionEncodedImageCallbackId, SessionEncodedImageId, SessionEncodedVideoBufferId,
-    SessionEvent, SessionFecOverrideId, SessionFrameDecryptorId, SessionFrameEncryptorId,
-    SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId,
-    SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId,
-    SessionSenderParametersOperationId, SessionSframeDecrypterId, SessionSframeEncrypterId,
-    SessionSourceId, SessionTrackId, SessionTransceiverId, SessionVideoBufferPreparationId,
-    SessionVideoDecoderId, SessionVideoEncoderId, SessionVideoEncoderSelectorId,
-    SessionVideoObserverId, SessionVideoSinkId, SessionVideoSourceEncodedSinkId,
-    SessionVideoSourceViewId, SessionWritableEncodedBufferId, SessionWritableI420BufferId,
-    ThreadedRuntime,
+    SessionEvent, SessionFrameDecryptorId, SessionFrameEncryptorId, SessionFrameTransformerId,
+    SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId,
+    SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSenderParametersOperationId,
+    SessionSframeDecrypterId, SessionSframeEncrypterId, SessionSourceId, SessionTrackId,
+    SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoDecoderId,
+    SessionVideoEncoderId, SessionVideoEncoderSelectorId, SessionVideoObserverId,
+    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
+    SessionWritableEncodedBufferId, SessionWritableI420BufferId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{

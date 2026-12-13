@@ -871,18 +871,6 @@ pub(super) mod ffi {
         data_bytes: i64,
         pad_bytes: i64,
     }
-    struct FfiFecProtectionParams {
-        fec_rate: i32,
-        max_fec_frames: i32,
-        mask_type: i32,
-    }
-    struct FfiFecProtectionResult {
-        status: u8,
-        native_result: i32,
-        video_bps: u32,
-        nack_bps: u32,
-        fec_bps: u32,
-    }
     struct FfiVideoBitrateCodecLayer {
         width: i32,
         height: i32,
@@ -2390,9 +2378,6 @@ pub(super) mod ffi {
             high_precision: bool,
         );
         fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustFecControllerFactory;
-        type RustFecController;
-        type RustFecCompletion;
         type RustSframeKeyCompletion;
         type RustSframeDecryptErrorObserver;
         fn sframe_key_update_complete(
@@ -2403,39 +2388,6 @@ pub(super) mod ffi {
             source: &RustSframeDecryptErrorObserver,
             error: FfiSframeDecryptError,
         );
-        fn fec_factory_present(source: &RustFecControllerFactory) -> bool;
-        fn fec_controller_create(
-            source: &RustFecControllerFactory,
-            environment: UniquePtr<NativeEnvironment>,
-        ) -> Box<RustFecController>;
-        fn fec_controller_builtin(source: &RustFecController) -> bool;
-        fn fec_controller_set_callback(
-            source: &RustFecController,
-            callback: SharedPtr<NativeFecProtectionCallback>,
-        );
-        fn fec_controller_set_method(source: &RustFecController, fec: bool, nack: bool);
-        fn fec_controller_set_encoding(
-            source: &RustFecController,
-            width: usize,
-            height: usize,
-            temporal_layers: usize,
-            payload: usize,
-        );
-        fn fec_controller_update_rates(
-            source: &RustFecController,
-            bitrate: u32,
-            framerate: i32,
-            lost: u8,
-            mask: &[u8],
-            rtt_ms: i64,
-        ) -> u32;
-        fn fec_controller_update_encoded(
-            source: &RustFecController,
-            length: usize,
-            frame_type: i32,
-        );
-        fn fec_controller_use_mask(source: &RustFecController) -> bool;
-        fn fec_async_complete(source: &RustFecCompletion, result: FfiFecProtectionResult);
         type RustVideoBitrateAllocatorFactory;
         type RustVideoBitrateAllocator;
         fn video_bitrate_factory_present(source: &RustVideoBitrateAllocatorFactory) -> bool;
@@ -2535,10 +2487,6 @@ pub(super) mod ffi {
         ) -> Box<RustVideoEncoder>;
         fn encoder_is_valid(encoder: &RustVideoEncoder) -> bool;
         fn encoder_init(encoder: &mut RustVideoEncoder, settings: FfiEncoderSettings) -> i32;
-        fn encoder_set_fec_override(
-            encoder: &mut RustVideoEncoder,
-            value: SharedPtr<NativeFecOverride>,
-        ) -> i32;
         fn encoder_init_value(
             encoder: &mut RustVideoEncoder,
             codec: UniquePtr<NativeVideoCodec>,
@@ -2600,8 +2548,6 @@ pub(super) mod ffi {
             decoder: &mut RustVideoDecoder,
             settings: UniquePtr<NativeVideoDecoderSettings>,
         ) -> bool;
-        type RustFecOverride;
-        fn fec_override_provider_allowed(provider: &RustFecOverride, allowed: bool);
         type RustEncodedImageSink;
         fn encoded_sink_provider_frame(
             provider: &RustEncodedImageSink,
@@ -3358,11 +3304,6 @@ pub(super) mod ffi {
         ) -> i32;
         include!("pulsebeam-webrtc-sys/native/video_codec_callbacks.h");
         type NativeDecodedImageSink;
-        type NativeFecOverride;
-        fn fec_override_new(provider: Box<RustFecOverride>) -> SharedPtr<NativeFecOverride>;
-        fn fec_override_same(a: &NativeFecOverride, b: &NativeFecOverride) -> bool;
-        fn fec_override_allowed(value: &NativeFecOverride, allowed: bool) -> bool;
-        fn fec_override_retired(value: &NativeFecOverride) -> bool;
         type NativeEncodedImageSink;
         fn encoded_sink_new(
             provider: Box<RustEncodedImageSink>,
@@ -3649,23 +3590,6 @@ pub(super) mod ffi {
             clock: &NativeManualClock,
             steps: &[ReplayStep],
         ) -> Vec<ReplayBudget>;
-        include!("pulsebeam-webrtc-sys/native/fec.h");
-        type NativeFecProtectionCallback;
-        fn fec_protection_request(
-            source: &NativeFecProtectionCallback,
-            delta: FfiFecProtectionParams,
-            key: FfiFecProtectionParams,
-        ) -> FfiFecProtectionResult;
-        fn fec_protection_request_async(
-            source: SharedPtr<NativeFecProtectionCallback>,
-            delta: FfiFecProtectionParams,
-            key: FfiFecProtectionParams,
-            completion: Box<RustFecCompletion>,
-        );
-        fn fec_native_probe(
-            environment: &NativeEnvironment,
-            source: Box<RustFecControllerFactory>,
-        ) -> u32;
         include!("pulsebeam-webrtc-sys/native/data_channel.h");
         include!("pulsebeam-webrtc-sys/native/video.h");
         include!("pulsebeam-webrtc-sys/native/audio.h");
@@ -3810,10 +3734,6 @@ pub(super) mod ffi {
             retention: Box<RustVideoFactoryEnvironment>,
             format: &NativeSdpVideoFormat,
         ) -> UniquePtr<NativeVideoEncoderProduct>;
-        fn video_encoder_product_fec(
-            product: Pin<&mut NativeVideoEncoderProduct>,
-            value: SharedPtr<NativeFecOverride>,
-        );
         unsafe fn video_encoder_product_register_callback(
             product: Pin<&mut NativeVideoEncoderProduct>,
             sink: *const NativeEncodedImageSink,
@@ -6364,7 +6284,6 @@ pub(super) mod ffi {
             signaling_thread: &NativeThread,
             network_manager: *const NativeNetworkManagerProvider,
             loopback_only: bool,
-            fec_factory: Box<RustFecControllerFactory>,
             packet_socket_factory: *const NativePacketSocketFactoryProvider,
             audio_encoder: *const NativeAudioEncoderFactory,
             audio_decoder: *const NativeAudioDecoderFactory,

@@ -34,7 +34,6 @@ impl<R: SessionRuntime> Session<R> {
             encoded_writers: std::mem::take(&mut self.encoded_writers),
             encoded_callbacks: std::mem::take(&mut self.encoded_callbacks),
             decoded_callbacks: std::mem::take(&mut self.decoded_callbacks),
-            fec_overrides: std::mem::take(&mut self.fec_overrides),
             video_selectors: std::mem::take(&mut self.video_selectors),
             sender_parameter_operations: std::mem::take(&mut self.sender_parameter_operations),
             video_buffer_preparations: std::mem::take(&mut self.video_buffer_preparations),

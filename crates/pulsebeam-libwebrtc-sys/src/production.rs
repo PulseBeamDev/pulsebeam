@@ -83,7 +83,6 @@ resource_id!(
     SessionWritableEncodedBufferId,
     SessionEncodedImageCallbackId,
     SessionDecodedImageCallbackId,
-    SessionFecOverrideId,
     SessionVideoEncoderSelectorId,
     SessionSenderParametersOperationId,
     SessionPeerId,
@@ -392,7 +391,6 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     encoded_writers: HashMap<SessionWritableEncodedBufferId, crate::WritableEncodedVideoBuffer>,
     encoded_callbacks: HashMap<SessionEncodedImageCallbackId, crate::EncodedImageCallbackSink>,
     decoded_callbacks: HashMap<SessionDecodedImageCallbackId, crate::DecodedImageCallbackSink>,
-    fec_overrides: HashMap<SessionFecOverrideId, crate::FecControllerOverride>,
     video_selectors: HashMap<SessionVideoEncoderSelectorId, crate::VideoEncoderSelector>,
     sender_parameter_operations:
         HashMap<SessionSenderParametersOperationId, crate::SenderParametersOperation>,
@@ -601,16 +599,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self.video_bitrate_allocator_factory(&crate::VideoBitrateAllocatorFactory::from_provider(
             provider,
         ))
-    }
-    pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
-        self.factory.fec_factory = Some(factory.clone());
-        self
-    }
-    pub fn fec_controller_provider(
-        self,
-        provider: impl crate::FecControllerFactoryProvider,
-    ) -> Self {
-        self.fec_controller_factory(&crate::FecControllerFactory::from_provider(provider))
     }
     /// Register a worker-sequence encode metronome without importing a local
     /// native handle into the actor's captive resource graph.
@@ -908,7 +896,6 @@ impl<R: SessionRuntime> Session<R> {
             encoded_writers: HashMap::new(),
             encoded_callbacks: HashMap::new(),
             decoded_callbacks: HashMap::new(),
-            fec_overrides: HashMap::new(),
             video_selectors: HashMap::new(),
             sender_parameter_operations: HashMap::new(),
             sframe_encrypters: HashMap::new(),

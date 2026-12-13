@@ -205,8 +205,6 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
 class NativeVideoCodec;
 class NativeEncodedImageSink;
 class NativeEncodedImage;
-class NativeFecOverride;
-void video_encoder_product_fec(NativeVideoEncoderProduct&, std::shared_ptr<NativeFecOverride>) noexcept;
 class NativeCodecSpecificInfo;
 struct FfiEncodedCallbackResult;
 std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct&, const NativeEncodedImageSink*) noexcept;

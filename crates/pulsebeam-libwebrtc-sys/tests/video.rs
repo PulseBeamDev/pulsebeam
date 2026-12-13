@@ -6,8 +6,7 @@ use std::{
 };
 
 use native_test_support::{
-    CallbackCount, CallbackOnce, CallbackState, CallbackU32, Shared, pause_for_native_callback,
-    poll_native_until,
+    CallbackCount, CallbackState, CallbackU32, Shared, pause_for_native_callback, poll_native_until,
 };
 
 #[path = "support/non_trickle.rs"]
@@ -329,24 +328,6 @@ impl Pair {
         decoder_format: VideoCodecFormat,
         dependencies: pulsebeam_webrtc_sys::PeerConnectionDependencies,
     ) -> Self {
-        Self::new_with_fec(
-            counters,
-            fail_encoder,
-            encoder,
-            decoder_format,
-            dependencies,
-            None,
-        )
-    }
-
-    fn new_with_fec(
-        counters: Shared<Counters>,
-        fail_encoder: bool,
-        encoder: Option<VideoEncoderFactoryHandle>,
-        decoder_format: VideoCodecFormat,
-        dependencies: pulsebeam_webrtc_sys::PeerConnectionDependencies,
-        fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
-    ) -> Self {
         let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
         let environment = Environment::builder().clock(&clock).build().unwrap();
         let network = SimulatedNetwork::new(&clock).unwrap();
@@ -356,14 +337,13 @@ impl Pair {
         let bob_endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 22, 0, 2).into())
             .unwrap();
-        let alice_factory = factory_with_fec(
+        let alice_factory = factory(
             environment.clone(),
             &alice_endpoint,
             counters.clone(),
             fail_encoder,
             encoder,
             h264(),
-            fec,
         );
         let bob_factory = factory(
             environment,
@@ -374,10 +354,7 @@ impl Pair {
             decoder_format,
         );
         let alice = alice_factory
-            .create_peer_connection_with_dependencies(
-                PeerConfiguration::default(),
-                dependencies,
-            )
+            .create_peer_connection_with_dependencies(PeerConfiguration::default(), dependencies)
             .unwrap();
         let bob = bob_factory
             .create_peer_connection(PeerConfiguration::default())
@@ -511,27 +488,7 @@ fn factory(
     encoder: Option<VideoEncoderFactoryHandle>,
     decoder_format: VideoCodecFormat,
 ) -> PeerConnectionFactory {
-    factory_with_fec(
-        environment,
-        endpoint,
-        counters,
-        fail_encoder,
-        encoder,
-        decoder_format,
-        None,
-    )
-}
-
-fn factory_with_fec(
-    environment: Environment,
-    endpoint: &pulsebeam_webrtc_sys::NetworkEndpoint,
-    counters: Shared<Counters>,
-    fail_encoder: bool,
-    encoder: Option<VideoEncoderFactoryHandle>,
-    decoder_format: VideoCodecFormat,
-    fec: Option<&pulsebeam_webrtc_sys::FecControllerFactory>,
-) -> PeerConnectionFactory {
-    let mut builder = PeerConnectionFactory::builder()
+    PeerConnectionFactory::builder()
         .environment(environment)
         .network_manager(endpoint.network_manager().unwrap())
         .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
@@ -544,11 +501,9 @@ fn factory_with_fec(
         }))
         .video_decoder_factory(
             VideoDecoderFactoryHandle::new(DecoderFactory(counters, decoder_format)).unwrap(),
-        );
-    if let Some(factory) = fec {
-        builder = builder.fec_controller_factory(factory);
-    }
-    builder.build().unwrap()
+        )
+        .build()
+        .unwrap()
 }
 #[test]
 fn call_execution_resources_reach_actual_encoder_and_decoder_without_codec_substitution() {
@@ -1937,208 +1892,6 @@ fn per_peer_allocator_product_controls_real_native_encoder_rates_and_retains_env
     drop(pair);
     assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 1);
     assert!(observations.product_drops.get(Ordering::SeqCst) > 0);
-    assert_eq!(environment.timestamp(), timestamp);
-}
-
-#[derive(Default)]
-struct FecObservations {
-    creates: CallbackCount,
-    factory_drops: CallbackCount,
-    product_drops: CallbackCount,
-    environment: CallbackState<Option<pulsebeam_webrtc_sys::FecControllerEnvironment>>,
-    callback: CallbackState<Option<pulsebeam_webrtc_sys::FecProtectionCallback>>,
-    methods: CallbackState<Vec<(bool, bool)>>,
-    encoding: CallbackState<Vec<pulsebeam_webrtc_sys::FecEncodingData>>,
-    encoded: CallbackState<Vec<(usize, pulsebeam_webrtc_sys::FecEncodedFrameType)>>,
-    rates: CallbackState<Vec<pulsebeam_webrtc_sys::FecRateUpdate>>,
-    async_started: CallbackOnce,
-    protection: CallbackState<
-        Option<
-            pulsebeam_webrtc_sys::FecCallbackOperation<pulsebeam_webrtc_sys::FecProtectionResponse>,
-        >,
-    >,
-}
-struct FecFactory(Shared<FecObservations>, std::cell::Cell<usize>);
-impl pulsebeam_webrtc_sys::FecControllerFactoryProvider for FecFactory {
-    fn create_fec_controller(
-        &mut self,
-        environment: pulsebeam_webrtc_sys::FecControllerEnvironment,
-    ) -> pulsebeam_webrtc_sys::FecControllerCreation {
-        self.1.set(self.1.get() + 1);
-        self.0.creates.increment(Ordering::SeqCst);
-        self.0.environment.update(|slot| *slot = Some(environment));
-        pulsebeam_webrtc_sys::FecControllerCreation::Provider(Box::new(FecProduct(self.0.clone())))
-    }
-}
-impl Drop for FecFactory {
-    fn drop(&mut self) {
-        self.0.factory_drops.increment(Ordering::SeqCst);
-    }
-}
-struct FecProduct(Shared<FecObservations>);
-impl pulsebeam_webrtc_sys::FecController for FecProduct {
-    fn set_protection_callback(
-        &self,
-        callback: Option<pulsebeam_webrtc_sys::FecProtectionCallback>,
-    ) {
-        self.0.callback.update(|slot| *slot = callback);
-    }
-    fn set_protection_method(&self, fec: bool, nack: bool) {
-        self.0.methods.update(|values| values.push((fec, nack)));
-    }
-    fn set_encoding_data(&self, data: pulsebeam_webrtc_sys::FecEncodingData) {
-        self.0.encoding.update(|values| values.push(data));
-    }
-    fn update_fec_rates(&self, update: pulsebeam_webrtc_sys::FecRateUpdate) -> u32 {
-        use pulsebeam_webrtc_sys::FecProtectionParams;
-        let callback = self
-            .0
-            .callback
-            .read(Clone::clone)
-            .expect("native callback installed");
-        // This is the SDK's synchronous protection callback path, on worker.
-        assert_eq!(
-            callback
-                .request(
-                    FecProtectionParams::default(),
-                    FecProtectionParams::default(),
-                )
-                .unwrap()
-                .native_result,
-            0
-        );
-        if self.0.async_started.claim(Ordering::SeqCst) {
-            let operation = callback.request_async(
-                FecProtectionParams::default(),
-                FecProtectionParams::default(),
-            );
-            self.0.protection.update(|slot| *slot = Some(operation));
-        }
-        let rate = update.estimated_bitrate_bps;
-        self.0.rates.update(|values| values.push(update));
-        rate
-    }
-    fn update_with_encoded_data(
-        &self,
-        length: usize,
-        frame_type: pulsebeam_webrtc_sys::FecEncodedFrameType,
-    ) {
-        self.0
-            .encoded
-            .update(|values| values.push((length, frame_type)));
-    }
-    fn use_loss_vector_mask(&self) -> bool {
-        true
-    }
-}
-impl Drop for FecProduct {
-    fn drop(&mut self) {
-        self.0.product_drops.increment(Ordering::SeqCst);
-    }
-}
-
-#[test]
-fn factory_fec_product_uses_native_protection_callback_and_existing_worker_dispatch() {
-    use pulsebeam_webrtc_sys::{
-        FecControllerFactory, FecEncodedFrameType, FecProtectionCallbackError, FecProtectionParams,
-    };
-    let counters = Shared::<Counters>::default();
-    let observations = Shared::<FecObservations>::default();
-    let registration = FecControllerFactory::from_provider(FecFactory(
-        observations.clone(),
-        std::cell::Cell::new(0),
-    ));
-    let pair = Pair::new_with_fec(
-        counters.clone(),
-        false,
-        None,
-        h264(),
-        Default::default(),
-        Some(&registration),
-    );
-    let source = pair.alice_factory.create_video_source().unwrap();
-    let track = pair
-        .alice_factory
-        .create_video_track("custom-fec", &source)
-        .unwrap();
-    let transceiver = pair
-        .alice
-        .add_video_transceiver(&track, RtpTransceiverDirection::SendOnly)
-        .unwrap();
-    let codecs: Vec<_> = pair
-        .alice
-        .video_sender_capabilities()
-        .unwrap()
-        .into_iter()
-        .filter(|codec| codec.format().name == "H264")
-        .collect();
-    transceiver.set_codec_preferences(&codecs).unwrap();
-    drop(pair.negotiate());
-    source
-        .push_frame(&VideoFrame::i420(16, 16, synthetic_i420(16, 16), 2_000_000, 90_000).unwrap())
-        .unwrap();
-    let mut protection = None;
-    let observed = (0..2_000_000).any(|_| {
-        pair.progress();
-        if protection.is_none() {
-            protection = observations
-                .protection
-                .update(|slot| slot.as_mut().and_then(|operation| operation.try_take()));
-        }
-        counters.encode.get(Ordering::SeqCst) > 0
-            && !observations.encoded.read(Vec::is_empty)
-            && protection.is_some()
-    });
-    assert!(
-        observed,
-        "native FEC callback or queued operation was not consumed"
-    );
-    assert_eq!(protection.unwrap().unwrap().native_result, 0);
-    assert!(!registration.has_failed());
-    assert!(observations.creates.get(Ordering::SeqCst) > 0);
-    assert!(!observations.methods.read(Vec::is_empty));
-    assert!(observations.encoding.read(|values| {
-        values
-            .iter()
-            .any(|data| data.width == 16 && data.height == 16)
-    }));
-    assert!(observations.encoded.read(|values| {
-        values
-            .iter()
-            .any(|(length, frame_type)| *length > 0 && *frame_type == FecEncodedFrameType::Key)
-    }));
-    assert!(!observations.rates.read(Vec::is_empty));
-    let callback = observations.callback.read(Clone::clone).unwrap();
-    // Affinity is not sufficient outside a known live native invocation.
-    assert_eq!(
-        callback.request(
-            FecProtectionParams::default(),
-            FecProtectionParams::default()
-        ),
-        Err(FecProtectionCallbackError::OutsideInvocation)
-    );
-    let environment = observations.environment.update(Option::take).unwrap();
-    let timestamp = environment.timestamp();
-    drop(registration);
-    assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 0);
-    drop(transceiver);
-    drop(track);
-    drop(source);
-    drop(pair);
-    assert_eq!(observations.factory_drops.get(Ordering::SeqCst), 1);
-    assert_eq!(
-        observations.product_drops.get(Ordering::SeqCst),
-        observations.creates.get(Ordering::SeqCst)
-    );
-    assert_eq!(
-        callback
-            .request_async(
-                FecProtectionParams::default(),
-                FecProtectionParams::default()
-            )
-            .try_take(),
-        Some(Err(FecProtectionCallbackError::Retired))
-    );
     assert_eq!(environment.timestamp(), timestamp);
 }
 

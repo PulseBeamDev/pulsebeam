@@ -3,27 +3,10 @@
 #include <memory>
 #include "api/video_codecs/video_decoder.h"
 #include "api/video_codecs/video_encoder.h"
-#include "api/fec_controller_override.h"
 #include "rust/cxx.h"
 namespace pulsebeam::webrtc_sys {
 struct RustDecodedImageSink;
 struct RustEncodedImageSink;
-struct RustFecOverride;
-class NativeFecOverride final {
- public:
-  struct State;
-  explicit NativeFecOverride(std::shared_ptr<State> state) : state_(std::move(state)) {}
-  const std::shared_ptr<State>& state() const { return state_; }
-  webrtc::FecControllerOverride* callback() const noexcept;
- private:
-  std::shared_ptr<State> state_;
-};
-std::shared_ptr<NativeFecOverride> BorrowFecOverride(webrtc::FecControllerOverride*);
-void RetireFecOverride(const NativeFecOverride&);
-std::shared_ptr<NativeFecOverride> fec_override_new(rust::Box<RustFecOverride>) noexcept;
-bool fec_override_same(const NativeFecOverride&, const NativeFecOverride&) noexcept;
-bool fec_override_allowed(const NativeFecOverride&, bool) noexcept;
-bool fec_override_retired(const NativeFecOverride&) noexcept;
 struct FfiEncodedCallbackResult;
 class NativeEncodedImage;
 class NativeCodecSpecificInfo;

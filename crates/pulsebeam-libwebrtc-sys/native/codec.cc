@@ -1033,14 +1033,6 @@ public:
     }
   }
   ~RustEncoder() override { if (!released_) Release(); }
-  void SetFecControllerOverride(webrtc::FecControllerOverride* target) override {
-    Call call(*this);
-    if (!call) { encoder_factory_report_feedback_failure(*factory_); return; }
-    if (fec_override_) RetireFecOverride(*fec_override_);
-    fec_override_ = BorrowFecOverride(target);
-    if (encoder_set_fec_override(*encoder_, fec_override_) != WEBRTC_VIDEO_CODEC_OK) encoder_factory_report_feedback_failure(*factory_);
-  }
-
   int32_t InitEncode(const webrtc::VideoCodec* codec, std::int32_t cores, std::size_t payload) override {
     return InitEncode(codec, Settings(Capabilities(false), cores, payload));
   }
@@ -1123,7 +1115,6 @@ private:
   std::shared_ptr<EncoderInfoInvocation> info_invocation_;
   rust::Box<RustVideoEncoder> encoder_;
   std::shared_ptr<NativeEncodedImageCallback> callback_;
-  std::shared_ptr<NativeFecOverride> fec_override_;
   bool released_ = false;
   const bool failed_;
 };
@@ -1610,7 +1601,6 @@ int32_t RustEncoder::Release() {
   Call call(*this, true); if (!call) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   callback_->state()->Retire();
   info_invocation_->adapter_initialized = false;
-  if (fec_override_) RetireFecOverride(*fec_override_);
   released_ = true;
   return failed_ ? WEBRTC_VIDEO_CODEC_OK : encoder_release(*encoder_);
 }
@@ -1737,7 +1727,6 @@ struct NativeVideoEncoderProduct::State {
   webrtc::Environment environment;
   std::unique_ptr<webrtc::VideoEncoderFactory> adapter;
   std::unique_ptr<NativeEncodedImageSink> output_callback;
-  std::shared_ptr<NativeFecOverride> fec_override;
   std::unique_ptr<webrtc::VideoEncoder> encoder;
   bool rust_product = false;
   State(VideoCreationRetention retained, std::unique_ptr<NativeEnvironment> owner)
@@ -1776,13 +1765,6 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_actor_product(co
     if (product) product->state().sequence = owner.worker_thread();
     return product;
   });
-}
-void video_encoder_product_fec(NativeVideoEncoderProduct& product, std::shared_ptr<NativeFecOverride> value) noexcept {
-  if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_fec(product, std::move(value)); });
-
-  auto& state = product.state();
-  state.encoder->SetFecControllerOverride(value ? value->callback() : nullptr);
-  state.fec_override = std::move(value);
 }
 std::int32_t video_encoder_product_register_callback(NativeVideoEncoderProduct& product, const NativeEncodedImageSink* sink) noexcept {
   if (auto* sequence = product.state().sequence; sequence && !sequence->IsCurrent()) return sequence->BlockingCall([&] { return video_encoder_product_register_callback(product, sink); });

@@ -61,7 +61,6 @@ rtc_static_library("pulsebeam") {
     "pulsebeam-webrtc-sys/native/event_log.cc",
     "pulsebeam-webrtc-sys/native/event_log_codec.cc",
     "pulsebeam-webrtc-sys/native/execution.cc",
-    "pulsebeam-webrtc-sys/native/fec.cc",
     "pulsebeam-webrtc-sys/native/frame_transformer.cc",
     "pulsebeam-webrtc-sys/native/live_frame_transformer.cc",
     "pulsebeam-webrtc-sys/native/media_values.cc",

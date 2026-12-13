@@ -67,18 +67,6 @@ impl Drop for Decoded {
         self.0.record("decoded-drop");
     }
 }
-struct Fec(Probe);
-impl FecControllerOverrideProvider for Fec {
-    fn set_fec_allowed(&self, _: bool) {
-        self.0.record("fec");
-    }
-}
-impl Drop for Fec {
-    fn drop(&mut self) {
-        self.0.record("fec-drop");
-    }
-}
-
 #[test]
 fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction() {
     let probe = Probe::default();
@@ -113,11 +101,6 @@ fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction(
     assert_eq!(decoded.failure_observer().callback_panics(), 0);
     drop(decoded);
 
-    let fec = FecControllerOverride::new(Fec(probe.clone()));
-    fec.set_fec_allowed(true).unwrap();
-    assert_eq!(fec.failure_observer().unwrap().callback_panics(), 0);
-    drop(fec);
-
     let seen = probe.0.lock().unwrap();
     let labels: Vec<_> = seen.iter().map(|(label, _)| *label).collect();
     assert_eq!(
@@ -134,8 +117,6 @@ fn standalone_native_video_dispatchers_scope_callbacks_and_provider_destruction(
             "decoded",
             "decoded",
             "decoded-drop",
-            "fec",
-            "fec-drop"
         ]
     );
     assert!(seen.iter().all(|(_, active)| *active));

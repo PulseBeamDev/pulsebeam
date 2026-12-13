@@ -25,7 +25,6 @@ struct EncodedFrameSelection;
 struct RustMetronome;
 struct RustVideoFactoryEnvironment;
 struct RustVideoBitrateAllocatorFactory;
-struct RustFecControllerFactory;
 struct RustFieldTrials;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
@@ -121,7 +120,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeThread &signaling_thread,
     const NativeNetworkManagerProvider *network_manager,
     bool loopback_only,
-    rust::Box<RustFecControllerFactory> fec_factory,
     const NativePacketSocketFactoryProvider *packet_socket_factory,
     const NativeAudioEncoderFactory *audio_encoder,
     const NativeAudioDecoderFactory *audio_decoder,

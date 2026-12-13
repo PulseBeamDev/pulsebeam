@@ -8,7 +8,6 @@
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/metronome.h"
 #include "pulsebeam-webrtc-sys/native/video_bitrate.h"
-#include "pulsebeam-webrtc-sys/native/fec.h"
 
 #include <array>
 #include <atomic>
@@ -1116,7 +1115,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeThread& signaling_thread,
     const NativeNetworkManagerProvider* network_manager,
     bool loopback_only,
-    rust::Box<RustFecControllerFactory> fec_factory,
     const NativePacketSocketFactoryProvider* packet_socket_factory,
     const NativeAudioEncoderFactory* audio_encoder,
     const NativeAudioDecoderFactory* audio_decoder,
@@ -1143,7 +1141,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   if (audio_processor && native_audio) { error = "owning APM admission: physical callback failure/publication path is not qualified"; return nullptr; }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
-  dependencies.fec_controller_factory = fec_factory_adapter(std::move(fec_factory));
   dependencies.encode_metronome = metronome_adapter(std::move(encode_metronome));
   dependencies.decode_metronome = metronome_adapter(std::move(decode_metronome));
   if (event_log_factory != nullptr) {

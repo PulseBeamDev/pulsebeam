@@ -514,7 +514,6 @@ impl Default for PeerConfiguration {
 #[derive(Default)]
 pub(crate) struct FactorySettings {
     pub(crate) loopback_only: bool,
-    pub(crate) fec_factory: Option<crate::FecControllerFactory>,
     pub(crate) audio_encoder: Option<AudioEncoderFactory>,
     pub(crate) audio_decoder: Option<AudioDecoderFactory>,
     pub(crate) video_encoder: Option<VideoEncoderFactoryHandle>,
@@ -600,16 +599,6 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    pub fn fec_controller_factory(mut self, factory: &crate::FecControllerFactory) -> Self {
-        self.settings.fec_factory = Some(factory.clone());
-        self
-    }
-    pub fn fec_controller_provider(
-        self,
-        provider: impl crate::FecControllerFactoryProvider,
-    ) -> Self {
-        self.fec_controller_factory(&crate::FecControllerFactory::from_provider(provider))
-    }
     /// Use an owned encode metronome with native worker-sequence tick delivery.
     /// Controlled execution requires a caller-driven provider, without timer
     /// threads or wall-clock progress. Clones share the source, not requests.
@@ -1015,10 +1004,6 @@ impl PeerConnectionFactoryBuilder {
                 signaling_thread.native(),
                 optional_ptr(self.network_manager.as_ref().map(|value| value.native())),
                 self.settings.loopback_only,
-                Box::new(crate::RustFecControllerFactory(
-                    self.settings.fec_factory,
-                    Some(environment.clone()),
-                )),
                 optional_ptr(
                     self.packet_socket_factory
                         .as_ref()

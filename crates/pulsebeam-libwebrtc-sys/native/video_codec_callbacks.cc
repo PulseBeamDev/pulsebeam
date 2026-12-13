@@ -6,32 +6,6 @@
 #include <mutex>
 #include <condition_variable>
 namespace pulsebeam::webrtc_sys {
-struct NativeFecOverride::State final : webrtc::FecControllerOverride {
-  explicit State(webrtc::FecControllerOverride* target) : target(target) {}
-  explicit State(rust::Box<RustFecOverride> value) : provider(std::make_unique<rust::Box<RustFecOverride>>(std::move(value))) {}
-  bool Invoke(bool allowed) {
-    { std::lock_guard lock(mutex); if (!active) return false; ++in_flight; }
-    struct Exit { State& owner; ~Exit() { std::lock_guard lock(owner.mutex); if (--owner.in_flight == 0) owner.idle.notify_all(); } } exit{*this};
-    if (provider) fec_override_provider_allowed(**provider, allowed);
-    else target->SetFecAllowed(allowed);
-    return true;
-  }
-  void SetFecAllowed(bool allowed) override { Invoke(allowed); }
-  void Retire() { std::unique_lock lock(mutex); active = false; idle.wait(lock, [&] { return in_flight == 0; }); target = nullptr; }
-  std::mutex mutex;
-  std::condition_variable idle;
-  bool active = true;
-  std::size_t in_flight = 0;
-  webrtc::FecControllerOverride* target = nullptr;
-  std::unique_ptr<rust::Box<RustFecOverride>> provider;
-};
-webrtc::FecControllerOverride* NativeFecOverride::callback() const noexcept { return state_.get(); }
-std::shared_ptr<NativeFecOverride> BorrowFecOverride(webrtc::FecControllerOverride* target) { return target ? std::make_shared<NativeFecOverride>(std::make_shared<NativeFecOverride::State>(target)) : nullptr; }
-void RetireFecOverride(const NativeFecOverride& value) { value.state()->Retire(); }
-std::shared_ptr<NativeFecOverride> fec_override_new(rust::Box<RustFecOverride> provider) noexcept { return std::make_shared<NativeFecOverride>(std::make_shared<NativeFecOverride::State>(std::move(provider))); }
-bool fec_override_same(const NativeFecOverride& a, const NativeFecOverride& b) noexcept { return a.state() == b.state(); }
-bool fec_override_allowed(const NativeFecOverride& value, bool allowed) noexcept { return value.state()->Invoke(allowed); }
-bool fec_override_retired(const NativeFecOverride& value) noexcept { std::lock_guard lock(value.state()->mutex); return !value.state()->active; }
 struct NativeEncodedImageSink::State final : webrtc::EncodedImageCallback {
   explicit State(rust::Box<RustEncodedImageSink> value) : provider(std::move(value)) {}
   Result OnEncodedImage(const webrtc::EncodedImage& image, const webrtc::CodecSpecificInfo* info) override {
