@@ -1908,7 +1908,7 @@ impl ShardExecution {
             .resolve_mut(publisher)
             .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication));
         let mut reserved = false;
-        let source = prepared.and_then(|binding| {
+        let source = prepared.and_then(|(binding, facts)| {
             if self.runtime.track_handle(publication).is_some() {
                 return None;
             }
@@ -1916,11 +1916,34 @@ impl ShardExecution {
                 .runtime
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
-            let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
-            let actor =
-                self.runtime
-                    .direct_data_publisher(track, binding.packet_budget(), expiry)?;
-            Some((actor, track))
+            let owner = self.registry.resolve_mut(publisher)?;
+            let emission = Emission::new(
+                pulsebeam_core::fabric::Profile::Opaque,
+                &[
+                    pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor,
+                    pulsebeam_core::fabric::ExtensionKind::AbsoluteCaptureTime,
+                ],
+            )?
+            .with_opaque(facts)?;
+            let (signal, inbox) = if facts.refreshable || facts.require_descriptor {
+                let wake = self.fabric_wakes.register(owner.connection_id)?;
+                Some(crate::fabric::RefreshInbox::channel(
+                    wake,
+                    facts.refreshable,
+                    facts.require_descriptor,
+                ))
+                .unzip()
+            } else {
+                (None, None)
+            };
+            let actor = self.runtime.direct_data_publisher(
+                track,
+                emission,
+                signal,
+                binding.packet_budget(),
+                owner.authorization_expiry(),
+            )?;
+            Some((actor, track, inbox))
         });
         let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
             let mut sink =
@@ -1941,7 +1964,7 @@ impl ShardExecution {
                         meta,
                         encoding,
                         incarnation,
-                        emission: Emission::OPAQUE,
+                        emission: source.emission(),
                         direct: Some(source),
                     });
             }
@@ -2654,7 +2677,7 @@ impl ShardExecution {
         owner: &mut crate::participant::Connection,
         now: Instant,
     ) -> Option<Instant> {
-        let mut deadline: Option<Instant> = None;
+        let mut deadline = owner.poll_channel_feedback(now);
         let sources = owner
             .take_direct_refreshes(now, |source| {
                 let Some(until) = runtime.publisher_refresh_deadline(source, now) else {

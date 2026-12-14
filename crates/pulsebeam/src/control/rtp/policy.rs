@@ -6,6 +6,25 @@ use crate::track::Track;
 use pulsebeam_proto::state::{self as wire, resource_spec};
 use pulsebeam_rtc::MediaKind;
 
+pub(crate) fn check_projection(
+    facts: wire::DataTrack,
+) -> Result<wire::DataTrack, wire::FailureCode> {
+    if let Some(limit) = facts.portable_bytes
+        && wire::channel_limit(limit)
+            .and_then(|bytes| {
+                pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+                    bytes,
+                    facts.require_descriptor,
+                    facts.require_capture_time.then_some(16),
+                )
+            })
+            .is_none_or(|n| n == 0)
+    {
+        return Err(wire::FailureCode::Unsupported);
+    }
+    Ok(facts)
+}
+
 pub(crate) fn publication(
     spec: &wire::ResourceSpec,
     rtp: Admission<'_>,
@@ -70,16 +89,6 @@ pub(crate) fn publication(
     }
     let opaque = options
         .map(|request| {
-            if let Some(limit) = request.portable_bytes
-                && pulsebeam_core::rtp_wire::channel::projected_payload_budget(
-                    wire::channel_limit(limit).ok_or(Unsupported)?,
-                    request.require_descriptor,
-                    request.require_capture_time.then_some(16),
-                )
-                .is_none_or(|n| n == 0)
-            {
-                return Err(Unsupported);
-            }
             let codec = parameters.codec.as_ref().ok_or(Unsupported)?;
             request
                 .admit(
@@ -94,6 +103,7 @@ pub(crate) fn publication(
                     pulsebeam_proto::native_lite::OpaqueService::LowDelay,
                 )
                 .map_err(|_| Unsupported)
+                .and_then(check_projection)
         })
         .transpose()?;
     let described = opaque.is_some_and(|data| data.require_descriptor)

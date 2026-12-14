@@ -1,3 +1,4 @@
+use crate::fabric::FabricRefresh;
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::media::Mid;
@@ -221,31 +222,6 @@ struct ShardFabricDestination {
     route: crate::shard_update::CompiledRoute,
     admissions: LiveAdmissions,
     interests_through: u64,
-}
-
-struct FabricRefresh {
-    primary_ssrc: std::num::NonZeroU32,
-    last_requested: Option<pulsebeam_runtime::time::Instant>,
-}
-
-impl FabricRefresh {
-    fn blocked_until(&self, now: Instant) -> Option<Instant> {
-        self.last_requested?
-            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
-            .filter(|until| *until > now)
-    }
-
-    fn request(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        send: impl FnOnce(u32) -> bool,
-    ) -> bool {
-        if self.blocked_until(now).is_some() || !send(self.primary_ssrc.get()) {
-            return false;
-        }
-        self.last_requested = Some(now);
-        true
-    }
 }
 
 const MAX_TRACK_FABRIC_SOURCES: usize = crate::track::MAX_SIMULCAST_LAYERS;
@@ -547,10 +523,7 @@ impl ShardRuntime {
                     incarnation,
                     destinations: Vec::new(),
                     publisher_sends: Vec::new(),
-                    refresh: refresh_ssrc.map(|primary_ssrc| FabricRefresh {
-                        primary_ssrc,
-                        last_requested: None,
-                    }),
+                    refresh: refresh_ssrc.map(FabricRefresh::new),
                 },
                 fanout: SourceFanout::new(emission),
                 direct_publisher: None,
@@ -583,6 +556,8 @@ impl ShardRuntime {
     pub(super) fn direct_data_publisher(
         &mut self,
         track: TrackHandle,
+        emission: Emission,
+        refresh: Option<crate::fabric::RefreshSignal>,
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<crate::fabric::Publisher> {
@@ -590,7 +565,7 @@ impl ShardRuntime {
         self.tracks
             .get_mut(track)?
             .publication_actor(self.fabric.as_ref()?)?
-            .data_publisher(incarnation, packet_budget, expiry)
+            .create_publisher(emission, Some(incarnation), packet_budget, expiry, refresh)
     }
 
     pub(super) fn direct_source(

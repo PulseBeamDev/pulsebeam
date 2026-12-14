@@ -461,7 +461,9 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let (control, actor, driver) = Control::fixture(id);
     let mut service = ManagedService::without_socket(driver);
     let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);
-    let publisher = actor.data_publisher(NonZeroU64::MIN, limit, None).unwrap();
+    let publisher = actor
+        .create_publisher(Emission::OPAQUE, Some(NonZeroU64::MIN), limit, None, None)
+        .unwrap();
     let record = |sequence, bytes: usize| {
         Packet::local(
             pulsebeam_core::fabric::FabricPacket::new(

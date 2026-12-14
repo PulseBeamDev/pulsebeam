@@ -80,6 +80,7 @@ impl Emission {
         selectable: false,
     };
 
+    #[cfg(test)]
     pub(crate) const OPAQUE: Self = Self {
         profile: Profile::Opaque,
         ..Self::DATA

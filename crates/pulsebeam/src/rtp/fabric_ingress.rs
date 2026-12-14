@@ -433,31 +433,7 @@ impl RtpIngress {
             wire,
             extensions,
         )?;
-        if self.requires_descriptor
-            && packet.as_ref().is_some_and(|(_, media)| {
-                !media.payload.is_empty()
-                    && !media
-                        .extensions
-                        .iter()
-                        .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
-            })
-        {
-            return Err(DropReason::MissingDependencyDescriptor);
-        }
-        if self.emission.require_capture_time
-            && packet.as_ref().is_some_and(|(_, media)| {
-                !media.payload.is_empty()
-                    && !media
-                        .extensions
-                        .iter()
-                        .any(|ext| ext.kind == ExtensionKind::AbsoluteCaptureTime)
-            })
-        {
-            return Err(DropReason::MissingCaptureTime);
-        }
-        if let Some(limit) = self.emission.portable_bytes
-            && let Some((_, media)) = &packet
-        {
+        if let Some((_, media)) = &packet {
             let dd = media
                 .extensions
                 .iter()
@@ -467,13 +443,40 @@ impl RtpIngress {
                 .iter()
                 .find(|ext| ext.kind == ExtensionKind::AbsoluteCaptureTime)
                 .map(|ext| ext.value.len());
-            if pulsebeam_core::rtp_wire::channel::projected_payload_budget(limit, dd, capture)
-                .is_none_or(|size| media.payload.len() > size)
-            {
-                return Err(DropReason::ProjectionTooLarge);
-            }
+            self.emission.check_packet(
+                self.requires_descriptor,
+                media.payload.len(),
+                dd,
+                capture,
+            )?;
         }
         Ok(packet)
+    }
+}
+
+impl crate::route::fabric::local::Emission {
+    pub(crate) fn check_packet(
+        self,
+        required_dd: bool,
+        payload: usize,
+        descriptor: bool,
+        capture: Option<usize>,
+    ) -> Result<(), DropReason> {
+        if payload != 0 && required_dd && !descriptor {
+            return Err(DropReason::MissingDependencyDescriptor);
+        }
+        if payload != 0 && self.require_capture_time && capture.is_none() {
+            return Err(DropReason::MissingCaptureTime);
+        }
+        if let Some(limit) = self.portable_bytes
+            && pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+                limit, descriptor, capture,
+            )
+            .is_none_or(|n| payload > n)
+        {
+            return Err(DropReason::ProjectionTooLarge);
+        }
+        Ok(())
     }
 }
 

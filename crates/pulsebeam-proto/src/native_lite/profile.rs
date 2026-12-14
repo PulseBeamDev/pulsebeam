@@ -171,6 +171,18 @@ impl From<OpaqueRequirements> for crate::state::OpaqueOptions {
 }
 
 impl crate::state::OpaqueOptions {
+    pub fn admit_channel(
+        self,
+        binding: &crate::state::SctpRtpParameters,
+    ) -> Result<crate::state::DataTrack, InvalidProfile> {
+        let bytes = u32::from(binding.rtp_scope().ok_or(InvalidProfile)?.plaintext_bytes);
+        let clock = binding.clock_rate.try_into().map_err(|_| InvalidProfile)?;
+        let mut facts =
+            self.admit_capabilities(clock, true, true, true, OpaqueService::LowDelay)?;
+        facts.portable_bytes = Some(self.portable_bytes.unwrap_or(bytes).min(bytes));
+        Ok(facts)
+    }
+
     pub fn admit(
         self,
         clock: OpaqueClock,
@@ -183,15 +195,31 @@ impl crate::state::OpaqueOptions {
         let dependency_descriptor =
             mapped(RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor);
         let capture_time = mapped(RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime);
+        self.admit_capabilities(
+            clock,
+            dependency_descriptor,
+            capture_time,
+            feedback
+                .iter()
+                .any(|item| item == RtcpFeedback::NackPli.as_str()),
+            service,
+        )
+    }
+
+    fn admit_capabilities(
+        self,
+        clock: OpaqueClock,
+        dependency_descriptor: bool,
+        capture_time: bool,
+        pli: bool,
+        service: OpaqueService,
+    ) -> Result<crate::state::DataTrack, InvalidProfile> {
         if !self.valid()
             || self.topic_delivery.is_some() && clock != OpaqueClock::Khz90
             || self.low_delay && service != OpaqueService::LowDelay
             || self.require_descriptor && !dependency_descriptor
             || self.require_capture_time && !capture_time
-            || self.refreshable
-                && !feedback
-                    .iter()
-                    .any(|item| item == RtcpFeedback::NackPli.as_str())
+            || self.refreshable && !pli
         {
             return Err(InvalidProfile);
         }

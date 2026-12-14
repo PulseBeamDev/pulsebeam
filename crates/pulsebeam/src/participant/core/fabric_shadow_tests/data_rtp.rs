@@ -193,7 +193,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
     peer.connect(&mut owner);
     peer.send_resource(
         &mut owner,
-        &topic_request(Some(&track), sid, wire::DataDelivery::Lossy),
+        &channel_request(Some(&track), sid, Default::default()),
     );
     control.service(|_| Some(&track)).unwrap();
     let mut sink = MockParticipantSink::new();
@@ -357,7 +357,13 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     };
     let connection = entity::ConnectionId::new();
     let publisher = actor
-        .data_publisher(std::num::NonZeroU64::MIN, incoming.packet_budget(), None)
+        .create_publisher(
+            crate::route::fabric::local::Emission::OPAQUE,
+            Some(std::num::NonZeroU64::MIN),
+            incoming.packet_budget(),
+            None,
+            None,
+        )
         .unwrap();
     let (sink, mut subscriber) = control.subscriber(connection, None).unwrap();
     let authority = control

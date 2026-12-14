@@ -3,7 +3,7 @@ use crate::participant::Connection;
 use crate::participant::policy::{
     PublicationExecution, ReceiverExecution, ReceiverRtpConfiguration, VideoPolicy,
 };
-use crate::track::{DataLane, Track};
+use crate::track::Track;
 use pulsebeam_proto::{prelude::Message as _, state as wire};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
@@ -264,7 +264,7 @@ pub(crate) fn receiver_policy(
 
 pub(crate) struct DataPublication {
     pub(crate) track_id: TrackId,
-    pub(crate) lane: DataLane,
+    pub(crate) facts: wire::DataTrack,
     pub(crate) parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     pub(crate) enabled: bool,
 }
@@ -288,21 +288,15 @@ pub(crate) enum Publication {
 impl Publication {
     pub(crate) fn execution_bytes(&self, spec_bytes: usize) -> usize {
         match self {
-            Self::Data(data) => Connection::native_data_execution_bytes(data.track_id.as_str()),
+            Self::Data(data) => Connection::native_data_execution_bytes(
+                data.track_id.as_str(),
+                data.facts.require_descriptor,
+            ),
             Self::Rtp(rtp) => Connection::native_rtp_execution_bytes(
                 spec_bytes,
                 rtp.binding.description().encodings.len(),
             ),
         }
-    }
-}
-
-pub(crate) fn data_lane(delivery: i32) -> Result<DataLane, wire::FailureCode> {
-    match wire::DataDelivery::try_from(delivery) {
-        Ok(wire::DataDelivery::Latest) => Ok(DataLane::Latest),
-        Ok(wire::DataDelivery::Lossy) => Ok(DataLane::Lossy),
-        Ok(wire::DataDelivery::Ordered) => Ok(DataLane::Ordered),
-        _ => Err(wire::FailureCode::Unsupported),
     }
 }
 
@@ -319,14 +313,6 @@ pub(crate) fn publication(
             if !wire::validation::is_opaque_rtp(data.binding.as_ref()) =>
         {
             let options = data.opaque.ok_or(wire::FailureCode::InvalidConfiguration)?;
-            let lane = data_lane(
-                options
-                    .topic_delivery
-                    .ok_or(wire::FailureCode::Unsupported)?,
-            )?;
-            if options != wire::OpaqueOptions::topic(options.topic_delivery()) {
-                return Err(wire::FailureCode::Unsupported);
-            }
             let Some(wire::track_binding::Transport::Sctp(parameters)) = data
                 .binding
                 .as_ref()
@@ -334,16 +320,17 @@ pub(crate) fn publication(
             else {
                 return Err(wire::FailureCode::Unsupported);
             };
-            if parameters.clock_rate != 90_000 {
-                return Err(wire::FailureCode::Incompatible);
-            }
+            let facts = options
+                .admit_channel(parameters)
+                .map_err(|_| wire::FailureCode::Unsupported)
+                .and_then(policy::check_projection)?;
             let parameters = parameters
                 .rtp_scope()
                 .ok_or(wire::FailureCode::InvalidConfiguration)?;
             Publication::Data(Box::new(DataPublication {
                 track_id: TrackId::new(&declaration.track_id)
                     .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
-                lane,
+                facts,
                 parameters,
                 enabled,
             }))

@@ -357,7 +357,7 @@ fn retain_publication(
             direct: None,
             admitted: false,
             meta,
-            lane: DataLane::Lossy,
+            facts: wire::DataTrack::topic(wire::DataDelivery::Lossy),
             enabled: false,
             opened: false,
             installation,
@@ -699,7 +699,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     pending.opened = true;
     assert!(pending.admit());
     pending.enabled = true;
-    let track = Track::data_publication(pending.meta.clone(), pending.lane);
+    let track = Track::opaque(pending.meta.clone(), pending.facts, None);
     assert_eq!(track.publication_label().as_deref(), Some("camera-updates"));
     assert!(!track.requires_reverse_route());
     let id = track.id();

@@ -919,6 +919,50 @@ impl Connection {
         (rtp.fabric_profile == profile).then(|| (rtp.mid(), rtp.ssrc().into()))
     }
 
+    pub(super) fn receive_channel_feedback(
+        &self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        message: &DataMessage,
+    ) {
+        let Some(&reference) = self.native_receivers.channels.get(&installation.channel()) else {
+            return;
+        };
+        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
+            return;
+        };
+        if receiver.installation != Some(installation)
+            || self.native_callback_fenced(reference)
+            || !self.fabric_io_authorized()
+            || !self.native_receivers.receiver_ready(receiver)
+        {
+            return;
+        }
+        let Some(writer) = receiver
+            .transport
+            .data()
+            .and_then(|data| self.transport.bind_rtp_data(installation, data.parameters))
+        else {
+            return;
+        };
+        let Some(pulsebeam_rtc::ChannelMessage::Control(control)) =
+            self.transport.read_rtp_data(writer, installation, message)
+        else {
+            return;
+        };
+        if control.refresh {
+            let now = native_data::unix_now();
+            let mut live = receiver
+                .direct
+                .values()
+                .filter(|authority| authority.is_live_at(now));
+            if let Some(authority) = live.next()
+                && live.next().is_none()
+            {
+                authority.request_refresh();
+            }
+        }
+    }
+
     pub(super) fn direct_native_data_output(
         &self,
         grant: &crate::route::fabric::subscriber::Subscriber,

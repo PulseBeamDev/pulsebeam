@@ -7,7 +7,6 @@ use crate::control::native::{
     ExecutionDeferral, Preparation, PreparedResource, Publication, ResourceExecution,
 };
 use crate::participant::policy::{ExecutionFailure, ExecutionFailureKind, ExecutionScope};
-#[cfg(test)]
 use pulsebeam_proto::state as wire;
 
 #[cfg(test)]
@@ -78,6 +77,9 @@ struct DirectDataSource {
     binding: pulsebeam_rtc::RtpDataChannel,
     track: TrackHandle,
     high: Option<u64>,
+    feedback: Option<crate::fabric::RefreshInbox>,
+    layered: Option<Box<(track::UpstreamTrack, Track)>>,
+    refresh: Option<crate::fabric::FabricRefresh>,
 }
 
 impl DirectDataSource {
@@ -121,6 +123,15 @@ impl DirectDataSource {
             return;
         };
         self.high = Some(self.high.map_or(position, |high| high.max(position)));
+        if let Some(layer) = self
+            .layered
+            .as_mut()
+            .and_then(|pair| pair.0.by_rid_mut(&None))
+        {
+            layer
+                .monitor
+                .observe_primary(at, position, packet.payload.len());
+        }
         let packet = crate::fabric::Packet::local(image, position, at).into();
         events.relay_direct_data(self.track, &packet);
         self.publisher.publish(packet);
@@ -130,7 +141,7 @@ impl DirectDataSource {
 struct DataPublication {
     channel: crate::media::ChannelId,
     parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
-    lane: DataLane,
+    facts: wire::DataTrack,
     meta: track::TrackMeta,
     admitted: bool,
     direct: Option<DirectDataSource>,
@@ -157,6 +168,18 @@ pub(super) struct NativeData {
 }
 
 impl NativeData {
+    pub(super) fn poll_stats(&mut self, now: Instant) {
+        for publication in self.publications.values_mut() {
+            if let Some(pair) = publication
+                .direct
+                .as_mut()
+                .and_then(|source| source.layered.as_mut())
+            {
+                pair.0.poll_stats(now);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn publication_installation(
         &self,
@@ -217,8 +240,19 @@ impl Connection {
         std::mem::size_of::<(u64, NativeExecutionState)>().saturating_mul(12)
     }
 
-    pub(crate) fn native_data_execution_bytes(label: &str) -> usize {
-        execution_bytes(label)
+    pub(crate) fn native_data_execution_bytes(label: &str, layered: bool) -> usize {
+        let monitor = if layered {
+            std::mem::size_of::<(
+                track::UpstreamTrack,
+                Track,
+                track::UpstreamTrackLayer,
+                track::TrackLayer,
+            )>()
+            .saturating_add(1024)
+        } else {
+            0
+        };
+        execution_bytes(label).saturating_add(monitor)
     }
 
     pub(super) fn observe_native_terminal(&mut self) {
@@ -451,7 +485,7 @@ impl Connection {
         };
         let DataPublicationPlan {
             track_id,
-            lane,
+            facts,
             parameters,
             enabled,
         } = plan;
@@ -464,7 +498,10 @@ impl Connection {
             return;
         };
         if let Some(existing) = self.native_data.publications.get_mut(&work.reference) {
-            if existing.channel != channel || existing.parameters != parameters || !existing.opened
+            if existing.channel != channel
+                || existing.parameters != parameters
+                || existing.facts != facts
+                || !existing.opened
             {
                 self.complete_native_preparation(work, Err(ExecutionFailureKind::Conflict.into()));
             } else if !existing.admitted {
@@ -506,7 +543,7 @@ impl Connection {
             DataPublication {
                 channel,
                 parameters,
-                lane,
+                facts,
                 meta: track::TrackMeta {
                     room,
                     id: PublicationKey::Data(entity::PublicationId::mint()),
@@ -587,7 +624,7 @@ impl Connection {
         &self,
         work: Preparation,
         id: PublicationKey,
-    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
+    ) -> Option<(pulsebeam_rtc::RtpDataChannel, wire::DataTrack)> {
         self.native_preparation_time(work)?;
         let publication = self.native_data.publications.get(&work.reference)?;
         if !publication.opened
@@ -599,13 +636,18 @@ impl Connection {
         }
         self.transport
             .bind_rtp_data(publication.installation, publication.parameters)
+            .map(|binding| (binding, publication.facts))
     }
 
     pub(crate) fn complete_native_fabric_publisher(
         &mut self,
         work: Preparation,
         id: PublicationKey,
-        source: Option<(crate::fabric::Publisher, TrackHandle)>,
+        source: Option<(
+            crate::fabric::Publisher,
+            TrackHandle,
+            Option<crate::fabric::RefreshInbox>,
+        )>,
         events: &mut impl ParticipantSink,
     ) -> bool {
         if !self
@@ -620,18 +662,35 @@ impl Connection {
         {
             return false;
         }
-        let Some(binding) = self.prepared_native_fabric_publisher(work, id) else {
+        let Some((binding, facts)) = self.prepared_native_fabric_publisher(work, id) else {
             self.drop_unpublished_native_data(work);
             return false;
         };
-        let Some((publisher, track)) = source else {
+        let Some((publisher, track, feedback)) = source else {
             self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
             return false;
         };
         let Some(publication) = self.native_data.publications.get_mut(&work.reference) else {
             return false;
         };
+        let layered = facts.require_descriptor.then(|| {
+            let (mut upstream, mut descriptor) = track::new_layered_ssrcs(
+                publication.meta.clone(),
+                vec![(publication.parameters.ssrc.get().into(), None)],
+                Some(facts),
+            );
+            upstream.monitor.measure_spatial_dd();
+            if let Track::Data(track) = &mut descriptor {
+                track.fabric_source = publisher.source().data_incarnation();
+            }
+            Box::new((upstream, descriptor))
+        });
         publication.direct = Some(DirectDataSource {
+            feedback,
+            layered,
+            refresh: facts
+                .refreshable
+                .then(|| crate::fabric::FabricRefresh::new(publication.parameters.ssrc)),
             publisher,
             binding,
             track,
@@ -694,6 +753,55 @@ impl Connection {
             })
     }
 
+    pub(crate) fn poll_channel_feedback(&mut self, now: Instant) -> Option<Instant> {
+        if !self.fabric_io_authorized() || self.disconnect_reason.is_some() {
+            return None;
+        }
+        let mut deadline: Option<Instant> = None;
+        let unix_now = unix_now();
+        for (&reference, publication) in &mut self.native_data.publications {
+            if !publication.admitted
+                || !publication.enabled
+                || publication.retiring
+                || self.native_execution.is_fenced(reference)
+            {
+                continue;
+            }
+            let Some(source) = &mut publication.direct else {
+                continue;
+            };
+            let Some(inbox) = &mut source.feedback else {
+                continue;
+            };
+            if let Some(pair) = &mut source.layered
+                && let Some(measurement) = inbox.measurement()
+            {
+                pair.0.monitor.measure_fabric_dd(
+                    publication.parameters.ssrc.get().into(),
+                    None,
+                    now,
+                    measurement.structure,
+                    measurement.sample,
+                );
+            }
+            if let Some(refresh) = &mut source.refresh
+                && inbox.take(unix_now, || {
+                    let Some(until) = refresh.blocked_until(now) else {
+                        return false;
+                    };
+                    deadline = Some(deadline.map_or(until, |at| at.min(until)));
+                    true
+                })
+            {
+                refresh.request(now, |_| {
+                    self.transport
+                        .request_channel_refresh(publication.installation, publication.parameters)
+                });
+            }
+        }
+        deadline
+    }
+
     pub(super) fn receive_direct_data(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
@@ -701,6 +809,7 @@ impl Connection {
         events: &mut impl ParticipantSink,
     ) {
         let Some(&reference) = self.native_data.channels.get(&installation.channel()) else {
+            self.receive_channel_feedback(installation, message);
             return;
         };
         let authorized = self.fabric_io_authorized() && !self.native_callback_fenced(reference);
@@ -717,6 +826,21 @@ impl Connection {
                 .transport
                 .read_rtp_data(source.binding, installation, message)
         {
+            if packet.payload.is_empty()
+                || source
+                    .publisher
+                    .source()
+                    .emission()
+                    .check_packet(
+                        publication.facts.require_descriptor,
+                        packet.payload.len(),
+                        packet.descriptor.is_some(),
+                        packet.capture_time.map(<[u8]>::len),
+                    )
+                    .is_err()
+            {
+                return;
+            }
             source.publish(packet, Instant::now(), events);
         }
     }
@@ -748,9 +872,14 @@ impl Connection {
         publication.enabled = enabled;
         publication.preparation = None;
         let first_admission = publication.admit();
-        let mut facts = publication.lane.topic_facts();
-        facts.portable_bytes = Some(publication.parameters.plaintext_bytes.into());
-        let track = Track::opaque(publication.meta.clone(), facts, Some(source));
+        let track = publication
+            .direct
+            .as_ref()
+            .and_then(|source| source.layered.as_ref())
+            .map_or_else(
+                || Track::opaque(publication.meta.clone(), publication.facts, Some(source)),
+                |pair| pair.1.clone(),
+            );
         if first_admission {
             events.publish_track(track.clone());
         }

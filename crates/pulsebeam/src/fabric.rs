@@ -347,26 +347,11 @@ impl PublicationActor {
         )
     }
 
-    pub(crate) fn data_publisher(
-        &self,
-        incarnation: NonZeroU64,
-        packet_budget: usize,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-    ) -> Option<Publisher> {
-        self.create_publisher(
-            Emission::OPAQUE,
-            Some(incarnation),
-            packet_budget,
-            expiry,
-            None,
-        )
-    }
-
     #[allow(
         clippy::disallowed_types,
         reason = "creates the scoped encoding identity"
     )]
-    fn create_publisher(
+    pub(crate) fn create_publisher(
         &self,
         emission: Emission,
         data_incarnation: Option<NonZeroU64>,
@@ -460,6 +445,34 @@ pub(crate) struct RefreshInbox {
     inbox: Option<Receiver<Weak<Authority>>>,
     measurements: Option<Receiver<Measurement>>,
     deferred: Option<Weak<Authority>>,
+}
+
+pub(crate) struct FabricRefresh {
+    primary_ssrc: std::num::NonZeroU32,
+    last_requested: Option<Instant>,
+}
+
+impl FabricRefresh {
+    pub(crate) fn new(primary_ssrc: std::num::NonZeroU32) -> Self {
+        Self {
+            primary_ssrc,
+            last_requested: None,
+        }
+    }
+
+    pub(crate) fn blocked_until(&self, now: Instant) -> Option<Instant> {
+        self.last_requested?
+            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+            .filter(|until| *until > now)
+    }
+
+    pub(crate) fn request(&mut self, now: Instant, send: impl FnOnce(u32) -> bool) -> bool {
+        if self.blocked_until(now).is_some() || !send(self.primary_ssrc.get()) {
+            return false;
+        }
+        self.last_requested = Some(now);
+        true
+    }
 }
 
 impl RefreshInbox {

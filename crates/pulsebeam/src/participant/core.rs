@@ -42,7 +42,7 @@ use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::RtpIngress;
 use crate::track::{
-    self, DataLane, KEYFRAME_DEBOUNCE, SourceEncoding, StreamId, StreamWrite, StreamWriter, Track,
+    self, KEYFRAME_DEBOUNCE, SourceEncoding, StreamId, StreamWrite, StreamWriter, Track,
 };
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -779,6 +779,7 @@ impl Connection {
         // and running the allocator first would decide against last tick's.
         self.upstream.poll_slow(now);
         self.native_rtp.poll_stats(&mut self.upstream, now);
+        self.native_data.poll_stats(now);
         let assignments_changed = self.update_downstream_allocations(now);
         self.downstream.reconcile_routes(now, events);
         self.transport

@@ -697,6 +697,28 @@ impl RtcDriver {
         self.rtc.read_rtp_data(binding, installation, message)
     }
 
+    pub(super) fn request_channel_refresh(
+        &mut self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
+    ) -> bool {
+        let Some(compound) =
+            fabric_wire(parameters).and_then(|wire| wire.receiver_report("edge", None, true))
+        else {
+            return false;
+        };
+        let sent = self
+            .rtc
+            .send_installed_data(
+                self.rtc_clock.into(),
+                installation,
+                DataMessage::Binary(compound.into()),
+            )
+            .is_ok();
+        self.rtc_needs_drain |= sent;
+        sent
+    }
+
     pub(super) fn write_channel_entry(
         &mut self,
         batch: pulsebeam_rtc::RtpDataBatch,

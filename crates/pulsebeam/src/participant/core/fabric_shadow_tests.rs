@@ -575,13 +575,19 @@ fn endpoint_pair_at(
 }
 
 #[test]
-fn native_data_match_activates_the_prepared_sctp_receiver_without_a_local_route() {
-    exercise_native_topic(pulsebeam_proto::state::DataDelivery::Lossy);
+fn opaque_channel_projects_capture_time_and_returns_only_authorized_refresh() {
+    exercise_native_channel(pulsebeam_proto::state::OpaqueOptions {
+        require_capture_time: true,
+        refreshable: true,
+        ..Default::default()
+    });
 }
 
 #[test]
 fn reliable_native_data_uses_the_exact_sctp_packet_match() {
-    exercise_native_topic(pulsebeam_proto::state::DataDelivery::Ordered);
+    exercise_native_channel(pulsebeam_proto::state::OpaqueOptions::topic(
+        pulsebeam_proto::state::DataDelivery::Ordered,
+    ));
 }
 
 const FIRST_RESOURCE: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
@@ -682,10 +688,10 @@ impl Pair {
     }
 }
 
-fn topic_request(
+fn channel_request(
     source: Option<&crate::track::Track>,
     stream: NonZeroU16,
-    delivery: pulsebeam_proto::state::DataDelivery,
+    options: pulsebeam_proto::state::OpaqueOptions,
 ) -> pulsebeam_proto::state::ResourceRequest {
     use pulsebeam_proto::state::{
         self as wire, control_intent::Action, resource_request::Attachment,
@@ -697,15 +703,22 @@ fn topic_request(
     let action = match source {
         None => Action::Publication(wire::ControlPublication {
             name: "cursor".into(),
-            profile_id: 1,
+            profile_id: if options.topic_delivery.is_some() {
+                1
+            } else {
+                3
+            },
             settings,
-            opaque: Some(wire::OpaqueOptions::topic(delivery)),
+            opaque: Some(options),
             binding_id: None,
         }),
         Some(track) => Action::Subscription(wire::ControlSubscription {
             room: track.meta().room.room.to_string(),
             publication_id: track.id().as_str(),
-            profile_id: 2,
+            profile_id: match track {
+                crate::track::Track::Data(data) if data.facts.clock_rate == 48_000 => 4,
+                _ => 2,
+            },
             settings,
             binding_id: None,
         }),
@@ -747,7 +760,7 @@ fn fabric_confirmation(
     Some(live)
 }
 
-fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
+fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
     use str0m::media::{Direction, MediaKind};
@@ -777,7 +790,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
     publisher.connect(shard.publisher());
     subscriber.connect(shard.receiver());
 
-    publisher.send_resource(shard.publisher(), &topic_request(None, sid, delivery));
+    publisher.send_resource(shard.publisher(), &channel_request(None, sid, options));
     control.service(|_| None).unwrap();
     let (owner, mut sink) = shard.publisher_with_sink();
     owner.begin_native_control_turn(publisher.clock.monotonic, &mut sink);
@@ -794,6 +807,22 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
     let track = shard.take_published_track(id).unwrap();
     assert_eq!(track.id().as_str(), live.track.unwrap().publication_id);
+    let crate::track::Track::Data(data) = &track else {
+        panic!("opaque publication")
+    };
+    assert_eq!(
+        data.facts.clock_rate,
+        if options.topic_delivery.is_some() {
+            90_000
+        } else {
+            48_000
+        }
+    );
+    assert_eq!(data.facts.topic_delivery, options.topic_delivery);
+    assert_eq!(
+        data.facts.require_capture_time,
+        options.require_capture_time
+    );
     let anchor = crate::route::fabric::DataPublisher {
         publication: id,
         connection: track.meta().connection_id,
@@ -821,7 +850,6 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         &mut subscriber,
         &track,
         sid,
-        delivery,
     );
     let reference = FIRST_RESOURCE;
     let sctp = shard
@@ -837,6 +865,11 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         1,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+    )
+    .unwrap()
+    .with_metadata(
+        pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+        pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
     )
     .unwrap();
     exercise_direct_data_match(
@@ -854,6 +887,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
                     timestamp: 10,
                     marker: true,
                     payload: bytes,
+                    capture_time: options.require_capture_time.then_some(&[23; 8]),
                     ..Default::default()
                 },
                 &mut wire
@@ -872,6 +906,28 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
             }
         },
     );
+    assert_eq!(
+        shard
+            .publisher()
+            .poll_channel_feedback(publisher.clock.monotonic),
+        None
+    );
+    for _ in 0..16 {
+        publisher.step(shard.publisher(), None);
+    }
+    let channel = pulsebeam_rtc::ChannelWire::new(scope, 99, true).unwrap();
+    let requests = publisher
+        .data_received
+        .iter()
+        .filter(|msg| msg.id == peer_channel)
+        .filter(|msg| {
+            matches!(
+                channel.parse(pulsebeam_rtc::RtpDirection::Receive, &msg.data),
+                Ok(pulsebeam_rtc::ChannelMessage::Control(feedback)) if feedback.refresh
+            )
+        })
+        .count();
+    assert_eq!(requests, usize::from(options.refreshable));
     assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(65_537));
 }
 
@@ -927,9 +983,11 @@ fn exercise_direct_data_match(
     };
     let wrong_actor = fabric.publication_actor(id).unwrap();
     let wrong = wrong_actor
-        .data_publisher(
-            wrong_incarnation,
+        .create_publisher(
+            crate::route::fabric::local::Emission::OPAQUE,
+            Some(wrong_incarnation),
             usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
+            None,
             None,
         )
         .unwrap();
@@ -968,7 +1026,16 @@ fn exercise_direct_data_match(
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
     )
+    .unwrap()
+    .with_metadata(
+        pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+        pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+    )
     .unwrap();
+    let request = pulsebeam_rtc::ChannelWire::new(wire, 99, true)
+        .unwrap()
+        .receiver_report("viewer", None, true)
+        .unwrap();
     let mut first = None;
     for position in [u16::MAX, 0] {
         send(shard, position, payload);
@@ -994,6 +1061,23 @@ fn exercise_direct_data_match(
         assert!(received.marker);
         assert_eq!(received.payload, payload);
         let coordinates = (received.sequence, received.timestamp);
+        if matches!(track, crate::track::Track::Data(data) if data.facts.require_capture_time) {
+            assert_eq!(received.capture_time, Some(&[23; 8][..]));
+        }
+        assert!(
+            subscriber
+                .peer
+                .channel(subscriber_channel)
+                .unwrap()
+                .write(true, &request)
+                .unwrap()
+        );
+        for _ in 0..16 {
+            subscriber.step(shard.receiver(), None);
+        }
+        shard
+            .publisher()
+            .poll_channel_feedback(subscriber.clock.monotonic);
         if let Some((sequence, timestamp)) = first.replace(coordinates) {
             assert_eq!(coordinates, (sequence.wrapping_add(1), timestamp));
         }
@@ -1022,6 +1106,12 @@ fn exercise_direct_data_match(
         &mut sink,
     );
     assert!(owner.native_receivers.receivers.contains_key(&reference));
+    // The reciprocal stream reset waits for the delayed SACK of the final PLI.
+    subscriber.clock.monotonic = subscriber
+        .clock
+        .monotonic
+        .checked_add(Duration::from_millis(200))
+        .unwrap();
     for _ in 0..128 {
         let (owner, mut sink) = shard.receiver_with_sink();
         subscriber.step_with_sink(owner, None, &mut sink);
@@ -1081,11 +1171,10 @@ fn prepare_fabric_test_subscription(
     subscriber: &mut Pair,
     track: &crate::track::Track,
     stream: NonZeroU16,
-    delivery: pulsebeam_proto::state::DataDelivery,
 ) {
     subscriber.send_resource(
         shard.receiver(),
-        &topic_request(Some(track), stream, delivery),
+        &channel_request(Some(track), stream, Default::default()),
     );
     control.service(|_| Some(track)).unwrap();
     let (owner, mut sink) = shard.receiver_with_sink();
