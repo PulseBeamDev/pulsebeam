@@ -67,10 +67,9 @@ impl WireWanLiveRouteAck {
     pub(in crate::control) fn decode(self) -> Option<WanLiveRouteAck> {
         let window = Window::from_tuple(self.window, self.extensions).ok()?;
         if window.ssrc().get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
+            || self.rtx.is_some() != (window.profile() == Profile::Opaque)
             || self.rtx.is_some_and(|alias| {
-                alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
-                    || alias == window.ssrc()
-                    || window.profile() != Profile::Opaque
+                alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC || alias == window.ssrc()
             })
         {
             return None;
@@ -112,7 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordered_alias_cannot_overlap_a_primary_or_another_alias() {
+    fn repair_alias_cannot_overlap_a_primary_or_another_alias() {
         let window =
             |label| Window::new(Profile::Opaque, 0, 0, NonZeroU32::new(label).unwrap(), 0).unwrap();
         let ack = WanLiveRouteAck {
@@ -131,9 +130,10 @@ mod tests {
         assert_eq!(WireWanLiveRouteAck::from(ack).decode(), Some(ack));
         let reserved = pulsebeam_link::wan::MAX_MEDIA_SSRC + 1;
         for (label, alias) in [
-            (2, None),
+            (2, NonZeroU32::new(3)),
             (3, ack.rtx),
-            (reserved, None),
+            (reserved, NonZeroU32::new(4)),
+            (3, None),
             (3, NonZeroU32::new(reserved)),
         ] {
             let other = WanLiveRouteAck {

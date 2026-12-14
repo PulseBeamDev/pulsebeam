@@ -242,7 +242,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         addresses: vec![address],
         canonical_ingress: peer,
         path: ReceivePath::Provisioned(None),
-        ordered: true,
         expires: now + Duration::from_secs(2),
     };
     assert!(matches!(
@@ -308,7 +307,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    let alias = offers[0].rtx.expect("Ordered alias");
+    let alias = offers[0].rtx.expect("opaque repair alias");
     assert_ne!(alias, live_window.ssrc());
     assert_eq!(
         offers.as_ref(),
@@ -494,17 +493,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
-    links.retain_wan_live_receives(peer, now, renewed, |current, repair, _, _| {
-        current == source && repair
-    });
+    links.retain_wan_live_receives(peer, now, renewed, |current, _, _| current == source);
     assert_eq!(
         links.wan[&peer].receives[&live_window.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
-    links.retain_wan_live_receives(peer, now, renewed, |current, repair, ingress, children| {
+    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children| {
         assert_eq!(current, source);
-        assert!(repair);
         assert_eq!(ingress, peer);
         assert_eq!(children, [child.destination]);
         false
@@ -559,7 +555,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    let routed_alias = routed_ack.rtx.expect("routed Ordered alias");
+    let routed_alias = routed_ack.rtx.expect("routed repair alias");
     assert_ne!(routed_alias, routed_window.ssrc());
     assert_ne!(routed_alias, alias);
     assert_eq!(
@@ -640,7 +636,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     use crate::route::fabric::subscriber::{Interests, Target};
 
     let mut replacement = spec();
-    replacement.ordered = false;
     replacement.source.publisher.emission.service = pulsebeam_core::fabric::PacketService::LowDelay;
 
     replacement.source.publisher.publication =
@@ -700,6 +695,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     assert_eq!(replacement_ack.window, replacement_window);
+    assert!(replacement_ack.rtx.is_some());
     assert!(!links.accept_wan_retirements(peer, &retired_label));
     let (_, mut flight) = links
         .stage_wan_publisher_transport(

@@ -407,7 +407,6 @@ async fn open_data(
         addresses: vec![address],
         canonical_ingress: receiver_peer,
         path: ReceivePath::Provisioned(None),
-        ordered: false,
         expires: deadline,
     };
     // The socket owner rejects receive installs until its DTLS path has a lease.

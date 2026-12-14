@@ -391,7 +391,6 @@ impl Input {
                 addresses,
                 canonical_ingress: canonical,
                 path: ReceivePath::Protected(hop.upstream.link, transit),
-                ordered: false,
                 expires: permit.expires,
             },
         )?;
@@ -409,7 +408,7 @@ impl Input {
         let peer = self.hop.upstream.network;
         let window = self.ack.window;
         links
-            .retain_routed_wan_receive(peer, window, addresses, false, expires, now)
+            .retain_routed_wan_receive(peer, window, addresses, expires, now)
             .then(|| {
                 links
                     .routed_input(peer, window, now)

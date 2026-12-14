@@ -108,45 +108,37 @@ pub(super) fn reconcile_wan_receives(
             {
                 return None;
             }
-            let ordered = matches!(track, crate::track::Track::Data(data) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32));
-            Some((source, canonical, addresses.clone(), may_stage, ordered))
+            Some((source, canonical, addresses.clone(), may_stage))
         }));
     }
-    links.retain_wan_live_receives(
-        peer,
-        now,
-        expires,
-        |installed, repair, canonical, addresses| {
-            if let Some(index) =
-                desired
-                    .iter()
-                    .position(|(source, selected, destinations, _, ordered)| {
-                        *selected == canonical
-                            && source.same_window(installed)
-                            && source.offer_cut == installed.offer_cut
-                            && source.origin == installed.origin
-                            && source.lineage == installed.lineage
-                            && repair == *ordered
-                            && addresses == destinations.as_slice()
-                    })
+    links.retain_wan_live_receives(peer, now, expires, |installed, canonical, addresses| {
+        if let Some(index) = desired
+            .iter()
+            .position(|(source, selected, destinations, _)| {
+                *selected == canonical
+                    && source.same_window(installed)
+                    && source.offer_cut == installed.offer_cut
+                    && source.origin == installed.origin
+                    && source.lineage == installed.lineage
+                    && addresses == destinations.as_slice()
+            })
+        {
+            let (source, _, _, _) = desired.swap_remove(index);
+            if canonical == peer
+                && regional_peer.is_none_or(|member| source.origin == Some(member))
+                && let Some(track) = actor
+                    .lifecycle
+                    .source_exact(source.room, source.publisher.publication)
             {
-                let (source, _, _, _, _) = desired.swap_remove(index);
-                if canonical == peer
-                    && regional_peer.is_none_or(|member| source.origin == Some(member))
-                    && let Some(track) = actor
-                        .lifecycle
-                        .source_exact(source.room, source.publisher.publication)
-                {
-                    source.refresh_track_ladder(track, expires, now);
-                }
-                true
-            } else {
-                false
+                source.refresh_track_ladder(track, expires, now);
             }
-        },
-    );
-    desired.retain(|(_, _, _, may_stage, _)| *may_stage);
-    for (source, canonical_ingress, addresses, _, ordered) in desired {
+            true
+        } else {
+            false
+        }
+    });
+    desired.retain(|(_, _, _, may_stage)| *may_stage);
+    for (source, canonical_ingress, addresses, _) in desired {
         let _ = actor.stage_peer_wan_live_receive(
             now,
             crate::control::link::wan::WanLiveReceiveSpec {
@@ -155,7 +147,6 @@ pub(super) fn reconcile_wan_receives(
                 addresses,
                 canonical_ingress,
                 path: crate::control::link::wan::ReceivePath::Provisioned(regional_peer),
-                ordered,
                 expires,
             },
         );

@@ -127,14 +127,10 @@ impl<'a> Plan<'a> {
         if publisher != source.publisher || !source.matches_ack(send.ack) {
             return;
         }
-        let ordered = matches!(actor.lifecycle.source_exact(source.room, publisher.publication),
-            Some(crate::track::Track::Data(data)) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32));
-        if send.ack.rtx.is_some() == ordered {
-            self.desired.insert(
-                send.ack.window.ssrc(),
-                (Candidate::Publisher(send, shard), expires),
-            );
-        }
+        self.desired.insert(
+            send.ack.window.ssrc(),
+            (Candidate::Publisher(send, shard), expires),
+        );
     }
 
     pub(in crate::control::controller) fn transit(

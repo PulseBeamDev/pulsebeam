@@ -67,7 +67,6 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub canonical_ingress: NetworkId,
     pub addresses: Vec<NodeRouteAddress>,
     pub path: ReceivePath,
-    pub ordered: bool,
     pub expires: Instant,
 }
 
@@ -623,7 +622,6 @@ impl Links {
             canonical_ingress,
             addresses,
             path,
-            ordered,
             expires,
         } = spec;
         let publisher = source.publisher;
@@ -631,7 +629,6 @@ impl Links {
             || addresses.is_empty() != path.transit().is_some()
             || addresses.len() > crate::route::fabric::local::MAX_BRANCHES
             || !self.is_wan_peer(canonical_ingress)
-            || (ordered && publisher.emission.profile() != fabric::Profile::Opaque)
             || addresses.iter().enumerate().any(|(i, &address)| {
                 !self.allows_live_scope(
                     canonical_ingress,
@@ -681,7 +678,9 @@ impl Links {
             return Err(BindError::Closed);
         }
         let ssrc = peer.allocate_label()?;
-        let rtx = ordered.then(|| peer.allocate_label()).transpose()?;
+        let rtx = (publisher.emission.profile() == fabric::Profile::Opaque)
+            .then(|| peer.allocate_label())
+            .transpose()?;
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;
@@ -928,7 +927,7 @@ impl Links {
         peer: NetworkId,
         now: Instant,
         expires: Instant,
-        mut keep: impl FnMut(WanSourceWindow, bool, NetworkId, &[NodeRouteAddress]) -> bool,
+        mut keep: impl FnMut(WanSourceWindow, NetworkId, &[NodeRouteAddress]) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
             return;
@@ -942,12 +941,7 @@ impl Links {
             }
             if now < expires.min(receive.expires())
                 && live.covered(&receive.bindings)
-                && keep(
-                    live.source,
-                    live.rtx.is_some(),
-                    live.canonical_ingress,
-                    &live.addresses,
-                )
+                && keep(live.source, live.canonical_ingress, &live.addresses)
                 && if receive.pending.is_some() {
                     expires >= receive.expires()
                 } else {
@@ -971,7 +965,6 @@ impl Links {
         peer: NetworkId,
         window: Window,
         addresses: &[NodeRouteAddress],
-        ordered: bool,
         expires: Instant,
         now: Instant,
     ) -> bool {
@@ -983,7 +976,6 @@ impl Links {
                     && now < receive.expires()
                     && receive.live.as_ref().is_some_and(|live| {
                         live.path.routed()
-                            && live.rtx.is_some() == ordered
                             && live.covered(&receive.bindings)
                             && live.addresses == addresses
                             && addresses.iter().all(|&address| {

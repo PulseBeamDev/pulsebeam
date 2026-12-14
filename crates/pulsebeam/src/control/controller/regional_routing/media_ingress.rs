@@ -442,8 +442,6 @@ fn receive(
     expires: Instant,
     now: Instant,
 ) -> Option<Window> {
-    let ordered = matches!(actor.lifecycle.source_exact(source.room, source.publisher.publication),
-        Some(crate::track::Track::Data(data)) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32));
     let links = actor.links.as_mut()?;
     let addresses = links
         .relay_targets(installed.canonical, relay::LIMIT)
@@ -455,14 +453,7 @@ fn receive(
         if same_source
             && !installed.base_only
             && installed.upstream == upstream
-            && links.retain_routed_wan_receive(
-                upstream.network,
-                window,
-                &addresses,
-                ordered,
-                expires,
-                now,
-            )
+            && links.retain_routed_wan_receive(upstream.network, window, &addresses, expires, now)
         {
             return Some(window);
         }
@@ -483,7 +474,6 @@ fn receive(
             addresses,
             canonical_ingress: installed.canonical,
             path: ReceivePath::Routed(upstream.link),
-            ordered,
             expires,
         },
     );
