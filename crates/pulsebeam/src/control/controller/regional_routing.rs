@@ -203,7 +203,7 @@ pub(super) struct Routing {
     media_targets: Vec<Member>,
     media_client: media_client::Client,
     media_branches: media_branch::Leases,
-    media_sends: media_branch::OriginSends,
+    media_sends: media_branch::BranchSends,
     media_receives: media_ingress::Receives,
     protected_transit: media_protection::Transit,
     protected_base_stream_bps: Option<NonZeroU64>,
@@ -338,26 +338,24 @@ impl Routing {
         peer: NetworkId,
         demand: super::peer_ownership::media_repair::Demand,
         now: Instant,
-    ) -> [Option<super::peer_ownership::media_repair::Grant>; 3] {
+    ) -> [Option<super::peer_ownership::media_repair::Grant>; 2] {
         [
             self.media_sends
-                .media_repair_grant(actor, peer, demand, now),
-            self.media_receives.media_repair_grant(peer, demand, now),
+                .live_output(actor, peer, demand.live, demand.source, now)
+                .and_then(|tx| demand.grant(tx)),
             self.protected_transit.media_repair_grant(peer, demand, now),
         ]
     }
 
-    pub(super) fn target_outputs(
+    pub(super) fn target_output(
         &self,
         actor: &ControllerActor,
         peer: NetworkId,
         demand: super::peer_ownership::target_demand::Demand,
         now: Instant,
-    ) -> [Option<&crate::link::wan_host::WanTx>; 2] {
-        [
-            self.media_sends.live_output(actor, peer, demand, now),
-            self.media_receives.live_output(peer, demand, now),
-        ]
+    ) -> Option<&crate::link::wan_host::WanTx> {
+        self.media_sends
+            .live_output(actor, peer, demand.label, demand.incarnation, now)
     }
 
     pub(super) fn catalog_coverage_members(&self) -> impl Iterator<Item = Member> + '_ {
@@ -496,7 +494,7 @@ impl Routing {
                         lane,
                         self.epoch,
                         now,
-                        self.target_outputs(actor, network, demand, now),
+                        [self.target_output(actor, network, demand, now)],
                     );
                 }
             }
@@ -579,9 +577,7 @@ impl Routing {
                         && lease.protection.is_none()
                     {
                         let label = lease.ack.window.ssrc();
-                        if self
-                            .media_receives
-                            .transit_label_retired(edge.network, label)
+                        if self.media_sends.retired(edge.network, label)
                             && let Some(frame) = frames::Frame::BranchRetired(label).encode()
                         {
                             router.links.send(from, frame, lease.expires);
@@ -671,7 +667,7 @@ impl Routing {
             self.protected_base_stream_bps.is_some(),
         );
         self.media_owner.stage(actor, now, wall_now);
-        let updates =
+        let (updates, outputs) =
             self.media_receives
                 .step(actor, plans, self.local, &self.protected_receivers, now);
         let protected_updates = actor
@@ -686,8 +682,14 @@ impl Routing {
             receiver_plans,
             now,
         );
-        self.media_sends
-            .step(actor, self.local, &self.media_branches, now, wall_now);
+        self.media_sends.step(
+            actor,
+            self.local,
+            &self.media_branches,
+            outputs,
+            now,
+            wall_now,
+        );
         let router = Router {
             local: self.local,
             tree: &self.tree,
@@ -700,7 +702,7 @@ impl Routing {
             },
         };
         if let Some(links) = actor.links.as_ref() {
-            self.media_receives
+            self.media_sends
                 .announce_paths(&router, self.media_branches.iter(), links, now);
         }
         for update in updates {
@@ -762,7 +764,7 @@ impl ControllerActor {
             media_targets,
             media_client: media_client::Client::default(),
             media_branches: media_branch::Leases::default(),
-            media_sends: media_branch::OriginSends::default(),
+            media_sends: media_branch::BranchSends::default(),
             media_receives: media_ingress::Receives::default(),
             protected_transit: media_protection::Transit::default(),
             protected_base_stream_bps,

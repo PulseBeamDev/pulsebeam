@@ -20,16 +20,18 @@ use crate::control::{
         peer_ownership::relay::{
             self,
             fabric::{WanLiveRouteAck, WireWanLiveRouteAck},
-            wan_publisher::{Admission, PublisherSends, RegionalGrant, SendPermit},
+            wan_send::{Plan, RegionalGrant, SendPermit, Sends},
             wan_source::WanSourceWindow,
         },
     },
+    link::Links as MediaLinks,
     native::track_descriptor,
 };
 
 use super::{
-    Link, Member, RegionTree,
-    frames::{HOPS, Request},
+    Connected, Link, Member, RegionTree,
+    forwarding::{Links, Router},
+    frames::{Frame, HOPS, Request},
     media_permit::{self, permit_check},
     media_read::Row,
 };
@@ -40,6 +42,7 @@ mod tests;
 
 pub(super) use protection::ProtectionPath;
 
+pub(super) const RENEW: Duration = Duration::from_millis(250);
 const TTL: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 32 * 1024;
 
@@ -255,7 +258,6 @@ impl Leases {
         );
         if self.inner.iter().any(|(other, current)| {
             &key != other
-                && (key.4.is_some() || other.4.is_some())
                 && current.downstream.network == from.network
                 && current.ack.window.ssrc() == lease.ack.window.ssrc()
         }) {
@@ -312,52 +314,70 @@ impl Leases {
     }
 }
 
+pub(super) type Outputs<'a> = HashMap<NetworkId, Plan<'a>>;
+
 #[derive(Default)]
-pub(super) struct OriginSends {
-    peers: HashMap<NetworkId, PublisherSends>,
+pub(super) struct BranchSends {
+    peers: HashMap<NetworkId, Sends>,
 }
 
-impl OriginSends {
+impl BranchSends {
+    pub(super) fn retired(&self, peer: NetworkId, label: NonZeroU32) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|sends| sends.retired(label))
+    }
+
+    pub(super) fn announce_paths<'a>(
+        &mut self,
+        router: &Router<'_, Connected<'_>>,
+        leases: impl Iterator<Item = &'a Lease>,
+        links: &MediaLinks,
+        now: Instant,
+    ) {
+        for lease in leases {
+            let edge = lease.downstream;
+            if let Some(sends) = self.peers.get_mut(&edge.network)
+                && let Some((input, expires)) =
+                    sends.poll_path_input(lease.ack, edge.link.stream, now, RENEW)
+                && let Some(path) = links
+                    .routed_wan_lineage(input, now)
+                    .and_then(|path| path.extend(router.local.node))
+                    .filter(|path| path.can_send_to(edge.link.member.node))
+                && let Some(frame) = Frame::BranchPath(lease.ack.window.ssrc(), path).encode()
+            {
+                router
+                    .links
+                    .send(edge.link, frame, expires.min(lease.expires));
+            }
+        }
+    }
+
     pub(super) fn live_output(
         &self,
         actor: &ControllerActor,
         peer: NetworkId,
-        demand: super::super::peer_ownership::target_demand::Demand,
+        label: NonZeroU32,
+        incarnation: std::num::NonZeroU64,
         now: Instant,
     ) -> Option<&crate::link::wan_host::WanTx> {
-        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
-            return None;
-        }
         self.peers
             .get(&peer)?
-            .live_output(peer, demand.label, demand.incarnation, now)
+            .live_output(actor, peer, label, incarnation, now)
     }
 
-    pub(super) fn media_repair_grant(
-        &self,
-        actor: &ControllerActor,
-        peer: NetworkId,
-        demand: crate::control::controller::peer_ownership::media_repair::Demand,
-        now: Instant,
-    ) -> Option<crate::control::controller::peer_ownership::media_repair::Grant> {
-        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
-            return None;
-        }
-        self.peers.get(&peer)?.media_repair_grant(peer, demand, now)
-    }
-
-    pub(super) fn step(
+    pub(super) fn step<'a>(
         &mut self,
         actor: &mut ControllerActor,
         local: Member,
-        leases: &Leases,
+        leases: &'a Leases,
+        mut desired: Outputs<'a>,
         now: Instant,
         wall: SystemTime,
     ) {
         let authority = actor.receipt_trust.as_ref();
         let wall_ms = media_permit::unix_millis(wall);
         let admitting = wall_ms.is_some() && authority.is_some_and(Authority::ready);
-        let mut desired = HashMap::<_, Vec<_>>::new();
         if let (Some(authority), Some(wall_ms)) = (authority, wall_ms) {
             for lease in leases
                 .iter()
@@ -396,7 +416,7 @@ impl OriginSends {
                 }
                 .min(until);
                 let permit = SendPermit {
-                    source: lease.source,
+                    source: &lease.source,
                     ack: lease.ack,
                     protected_wire_bps,
                     regional: Some(RegionalGrant {
@@ -408,32 +428,35 @@ impl OriginSends {
                 desired
                     .entry(lease.downstream.network)
                     .or_default()
-                    .push((permit, expires));
+                    .publisher(actor, permit, expires);
             }
         }
-        let admission = if admitting {
-            Admission::Ready
-        } else {
-            Admission::RetainInstalled
-        };
-        for (network, sends) in &mut self.peers {
+        // A quiet association still owns its consumed labels. Delayed branch
+        // renewals must elicit retirement, not a second installation.
+        self.peers.retain(|network, sends| {
             sends.reconcile(
                 actor,
                 *network,
                 desired.remove(network).unwrap_or_default(),
                 now,
-                admission,
+                admitting,
             );
-        }
-        self.peers.retain(|_, sends| !sends.is_empty());
-        if !admitting {
-            return;
-        }
-        for (network, permits) in desired {
-            let mut sends = PublisherSends::default();
-            sends.reconcile(actor, network, permits, now, admission);
-            if !sends.is_empty() {
-                self.peers.insert(network, sends);
+            sends.has_entries()
+                || actor
+                    .links
+                    .as_ref()
+                    .is_some_and(|links| links.is_wan_peer(*network))
+        });
+        for (network, plan) in desired {
+            if actor
+                .links
+                .as_ref()
+                .is_some_and(|links| links.is_wan_peer(network))
+            {
+                self.peers
+                    .entry(network)
+                    .or_default()
+                    .reconcile(actor, network, plan, now, admitting);
             }
         }
     }

@@ -2,11 +2,7 @@
 //! source. A gateway sends through an installed receive child, not directly
 //! from a signed track descriptor or an ACK from downstream.
 
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    num::NonZeroU32,
-    time::Duration,
-};
+use std::collections::{BTreeMap, HashSet};
 
 use pulsebeam_core::fabric::wan::Window;
 use pulsebeam_link::NetworkId;
@@ -28,20 +24,17 @@ use crate::{
         },
     },
     entity::{ConnectionId, EndpointKey, PublicationId, PublicationKey, TrackKind},
-    route::fabric::LiveNetworkChild,
 };
 
 use super::{
     Connected, Member,
     forwarding::{Links, Router},
     frames::{Frame, HOPS, Request},
-    media_branch::{self, Edge, Lease},
+    media_branch::{self, Edge, Lease, RENEW},
     media_client::Demand,
     media_permit, media_protection,
     media_read::Row,
 };
-
-const RENEW: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct Key(EndpointKey, TrackKind, PublicationId);
@@ -292,46 +285,12 @@ impl BranchUpdate {
     }
 }
 
-type Outputs =
-    HashMap<NetworkId, BTreeMap<NonZeroU32, (LiveNetworkChild, WanLiveRouteAck, Instant)>>;
-
 #[derive(Default)]
 pub(super) struct Receives {
     installed: BTreeMap<Key, Installed>,
-    transit: HashMap<NetworkId, wan_transit::Sends>,
 }
 
 impl Receives {
-    pub(super) fn transit_label_retired(&self, peer: NetworkId, label: NonZeroU32) -> bool {
-        self.transit
-            .get(&peer)
-            .is_some_and(|sends| sends.retired(label))
-    }
-
-    pub(super) fn announce_paths<'a>(
-        &mut self,
-        router: &Router<'_, Connected<'_>>,
-        leases: impl Iterator<Item = &'a Lease>,
-        links: &MediaLinks,
-        now: Instant,
-    ) {
-        for lease in leases {
-            let edge = lease.downstream;
-            if let Some(sends) = self.transit.get_mut(&edge.network)
-                && let Some((input, expires)) = sends.poll_path_input(lease.ack, now, RENEW)
-                && let Some(path) = links
-                    .routed_wan_lineage(input, now)
-                    .and_then(|path| path.extend(router.local.node))
-                    .filter(|path| path.can_send_to(edge.link.member.node))
-                && let Some(frame) = Frame::BranchPath(lease.ack.window.ssrc(), path).encode()
-            {
-                router
-                    .links
-                    .send(edge.link, frame, expires.min(lease.expires));
-            }
-        }
-    }
-
     pub(super) fn canonical_ingress(&self, demand: &Demand) -> Option<NetworkId> {
         let installed = self.installed.get(&Key::new(
             demand.endpoint,
@@ -385,41 +344,19 @@ impl Receives {
         Some(updates)
     }
 
-    pub(super) fn live_output(
-        &self,
-        peer: NetworkId,
-        demand: super::super::peer_ownership::target_demand::Demand,
-        now: Instant,
-    ) -> Option<&crate::link::wan_host::WanTx> {
-        self.transit
-            .get(&peer)?
-            .live_output(peer, demand.label, demand.incarnation, now)
-    }
-
-    pub(super) fn media_repair_grant(
-        &self,
-        peer: NetworkId,
-        demand: crate::control::controller::peer_ownership::media_repair::Demand,
-        now: Instant,
-    ) -> Option<crate::control::controller::peer_ownership::media_repair::Grant> {
-        self.transit
-            .get(&peer)?
-            .media_repair_grant(peer, demand, now)
-    }
-
-    pub(super) fn step(
+    pub(super) fn step<'a>(
         &mut self,
         actor: &mut ControllerActor,
-        plans: Vec<Plan<'_>>,
+        plans: Vec<Plan<'a>>,
         local_member: Member,
         protected: &media_protection::Receivers,
         now: Instant,
-    ) -> Vec<BranchUpdate> {
+    ) -> (Vec<BranchUpdate>, media_branch::Outputs<'a>) {
         let mut next = BTreeMap::new();
         let mut updates = Vec::new();
-        let mut outputs = Outputs::new();
+        let mut outputs = media_branch::Outputs::new();
         let Some(renew_at) = now.checked_add(RENEW) else {
-            return updates;
+            return (updates, outputs);
         };
         for Plan {
             key,
@@ -571,9 +508,11 @@ impl Receives {
                         if network != upstream.network
                             && lineage.can_send_to(lease.downstream.link.member.node)
                         {
-                            outputs.entry(network).or_default().insert(
-                                lease.ack.window.ssrc(),
-                                (input, lease.ack, deadline.min(lease.permit_deadline)),
+                            outputs.entry(network).or_default().transit(
+                                input,
+                                lease.ack,
+                                Some(lease.downstream.link.stream),
+                                deadline.min(lease.permit_deadline),
                             );
                         }
                     }
@@ -584,30 +523,7 @@ impl Receives {
         for (key, old) in std::mem::replace(&mut self.installed, next) {
             retire(actor, key, old, &mut updates, now);
         }
-        for (peer, sends) in &mut self.transit {
-            sends.reconcile(
-                actor,
-                *peer,
-                outputs.remove(peer).unwrap_or_default(),
-                now,
-                true,
-            );
-        }
-        // Labels stay consumed for the life of the association, even when no branch is active.
-        self.transit.retain(|peer, _| {
-            actor
-                .links
-                .as_ref()
-                .is_some_and(|links| links.is_wan_peer(*peer))
-        });
-        for (peer, branches) in outputs {
-            let mut sends = wan_transit::Sends::default();
-            sends.reconcile(actor, peer, branches, now, true);
-            if !sends.is_empty() {
-                self.transit.insert(peer, sends);
-            }
-        }
-        updates
+        (updates, outputs)
     }
 }
 

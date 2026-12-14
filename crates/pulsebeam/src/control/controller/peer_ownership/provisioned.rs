@@ -183,11 +183,10 @@ struct Association {
     local_wan_receipts: Box<[super::relay::fabric::WanLiveRouteAck]>,
     local_wan_sources: Box<[WanSourceWindow]>,
     offer_cut: u64,
-    wan_publishers: super::relay::wan_publisher::PublisherSends,
+    wan_sends: super::relay::wan_send::Sends,
     wan_repairs: super::relay::wan_repair::RepairSends,
     media_repairs: media_repair::RepairRequests,
     media_receives: media_repair::RepairReceives,
-    wan_transit: wan_transit::Sends,
     transit_advertisements: Vec<wan_transit::Advertisement>,
     exports: Vec<wan_transit::Export>,
     remote_wan: Option<(Instant, wire::WanOwnership)>,
@@ -443,11 +442,10 @@ impl Association {
             local_wan_receipts: Box::default(),
             local_wan_sources: Box::default(),
             offer_cut: 0,
-            wan_publishers: super::relay::wan_publisher::PublisherSends::default(),
+            wan_sends: super::relay::wan_send::Sends::default(),
             wan_repairs: super::relay::wan_repair::RepairSends::default(),
             media_repairs: media_repair::RepairRequests::default(),
             media_receives: media_repair::RepairReceives::default(),
-            wan_transit: wan_transit::Sends::default(),
             transit_advertisements: Vec::new(),
             exports: Vec::new(),
             remote_wan: None,
@@ -760,7 +758,8 @@ impl Association {
                     .iter()
                     .filter_map(|ack| {
                         let label = ack.window.ssrc();
-                        (self.wan_publishers.retired(label) || self.wan_transit.retired(label))
+                        self.wan_sends
+                            .retired(label)
                             .then_some(label.get().to_be_bytes())
                     })
                     .collect::<std::collections::BTreeSet<_>>()
@@ -775,25 +774,20 @@ impl Association {
         demand: super::target_demand::Demand,
         now: Instant,
     ) {
-        let publisher =
-            self.wan_publishers
-                .live_output(self.network, demand.label, demand.incarnation, now);
-        let relay =
-            self.wan_transit
-                .live_output(self.network, demand.label, demand.incarnation, now);
+        let direct =
+            self.wan_sends
+                .live_output(actor, self.network, demand.label, demand.incarnation, now);
         let regional = actor
             .regional_routing
             .as_ref()
-            .map_or([None, None], |routing| {
-                routing.target_outputs(actor, self.network, demand, now)
-            });
+            .and_then(|routing| routing.target_output(actor, self.network, demand, now));
         demand.dispatch(
             actor,
             self.network,
             &self.lane,
             self.epoch,
             now,
-            [publisher, relay].into_iter().chain(regional),
+            [direct, regional],
         );
     }
 
@@ -803,19 +797,17 @@ impl Association {
         demand: media_repair::Demand,
         now: Instant,
     ) {
-        let publisher = self
-            .wan_publishers
-            .media_repair_grant(self.network, demand, now);
-        let relay = self
-            .wan_transit
-            .media_repair_grant(self.network, demand, now);
+        let direct = self
+            .wan_sends
+            .live_output(actor, self.network, demand.live, demand.source, now)
+            .and_then(|tx| demand.grant(tx));
         let regional = actor
             .regional_routing
             .as_ref()
-            .map_or([None, None, None], |routing| {
+            .map_or([None, None], |routing| {
                 routing.media_repair_grants(actor, self.network, demand, now)
             });
-        let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
+        let mut grants = std::iter::once(direct).chain(regional).flatten();
         let (Some(grant), None) = (grants.next(), grants.next()) else {
             return;
         };
@@ -1159,14 +1151,7 @@ impl Association {
                 .remote_wan
                 .as_ref()
                 .map(|(deadline, image)| (*deadline, image.routes.as_ref()));
-            self.wan_publishers.step(
-                actor,
-                self.network,
-                &self.local_wan_sources,
-                acknowledged,
-                now,
-            );
-            self.wan_transit.step(
+            self.wan_sends.step(
                 actor,
                 self.network,
                 &self.exports,

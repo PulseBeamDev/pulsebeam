@@ -23,7 +23,7 @@ struct Fixture {
     key: ApiSigningKey,
     tree: RegionTree,
     leases: Leases,
-    sends: OriginSends,
+    sends: BranchSends,
     _host: SendFixture,
     tx: WanTx,
     now: Instant,
@@ -139,7 +139,7 @@ impl Fixture {
             ),
             branch,
         );
-        let mut sends = OriginSends::default();
+        let mut sends = BranchSends::default();
         assert!(
             sends
                 .peers
@@ -148,7 +148,7 @@ impl Fixture {
                 .insert_test_route(
                     network,
                     SendPermit {
-                        source,
+                        source: &source,
                         ack,
                         protected_wire_bps: None,
                         regional: Some(RegionalGrant {
@@ -157,7 +157,6 @@ impl Fixture {
                             stream: link.stream
                         }),
                     },
-                    accepted_deadline,
                     tx.clone(),
                     false
                 )
@@ -196,8 +195,14 @@ impl Fixture {
 
     fn step(&mut self, now: Instant, wall: SystemTime) {
         self.leases.expire(now, wall);
-        self.sends
-            .step(&mut self.actor, self.origin, &self.leases, now, wall);
+        self.sends.step(
+            &mut self.actor,
+            self.origin,
+            &self.leases,
+            Outputs::new(),
+            now,
+            wall,
+        );
     }
 
     fn branch(&mut self) -> &mut Lease {
@@ -255,7 +260,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         protection: None,
     };
     let pending = SendPermit {
-        source: next,
+        source: &next,
         ack,
         protected_wire_bps: None,
         regional: Some(RegionalGrant {
@@ -271,7 +276,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         .peers
         .get_mut(&peer)
         .unwrap()
-        .insert_test_route(peer, pending, f.accepted_deadline, pending_tx, true)
+        .insert_test_route(peer, pending, pending_tx, true)
         .unwrap();
     receipt.send(true).unwrap();
     f.leases.inner.insert(
@@ -291,10 +296,18 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         projection: None,
         ttl_ms: 0,
     };
-    assert!(f.sends.live_output(&f.actor, peer, demand, now).is_some());
+    assert!(
+        f.sends
+            .live_output(&f.actor, peer, demand.label, demand.incarnation, now)
+            .is_some()
+    );
 
     f.replace_unrelated_relay();
-    assert!(f.sends.live_output(&f.actor, peer, demand, now).is_none());
+    assert!(
+        f.sends
+            .live_output(&f.actor, peer, demand.label, demand.incarnation, now)
+            .is_none()
+    );
     assert!(media_permit::issue(&f.actor, &f.tree, f.origin, &f.key, source, wall).is_none());
     let later_deadline = f.accepted_deadline + Duration::from_secs(1);
     for branch in f.leases.inner.values_mut() {
@@ -311,6 +324,8 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         !pending_cutoff.is_live(),
         "the pending install must not become authority"
     );
+    assert!(!f.sends.retired(peer, demand.label));
+    assert!(f.sends.retired(peer, ack.window.ssrc()));
     assert_eq!(f.tx.expires(), f.accepted_deadline);
     f.step(f.accepted_deadline, wall + Duration::from_secs(3));
     assert!(
