@@ -556,13 +556,6 @@ impl SourceFanout {
         )
     }
 
-    #[cfg(test)]
-    pub(super) fn projection_context(
-        &self,
-    ) -> Option<pulsebeam_core::dd::evidence::ProjectionContext> {
-        self.evidence.as_ref()?.context.projection_demand_context()
-    }
-
     pub(crate) fn destinations(
         &self,
     ) -> impl Iterator<Item = (FabricBranchHandle, ParticipantHandle)> + '_ {

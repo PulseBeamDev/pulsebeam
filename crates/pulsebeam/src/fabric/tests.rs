@@ -166,6 +166,172 @@ fn encodings_share_one_actor_but_retire_independently() {
 }
 
 #[test]
+fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement() {
+    use crate::route::fabric::target_demand::{MAX_LEASE, Projection, Update};
+    use pulsebeam_core::{
+        dd::{
+            DecodeTargetIndication::{NotPresent, Switch},
+            DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate, MAX_DD_LEN,
+            TemplateDependencyStructure,
+            evidence::{DecodeTarget, ProjectionContext},
+        },
+        fabric::{
+            FabricPacket,
+            wan::{OmissionRun, Window},
+        },
+    };
+    use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
+    let now = Instant::now();
+    let dd = ExtensionKind::DependencyDescriptor;
+    let emission = Emission::new(Profile::Vp9, &[dd]).unwrap();
+    let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
+    let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
+        window,
+        now + MAX_LEASE * 2,
+        NonZeroUsize::new(4).unwrap(),
+    );
+    let (_, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = actor.publisher(emission, None, None).unwrap();
+    let install = |service: &mut ManagedService<Driver>, tx: &WanTx| {
+        let (result, mut receipt) = oneshot::channel();
+        publisher.source().export(tx.clone(), result);
+        turn(service);
+        assert!(receipt.try_recv().unwrap());
+    };
+    let tx = wire.publisher(peer, &template);
+    install(&mut service, &tx);
+
+    let mut writer = DependencyDescriptorWriter::new();
+    let base = FrameDependencyTemplate {
+        dtis: [Switch, Switch].into_iter().collect(),
+        ..Default::default()
+    };
+    let enhancement = FrameDependencyTemplate {
+        temporal_id: 1,
+        dtis: [NotPresent, Switch].into_iter().collect(),
+        ..Default::default()
+    };
+    let mut ingest =
+        |service: &mut ManagedService<Driver>, position: u16, offset, attach: bool, upper: bool| {
+            let descriptor = DependencyDescriptor {
+                start_of_frame: true,
+                end_of_frame: true,
+                template_id: offset + u8::from(upper),
+                frame_number: position,
+                attached_structure: attach.then(|| {
+                    Box::new(TemplateDependencyStructure {
+                        template_id_offset: offset,
+                        decode_target_count: 2,
+                        templates: [base.clone(), enhancement.clone()].into_iter().collect(),
+                        ..Default::default()
+                    })
+                }),
+                frame_dependencies: if upper {
+                    enhancement.clone()
+                } else {
+                    base.clone()
+                },
+                ..Default::default()
+            };
+            let mut raw = [0; MAX_DD_LEN];
+            let len = writer.write(&descriptor, &mut raw).unwrap();
+            let packet = FabricPacket::new(
+                Header {
+                    profile: Profile::Vp9,
+                    marker: true,
+                    sequence: position.into(),
+                    timestamp: u32::from(position) * 3000,
+                },
+                &[Extension {
+                    kind: dd,
+                    value: &raw[..len],
+                }],
+                std::sync::Arc::from(&b"opaque"[..]),
+            )
+            .unwrap();
+
+            let packet: SharedPacket = Packet::local(packet, position.into(), now).into();
+            if position == 100 {
+                publisher.publish(packet.clone());
+            }
+            publisher.publish(packet);
+            turn(service);
+        };
+    let viewer = |attachment, target| {
+        Projection::viewer(
+            Some(ProjectionContext {
+                attachment,
+                active_targets: 0b11,
+            }),
+            DecodeTarget::new(target).unwrap(),
+            None,
+            None,
+        )
+    };
+    let lease = |generation, projection| VersionedUpdate {
+        generation: NonZeroU64::new(generation).unwrap(),
+        update: Update::Lease {
+            projection,
+            expires: now + MAX_LEASE,
+        },
+    };
+
+    ingest(&mut service, 100, 5, true, false);
+    assert_eq!(wire.take(), Some((100, None)));
+    assert_eq!(wire.take(), None);
+    let low = viewer(100, 0);
+    tx.update_demand(lease(1, low.union(viewer(100, 1))));
+    ingest(&mut service, 101, 5, false, true);
+    assert_eq!(
+        wire.take(),
+        Some((101, None)),
+        "the upper sibling still needs this frame"
+    );
+
+    tx.update_demand(lease(2, low));
+    tx.update_demand(lease(1, Projection::Whole));
+    ingest(&mut service, 102, 5, false, true);
+    assert_eq!(wire.take(), None);
+    ingest(&mut service, 103, 5, false, false);
+    assert_eq!(wire.take(), Some((103, OmissionRun::new(1))));
+
+    ingest(&mut service, 104, 8, true, false);
+    ingest(&mut service, 105, 8, false, true);
+    assert_eq!(wire.take(), Some((104, None)));
+    assert_eq!(
+        wire.take(),
+        Some((105, None)),
+        "old attachment cannot filter a new structure"
+    );
+
+    let changed = viewer(104, 0);
+    tx.update_demand(lease(3, changed));
+    ingest(&mut service, 106, 8, false, true);
+    assert_eq!(wire.take(), None);
+    tx.retire_publisher();
+    let replacement = wire.publisher(peer, &template);
+    install(&mut service, &replacement);
+    tx.update_demand(lease(4, changed));
+    ingest(&mut service, 107, 8, false, true);
+    assert_eq!(
+        wire.take(),
+        Some((107, None)),
+        "replacement starts without old demand or held packets"
+    );
+    replacement.update_demand(lease(1, changed));
+    replacement.update_demand(VersionedUpdate {
+        generation: NonZeroU64::new(2).unwrap(),
+        update: Update::Withdraw,
+    });
+    replacement.update_demand(lease(1, changed));
+    ingest(&mut service, 108, 8, false, true);
+    assert_eq!(wire.take(), Some((108, None)));
+    assert_eq!(wire.take(), None);
+}
+
+#[test]
 fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);

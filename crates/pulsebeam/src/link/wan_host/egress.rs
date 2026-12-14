@@ -424,12 +424,6 @@ impl SendFixture {
     pub(crate) fn publisher(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
         WanTx {
             parent: Some(ParentGate::Publisher(PublisherGate::default())),
-            ..self.replacement(peer, previous)
-        }
-    }
-
-    pub(crate) fn replacement(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
-        WanTx {
             cutoff: self.links.reserve_wan_send(peer).unwrap(),
             ..previous.clone()
         }
