@@ -204,6 +204,8 @@ impl SenderLeg {
         let answer_fid = self.answer_fid;
         #[cfg(feature = "sim")]
         let av1 = packet.1.header().profile == Profile::Av1;
+        #[cfg(feature = "sim")]
+        let wan_av1 = av1 && packet.2.ingress.is_some();
         self.project_write(rtc, at, scope, source, packet, |rtc, write, policy| {
             #[cfg(feature = "sim")]
             let av1_dd = av1
@@ -221,6 +223,10 @@ impl SenderLeg {
             #[cfg(feature = "sim")]
             if av1_dd {
                 crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
+            }
+            #[cfg(feature = "sim")]
+            if wan_av1 {
+                crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
             }
             Ok(())
         })

@@ -275,10 +275,7 @@ impl DesiredTrackState {
 
     fn receiver_grants(&self, location: BoundParticipantLocation) -> bool {
         location.native_rtc
-            && (self.direct_rtp(location)
-                || (self.origin.is_none()
-                    && matches!(self.track, Track::Audio(_) | Track::Data(_))
-                    && !self.track.described()))
+            && (self.direct_rtp(location) || (self.origin.is_none() && !self.track.described()))
     }
 
     fn direct_whep_locations(&self) -> impl Iterator<Item = BoundParticipantLocation> + '_ {

@@ -2421,15 +2421,12 @@ impl ShardExecution {
                             #[cfg(feature = "sim")]
                             {
                                 crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
-                                if self.runtime.is_windowed_network_fabric_source(source) {
-                                    use pulsebeam_core::fabric::Profile;
-                                    if let Some(counter) = match _profile {
-                                        Profile::Vp9 => Some("fabric_rtp_vp9_wan_enqueued"),
-                                        Profile::Av1 => Some("fabric_rtp_av1_wan_enqueued"),
-                                        _ => None,
-                                    } {
-                                        crate::sim_metrics::record_routing_counter(counter);
-                                    }
+                                if _profile == pulsebeam_core::fabric::Profile::Vp9
+                                    && self.runtime.is_windowed_network_fabric_source(source)
+                                {
+                                    crate::sim_metrics::record_routing_counter(
+                                        "fabric_rtp_vp9_wan_enqueued",
+                                    );
                                 }
                                 if whep {
                                     crate::sim_metrics::record_routing_counter(

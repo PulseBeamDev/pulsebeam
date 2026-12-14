@@ -762,7 +762,10 @@ impl Links {
             .map_err(|_| BindError::UnsupportedProfile)?;
         let publication = if matches!(
             window.profile(),
-            fabric::Profile::Opus | fabric::Profile::Opaque
+            fabric::Profile::Opus
+                | fabric::Profile::Vp8
+                | fabric::Profile::Av1
+                | fabric::Profile::Opaque
         ) && !publisher.emission.selects_dd_encoding()
         {
             let existing = self
