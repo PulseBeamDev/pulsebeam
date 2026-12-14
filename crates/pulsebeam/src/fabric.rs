@@ -40,8 +40,8 @@ use crate::{
 
 mod history;
 pub(crate) use history::{
-    DecodeTargetRateContext, DecodeTargetSample, dd_structure, final_spatial,
-    spatial_filtered_marker,
+    DecodeTargetRateContext, DecodeTargetSample, PeerProof, dd_structure, final_spatial,
+    observe_descriptor, spatial_filtered_marker,
 };
 use history::{History, Measurement};
 

@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 use indexmap::IndexMap;
 use pulsebeam_core::{
     dd::evidence::{
-        Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Frames, ProjectionEvidence,
-        Qualified, SourceContext,
+        Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Frames, Qualified,
+        SourceContext,
     },
     fabric::{
         BorrowedPacket as PacketView, ExtensionKind, MAJOR, Profile, REGISTRY_REVISION,
@@ -22,7 +22,7 @@ use pulsebeam_runtime::{
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::{
-    fabric::{Packet, SharedPacket, spatial_filtered_marker},
+    fabric::{Packet, PeerProof, SharedPacket, observe_descriptor, spatial_filtered_marker},
     keys::ParticipantHandle,
     rtp::fabric_egress::OutputEvidence,
 };
@@ -287,7 +287,7 @@ impl SourceEvidence {
         image: &OwnedPacket,
         identity: Option<&MediaIdentity<SharedPacket>>,
         omitted: Option<OmissionRun>,
-    ) -> Result<Option<(pulsebeam_core::dd::evidence::Qualified, FrameStatus)>, Rejection> {
+    ) -> Result<Option<(Qualified, FrameStatus)>, Rejection> {
         self.context
             .bridge_context_neutral_before(sequence, |positions| {
                 covers_omission(omitted, positions.clone())
@@ -297,89 +297,22 @@ impl SourceEvidence {
             .extensions()
             .find(|extension| extension.kind == ExtensionKind::DependencyDescriptor)
             .map(|extension| extension.value);
-        let Ok(qualified) = self.context.observe(sequence, raw) else {
-            // Invalid media cannot update the template reader or bridge the gap.
-            let _ = self.context.observe(sequence, None);
-            return Err(Rejection::InvalidDescriptor);
-        };
-        Ok(qualified.map(|qualified| {
-            let frame = self.frames.observe(sequence, &qualified);
-            (qualified, frame)
-        }))
-    }
-}
-
-fn vp9_projection(
-    emission: Emission,
-    qualified: Option<&(Qualified, FrameStatus)>,
-) -> Option<ProjectionEvidence> {
-    let (dd, frame) = qualified?;
-    if emission.profile() != Profile::Vp9 {
-        return None;
-    }
-    ProjectionEvidence::new(dd, *frame)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BasePacket {
-    Unknown,
-    Base,
-    Enhancement,
-}
-
-fn qualify_h264_base(
-    emission: Emission,
-    source: Option<&SourceEvidence>,
-    evidence: Option<&(Qualified, FrameStatus)>,
-) -> BasePacket {
-    if emission.profile() != Profile::H264 {
-        return BasePacket::Unknown;
-    }
-    let Some(qualified) = evidence.and_then(measurement_evidence) else {
-        return BasePacket::Unknown;
-    };
-    let descriptor = &qualified.descriptor;
-    if descriptor.spatial_id() != 0 {
-        return BasePacket::Unknown;
-    }
-    if descriptor.temporal_id() == 0 {
-        return BasePacket::Base;
-    }
-    if descriptor.attached_structure.is_some() || descriptor.active_decode_targets.is_some() {
-        return BasePacket::Unknown;
-    }
-    let Some(structure) = source.and_then(|source| source.context.structure_for(qualified)) else {
-        return BasePacket::Unknown;
-    };
-    if structure.spatial_layer_count() != 1 {
-        return BasePacket::Unknown;
+        observe_descriptor(&mut self.context, &mut self.frames, sequence, raw)
+            .map_err(|()| Rejection::InvalidDescriptor)
     }
 
-    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
-    // Use template membership, not the numeric target index, to identify a base target.
-    let excludes_base = (0..usize::from(structure.decode_target_count)).any(|target| {
-        qualified.active_targets & (1 << target) != 0
-            && descriptor.frame_dependencies.dtis.get(target) == Some(&NotPresent)
-            && structure.templates.iter().any(|template| {
-                template.temporal_id == 0
-                    && template
-                        .dtis
-                        .get(target)
-                        .is_some_and(|dti| *dti != NotPresent)
-            })
-            && structure.templates.iter().all(|template| {
-                template.temporal_id == 0 || template.dtis.get(target) == Some(&NotPresent)
-            })
-    });
-    if excludes_base {
-        BasePacket::Enhancement
-    } else {
-        BasePacket::Unknown
+    fn peer_proof(
+        &mut self,
+        emission: Emission,
+        evidence: Option<&(Qualified, FrameStatus)>,
+    ) -> PeerProof {
+        PeerProof::resolve(
+            emission.profile(),
+            &self.context,
+            &mut self.frames,
+            evidence,
+        )
     }
-}
-
-fn measurement_evidence((dd, frame): &(Qualified, FrameStatus)) -> Option<&Qualified> {
-    matches!(frame, FrameStatus::Resolved(_)).then_some(dd)
 }
 
 fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) -> bool {
@@ -405,8 +338,7 @@ struct Frozen {
     live_ingress: Option<NonZeroU64>,
     interests_through: Option<u64>,
     omitted: Option<OmissionRun>,
-    projection: Option<ProjectionEvidence>,
-    h264_base: BasePacket,
+    proof: PeerProof,
 }
 
 /// A live position validated by the installed source owner. Every branch
@@ -458,8 +390,7 @@ pub(crate) struct Transit<'a> {
     pub(crate) interests_through: Option<u64>,
     pub work: LiveWork,
     pub packet: &'a SharedPacket,
-    pub(crate) projection: Option<ProjectionEvidence>,
-    pub(crate) h264_base: BasePacket,
+    pub(crate) proof: &'a PeerProof,
     pub ready_at: Option<std::time::Instant>,
 }
 
@@ -653,7 +584,7 @@ impl SourceFanout {
         ingress: Option<NonZeroU64>,
         now: Instant,
     ) -> Option<(&OwnedPacket, Instant)> {
-        if self.fates.get(&sequence)?.h264_base != BasePacket::Base {
+        if !self.fates.get(&sequence)?.proof.is_base() {
             return None;
         }
         self.cached_peer_media(sequence, ingress, now)
@@ -924,9 +855,11 @@ impl SourceFanout {
             original.and_then(|frozen| frozen.interests_through)
         };
         if new_live {
-            let projection = vp9_projection(self.emission, qualified.as_ref());
-            let h264_base =
-                qualify_h264_base(self.emission, self.evidence.as_deref(), qualified.as_ref());
+            let proof = self
+                .evidence
+                .as_mut()
+                .map(|source| source.peer_proof(self.emission, qualified.as_ref()))
+                .unwrap_or_default();
             self.retire_before(oldest);
             self.fates.insert(
                 sequence,
@@ -936,8 +869,7 @@ impl SourceFanout {
                     live_ingress: ingress,
                     interests_through,
                     omitted,
-                    projection,
-                    h264_base,
+                    proof,
                 },
             );
         } else if protected_omissions
@@ -1072,9 +1004,7 @@ impl SourceFanout {
                 );
             }
             if let Some(frozen) = self.fates.get_mut(&position) {
-                frozen.projection = vp9_projection(self.emission, qualified.as_ref());
-                frozen.h264_base =
-                    qualify_h264_base(self.emission, Some(evidence), qualified.as_ref());
+                frozen.proof = evidence.peer_proof(self.emission, qualified.as_ref());
             }
         }
         report
@@ -1179,8 +1109,7 @@ impl SourceFanout {
             interests_through: frozen.interests_through,
             work: LiveWork::new(self.high?, &frozen.packet)?,
             packet: &frozen.packet,
-            projection: frozen.projection,
-            h264_base: frozen.h264_base,
+            proof: &frozen.proof,
             ready_at: frozen.ready_at,
         })
     }

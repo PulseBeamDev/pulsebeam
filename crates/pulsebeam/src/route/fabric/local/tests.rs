@@ -387,14 +387,29 @@ fn protection_requires_qualified_h264_base_packets() {
     let mut writer = DependencyDescriptorWriter::new();
     let base = dd_test_packet(&mut writer, 100, 10, true, false);
     let enhanced = dd_test_packet(&mut writer, 101, 11, false, true);
-    for (position, image, qualifies) in [
-        (100, base, BasePacket::Base),
-        (101, enhanced, BasePacket::Enhancement),
-        (102, packet(102, b"no DD"), BasePacket::Unknown),
-    ] {
+    for (position, image) in [(100, base), (101, enhanced), (102, packet(102, b"no DD"))] {
         fanout.offer(now, now, position, image).unwrap();
-        assert_eq!(fanout.transit(position).unwrap().h264_base, qualifies);
     }
+    let base = fanout.transit(100).unwrap().proof;
+    let enhancement = fanout.transit(101).unwrap().proof;
+    let unknown = fanout.transit(102).unwrap().proof;
+    assert!(base.is_base());
+    assert!(matches!(enhancement, PeerProof::Enhancement(_)));
+    assert!(matches!(unknown, PeerProof::Unknown));
+    let mut projection = crate::route::fabric::relay::BaseProjection::default();
+    assert_eq!(projection.observe(10, base), None);
+    assert_eq!(projection.observe(11, enhancement), None);
+    assert_eq!(projection.observe(12, enhancement), None);
+    assert_eq!(projection.observe(13, base), OmissionRun::new(2));
+    assert_eq!(projection.observe(14, unknown), None);
+    assert_eq!(projection.observe(14, enhancement), None);
+    assert_eq!(projection.observe(15, base), None);
+    assert_eq!(projection.observe(16, enhancement), None);
+    assert_eq!(projection.observe(18, base), None);
+    assert_eq!(projection.observe(19, enhancement), None);
+    assert_eq!(projection.observe(20, unknown), None);
+    assert_eq!(projection.observe(21, enhancement), None);
+    assert_eq!(projection.observe(22, base), OmissionRun::new(1));
 }
 
 #[test]
@@ -709,23 +724,30 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
     let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
     let (mut fixture, _, tx) =
         SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::new(4).unwrap());
-    let proof = ProjectionEvidence::new(
-        &Qualified {
-            descriptor: DependencyDescriptor {
-                frame_dependencies: FrameDependencyTemplate {
-                    dtis: [NotPresent].into_iter().collect(),
-                    ..Default::default()
-                },
+    let mut qualified = Qualified {
+        descriptor: DependencyDescriptor {
+            start_of_frame: true,
+            end_of_frame: true,
+            frame_number: 10,
+            frame_dependencies: FrameDependencyTemplate {
+                dtis: [NotPresent].into_iter().collect(),
                 ..Default::default()
             },
-            active_targets: 1,
-            structure_origin: 90,
-            structure_sequence: 91,
-            target_chains: Default::default(),
+            ..Default::default()
         },
-        FrameStatus::Resolved(10),
-    )
-    .unwrap();
+        active_targets: 1,
+        structure_origin: 90,
+        structure_sequence: 91,
+        target_chains: Default::default(),
+    };
+    let mut frames = Frames::default();
+    let status = frames.observe(91, &qualified);
+    let proof = PeerProof::resolve(
+        Profile::Vp9,
+        &SourceContext::default(),
+        &mut frames,
+        Some(&(qualified.clone(), status)),
+    );
     let demand = |attachment| {
         Projection::targets(
             pulsebeam_core::dd::evidence::ProjectionContext {
@@ -764,8 +786,11 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             interests_through: None,
             work,
             packet: &packet,
-            projection: excluded.then_some(proof),
-            h264_base: BasePacket::Unknown,
+            proof: if excluded {
+                &proof
+            } else {
+                &PeerProof::Unknown
+            },
             ready_at: None,
         };
         let mut report = Offers::default();
@@ -823,6 +848,16 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
     assert_eq!(offer(120, false, 100, demand(92)).omitted, 0);
     assert_eq!(fixture.take(), Some((119, None)));
     assert_eq!(fixture.take(), Some((120, None)));
+
+    offer(121, true, 100, demand(91));
+    qualified.descriptor.start_of_frame = false;
+    assert_eq!(
+        frames.observe_late(90, &qualified),
+        FrameStatus::Contradictory(10)
+    );
+    assert_eq!(offer(122, false, 100, demand(91)).omitted, 0);
+    assert_eq!(fixture.take(), Some((121, None)));
+    assert_eq!(fixture.take(), Some((122, None)));
 }
 
 #[test]

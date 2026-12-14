@@ -1,10 +1,100 @@
 use pulsebeam_core::{
-    dd::evidence::{FrameStatus, Frames, Qualified, SourceContext},
+    dd::evidence::{FrameProof, FrameStatus, Frames, ProjectionEvidence, Qualified, SourceContext},
     fabric::{ExtensionKind, Profile},
     rtp_window::Receipts,
 };
 
 use super::{Dd, Packet, RefreshSignal};
+pub(crate) fn observe_descriptor(
+    context: &mut SourceContext,
+    frames: &mut Frames,
+    position: u64,
+    raw: Option<&[u8]>,
+) -> Result<Option<(Qualified, FrameStatus)>, ()> {
+    let Ok(qualified) = context.observe(position, raw) else {
+        // Malformed metadata cannot establish or preserve context.
+        let _ = context.observe(position, None);
+        return Err(());
+    };
+    Ok(qualified.map(|dd| {
+        let status = frames.observe(position, &dd);
+        (dd, status)
+    }))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum PeerProof {
+    #[default]
+    Unknown,
+    Base(FrameProof),
+    Enhancement(FrameProof),
+    Targets(ProjectionEvidence, FrameProof),
+}
+
+impl PeerProof {
+    pub(crate) fn resolve(
+        profile: Profile,
+        context: &SourceContext,
+        frames: &mut Frames,
+        evidence: Option<&(Qualified, FrameStatus)>,
+    ) -> Self {
+        let Some((dd, FrameStatus::Resolved(number))) = evidence else {
+            return Self::Unknown;
+        };
+        let mut proof = || frames.proof(*number, dd.structure_origin);
+        if profile == Profile::H264 {
+            let descriptor = &dd.descriptor;
+            if descriptor.spatial_id() != 0 {
+                return Self::Unknown;
+            }
+            if descriptor.temporal_id() == 0 {
+                return proof().map_or(Self::Unknown, Self::Base);
+            }
+            if descriptor.attached_structure.is_none()
+                && descriptor.active_decode_targets.is_none()
+                && excludes_temporal_base(context, dd)
+            {
+                return proof().map_or(Self::Unknown, Self::Enhancement);
+            }
+        } else if let Some(targets) = ProjectionEvidence::new(dd, FrameStatus::Resolved(*number))
+            && let Some(proof) = proof()
+        {
+            return Self::Targets(targets, proof);
+        }
+        Self::Unknown
+    }
+
+    pub(crate) fn is_base(&self) -> bool {
+        matches!(self, Self::Base(proof) if !proof.is_contradicted())
+    }
+}
+
+fn excludes_temporal_base(context: &SourceContext, qualified: &Qualified) -> bool {
+    let descriptor = &qualified.descriptor;
+    let Some(structure) = context.structure_for(qualified) else {
+        return false;
+    };
+    if structure.spatial_layer_count() != 1 {
+        return false;
+    }
+    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
+    // Use template membership, not the numeric target index, to identify a base target.
+    (0..usize::from(structure.decode_target_count)).any(|target| {
+        qualified.active_targets & (1 << target) != 0
+            && descriptor.frame_dependencies.dtis.get(target) == Some(&NotPresent)
+            && structure.templates.iter().any(|template| {
+                template.temporal_id == 0
+                    && template
+                        .dtis
+                        .get(target)
+                        .is_some_and(|dti| *dti != NotPresent)
+            })
+            && structure.templates.iter().all(|template| {
+                template.temporal_id == 0 || template.dtis.get(target) == Some(&NotPresent)
+            })
+    })
+}
+
 pub(crate) fn dd_structure(
     profile: Profile,
     qualified: &Qualified,
@@ -301,10 +391,10 @@ impl History {
         feedback: Option<&RefreshSignal>,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
-        let Ok(qualified) = self.context.observe(position, raw) else {
-            // Malformed metadata cannot establish or preserve context.
-            let _ = self.context.observe(position, None);
-            return Err(());
+        let observed = observe_descriptor(&mut self.context, &mut self.frames, position, raw)?;
+        let (qualified, frame) = match observed {
+            Some((dd, status)) => (Some(dd), status),
+            None => (None, FrameStatus::Unresolved),
         };
         #[cfg(feature = "sim")]
         if packet.parent().is_some() && packet.image.header().profile == Profile::Vp9 {
@@ -316,9 +406,7 @@ impl History {
                 crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
             }
         }
-        let frame = qualified.as_ref().map_or(FrameStatus::Unresolved, |dd| {
-            self.frames.observe(position, dd)
-        });
+
         if let Some(RefreshSignal::Endpoint(feedback)) = feedback
             && let Some(out) = &feedback.measurements
         {

@@ -1,10 +1,10 @@
-use pulsebeam_core::{dd::evidence::ProjectionEvidence, fabric::wan::OmissionRun};
+use pulsebeam_core::{dd::evidence::FrameProof, fabric::wan::OmissionRun};
 use pulsebeam_runtime::time::Instant;
 
-use super::local::{BasePacket, LiveWork, MAX_BRANCHES, Offers, Transit};
+use super::local::{LiveWork, MAX_BRANCHES, Offers, Transit};
 use super::target_demand::Projection;
 use super::{CompiledLiveRelay, LiveAdmissions, LiveNetworkChild, LiveNextHop};
-use crate::fabric::SharedPacket;
+use crate::fabric::{PeerProof, SharedPacket};
 use crate::{link::wan_host::WanTx, route::NodeRouteAddress};
 
 /// Branch admission belongs to the downstream key, not to a particular input path.
@@ -38,29 +38,36 @@ fn offer_live_network(
 #[derive(Default)]
 pub(crate) struct BaseProjection {
     through: Option<u64>,
-    omitted: u8,
+    omitted: std::collections::VecDeque<FrameProof>,
 }
 
 impl BaseProjection {
-    fn observe(&mut self, position: u64, packet: BasePacket) -> Option<OmissionRun> {
+    pub(super) fn observe(&mut self, position: u64, proof: &PeerProof) -> Option<OmissionRun> {
         if self.through.is_some_and(|through| position <= through) {
             return None;
         }
         if self.through.and_then(|through| through.checked_add(1)) != Some(position) {
-            self.omitted = 0;
+            self.omitted.clear();
         }
         self.through = Some(position);
-        match packet {
-            BasePacket::Base => OmissionRun::new(std::mem::take(&mut self.omitted)),
-            BasePacket::Enhancement => {
-                self.omitted = self.omitted.saturating_add(1).min(OmissionRun::MAX);
-                None
+        if let PeerProof::Enhancement(frame) = proof {
+            if self.omitted.len() == usize::from(OmissionRun::MAX) {
+                self.omitted.pop_front();
             }
-            BasePacket::Unknown => {
-                self.omitted = 0;
-                None
-            }
+            self.omitted.push_back(frame.clone());
+            return None;
         }
+        let run = self
+            .omitted
+            .iter()
+            .rev()
+            .take_while(|frame| !frame.is_contradicted())
+            .count();
+        self.omitted.clear();
+        proof
+            .is_base()
+            .then_some(run)
+            .and_then(|len| OmissionRun::new(u8::try_from(len).ok()?))
     }
 
     pub(crate) fn offer(
@@ -75,10 +82,10 @@ impl BaseProjection {
         if !tx.accepts_live(now, transit.packet) {
             return;
         }
-        let omitted = self.observe(position, transit.h264_base);
+        let omitted = self.observe(position, transit.proof);
         let image = &transit.packet.image;
-        tracing::trace!(target: "pulsebeam_protection", position, timestamp = image.header().timestamp, packet = ?transit.h264_base, ?omitted, "protected publisher classification");
-        if transit.h264_base != BasePacket::Base {
+        tracing::trace!(target: "pulsebeam_protection", position, timestamp = image.header().timestamp, packet = ?transit.proof, ?omitted, "protected publisher classification");
+        if !transit.proof.is_base() {
             return;
         }
 
@@ -98,26 +105,6 @@ impl BaseProjection {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn base_projection_only_proves_consecutive_known_enhancements() {
-    use BasePacket::{Base, Enhancement, Unknown};
-    let mut projection = BaseProjection::default();
-    assert_eq!(projection.observe(10, Base), None);
-    assert_eq!(projection.observe(11, Enhancement), None);
-    assert_eq!(projection.observe(12, Enhancement), None);
-    assert_eq!(projection.observe(13, Base), OmissionRun::new(2));
-    assert_eq!(projection.observe(14, Unknown), None);
-    assert_eq!(projection.observe(14, Enhancement), None);
-    assert_eq!(projection.observe(15, Base), None);
-    assert_eq!(projection.observe(16, Enhancement), None);
-    assert_eq!(projection.observe(18, Base), None);
-    assert_eq!(projection.observe(19, Enhancement), None);
-    assert_eq!(projection.observe(20, Unknown), None);
-    assert_eq!(projection.observe(21, Enhancement), None);
-    assert_eq!(projection.observe(22, Base), OmissionRun::new(1));
-}
-
 /// One outbound window's tentative exclusions. Keep originals until the
 /// carrier can take the proof, so a gap, update or oversized packet can fall
 /// back to ordinary forwarding without turning an omission into false loss.
@@ -130,14 +117,13 @@ pub(crate) struct SendProjection {
 struct PendingExclusion {
     work: LiveWork,
     packet: SharedPacket,
-    proof: ProjectionEvidence,
+    proof: PeerProof,
 }
 
-fn excludes(requested: Option<Projection>, proof: ProjectionEvidence) -> bool {
-    match requested {
-        Some(Projection::Targets { context, targets }) => proof.excludes(context, targets),
-        _ => false,
-    }
+fn excludes(requested: Option<Projection>, proof: &PeerProof) -> bool {
+    matches!((requested,proof),
+        (Some(Projection::Targets {context,targets}), PeerProof::Targets(evidence,frame))
+            if !frame.is_contradicted() && evidence.excludes(context, targets))
 }
 
 impl SendProjection {
@@ -168,26 +154,24 @@ impl SendProjection {
             && self
                 .pending
                 .iter()
-                .all(|pending| pending.packet.live(now) && excludes(requested, pending.proof));
+                .all(|pending| pending.packet.live(now) && excludes(requested, &pending.proof));
         if !continues && fresh {
             self.flush(now, tx, admissions, report);
         }
         if fresh {
             self.through = Some(position);
         }
-        let exclusion = transit
-            .projection
-            .filter(|&proof| excludes(requested, proof));
+
         // An omission must be proved by a later packet in this same window.
         if fresh
-            && let Some(proof) = exclusion
+            && excludes(requested, transit.proof)
             && position.checked_add(1).is_some_and(|next| tx.covers(next))
             && self.pending.len() < usize::from(OmissionRun::MAX)
         {
             self.pending.push(PendingExclusion {
                 work: transit.work,
                 packet: transit.packet.clone(),
-                proof,
+                proof: transit.proof.clone(),
             });
             return;
         }
