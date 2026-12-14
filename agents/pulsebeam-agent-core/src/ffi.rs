@@ -118,6 +118,69 @@ pub struct TrackSelector {
     pub track_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct PacketPublishOptions {
+    #[uniffi(default = None)]
+    pub clock_rate: Option<u32>,
+    #[uniffi(default = false)]
+    pub low_delay: bool,
+    #[uniffi(default = false)]
+    pub require_descriptor: bool,
+    #[uniffi(default = false)]
+    pub require_capture_time: bool,
+    #[uniffi(default = false)]
+    pub refreshable: bool,
+}
+
+impl PacketPublishOptions {
+    pub fn publication(self, label: String) -> Result<crate::PacketIntent, ErrorInfo> {
+        use pulsebeam_proto::native_lite::{OpaqueForwarding, OpaqueRequirements, OpaqueService};
+        let clock = self.clock_rate.unwrap_or(90_000).try_into().map_err(|_| {
+            ErrorInfo::new(ErrorCode::InvalidArgument, "Unsupported packet clock rate")
+        })?;
+        Ok(crate::PacketIntent::Publish(crate::OpaquePublication {
+            label,
+            clock,
+            requirements: OpaqueRequirements {
+                portable_bytes: None,
+                service: if self.low_delay {
+                    OpaqueService::LowDelay
+                } else {
+                    OpaqueService::Normal
+                },
+                forwarding: if self.require_descriptor {
+                    OpaqueForwarding::Described
+                } else {
+                    OpaqueForwarding::Whole
+                },
+                capture_time: self.require_capture_time,
+                refreshable: self.refreshable,
+            },
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RejectedPacket {
+    pub packet: crate::PacketPayload,
+    pub reason: ErrorCode,
+}
+
+impl RejectedPacket {
+    pub fn from_submission(result: crate::ResourceResult) -> Result<Option<Self>, ErrorInfo> {
+        match result {
+            crate::ResourceResult::Updated => Ok(None),
+            crate::ResourceResult::PacketRejected { packet, reason } => {
+                Ok(Some(Self { packet, reason }))
+            }
+            _ => Err(ErrorInfo::new(
+                ErrorCode::Internal,
+                "Unexpected packet submission result",
+            )),
+        }
+    }
+}
+
 /// Message continuity policy for a topic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum DataDelivery {

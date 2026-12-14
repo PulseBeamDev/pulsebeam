@@ -627,18 +627,35 @@ impl BrowserRuntime {
     }
 
     #[cfg(feature = "uniffi")]
+    pub(crate) fn claim_owner(
+        &self,
+        command: agent_core::ResourceCommand,
+    ) -> Result<u64, agent_core::ffi::ErrorInfo> {
+        let agent_core::ResourceResult::Owned { owner } = self.apply_resource(command)? else {
+            return Err(agent_core::ffi::ErrorInfo::new(
+                agent_core::ffi::ErrorCode::Internal,
+                "Unexpected resource declaration result",
+            ));
+        };
+        Ok(owner)
+    }
+
+    #[cfg(feature = "uniffi")]
+    pub(crate) fn packet_command(
+        &self,
+        command: agent_core::ResourceCommand,
+    ) -> Result<agent_core::ResourceResult, agent_core::ffi::ErrorInfo> {
+        self.inner.intent_actor()?.resource_now(command)
+    }
+
+    #[cfg(feature = "uniffi")]
     fn claim_observed_resource<T>(
         &self,
         command: agent_core::ResourceCommand,
         observe: impl FnOnce(u64) -> Result<T, agent_core::ffi::ErrorInfo>,
     ) -> Result<(u64, T), agent_core::ffi::ErrorInfo> {
-        use agent_core::{ResourceCommand, ResourceResult, ffi};
-        let ResourceResult::Owned { owner } = self.apply_resource(command)? else {
-            return Err(ffi::ErrorInfo::new(
-                ffi::ErrorCode::Internal,
-                "Unexpected resource declaration result",
-            ));
-        };
+        use agent_core::ResourceCommand;
+        let owner = self.claim_owner(command)?;
         let result = observe(owner);
         if result.is_err() {
             let _ = self.apply_resource(ResourceCommand::Release { owner });
@@ -2420,6 +2437,37 @@ impl BrowserRuntime {
         owner: u64,
         observer: &agent_core::observer::DataSubscriptionStateObserver,
     ) -> Result<Option<agent_core::DataEvent>, agent_core::ffi::ErrorInfo> {
+        self.read_channel(
+            owner,
+            || {
+                let state = observer.state();
+                if let Some(error) = state.terminal_error {
+                    return Err(error);
+                }
+                Ok(state.closed)
+            },
+            ActorHandle::read_owned_data,
+        )
+        .await
+    }
+
+    #[cfg(feature = "uniffi")]
+    pub(crate) async fn next_packet(
+        &self,
+        owner: u64,
+        closed: &std::cell::Cell<bool>,
+    ) -> Result<Option<agent_core::PacketEvent>, agent_core::ffi::ErrorInfo> {
+        self.read_channel(owner, || Ok(closed.get()), ActorHandle::read_packet)
+            .await
+    }
+
+    #[cfg(feature = "uniffi")]
+    async fn read_channel<T>(
+        &self,
+        owner: u64,
+        closed: impl Fn() -> Result<bool, agent_core::ffi::ErrorInfo>,
+        read: impl Fn(&ActorHandle, u64) -> Result<Option<T>, agent_core::ffi::ErrorInfo>,
+    ) -> Result<Option<T>, agent_core::ffi::ErrorInfo> {
         use agent_core::ffi::{ErrorCode, ErrorInfo};
         use std::{collections::hash_map::Entry, task::Poll};
         struct Pending<'a>(&'a RuntimeInner, u64);
@@ -2441,17 +2489,13 @@ impl BrowserRuntime {
         }
         let _pending = Pending(&self.inner, owner);
         std::future::poll_fn(|cx| {
-            let state = observer.state();
-            if let Some(error) = state.terminal_error {
-                return Poll::Ready(Err(error));
-            }
-            if state.closed || self.inner.is_closed() {
+            if closed()? || self.inner.is_closed() {
                 return Poll::Ready(Ok(None));
             }
             match self
                 .inner
                 .intent_actor()
-                .and_then(|actor| actor.read_owned_data(owner))
+                .and_then(|actor| read(&actor, owner))
             {
                 Ok(None) => {
                     let mut reads = self.inner.data_reads.borrow_mut();

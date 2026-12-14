@@ -360,12 +360,45 @@ assert.equal(
   "closing the borrowed source never stops capture",
 );
 
+const packets = agent.data("Radar");
+assert.throws(
+  () => packets.publishPackets({ clockRate: 44100 }),
+  rejectedWith(ErrorCode.InvalidArgument),
+);
+const publisher = packets.publishPackets({ clockRate: 48000 });
+const listener = peer.data("Radar").subscribePackets();
+const input = {
+  payload: Uint8Array.of(0, 255, 191),
+  timestamp: 0xfffffff0,
+  marker: true,
+  descriptor: undefined,
+  captureTime: new Uint8Array(8).fill(3),
+};
+const rejected = publisher.submit(input);
+assert.equal(rejected.reason, ErrorCode.NotReady);
+assert.deepEqual(rejected.packet, input);
+input.payload.fill(1);
+input.captureTime.fill(0);
+assert.deepEqual(rejected.packet.payload, Uint8Array.of(0, 255, 191));
+assert.deepEqual(rejected.packet.captureTime, new Uint8Array(8).fill(3));
+const reading = listener.next();
+await assert.rejects(listener.next(), rejectedWith(ErrorCode.Conflict));
+await listener.close();
+assert.equal(await reading, undefined);
+assert.equal(await listener.next(), undefined);
+const feedback = publisher.next();
+await publisher.close();
+assert.equal(await feedback, undefined);
+assert.equal(publisher.submit(input).reason, ErrorCode.Closed);
+const pendingPacket = peer.data("radar").subscribePackets().next();
+
 const stream = peer.data("events").subscribe();
 const pendingData = stream.next();
 await assert.rejects(stream.next(), rejectedWith(ErrorCode.Conflict));
 const closing = second.next();
 await agent.close();
 assert.equal(await pendingData, undefined);
+assert.equal(await pendingPacket, undefined);
 assert.equal(stream.state().closed, true);
 assert.equal((await closing).status, AgentStatus.Closed);
 assert.equal(await second.next(), undefined);

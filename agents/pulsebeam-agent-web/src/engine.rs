@@ -539,6 +539,24 @@ impl ActorHandle {
     }
 
     #[cfg(all(target_arch = "wasm32", feature = "uniffi"))]
+    pub(crate) fn read_packet(
+        &self,
+        owner: u64,
+    ) -> Result<Option<agent_core::PacketEvent>, agent_core::ffi::ErrorInfo> {
+        match self
+            .control
+            .resource(agent_core::ResourceCommand::ReadPacket { owner })
+            .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?
+        {
+            agent_core::ResourceResult::Packet(event) => Ok(event),
+            _ => Err(agent_core::ffi::ErrorInfo::new(
+                agent_core::ffi::ErrorCode::Internal,
+                "Unexpected packet read result",
+            )),
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "uniffi"))]
     pub(crate) fn read_owned_data(
         &self,
         owner: u64,

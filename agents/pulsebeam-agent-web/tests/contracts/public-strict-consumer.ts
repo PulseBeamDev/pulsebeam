@@ -4,6 +4,8 @@ import {
   Catalog,
   DataDelivery,
   DataEvent,
+  PacketEvent,
+  PacketPublishOptions,
   LogLevel,
   VideoCodec,
   VideoSource,
@@ -82,6 +84,18 @@ await audioReception.close();
 await remote.audio("microphone").subscribe().close();
 const output = await reception.playbackOutput();
 const received: MediaStreamTrack | undefined = output.track();
+const sender = agent
+  .data("Radar")
+  .publishPackets(PacketPublishOptions.create({ clockRate: 48000 }));
+const reader = remote.data("Radar").subscribePackets();
+const packetEvent = await reader.next();
+if (packetEvent && PacketEvent.Primary.instanceOf(packetEvent)) {
+  const rejected = sender.submit(packetEvent.inner.packet);
+  if (rejected) rejected.packet.payload.slice();
+}
+await reader.close();
+await sender.close();
+
 const dataSet = room.data({ trackId: "data" }).subscribe();
 const setEvent = await dataSet.next();
 if (setEvent && DataEvent.SourceFailed.instanceOf(setEvent)) {

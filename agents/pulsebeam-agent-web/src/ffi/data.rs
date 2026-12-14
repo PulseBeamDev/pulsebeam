@@ -1,3 +1,5 @@
+mod packet;
+
 use super::{
     Agent, Arc, ErrorCode, ErrorInfo, WebAgentError, new_ffi_object,
     video::{Participant, RoomRef},
