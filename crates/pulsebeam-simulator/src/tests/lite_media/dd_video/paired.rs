@@ -164,7 +164,7 @@ pub(in crate::tests::lite_media) async fn exchange(
     viewer: &str,
     custom: bool,
 ) -> Result<Trace> {
-    // Align the media workload, independently of stock vs literal discovery.
+    // Installation starts the refresh debounce, so match discovery as well as media.
     let start = Instant::now() + Duration::from_millis(650);
     let mut reading = DesiredState {
         revision: 2,
@@ -172,15 +172,16 @@ pub(in crate::tests::lite_media) async fn exchange(
         ..Default::default()
     };
     let mut publishing = reading.clone();
+    let selector = TrackSelector {
+        room: "stage".into(),
+        participant_id: "alice".into(),
+        track_id: if custom { "planes" } else { TRACK }.into(),
+    };
     let (publication, subscription) = if custom {
         let pair = packet_client::packet_track(
             &mut publishing,
             &mut reading,
-            TrackSelector {
-                room: "stage".into(),
-                participant_id: "alice".into(),
-                track_id: "planes".into(),
-            },
+            selector,
             OpaqueClock::Khz90,
             OpaqueRequirements {
                 forwarding: OpaqueForwarding::Described,
@@ -197,6 +198,11 @@ pub(in crate::tests::lite_media) async fn exchange(
             kind: MediaKind::Video,
             active: true,
         });
+        reading.video.push(pulsebeam_agent_core::VideoSubscription {
+            selector: Some(selector),
+            decode_target: Some(0),
+            ..pinned_video(String::new())
+        });
         (
             LiteResource::MediaPublication(MediaSlot::LocalVideo(TRACK.into())),
             LiteResource::VideoSubscription(0),
@@ -212,12 +218,6 @@ pub(in crate::tests::lite_media) async fn exchange(
     )
     .await?;
     let (scope, id, primary) = lite::installed(&mut tx, &publication).await?;
-    if !custom {
-        let mut video = pinned_video(id.clone());
-        video.decode_target = Some(0);
-        reading.video.push(video);
-        reading.rtp_sources.push(stage_rtp_source(&id, "video/vp9"));
-    }
     let mut rx = lite::join_at(
         address,
         edge.ip(),
