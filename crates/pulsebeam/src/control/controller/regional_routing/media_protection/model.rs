@@ -203,7 +203,7 @@ impl Fixture {
             )
             .unwrap(),
         };
-        Input::new(permit, hop, ack, (), self.now)
+        Input::new(permit, hop, ack, ())
     }
 
     fn legs(&self, state: State) -> ReceiveLegs {

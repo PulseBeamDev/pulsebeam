@@ -31,51 +31,16 @@ use crate::{
 use super::{
     Connected, Member, Router,
     forwarding::Links,
-    frames::{Frame, HOPS, Request},
-    media_branch::{self, Edge, Lease, ProtectionPath},
+    frames::HOPS,
+    media_branch::{self, Announcement, Edge, Lease, Permit, ProtectionPath, Renewal, Update},
     media_client::Demand,
     media_ingress,
-    media_read::Row,
 };
 
 #[cfg(test)]
 mod model;
 
-const RENEW: Duration = Duration::from_millis(250);
 const MEDIA_FRESH: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Copy)]
-struct Permit<'a> {
-    source: WanSourceWindow,
-    descriptor: &'a Track,
-    signed: &'a [u8],
-    issued_ms: u64,
-    expires: Instant,
-}
-
-impl<'a> From<&'a Lease> for Permit<'a> {
-    fn from(lease: &'a Lease) -> Self {
-        Self {
-            source: lease.source,
-            descriptor: &lease.descriptor,
-            signed: &lease.permit,
-            issued_ms: lease.issued_ms,
-            expires: lease.expires,
-        }
-    }
-}
-
-impl<'a> From<&'a Demand> for Permit<'a> {
-    fn from(demand: &'a Demand) -> Self {
-        Self {
-            source: demand.source,
-            descriptor: &demand.descriptor,
-            signed: &demand.permit,
-            issued_ms: demand.issued_ms,
-            expires: demand.expires,
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Hop {
@@ -144,44 +109,11 @@ struct Input<T = WarmReceive> {
     hop: Hop,
     ack: WanLiveRouteAck,
     receive: T,
-    next_renew: Instant,
-    last_sent_permit: Option<u64>,
-    announcement: Option<Announcement>,
-}
-
-#[derive(Clone, Copy)]
-struct Announcement {
-    upstream: Edge,
-    origin: Member,
-    budget: u8,
-}
-
-pub(super) struct Update {
-    route: Announcement,
-    body: Box<[u8]>,
-    expires: Instant,
-}
-
-impl Update {
-    pub(super) fn send(self, router: &Router<'_, Connected<'_>>) {
-        if let Some(frame) = Frame::Branch(Request {
-            target: self.route.origin,
-            border: None,
-            budget: self.route.budget,
-            attempt: 0,
-            payload: &self.body,
-        })
-        .encode()
-        {
-            router
-                .links
-                .send(self.route.upstream.link, frame, self.expires);
-        }
-    }
+    renewal: Renewal,
 }
 
 impl Input {
-    fn stage(links: &mut MediaLinks, permit: Permit<'_>, hop: Hop, now: Instant) -> Option<Self> {
+    fn stage(links: &mut MediaLinks, permit: Permit<'_>, hop: Hop) -> Option<Self> {
         let (ack, receive) = links
             .stage_protected_wan_receive(
                 hop.upstream.network,
@@ -190,7 +122,7 @@ impl Input {
                 permit.expires,
             )
             .ok()?;
-        Some(Self::new(permit, hop, ack, receive, now))
+        Some(Self::new(permit, hop, ack, receive))
     }
 
     fn refresh(&self, permit: Permit<'_>, now: Instant) -> Option<bool> {
@@ -205,16 +137,14 @@ impl Input {
 }
 
 impl<T> Input<T> {
-    fn new(permit: Permit<'_>, hop: Hop, ack: WanLiveRouteAck, receive: T, now: Instant) -> Self {
+    fn new(permit: Permit<'_>, hop: Hop, ack: WanLiveRouteAck, receive: T) -> Self {
         Self {
             source: permit.source,
             descriptor: permit.descriptor.clone(),
             hop,
             ack,
             receive,
-            next_renew: now,
-            last_sent_permit: None,
-            announcement: None,
+            renewal: Renewal::default(),
         }
     }
 
@@ -237,44 +167,21 @@ impl<T> Input<T> {
         now: Instant,
         updates: &mut Vec<Update>,
     ) -> Option<()> {
-        if now < self.next_renew && self.last_sent_permit == Some(permit.issued_ms) {
-            return Some(());
-        }
-        let renew_at = now.checked_add(RENEW)?;
-        let route = Announcement {
-            upstream: self.hop.upstream,
-            origin: permit.source.origin?,
-            budget: (HOPS + 1).checked_sub(u8::try_from(visited.len()).ok()?)?,
-        };
-        let body = media_branch::encode(
-            Row::new(permit.descriptor, permit.signed.into()),
-            self.ack,
-            visited.to_vec(),
-            Some(self.hop.path.clone()),
-        )?;
-        self.announcement = Some(route);
-        self.next_renew = renew_at;
-        self.last_sent_permit = Some(permit.issued_ms);
-        updates.push(Update {
-            route,
-            body,
-            expires: permit.expires.min(renew_at),
-        });
-        Some(())
-    }
-
-    fn withdraw(self, now: Instant, updates: &mut Vec<Update>) {
-        if let (Some(route), Some(body), Some(expires)) = (
-            self.announcement,
-            media_branch::withdraw(self.ack),
-            now.checked_add(RENEW),
-        ) {
-            updates.push(Update {
-                route,
-                body,
-                expires,
-            });
-        }
+        self.renewal.announce(
+            Announcement {
+                upstream: self.hop.upstream,
+                origin: permit.source.origin?,
+                border: None,
+                budget: (HOPS + 1).checked_sub(u8::try_from(visited.len()).ok()?)?,
+                attempt: 0,
+                ack: self.ack,
+            },
+            permit,
+            visited,
+            Some(&self.hop.path),
+            now,
+            updates,
+        )
     }
 }
 
@@ -340,7 +247,7 @@ impl Transit {
                     if let Some(old) = old {
                         old.retire(links, now, &mut updates);
                     }
-                    let Some(input) = Input::stage(links, permit, hop, now) else {
+                    let Some(input) = Input::stage(links, permit, hop) else {
                         continue;
                     };
                     Relay {
@@ -415,11 +322,11 @@ impl Relay {
         self.input.announce(permit, visited, now, updates)
     }
 
-    fn retire(self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
+    fn retire(mut self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
         if let Some(output) = self.output {
             links.retire_wan_send(&output.cutoff);
         }
-        self.input.withdraw(now, updates);
+        self.input.renewal.withdraw(updates, now);
     }
 }
 
@@ -566,7 +473,7 @@ impl Input<()> {
             },
         )?;
         let ack = source.ack(window, None);
-        Some(Self::new(permit, hop, ack, (), now))
+        Some(Self::new(permit, hop, ack, ()))
     }
 
     fn refresh_routed(
@@ -594,9 +501,9 @@ impl Input<()> {
         )
     }
 
-    fn retire_routed(self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
+    fn retire_routed(mut self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
         links.retire_routed_wan_receive(self.hop.upstream.network, self.ack.window);
-        self.withdraw(now, updates);
+        self.renewal.withdraw(updates, now);
     }
 }
 

@@ -14,9 +14,7 @@ use crate::{
         controller::{
             ControllerActor,
             ownership::observations::PublicationFact,
-            peer_ownership::relay::{
-                self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit,
-            },
+            peer_ownership::relay::{self, wan_source::WanSourceWindow, wan_transit},
         },
         link::{
             Links as MediaLinks,
@@ -29,11 +27,10 @@ use crate::{
 use super::{
     Connected, Member,
     forwarding::{Links, Router},
-    frames::{Frame, HOPS, Request},
-    media_branch::{self, Edge, Lease, RENEW},
+    frames::{HOPS, Request},
+    media_branch::{self, Announcement, Edge, Lease, Permit, Renewal, Update},
     media_client::Demand,
     media_permit, media_protection,
-    media_read::Row,
 };
 
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -49,23 +46,15 @@ impl Key {
     }
 }
 
-struct Offer<'a> {
-    source: WanSourceWindow,
-    descriptor: &'a Track,
-    permit: &'a [u8],
-    issued_ms: u64,
-    expires: Instant,
-}
-
 struct Group<'a> {
-    offer: Offer<'a>,
+    offer: Permit<'a>,
     local: Option<&'a Demand>,
     children: Vec<&'a Lease>,
     ambiguous: bool,
 }
 
 impl<'a> Group<'a> {
-    fn add(&mut self, offer: Offer<'a>) {
+    fn add(&mut self, offer: Permit<'a>) {
         if self.offer.source.publisher != offer.source.publisher
             || self.offer.source.origin != offer.source.origin
             || self.offer.descriptor != offer.descriptor
@@ -81,7 +70,7 @@ impl<'a> Group<'a> {
 
 pub(super) struct Plan<'a> {
     key: Key,
-    offer: Offer<'a>,
+    offer: Permit<'a>,
     local: Option<&'a Demand>,
     children: Vec<&'a Lease>,
     upstream: Edge,
@@ -106,13 +95,7 @@ pub(super) fn plan<'a>(
     let mut groups = BTreeMap::new();
     for demand in demands {
         let key = Key::new(demand.endpoint, demand.source.publisher.publication);
-        let offer = Offer {
-            source: demand.source,
-            descriptor: &demand.descriptor,
-            permit: &demand.permit,
-            issued_ms: demand.issued_ms,
-            expires: demand.expires,
-        };
+        let offer = Permit::from(demand);
         match groups.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Group {
@@ -132,13 +115,7 @@ pub(super) fn plan<'a>(
             continue;
         };
         let key = Key::new(endpoint, lease.source.publisher.publication);
-        let offer = Offer {
-            source: lease.source,
-            descriptor: &lease.descriptor,
-            permit: &lease.permit,
-            issued_ms: lease.issued_ms,
-            expires: lease.permit_deadline,
-        };
+        let offer = Permit::from(lease);
         match groups.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Group {
@@ -232,57 +209,7 @@ struct Installed {
     viewer_only: bool,
     base_only: bool,
     drained: Option<Member>,
-    next_renew: Instant,
-    last_sent_permit: Option<u64>,
-    announced: Option<Announcement>,
-}
-
-#[derive(Clone, Copy)]
-struct Announcement {
-    upstream: Edge,
-    origin: Member,
-    border: Option<(Member, Member)>,
-    budget: u8,
-    attempt: u8,
-    ack: WanLiveRouteAck,
-}
-
-impl Installed {
-    fn withdraw(&mut self, updates: &mut Vec<BranchUpdate>, now: Instant) {
-        if let Some(route) = self.announced.take()
-            && let Some(body) = media_branch::withdraw(route.ack)
-            && let Some(expires) = now.checked_add(RENEW)
-        {
-            updates.push(BranchUpdate {
-                route,
-                body,
-                expires,
-            });
-        }
-    }
-}
-
-pub(super) struct BranchUpdate {
-    route: Announcement,
-    body: Box<[u8]>,
-    expires: Instant,
-}
-
-impl BranchUpdate {
-    pub(super) fn send(self, router: &Router<'_, Connected<'_>>) {
-        let request = Request {
-            target: self.route.origin,
-            border: self.route.border,
-            budget: self.route.budget,
-            attempt: self.route.attempt,
-            payload: &self.body,
-        };
-        if let Some(frame) = Frame::Branch(request).encode() {
-            router
-                .links
-                .send(self.route.upstream.link, frame, self.expires);
-        }
-    }
+    renewal: Renewal,
 }
 
 #[derive(Default)]
@@ -321,7 +248,7 @@ impl Receives {
         upstream: Edge,
         relay: Member,
         now: Instant,
-    ) -> Option<Vec<BranchUpdate>> {
+    ) -> Option<Vec<Update>> {
         let installed = self
             .installed
             .get_mut(&Key::new(endpoint, source.publisher.publication))?;
@@ -340,7 +267,7 @@ impl Receives {
         installed.window = None;
         links.retire_routed_wan_receive(upstream.network, window);
         let mut updates = Vec::new();
-        installed.withdraw(&mut updates, now);
+        installed.renewal.withdraw(&mut updates, now);
         Some(updates)
     }
 
@@ -351,13 +278,10 @@ impl Receives {
         local_member: Member,
         protected: &media_protection::Receivers,
         now: Instant,
-    ) -> (Vec<BranchUpdate>, media_branch::Outputs<'a>) {
+    ) -> (Vec<Update>, media_branch::Outputs<'a>) {
         let mut next = BTreeMap::new();
         let mut updates = Vec::new();
         let mut outputs = media_branch::Outputs::new();
-        let Some(renew_at) = now.checked_add(RENEW) else {
-            return (updates, outputs);
-        };
         for Plan {
             key,
             offer,
@@ -433,13 +357,8 @@ impl Receives {
                 viewer_only: pin_ingress,
                 base_only: false,
                 drained: None,
-                next_renew: now,
-                last_sent_permit: None,
-                announced: None,
+                renewal: Renewal::default(),
             });
-            if installed.upstream.link != upstream.link {
-                installed.next_renew = now;
-            }
             // A cold full receive can start mid-frame. Keep the warm base leg
             // carrying playback instead of splicing an arbitrary suffix into it.
             installed.viewer_only = pin_ingress;
@@ -455,11 +374,9 @@ impl Receives {
                         .is_some_and(|links| protected.fresh_on(links, source, upstream, now));
             let window = receive(actor, &mut installed, source, upstream, offer.expires, now);
             installed.upstream = upstream;
-            if installed.announced.as_ref().is_some_and(|old| {
-                Some(old.ack.window) != window || old.upstream.link != upstream.link
-            }) {
-                installed.withdraw(&mut updates, now);
-            }
+            installed
+                .renewal
+                .retain(upstream, window, &mut updates, now);
             if let Some(window) = window
                 && let Some(input) = actor
                     .links
@@ -473,32 +390,21 @@ impl Receives {
                 {
                     source.refresh_track_ladder(track, offer.expires, now);
                 }
-                if (now >= installed.next_renew
-                    || installed.last_sent_permit != Some(offer.issued_ms))
-                    && let Some(body) = media_branch::encode(
-                        Row::new(offer.descriptor, offer.permit.into()),
-                        ack,
-                        journey.visited.clone(),
-                        None,
-                    )
-                {
-                    let route = Announcement {
+                let _ = installed.renewal.announce(
+                    Announcement {
                         upstream,
                         origin,
                         border: journey.border,
                         budget: journey.budget,
                         attempt: journey.attempt,
                         ack,
-                    };
-                    installed.announced = Some(route);
-                    updates.push(BranchUpdate {
-                        route,
-                        body,
-                        expires: offer.expires.min(renew_at),
-                    });
-                    installed.next_renew = renew_at;
-                    installed.last_sent_permit = Some(offer.issued_ms);
-                }
+                    },
+                    offer,
+                    &journey.visited,
+                    None,
+                    now,
+                    &mut updates,
+                );
                 if !children.is_empty()
                     && let Some((input, deadline, lineage)) = input.transit(source)
                     && let Some(lineage) = lineage.extend(local_member.node)
@@ -565,7 +471,6 @@ fn receive(
     }
     installed.source = source;
     installed.upstream = upstream;
-    installed.next_renew = now;
     if installed.base_only || addresses.is_empty() {
         return None;
     }
@@ -588,10 +493,10 @@ fn retire(
     actor: &mut ControllerActor,
     key: Key,
     mut installed: Installed,
-    updates: &mut Vec<BranchUpdate>,
+    updates: &mut Vec<Update>,
     now: Instant,
 ) {
-    installed.withdraw(updates, now);
+    installed.renewal.withdraw(updates, now);
     if let Some(window) = installed.window
         && let Some(links) = &mut actor.links
     {

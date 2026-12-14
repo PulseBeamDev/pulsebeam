@@ -32,6 +32,7 @@ use super::{
     Connected, Link, Member, RegionTree,
     forwarding::{Links, Router},
     frames::{Frame, HOPS, Request},
+    media_client::Demand,
     media_permit::{self, permit_check},
     media_read::Row,
 };
@@ -42,7 +43,7 @@ mod tests;
 
 pub(super) use protection::ProtectionPath;
 
-pub(super) const RENEW: Duration = Duration::from_millis(250);
+const RENEW: Duration = Duration::from_millis(250);
 const TTL: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 32 * 1024;
 
@@ -56,29 +57,165 @@ struct Wire {
     protection: Option<ProtectionPath>,
 }
 
-impl Wire {
-    fn encode(&self) -> Option<Box<[u8]>> {
-        if !(1..=HOPS as usize).contains(&self.visited.len()) {
-            return None;
-        }
-        let bytes = serde_json::to_vec(self).ok()?;
-        (bytes.len() <= MAX_BYTES).then_some(bytes.into_boxed_slice())
-    }
-}
-
 pub(super) fn encode(
     row: Row,
     ack: WanLiveRouteAck,
     visited: Vec<Member>,
     protection: Option<ProtectionPath>,
 ) -> Option<Box<[u8]>> {
-    Wire {
+    if !(1..=HOPS as usize).contains(&visited.len()) {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&Wire {
         row,
         ack: ack.into(),
         visited,
         protection,
+    })
+    .ok()?;
+    (bytes.len() <= MAX_BYTES).then_some(bytes.into_boxed_slice())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Permit<'a> {
+    pub(super) source: WanSourceWindow,
+    pub(super) descriptor: &'a Track,
+    pub(super) signed: &'a [u8],
+    pub(super) issued_ms: u64,
+    pub(super) expires: Instant,
+}
+
+impl<'a> From<&'a Lease> for Permit<'a> {
+    fn from(lease: &'a Lease) -> Self {
+        Self {
+            source: lease.source,
+            descriptor: &lease.descriptor,
+            signed: &lease.permit,
+            issued_ms: lease.issued_ms,
+            expires: if lease.protection.is_some() {
+                lease.expires
+            } else {
+                lease.permit_deadline
+            },
+        }
     }
-    .encode()
+}
+
+impl<'a> From<&'a Demand> for Permit<'a> {
+    fn from(demand: &'a Demand) -> Self {
+        Self {
+            source: demand.source,
+            descriptor: &demand.descriptor,
+            signed: &demand.permit,
+            issued_ms: demand.issued_ms,
+            expires: demand.expires,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Announcement {
+    pub(super) upstream: Edge,
+    pub(super) origin: Member,
+    pub(super) border: Option<(Member, Member)>,
+    pub(super) budget: u8,
+    pub(super) attempt: u8,
+    pub(super) ack: WanLiveRouteAck,
+}
+
+struct Sent {
+    route: Announcement,
+    issued_ms: u64,
+    renew_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Renewal(Option<Sent>);
+
+impl Renewal {
+    pub(super) fn retain(
+        &mut self,
+        upstream: Edge,
+        window: Option<pulsebeam_core::fabric::wan::Window>,
+        updates: &mut Vec<Update>,
+        now: Instant,
+    ) {
+        if self.0.as_ref().is_some_and(|sent| {
+            sent.route.upstream != upstream || Some(sent.route.ack.window) != window
+        }) {
+            self.withdraw(updates, now);
+        }
+    }
+
+    pub(super) fn announce(
+        &mut self,
+        route: Announcement,
+        permit: Permit<'_>,
+        visited: &[Member],
+        protection: Option<&ProtectionPath>,
+        now: Instant,
+        updates: &mut Vec<Update>,
+    ) -> Option<()> {
+        if self.0.as_ref().is_some_and(|sent| {
+            sent.route == route && sent.issued_ms == permit.issued_ms && now < sent.renew_at
+        }) {
+            return Some(());
+        }
+        let renew_at = now.checked_add(RENEW)?;
+        let body = encode(
+            Row::new(permit.descriptor, permit.signed.into()),
+            route.ack,
+            visited.to_vec(),
+            protection.cloned(),
+        )?;
+        self.0 = Some(Sent {
+            route,
+            issued_ms: permit.issued_ms,
+            renew_at,
+        });
+        updates.push(Update {
+            route,
+            body,
+            expires: permit.expires.min(renew_at),
+        });
+        Some(())
+    }
+
+    pub(super) fn withdraw(&mut self, updates: &mut Vec<Update>, now: Instant) {
+        if let Some(Sent { route, .. }) = self.0.take()
+            && let Some(body) = withdraw(route.ack)
+            && let Some(expires) = now.checked_add(RENEW)
+        {
+            updates.push(Update {
+                route,
+                body,
+                expires,
+            });
+        }
+    }
+}
+
+pub(super) struct Update {
+    route: Announcement,
+    body: Box<[u8]>,
+    expires: Instant,
+}
+
+impl Update {
+    pub(super) fn send(self, router: &Router<'_, Connected<'_>>) {
+        let request = Request {
+            target: self.route.origin,
+            border: self.route.border,
+            budget: self.route.budget,
+            attempt: self.route.attempt,
+            payload: &self.body,
+        };
+        if let Some(frame) = Frame::Branch(request).encode() {
+            router
+                .links
+                .send(self.route.upstream.link, frame, self.expires);
+        }
+    }
 }
 
 // Renewals are JSON objects; zero distinguishes a compact exact-ACK withdrawal.

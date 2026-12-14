@@ -298,10 +298,7 @@ impl Routing {
                 borders: &self.borders,
             },
         };
-        for withdrawal in withdrawals {
-            withdrawal.send(&router);
-        }
-        for withdrawal in protected {
+        for withdrawal in withdrawals.into_iter().chain(protected) {
             withdrawal.send(&router);
         }
         true
@@ -689,10 +686,11 @@ impl Routing {
             self.media_sends
                 .announce_paths(&router, self.media_branches.iter(), links, now);
         }
-        for update in updates {
-            update.send(&router);
-        }
-        for update in protected_updates.into_iter().chain(receiver_updates) {
+        for update in updates
+            .into_iter()
+            .chain(protected_updates)
+            .chain(receiver_updates)
+        {
             update.send(&router);
         }
     }
