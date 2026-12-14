@@ -341,20 +341,6 @@ impl LiveRelays {
             .any(|path| path.input == input && path.tx.matches_refresh(request, now))
     }
 
-    pub(crate) fn rtx_writer(
-        &self,
-        input: LiveNetworkChild,
-        request: &crate::link::wan_host::RepairRequest,
-        now: Instant,
-    ) -> Option<&WanTx> {
-        self.branches
-            .iter()
-            .flat_map(|branch| &branch.paths)
-            .find_map(|path| {
-                (path.input == input && path.tx.matches_repair(request, now)).then_some(&path.tx)
-            })
-    }
-
     fn exact_path(branches: &[Branch], route: &CompiledLiveRelay, now: Instant) -> bool {
         route.tx.is_live()
             && branches.iter().any(|branch| {

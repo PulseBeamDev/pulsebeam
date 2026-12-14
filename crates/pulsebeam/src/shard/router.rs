@@ -2374,56 +2374,6 @@ impl ShardRuntime {
             .is_some_and(|source| source.ingress.authorizes(ingress))
     }
 
-    pub(super) fn answer_wan_rtx(
-        &self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        owner: crate::link::wan_host::FeedbackOwner,
-        request: crate::link::wan_host::RepairRequest,
-    ) -> Option<()> {
-        use crate::link::wan_host::FeedbackOwner;
-        let bound = self.fabric_sources.get(&source)?;
-        let position = request.position();
-        let (writer, ingress) = match (owner, &bound.ingress) {
-            (
-                FeedbackOwner::Publisher(publisher),
-                FabricIngress::Publisher {
-                    publisher_sends, ..
-                },
-            ) => {
-                let found = publisher_sends.iter().find(|hop| {
-                    hop.route.publisher == publisher && hop.route.tx.matches_repair(&request, now)
-                })?;
-                (&found.route.tx, None)
-            }
-            (
-                FeedbackOwner::Transit(input),
-                FabricIngress::Network {
-                    children, relays, ..
-                },
-            ) => {
-                if !input.window.contains(position) {
-                    return None;
-                }
-                let child = children
-                    .iter()
-                    .find(|child| child.spec == input && child.binding.cutoff.is_live())?;
-                (
-                    relays.rtx_writer(input, &request, now)?,
-                    Some(child.ingress),
-                )
-            }
-            _ => return None,
-        };
-        if let Some((original, expires)) = bound.fanout.cached_peer_image(position, ingress, now) {
-            tracing::debug!(target: "pulsebeam::link::wan_host::repair", position, "WAN repair cache hit");
-            writer.send_rtx(request, now, expires, original.clone());
-        } else {
-            writer.repair_miss(&request, now);
-        }
-        Some(())
-    }
-
     pub(super) fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,

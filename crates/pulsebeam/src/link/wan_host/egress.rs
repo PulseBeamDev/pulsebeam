@@ -133,6 +133,7 @@ struct Sent {
 
 struct ActiveRtx {
     stream: wan::RepairStream,
+    upstream: Option<super::installation::RepairUpstream>,
     sequence: u16,
 }
 
@@ -307,13 +308,7 @@ pub(crate) enum FeedbackOwner {
 pub(crate) struct FeedbackRequest {
     pub owner: FeedbackOwner,
     pub shard: crate::id::ShardId,
-    pub kind: Feedback,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum Feedback {
-    Nack(RepairRequest),
-    Pli(RefreshRequest),
+    pub refresh: RefreshRequest,
 }
 
 #[derive(Clone, Debug)]
@@ -331,18 +326,6 @@ impl RefreshRequest {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct RepairRequest {
-    scope: Scope,
-    request: wan::Repair<Window>,
-}
-
-impl RepairRequest {
-    pub(crate) fn position(&self) -> u64 {
-        self.request.position()
-    }
-}
-
 enum FeedbackSink {
     Shard(Box<FeedbackTarget>),
     Warm {
@@ -352,8 +335,6 @@ enum FeedbackSink {
 }
 
 pub(crate) struct FeedbackTarget {
-    pub pli: bool,
-    pub rtx: Option<NonZeroU32>,
     pub owner: FeedbackOwner,
     pub shard: crate::id::ShardId,
     pub tx: LinkTx<ShardFrame>,
@@ -361,6 +342,7 @@ pub(crate) struct FeedbackTarget {
 
 pub(crate) struct SendAck {
     pub window: Window,
+    pub rtx: Option<NonZeroU32>,
     pub feedback: Option<FeedbackTarget>,
 }
 
@@ -368,6 +350,7 @@ impl From<Window> for SendAck {
     fn from(window: Window) -> Self {
         Self {
             window,
+            rtx: None,
             feedback: None,
         }
     }
@@ -395,13 +378,6 @@ pub(crate) struct WanTx {
     deadline: Option<wan::LiveDeadline>,
     class: Class,
     sender: pulsebeam_queue::Sender<Media>,
-    repair: Option<Box<RepairTx>>,
-}
-
-#[derive(Clone)]
-struct RepairTx {
-    sender: pulsebeam_queue::Sender<Media>,
-    upstream: Option<super::installation::RepairUpstream>,
 }
 
 impl PartialEq for WanTx {
@@ -450,7 +426,6 @@ impl SendFixture {
             deadline: None,
             class: media_class(window.profile().default_service(), Purpose::Live, false),
             sender,
-            repair: None,
         };
         (Self { links, receiver }, peer, tx)
     }
@@ -563,53 +538,6 @@ impl WanTx {
         self.matches_feedback(request.scope, now)
     }
 
-    pub(crate) fn matches_repair(&self, request: &RepairRequest, now: Instant) -> bool {
-        self.repair.is_some()
-            && self.matches_feedback(request.scope, now)
-            && self.covers(request.position())
-    }
-
-    pub(crate) fn send_rtx(
-        &self,
-        request: RepairRequest,
-        now: Instant,
-        expires: Instant,
-        packet: OwnedPacket,
-    ) {
-        let deadline = expires.min(request.scope.deadline).min(self.expires());
-        if now >= deadline || !self.matches_repair(&request, now) {
-            return;
-        }
-        if let Some(repair) = &self.repair {
-            let _ = repair.sender.try_send(Media {
-                scope: Scope {
-                    deadline,
-                    ..request.scope
-                },
-                queued_at: now,
-                position: request.position(),
-                packet,
-                mode: MediaMode::Rtx(Box::new(request.request)),
-                repair_until: None,
-            });
-        }
-    }
-
-    pub(crate) fn repair_miss(&self, request: &RepairRequest, now: Instant) {
-        if self.matches_repair(request, now)
-            && let Some(upstream) = self
-                .repair
-                .as_ref()
-                .and_then(|repair| repair.upstream.as_ref())
-        {
-            upstream.request(
-                request.position(),
-                request.scope.deadline.min(self.expires()),
-                &self.cutoff,
-            );
-        }
-    }
-
     pub(crate) fn covers(&self, position: u64) -> bool {
         match self.purpose {
             Purpose::Live => self.window.contains(position),
@@ -702,10 +630,7 @@ impl WanTx {
                 position,
                 packet,
                 mode: MediaMode::Live(omitted),
-                repair_until: repair_until.filter(|_| {
-                    self.purpose == Purpose::Live
-                        && self.window.profile() != pulsebeam_core::fabric::Profile::Data
-                }),
+                repair_until: repair_until.filter(|_| self.purpose == Purpose::Live),
             })
             .is_ok();
         if self.class == Class::LowDelay {
@@ -802,19 +727,6 @@ impl Commands {
             deadline: deadline.clone(),
             class,
             sender: self.media[class].clone(),
-            repair: acknowledged
-                .feedback
-                .as_ref()
-                .and_then(|target| target.rtx)
-                .map(|_| {
-                    Box::new(RepairTx {
-                        sender: self.media[Class::Repair].clone(),
-                        upstream: match &parent {
-                            Some(SendParent::Transit { repair, .. }) => repair.clone(),
-                            _ => None,
-                        },
-                    })
-                }),
         };
         let pending = PendingTx {
             tx: Some(tx),
@@ -949,6 +861,22 @@ impl Egress {
         inbox.budget.send_replace(budget);
     }
 
+    fn enqueue(&mut self, class: Class, media: Media) -> bool {
+        let (omitted, extra) = match media.mode {
+            MediaMode::Live(omitted) => (omitted, 0),
+            MediaMode::Rtx(_) => (None, size_of::<u16>()),
+        };
+        let Ok(bytes) = Window::protected_len(&media.packet, omitted) else {
+            return false;
+        };
+        self.queued.push(
+            class,
+            media.scope.window.ssrc(),
+            bytes.saturating_add(extra),
+            media,
+        )
+    }
+
     fn stage_media(&mut self, now: Instant) {
         for class in Class::ALL {
             for _ in 0..BUDGET {
@@ -965,23 +893,10 @@ impl Egress {
                     }
                     continue;
                 };
-                let (required, omitted, extra) = match media.mode {
-                    MediaMode::Live(omitted) => (route.class, omitted, 0),
-                    MediaMode::Rtx(_) if route.rtx.is_some() => {
-                        (Class::Repair, None, size_of::<u16>())
-                    }
-                    MediaMode::Rtx(_) => continue,
-                };
-                if required != class {
+                if route.class != class {
                     continue;
                 }
-                let window = media.scope.window;
-                let Ok(cost) = Window::protected_len(&media.packet, omitted) else {
-                    continue;
-                };
-                let cost = cost.saturating_add(extra);
-                if !self.queued.push(class, window.ssrc(), cost, media) && class == Class::LowDelay
-                {
+                if !self.enqueue(class, media) && class == Class::LowDelay {
                     opus_egress_event("fabric_wan_opus_schedule_full");
                 }
             }
@@ -1049,6 +964,9 @@ impl Egress {
         else {
             return;
         };
+        if active.rtx.is_none() && scope.window.profile() == pulsebeam_core::fabric::Profile::Data {
+            return;
+        }
         let std::collections::btree_map::Entry::Vacant(slot) = active.history.entry(position)
         else {
             return;
@@ -1133,7 +1051,7 @@ impl Egress {
 
 impl WanHost {
     pub(super) fn dispatch_feedback(
-        &self,
+        &mut self,
         now: Instant,
         observed: ReceiveTime,
         requests: Vec<wan::Feedback<Window>>,
@@ -1157,9 +1075,6 @@ impl WanHost {
             else {
                 continue;
             };
-            let Some(target) = &active.feedback else {
-                continue;
-            };
             let deadline = repair_limit.min(Instant::from_std(active.expires()));
             if now >= deadline {
                 continue;
@@ -1169,33 +1084,47 @@ impl WanHost {
                 window,
                 deadline,
             };
-            if matches!(request, wan::Feedback::Pli(_)) {
-                tracing::debug!(peer=?self.id,?window,"Received live WAN PLI");
+            if let wan::Feedback::Nack(request) = request {
+                let Some(rtx) = &active.rtx else {
+                    continue;
+                };
+                let position = request.position();
+                let Some(sent) = active.history.get(&position) else {
+                    if let Some(upstream) = &rtx.upstream {
+                        upstream.request(position, deadline, &active.cutoff);
+                    }
+                    continue;
+                };
+                let deadline = deadline.min(sent.expires);
+                if now >= deadline {
+                    continue;
+                }
+                let media = Media {
+                    scope: Scope { deadline, ..scope },
+                    queued_at: now,
+                    position,
+                    packet: sent.packet.clone(),
+                    mode: MediaMode::Rtx(Box::new(request)),
+                    repair_until: None,
+                };
+                self.egress.enqueue(Class::Repair, media);
+                continue;
             }
-            let refresh = || RefreshRequest {
+            let refresh = RefreshRequest {
                 scope,
                 downstream: active.cutoff.clone(),
             };
-            let target = match target {
-                FeedbackSink::Warm { window, sender } => {
-                    if matches!(request, wan::Feedback::Pli(_)) {
-                        let _ = sender.try_send(Command::Pli(Box::new(
-                            super::installation::Pli::Warm {
-                                window: *window,
-                                downstream: refresh(),
-                            },
-                        )));
-                    }
+            let target = match &active.feedback {
+                Some(FeedbackSink::Warm { window, sender }) => {
+                    let _ =
+                        sender.try_send(Command::Pli(Box::new(super::installation::Pli::Warm {
+                            window: *window,
+                            downstream: refresh,
+                        })));
                     continue;
                 }
-                FeedbackSink::Shard(target) => target,
-            };
-            let kind = match request {
-                wan::Feedback::Nack(request) if active.rtx.is_some() => {
-                    Feedback::Nack(RepairRequest { scope, request })
-                }
-                wan::Feedback::Pli(_) if target.pli => Feedback::Pli(refresh()),
-                _ => continue,
+                Some(FeedbackSink::Shard(target)) => target,
+                None => continue,
             };
             let expires = LinkTime::from_nanos(
                 u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
@@ -1205,7 +1134,7 @@ impl WanHost {
                 ShardFrame::WanFeedback(Box::new(FeedbackRequest {
                     owner: target.owner,
                     shard: target.shard,
-                    kind,
+                    refresh,
                 })),
                 observed,
                 expires,
@@ -1222,8 +1151,7 @@ impl WanHost {
         else {
             return;
         };
-        if target.pli
-            && matches!(target.owner, FeedbackOwner::Publisher(_))
+        if matches!(target.owner, FeedbackOwner::Publisher(_))
             && let Some(request) = primary.refresh(position, deadline)
         {
             let expires = LinkTime::from_nanos(
@@ -1234,7 +1162,7 @@ impl WanHost {
                 ShardFrame::WanFeedback(Box::new(FeedbackRequest {
                     owner: target.owner,
                     shard: target.shard,
-                    kind: Feedback::Pli(request),
+                    refresh: request,
                 })),
                 expires,
             );
@@ -1318,15 +1246,12 @@ impl WanHost {
         if spec.direction != Direction::Send
             || window != acknowledged.window
             || !allowed_parent
-            || acknowledged.feedback.as_ref().is_some_and(|target| {
-                spec.purpose != Purpose::Live
-                    || (target.rtx.is_some()
-                        && window.profile() != pulsebeam_core::fabric::Profile::Data)
-                    || (target.pli
-                        && !crate::route::fabric::network_repair::supports_media_refresh(
-                            window.profile(),
-                        ))
-            })
+            || (spec.purpose != Purpose::Live
+                && (acknowledged.feedback.is_some() || acknowledged.rtx.is_some()))
+            || (acknowledged.rtx.is_some()
+                && window.profile() != pulsebeam_core::fabric::Profile::Data)
+            || (acknowledged.feedback.is_some()
+                && !crate::route::fabric::network_repair::supports_media_refresh(window.profile()))
             || !cutoff.is_live()
             || report.is_closed()
             || self.egress.routes.contains_key(&window.ssrc())
@@ -1402,9 +1327,7 @@ impl WanHost {
             }
         };
         let repair = acknowledged
-            .feedback
-            .as_ref()
-            .and_then(|target| target.rtx)
+            .rtx
             .map(|alias| (alias, window.payload_types()));
         let rtx =
             match self
@@ -1413,6 +1336,10 @@ impl WanHost {
             {
                 Ok(stream) => stream.map(|stream| ActiveRtx {
                     stream,
+                    upstream: match &parent {
+                        Some(SendParent::Transit { repair, .. }) => repair.clone(),
+                        _ => None,
+                    },
                     sequence: 0,
                 }),
                 Err(error) => {
@@ -1448,13 +1375,7 @@ impl WanHost {
                 history: BTreeMap::new(),
             },
         );
-        let accepted = replay.is_none_or(|media| {
-            Window::protected_len(&media.packet, None).is_ok_and(|cost| {
-                self.egress
-                    .queued
-                    .push(Class::Repair, window.ssrc(), cost, media)
-            })
-        });
+        let accepted = replay.is_none_or(|media| self.egress.enqueue(Class::Repair, media));
         if !accepted || report.send(Ok(())).is_err() {
             self.egress.routes.remove(&window.ssrc());
             self.driver.retire(route);

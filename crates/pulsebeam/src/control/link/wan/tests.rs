@@ -74,15 +74,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .unwrap();
     let (port, mut mailbox) = control.create_port().unwrap();
-    let (writer_port, mut writer_mailbox) = control.create_port().unwrap();
-    let (_, writer) = control
-        .bind_send(Destination {
-            port: writer_port,
-            tag: pulsebeam_link::DeliveryTag::from_raw(0),
-        })
-        .unwrap();
     let mut links = Links::new(control, vec![port], origin);
-    links.set_wan_writers(vec![writer]);
     let address = "127.0.0.1:0".parse().unwrap();
     let (sender_host, sender) = wan_host::Service::bind(address, origin, None)
         .await
@@ -366,56 +358,25 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             && image.position == start && image.image.same_content(&packet))
     );
 
-    let at = |offset| {
-        OwnedPacket::new(
-            Header {
-                sequence: packet.header().sequence + offset,
-                ..packet.header()
-            },
-            &[],
-            vec![1; 64].into(),
-        )
-        .unwrap()
-    };
-    assert!(tx.try_send(Instant::now(), deadline, start + 2, at(2)));
-    let mut feedback = Vec::new();
+    // The original reached this ingress, but a downstream consumer missed
+    // it. Request it on the exact live parent without a shard repair writer.
+    links.wan[&peer]
+        .commands
+        .repair_upstream(child, live_cutoff.clone())
+        .request(start, deadline, &send_cutoff);
     assert!(
-        pulsebeam_runtime::time::timeout(timeout, writer_mailbox.readable())
+        pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
             .await
             .unwrap()
     );
-    assert_eq!(writer_mailbox.try_recv_batch(&mut feedback, 1), 1);
-    let ShardFrame::WanFeedback(feedback) = feedback.pop().unwrap().packet else {
-        panic!("exact protected feedback expected");
+    assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
+    let ShardFrame::FabricWanImage(repaired) = frames.pop().unwrap().packet else {
+        panic!("media expected");
     };
-    assert!(
-        matches!(feedback.owner,wan_host::FeedbackOwner::Publisher(owner) if owner==source.publisher)
-    );
-    let wan_host::Feedback::Nack(request) = feedback.kind else {
-        panic!("expected NACK")
-    };
-    assert_eq!(request.position(), start + 1);
-    assert!(tx.matches_repair(&request, Instant::now()));
-    let expected = at(1);
-    tx.send_rtx(request, Instant::now(), deadline, expected.clone());
-    let repaired = pulsebeam_runtime::time::timeout(timeout, async {
-        loop {
-            assert!(mailbox.readable().await);
-            mailbox.try_recv_batch(&mut frames, 1);
-            let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
-                panic!("media expected");
-            };
-            if image.position == start + 1 {
-                break image;
-            }
-            assert_eq!(image.position, start + 2);
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(repaired.position, start);
     assert_eq!(repaired.parent().unwrap().ingress, child.ingress);
     assert_eq!(repaired.parent().unwrap().window, live_window);
-    assert!(repaired.image.same_content(&expected));
+    assert!(repaired.image.same_content(&packet));
 
     assert!(live_cutoff.is_live());
 

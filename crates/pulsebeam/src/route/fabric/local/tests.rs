@@ -73,9 +73,8 @@ fn fresh_data_receive_anchor_advances_without_reopening_the_old_window() {
 }
 
 #[test]
-fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
+fn conflicting_network_image_fences_the_original_position() {
     let now = Instant::now();
-    let expiry = now + crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
     let mut fanout = SourceFanout::new(emission());
     let position = (1u64 << 32) | 0x1ffff;
     let original = packet(0x1ffff, &[0x65; 1188]);
@@ -83,31 +82,20 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
     fanout
         .offer_bound_network(now, now, position, parent, original.clone(), None)
         .unwrap();
-    let (cached, deadline) = fanout
-        .cached_peer_image(position, Some(parent), now)
-        .unwrap();
-    assert!(cached.same_content(&original));
-    assert_eq!(deadline, expiry);
-    assert!(fanout.cached_peer_image(position, None, now).is_none());
     assert!(
         fanout
-            .cached_peer_image(position, Some(NonZeroU64::MAX), now)
-            .is_none()
+            .transit(position)
+            .unwrap()
+            .packet
+            .image
+            .same_content(&original)
     );
-    assert!(
-        fanout
-            .cached_peer_image(0x1ffff, Some(parent), now)
-            .is_none()
-    );
+    assert!(fanout.transit(0x1ffff).is_none());
     let duplicate = now + Duration::from_millis(60);
     fanout
         .offer_bound_network(duplicate, duplicate, position, parent, original, None)
         .unwrap();
-    assert!(
-        fanout
-            .cached_peer_image(position, Some(parent), expiry)
-            .is_none()
-    );
+    assert_eq!(fanout.transit(position).unwrap().packet.arrival, now);
 
     assert_eq!(
         fanout.offer_bound_network(
@@ -120,11 +108,7 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
         ),
         Err(Rejection::Conflict)
     );
-    assert!(
-        fanout
-            .cached_peer_image(position, Some(parent), duplicate)
-            .is_none()
-    );
+    assert!(fanout.transit(position).is_none());
 }
 
 #[test]

@@ -578,23 +578,6 @@ impl SourceFanout {
             && self.fates.contains_key(&sequence)
     }
 
-    pub(crate) fn cached_peer_image(
-        &self,
-        sequence: u64,
-        ingress: Option<NonZeroU64>,
-        now: Instant,
-    ) -> Option<(&OwnedPacket, Instant)> {
-        if self.fenced {
-            return None;
-        }
-        let frozen = self.fates.get(&sequence)?;
-        let expires = frozen
-            .packet
-            .deadline(super::network_repair::MAX_REPAIR_LIFETIME)?;
-        (now >= frozen.packet.arrival && now < expires && frozen.live_ingress == ingress)
-            .then_some((&frozen.packet.image, expires))
-    }
-
     pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
         self.branches
             .iter()

@@ -478,6 +478,17 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
 
     let (cached, deadline) = onward.egress.emitted(now, &parent, position).unwrap();
     assert!(cached.same_content(&packet));
+    assert!(
+        onward
+            .egress
+            .emitted(now, &parent, position - (1 << 32))
+            .is_none()
+    );
+    let other = ParentSend {
+        cutoff: onward_control.reserve_wan_send(onward.id).unwrap(),
+        window: downstream,
+    };
+    assert!(onward.egress.emitted(now, &other, position).is_none());
     assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
     assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 

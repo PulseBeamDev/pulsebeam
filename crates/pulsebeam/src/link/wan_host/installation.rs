@@ -118,7 +118,7 @@ pub(crate) struct RepairUpstream {
 }
 
 impl RepairUpstream {
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         position: u64,
         expires: Instant,

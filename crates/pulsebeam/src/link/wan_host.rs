@@ -39,8 +39,8 @@ mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
 pub(crate) use egress::{
-    Feedback, FeedbackOwner, FeedbackRequest, FeedbackTarget, ParentSend, PendingTx,
-    RefreshRequest, RepairRequest, SendAck, SendParent, SendPolicy, WanTx,
+    FeedbackOwner, FeedbackRequest, FeedbackTarget, ParentSend, PendingTx, RefreshRequest, SendAck,
+    SendParent, SendPolicy, WanTx,
 };
 pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand, RefreshPort};
 use installation::{Command, Pending};

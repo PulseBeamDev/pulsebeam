@@ -605,15 +605,13 @@ impl Links {
     ) -> Result<wan_host::SendAck, BindError> {
         let pli =
             crate::route::fabric::network_repair::supports_media_refresh(ack.window.profile());
-        let feedback = if ack.rtx.is_some() || pli {
+        let feedback = if pli {
             let tx = self
                 .wan_writers
                 .get(shard.index())
                 .filter(|tx| tx.is_live())
                 .ok_or(BindError::Closed)?;
             Some(wan_host::FeedbackTarget {
-                rtx: ack.rtx,
-                pli,
                 shard,
                 owner,
                 tx: tx.clone(),
@@ -623,6 +621,7 @@ impl Links {
         };
         Ok(wan_host::SendAck {
             window: ack.window,
+            rtx: ack.rtx,
             feedback,
         })
     }

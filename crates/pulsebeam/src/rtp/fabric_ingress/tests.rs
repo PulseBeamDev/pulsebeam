@@ -641,11 +641,7 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     assert_eq!(packet.arrival, now);
     assert_eq!(packet.image.header().timestamp, 0x7123_4567);
     assert_eq!(packet.image.source_protected_bytes(), NonZeroU16::new(100));
-    let mut peer = crate::route::fabric::local::SourceFanout::new(
-        crate::route::fabric::local::Emission::new(Profile::H264, &[]).unwrap(),
-    );
-    peer.offer_export(now, packet.clone(), now.into(), &identity)
-        .unwrap();
+
     assert!(matches!(
         input(retry, 3, &[], 0).admit(&mut identity, retry, no_sample),
         Ok(Admission::Padding)
@@ -654,15 +650,7 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
         input(retry, u16::MAX, b"original", 100).admit(&mut identity, retry, no_sample),
         Err(Rejected::Stale)
     ));
-    let later = now.checked_add(Duration::from_millis(121)).unwrap();
-    let (original, expiry) = peer
-        .cached_peer_image(packet.position, None, later)
-        .unwrap();
-    assert_eq!(original.payload().as_ptr(), packet.image.payload().as_ptr());
-    assert!(
-        peer.cached_peer_image(packet.position, None, expiry)
-            .is_none()
-    );
+    assert_eq!(duplicate.image.payload(), b"original");
     assert!(matches!(
         input(retry, 4, b"new", 120).admit(&mut identity, retry, |arrival, _| {
             assert_eq!(arrival, retry);

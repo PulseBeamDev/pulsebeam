@@ -207,38 +207,8 @@ impl ShardCore {
         now: Instant,
         request: crate::link::wan_host::FeedbackRequest,
     ) {
-        use crate::link::wan_host::Feedback;
-        match request.kind {
-            Feedback::Nack(nack) => self.on_wan_rtx(now, request.owner, nack),
-            Feedback::Pli(pli) => {
-                self.execution
-                    .forward_peer_media_refresh(request.owner, pli, now);
-            }
-        }
-    }
-
-    fn on_wan_rtx(
-        &mut self,
-        now: Instant,
-        owner: crate::link::wan_host::FeedbackOwner,
-        request: crate::link::wan_host::RepairRequest,
-    ) {
-        use crate::link::wan_host::FeedbackOwner;
-        let source = match owner {
-            FeedbackOwner::Publisher(publisher) => publisher
-                .data_publisher()
-                .and_then(|publisher| self.execution.authorized_data_publisher_source(publisher))
-                .map(|(_, source)| source),
-            FeedbackOwner::Transit(parent) => self
-                .execution
-                .runtime
-                .network_fabric_source(parent.destination),
-        };
-        if let Some(source) = source {
-            self.execution
-                .runtime
-                .answer_wan_rtx(source, now, owner, request);
-        }
+        self.execution
+            .forward_peer_media_refresh(request.owner, request.refresh, now);
     }
 
     pub(super) fn on_network_fabric(
@@ -1029,16 +999,6 @@ impl ShardExecution {
             PublisherSendChange::Retire(route) => self.runtime.retire_publisher_send(&route),
         };
         let _ = result.send(accepted);
-    }
-
-    fn authorized_data_publisher_source(
-        &mut self,
-        identity: crate::route::fabric::DataPublisher,
-    ) -> Option<(ParticipantHandle, FabricSourceHandle)> {
-        let (publisher, track, _) = self.data_publisher(identity)?;
-        let source = self.runtime.data_export(track, publisher)?;
-        (self.runtime.fabric_incarnation(source)? == identity.incarnation)
-            .then_some((publisher, source))
     }
 
     fn authorized_rtp_publisher_source(
