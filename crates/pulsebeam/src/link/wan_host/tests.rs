@@ -956,100 +956,178 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn selected_vp9_uses_the_full_plaintext_budget_without_hop_metadata() {
+async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();
-    let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
+    let (mut onward, _terminal, mut output) = ready_pair().await.unwrap();
+    let (outbound, commands, media) = command_channel(onward.id);
+    onward.commands = Some(commands);
+    onward.egress.inbox = Some(media);
+    let (inbound, commands, _input_media) = command_channel(right.id);
+    right.commands = Some(commands);
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let (port, mut rx) = control.create_port().unwrap();
-    let (_, tx) = control
-        .bind_send(LinkDestination {
-            port,
-            tag: delivery_tag(address),
-        })
-        .unwrap();
-    let child = LiveNetworkChild {
-        ingress: pulsebeam_link::FabricIngress {
-            association: right.id,
-            key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-            purpose: pulsebeam_link::FabricPurpose::Live,
-        },
-        destination: address,
-        publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
-        incarnation: NonZeroU64::MIN,
-        sequence_anchor: start,
-        emission: Emission::new(Profile::Vp9, &[dd]).unwrap(),
-        window,
-    };
+    let mut fabric = crate::fabric::Control::new();
+    let mut spawned = fabric.capture_publication_actor();
+    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "wan");
+    let emission = Emission::new(Profile::Vp9, &[dd]).unwrap();
+    let owner =
+        crate::fabric::Import::new(&fabric, publication, emission, NonZeroU64::MIN, None).unwrap();
+    let mut actor =
+        pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
     let mut now = Instant::now();
     let expires = now + Duration::from_secs(2);
-    let (installed, receipt) = oneshot::channel();
-    let (report, mut active) = oneshot::channel();
-    right.install(
-        now,
-        ReceiveCommand::Live {
-            expires,
-            publication: None,
-            deadline: None,
-            timing: None,
-            activity: None,
-            rtx: None,
-            children: vec![ChildInstall { child, tx, receipt }],
-            report,
-        },
-    );
-    installed.send(Some(child)).unwrap();
-    right.poll(now).unwrap();
-    assert_eq!(active.try_recv().unwrap().unwrap(), window);
-    let spec = WindowSpec {
-        authority: child.incarnation,
-        direction: Direction::Send,
-        start,
-        ssrc,
-        purpose: Purpose::Live,
-        expires: expires.into_std(),
-    };
-    let sender = left
-        .driver
-        .stage(now.into_std(), left.binding(), spec, window)
+    let mut held: Option<crate::fabric::SharedPacket> = None;
+    for generation in [1, 2] {
+        let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
+        let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
+        let (_, tx) = control
+            .bind_send(LinkDestination {
+                port,
+                tag: delivery_tag(address),
+            })
+            .unwrap();
+        let parent = tx.cutoff().unwrap();
+        let child = LiveNetworkChild {
+            ingress: pulsebeam_link::FabricIngress {
+                association: right.id,
+                key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
+                purpose: pulsebeam_link::FabricPurpose::Live,
+            },
+            destination: address,
+            publication,
+            incarnation: NonZeroU64::MIN,
+            sequence_anchor: start,
+            emission,
+            window,
+        };
+        let (installed, receipt) = oneshot::channel();
+        let (report, mut active) = oneshot::channel();
+        right.install(
+            now,
+            ReceiveCommand::Live {
+                expires,
+                publication: Some(inbound.import(owner.clone())),
+                deadline: None,
+                timing: None,
+                activity: None,
+                rtx: None,
+                children: vec![ChildInstall { child, tx, receipt }],
+                report,
+            },
+        );
+        installed.send(Some(child)).unwrap();
+        right.poll(now).unwrap();
+        assert_eq!(active.try_recv().unwrap().unwrap(), window);
+        let spec = WindowSpec {
+            authority: child.incarnation,
+            direction: Direction::Send,
+            start,
+            ssrc,
+            purpose: Purpose::Live,
+            expires: expires.into_std(),
+        };
+        let sender = left
+            .driver
+            .stage(now.into_std(), left.binding(), spec, window)
+            .unwrap();
+        left.driver
+            .activate(now.into_std(), sender, window, spec, None)
+            .unwrap();
+        let downstream =
+            Window::new(Profile::Vp9, start, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
+        let cutoff = output.reserve_wan_send(onward.id).unwrap();
+        let mut pending = outbound
+            .install_send(
+                cutoff.clone(),
+                downstream,
+                downstream,
+                WindowSpec {
+                    ssrc: downstream.ssrc(),
+                    ..spec
+                },
+                SendPolicy::Fixed,
+                Some(SendParent::transit(inbound.upstream(child, parent.clone()))),
+            )
+            .unwrap();
+        onward.poll(now).unwrap();
+        let std::task::Poll::Ready(Some(writer)) = pending.poll() else {
+            panic!("transit writer not ready")
+        };
+        let (result, mut receipt) = oneshot::channel();
+        owner.publisher().source().export(writer.clone(), result);
+        crate::fabric::turn(&mut actor);
+        assert!(receipt.try_recv().unwrap());
+        if let Some(stale) = &held {
+            assert!(!writer.accepts_live(now, stale.as_ref()));
+        }
+        let position = start + u64::from(generation);
+        let packet = FabricPacket::new(
+            Header {
+                profile: Profile::Vp9,
+                marker: true,
+                sequence: u32::try_from(position).unwrap(),
+                timestamp: generation * 9000,
+            },
+            &[Extension {
+                kind: dd,
+                value: &[0xc0, 0, 0],
+            }],
+            vec![1; 1196].into(),
+        )
         .unwrap();
-    left.driver
-        .activate(now.into_std(), sender, window, spec, None)
-        .unwrap();
-    let position = start + 1;
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Vp9,
-            marker: true,
-            sequence: u32::try_from(position).unwrap(),
-            timestamp: 9000,
-        },
-        &[Extension {
-            kind: dd,
-            value: &[0xc0, 0, 0],
-        }],
-        vec![1; 1196].into(),
-    )
-    .unwrap();
-    assert_eq!(Window::protected_len(&packet), Ok(1232));
-    let prepared = left.prepare(now, sender, position, &packet).unwrap();
-    assert!(matches!(
-        submit_paced(&mut left, &mut now, prepared).await,
-        Submission::Accepted { bytes: 1232 }
-    ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
-        .await
-        .unwrap()
-        .unwrap();
-    right.poll(now).unwrap();
-    let mut frames = Vec::new();
-    assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-    assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
-        if image.position == position && image.image.same_content(&packet)
-            && image.image.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
-    );
+        assert_eq!(Window::protected_len(&packet), Ok(1232));
+        let prepared = left.prepare(now, sender, position, &packet).unwrap();
+        assert!(matches!(
+            submit_paced(&mut left, &mut now, prepared).await,
+            Submission::Accepted { bytes: 1232 }
+        ));
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        right.poll(now).unwrap();
+        let mut frames = Vec::new();
+        assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
+        let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
+            panic!("media expected")
+        };
+        assert_eq!(image.position, position);
+        assert!(image.image.same_content(&packet));
+        assert_eq!(
+            image
+                .image
+                .wan_received_bytes()
+                .map(std::num::NonZeroU16::get),
+            Some(1232)
+        );
+        crate::fabric::turn(&mut actor);
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), onward.egress.readable())
+            .await
+            .unwrap();
+
+        // Hold the first copy at B's writer until its A-to-B ticket is revoked.
+        let submitted = onward.socket.counters().submitted_bytes;
+        if generation == 1 {
+            parent.fence();
+            held = Some(image);
+            assert!(!writer.is_live());
+        }
+        onward.drain_media(now);
+        let sent = onward.socket.counters().submitted_bytes - submitted;
+        let route = ParentSend {
+            cutoff,
+            window: downstream,
+        };
+        let emitted = onward.egress.emitted(now, &route, position);
+        if generation == 1 {
+            assert_eq!(sent, 0);
+            assert!(emitted.is_none());
+        } else {
+            assert_eq!(sent, 1232);
+            assert!(emitted.unwrap().0.same_content(&packet));
+        }
+    }
 }
