@@ -19,6 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
+use arc_swap::ArcSwapOption;
 use pulsebeam_core::{
     dd::evidence::{FrameProof, Qualified},
     fabric::Profile,
@@ -429,22 +430,21 @@ impl Drop for Publisher {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "a queued refresh must not keep its own source alive"
+    reason = "the signal must not own its inbox through the pending match"
 )]
 pub(crate) struct RefreshSignal {
-    pending: Option<Sender<Weak<Authority>>>,
+    pending: Option<Weak<ArcSwapOption<Authority>>>,
     measurements: Option<Sender<Measurement>>,
     wake: Waker,
 }
 
 #[allow(
     clippy::disallowed_types,
-    reason = "pending refresh borrows, but never owns, match authority"
+    reason = "one replaceable authority slot per refreshable encoding"
 )]
 pub(crate) struct RefreshInbox {
-    inbox: Option<Receiver<Weak<Authority>>>,
+    inbox: Option<Arc<ArcSwapOption<Authority>>>,
     measurements: Option<Receiver<Measurement>>,
-    deferred: Option<Weak<Authority>>,
 }
 
 pub(crate) struct FabricRefresh {
@@ -476,23 +476,24 @@ impl FabricRefresh {
 }
 
 impl RefreshInbox {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the encoding owns one atomic refresh slot, matches hold only a weak sender"
+    )]
     pub(crate) fn channel(wake: Waker, refresh: bool, measure: bool) -> (RefreshSignal, Self) {
         let (measurements, reports) = measure
             .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
             .unzip();
-        let (pending, inbox) = refresh
-            .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
-            .unzip();
+        let inbox = refresh.then(|| Arc::new(ArcSwapOption::empty()));
         (
             RefreshSignal {
-                pending,
+                pending: inbox.as_ref().map(Arc::downgrade),
                 wake,
                 measurements,
             },
             Self {
                 inbox,
                 measurements: reports,
-                deferred: None,
             },
         )
     }
@@ -504,24 +505,19 @@ impl RefreshInbox {
     pub(crate) fn take(&mut self, unix_now: u64, defer: impl FnOnce() -> bool) -> bool {
         // A receiver can lose the entry requested at installation. Coalesce
         // subsequent demand, but recheck its exact authority at dispatch.
-        let live = |weak: &Weak<Authority>| {
-            weak.upgrade()
-                .is_some_and(|authority| Match(authority).is_live_at(unix_now))
-        };
-        let pending = self
-            .inbox
-            .as_mut()
-            .and_then(|queue| queue.try_recv().ok())
-            .filter(live);
-        let previous = self.deferred.take();
-        let Some(request) = pending.or_else(|| previous.filter(live)) else {
+        let Some(inbox) = &self.inbox else {
             return false;
         };
-        if defer() {
-            self.deferred = Some(request);
+        let current = inbox.load();
+        let Some(request) = current.as_ref() else {
+            return false;
+        };
+        let live = Match(request.clone()).is_live_at(unix_now);
+        if live && defer() {
             return false;
         }
-        true
+        inbox.compare_and_swap(&current, None);
+        live
     }
 }
 
@@ -684,18 +680,32 @@ impl std::fmt::Debug for Match {
 }
 
 impl Match {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "only this match can request a refresh from its source encoding"
-    )]
-    pub(crate) fn request_refresh(&self) {
-        if self.is_live()
-            && let Some(refresh) = self.0.source.0.refresh.as_ref()
-            && let Some(pending) = &refresh.pending
-            && pending.try_send(Arc::downgrade(&self.0)).is_ok()
+    pub(crate) fn request_refresh(&self) -> bool {
+        let Some(refresh) = &self.0.source.0.refresh else {
+            return false;
+        };
+        let Some(slot) = refresh.pending.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        if !self.is_live() {
+            return false;
+        }
+        if slot
+            .load()
+            .as_ref()
+            .is_none_or(|queued| !Match(queued.clone()).is_live())
         {
+            // Recheck the cutoff if a concurrent reader or successor changed the slot.
+            slot.rcu(|current| {
+                if self.is_live() {
+                    Some(self.0.clone())
+                } else {
+                    current.clone()
+                }
+            });
             refresh.wake.wake_by_ref();
         }
+        true
     }
 
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {

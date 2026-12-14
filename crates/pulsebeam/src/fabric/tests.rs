@@ -427,14 +427,19 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     // Enqueue a replacement first; the following old retirement record must
     // not remove the new match that the driver has installed for the pair.
     let replacement = control.try_install(&source, &sink, grant.clone()).unwrap();
+    // Leave an old request in the slot until the new installation asks for entry.
+    original.request_refresh();
     original.revoke();
-    assert!(!refresh.take(0, || false));
     assert!(!held.authority.is_live());
     publisher.publish(packet(2, None));
     turn(&mut service);
     assert!(replacement.is_live());
     assert_ne!(replacement.id(), held.authority.id());
+    original.request_refresh();
     assert!(refresh.take(0, || false));
+    assert!(!refresh.take(0, || false));
+    replacement.request_refresh();
+    assert!(!refresh.take(0, || true));
     assert_eq!(
         subscriber.try_receive().unwrap().authority.id(),
         replacement.id()
@@ -443,6 +448,7 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     drop(publisher);
     assert!(!source.is_live());
     assert!(!replacement.is_live());
+    assert!(!refresh.take(0, || false));
     assert!(control.try_install(&source, &sink, grant.clone()).is_none());
     let successor = actor.publisher(h264(), None, None).unwrap();
     assert_ne!(successor.source().0.key, source.0.key);
