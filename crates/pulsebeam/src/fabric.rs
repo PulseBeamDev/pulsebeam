@@ -39,7 +39,10 @@ use crate::{
 };
 
 mod history;
-pub(crate) use history::{DecodeTargetRateContext, DecodeTargetSample};
+pub(crate) use history::{
+    DecodeTargetRateContext, DecodeTargetSample, dd_structure, final_spatial,
+    spatial_filtered_marker,
+};
 use history::{History, Measurement};
 
 // Queue, prefetch and reordering share slots. Reserve one for fanout and

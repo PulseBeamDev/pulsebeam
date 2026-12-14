@@ -249,7 +249,7 @@ impl LiveBinding {
         &self,
         input: LiveNetworkChild,
         expires: Instant,
-        downstream: Option<RefreshRequest>,
+        downstream: RefreshRequest,
     ) {
         if self.cutoff.is_live()
             && let Some(sender) = &self.feedback
@@ -258,7 +258,7 @@ impl LiveBinding {
                 input,
                 binding: self.cutoff.id(),
                 expires,
-                downstream: downstream.map(RefreshDemand::Peer),
+                downstream: Some(RefreshDemand::Peer(downstream)),
             })));
         }
     }

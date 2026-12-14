@@ -989,11 +989,7 @@ impl Connection {
     pub(crate) fn fabric_video_output_selects(
         &self,
         mid: Mid,
-        source: (
-            TrackHandle,
-            Option<crate::route::fabric::RtpSourceEncoding>,
-            u8,
-        ),
+        source: (TrackHandle, crate::route::fabric::RtpSourceEncoding, u8),
         selected: bool,
         active: bool,
     ) -> bool {
@@ -1517,7 +1513,7 @@ impl Connection {
         mid: Mid,
         scope: pulsebeam_rtc::MediaScope,
         packet: CandidatePacket<'_, '_>,
-        video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
+        video_source: Option<(TrackHandle, crate::route::fabric::RtpSourceEncoding)>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
         use pulsebeam_core::dd::output::Mode;

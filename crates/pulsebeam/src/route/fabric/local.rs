@@ -22,7 +22,7 @@ use pulsebeam_runtime::{
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::{
-    fabric::{Packet, SharedPacket},
+    fabric::{Packet, SharedPacket, spatial_filtered_marker},
     keys::ParticipantHandle,
     rtp::fabric_egress::OutputEvidence,
 };
@@ -172,10 +172,6 @@ impl Emission {
         }
     }
 
-    pub(crate) fn supports_wan_video_projection(self) -> bool {
-        matches!(self.profile, Profile::H264 | Profile::Vp9) && self.carries_video_dd()
-    }
-
     pub(crate) const fn wire_profile(self) -> (u8, u16) {
         (self.profile as u8, self.mask)
     }
@@ -249,7 +245,6 @@ pub struct Offers {
     pub omitted: usize,
     pub suspended: usize,
     pub awaiting_entry: usize,
-    pub(crate) dd_structure: Option<crate::rtp::normalize::StreamFacts>,
 }
 
 impl Offers {
@@ -312,40 +307,6 @@ impl SourceEvidence {
             (qualified, frame)
         }))
     }
-}
-
-// In LxT1 each picture has one frame at each retained spatial layer. The
-// source marker can be on an omitted frame, so terminate at the selected top.
-pub(crate) fn spatial_filtered_marker(
-    qualified: &Qualified,
-    structure: Option<&pulsebeam_core::dd::TemplateDependencyStructure>,
-    target: u8,
-) -> Option<bool> {
-    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
-    let structure = structure?;
-    if structure
-        .templates
-        .iter()
-        .any(|template| template.temporal_id != 0)
-    {
-        return None;
-    }
-    let descriptor = &qualified.descriptor;
-    if !descriptor.end_of_frame {
-        return Some(false);
-    }
-    let spatial = structure
-        .templates
-        .iter()
-        .filter(|template| {
-            template
-                .dtis
-                .get(usize::from(target))
-                .is_some_and(|&dti| dti != NotPresent)
-        })
-        .map(|template| template.spatial_id)
-        .max()?;
-    Some(descriptor.frame_dependencies.spatial_id == spatial)
 }
 
 fn vp9_projection(
@@ -419,40 +380,6 @@ fn qualify_h264_base(
 
 fn measurement_evidence((dd, frame): &(Qualified, FrameStatus)) -> Option<&Qualified> {
     matches!(frame, FrameStatus::Resolved(_)).then_some(dd)
-}
-
-pub(crate) fn dd_structure(
-    profile: Profile,
-    qualified: &Qualified,
-) -> Option<crate::rtp::normalize::StreamFacts> {
-    use crate::rtp::{monitor::MAX_LADDER_TARGETS, normalize::StreamFacts};
-    let descriptor = &qualified.descriptor;
-    let structure = descriptor.attached_structure.as_ref()?;
-    if !descriptor.start_of_frame
-        || !descriptor.frame_dependencies.frame_diffs.is_empty()
-        || (matches!(profile, Profile::H264 | Profile::Vp8) && structure.spatial_layer_count() != 1)
-    {
-        return None;
-    }
-    let facts = StreamFacts::from_structure(structure);
-    if structure.spatial_layer_count() > 1 {
-        let count = usize::from(structure.decode_target_count);
-        let heights = facts.decode_target_heights?;
-        if !(2..=MAX_LADDER_TARGETS).contains(&count)
-            || structure
-                .templates
-                .iter()
-                .any(|template| template.temporal_id != 0)
-            || heights.get(..count)?.contains(&0)
-        {
-            return Some(StreamFacts {
-                decode_targets: Some(1),
-                decode_target_heights: Some([0; MAX_LADDER_TARGETS]),
-                temporal_only: Some(false),
-            });
-        }
-    }
-    Some(facts)
 }
 
 fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) -> bool {
@@ -989,17 +916,7 @@ impl SourceFanout {
         } else {
             None
         };
-        let dd_structure = self
-            .high
-            .is_none_or(|old| old < sequence)
-            .then(|| {
-                qualified
-                    .as_ref()
-                    .filter(|_| self.emission.selects_dd_encoding())
-                    .and_then(measurement_evidence)
-                    .and_then(|dd| dd_structure(self.emission.profile(), dd))
-            })
-            .flatten();
+
         let new_live = original.is_none();
         let interests_through = if new_live {
             interests_through
@@ -1061,10 +978,7 @@ impl SourceFanout {
         if let Some(evidence) = &mut self.evidence {
             evidence.ordered_through = Some(high);
         }
-        let mut report = Offers {
-            dd_structure,
-            ..Offers::default()
-        };
+        let mut report = Offers::default();
         for branch in self.branches.values_mut() {
             branch.discard_stale(now, &self.fates, |_| true);
             if interests_through.is_some_and(|through| branch.interest_start > through) {
@@ -1129,14 +1043,7 @@ impl SourceFanout {
                 .qualify_position(position, &frozen.packet.image, identity, frozen.omitted)
                 .ok()
                 .flatten();
-            if let Some(facts) = qualified
-                .as_ref()
-                .filter(|_| self.emission.selects_dd_encoding())
-                .and_then(measurement_evidence)
-                .and_then(|dd| dd_structure(self.emission.profile(), dd))
-            {
-                report.dd_structure = Some(facts);
-            }
+
             let Some(work) = LiveWork::new(high, &frozen.packet) else {
                 continue;
             };
@@ -1355,45 +1262,6 @@ impl SourceFanout {
             && let Some(selected_marker) = marker_for(target, qualified)
         {
             marker = selected_marker;
-            // A base start can enter several targets, but must not replace the
-            // committed branch until this picture reaches the selected layer.
-            if !marker && queued.entry && queued.ingress.is_some() {
-                let mut complete = false;
-                for next in branch.inbox.iter().skip(1) {
-                    let bound_marker = (|| {
-                        let frozen = self.fates.get(&next.sequence)?;
-                        let packet = frozen.packet.image.as_view();
-                        if !permits(next.ingress)
-                            || !frozen.packet.live(now)
-                            || next.selection != queued.selection
-                            || packet.header().timestamp != header.timestamp
-                        {
-                            return None;
-                        }
-                        let (_, qualified) = qualify(next, &packet)?;
-                        marker_for(target, &qualified)
-                    })();
-                    match bound_marker {
-                        Some(true) => {
-                            complete = true;
-                            break;
-                        }
-                        Some(false) => continue,
-                        None => {
-                            let fence = branch
-                                .inbox
-                                .iter()
-                                .next_back()
-                                .map(|packet| packet.sequence);
-                            branch.reset_dd_output(fence);
-                            return Ok(None);
-                        }
-                    }
-                }
-                if !complete {
-                    return Ok(None);
-                }
-            }
         }
         let capture = frozen
             .packet

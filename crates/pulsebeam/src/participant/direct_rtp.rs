@@ -400,10 +400,8 @@ impl Inbox {
             }
             if delivery.packet.parent().is_some()
                 && let Some(dd) = &delivery.dd
-                && let Some(facts) = crate::route::fabric::local::dd_structure(
-                    delivery.authority.profile(),
-                    &dd.qualified,
-                )
+                && let Some(facts) =
+                    crate::fabric::dd_structure(delivery.authority.profile(), &dd.qualified)
                 && facts.temporal_only == Some(true)
             {
                 owner.observe_temporal_structure(delivery.authority.grant().publication(), facts);

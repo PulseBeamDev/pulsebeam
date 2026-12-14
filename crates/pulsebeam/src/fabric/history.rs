@@ -5,7 +5,75 @@ use pulsebeam_core::{
 };
 
 use super::{Dd, Packet, RefreshSignal};
-use crate::route::fabric::local::{dd_structure, spatial_filtered_marker};
+pub(crate) fn dd_structure(
+    profile: Profile,
+    qualified: &Qualified,
+) -> Option<crate::rtp::normalize::StreamFacts> {
+    use crate::rtp::{monitor::MAX_LADDER_TARGETS, normalize::StreamFacts};
+    let descriptor = &qualified.descriptor;
+    let structure = descriptor.attached_structure.as_ref()?;
+    if !descriptor.start_of_frame
+        || !descriptor.frame_dependencies.frame_diffs.is_empty()
+        || (matches!(profile, Profile::H264 | Profile::Vp8) && structure.spatial_layer_count() != 1)
+    {
+        return None;
+    }
+    let facts = StreamFacts::from_structure(structure);
+    if structure.spatial_layer_count() > 1 {
+        let count = usize::from(structure.decode_target_count);
+        let heights = facts.decode_target_heights?;
+        if !(2..=MAX_LADDER_TARGETS).contains(&count)
+            || structure
+                .templates
+                .iter()
+                .any(|template| template.temporal_id != 0)
+            || heights.get(..count)?.contains(&0)
+        {
+            return Some(StreamFacts {
+                decode_targets: Some(1),
+                decode_target_heights: Some([0; MAX_LADDER_TARGETS]),
+                temporal_only: Some(false),
+            });
+        }
+    }
+    Some(facts)
+}
+
+pub(crate) fn final_spatial(
+    structure: &pulsebeam_core::dd::TemplateDependencyStructure,
+    target: u8,
+) -> Option<u8> {
+    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
+    if structure
+        .templates
+        .iter()
+        .any(|template| template.temporal_id != 0)
+    {
+        return None;
+    }
+    structure
+        .templates
+        .iter()
+        .filter(|template| {
+            template
+                .dtis
+                .get(usize::from(target))
+                .is_some_and(|&dti| dti != NotPresent)
+        })
+        .map(|template| template.spatial_id)
+        .max()
+}
+
+// For spatial-only structures the source marker may be on an omitted layer.
+pub(crate) fn spatial_filtered_marker(
+    qualified: &Qualified,
+    structure: Option<&pulsebeam_core::dd::TemplateDependencyStructure>,
+    target: u8,
+) -> Option<bool> {
+    let spatial = final_spatial(structure?, target)?;
+    let descriptor = &qualified.descriptor;
+    Some(descriptor.end_of_frame && descriptor.frame_dependencies.spatial_id == spatial)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

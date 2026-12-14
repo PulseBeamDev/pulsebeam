@@ -307,22 +307,6 @@ impl ShardCore {
                 {
                     self.execution.pipeline.push_network_media_repair(interest);
                 }
-                let projected = self.execution.runtime.projected_network_track(source);
-                if let (Some(track), Some(facts)) = (projected, report.dd_structure)
-                    && facts.temporal_only == Some(true)
-                    && let Some(publication) = self.execution.runtime.publication_id(track)
-                {
-                    for member in self.execution.runtime.fabric_subscribers(track) {
-                        if let Some(receiver) = self.execution.registry.resolve_mut(member) {
-                            receiver.observe_temporal_structure(publication, facts);
-                        }
-                    }
-                }
-                self.execution.drain_fabric_rtp(source, now);
-                if projected.is_some() {
-                    self.execution
-                        .refresh_after_fabric_offer(source, now, &report);
-                }
             } else if report.enqueued != 0 {
                 self.execution.drain_fabric_data(source, now);
             }
@@ -742,7 +726,7 @@ impl ShardExecution {
                 .is_some_and(|receiver| {
                     receiver.fabric_io_authorized()
                         && receiver.handoff_pending(handoff.id)
-                        && runtime.fabric_branch_video_source(branch).is_none_or(
+                        && runtime.fabric_dd_source(branch.source()).is_none_or(
                             |(track, encoding)| {
                                 runtime.fabric_branch_target(branch).is_some_and(|target| {
                                     runtime
@@ -1093,7 +1077,7 @@ impl ShardExecution {
             FeedbackOwner::Transit(input) => {
                 if let Some(source) = self.runtime.network_fabric_source(input.destination) {
                     self.runtime
-                        .network_media_refresh(source, now, Some((input, request)));
+                        .relay_media_refresh(source, now, input, request);
                 }
             }
             FeedbackOwner::Publisher(anchor) => {
@@ -2121,13 +2105,7 @@ impl ShardExecution {
             return;
         };
         let track_source = self.runtime.fabric_source_for_track(track);
-        let project_wan = managed
-            && (profile == pulsebeam_core::fabric::Profile::Vp9
-                || receiver.requests_decode_target(mid))
-            && track_source
-                .is_some_and(|source| self.runtime.projected_network_track(source).is_some());
-        let whole = track_source
-            .filter(|&source| !project_wan && self.runtime.fabric_dd_source(source).is_none());
+        let whole = track_source.filter(|&source| self.runtime.fabric_dd_source(source).is_none());
         let selected = whole
             .is_none()
             .then(|| receiver.selected_fabric_video_encoding(mid, track))
@@ -2153,13 +2131,12 @@ impl ShardExecution {
                 if Some(bound.source()) == whole {
                     return;
                 }
-                if self.runtime.fabric_branch_video_source(bound).is_some_and(
+                if self.runtime.fabric_dd_source(bound.source()).is_some_and(
                     |(bound_track, encoding)| {
                         track == bound_track
                             && selected.is_some_and(|(selected, target)| {
-                                encoding.is_none_or(|encoding| {
-                                    selected.matches(encoding.primary, encoding.rid)
-                                }) && self.runtime.fabric_branch_target(bound) == Some(target)
+                                selected.matches(encoding.primary, encoding.rid)
+                                    && self.runtime.fabric_branch_target(bound) == Some(target)
                             })
                     },
                 ) {
@@ -2178,9 +2155,7 @@ impl ShardExecution {
             }
         }
         let source = match selected {
-            Some((encoding, _)) if !project_wan => {
-                self.runtime.fabric_source_for_encoding(track, encoding)
-            }
+            Some((encoding, _)) => self.runtime.fabric_source_for_encoding(track, encoding),
             _ => track_source,
         };
         let Some(source) = source else { return };
@@ -2191,21 +2166,23 @@ impl ShardExecution {
         else {
             return;
         };
-        let requires_dd = project_wan || self.runtime.fabric_dd_source(source).is_some();
+        let requires_dd = self.runtime.fabric_dd_source(source).is_some();
         let vp9_dd = profile == pulsebeam_core::fabric::Profile::Vp9 && emission.carries_video_dd();
         if (requires_dd && selected.is_none()) || (managed && vp9_dd && !requires_dd) {
             return;
         }
-        let install_branch = project_wan
-            || self.runtime.source_origin(track).is_some()
-            || self.runtime.is_shard_fabric_source(source);
+        if self.runtime.source_origin(track).is_none()
+            && !self.runtime.is_shard_fabric_source(source)
+        {
+            return;
+        }
         let reuse = committed.filter(|&branch| {
             branch.source() == source
                 && self.runtime.fabric_branch_target(branch) == selected.map(|(_, target)| target)
         });
         let branch = if reuse.is_some() {
             reuse
-        } else if install_branch && requires_dd {
+        } else if requires_dd {
             let Some(target) = selected
                 .and_then(|(_, index)| pulsebeam_core::dd::evidence::DecodeTarget::new(index))
             else {
@@ -2214,53 +2191,26 @@ impl ShardExecution {
             if !self.fabric_io_authorized(destination) {
                 return;
             }
-            if project_wan {
-                // The whole-stream reservation is not used by a managed video
-                // viewer. Remove it before reserving the projected branch.
-                self.runtime
-                    .retire_unbound_network_video_branch(source, destination);
-            }
+
             self.runtime
                 .install_fabric_branch(track, source, destination, emission, Some(target))
-        } else if install_branch {
-            self.install_fabric_branch(track, source, destination, emission)
-        } else if self.fabric_io_authorized(destination) {
-            self.runtime.remote_fabric_branch(source, destination)
         } else {
-            None
+            self.install_fabric_branch(track, source, destination, emission)
         };
-        let Some(branch) = branch else {
-            if project_wan {
-                tracing::debug!(
-                    ?destination,
-                    ?selected,
-                    "WAN video projection branch unavailable"
-                );
-            }
-            return;
-        };
+        let Some(branch) = branch else { return };
         if !self
             .registry
             .resolve_mut(destination)
             .is_some_and(|owner| owner.bind_local_rtp_output(mid, primary, emission, requires_dd))
         {
-            if install_branch && reuse.is_none() {
+            if reuse.is_none() {
                 self.runtime.retire_fabric_branch(branch, destination);
             }
             return;
         }
         self.runtime
             .stage_rtp_subscription(destination, mid, branch);
-        if project_wan {
-            tracing::debug!(
-                ?destination,
-                ?branch,
-                ?selected,
-                "Staged WAN video projection"
-            );
-            self.runtime
-                .network_media_refresh(source, Instant::now(), None);
-        } else if requires_dd
+        if requires_dd
             || matches!(
                 profile,
                 pulsebeam_core::fabric::Profile::H264 | pulsebeam_core::fabric::Profile::Av1
@@ -2307,7 +2257,7 @@ impl ShardExecution {
             std::array::from_fn(|_| iter.next())
         };
         for (branch, destination) in branches.into_iter().flatten() {
-            let video_source = self.runtime.fabric_branch_video_source(branch);
+            let video_source = self.runtime.fabric_dd_source(source);
             let Some((mid, slot)) = self.runtime.rtp_subscription_for(destination, branch) else {
                 continue;
             };
@@ -2567,15 +2517,7 @@ impl ShardExecution {
         if !self.fabric_refresh_receiver_authorized(destination) {
             return;
         }
-        if self
-            .runtime
-            .projected_network_track(branch.source())
-            .is_some()
-        {
-            self.runtime
-                .network_media_refresh(branch.source(), now, None);
-            return;
-        }
+
         let registry = &mut self.registry;
         self.runtime
             .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
@@ -2865,14 +2807,7 @@ impl ShardExecution {
                                 Some(crate::shard::router::FabricOwner::Local(_)) => {
                                     self.request_fabric_refresh(destination, branch, now());
                                 }
-                                Some(crate::shard::router::FabricOwner::Network) => {
-                                    self.runtime.network_media_refresh(
-                                        branch.source(),
-                                        now(),
-                                        None,
-                                    );
-                                }
-                                None => {}
+                                Some(crate::shard::router::FabricOwner::Network) | None => {}
                             }
                         }
                     }

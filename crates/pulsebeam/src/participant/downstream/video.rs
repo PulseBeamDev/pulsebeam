@@ -668,14 +668,14 @@ impl VideoAllocator {
     pub(crate) fn allows_fabric_encoding(
         &self,
         mid: Mid,
-        (track, encoding, target): (TrackHandle, Option<RtpSourceEncoding>, u8),
+        (track, encoding, target): (TrackHandle, RtpSourceEncoding, u8),
         selected: bool,
         active: bool,
     ) -> bool {
         self.tracks.get(track).is_some_and(|source| {
             self.allows_source_encoding(
                 mid.into(),
-                (source.id(), encoding, target),
+                (source.id(), Some(encoding), target),
                 selected,
                 active,
             )
@@ -718,11 +718,11 @@ impl VideoAllocator {
     pub(crate) fn note_fabric_admission(
         &mut self,
         mid: Mid,
-        (track, encoding): (TrackHandle, Option<RtpSourceEncoding>),
+        (track, encoding): (TrackHandle, RtpSourceEncoding),
         target: u8,
     ) {
         if let Some(source) = self.tracks.get(track) {
-            self.note_source_admission(mid.into(), source.id(), encoding, target);
+            self.note_source_admission(mid.into(), source.id(), Some(encoding), target);
         }
     }
 

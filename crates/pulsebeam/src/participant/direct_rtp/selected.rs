@@ -1,6 +1,5 @@
 use pulsebeam_core::dd::{
     DecodeTargetIndication::NotPresent,
-    TemplateDependencyStructure,
     evidence::{Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionContext},
     output::Mode,
 };
@@ -8,7 +7,7 @@ use pulsebeam_rtc::RtcConnection;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    fabric::{Dd, Delivery},
+    fabric::{Dd, Delivery, final_spatial},
     participant::Connection,
     route::fabric::RtpSourceEncoding,
     rtp::fabric_egress::OutputEvidence,
@@ -147,7 +146,7 @@ impl Picture {
             .first()
             .and_then(proved_dd)
             .and_then(|first| first.qualified.descriptor.attached_structure.as_deref())
-            .and_then(|structure| final_spatial(structure, target))
+            .and_then(|structure| final_spatial(structure, target.index()))
             == Some(dd.qualified.descriptor.frame_dependencies.spatial_id)
     }
 
@@ -161,7 +160,7 @@ impl Picture {
         let mut selection = Selection {
             branch: FilteredBranch::new(target, true),
             origin: first.qualified.structure_origin,
-            final_spatial: final_spatial(structure, target),
+            final_spatial: final_spatial(structure, target.index()),
             omitted,
         };
         let mut projected = Vec::with_capacity(self.packets.len());
@@ -328,11 +327,10 @@ pub(super) fn deliver(
         return;
     }
 
-    let Some(entry) = pictures.remove(&sender) else {
-        return;
-    };
-    if retry_entry(owner, output, selector, &entry, now, unix_now) {
-        pictures.insert(sender, entry);
+    if let Some(entry) = pictures.get(&sender)
+        && !retry_entry(owner, output, selector, entry, now, unix_now)
+    {
+        pictures.remove(&sender);
     }
 }
 
@@ -469,23 +467,131 @@ fn evidence(
     }
 }
 
-fn final_spatial(structure: &TemplateDependencyStructure, target: DecodeTarget) -> Option<u8> {
-    if structure
-        .templates
-        .iter()
-        .any(|template| template.temporal_id != 0)
-    {
-        return None;
-    }
-    structure
-        .templates
-        .iter()
-        .filter(|template| {
-            template
-                .dtis
-                .get(usize::from(target.index()))
-                .is_some_and(|&dti| dti != NotPresent)
+#[test]
+fn wan_vp9_entry_waits_for_the_selected_picture_end() {
+    use crate::{
+        entity::ConnectionId,
+        fabric::{self, Packet, Parent},
+        route::fabric::{local::Emission, subscriber::Subscriber},
+    };
+    use pulsebeam_core::{
+        dd::{
+            DecodeTargetIndication::{NotPresent, Switch},
+            DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate,
+            TemplateDependencyStructure,
+        },
+        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile, wan::Window},
+        identity::TrackKind,
+    };
+    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
+
+    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "layers");
+    let (control, actor, driver) = fabric::Control::fixture(publication);
+    let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let kind = ExtensionKind::DependencyDescriptor;
+    let publisher = actor
+        .publisher(Emission::new(Profile::Vp9, &[kind]).unwrap(), None, None)
+        .unwrap();
+    let receiver = ConnectionId::new();
+    let (sink, mut sub) = control.subscriber(receiver, None).unwrap();
+    let _binding = control
+        .try_install(
+            &publisher.source(),
+            &sink,
+            Subscriber::new(receiver, publication),
+        )
+        .unwrap();
+    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let (port, _inbox) = link.create_port().unwrap();
+    let (_, tx) = link
+        .bind_send(Destination {
+            port,
+            tag: DeliveryTag::from_raw(1),
         })
-        .map(|template| template.spatial_id)
-        .max()
+        .unwrap();
+    let window = Window::new(Profile::Vp9, 0, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
+    let association = link.reserve_network_id().unwrap();
+    let base = FrameDependencyTemplate {
+        dtis: [Switch, Switch].into_iter().collect(),
+        ..Default::default()
+    };
+    let upper = FrameDependencyTemplate {
+        spatial_id: 1,
+        dtis: [NotPresent, Switch].into_iter().collect(),
+        frame_diffs: [1].into_iter().collect(),
+        ..Default::default()
+    };
+    let structure = TemplateDependencyStructure {
+        decode_target_count: 2,
+        templates: [base.clone(), upper.clone()].into_iter().collect(),
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let mut writer = DependencyDescriptorWriter::new();
+    let mut receive = |index, frame_dependencies| {
+        let sequence = 100 + u32::from(index);
+        let mut raw = [0; pulsebeam_core::dd::MAX_DD_LEN];
+        let size = writer
+            .write(
+                &DependencyDescriptor {
+                    start_of_frame: true,
+                    end_of_frame: true,
+                    template_id: index,
+                    frame_number: 10 + u16::from(index),
+                    attached_structure: (index == 0).then(|| Box::new(structure.clone())),
+                    frame_dependencies,
+                    ..Default::default()
+                },
+                &mut raw,
+            )
+            .unwrap();
+        let packet = OwnedPacket::new(
+            Header {
+                profile: Profile::Vp9,
+                marker: index == 1,
+                sequence,
+                timestamp: 9000,
+            },
+            &[Extension {
+                kind,
+                value: &raw[..size],
+            }],
+            std::sync::Arc::<[u8]>::from([1]),
+        )
+        .unwrap();
+        publisher.publish(
+            Packet::imported(
+                packet,
+                sequence.into(),
+                now,
+                Parent {
+                    ingress: pulsebeam_link::FabricIngress {
+                        association,
+                        key: pulsebeam_link::NodeRouteKey::from_bytes(
+                            window.ssrc().get().to_be_bytes(),
+                        ),
+                        purpose: pulsebeam_link::FabricPurpose::Live,
+                    },
+                    window,
+                    cutoff: tx.cutoff().unwrap(),
+                    expires: now + crate::route::fabric::local::MAX_AGE,
+                    capture: None,
+                    omitted: None,
+                },
+            )
+            .into(),
+        );
+        fabric::turn(&mut service);
+        sub.try_receive().unwrap()
+    };
+    let low = DecodeTarget::new(0).unwrap();
+    let high = DecodeTarget::new(1).unwrap();
+    let mut picture = Picture::start(receive(0, base), 1200).unwrap();
+    assert!(picture.complete(low));
+    assert_eq!(picture.project(low, 0).unwrap().1, [(0, 100)]);
+    assert!(!picture.complete(high));
+    assert!(picture.push(receive(1, upper)));
+    assert!(picture.complete(high));
+    assert_eq!(picture.project(high, 0).unwrap().1, [(0, 100), (1, 101)]);
+    assert_eq!(picture.project(low, 0).unwrap().1, [(0, 100)]);
 }

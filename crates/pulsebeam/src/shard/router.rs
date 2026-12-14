@@ -840,7 +840,6 @@ impl ShardRuntime {
                         _ => true,
                     })
                 || binding.source.is_none()
-                    && !child.emission.supports_wan_video_projection()
                     && !destinations().all(|member| source.fanout.branch_for(member).is_some())
             {
                 return None;
@@ -923,13 +922,6 @@ impl ShardRuntime {
                     ..
                 }
             )
-        })
-    }
-
-    pub(super) fn has_live_network_child(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_sources.get(&source).is_some_and(|bound| {
-            matches!(&bound.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|child| child.binding.cutoff.is_live()))
         })
     }
 
@@ -1470,19 +1462,6 @@ impl ShardRuntime {
             .then_some((source.track, source.encoding?))
     }
 
-    pub(super) fn fabric_branch_video_source(
-        &self,
-        branch: FabricLocalBranch,
-    ) -> Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)> {
-        let source = self.fabric_sources.get(&branch.source)?;
-        if let Some((track, encoding)) = self.fabric_dd_source(branch.source) {
-            return Some((track, Some(encoding)));
-        }
-        (source.fanout.branch_target(branch.branch).is_some()
-            && self.projected_network_track(branch.source).is_some())
-        .then_some((source.track, None))
-    }
-
     pub(super) fn sample_viewer_projection(
         &self,
         child: LiveNetworkChild,
@@ -1524,28 +1503,6 @@ impl ShardRuntime {
                 )
             })
             .reduce(Projection::union)
-    }
-
-    pub(super) fn projected_network_track(
-        &self,
-        source: FabricSourceHandle,
-    ) -> Option<TrackHandle> {
-        let bound = self.fabric_sources.get(&source)?;
-        (self.has_live_network_child(source)
-            && bound.fanout.emission().supports_wan_video_projection())
-        .then_some(bound.track)
-    }
-
-    pub(super) fn retire_unbound_network_video_branch(
-        &mut self,
-        source: FabricSourceHandle,
-        destination: ParticipantHandle,
-    ) {
-        if let Some(bound) = self.fabric_sources.get(&source)
-            && let Some(branch) = bound.fanout.branch_for_target(destination, None)
-        {
-            self.retire_fabric_branch(FabricLocalBranch { source, branch }, destination);
-        }
     }
 
     pub(super) fn fabric_source_for_encoding(
@@ -2261,15 +2218,13 @@ impl ShardRuntime {
         authorized: impl FnMut(ParticipantHandle) -> bool,
     ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
         let bound = self.fabric_sources.get(&source)?;
-        if self.projected_network_track(source).is_none()
-            && !matches!(
-                &bound.ingress,
-                FabricIngress::Publisher {
-                    refresh: Some(_),
-                    ..
-                } | FabricIngress::Shard { .. }
-            )
-        {
+        if !matches!(
+            &bound.ingress,
+            FabricIngress::Publisher {
+                refresh: Some(_),
+                ..
+            } | FabricIngress::Shard { .. }
+        ) {
             return None;
         }
         let (branch, destination) = bound.fanout.awaiting_entry(authorized)?;
@@ -2290,11 +2245,12 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn network_media_refresh(
+    pub(super) fn relay_media_refresh(
         &mut self,
         source: FabricSourceHandle,
         now: Instant,
-        relay: Option<(LiveNetworkChild, crate::link::wan_host::RefreshRequest)>,
+        input: LiveNetworkChild,
+        request: crate::link::wan_host::RefreshRequest,
     ) {
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
             return;
@@ -2305,33 +2261,19 @@ impl ShardRuntime {
         else {
             return;
         };
-        let Some(mut expires) =
-            now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        let Some(path) = children
+            .iter()
+            .find(|path| path.spec == input && path.binding.cutoff.is_live())
         else {
             return;
         };
-        let mut live = children
-            .iter()
-            .filter(|child| child.binding.cutoff.is_live());
-        let (path, downstream) = if let Some((input, request)) = relay {
-            if !relays.admits_refresh(input, &request, now) {
-                return;
-            }
-            expires = expires.min(request.expires());
-            (live.find(|path| path.spec == input), Some(request))
-        } else {
-            let high = bound.fanout.live_sequence_anchor(now);
-            let path = live.max_by_key(|path| {
-                let window = path.spec.window;
-                (
-                    high.is_some_and(|position| window.contains(position)),
-                    window.start(),
-                )
-            });
-            (path, None)
-        };
-        let Some(path) = path else { return };
-        path.binding.request_refresh(path.spec, expires, downstream);
+        if relays.admits_refresh(input, &request, now)
+            && let Some(limit) =
+                now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        {
+            path.binding
+                .request_refresh(input, limit.min(request.expires()), request);
+        }
     }
 
     pub(super) fn request_publisher_pli(
