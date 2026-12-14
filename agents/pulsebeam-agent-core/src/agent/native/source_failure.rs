@@ -89,43 +89,9 @@ impl Agent {
             );
         }
         let mut update = if let Some(error) = source_failure {
-            self.resources
-                .fail_receivers_for_source(source, None, &error)
+            self.resources.fail_receivers_for_source(source, &error)
         } else {
-            let delivery = match &confirmed.value {
-                Some(state::confirmed_state::Value::LogicalSubscription(subscription)) => {
-                    subscription
-                        .source
-                        .as_ref()
-                        .and_then(|track| match &track.kind {
-                            Some(state::track::Kind::Data(data)) => {
-                                crate::DataDelivery::from_delivery(data.delivery)
-                            }
-                            _ => None,
-                        })
-                }
-                _ => None,
-            };
-            let error = ErrorInfo::new(
-                ErrorCode::InvalidArgument,
-                "Data delivery does not match the source",
-            );
-            let mut update = crate::ReceiveUpdate::default();
-            for mode in [
-                crate::DataDelivery::Latest,
-                crate::DataDelivery::Unreliable,
-                crate::DataDelivery::Reliable,
-            ] {
-                if delivery.is_none_or(|delivery| mode == delivery) {
-                    continue;
-                }
-                let rejected = self
-                    .resources
-                    .fail_receivers_for_source(source, Some(mode), &error);
-                update.ready.extend(rejected.ready);
-                update.registrations_changed |= rejected.registrations_changed;
-            }
-            update
+            crate::ReceiveUpdate::default()
         };
         update.ready.extend(retired);
         if update.registrations_changed {

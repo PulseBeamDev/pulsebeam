@@ -1262,6 +1262,7 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
         assert_eq!(
             resources.receive_data_event(
                 source,
+                Some(source.mode),
                 publication,
                 DataEvent::message(source, publication, sequence, vec![42]),
                 |target| target == owner,
@@ -1273,6 +1274,7 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
         resources
             .receive_data_event(
                 &old,
+                Some(old.mode),
                 "A",
                 DataEvent::message(&old, "A", 9, vec![42]),
                 |target| target == owner,
@@ -1329,6 +1331,7 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
         resources
             .receive_data_event(
                 &old,
+                Some(old.mode),
                 "A",
                 DataEvent::message(&old, "A", 10, vec![42]),
                 |target| target == owner,
@@ -1349,6 +1352,7 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
         assert_eq!(
             resources.receive_data_event(
                 &source,
+                Some(source.mode),
                 &publication,
                 DataEvent::message(&source, &publication, 0, vec![42]),
                 |target| target == owner,
@@ -1360,6 +1364,7 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
     assert_eq!(
         resources.receive_data_event(
             &source,
+            Some(source.mode),
             "overflow",
             DataEvent::message(&source, "overflow", 0, vec![42]),
             |target| target == owner,
@@ -1374,6 +1379,7 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
         resources
             .receive_data_event(
                 &source,
+                Some(source.mode),
                 "fresh",
                 DataEvent::message(&source, "fresh", 0, vec![42]),
                 |target| target == owner,

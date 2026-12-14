@@ -27,6 +27,16 @@ pub mod state {
         }
     }
 
+    impl DataTrack {
+        pub fn topic(mode: DataDelivery) -> Self {
+            Self {
+                clock_rate: 90_000,
+                topic_delivery: Some(mode.into()),
+                ..Self::default()
+            }
+        }
+    }
+
     impl SctpRtpInstance {
         pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
             use crate::data_endpoint::{

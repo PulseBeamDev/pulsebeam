@@ -1607,7 +1607,7 @@ fn absence(
 }
 
 pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Track> {
-    use crate::track::{DataLane, Track};
+    use crate::track::Track;
     let kind = match track {
         Track::Audio(audio) => wire::track::Kind::Audio(wire::AudioTrack {
             format: Some(audio.format.clone()?),
@@ -1617,14 +1617,7 @@ pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Trac
             av1_whole_source: video.av1_whole_source,
             guarantees_video_dd: video.guarantees_video_dd,
         }),
-        Track::Data(data) => wire::track::Kind::Data(wire::DataTrack {
-            byte_record: data.byte_record,
-            delivery: match data.lane {
-                DataLane::Latest => wire::DataDelivery::Latest,
-                DataLane::Lossy => wire::DataDelivery::Lossy,
-                DataLane::Ordered => wire::DataDelivery::Ordered,
-            } as i32,
-        }),
+        Track::Data(data) => wire::track::Kind::Data(data.facts),
     };
     Some(wire::Track {
         publication_id: track.id().as_str(),

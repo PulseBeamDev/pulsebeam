@@ -1236,10 +1236,7 @@ mod tests {
                     publication_id: "pub_1".into(),
                     participant_id: "alice".into(),
                     track_id: "updates".into(),
-                    kind: Some(track::Kind::Data(DataTrack {
-                        delivery: DataDelivery::Ordered.into(),
-                        ..Default::default()
-                    })),
+                    kind: Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered))),
                 })),
             }],
             progress: Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES])),
@@ -1267,7 +1264,7 @@ mod tests {
             let Some(Value::Track(track)) = row.value.as_mut() else {
                 panic!()
             };
-            track.publication_id = alloc::format!("publication_{index:010}");
+            track.publication_id = alloc::format!("pub_{index:014}");
         }
         result.outcome = Some(Outcome::Page(full));
         let excess = result.encoded_len() - MAX_CONTROL_BYTES;

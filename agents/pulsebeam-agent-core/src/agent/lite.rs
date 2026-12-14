@@ -450,9 +450,7 @@ impl Agent {
                         let Some(Kind::Data(data)) = &track.kind else {
                             return None;
                         };
-                        data.byte_record.then_some(())?;
-                        let mode = DataDelivery::from_delivery(data.delivery)?;
-                        demand.accepts(mode).then_some((track, mode))
+                        Some((track, demand.mode(data)?))
                     })
                     && !(track.room_id == room && track.participant_id == participant)
                 {

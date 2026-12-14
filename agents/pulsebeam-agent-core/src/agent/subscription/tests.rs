@@ -21,10 +21,9 @@ fn track(participant: &str, publication_id: &str) -> state::Track {
         participant_id: participant.into(),
         room_id: "room".into(),
         track_id: "events".into(),
-        kind: Some(state::track::Kind::Data(state::DataTrack {
-            byte_record: true,
-            delivery: state::DataDelivery::Lossy.into(),
-        })),
+        kind: Some(state::track::Kind::Data(state::DataTrack::topic(
+            state::DataDelivery::Lossy,
+        ))),
     }
 }
 

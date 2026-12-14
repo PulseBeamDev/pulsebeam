@@ -194,7 +194,7 @@ fn receiver(
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
             let incarnation = match source.fabric_data_source() {
                 Some(source) if web => Some(source),
-                None if data.byte_record => None,
+                None if data.clock_rate == 90_000 && !data.require_descriptor => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
             if parameters.rtp_scope().is_none() {

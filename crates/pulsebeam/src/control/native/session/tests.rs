@@ -720,12 +720,33 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                             .is_none()
                     );
                 }
+                let mut raw = track;
+                let Track::Data(data) = &mut raw else {
+                    panic!("data source")
+                };
+                data.facts.topic_delivery = None;
+                data.facts.clock_rate = 48_000;
                 let before = model.retained_bytes;
                 assert!(matches!(
-                model.compile_execution(&work,None,|_|Some(&track)),
-                                    Err(error) if error.code() == wire::FailureCode::Incompatible
-                                ));
+                    model.compile_execution(&work,None,|_|Some(&raw)),
+                    Err(error) if error.code() == wire::FailureCode::Incompatible
+                ));
                 assert_eq!(model.retained_bytes, before);
+                let Track::Data(data) = &mut raw else {
+                    panic!("data source")
+                };
+                data.facts.clock_rate = 90_000;
+                model
+                    .compile_execution(&work, None, |_| Some(&raw))
+                    .unwrap();
+                let receiver = model.rows[&Key::Owned(1)]
+                    .owned
+                    .as_ref()
+                    .unwrap()
+                    .receiver_source
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(Some(&receiver.track), track_descriptor(&raw).as_ref());
             }
         }
         assert!(model.source_waits.is_empty());
@@ -842,10 +863,9 @@ fn source(reference: u64, label: &str) -> wire::Track {
         participant_id: "owner".into(),
         room_id: "room".into(),
         track_id: label.into(),
-        kind: Some(wire::track::Kind::Data(wire::DataTrack {
-            byte_record: false,
-            delivery: wire::DataDelivery::Latest as i32,
-        })),
+        kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+            wire::DataDelivery::Latest,
+        ))),
     }
 }
 
@@ -856,10 +876,9 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
     };
     let mut track = source(work.reference, &publication.track_id);
     if let Some(wire::publication_spec::Kind::Data(data)) = &publication.kind {
-        track.kind = Some(wire::track::Kind::Data(wire::DataTrack {
-            byte_record: false,
-            delivery: data.delivery,
-        }));
+        track.kind = Some(wire::track::Kind::Data(wire::DataTrack::topic(
+            data.delivery(),
+        )));
     }
     let enabled = spec.settings.as_ref().unwrap().enabled == Some(true);
     wire::LiveResource {
@@ -1417,10 +1436,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         assert_eq!(observed.track_id, label);
         assert_eq!(
             observed.kind,
-            Some(wire::track::Kind::Data(wire::DataTrack {
-                byte_record: false,
-                delivery: expected as i32,
-            }))
+            Some(wire::track::Kind::Data(wire::DataTrack::topic(expected)))
         );
         let descriptor = observed;
         let mut spec = publication(&label, true);

@@ -124,7 +124,18 @@ pub fn validate_track(track: &Track) -> Result {
             }
             Ok(())
         }
-        track::Kind::Data(data) if known::<DataDelivery>(data.delivery) => Ok(()),
+        track::Kind::Data(data)
+            if matches!(data.clock_rate, 48_000 | 90_000)
+                && (!data.require_descriptor || data.dependency_descriptor)
+                && (!data.require_capture_time || data.capture_time)
+                && data.topic_delivery.is_none_or(|hint| {
+                    known::<DataDelivery>(hint)
+                        && data.clock_rate == 90_000
+                        && !data.require_descriptor
+                }) =>
+        {
+            Ok(())
+        }
         _ => Err(ValidationError::Format),
     }
 }

@@ -427,10 +427,9 @@ fn exact_lookup_fences_withdrawn_and_retired_sources() {
         participant_id: participant.into(),
         track_id: "payload".into(),
         publication_id: "exact".into(),
-        kind: Some(wire::track::Kind::Data(wire::DataTrack {
-            delivery: wire::DataDelivery::Ordered.into(),
-            byte_record: true,
-        })),
+        kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+            wire::DataDelivery::Ordered,
+        ))),
     };
     let reply = |client: &mut NativeState, request, grant_revision, participant, now| {
         let data = datagram::encode_source_lookup_result(

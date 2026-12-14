@@ -447,7 +447,8 @@ fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate
     let wire::track::Kind::Data(data) = logical.source.as_ref()?.kind.as_ref()? else {
         return None;
     };
-    crate::DataDelivery::from_delivery(data.delivery)
+    data.topic_delivery
+        .and_then(crate::DataDelivery::from_delivery)
 }
 
 fn source_state(

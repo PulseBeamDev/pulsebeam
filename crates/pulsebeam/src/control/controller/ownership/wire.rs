@@ -895,10 +895,7 @@ mod tests {
             Err(Error::Invalid)
         );
         let fact = &mut snapshot[0].1.publications[0];
-        fact.descriptor.kind = Some(track::Kind::Data(DataTrack {
-            byte_record: false,
-            delivery: DataDelivery::Ordered as i32,
-        }));
+        fact.descriptor.kind = Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered)));
         fact.layers = Box::new([]);
         let (endpoint, owner) = &snapshot[0];
         let publisher = owner.publications[0]

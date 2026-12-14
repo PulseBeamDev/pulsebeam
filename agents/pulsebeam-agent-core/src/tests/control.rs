@@ -75,8 +75,9 @@ fn data_track(name: &str, participant: &str, source: &str, delivery: i32) -> sta
         room_id: "room".into(),
         track_id: name.into(),
         kind: Some(state::track::Kind::Data(state::DataTrack {
-            byte_record: true,
-            delivery,
+            clock_rate: 90_000,
+            topic_delivery: Some(delivery),
+            ..Default::default()
         })),
     }
 }

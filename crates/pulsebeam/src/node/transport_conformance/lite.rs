@@ -672,7 +672,7 @@ impl Peer {
                         seen_voice |= track.publication_id == voice
                             && matches!(&track.kind, Some(wire::track::Kind::Audio(_)));
                         seen_bytes |= track.publication_id == records
-                            && matches!(&track.kind, Some(wire::track::Kind::Data(data)) if data.byte_record);
+                            && matches!(&track.kind, Some(wire::track::Kind::Data(data)) if data.clock_rate==90_000 && !data.require_descriptor && data.topic_delivery.is_some());
                     }
                     ensure!(seen_voice && seen_bytes, "complete Lite catalog did not include the live publications");
                     return Ok(());

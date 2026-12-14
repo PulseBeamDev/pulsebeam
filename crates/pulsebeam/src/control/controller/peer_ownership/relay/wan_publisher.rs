@@ -186,7 +186,7 @@ impl PublisherSends {
             };
             let ordered = matches!(
                 actor.lifecycle.source_exact(source.room, source.publisher.publication),
-                Some(crate::track::Track::Data(data)) if data.lane == crate::track::DataLane::Ordered
+                Some(crate::track::Track::Data(data)) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32)
             );
             if publisher == source.publisher && ack.rtx.is_some() == ordered {
                 desired.insert(ack.window.ssrc(), (Permit { send, shard }, expires));

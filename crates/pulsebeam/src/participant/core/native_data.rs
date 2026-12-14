@@ -726,7 +726,11 @@ impl Connection {
         publication.enabled = enabled;
         publication.preparation = None;
         let first_admission = publication.admit();
-        let track = Track::byte_record(publication.meta.clone(), publication.lane, Some(source));
+        let track = Track::native_data_publication(
+            publication.meta.clone(),
+            publication.lane,
+            Some(source),
+        );
         if first_admission {
             events.publish_track(track.clone());
         }

@@ -45,10 +45,7 @@ fn source(publication: &str, delivery: state::DataDelivery) -> Outcome {
         participant_id: "alice".into(),
         room_id: "room".into(),
         track_id: "events".into(),
-        kind: Some(state::track::Kind::Data(state::DataTrack {
-            byte_record: true,
-            delivery: delivery.into(),
-        })),
+        kind: Some(state::track::Kind::Data(state::DataTrack::topic(delivery))),
     })
 }
 
@@ -219,6 +216,7 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
         let state = &agent.active.webrtc_fixture().state;
         let _ = agent.resources.receive_data_event(
             &subscriber,
+            Some(subscriber.mode),
             "publication",
             crate::DataEvent::message(&subscriber, "publication", sequence, vec![42]),
             |owner| {
@@ -300,6 +298,7 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
     assert_eq!(
         agent.resources.receive_data_event(
             &registration,
+            Some(registration.mode),
             "original",
             crate::DataEvent::message(&registration, "original", 7, b"old".to_vec()),
             |_| false
@@ -328,7 +327,7 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
 }
 
 #[test]
-fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_first_cause() {
+fn one_hint_supports_independent_readers_and_only_reliable_ends_on_a_gap() {
     let (mut agent, control) = connected();
 
     let ordered = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
@@ -356,18 +355,37 @@ fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_
         latest_state.source_track_id.as_deref(),
         Some("opaque-source")
     );
-    let incompatible = read_error(&mut agent, latest);
-    assert_eq!(incompatible.code, ErrorCode::InvalidArgument);
-    assert_eq!(
-        agent
-            .data_subscription_state(latest)
-            .unwrap()
-            .terminal_error,
-        Some(incompatible.clone())
+    for owner in [ordered, latest, lossy] {
+        assert_waiting(&mut agent, owner);
+    }
+    let subscriber = crate::TopicSubscriber {
+        room: "room".into(),
+        participant_id: "alice".into(),
+        topic: "events".into(),
+        mode: DataDelivery::Unreliable,
+    };
+    let gap = crate::DataEvent::Gap {
+        participant_id: "alice".into(),
+        publication_id: "opaque-source".into(),
+        from: 1,
+        to: 2,
+    };
+    let _ = agent.resources.receive_data_event(
+        &subscriber,
+        Some(DataDelivery::Reliable),
+        "opaque-source",
+        gap,
+        |_| false,
     );
-    assert_eq!(read_error(&mut agent, lossy), incompatible);
-    assert_waiting(&mut agent, ordered);
-
+    assert_waiting(&mut agent, latest);
+    assert!(matches!(
+        agent.resource(ResourceCommand::ReadData { owner: lossy }),
+        Ok(ResourceResult::Event {
+            event: Some(crate::DataEvent::Gap { .. })
+        })
+    ));
+    let loss = read_error(&mut agent, ordered);
+    assert_eq!(loss.code, ErrorCode::ContinuityLost);
     recheck(&mut agent);
     let query = take_lookup(&mut agent, &control);
 
@@ -376,12 +394,13 @@ fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_
         query,
         Outcome::Refused(state::FailureCode::PermissionDenied.into()),
     );
-    assert_eq!(
-        read_error(&mut agent, ordered).code,
-        ErrorCode::PermissionDenied
-    );
-    assert_eq!(read_error(&mut agent, latest), incompatible);
-    assert_eq!(read_error(&mut agent, lossy), incompatible);
+    for owner in [latest, lossy] {
+        assert_eq!(
+            read_error(&mut agent, owner).code,
+            ErrorCode::PermissionDenied
+        );
+    }
+    assert_eq!(read_error(&mut agent, ordered), loss);
 }
 
 #[test]
@@ -419,15 +438,35 @@ fn accepted_missing_source_remains_waiting_without_a_failed_read() {
 fn resolved_source_description_does_not_claim_data_receiver_execution() {
     let (mut agent, control) = connected();
 
-    let owner = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
-
+    let ResourceResult::Owned { owner } = agent
+        .resource(ResourceCommand::ReceiveInheritedData {
+            source: crate::TrackSelector {
+                room: "room".into(),
+                participant_id: "alice".into(),
+                track_id: "events".into(),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("reader")
+    };
     let query = take_lookup(&mut agent, &control);
-
-    control.lookup(
-        &mut agent,
-        query,
-        source("opaque-data-track", state::DataDelivery::Ordered),
-    );
+    let Outcome::Track(mut raw) = source("opaque-data-track", state::DataDelivery::Ordered) else {
+        panic!("source")
+    };
+    raw.kind = Some(state::track::Kind::Data(state::DataTrack {
+        clock_rate: 90_000,
+        ..Default::default()
+    }));
+    control.lookup(&mut agent, query, Outcome::Track(raw));
+    while let Some(effect) = agent.next_effect_after_turn() {
+        assert!(
+            matches!(effect, Effect::Timer(_)),
+            "unexpected topic setup: {effect:?}"
+        );
+    }
+    assert!(agent.active.webrtc_fixture().payload_resources.is_empty());
+    assert_eq!(agent.data_subscription_state(owner).unwrap().delivery, None);
     let state = agent.data_subscription_state(owner).unwrap();
     assert_eq!(
         state.source_status,

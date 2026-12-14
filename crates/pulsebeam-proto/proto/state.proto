@@ -155,15 +155,21 @@ message VideoTrack {
   bool guarantees_video_dd = 3;
 }
 
+// Admitted packet treatment, not the publisher's transport coordinates.
 message DataTrack {
-  // Required transport delivery mode. No application message format is implied.
-  DataDelivery delivery = 1;
-  // The source carries opaque byte records on the negotiated RTP profile.
-  bool byte_record = 4;
+  uint32 clock_rate = 1;
+  bool low_delay = 2;
+  bool dependency_descriptor = 3;
+  bool require_descriptor = 4;
+  bool capture_time = 5;
+  bool require_capture_time = 6;
+  bool refreshable = 7;
+  // Only for the optional whole-stream topic consumer. Not a subscription key.
+  optional DataDelivery topic_delivery = 8;
 }
 
 enum DataDelivery {
-  DATA_DELIVERY_UNSPECIFIED = 0; // Invalid in an admitted data track.
+  DATA_DELIVERY_UNSPECIFIED = 0; // Invalid when a topic hint is present.
   LATEST = 1;
   LOSSY = 2;
   ORDERED = 3; // Message continuity policy, not SCTP ordering or retransmission.

@@ -96,9 +96,9 @@ See the [wire receive contract](../../crates/pulsebeam-proto/README.md#prepared-
 
 ## Track resources
 
-`TrackSpec` identifies media by kind and label, and data by label and delivery
-mode. Constructing or comparing a specification does not reserve transport
-capacity. `TrackResources` accounts for explicit publication, video presentation,
+`TrackSpec` names a track by kind and literal label. For topics it also
+specifies a local delivery policy. Constructing or comparing a specification
+does not reserve transport capacity. `TrackResources` accounts for explicit publication, video presentation,
 audio playback, named or policy-based audio interests, and data receive owners independently of
 connection generations.
 Give each declaration or stream lifetime a fresh `new_owner()` token, including
@@ -148,13 +148,11 @@ observation with height zero has no height ceiling. When same-name consumers
 share video, an unbounded height request remains unbounded rather than taking
 another consumer's finite ceiling.
 
-The resource model projects publication intents, shared video demand, owned audio
-demand, and topic
-registrations. Feed its receive queues only validated,
-deduplicated `TopicNotification` values from the topic transport. Queues preserve
-opaque bytes, participant filtering, delivery-mode bounds, and inline ordered
-gaps. Hosts own browser objects, pending reads, and physical teardown, not a
-second copy of this policy.
+An inherited topic reader waits for a discovery hint. An explicit reader
+chooses its own delivery policy. Readers of the same publication share packet
+assembly, but a gap ends only reliable readers. Unreliable readers see the
+gap and latest readers can supersede older messages. Hosts own browser
+objects, pending reads, and physical teardown.
 
 `Agent::send_data` admits owned binary payloads and retains producer interest for
 the Agent lifetime. Binding and dispatch wait is bounded to ten seconds, with at

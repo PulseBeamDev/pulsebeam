@@ -222,7 +222,7 @@ struct OrderedFragment {
 }
 
 /// One bounded reorder window and assembly per installed receive lifetime.
-/// The mode cannot change while fragments are queued.
+/// A shared receiver preserves gaps for individual readers.
 pub struct Receiver {
     stream: ByteStream,
     order: Buffer<(), OrderedFragment>,
@@ -246,6 +246,18 @@ impl Receiver {
             mode: Some(mode),
             assembly_lifetime,
             assembly_deadline: None,
+        }
+    }
+
+    /// Only supersede a missing prefix if every current reader wants latest.
+    /// Reliable failure belongs to each reader, not to their shared channel.
+    pub(crate) fn share(&mut self, mode: DataDelivery) {
+        if self.mode.is_some() {
+            self.mode = Some(if mode == DataDelivery::Latest {
+                mode
+            } else {
+                DataDelivery::Unreliable
+            });
         }
     }
 

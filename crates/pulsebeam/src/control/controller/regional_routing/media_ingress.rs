@@ -665,7 +665,7 @@ fn receive(
     now: Instant,
 ) -> Option<Window> {
     let ordered = matches!(actor.lifecycle.source_exact(source.room, source.publisher.publication),
-        Some(crate::track::Track::Data(data)) if data.lane == crate::track::DataLane::Ordered);
+        Some(crate::track::Track::Data(data)) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32));
     let links = actor.links.as_mut()?;
     let addresses = links
         .relay_targets(installed.canonical, relay::LIMIT)

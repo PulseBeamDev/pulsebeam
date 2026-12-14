@@ -114,7 +114,7 @@ pub(super) fn reconcile_wan_receives(
             {
                 return None;
             }
-            let ordered = matches!(track, crate::track::Track::Data(data) if data.lane == crate::track::DataLane::Ordered);
+            let ordered = matches!(track, crate::track::Track::Data(data) if data.facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered as i32));
             Some((source, canonical, addresses.clone(), may_stage, ordered))
         }));
     }

@@ -478,22 +478,26 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     assert_eq!(next.query, first.query);
     assert_ne!(next.request, first.request);
     assert_eq!(next.cursor, [4]);
-    let track = ControlCatalogRecord {
+    let opaque = |name: &str, id: &str| ControlCatalogRecord {
         value: Some(Value::Track(Track {
             room_id: ROOM.into(),
             participant_id: "writer".into(),
-            publication_id: "opaque-source".into(),
-            track_id: "keys".into(),
+            publication_id: id.into(),
+            track_id: name.into(),
             kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
-                delivery: pulsebeam_proto::state::DataDelivery::Lossy.into(),
+                clock_rate: 48_000,
+                low_delay: true,
+                capture_time: true,
                 ..Default::default()
             })),
         })),
     };
+    let keys = opaque("Keys", "opaque-source");
+    let other = opaque("keys", "other");
     let last = page(
         &next,
         7,
-        vec![track.clone()],
+        vec![keys.clone(), other.clone()],
         Progress::Complete(Complete {}),
     );
     assert!(control.receive(1, &part, at(152)).is_none());
@@ -502,7 +506,10 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     let view = control.catalog(ROOM).unwrap();
     assert!(!view.stale);
     assert!(view.collecting.is_none());
-    assert_eq!(view.completed.unwrap().records, [presence("writer"), track]);
+    assert_eq!(
+        view.completed.unwrap().records,
+        [presence("writer"), keys, other]
+    );
     assert_eq!(control.next_deadline(), Some(at(2_152)));
     let refresh = catalog_request(&offer(&mut control, 2_152));
     assert_ne!(refresh.query, first.query);
@@ -543,10 +550,9 @@ fn resource_hint_only_schedules_a_paced_catalog_recheck() {
                 participant_id: "writer".into(),
                 publication_id: "canonical".into(),
                 track_id: "log".into(),
-                kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
-                    delivery: pulsebeam_proto::state::DataDelivery::Lossy.into(),
-                    ..Default::default()
-                })),
+                kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack::topic(
+                    pulsebeam_proto::state::DataDelivery::Lossy,
+                ))),
             }),
             ..Default::default()
         }),

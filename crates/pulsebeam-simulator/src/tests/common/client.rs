@@ -3899,7 +3899,10 @@ impl ClientContext {
                     let kind = match entry.kind {
                         CatalogPublicationKind::Audio => MediaKind::Audio,
                         CatalogPublicationKind::Video => MediaKind::Video,
-                        CatalogPublicationKind::Data { delivery } => {
+                        CatalogPublicationKind::Data { topic_delivery, .. } => {
+                            let Some(delivery) = topic_delivery else {
+                                continue;
+                            };
                             self.data_catalog.insert(
                                 (
                                     participant.id.clone(),

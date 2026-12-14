@@ -177,8 +177,23 @@ pub(crate) struct SourceDemand {
 }
 
 impl SourceDemand {
-    pub(crate) fn accepts(&self, mode: DataDelivery) -> bool {
-        self.inherit || self.explicit.contains(&mode)
+    pub(crate) fn mode(&self, source: &pulsebeam_proto::state::DataTrack) -> Option<DataDelivery> {
+        if source.clock_rate != 90_000 || source.require_descriptor {
+            return None;
+        }
+        let inherited = source
+            .topic_delivery
+            .filter(|_| self.inherit)
+            .and_then(DataDelivery::from_delivery);
+        let mut modes = self.explicit.iter().copied().chain(inherited);
+        let first = modes.next()?;
+        // Different readers need the complete record and gap stream. Apply each
+        // reader's loss and supersession policy only after shared assembly.
+        Some(if modes.all(|mode| mode == first) {
+            first
+        } else {
+            DataDelivery::Unreliable
+        })
     }
 }
 

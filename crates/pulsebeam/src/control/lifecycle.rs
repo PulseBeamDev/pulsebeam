@@ -252,9 +252,7 @@ fn is_direct_rtp(
                                 )
                         }))
             }
-            Track::Data(data) => {
-                origin.native_rtc && (data.byte_record || data.fabric_source.is_some())
-            }
+            Track::Data(_) => origin.native_rtc,
         };
     }
     receiver.profile == SignalingProtocol::Whep

@@ -758,9 +758,8 @@ pub struct VideoTrack {
 pub struct DataTrack {
     pub meta: TrackMeta,
     pub(crate) fabric_source: Option<std::num::NonZeroU64>,
-    pub(crate) byte_record: bool,
-    pub topic: Option<crate::track::Topic>,
-    pub lane: crate::track::DataLane,
+    pub(crate) facts: pulsebeam_proto::state::DataTrack,
+    topic: Option<(crate::track::DataLane, crate::track::Topic)>,
     pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
@@ -1086,10 +1085,9 @@ impl Track {
     ) -> Self {
         Self::Data(DataTrack {
             meta,
-            topic: Some(topic),
+            topic: Some((lane, topic)),
             fabric_source: None,
-            byte_record: false,
-            lane,
+            facts: lane.topic_facts(),
             reverse,
         })
     }
@@ -1104,27 +1102,19 @@ impl Track {
         lane: DataLane,
         fabric_source: Option<std::num::NonZeroU64>,
     ) -> Self {
-        Self::Data(DataTrack {
-            meta,
-            topic: None,
-            fabric_source,
-            byte_record: false,
-            lane,
-            reverse: None,
-        })
+        Self::opaque(meta, lane.topic_facts(), fabric_source)
     }
 
-    pub(crate) fn byte_record(
+    pub(crate) fn opaque(
         meta: TrackMeta,
-        lane: DataLane,
+        facts: pulsebeam_proto::state::DataTrack,
         fabric_source: Option<std::num::NonZeroU64>,
     ) -> Self {
         Self::Data(DataTrack {
             meta,
             topic: None,
             fabric_source,
-            byte_record: true,
-            lane,
+            facts,
             reverse: None,
         })
     }
@@ -1180,7 +1170,7 @@ impl Track {
         match self {
             Self::Data(track) => track.topic.as_ref().map_or_else(
                 || track.meta.track_id.map(|id| id.to_string()),
-                |topic| Some(publication_label(track.lane, topic)),
+                |(lane, topic)| Some(publication_label(*lane, topic)),
             ),
             Self::Audio(_) | Self::Video(_) => None,
         }
@@ -1525,6 +1515,14 @@ mod data_track {
     }
 
     impl DataLane {
+        pub(super) fn topic_facts(self) -> pulsebeam_proto::state::DataTrack {
+            use pulsebeam_proto::state::{DataDelivery, DataTrack};
+            DataTrack::topic(match self {
+                Self::Latest => DataDelivery::Latest,
+                Self::Lossy => DataDelivery::Lossy,
+                Self::Ordered => DataDelivery::Ordered,
+            })
+        }
         pub fn as_str(self) -> &'static str {
             match self {
                 DataLane::Latest => "latest",

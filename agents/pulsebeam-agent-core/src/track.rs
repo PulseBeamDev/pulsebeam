@@ -194,6 +194,37 @@ impl DataEvent {
         }
     }
 
+    fn for_reader(&self, track_id: &str, mode: DataDelivery) -> Option<Self> {
+        if let Self::Gap {
+            participant_id,
+            publication_id,
+            ..
+        } = self
+        {
+            match mode {
+                DataDelivery::Latest => return None,
+                DataDelivery::Reliable => {
+                    return Some(Self::SourceFailed {
+                        participant_id: participant_id.clone(),
+                        track_id: track_id.into(),
+                        publication_id: publication_id.clone(),
+                        delivery: mode,
+                        error: crate::ffi::ErrorInfo::new(
+                            crate::ffi::ErrorCode::ContinuityLost,
+                            "Reliable message was lost",
+                        ),
+                    });
+                }
+                DataDelivery::Unreliable => (),
+            }
+        }
+        let mut event = self.clone();
+        if let Self::Message { delivery, .. } = &mut event {
+            *delivery = mode;
+        }
+        Some(event)
+    }
+
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Message {
@@ -1884,18 +1915,16 @@ impl TrackResources {
     pub(crate) fn fail_receivers_for_source(
         &mut self,
         source: &TrackSelector,
-        mode: Option<DataDelivery>,
         error: &crate::ffi::ErrorInfo,
     ) -> ReceiveUpdate {
         let mut update = ReceiveUpdate::default();
         for (owner, receiver) in &mut self.receivers {
             if receiver.failure.is_some()
-                || (mode.is_some() && matches!(receiver.intent, DataReceiveIntent::Inherit(_)))
                 || !receiver.intent.matches(
                     &source.room,
                     &source.participant_id,
                     &source.track_id,
-                    mode,
+                    None,
                 )
             {
                 continue;
@@ -1973,6 +2002,7 @@ impl TrackResources {
     pub(crate) fn receive_data_event(
         &mut self,
         subscriber: &TopicSubscriber,
+        hint: Option<DataDelivery>,
         publication_id: &str,
         event: DataEvent,
         mut set_contains_source: impl FnMut(TrackOwner) -> bool,
@@ -1980,26 +2010,34 @@ impl TrackResources {
         let mut ready: Vec<_> = self
             .receivers
             .iter_mut()
-            .filter(|(_, receiver)| {
-                receiver.failure.is_none()
-                    && receiver.intent.matches(
+            .filter_map(|(owner, receiver)| {
+                if receiver.failure.is_some()
+                    || !receiver.intent.matches(
                         &subscriber.room,
                         &subscriber.participant_id,
                         &subscriber.topic,
-                        Some(subscriber.mode),
+                        None,
                     )
-            })
-            .map(|(owner, receiver)| {
+                {
+                    return None;
+                }
+                let mode = match &receiver.intent {
+                    DataReceiveIntent::Explicit(registration) => registration.mode,
+                    DataReceiveIntent::Inherit(_) => hint?,
+                };
                 receiver.push(
                     &subscriber.participant_id,
                     publication_id,
-                    subscriber.mode,
-                    event.clone(),
+                    mode,
+                    event.for_reader(&subscriber.topic, mode)?,
                 );
-                owner.id()
+                Some(owner.id())
             })
             .collect();
-        if !self.data_sets.is_empty() {
+        if !self.data_sets.is_empty()
+            && let Some(mode) = hint
+            && let Some(event) = event.for_reader(&subscriber.topic, mode)
+        {
             let source = TrackSelector {
                 room: subscriber.room.clone(),
                 participant_id: subscriber.participant_id.clone(),
@@ -2013,7 +2051,7 @@ impl TrackResources {
                     if let DataEvent::SourceFailed { error, .. } = &event {
                         reader.fail_source(&source, publication_id, error.clone())
                     } else {
-                        reader.push(&source, publication_id, subscriber.mode, event.clone())
+                        reader.push(&source, publication_id, mode, event.clone())
                     }
                 })
                 .into_iter()

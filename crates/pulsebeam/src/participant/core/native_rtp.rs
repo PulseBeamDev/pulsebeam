@@ -438,7 +438,7 @@ impl Connection {
             track_id: Some(track_id),
         };
         let registered = if let Some(lane) = byte_record_lane {
-            Some((None, Track::byte_record(meta, lane, None)))
+            Some((None, Track::native_data_publication(meta, lane, None)))
         } else {
             self.upstream
                 .insert_managed_track(mid, kind, || {

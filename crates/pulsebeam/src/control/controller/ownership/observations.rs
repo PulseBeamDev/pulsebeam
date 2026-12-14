@@ -169,14 +169,7 @@ impl PublicationFact {
                 track.guarantees_video_dd = video.guarantees_video_dd;
                 MediaTrack::Video(track)
             }
-            track::Kind::Data(data) => {
-                let lane = crate::control::native::data_lane(data.delivery).ok()?;
-                if data.byte_record {
-                    MediaTrack::byte_record(meta, lane, self.fabric_data_source)
-                } else {
-                    MediaTrack::native_data_publication(meta, lane, self.fabric_data_source)
-                }
-            }
+            track::Kind::Data(data) => MediaTrack::opaque(meta, *data, self.fabric_data_source),
         })
     }
 }
@@ -713,10 +706,9 @@ mod tests {
             room_id: alice.room.room.to_string(),
             participant_id: alice.participant.to_string(),
             track_id: "events".into(),
-            kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
-                byte_record: false,
-                delivery: pulsebeam_proto::state::DataDelivery::Lossy as i32,
-            })),
+            kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack::topic(
+                pulsebeam_proto::state::DataDelivery::Lossy,
+            ))),
         };
         let publication_fact = |descriptor| PublicationFact {
             descriptor,
@@ -1004,10 +996,9 @@ mod tests {
                     room_id: alice.room.room.to_string(),
                     participant_id: alice.participant.to_string(),
                     track_id: "conflict".into(),
-                    kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
-                        byte_record: false,
-                        delivery: pulsebeam_proto::state::DataDelivery::Latest as i32,
-                    })),
+                    kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack::topic(
+                        pulsebeam_proto::state::DataDelivery::Latest,
+                    ))),
                 },
                 fabric_data_source: None,
                 layers: Box::new([]),

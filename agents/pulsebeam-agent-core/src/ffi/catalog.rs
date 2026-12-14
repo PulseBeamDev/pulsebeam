@@ -43,7 +43,16 @@ impl WatchStatus {
 pub enum CatalogPublicationKind {
     Audio,
     Video,
-    Data { delivery: DataDelivery },
+    Data {
+        clock_rate: u32,
+        low_delay: bool,
+        dependency_descriptor: bool,
+        require_descriptor: bool,
+        capture_time: bool,
+        require_capture_time: bool,
+        refreshable: bool,
+        topic_delivery: Option<DataDelivery>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

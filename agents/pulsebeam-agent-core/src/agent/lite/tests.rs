@@ -440,10 +440,9 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
                     participant_id: "writer".into(),
                     room_id: ROOM.into(),
                     track_id: "dict".into(),
-                    kind: Some(Kind::Data(wire::DataTrack {
-                        delivery: wire::DataDelivery::Lossy.into(),
-                        byte_record: true,
-                    })),
+                    kind: Some(Kind::Data(wire::DataTrack::topic(
+                        wire::DataDelivery::Lossy,
+                    ))),
                 },
             )),
         },

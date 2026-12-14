@@ -435,10 +435,9 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
                     publication_id: "pub_bob".into(),
                     participant_id: "bob".into(),
                     track_id: "bytes".into(),
-                    kind: Some(wire::track::Kind::Data(wire::DataTrack {
-                        delivery: wire::DataDelivery::Ordered.into(),
-                        byte_record: true,
-                    })),
+                    kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+                        wire::DataDelivery::Ordered,
+                    ))),
                 },
             )),
         },

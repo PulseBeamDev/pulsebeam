@@ -171,12 +171,14 @@ pub(super) fn receiver(
     let crate::TopicChannel::Subscriber(subscriber) = registration else {
         return None;
     };
-    Some(message::Receiver::new(
+    let mut receiver = message::Receiver::new(
         channel.stream,
-        subscriber.mode,
+        crate::DataDelivery::Unreliable,
         crate::jitter::Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024)?,
         RECORD_LIFETIME,
-    ))
+    );
+    receiver.share(subscriber.mode);
+    Some(receiver)
 }
 
 pub(super) fn drain(
@@ -186,25 +188,8 @@ pub(super) fn drain(
     now: Duration,
     mut deliver: impl FnMut(crate::DataEvent),
 ) {
-    use crate::{
-        DataEvent,
-        ffi::{ErrorCode, ErrorInfo},
-    };
-    while let Ok(step) = receiver.poll(now) {
-        let assembly = match step {
-            Step::Pending => break,
-            Step::Failed => {
-                deliver(DataEvent::SourceFailed {
-                    participant_id: subscriber.participant_id.clone(),
-                    track_id: subscriber.topic.clone(),
-                    publication_id: publication.into(),
-                    delivery: subscriber.mode,
-                    error: ErrorInfo::new(ErrorCode::ContinuityLost, "Reliable message was lost"),
-                });
-                break;
-            }
-            Step::Progress(assembly) => assembly,
-        };
+    use crate::DataEvent;
+    while let Ok(Step::Progress(assembly)) = receiver.poll(now) {
         if let Some(gap) = assembly.gap {
             deliver(DataEvent::Gap {
                 participant_id: subscriber.participant_id.clone(),

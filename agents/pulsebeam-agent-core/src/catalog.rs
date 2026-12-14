@@ -347,7 +347,16 @@ fn publication(track: &wire::Track) -> Option<CatalogPublicationInfo> {
         wire::track::Kind::Audio(_) => CatalogPublicationKind::Audio,
         wire::track::Kind::Video(_) => CatalogPublicationKind::Video,
         wire::track::Kind::Data(data) => CatalogPublicationKind::Data {
-            delivery: crate::DataDelivery::from_delivery(data.delivery)?,
+            clock_rate: data.clock_rate,
+            low_delay: data.low_delay,
+            dependency_descriptor: data.dependency_descriptor,
+            require_descriptor: data.require_descriptor,
+            capture_time: data.capture_time,
+            require_capture_time: data.require_capture_time,
+            refreshable: data.refreshable,
+            topic_delivery: data
+                .topic_delivery
+                .and_then(crate::DataDelivery::from_delivery),
         },
     };
     Some(CatalogPublicationInfo {

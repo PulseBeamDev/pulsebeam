@@ -137,7 +137,13 @@ pub(crate) fn receiver(
     let source_format = match source {
         Track::Audio(audio) if kind == wire::TrackKind::Audio => audio.format.as_ref(),
         Track::Video(video) if kind == wire::TrackKind::Video => video.format.as_ref(),
-        Track::Data(data) if kind == wire::TrackKind::Data && data.byte_record => None,
+        Track::Data(data)
+            if kind == wire::TrackKind::Data
+                && data.facts.clock_rate == binding.codec.parameters.clock_rate
+                && !data.facts.require_descriptor =>
+        {
+            None
+        }
         _ => return Err(wire::FailureCode::Unsupported),
     };
     if kind != wire::TrackKind::Data

@@ -613,12 +613,22 @@ fn payload(
         return None;
     }
     let channel = if let Some(channel) = session.payload_resources.get(resource).copied() {
-        let physical = session.payloads.get(&channel)?;
-        if physical.registration != registration
-            || physical.offer != offer
-            || physical.state != PayloadState::Active
-        {
+        let physical = session.payloads.get_mut(&channel)?;
+        if physical.offer != offer || physical.state != PayloadState::Active {
             return None;
+        }
+        if physical.registration != registration {
+            let (crate::TopicChannel::Subscriber(current), crate::TopicChannel::Subscriber(next)) =
+                (&mut physical.registration, &registration)
+            else {
+                return None;
+            };
+            // The resource identifies the literal source. Changing a local reader
+            // cannot change this installation or reset its partial record.
+            current.mode = next.mode;
+            if let Some(receiver) = &mut physical.rtp_receiver {
+                receiver.share(current.mode);
+            }
         }
         channel
     } else {
@@ -937,12 +947,9 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        let Some(delivery) = crate::DataDelivery::from_delivery(format.delivery) else {
+        let Some(delivery) = demand.mode(format) else {
             continue;
         };
-        if !demand.accepts(delivery) {
-            continue;
-        }
         let registration = crate::TopicSubscriber {
             room: selector.room.clone(),
             participant_id: selector.participant_id.clone(),
@@ -1945,6 +1952,12 @@ impl Agent {
         else {
             return;
         };
+        let Some(state::track::Kind::Data(facts)) = &source.kind else {
+            return;
+        };
+        let hint = facts
+            .topic_delivery
+            .and_then(crate::DataDelivery::from_delivery);
         if let Some(packet) = packet {
             let _ = receiver.push(self.data_now, self.data_now, packet);
         }
@@ -1956,6 +1969,7 @@ impl Agent {
             |event| {
                 let owners = self.resources.receive_data_event(
                     subscriber,
+                    hint,
                     &source.publication_id,
                     event,
                     |owner| {

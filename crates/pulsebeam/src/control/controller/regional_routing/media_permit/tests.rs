@@ -70,10 +70,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         room_id: endpoint.room.room.as_str().into(),
         participant_id: endpoint.participant.as_str().into(),
         track_id: track.as_str().into(),
-        kind: Some(Kind::Data(DataTrack {
-            byte_record: false,
-            delivery: DataDelivery::Latest.into(),
-        })),
+        kind: Some(Kind::Data(DataTrack::topic(DataDelivery::Latest))),
     };
     let assertion = SourceAssertion {
         endpoint,
@@ -246,10 +243,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     };
     assert!(check(&tree, origin, another, &descriptor, &permit, now).is_none());
     let mismatch = Track {
-        kind: Some(Kind::Data(DataTrack {
-            byte_record: false,
-            delivery: DataDelivery::Lossy.into(),
-        })),
+        kind: Some(Kind::Data(DataTrack::topic(DataDelivery::Lossy))),
         ..descriptor.clone()
     };
     assert!(check(&tree, origin, endpoint, &mismatch, &permit, now).is_none());
