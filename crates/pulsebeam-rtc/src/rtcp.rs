@@ -8,8 +8,11 @@ use crate::{
 
 const MAX_FEEDBACK_STATUSES: usize = 8_192;
 const MAX_REPORT_RECEIPTS: usize = 256;
-pub(crate) use pulsebeam_core::rtcp::{ArrivalOffset, Rfc8888Report, Rfc8888Status, compound};
 use pulsebeam_core::rtcp::{FeedbackPacket, ReportBlock, TwccPacketStatus};
+pub(crate) use pulsebeam_core::rtcp::{
+    ccfb::{ArrivalOffset, Status as Rfc8888Status},
+    compound,
+};
 #[cfg(test)]
 use pulsebeam_core::{packet::RtcpPacket, rtcp::append_cname};
 
@@ -36,6 +39,13 @@ pub(crate) struct FeedbackBatch {
     pub(crate) path_epoch: PathEpoch,
     pub(crate) sender_ssrc: u32,
     pub(crate) report: FeedbackReport,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Rfc8888Report {
+    pub ssrc: u32,
+    pub begin_sequence: u16,
+    pub statuses: Box<[Rfc8888Status]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -189,7 +199,7 @@ pub(crate) fn parse(
             Some(FeedbackPacket::Ccfb(report)) => {
                 if mode == Some(PacketFeedbackKind::Rfc8888) {
                     status_count = status_count
-                        .checked_add(report.status_count())
+                        .checked_add(report.status_count)
                         .ok_or(PacketError::TooManyItems)?;
                     if status_count > MAX_FEEDBACK_STATUSES {
                         return Err(PacketError::TooManyItems);
@@ -199,8 +209,15 @@ pub(crate) fn parse(
                         path_epoch,
                         sender_ssrc: report.sender_ssrc,
                         report: FeedbackReport::Rfc8888 {
-                            reports: report.reports.into(),
-                            report_timestamp: report.report_timestamp,
+                            reports: report
+                                .blocks()
+                                .map(|block| Rfc8888Report {
+                                    ssrc: block.ssrc,
+                                    begin_sequence: block.begin_sequence,
+                                    statuses: block.statuses().collect(),
+                                })
+                                .collect(),
+                            report_timestamp: report.timestamp,
                         },
                     });
                 }
@@ -391,7 +408,15 @@ mod tests {
         assert_eq!(*report_timestamp, 11);
         assert_eq!(reports[0].ssrc, 7);
         assert_eq!(reports[0].begin_sequence, u16::MAX);
-        assert_eq!(reports[0].report_count, 3);
+        let round_trip = pulsebeam_core::rtcp::ccfb::encode(
+            batch.sender_ssrc,
+            reports[0].ssrc,
+            reports[0].begin_sequence,
+            *report_timestamp,
+            reports[0].statuses.iter().copied(),
+        )
+        .unwrap();
+        assert_eq!(round_trip, bytes);
         assert_eq!(
             reports[0].statuses.as_ref(),
             [
@@ -429,6 +454,11 @@ mod tests {
                 .feedback
                 .is_empty()
         );
+        let mut malformed = valid;
+        malformed.extend(rfc8888(&[(7, 1, vec![0x8000]), (8, 2, vec![1])], 0));
+        for mode in [None, Some(PacketFeedbackKind::Rfc8888)] {
+            assert!(parse(&malformed, at(), PathEpoch::from_value(1), mode).is_err());
+        }
         let oversized = rfc8888(&[(7, 1, vec![0; 8_192]), (8, 1, vec![0])], 0);
         assert!(matches!(
             parse(

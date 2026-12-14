@@ -251,35 +251,55 @@ fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
 
 #[test]
 fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
-    use feedback::{Metric, Report};
+    use feedback::Report;
+    use pulsebeam_core::rtcp::ccfb::{ArrivalOffset, Status};
 
     let plaintext = hex("8bcd00060a0b0c0d0506070880000003c0020000e000000012345678");
     let metrics = [
-        Metric::received(2, 2).unwrap(),
-        Metric::MISSING,
-        Metric::received(3, 0).unwrap(),
+        Status::Received {
+            ecn: 2,
+            arrival_offset: ArrivalOffset::Ticks(2),
+        },
+        Status::NotReceived,
+        Status::Received {
+            ecn: 3,
+            arrival_offset: ArrivalOffset::Ticks(0),
+        },
     ];
     assert_eq!(
         Report::encode(REPORTER, SSRC, 0x8000, 0x12345678, &metrics),
         Ok(plaintext.clone())
     );
-    let report = Report::parse(&plaintext).unwrap();
+    let report =
+        Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&plaintext).unwrap()).unwrap();
     assert_eq!(
         (report.ssrc, report.begin, report.timestamp),
         (SSRC, 0x8000, 0x12345678)
     );
     assert!(report.metrics().eq(metrics));
-    assert!(
-        report
-            .metrics()
-            .map(Metric::observation)
-            .eq([Some((2, 2)), None, Some((3, 0))])
-    );
+    for (ecn, arrival_offset) in [
+        (4, ArrivalOffset::Ticks(1)),
+        (0, ArrivalOffset::Ticks(0x1ffe)),
+    ] {
+        assert!(
+            Report::encode(
+                REPORTER,
+                SSRC,
+                0,
+                1,
+                &[Status::Received {
+                    ecn,
+                    arrival_offset
+                }]
+            )
+            .is_err()
+        );
+    }
     for (offset, byte) in [(15, 0), (19, 1), (23, 1)] {
         let mut malformed = plaintext.clone();
         malformed[offset] = byte;
         assert!(matches!(
-            Report::parse(&malformed),
+            Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&malformed).unwrap()),
             Err(SrtpError::InvalidPacket)
         ));
     }
@@ -287,7 +307,7 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
         let mut crossing = plaintext.clone();
         crossing[12..14].copy_from_slice(&begin.to_be_bytes());
         assert!(matches!(
-            Report::parse(&crossing),
+            Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&crossing).unwrap()),
             Err(SrtpError::InvalidPacket)
         ));
         assert!(Report::encode(REPORTER, SSRC, begin, 0, &metrics[..1]).is_ok());
@@ -297,11 +317,18 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
 
 #[test]
 fn feedback_is_encrypted_authenticated_and_separately_bounded() {
-    use feedback::{MAX_METRICS, Metric, Report};
+    use feedback::{MAX_METRICS, Report};
+    use pulsebeam_core::rtcp::ccfb::Status;
 
     let (mut tx, mut rx) = peers();
-    let mut plaintext =
-        Report::encode(REPORTER, SSRC, 0x8000, 1, &[Metric::MISSING; MAX_METRICS]).unwrap();
+    let mut plaintext = Report::encode(
+        REPORTER,
+        SSRC,
+        0x8000,
+        1,
+        &[Status::NotReceived; MAX_METRICS],
+    )
+    .unwrap();
     // SRTCP has a 16-byte tag plus a four-byte index, not the RTP trailer.
     let cap = 1212;
     let index_offset = 1228;

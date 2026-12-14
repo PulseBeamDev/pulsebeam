@@ -5,7 +5,10 @@ use std::{
 };
 
 use pulsebeam_cc::{Controller, EcnMark, EcnValidation, FeedbackSample, Observation, Readiness};
-use pulsebeam_core::packet::{GenericNack, RtcpCompound};
+use pulsebeam_core::{
+    packet::{GenericNack, RtcpCompound},
+    rtcp::ccfb::{ArrivalOffset, Status},
+};
 use pulsebeam_feedback::{
     Ecn, Epoch, FeedbackMode, IndependentReport, PacketId, Receipt, Receiver, ReceiverConfig,
     ReceiverTime, ReportOrder, ReportWindow, SendCommit, SendFeedback, SendIdentity, SendReport,
@@ -15,7 +18,7 @@ use pulsebeam_feedback::{
 use super::{Binding, Error, Lease, Purpose, RepairRequest, Send, Session, WindowTicket};
 use crate::dtls_srtp::wan::{
     Direction, SrtpError,
-    feedback::{MAX_METRICS, Metric, Report},
+    feedback::{MAX_METRICS, Report},
     handoff::Submission,
     write::ExactWrite,
 };
@@ -29,8 +32,6 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_REQUESTED_PACKETS: usize = 64;
 const TIMESTAMP_HZ: i64 = 65_536;
 const ARRIVAL_HZ: u64 = 1024;
-const ARRIVAL_OVER_RANGE: u16 = 0x1ffe;
-const ARRIVAL_UNAVAILABLE: u16 = 0x1fff;
 
 pub(super) struct History {
     origin: Instant,
@@ -326,7 +327,7 @@ impl History {
     ) -> Result<Vec<u8>, Error> {
         let ticks = now.as_micros().saturating_mul(TIMESTAMP_HZ as u128) / 1_000_000;
         let timestamp = u32::try_from(ticks & u128::from(u32::MAX)).map_err(|_| Error::Time)?;
-        let mut metrics = vec![Metric::MISSING; window.count];
+        let mut metrics = vec![Status::NotReceived; window.count];
         for receipt in self.receive.report_receipts(window) {
             let ecn = match receipt.ecn {
                 Some(Ecn::Ect1) => 1,
@@ -334,18 +335,16 @@ impl History {
                 Some(Ecn::Ce) => 3,
                 Some(Ecn::NotEct) | None => 0,
             };
-            let arrival = now.saturating_sub(receipt.arrived_at).as_micros();
-            let offset = (arrival.saturating_mul(u128::from(ARRIVAL_HZ)) / 1_000_000)
-                .min(u128::from(ARRIVAL_OVER_RANGE));
-            let offset = u16::try_from(offset).map_err(|_| Error::Time)?;
             let index = receipt
                 .packet
                 .0
                 .checked_sub(window.base.0)
                 .and_then(|index| usize::try_from(index).ok())
                 .ok_or(Error::Window)?;
-            *metrics.get_mut(index).ok_or(Error::Window)? =
-                Metric::received(ecn, offset).ok_or(Error::Window)?;
+            *metrics.get_mut(index).ok_or(Error::Window)? = Status::Received {
+                ecn,
+                arrival_offset: ArrivalOffset::from_delay(now.saturating_sub(receipt.arrived_at)),
+            };
         }
         let begin =
             u16::try_from(window.base.0 & u64::from(u16::MAX)).map_err(|_| Error::Window)?;
@@ -380,7 +379,11 @@ impl History {
         let statuses: Vec<_> = report
             .metrics()
             .map(|metric| {
-                let Some((ecn, offset)) = metric.observation() else {
+                let Status::Received {
+                    ecn,
+                    arrival_offset,
+                } = metric
+                else {
                     return SendStatus {
                         received: false,
                         arrival: None,
@@ -388,10 +391,10 @@ impl History {
                         hold: None,
                     };
                 };
-                let (arrival, hold) = match offset {
-                    ARRIVAL_OVER_RANGE => (ReceiverTime::OverRange, None),
-                    ARRIVAL_UNAVAILABLE => (ReceiverTime::Unavailable, None),
-                    _ => {
+                let (arrival, hold) = match arrival_offset {
+                    ArrivalOffset::OverRange => (ReceiverTime::OverRange, None),
+                    ArrivalOffset::Unavailable => (ReceiverTime::Unavailable, None),
+                    ArrivalOffset::Ticks(offset) => {
                         let micros = u64::from(offset).saturating_mul(1_000_000) / ARRIVAL_HZ;
                         let arrival =
                             report_micros.saturating_sub(i64::try_from(micros).unwrap_or(i64::MAX));
@@ -485,10 +488,17 @@ impl Session {
         for packet in RtcpCompound::parse(&plaintext).map_err(invalid)? {
             let packet = packet.map_err(invalid)?;
             if packet.packet_type() == 205 && packet.count() == 11 {
-                reports.push(
-                    Report::parse(packet.as_bytes())
-                        .map_err(|error| Error::Protection(error.into()))?,
-                );
+                let report =
+                    Report::parse(packet).map_err(|error| Error::Protection(error.into()))?;
+                let spec = self
+                    .feedback_window(Direction::Send, report.ssrc, now)
+                    .ok_or(Error::Window)?;
+                let offset = u16::try_from(report.metrics().len().saturating_sub(1))
+                    .map_err(|_| Error::Window)?;
+                let last = report.begin.checked_add(offset).ok_or(Error::Window)?;
+                let base = spec.admits(report.begin).ok_or(Error::Window)?;
+                spec.admits(last).ok_or(Error::Window)?;
+                reports.push((base, report));
             } else if let Some(nack) = packet.nack().map_err(invalid)?
                 && let Some(ssrc) = NonZeroU32::new(nack.media_ssrc())
                 && let Some(window) = self.repair_window(ssrc, now)
@@ -507,31 +517,13 @@ impl Session {
                 }
             }
         }
-        for report in reports {
-            self.apply_congestion_report(now, index, report)?;
+        for (base, report) in reports {
+            if let Err(error) = self.history.apply(now, index, base, report) {
+                self.close();
+                return Err(error);
+            }
         }
         Ok(repairs)
-    }
-
-    fn apply_congestion_report(
-        &mut self,
-        now: Instant,
-        index: u32,
-        report: Report<'_>,
-    ) -> Result<(), Error> {
-        let spec = self
-            .feedback_window(Direction::Send, report.ssrc, now)
-            .ok_or(Error::Window)?;
-        let offset =
-            u16::try_from(report.metrics().len().saturating_sub(1)).map_err(|_| Error::Window)?;
-        let last = report.begin.checked_add(offset).ok_or(Error::Window)?;
-        let base = spec.admits(report.begin).ok_or(Error::Window)?;
-        spec.admits(last).ok_or(Error::Window)?;
-        let result = self.history.apply(now, index, base, report);
-        if result.is_err() {
-            self.close();
-        }
-        result
     }
 
     /// Send feedback for one exact receive ticket. The caller owns hole timing

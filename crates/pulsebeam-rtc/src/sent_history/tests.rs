@@ -101,7 +101,6 @@ fn mixed_path_feedback_only_credits_the_committed_current_suffix_including_rollo
                         reports: vec![crate::rtcp::Rfc8888Report {
                             ssrc: 7,
                             begin_sequence: u16::try_from(first).unwrap(),
-                            report_count: u16::try_from(count).unwrap(),
                             statuses: vec![
                                 Rfc8888Status::Received {
                                     ecn: 0,

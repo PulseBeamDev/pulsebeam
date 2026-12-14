@@ -3153,7 +3153,6 @@ mod tests {
                             reports: vec![Rfc8888Report {
                                 ssrc: 7,
                                 begin_sequence: 1,
-                                report_count: 16,
                                 statuses: (1..=16)
                                     .rev()
                                     .map(|ticks| Rfc8888Status::Received {

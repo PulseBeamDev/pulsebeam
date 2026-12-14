@@ -1,7 +1,7 @@
 //! Typed views and serialization for RTP control packets.
 use crate::packet::{PacketError, RtcpPacket, read_u8, read_u16, read_u32};
 
-const MAX_RFC8888_REPORTS: usize = 16_384;
+pub mod ccfb;
 
 pub fn append_cname(packet: &mut Vec<u8>, ssrc: u32, cname: &[u8]) -> Option<()> {
     let length = u8::try_from(cname.len())
@@ -35,30 +35,6 @@ pub fn compound(mut packet: Vec<u8>, sender_ssrc: u32, cname: &[u8]) -> Option<V
     report.try_reserve(packet.len()).ok()?;
     report.extend_from_slice(&packet);
     Some(report)
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rfc8888Report {
-    pub ssrc: u32,
-    pub begin_sequence: u16,
-    pub report_count: u16,
-    pub statuses: Box<[Rfc8888Status]>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Rfc8888Status {
-    NotReceived,
-    Received {
-        ecn: u8,
-        arrival_offset: ArrivalOffset,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ArrivalOffset {
-    Ticks(u16),
-    OverRange,
-    Unavailable,
 }
 
 const REPORT_BLOCK_BYTES: usize = 24;
@@ -479,105 +455,6 @@ pub struct TwccStatuses<'a> {
     current_slot: u16,
 }
 
-pub struct ParsedRfc8888 {
-    pub sender_ssrc: u32,
-    pub reports: Vec<Rfc8888Report>,
-    pub report_timestamp: u32,
-}
-
-impl ParsedRfc8888 {
-    pub fn status_count(&self) -> usize {
-        self.reports
-            .iter()
-            .map(|report| report.statuses.len())
-            .sum()
-    }
-}
-
-fn rfc8888(packet: RtcpPacket<'_>) -> Result<Option<ParsedRfc8888>, PacketError> {
-    if packet.packet_type() != 205 || packet.count() != 11 {
-        return Ok(None);
-    }
-    let body = packet.body();
-    if body.len() < 12 {
-        return Err(PacketError::InvalidLength);
-    }
-    let sender_ssrc = read_u32(body, 0)?;
-    let mut offset = 4usize;
-    let end = body
-        .len()
-        .checked_sub(4)
-        .ok_or(PacketError::InvalidLength)?;
-    let mut reports = Vec::new();
-    while offset < end {
-        let ssrc = read_u32(body, offset)?;
-        let begin_sequence = read_u16(
-            body,
-            offset.checked_add(4).ok_or(PacketError::InvalidLength)?,
-        )?;
-        let report_count = read_u16(
-            body,
-            offset.checked_add(6).ok_or(PacketError::InvalidLength)?,
-        )?;
-        let count = usize::from(report_count);
-        if count > MAX_RFC8888_REPORTS {
-            return Err(PacketError::TooManyItems);
-        }
-        offset = offset.checked_add(8).ok_or(PacketError::InvalidLength)?;
-        let metrics_end = offset
-            .checked_add(count.checked_mul(2).ok_or(PacketError::InvalidLength)?)
-            .ok_or(PacketError::InvalidLength)?;
-        if metrics_end > end {
-            return Err(PacketError::InvalidLength);
-        }
-        let mut statuses = Vec::with_capacity(count);
-        let metrics = body
-            .get(offset..metrics_end)
-            .ok_or(PacketError::InvalidLength)?;
-        for metric in metrics.as_chunks::<2>().0 {
-            let metric = u16::from_be_bytes(*metric);
-            if metric & 0x8000 == 0 {
-                if metric != 0 {
-                    return Err(PacketError::InvalidValue);
-                }
-                statuses.push(Rfc8888Status::NotReceived);
-                continue;
-            }
-            let ecn = ((metric >> 13) & 3) as u8;
-            let offset = metric & 0x1fff;
-            let arrival_offset = match offset {
-                0x1ffe => ArrivalOffset::OverRange,
-                0x1fff => ArrivalOffset::Unavailable,
-                value => ArrivalOffset::Ticks(value),
-            };
-            statuses.push(Rfc8888Status::Received {
-                ecn,
-                arrival_offset,
-            });
-        }
-        offset = metrics_end;
-        if count % 2 != 0 {
-            if read_u16(body, offset)? != 0 {
-                return Err(PacketError::InvalidValue);
-            }
-            offset = offset.checked_add(2).ok_or(PacketError::InvalidLength)?;
-        }
-        reports.push(Rfc8888Report {
-            ssrc,
-            begin_sequence,
-            report_count,
-            statuses: statuses.into(),
-        });
-    }
-    if offset != end {
-        return Err(PacketError::InvalidLength);
-    }
-    Ok(Some(ParsedRfc8888 {
-        sender_ssrc,
-        reports,
-        report_timestamp: read_u32(body, end)?,
-    }))
-}
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "the validated TWCC iterator advances only within bounded chunks and delta bytes"
@@ -828,7 +705,7 @@ impl<'a> Bye<'a> {
 /// Structural validation is independent of whether a transport uses a report.
 pub enum FeedbackPacket<'a> {
     Nack(crate::packet::GenericNack<'a>),
-    Ccfb(ParsedRfc8888),
+    Ccfb(ccfb::Report<'a>),
     Twcc(Twcc<'a>),
     Pli(Pli<'a>),
     Fir(Fir<'a>),
@@ -838,7 +715,7 @@ impl<'a> RtcpPacket<'a> {
     pub fn feedback(self) -> Result<Option<FeedbackPacket<'a>>, PacketError> {
         Ok(match (self.packet_type(), self.count()) {
             (205, 1) => self.nack()?.map(FeedbackPacket::Nack),
-            (205, 11) => rfc8888(self)?.map(FeedbackPacket::Ccfb),
+            (205, 11) => Some(FeedbackPacket::Ccfb(ccfb::Report::parse(self)?)),
             (205, 15) => self.twcc()?.map(FeedbackPacket::Twcc),
             (206, 1) => self.pli()?.map(FeedbackPacket::Pli),
             (206, 4) => self.fir()?.map(FeedbackPacket::Fir),

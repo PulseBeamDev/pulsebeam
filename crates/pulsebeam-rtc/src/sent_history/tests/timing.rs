@@ -95,7 +95,6 @@ fn rfc8888_wire_clock_wrap_retains_hold_ecn_and_unavailable_arrivals() {
             reports: vec![crate::rtcp::Rfc8888Report {
                 ssrc: 7,
                 begin_sequence: base,
-                report_count: u16::try_from(statuses.len()).unwrap(),
                 statuses: statuses.into(),
             }]
             .into(),
@@ -250,7 +249,6 @@ fn equivalent_arrival_spacing_survives_clock_wrap_and_delayed_controller_observa
                         reports: vec![crate::rtcp::Rfc8888Report {
                             ssrc: 7,
                             begin_sequence: sequence,
-                            report_count: 1,
                             statuses: vec![Rfc8888Status::Received {
                                 ecn: 0,
                                 arrival_offset: ArrivalOffset::Ticks(64),
@@ -378,7 +376,6 @@ fn missing_tail_recovery_projects_to_feedback_the_controller_can_consume() {
                     reports: vec![crate::rtcp::Rfc8888Report {
                         ssrc: 7,
                         begin_sequence: base,
-                        report_count: if base == 1 { 2 } else { 1 },
                         statuses: if base == 1 {
                             vec![received, Rfc8888Status::NotReceived]
                         } else {

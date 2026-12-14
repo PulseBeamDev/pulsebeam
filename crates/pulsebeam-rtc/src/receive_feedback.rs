@@ -256,11 +256,6 @@ impl ReceiveFeedback {
         Some((bytes, serialized))
     }
 
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::indexing_slicing,
-        reason = "the report has at most 256 statuses and its fixed four-byte header is present before patching its length"
-    )]
     fn rfc8888(
         &self,
         now: Duration,
@@ -270,40 +265,32 @@ impl ReceiveFeedback {
         let receiver = self.receiver.as_ref()?;
         let ssrc = u32::try_from(window.space.0).ok()?;
         let base = window.base.0;
+        use pulsebeam_core::rtcp::ccfb::{self, ArrivalOffset, Status};
         let count = u16::try_from(window.count).ok()?;
-        let end = base.checked_add(u64::from(count))?;
-        let mut bytes = vec![0x8b, 205, 0, 0];
-        bytes.extend_from_slice(&sender_ssrc.to_be_bytes());
-        bytes.extend_from_slice(&ssrc.to_be_bytes());
-        bytes.extend_from_slice(&(base as u16).to_be_bytes());
-        bytes.extend_from_slice(&count.to_be_bytes());
-        for sequence in base..end {
-            let status = receiver
-                .receipt(window.space, PacketId(sequence))
-                .map_or(0, |receipt| {
-                    let offset = now
-                        .saturating_sub(receipt.arrived_at)
-                        .as_micros()
-                        .saturating_mul(1024)
-                        / 1_000_000;
+        base.checked_add(u64::from(count))?;
+        let metrics = (0..count).map(|offset| {
+            let sequence = base.saturating_add(u64::from(offset));
+            receiver.receipt(window.space, PacketId(sequence)).map_or(
+                Status::NotReceived,
+                |receipt| {
                     let ecn = match receipt.ecn {
                         Some(Ecn::Ect1) => 1,
                         Some(Ecn::Ect0) => 2,
                         Some(Ecn::Ce) => 3,
                         _ => 0,
                     };
-                    0x8000 | (ecn << 13) | offset.min(0x1ffe) as u16
-                });
-            bytes.extend_from_slice(&status.to_be_bytes());
-        }
-        if !count.is_multiple_of(2) {
-            bytes.extend_from_slice(&[0, 0]);
-        }
+                    Status::Received {
+                        ecn,
+                        arrival_offset: ArrivalOffset::from_delay(
+                            now.saturating_sub(receipt.arrived_at),
+                        ),
+                    }
+                },
+            )
+        });
         let timestamp = (now.as_micros().saturating_mul(65536) / 1_000_000) as u32;
-        bytes.extend_from_slice(&timestamp.to_be_bytes());
-        let words = (bytes.len() / 4 - 1) as u16;
-        bytes[2..4].copy_from_slice(&words.to_be_bytes());
-        Some((bytes, usize::from(count)))
+        let bytes = ccfb::encode(sender_ssrc, ssrc, base as u16, timestamp, metrics).ok()?;
+        Some((bytes, window.count))
     }
 }
 
@@ -557,7 +544,7 @@ mod tests {
         assert_eq!(stream.ssrc, 0);
         assert_eq!(receiver.storage_bytes(), required);
         assert_eq!(stream.begin_sequence, u16::MAX);
-        assert_eq!(stream.report_count, 3);
+        assert_eq!(stream.statuses.len(), 3);
         assert_eq!(
             &*stream.statuses,
             &[
@@ -581,7 +568,7 @@ mod tests {
                 panic!("RFC8888");
             };
             assert_eq!(reports.first().unwrap().ssrc, ssrc);
-            assert_eq!(reports.first().unwrap().report_count, 1);
+            assert_eq!(reports.first().unwrap().statuses.len(), 1);
         }
         assert_eq!(receiver.deadline(), None);
         receiver.observe(at(start, 60), 8, 7, None, None);
