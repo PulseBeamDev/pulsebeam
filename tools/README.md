@@ -93,6 +93,7 @@ consumer proofs. See the native owner's
 2. Run the pin-refresh and module-lock commands above. The generator locates
    the locked checkout through Cargo metadata without changing its contents.
    Review the generated visibility diff, the `crates` annotation and both locks.
+   Repeat the refresh. It must leave the same files byte for byte.
 3. Check the configured RTC, transport and peer targets for a single copy
    of each package and no str0m `fastrand` feature. Run the affected
    [verification gates](../docs/build.md#testing-contract) and refresh
@@ -112,9 +113,15 @@ On a digest mismatch, compare the old and new upstream files and check the
 actual callers before updating that file's digest. Verify the reported hash
 against the reviewed file with only the selected declarations made public.
 Remove selectors as upstream exposes the API. Do not widen a module tree to
-fix a compilation failure. Run `./bazel test //tools:rust_pins_contract` and
-the RTC and transport tests. Standalone Cargo compilation does not apply
+fix a compilation failure. Standalone Cargo compilation does not apply
 Bazel's visibility changes.
+
+Run `./bazel test //tools:rust_pins_contract` to check the effective repository
+patches in `MODULE.bazel.lock` and the Cargo source overrides. The two
+`[patch.crates-io]` entries select unmodified upstream commits: str0m and
+`pulsebeam-dtls` share one `dimpl`, and `bolero-generator-derive` avoids the
+published crate's older `indexmap` constraint. Then run the RTC and transport
+owner tests, including negotiation and real peer interop.
 
 When all selected declarations are public, generation removes the patch
 and its annotation. Any new upstream modification requires explicit human

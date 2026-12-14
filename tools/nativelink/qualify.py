@@ -29,14 +29,6 @@ from test_reapi_integration import ports, wait_ready
 
 
 ROLLOUT = re.compile(rb"(?m)^native_default=([01])$")
-LLVM_OVERRIDE = b'''single_version_override(
-    module_name = "toolchains_llvm",
-    version = "1.10.0",
-    patches = ["//tools:patches/toolchains-llvm-action-inputs.patch"],
-    patch_strip = 1,
-)
-'''
-LLVM_PATCH = "tools/patches/toolchains-llvm-action-inputs.patch"
 EDIT_PATHS = {"clock": "crates/pulsebeam-clock/src/lib.rs", "webrtc": "crates/pulsebeam-libwebrtc-sys/gn/runtime.cc"}
 
 
@@ -59,12 +51,12 @@ def rollout(contents):
     return int(matches[0][1])
 
 
-def content_identity(root, *, edits=None, llvm="candidate"):
+def content_identity(root, *, edits=None):
     changes = edits or {}
     digest = hashlib.sha256(b"pulsebeam-native-qualification-v1\0")
     names = tracked(root)
     for name in names:
-        if documentation(name) or (llvm != "candidate" and name == LLVM_PATCH):
+        if documentation(name):
             continue
         desc = (root / name).lstat()
         if stat.S_ISREG(desc.st_mode):
@@ -83,12 +75,6 @@ def content_identity(root, *, edits=None, llvm="candidate"):
             if not data.endswith(suffix):
                 raise ValueError(f"unrecorded edit in {root / name}")
             data = data[:-len(suffix)]
-        if name == "MODULE.bazel" and llvm == "projected":
-            if data.count(LLVM_OVERRIDE) != 1 or not (root / LLVM_PATCH).is_file():
-                raise ValueError("candidate does not contain the exact approved LLVM override")
-            data = data.replace(LLVM_OVERRIDE, b"")
-        if name == "MODULE.bazel" and llvm == "stock" and (LLVM_OVERRIDE in data or (root / LLVM_PATCH).exists()):
-            raise ValueError("stock checkout still has the LLVM override or patch")
         digest.update(os.fsencode(name) + b"\0" + tag + len(data).to_bytes(8, "big") + data)
     if not changes.keys() <= set(names):
         raise ValueError(f"untracked edited paths in {root}")
@@ -264,32 +250,32 @@ def edit_map(family, index, target):
 
 def verify_checkouts(workspace, scope, anchor, base_head=None):
     base_head = base_head or workspace_head(workspace)
-    stock_identity = content_identity(workspace, llvm="projected")
     identities = {}
     used = set()
 
-    def acquire(value, mode, edits=None):
+    def acquire(value, edits=None):
         tree = Path(value).expanduser().resolve(strict=True)
         if tree == workspace or tree in used or workspace_head(tree, detached=True) != base_head:
             raise ValueError(f"benchmark checkout must be a distinct detached worktree from {base_head}: {tree}")
         used.add(tree)
-        kind = "stock" if mode == "stock" else "candidate"
-        fingerprint = content_identity(tree, edits=edits, llvm=kind)
-        if fingerprint != (stock_identity if kind == "stock" else anchor):
+        fingerprint = content_identity(tree, edits=edits)
+        if fingerprint != anchor:
             raise ValueError(f"content drift in {tree}")
-        identities[str(tree)] = {"head": base_head, "content": fingerprint, "llvm": kind, "edits": edits or {}}
+        identities[str(tree)] = {"head": base_head, "content": fingerprint, "edits": edits or {}}
         return tree
 
-    base = {mode: tuple(acquire(tree, mode) for tree in scope["worktrees"][mode]) for mode in ("local", "native", "stock")}
-    if tuple(map(len, base.values())) != (2, 2, 1):
-        raise ValueError("scope requires two local, two NativeLink, and one stock detached worktree")
+    modes = {"local", "native"}
+    trees = scope["worktrees"]
+    if set(trees) != modes or any(len(group) != 2 for group in trees.values()):
+        raise ValueError("scope requires two local and two NativeLink detached worktrees")
+    base = {mode: tuple(acquire(tree) for tree in group) for mode, group in trees.items()}
     edits = {}
     for family, i, modes, targets in schedule():
         if not family.startswith("edit-") or family in scope.get("not_run", {}):
             continue
         for mode in modes:
             key = sample_id(family, i, mode)
-            edits[key] = tuple(acquire(tree, mode, edit_map(family, i, target))
+            edits[key] = tuple(acquire(tree, edit_map(family, i, target))
                                for tree, target in zip(scope["edit_worktrees"][key], targets, strict=True))
     return base, edits, identities
 
@@ -560,11 +546,9 @@ class Measurement:
         try:
             with tempfile.TemporaryDirectory(prefix=f"{name}-stores-", dir=self.scratch) as stores:
                 stores = Path(stores)
-                # LLVM pairs differ only in the action inputs and start with empty NativeLink stores.
-                disk = None if family == "llvm" else stores / "disk"
                 service = self.service(name, stores / "native") if mode != "local" else nullcontext()
                 with service as svc:
-                    row = self.case(name, mode, targets, disk, svc=svc)
+                    row = self.case(name, mode, targets, stores / "disk", svc=svc)
                     if svc is not None:
                         row["service_ready_seconds"] = svc["ready_seconds"]
         except (OSError, ValueError, RuntimeError) as error:
@@ -628,16 +612,13 @@ class Measurement:
             self.report["credential_provision_seconds"] = time.monotonic() - started
         finally:
             os.environ["PATH"] = previous_path
-        # Start with LLVM so a known-invalid WebRTC comparison cannot consume its evidence budget.
         for target, owner in ((SMALL, "small"), (CLOCK, "clock"), (WEBRTC, "webrtc")):
             kind = f"analysis-{owner}-local"
             self.report["analysis"][kind] = self.case(kind, "local", (target,), None, analysis=True, preprovision=True)
             self.store()
-        self.report["analysis"]["analysis-clock-stock"] = self.case("analysis-clock-stock", "stock", (CLOCK,), None, analysis=True, preprovision=True)
-        self.store()
         matrix = list(schedule())
-        for family, i, modes, targets in sorted(matrix, key=lambda row: 0 if row[0] == "llvm" else 1):
-            if family in ("llvm", "cold-clock", "cold-clock-wave"):
+        for family, i, modes, targets in matrix:
+            if family in ("cold-clock", "cold-clock-wave"):
                 for mode in modes:
                     self.cold(family, i, mode, targets)
         self.seed_and_warm(matrix)
@@ -682,7 +663,7 @@ def measure(workspace, scope_path, output):
     anchor = content_identity(workspace)
     worktrees, edits, identities = verify_checkouts(workspace, scope, anchor)
     retained = Path(tempfile.mkdtemp(prefix="run-", dir=output.parent)).resolve()
-    report = {"version": 1, "workspace": str(workspace), "baseline": identities[str(worktrees["stock"][0])],
+    report = {"version": 1, "workspace": str(workspace),
               "candidate": workspace_head(workspace), "fingerprint": anchor, "checkouts": identities,
               "scope": str(scope_path), "scope_sha256": hashlib.sha256(scope_data).hexdigest(),
               "retained": str(retained), "samples": {}, "analysis": {}, "seeds": {}, "schedule": list(schedule())}
@@ -708,7 +689,7 @@ def measure(workspace, scope_path, output):
     print("NativeLink qualified for the default." if report["decision"]["qualified"] else "Keep NativeLink opt-in.")
 
 
-def check(workspace, report_path, require_llvm, check_rollout):
+def check(workspace, report_path, check_rollout):
     report = json.loads(report_path.read_text())
     if report.get("version") != 1 or report["workspace"] != str(workspace) or report["fingerprint"] != content_identity(workspace):
         raise ValueError("qualification report belongs to a different checkout or functional candidate")
@@ -744,8 +725,6 @@ def check(workspace, report_path, require_llvm, check_rollout):
     evaluated = decision(report)
     if evaluated != report.get("decision"):
         raise ValueError("qualification report decision does not match its evidence")
-    if require_llvm and not evaluated["llvm_improved"]:
-        raise ValueError("LLVM improvement was not proved: " + "; ".join(evaluated["llvm_reasons"]))
     enabled = bool(rollout((workspace / "bazel").read_bytes()))
     if (enabled and not evaluated["qualified"]) or (check_rollout and enabled != evaluated["qualified"]):
         raise ValueError("launcher default does not match the qualification decision")
@@ -765,7 +744,6 @@ def main():
     p = sub.add_parser("check")
     p.add_argument("--workspace", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True)
-    p.add_argument("--require-llvm-improvement", action="store_true")
     p.add_argument("--check-rollout", action="store_true")
     args = parser.parse_args()
     workspace = args.workspace.resolve(strict=True)
@@ -780,7 +758,7 @@ def main():
             os.umask(0o077)
             measure(workspace, args.scope.resolve(strict=True), output)
         else:
-            check(workspace, args.report.resolve(strict=True), args.require_llvm_improvement, args.check_rollout)
+            check(workspace, args.report.resolve(strict=True), args.check_rollout)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"NativeLink qualification: {error}\n")
 

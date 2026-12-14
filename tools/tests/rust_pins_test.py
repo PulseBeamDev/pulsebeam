@@ -65,6 +65,54 @@ class RustArchivePinsTests(unittest.TestCase):
             self.fetch(manifest)
 
 
+class UpstreamInputsTests(unittest.TestCase):
+    root = Path(__file__).parents[2]
+
+    def test_cargo_source_resolutions_are_unmodified_upstreams(self):
+        workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
+        self.assertNotIn("replace", workspace)
+        self.assertEqual(set(workspace["patch"]), {"crates-io"})
+        overrides = workspace["patch"]["crates-io"]
+        self.assertEqual(set(overrides), {"bolero-generator-derive", "dimpl"})
+        self.assertEqual(overrides["bolero-generator-derive"], {
+            "git": "https://github.com/camshaft/bolero.git", "rev": "968b6b3510acbc22123e035278b1665e671a4c21",
+        })
+        self.assertEqual(overrides["dimpl"]["git"], "https://github.com/algesten/dimpl.git")
+        self.assertEqual(set(overrides["dimpl"]), {"git", "rev"})
+        packages = tomllib.loads((self.root / "Cargo.lock").read_text())["package"]
+        for name, spec in overrides.items():
+            self.assertRegex(spec["rev"], r"^[a-f0-9]{40}$")
+            self.assertEqual([p.get("source") for p in packages if p["name"] == name],
+                             ["git+{git}?rev={rev}#{rev}".format(**spec)])
+
+    def test_only_generated_str0m_visibility_is_applied(self):
+        directory = self.root / "tools/patches"
+        diff = directory / "str0m-rtc-visibility.patch"
+        self.assertEqual([p for p in directory.rglob("*") if p.is_file()], [diff] if diff.exists() else [])
+        self.assertNotRegex((self.root / "MODULE.bazel").read_text(),
+                            r"\b(?:\w+_override|override_repo)\s*\(|\b(?:patches|patch_cmds\w*|patch_tool|remote_patches)\s*=")
+        packages = tomllib.loads((self.root / "Cargo.lock").read_text())["package"]
+        version, = [p["version"] for p in packages if p["name"] == "str0m"]
+        generated = (self.root / "tools/rust-pins.MODULE.bazel").read_text()
+        annotation = pins.rtc_patch_annotation(version, diff.exists())
+        self.assertEqual("".join(line for line in generated.splitlines(True) if "patch" in line), annotation)
+
+        # Check effective repository attributes, including the build-tool and Wasm universes.
+        extensions = json.loads((self.root / "MODULE.bazel.lock").read_text())["moduleExtensions"]
+        applied = {}
+        for variants in extensions.values():
+            for variant in variants.values():
+                for name, repo in variant.get("generatedRepoSpecs", {}).items():
+                    attrs = repo["attributes"]
+                    changes = {k: attrs[k] for k in ("patches", "patch_cmds", "patch_cmds_win", "patch_tool", "remote_patches")
+                               if attrs.get(k)}
+                    if changes:
+                        self.assertNotIn(name, applied)
+                        applied[name] = changes, attrs.get("patch_args")
+        expected = {f"crates__str0m-{version}": ({"patches": [f"@@//tools:patches/{diff.name}"]}, ["-p1"])}
+        self.assertEqual(applied, expected if diff.exists() else {})
+
+
 class RtcPatchAnnotationTests(unittest.TestCase):
     def test_no_annotation_without_visibility_changes(self):
         self.assertEqual(pins.rtc_patch_annotation("9.8.7", False), "")

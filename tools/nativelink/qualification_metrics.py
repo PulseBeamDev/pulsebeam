@@ -16,10 +16,10 @@ def schedule():
         ("warm-small", 6, (SMALL,)), ("warm-clock", 6, (CLOCK,)), ("warm-webrtc", 6, (WEBRTC,)),
         ("cold-clock-wave", 4, (CLOCK, CLOCK)), ("edit-webrtc-wave", 4, (WEBRTC, WEBRTC)),
         ("edit-mixed-wave", 4, (CLOCK, WEBRTC)), ("cold-clock", 3, (CLOCK,)),
-        ("cold-webrtc", 1, (WEBRTC,)), ("llvm", 2, (CLOCK,)),
+        ("cold-webrtc", 1, (WEBRTC,)),
     ]
     for family, size, targets in families:
-        variants = ("native", "stock") if family == "llvm" else ("local", "native")
+        variants = ("local", "native")
         for i in range(size):
             yield family, i, variants if i % 2 == 0 else variants[::-1], targets
 
@@ -57,37 +57,20 @@ def accepted(sample, targets):
 def benchmark_gate(samples):
     results = {}
     faults = []
-    llvm_faults = []
     for family, i, variants, targets in schedule():
         rows = [samples[f"{family}-{i:02d}-{variant}"] for variant in variants]
-        messages = llvm_faults if family == "llvm" else faults
         if not all(accepted(row, targets) for row in rows):
             for row in rows:
                 if not accepted(row, targets):
-                    messages.append(f"{row['id']}: {row.get('not_run') or row.get('error') or 'client failure or incomplete auth/artifact evidence'}")
+                    faults.append(f"{row['id']}: {row.get('not_run') or row.get('error') or 'client failure or incomplete auth/artifact evidence'}")
             continue
         if not parity(*rows):
-            messages.append(f"{family}-{i:02d}: test artifact mismatch")
+            faults.append(f"{family}-{i:02d}: test artifact mismatch")
             continue
         results.setdefault(family, []).append(dict(zip(variants, rows, strict=True)))
 
     result = {}
     for family, pairs in results.items():
-        if family == "llvm":
-            timings = {mode: summary([pair[mode]["wall_seconds"] for pair in pairs]) for mode in ("native", "stock")}
-            if len(pairs) == 2:
-                for field in ("bytestream_upload_bytes", "logical_tier_bytes", "worker_starts"):
-                    counts = {mode: [p[mode].get("telemetry", {}).get(field) for p in pairs] for mode in timings}
-                    if not all(nonnegative_int(n) for ns in counts.values() for n in ns):
-                        llvm_faults.append(f"llvm: missing {field}")
-                    elif field == "worker_starts" and any(a > b for a, b in zip(counts["native"], counts["stock"], strict=True)):
-                        llvm_faults.append("llvm: projected toolchain increased worker starts")
-                    elif field != "worker_starts" and (not sum(counts["stock"]) or 10 * sum(counts["native"]) > 3 * sum(counts["stock"])):
-                        llvm_faults.append(f"llvm: less than 70% reduction in {field}")
-                if timings["native"]["median"] >= timings["stock"]["median"]:
-                    llvm_faults.append("llvm: no median wall-time improvement")
-            result[family] = timings
-            continue
         local, native = ([p[mode]["wall_seconds"] for p in pairs] for mode in ("local", "native"))
         local_clients, native_clients = ([c["wall_seconds"] for p in pairs for c in p[mode]["clients"]] for mode in ("local", "native"))
         result[family] = {"wave": {"local": summary(local), "native": summary(native)},
@@ -121,8 +104,7 @@ def benchmark_gate(samples):
                 joined += values[2]
     if not (local_work > 0 and joined > 0 and 5 * native_work <= 4 * local_work):
         faults.append("overlapping waves did not prove 20% fewer cacheable starts with joined worker operations")
-    return {"qualified": not faults and not llvm_faults, "rollout_reasons": faults,
-            "llvm_improved": not llvm_faults, "llvm_reasons": llvm_faults, "statistics": result}
+    return {"qualified": not faults, "rollout_reasons": faults, "statistics": result}
 
 
 BLOB = re.compile(rb"(?:^|/)(?:blobs|compressed-blobs/[^/]+)/([a-f0-9]{64})/(\d+)(?:$|/)")

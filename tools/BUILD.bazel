@@ -6,7 +6,9 @@ load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen_toolchain")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["browser-matrix.json", "rust-pins.MODULE.bazel", "rust-metadata.bzl", "wasm-deps.bzl", "generators.toml", "run-simulations.py", "simulation-status.sh", "calibrate.py", "check-js-format.py", "scoreboard.py", "static-server.py", "cmake.sh"] + glob(["rust/**", "patches/**"]))
+_UPSTREAM_DIFFS = glob(["patches/**"], allow_empty = True)
+
+exports_files(["browser-matrix.json", "rust-pins.MODULE.bazel", "rust-metadata.bzl", "wasm-deps.bzl", "generators.toml", "run-simulations.py", "simulation-status.sh", "calibrate.py", "check-js-format.py", "scoreboard.py", "static-server.py", "cmake.sh"] + glob(["rust/**"]) + _UPSTREAM_DIFFS)
 
 platform(
     name = "linux_arm64",
@@ -274,9 +276,10 @@ py_test(
         "//:BUILD.bazel",
         "//:cargo_metadata_inputs",
         "//:MODULE.bazel",
+        "//:MODULE.bazel.lock",
         "rust-pins.MODULE.bazel",
         "wasm-deps.bzl",
-    ] + [owner.replace(":cargo_metadata_inputs", ":BUILD.bazel") for owner in CARGO_METADATA_INPUTS],
+    ] + _UPSTREAM_DIFFS + [owner.replace(":cargo_metadata_inputs", ":BUILD.bazel") for owner in CARGO_METADATA_INPUTS],
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
 
