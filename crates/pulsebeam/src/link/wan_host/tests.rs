@@ -618,6 +618,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert!(sealed_len + 40 + 8 <= 1280);
         let prepared = left.prepare(now, sender, position, &original).unwrap();
         assert_eq!(prepared.wire_len(), sealed_len);
+        let submitted = left.socket.counters().submitted_bytes;
+        let received = right.socket.counters().received_bytes;
         assert!(
             matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes } if bytes == sealed_len)
         );
@@ -630,6 +632,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
         let frame = frames.pop().unwrap();
         assert_eq!(frame.tag, delivery_tag(address));
+        let expected = u64::try_from(sealed_len).unwrap();
+        assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
+        assert_eq!(right.socket.counters().received_bytes - received, expected);
+
         assert!(
             matches!(frame.packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
             if ingress == child.ingress && bound == window && received == position

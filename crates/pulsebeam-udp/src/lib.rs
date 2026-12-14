@@ -441,11 +441,6 @@ impl UdpSocket {
         ))
     }
 
-    /// Submit exactly one ECT(0) datagram using per-packet IP metadata.
-    pub fn try_send_ect0(&mut self, destination: SocketAddr, payload: &[u8]) -> SendReport {
-        self.try_send_one(destination, payload, None, true)
-    }
-
     /// Submit one datagram with an optional local source IP. A concrete bound
     /// address needs no ancillary data. Unsupported source selection is an error.
     pub fn try_send_one(

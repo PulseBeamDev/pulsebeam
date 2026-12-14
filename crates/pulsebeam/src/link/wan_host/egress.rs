@@ -1252,12 +1252,7 @@ impl WanHost {
                     self.egress.departures.accepted(now, queued_at, bytes);
                     continue;
                 }
-                Submission::Dropped(outcome) => {
-                    if outcome == wan::Dropped::Uncertain
-                        && let Some(funding) = funding
-                    {
-                        self.egress.commit_funding(funding);
-                    }
+                Submission::Dropped(_) => {
                     if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_transport_dropped");
                     }

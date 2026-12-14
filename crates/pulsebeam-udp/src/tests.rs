@@ -183,7 +183,7 @@ async fn ecn_preserves_ip_codepoints_without_dscp_in_scalar_and_batch_receive() 
                 (b"control".as_slice(), Ecn::NotEct),
             ] {
                 let report = if ecn == Ecn::Ect0 {
-                    receiver.try_send_ect0(destination, payload)
+                    receiver.try_send_one(destination, payload, None, true)
                 } else {
                     receiver.try_send_batch(&[SendDatagram {
                         destination,

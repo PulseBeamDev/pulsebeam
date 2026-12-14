@@ -19,7 +19,7 @@ use pulsebeam_link::{
     },
 };
 use pulsebeam_runtime::time::Instant;
-use pulsebeam_udp::{BindOptions, SendDatagram, SendStop, UdpSocket};
+use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
 use crate::{
     route::fabric::{
@@ -495,14 +495,7 @@ impl WanHost {
             now.into_std(),
             prepared,
             reserve_bytes,
-            &mut |destination, bytes| {
-                if ect0 {
-                    let report = socket.try_send_ect0(destination, bytes);
-                    socket_outcome(report, bytes.len(), true)
-                } else {
-                    send(socket, destination, bytes)
-                }
-            },
+            &mut |destination, bytes| send(socket, destination, bytes, ect0),
         );
         self.sync_lease(now);
         result
@@ -567,7 +560,7 @@ impl WanHost {
     pub(crate) fn poll(&mut self, now: Instant) -> Result<(), Error> {
         let socket = &mut self.socket;
         let result = self.driver.tick(now.into_std(), &mut |destination, bytes| {
-            send(socket, destination, bytes)
+            send(socket, destination, bytes, false)
         });
         self.fence_stale(now);
         result?;
@@ -719,7 +712,7 @@ impl WanHost {
             let sent = self
                 .driver
                 .send_nack(now, ticket, pair, &mut |destination, bytes| {
-                    send(socket, destination, bytes)
+                    send(socket, destination, bytes, false)
                 });
             tracing::debug!(target: "pulsebeam::link::wan_host::repair", window = ?ticket.descriptor(), ?pair, ?sent, "WAN NACK");
         }
@@ -741,7 +734,7 @@ impl WanHost {
             binding,
             bytes,
             ecn,
-            &mut |destination, payload| send(socket, destination, payload),
+            &mut |destination, payload| send(socket, destination, payload, false),
             |codec, ticket, plaintext| {
                 let selected = ticket.spec().purpose == Purpose::Live
                     && (receives
@@ -1118,16 +1111,14 @@ fn fence_destination(tx: &LinkTx<ShardFrame>) {
     }
 }
 
-fn send(socket: &mut UdpSocket, destination: SocketAddr, payload: &[u8]) -> SocketOutcome {
-    let report = socket.try_send_batch(&[SendDatagram {
-        destination,
-        payload,
-        gso_segment_size: None,
-    }]);
-    socket_outcome(report, payload.len(), false)
-}
-
-fn socket_outcome(report: pulsebeam_udp::SendReport, bytes: usize, ect0: bool) -> SocketOutcome {
+fn send(
+    socket: &mut UdpSocket,
+    destination: SocketAddr,
+    payload: &[u8],
+    ect0: bool,
+) -> SocketOutcome {
+    let report = socket.try_send_one(destination, payload, None, ect0);
+    let bytes = payload.len();
     match (report.accepted, report.stop) {
         (1, _) if ect0 => SocketOutcome::AcceptedEct0 { bytes },
         (1, _) => SocketOutcome::Accepted { bytes },
