@@ -6,7 +6,7 @@ mod native_receiver;
 mod native_rtp;
 #[cfg(test)]
 mod topic_tests;
-use crate::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt, Ssrc};
+use crate::media::{Direction, MediaKind, Mid, Pt, Ssrc};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_rtc::{DataChannelEvent, DataMessage, Event};
 use pulsebeam_runtime::net::{self};
@@ -17,33 +17,25 @@ use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
-use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
+use crate::log::{LogCtx, plog_info, plog_warn};
 use crate::participant::downstream::{SlotConfig, VideoOutput};
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
-use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::shard::router::FabricSourceHandle;
 
 #[cfg(test)]
 use crate::participant::TrackPacketRef;
-#[cfg(test)]
-use crate::participant::upstream::{MAX_UPSTREAM_ENCODED_STREAMS, UpstreamRouteTable};
 use crate::participant::{
     batcher::NetworkEgress,
     downstream::DownstreamAllocator,
-    transport::{
-        AppliedMutation, IngressResult, RtcDriver, RtpWriteCommand, TransportMutation,
-        TransportPollOutput,
-    },
-    upstream::{IncomingRtpRoute, UpstreamAllocator, UpstreamSlotKey},
+    transport::{IngressResult, RtcDriver, RtpWriteCommand, TransportPollOutput},
+    upstream::{UpstreamAllocator, UpstreamSlotKey},
 };
 #[cfg(test)]
 use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::RtpIngress;
-use crate::track::{
-    self, KEYFRAME_DEBOUNCE, SourceEncoding, StreamId, StreamWrite, StreamWriter, Track,
-};
+use crate::track::{self, StreamWrite, StreamWriter, Track};
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_WORK_BUDGET: usize = 256;
@@ -162,10 +154,6 @@ pub(crate) enum ParticipantInput {
         revision: u64,
         expiry: Option<i64>,
     },
-    Reverse {
-        stream: TrackHandle,
-        packet: ReversePacket,
-    },
 }
 
 impl ConnectionConfig {
@@ -269,8 +257,6 @@ pub struct Connection {
     fenced_fabric_sources: HashSet<FabricSourceHandle>,
     pub(crate) participant_id: entity::ParticipantId,
     pub(crate) connection_id: entity::ConnectionId,
-    last_keyframe_request: HashMap<(Mid, SourceEncoding), Instant>,
-    pending_keyframe_requests: HashSet<(Mid, SourceEncoding)>,
 
     /// The compiled stream a published channel forwards into, recorded by the
     /// shard once it has minted one. Keyed by channel so an arriving SCTP
@@ -335,8 +321,6 @@ impl Connection {
             authorization_expiry: cfg.authorization_expiry,
             authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
             last_slow_poll: now,
-            last_keyframe_request: HashMap::new(),
-            pending_keyframe_requests: HashSet::new(),
             native_data: native_data::NativeData::default(),
             native_execution: native_data::NativeExecution::default(),
             native_preparation_budget: NATIVE_PREPARATION_BUDGET,
@@ -487,7 +471,6 @@ impl Connection {
             ParticipantInput::PublicationCutoff { reference, success } => {
                 self.complete_native_resource_cutoff(reference, success);
             }
-            ParticipantInput::Reverse { stream, packet } => self.on_reverse(stream, packet),
         }
     }
 
@@ -706,65 +689,6 @@ impl Connection {
         removed
     }
 
-    fn on_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
-        match packet.decode() {
-            Some(ReverseInput::Keyframe { encoding, kind }) => {
-                let Some(publication_id) = self.upstream.track_for_fanout(stream) else {
-                    debug_assert!(
-                        false,
-                        "a reverse keyframe route must name a published track"
-                    );
-                    return;
-                };
-                self.enqueue_remote_keyframe((publication_id, encoding), kind);
-            }
-            None => {
-                debug_assert!(false, "reverse route carried an invalid endpoint envelope");
-            }
-        }
-    }
-
-    fn enqueue_remote_keyframe(&mut self, stream_id: StreamId, kind: KeyframeRequestKind) {
-        let Some(mid) = (if self.upstream.owns_managed_track(stream_id.0) {
-            self.native_rtp.keyframe_mid(stream_id.0, stream_id.1)
-        } else {
-            self.upstream.mid_for_track_id(stream_id.0)
-        }) else {
-            plog_warn!(self.log_ctx(), stream_id = ?stream_id.0, "unknown upstream track for keyframe request");
-            return;
-        };
-        let key = (mid, stream_id.1);
-        let now = Instant::now();
-        if self.pending_keyframe_requests.contains(&key) {
-            plog_debug!(
-                self.log_ctx(),
-                ?stream_id,
-                "deduplicated pending keyframe request"
-            );
-            return;
-        }
-        if let Some(last) = self.last_keyframe_request.get(&key)
-            && now.duration_since(*last) < KEYFRAME_DEBOUNCE
-        {
-            plog_debug!(
-                self.log_ctx(),
-                ?stream_id,
-                "debounced duplicate keyframe request"
-            );
-            return;
-        }
-        if self
-            .transport
-            .enqueue_mutation(TransportMutation::Keyframe {
-                mid,
-                encoding: stream_id.1,
-                kind,
-            })
-        {
-            debug_assert!(self.pending_keyframe_requests.insert(key));
-        }
-    }
-
     fn update_downstream_allocations(&mut self, now: Instant) -> bool {
         let receivers = &self.native_receivers;
         self.downstream
@@ -813,15 +737,13 @@ impl Connection {
         }
     }
 
-    fn apply_one_rtc_mutation(&mut self, now: Instant) -> bool {
+    fn apply_one_stream_write(&mut self) -> bool {
         if self
             .authorization_expiry
             .is_some_and(|expiry| expiry.is_expired_at(native_data::unix_now()))
         {
             // A controller renewal may be in flight; fence old work without declaring expiry terminal.
             self.stream_writer.discard();
-            self.pending_keyframe_requests.clear();
-            self.transport.discard_mutations();
             return false;
         }
         if let Some(write) = self.stream_writer.pop() {
@@ -849,7 +771,7 @@ impl Connection {
             {
                 return true;
             }
-            let result = self.transport.apply_rtp_command(RtpWriteCommand {
+            self.transport.apply_rtp_command(RtpWriteCommand {
                 pkt,
                 publication_id,
                 mid,
@@ -858,28 +780,9 @@ impl Connection {
                 pt,
                 kind,
             });
-            match result {
-                AppliedMutation::KeyframeUnavailable { mid, encoding } => {
-                    debug_assert!(self.pending_keyframe_requests.remove(&(mid, encoding)));
-                }
-                AppliedMutation::KeyframeRequested { .. }
-                | AppliedMutation::RtpWritten
-                | AppliedMutation::RtpNotWritten => {}
-            }
             return true;
         }
-        let applied = self.transport.apply_next_mutation();
-        match applied {
-            Some(AppliedMutation::KeyframeRequested { mid, encoding }) => {
-                debug_assert!(self.pending_keyframe_requests.remove(&(mid, encoding)));
-                self.last_keyframe_request.insert((mid, encoding), now);
-            }
-            Some(AppliedMutation::KeyframeUnavailable { mid, encoding }) => {
-                debug_assert!(self.pending_keyframe_requests.remove(&(mid, encoding)));
-            }
-            _ => {}
-        }
-        applied.is_some()
+        false
     }
 
     pub(crate) fn poll(
@@ -942,7 +845,7 @@ impl Connection {
                 continue;
             }
 
-            if self.apply_one_rtc_mutation(now) {
+            if self.apply_one_stream_write() {
                 self.transport.mark_needs_drain();
                 continue;
             }
@@ -1742,8 +1645,20 @@ impl Connection {
         })
     }
 
-    pub(crate) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
-        self.fabric_io_authorized() && self.transport.request_fabric_refresh(ssrc)
+    pub(crate) fn request_fabric_refresh(&mut self, source: FabricSourceHandle, ssrc: u32) -> bool {
+        let Some(binding) = self.media_ingress.get(&ssrc) else {
+            return false;
+        };
+        let authorized = if self.native_rtp.owns_encoding(ssrc) {
+            self.native_rtp
+                .admits_ingress(ssrc, binding.publication, binding.fanout)
+        } else {
+            self.upstream.track_fanout(binding.publication) == Some(binding.fanout)
+        };
+        authorized
+            && binding.publisher_source == source
+            && self.fabric_source_authorized(source)
+            && self.transport.request_fabric_refresh(ssrc)
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {
@@ -1827,9 +1742,6 @@ impl Connection {
             let Ok(mid) = Mid::new(rtp.mid) else {
                 return;
             };
-            let Ok(rid) = rtp.rid.map(crate::media::Rid::new).transpose() else {
-                return;
-            };
             let authorized = if native_rtp.owns_encoding(rtp.primary_ssrc) {
                 native_authorized
                     && native_rtp.admits_ingress(
@@ -1839,11 +1751,6 @@ impl Connection {
                     )
             } else {
                 upstream.track_fanout(binding.publication) == Some(binding.fanout)
-                    && !upstream
-                        .route_for_ssrc(rtp.primary_ssrc.into())
-                        .is_some_and(|route| {
-                            route.mid != mid || route.rid.is_some() && route.rid != rid
-                        })
                     && upstream
                         .slot_for_mid(mid)
                         .is_some_and(|(_, publication)| publication == binding.publication)
@@ -1918,7 +1825,7 @@ impl Connection {
                 let Ok(rid) = rid.as_deref().map(crate::media::Rid::new).transpose() else {
                     return;
                 };
-                self.measure_incoming_rtp(packet, mid, rid);
+                self.measure_incoming_rtp(packet, mid, rid, now, events);
             }
             Event::SenderReport(report) => self.handle_sender_report(now, report, events),
             Event::EncodingDiscovered(info) => {
@@ -1948,7 +1855,6 @@ impl Connection {
                 }
                 self.native_rtp_ended(ssrc);
                 self.transport.retire_encoding(ssrc);
-                self.upstream.clear_routes();
             }
             Event::ScopedKeyframeRequested { scope } => {
                 if self.fabric_io_authorized() {
@@ -2234,30 +2140,31 @@ impl Connection {
         rtp: pulsebeam_rtc::RtpPacket,
         mid: Mid,
         rid: Option<crate::media::Rid>,
+        now: Instant,
+        events: &mut impl ParticipantSink,
     ) {
         let ssrc = rtp.header.ssrc;
-        let sequence = rtp.header.sequence;
-        if !self.media_ingress_authorized() || self.authorization_expiry.is_none() {
+        if !self.fabric_io_authorized() || self.authorization_expiry.is_none() {
             return;
         }
-        if self
-            .media_ingress
-            .get(&ssrc)
-            .map(|binding| binding.publisher_source)
-            .is_some_and(|source| self.fabric_source_authorized(source))
-            && let Some(route) = self.native_rtp.ingress_route(ssrc, mid, rid)
+        let Some(binding) = self.media_ingress.get_mut(&ssrc) else {
+            return;
+        };
+        let source = binding.publisher_source;
+        if !self.fenced_fabric_sources.contains(&source)
+            && let Some(slot) =
+                self.native_rtp
+                    .ingress_slot(ssrc, binding.publication, binding.fanout)
             && self.transport.accepts_primary(&rtp.header, mid, rid)
-            && let Some(binding) = self.media_ingress.get_mut(&ssrc)
-            && binding.loss_measurement.admits(sequence)
-            && let Some(track) = self.upstream.track_mut(route.upstream_slot)
+            && binding.loss_measurement.admits(rtp.header.sequence)
+            && let Some(track) = self.upstream.track_mut(slot)
             && track.monitor.measure_fabric(rid, &rtp)
             && self.native_rtp.requires_dd_fabric(ssrc)
             && binding.geometry_refresh_due(rtp.arrival.into())
         {
-            self.enqueue_remote_keyframe(
-                (route.publication_id, route.encoding),
-                KeyframeRequestKind::Pli,
-            );
+            events.refresh_geometry(source, now, |primary| {
+                primary == ssrc && self.request_fabric_refresh(source, primary)
+            });
         }
     }
 
@@ -2767,24 +2674,6 @@ mod upstream_route_table_tests {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
-    use pulsebeam_runtime::rand::{RngCore, seeded_rng};
-
-    fn publication_id(label: &str) -> PublicationKey {
-        entity::ConnectionId::new().fixture_publication(entity::TrackKind::Video, label)
-    }
-
-    fn route(ssrc: u32) -> IncomingRtpRoute {
-        IncomingRtpRoute {
-            ssrc: Ssrc::from(ssrc),
-            mid: Mid::from("0"),
-            rid: None,
-            encoding: SourceEncoding::Rid(None),
-            upstream_slot: UpstreamSlotKey::Audio(0),
-            publication_id: publication_id("t"),
-            fanout: None,
-        }
-    }
-
     #[test]
     fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {
         let participant_id = crate::entity::fixture_participant_id();
@@ -2904,147 +2793,5 @@ mod upstream_route_table_tests {
             connection.upstream.track_for_fanout(current),
             Some(publication_id)
         );
-    }
-
-    /// The table used to be direct-mapped on `ssrc % MAX_UPSTREAM_ENCODED_STREAMS`,
-    /// so any two SSRCs congruent modulo that constant evicted each other and
-    /// every packet from both took the expensive `direct_api()` miss path. A
-    /// client picks its SSRCs at random, so this is the common case, not a
-    /// corner: among six streams the collision probability is over 90%.
-    #[test]
-    fn ssrcs_congruent_modulo_the_capacity_do_not_evict_each_other() {
-        let mut table = UpstreamRouteTable::default();
-        let ssrcs: Vec<u32> = (0..MAX_UPSTREAM_ENCODED_STREAMS)
-            .map(|k| {
-                0x1000_0000
-                    + u32::try_from(k).unwrap()
-                        * u32::try_from(MAX_UPSTREAM_ENCODED_STREAMS).unwrap()
-            })
-            .collect();
-
-        for ssrc in &ssrcs {
-            table.insert(route(*ssrc));
-        }
-
-        for ssrc in &ssrcs {
-            assert_eq!(
-                table.get(Ssrc::from(*ssrc)).map(|route| route.ssrc),
-                Some(Ssrc::from(*ssrc)),
-                "every inserted route must remain retrievable"
-            );
-        }
-    }
-
-    /// The key array and the payload array must describe the same streams.
-    ///
-    /// They are separate allocations kept aligned by index, which is what makes
-    /// the search read four bytes per stream instead of the whole route. A
-    /// removal that reorders one and not the other silently starts routing a
-    /// stream's packets to another stream's track — no panic, no metric, just
-    /// media arriving on the wrong slot. `swap_remove` on both is what keeps
-    /// them aligned, and reordering is exactly what it does.
-    #[test]
-    fn removal_keeps_the_key_and_payload_arrays_describing_the_same_streams() {
-        let mut table = UpstreamRouteTable::default();
-        let ssrcs: Vec<u32> = (0..MAX_UPSTREAM_ENCODED_STREAMS)
-            .map(|k| 0x2000_0000 + u32::try_from(k).unwrap())
-            .collect();
-        for ssrc in &ssrcs {
-            table.insert(route(*ssrc));
-        }
-
-        // Remove from the front, which is where swap_remove reorders most.
-        for removed in 0..ssrcs.len() {
-            table.remove(Ssrc::from(ssrcs[removed]));
-            assert_eq!(
-                table.ssrcs.len(),
-                table.routes.len(),
-                "the arrays must stay the same length"
-            );
-            for (index, key) in table.ssrcs.iter().enumerate() {
-                assert_eq!(
-                    table.routes[index].ssrc, *key,
-                    "routes[{index}] must be the route for ssrcs[{index}]"
-                );
-            }
-            for surviving in ssrcs.iter().skip(removed.saturating_add(1)) {
-                assert_eq!(
-                    table.get(Ssrc::from(*surviving)).map(|r| r.ssrc),
-                    Some(Ssrc::from(*surviving)),
-                    "removing one stream must not lose another"
-                );
-            }
-        }
-        assert!(table.ssrcs.is_empty() && table.routes.is_empty());
-    }
-
-    /// The property that outlives any particular table implementation: a route
-    /// that fits is a route that resolves, whatever the SSRCs happen to be.
-    #[test]
-    fn every_route_that_fits_is_retrievable() {
-        let mut rng = seeded_rng(0xB0A7);
-        for _ in 0..256 {
-            let mut table = UpstreamRouteTable::default();
-            let mut ssrcs = Vec::with_capacity(MAX_UPSTREAM_ENCODED_STREAMS);
-            while ssrcs.len() < MAX_UPSTREAM_ENCODED_STREAMS {
-                let candidate = rng.next_u32();
-                if !ssrcs.contains(&candidate) {
-                    ssrcs.push(candidate);
-                }
-            }
-
-            for ssrc in &ssrcs {
-                table.insert(route(*ssrc));
-            }
-            for ssrc in &ssrcs {
-                assert!(
-                    table.get(Ssrc::from(*ssrc)).is_some(),
-                    "ssrc {ssrc:#x} was evicted by a route that should have had its own slot"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn reinserting_an_ssrc_updates_in_place_rather_than_consuming_a_slot() {
-        let mut table = UpstreamRouteTable::default();
-        for k in 0..MAX_UPSTREAM_ENCODED_STREAMS {
-            table.insert(route(1000 + u32::try_from(k).unwrap()));
-        }
-        let mut updated = route(1000);
-        updated.upstream_slot = UpstreamSlotKey::Video(5);
-        table.insert(updated);
-
-        assert_eq!(
-            table.get(Ssrc::from(1000u32)).map(|r| r.upstream_slot),
-            Some(UpstreamSlotKey::Video(5))
-        );
-        for k in 1..MAX_UPSTREAM_ENCODED_STREAMS {
-            assert!(
-                table
-                    .get(Ssrc::from(1000 + u32::try_from(k).unwrap()))
-                    .is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn removing_one_route_leaves_the_others() {
-        let mut table = UpstreamRouteTable::default();
-        for k in 0..MAX_UPSTREAM_ENCODED_STREAMS {
-            table.insert(route(2000 + u32::try_from(k).unwrap()));
-        }
-        table.remove(Ssrc::from(2003u32));
-
-        assert!(table.get(Ssrc::from(2003u32)).is_none());
-        for k in 0..MAX_UPSTREAM_ENCODED_STREAMS {
-            if k != 3 {
-                assert!(
-                    table
-                        .get(Ssrc::from(2000 + u32::try_from(k).unwrap()))
-                        .is_some()
-                );
-            }
-        }
     }
 }

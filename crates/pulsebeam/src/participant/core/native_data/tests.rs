@@ -778,18 +778,8 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     participant.change(1, 3, None, &mut sink);
     assert!(matches!(participant.outcome(1, 3), Outcome::Retired(_)));
     assert!(participant.disconnect_reason.is_none());
-    assert!(
-        participant
-            .transport
-            .enqueue_mutation(TransportMutation::Keyframe {
-                mid: Mid::from("fenced"),
-                encoding: SourceEncoding::Rid(None),
-                kind: KeyframeRequestKind::Pli,
-            })
-    );
     participant.authorization_expiry =
         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(unix_now()));
-    assert!(!participant.apply_one_rtc_mutation(Instant::now()));
+    assert!(!participant.fabric_io_authorized());
     assert!(participant.disconnect_reason.is_none());
-    assert!(participant.transport.apply_next_mutation().is_none());
 }

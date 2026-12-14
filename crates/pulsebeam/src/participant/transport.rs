@@ -1,8 +1,4 @@
-use std::{
-    collections::{VecDeque, hash_map::Entry},
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{collections::hash_map::Entry, net::SocketAddr, time::Duration};
 
 use ahash::{HashMap, HashMapExt};
 #[cfg(test)]
@@ -26,11 +22,9 @@ use crate::media::{
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
 use crate::rtp::{RtpExtensions, RtpPacket};
-use crate::track::SourceEncoding;
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
 const MAX_PENDING_TCP: usize = 8;
-pub(crate) const MAX_PENDING_FANOUT: usize = 256;
 const MAX_ENCODINGS: usize = super::upstream::MAX_UPSTREAM_ENCODED_STREAMS;
 
 #[allow(
@@ -137,14 +131,6 @@ pub(crate) enum IngressResult {
     Empty,
     Received,
 }
-pub(crate) enum TransportMutation {
-    Keyframe {
-        mid: Mid,
-        encoding: SourceEncoding,
-        kind: KeyframeRequestKind,
-    },
-}
-
 pub(crate) struct RtpWriteCommand {
     pub(crate) pkt: RtpPacket,
     pub(crate) publication_id: PublicationKey,
@@ -153,13 +139,6 @@ pub(crate) struct RtpWriteCommand {
     pub(crate) ssrc: Ssrc,
     pub(crate) pt: Pt,
     pub(crate) kind: MediaKind,
-}
-
-pub(crate) enum AppliedMutation {
-    KeyframeUnavailable { mid: Mid, encoding: SourceEncoding },
-    KeyframeRequested { mid: Mid, encoding: SourceEncoding },
-    RtpNotWritten,
-    RtpWritten,
 }
 
 enum PendingIngress {
@@ -238,7 +217,6 @@ pub(crate) struct RtcDriver {
     pending_ingress: EndpointInbox<PendingIngress>,
     pending_tcp: usize,
     pending_timeout: Option<Instant>,
-    pending_mutations: VecDeque<TransportMutation>,
     rtc_deadline: Option<Instant>,
     rtc_clock: Instant,
     rtc_needs_drain: bool,
@@ -290,7 +268,6 @@ impl RtcDriver {
             pending_ingress: EndpointInbox::new(MAX_PENDING_INGRESS + MAX_PENDING_TCP),
             pending_tcp: 0,
             pending_timeout: None,
-            pending_mutations: VecDeque::new(),
             rtc_deadline: None,
             rtc_clock: now,
             rtc_needs_drain: true,
@@ -402,30 +379,6 @@ impl RtcDriver {
     pub(crate) fn enqueue_timeout(&mut self, now: Instant) {
         self.pending_timeout = Some(now);
     }
-    pub(crate) fn enqueue_mutation(&mut self, mutation: TransportMutation) -> bool {
-        if self.pending_mutations.len() >= MAX_PENDING_FANOUT {
-            metrics::counter!("participant_fanout_shed").increment(1);
-            return false;
-        }
-        self.pending_mutations.push_back(mutation);
-        true
-    }
-    pub(crate) fn apply_next_mutation(&mut self) -> Option<AppliedMutation> {
-        Some(match self.pending_mutations.pop_front()? {
-            TransportMutation::Keyframe {
-                mid,
-                encoding,
-                kind,
-            } => {
-                if self.request_encoding_keyframe(mid, encoding, kind) {
-                    AppliedMutation::KeyframeRequested { mid, encoding }
-                } else {
-                    AppliedMutation::KeyframeUnavailable { mid, encoding }
-                }
-            }
-        })
-    }
-
     pub(super) fn staged_handoff(
         &self,
         participant: crate::keys::ParticipantHandle,
@@ -638,10 +591,6 @@ impl RtcDriver {
             _ => TransportPollOutput::Pending,
         }
     }
-    pub(crate) fn discard_mutations(&mut self) {
-        self.pending_mutations.clear();
-    }
-
     pub(crate) fn install_data_channel(
         &mut self,
         config: pulsebeam_rtc::DataChannelConfig,
@@ -835,10 +784,6 @@ impl RtcDriver {
 
     pub(crate) fn discard_rtp(&mut self, mid: Mid) -> bool {
         self.rtc.discard_pending_rtp(mid.as_str()).is_ok()
-    }
-
-    pub(crate) fn discard_keyframes(&mut self, mid: Mid) {
-        self.pending_mutations.retain(|mutation| !matches!(mutation, TransportMutation::Keyframe { mid: pending, .. } if *pending == mid));
     }
 
     pub(crate) fn close_native_data(&mut self, cid: ChannelId) {
@@ -1164,66 +1109,23 @@ impl RtcDriver {
     pub(crate) fn is_exited(&self) -> bool {
         self.exited
     }
-    fn request_encoding_keyframe(
-        &mut self,
-        mid: Mid,
-        encoding: SourceEncoding,
-        kind: KeyframeRequestKind,
-    ) -> bool {
-        match encoding {
-            SourceEncoding::Rid(rid) => self.request_keyframe(KeyframeRequest { mid, rid, kind }),
-            SourceEncoding::Ssrc(ssrc) => {
-                let accepted = self
-                    .encodings
-                    .get(&ssrc)
-                    .is_some_and(|encoding| encoding.mid == mid)
-                    && self.rtc.request_keyframe(*ssrc).is_ok();
-                self.rtc_needs_drain |= accepted;
-                accepted
-            }
-        }
-    }
-
     pub(super) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
         let accepted = self.rtc.request_keyframe(ssrc).is_ok();
         self.rtc_needs_drain |= accepted;
         accepted
     }
 
-    pub(crate) fn request_keyframe(&mut self, request: KeyframeRequest) -> bool {
-        let known = self
-            .encodings
-            .iter()
-            .find(|(_, encoding)| encoding.mid == request.mid && encoding.rid == request.rid)
-            .map(|(ssrc, _)| *ssrc);
-        let mut accepted = false;
-        if let Some(ssrc) = known {
-            accepted = self.rtc.request_keyframe(*ssrc).is_ok();
-        } else if let Some(media) = self.sdp.as_ref().and_then(|sdp| {
-            sdp.inbound_media
-                .iter()
-                .find(|media| media.mid.as_ref() == request.mid.as_str())
-        }) {
-            // A fresh publisher may need a keyframe before emitting its first
-            // RTP. SDP does not bind these SSRCs to RIDs, so do not invent one.
-            for &ssrc in media.primary_ssrcs.iter() {
-                accepted |= self.rtc.request_keyframe(ssrc).is_ok();
-            }
-        }
-        self.rtc_needs_drain |= accepted;
-        accepted
-    }
-    pub(crate) fn apply_rtp_command(&mut self, command: RtpWriteCommand) -> AppliedMutation {
+    pub(crate) fn apply_rtp_command(&mut self, command: RtpWriteCommand) {
         let Some(sender) = self.senders.get_mut(&command.mid) else {
-            return AppliedMutation::RtpNotWritten;
+            return;
         };
         if command.rid.is_some() || sender.ssrc != command.ssrc || sender.pt != command.pt {
-            return AppliedMutation::RtpNotWritten;
+            return;
         }
         let source = (command.publication_id, command.pkt.ssrc);
         if sender.source != Some(source) {
             if self.rtc.discard_pending_rtp(command.mid.as_str()).is_err() {
-                return AppliedMutation::RtpNotWritten;
+                return;
             }
             sender.descriptor_writer.reset();
             sender.source = Some(source);
@@ -1236,7 +1138,7 @@ impl RtcDriver {
             &mut sender.descriptor_writer,
             &sender.extensions,
         ) else {
-            return AppliedMutation::RtpNotWritten;
+            return;
         };
         if !sender.write_original_index(sequence, |index| {
             let packet = RtpWrite {
@@ -1258,7 +1160,7 @@ impl RtcDriver {
                 }
             }
         }) {
-            return AppliedMutation::RtpNotWritten;
+            return;
         }
         if command.kind == MediaKind::Video {
             tracing::trace!(target: crate::log::TARGET_VIDEO, sequence, timestamp, marker, "Writing RTP packet");
@@ -1277,7 +1179,6 @@ impl RtcDriver {
             #[cfg(feature = "sim")]
             pulsebeam_runtime::fatal!("egress stream invariant violated: {violation}");
         }
-        AppliedMutation::RtpWritten
     }
     pub(super) fn service_ingress_before_drain(&mut self) {
         if self.needs_drain() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
@@ -1374,7 +1275,6 @@ impl RtcDriver {
     }
     pub(crate) fn disconnect(&mut self) {
         self.pending_ingress.clear();
-        self.pending_mutations.clear();
         self.pending_timeout = None;
         self.input_observation = None;
         self.udp_packets.discard();

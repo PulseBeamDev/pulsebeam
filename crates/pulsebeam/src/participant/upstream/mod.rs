@@ -2,7 +2,7 @@
 mod binding_tests;
 
 use crate::keys::TrackHandle;
-use crate::media::{Mid, Ssrc};
+use crate::media::Mid;
 use crate::{
     entity::{PublicationKey, TrackKind},
     log::{LogCtx, plog_warn},
@@ -15,91 +15,6 @@ use std::collections::BTreeMap;
 pub(crate) const MAX_UPSTREAM_SLOT_PER_TYPE: usize = 32;
 pub(crate) const MAX_UPSTREAM_ENCODED_STREAMS: usize =
     MAX_UPSTREAM_SLOT_PER_TYPE * (1 + crate::track::MAX_SIMULCAST_LAYERS);
-
-#[derive(Clone, Copy)]
-pub(crate) struct IncomingRtpRoute {
-    #[cfg(test)]
-    pub(crate) ssrc: Ssrc,
-    pub(crate) mid: Mid,
-    pub(crate) rid: Option<crate::media::Rid>,
-    pub(crate) encoding: crate::track::SourceEncoding,
-    pub(crate) upstream_slot: UpstreamSlotKey,
-    pub(crate) publication_id: PublicationKey,
-    pub(crate) fanout: Option<TrackHandle>,
-}
-
-#[derive(Default)]
-pub(crate) struct UpstreamRouteTable {
-    pub(crate) ssrcs: Vec<Ssrc>,
-    pub(crate) routes: Vec<IncomingRtpRoute>,
-}
-
-const _: () = assert!(std::mem::size_of::<Ssrc>() == 4);
-
-impl UpstreamRouteTable {
-    fn index_of(&self, ssrc: Ssrc) -> Option<usize> {
-        self.ssrcs.iter().position(|&known| known == ssrc)
-    }
-    pub(crate) fn get(&self, ssrc: Ssrc) -> Option<IncomingRtpRoute> {
-        self.routes.get(self.index_of(ssrc)?).copied()
-    }
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, route: IncomingRtpRoute) {
-        debug_assert_eq!(self.ssrcs.len(), self.routes.len());
-        if let Some(index) = self.index_of(route.ssrc) {
-            if let Some(slot) = self.routes.get_mut(index) {
-                *slot = route;
-            }
-            return;
-        }
-        if self.routes.len() >= MAX_UPSTREAM_ENCODED_STREAMS {
-            debug_assert!(
-                false,
-                "more encoded streams than MAX_UPSTREAM_ENCODED_STREAMS allows"
-            );
-            metrics::counter!("upstream_route_table_full").increment(1);
-            return;
-        }
-        self.ssrcs.push(route.ssrc);
-        self.routes.push(route);
-    }
-    #[cfg(test)]
-    pub(crate) fn remove(&mut self, ssrc: Ssrc) {
-        debug_assert_eq!(self.ssrcs.len(), self.routes.len());
-        let Some(index) = self.index_of(ssrc) else {
-            return;
-        };
-        self.ssrcs.swap_remove(index);
-        self.routes.swap_remove(index);
-    }
-    pub(crate) fn clear(&mut self) {
-        self.ssrcs.clear();
-        self.routes.clear();
-    }
-    pub(crate) fn remove_track(&mut self, publication_id: PublicationKey) {
-        let mut index = 0;
-        while index < self.routes.len() {
-            if self
-                .routes
-                .get(index)
-                .is_some_and(|route| route.publication_id == publication_id)
-            {
-                self.ssrcs.swap_remove(index);
-                self.routes.swap_remove(index);
-            } else {
-                index = index.saturating_add(1);
-            }
-        }
-        debug_assert_eq!(self.ssrcs.len(), self.routes.len());
-    }
-    pub(crate) fn bind_fanout(&mut self, publication_id: PublicationKey, fanout: TrackHandle) {
-        for route in &mut self.routes {
-            if route.publication_id == publication_id {
-                route.fanout = Some(fanout);
-            }
-        }
-    }
-}
 
 struct UpstreamSlot {
     mid: Mid,
@@ -179,7 +94,6 @@ fn track_key(publication_id: PublicationKey) -> (u8, [u8; 16]) {
 pub struct Upstream {
     audio: UpstreamMedia,
     video: UpstreamMedia,
-    pub(crate) routes: UpstreamRouteTable,
     managed: BTreeMap<usize, UpstreamTrack>,
     next_managed: usize,
     managed_slots: BTreeMap<(u8, [u8; 16]), UpstreamSlotKey>,
@@ -193,7 +107,6 @@ impl Upstream {
         Self {
             audio: UpstreamMedia::new(ctx, TrackKind::Audio),
             video: UpstreamMedia::new(ctx, TrackKind::Video),
-            routes: UpstreamRouteTable::default(),
             managed: BTreeMap::new(),
             next_managed: 0,
             managed_slots: BTreeMap::new(),
@@ -266,7 +179,6 @@ impl Upstream {
         {
             self.managed.remove(&index);
             self.managed_slots.remove(&track_key(publication_id));
-            self.routes.remove_track(publication_id);
         }
     }
 
@@ -286,6 +198,7 @@ impl Upstream {
     pub(crate) fn track_fanout(&self, publication_id: PublicationKey) -> Option<TrackHandle> {
         self.track_handles.get(&track_key(publication_id)).copied()
     }
+    #[cfg(test)]
     pub(crate) fn track_for_fanout(&self, fanout: TrackHandle) -> Option<PublicationKey> {
         self.fanouts.get(&fanout.data().as_ffi()).copied()
     }
@@ -299,22 +212,13 @@ impl Upstream {
             && previous != publication_id
         {
             self.track_handles.remove(&track_key(previous));
-            self.routes.remove_track(previous);
         }
-        self.routes.bind_fanout(publication_id, key);
     }
     pub(crate) fn unbind_track_handle(&mut self, publication_id: PublicationKey, key: TrackHandle) {
         if self.track_handles.get(&track_key(publication_id)) == Some(&key) {
             self.track_handles.remove(&track_key(publication_id));
             self.fanouts.remove(&key.data().as_ffi());
-            self.routes.remove_track(publication_id);
         }
-    }
-    pub(crate) fn route_for_ssrc(&self, ssrc: Ssrc) -> Option<IncomingRtpRoute> {
-        self.routes.get(ssrc)
-    }
-    pub(crate) fn clear_routes(&mut self) {
-        self.routes.clear();
     }
 }
 

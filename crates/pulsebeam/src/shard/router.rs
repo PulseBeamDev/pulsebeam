@@ -2470,13 +2470,14 @@ impl ShardRuntime {
         refresh.as_ref()?.blocked_until(now)
     }
 
-    pub(super) fn request_interested_publisher_refresh(
+    pub(super) fn request_publisher_refresh(
         &mut self,
         source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        request: impl FnOnce(u32) -> bool,
+        now: Instant,
+        request: impl FnOnce(ParticipantHandle, u32) -> bool,
     ) -> bool {
         let Some(FabricIngress::Publisher {
+            participant,
             refresh: Some(refresh),
             ..
         }) = self
@@ -2486,7 +2487,7 @@ impl ShardRuntime {
         else {
             return false;
         };
-        refresh.request(now, request)
+        refresh.request(now, |ssrc| request(*participant, ssrc))
     }
 
     pub(super) fn request_peer_media_refresh(

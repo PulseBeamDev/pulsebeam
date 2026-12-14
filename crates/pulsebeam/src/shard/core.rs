@@ -971,8 +971,9 @@ impl ShardExecution {
                 let registry = &mut self.registry;
                 let refreshed =
                     self.runtime
-                        .request_interested_publisher_refresh(source, now, |ssrc| {
-                            Self::deliver_fabric_refresh(registry, source, publisher, ssrc)
+                        .request_publisher_refresh(source, now, |owner, ssrc| {
+                            owner == publisher
+                                && Self::deliver_fabric_refresh(registry, source, publisher, ssrc)
                         });
                 // Initial feedback establishes a real window, which may arrive
                 // before any child can see the keyframe. Request one more once
@@ -1187,14 +1188,7 @@ impl ShardExecution {
         }
         self.runtime
             .request_peer_media_refresh(source, route, lookup.position, now, |ssrc| {
-                let Some(owner) = self.registry.resolve_mut(publisher) else {
-                    return false;
-                };
-                if !owner.request_fabric_refresh(ssrc) {
-                    return false;
-                }
-                self.registry.wake_rtc(publisher);
-                true
+                Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
             });
         None
     }
@@ -2658,7 +2652,7 @@ impl ShardExecution {
         let Some(owner) = registry.resolve_mut(publisher) else {
             return false;
         };
-        if !owner.fabric_source_authorized(source) || !owner.request_fabric_refresh(ssrc) {
+        if !owner.request_fabric_refresh(source, ssrc) {
             return false;
         }
         registry.wake_rtc(publisher);
@@ -2681,11 +2675,9 @@ impl ShardExecution {
             })
             .collect::<Vec<_>>();
         for source in sources {
-            if owner.fabric_source_authorized(source) {
-                runtime.request_interested_publisher_refresh(source, now, |ssrc| {
-                    owner.request_fabric_refresh(ssrc)
-                });
-            }
+            runtime.request_publisher_refresh(source, now, |_, ssrc| {
+                owner.request_fabric_refresh(source, ssrc)
+            });
         }
         deadline
     }
@@ -3152,12 +3144,19 @@ impl ShardExecution {
         let Some((origin, target)) = self.runtime.resolve_reverse(action) else {
             return;
         };
-        if let Some(meta) = self.registry.resolve_mut(origin) {
-            meta.input(crate::participant::ParticipantInput::Reverse {
-                stream: target,
-                packet,
-            });
-            self.registry.wake_rtc(origin);
+        let Some((encoding, _)) = packet.decode() else {
+            return;
+        };
+        let source = match encoding {
+            crate::track::SourceEncoding::Rid(None) => self.runtime.fabric_source_for_track(target),
+            _ => self.runtime.fabric_source_for_encoding(target, encoding),
+        };
+        if let Some(source) = source {
+            self.runtime
+                .request_publisher_refresh(source, now, |publisher, ssrc| {
+                    publisher == origin
+                        && Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
+                });
         }
     }
 

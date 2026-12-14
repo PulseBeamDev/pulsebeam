@@ -31,6 +31,12 @@ pub(crate) trait ParticipantSink {
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope);
+    fn refresh_geometry(
+        &mut self,
+        source: crate::shard::router::FabricSourceHandle,
+        now: pulsebeam_runtime::time::Instant,
+        send: impl FnOnce(u32) -> bool,
+    );
     fn exit(&mut self);
 
     #[cfg(test)]
@@ -146,6 +152,13 @@ pub mod test_utils {
         }
 
         fn request_fabric_refresh(&mut self, _scope: pulsebeam_rtc::MediaScope) {}
+        fn refresh_geometry(
+            &mut self,
+            _source: crate::shard::router::FabricSourceHandle,
+            _now: pulsebeam_runtime::time::Instant,
+            _send: impl FnOnce(u32) -> bool,
+        ) {
+        }
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);

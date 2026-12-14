@@ -59,29 +59,28 @@ impl NativeRtp {
         }
     }
 
-    pub(super) fn ingress_route(
+    pub(super) fn ingress_slot(
         &self,
         ssrc: u32,
-        mid: Mid,
-        rid: Option<crate::media::Rid>,
-    ) -> Option<IncomingRtpRoute> {
-        let source = self.active_source(ssrc)?;
-        Some(IncomingRtpRoute {
-            #[cfg(test)]
-            ssrc: ssrc.into(),
-            mid,
-            rid,
-            encoding: crate::track::SourceEncoding::Ssrc(ssrc.into()),
-            upstream_slot: source.slot?,
-            publication_id: source.track.id(),
-            fanout: source.fanout,
-        })
+        publication: PublicationKey,
+        fanout: TrackHandle,
+    ) -> Option<UpstreamSlotKey> {
+        self.ingress_source(ssrc, publication, fanout)?.slot
     }
 
-    fn active_source(&self, ssrc: u32) -> Option<&RtpPublication> {
+    fn ingress_source(
+        &self,
+        ssrc: u32,
+        publication: PublicationKey,
+        fanout: TrackHandle,
+    ) -> Option<&RtpPublication> {
         let source = self.publication_for_ssrc(ssrc)?;
-        (source.enabled && source.demanded && !source.retiring && source.fanout.is_some())
-            .then_some(source)
+        (source.enabled
+            && source.demanded
+            && !source.retiring
+            && source.track.id() == publication
+            && source.fanout == Some(fanout))
+        .then_some(source)
     }
 
     pub(super) fn admits_ingress(
@@ -90,8 +89,7 @@ impl NativeRtp {
         publication: PublicationKey,
         fanout: TrackHandle,
     ) -> bool {
-        self.active_source(ssrc)
-            .is_some_and(|source| source.track.id() == publication && source.fanout == Some(fanout))
+        self.ingress_source(ssrc, publication, fanout).is_some()
     }
 
     pub(super) fn source_fanout(&self, publication: PublicationKey) -> Option<TrackHandle> {
@@ -115,28 +113,6 @@ impl NativeRtp {
         }
         source.fanout = Some(handle);
         true
-    }
-
-    pub(super) fn keyframe_mid(
-        &self,
-        track: PublicationKey,
-        encoding: crate::track::SourceEncoding,
-    ) -> Option<Mid> {
-        let source = self.publications.get(self.tracks.get(track.as_bytes())?)?;
-        if source.track.id() != track
-            || !source.enabled
-            || !source.demanded
-            || source.retiring
-            || !source
-                .binding
-                .description()
-                .encodings
-                .iter()
-                .any(|bound| matches!(encoding, crate::track::SourceEncoding::Ssrc(ssrc) if bound.primary == *ssrc))
-        {
-            return None;
-        }
-        Mid::new(&source.binding.description().mid).ok()
     }
 
     pub(super) fn poll_stats(&self, upstream: &mut UpstreamAllocator, now: Instant) {
@@ -342,9 +318,6 @@ impl Connection {
                     self.native_rtp.active.insert(reference);
                 } else {
                     self.native_rtp.active.remove(&reference);
-                }
-                if !active {
-                    self.discard_native_keyframes(reference);
                 }
                 self.record_native_publication(work, execution, now);
             } else if self
@@ -555,7 +528,6 @@ impl Connection {
             self.native_rtp.active.insert(reference);
         } else {
             self.native_rtp.active.remove(&reference);
-            self.discard_native_keyframes(reference);
         }
         if track.kind() != TrackKind::Data {
             self.record_native_resource_observation(
@@ -567,25 +539,8 @@ impl Connection {
         }
     }
 
-    fn discard_native_keyframes(&mut self, reference: u64) {
-        let Some(source) = self.native_rtp.publications.get(&reference) else {
-            return;
-        };
-        let Ok(mid) = Mid::new(&source.binding.description().mid) else {
-            return;
-        };
-        self.transport.discard_keyframes(mid);
-        for encoding in &source.binding.description().encodings {
-            let encoding = crate::track::SourceEncoding::Ssrc(encoding.primary.into());
-            self.last_keyframe_request.remove(&(mid, encoding));
-            self.pending_keyframe_requests.remove(&(mid, encoding));
-        }
-    }
-
     pub(super) fn quiesce_native_rtp(&mut self) {
         let mut remove_encodings = BTreeSet::new();
-        self.pending_keyframe_requests.clear();
-        self.last_keyframe_request.clear();
         for source in std::mem::take(&mut self.native_rtp)
             .publications
             .into_values()
@@ -634,7 +589,6 @@ impl Connection {
         {
             return;
         }
-        self.discard_native_keyframes(reference);
         self.detach_native_rtp(reference);
         let Some(source) = self.native_rtp.publications.get_mut(&reference) else {
             return;
@@ -676,7 +630,6 @@ impl Connection {
         self.native_execution.fence(reference);
         self.fence_native_data(reference);
         self.fence_native_receiver(reference);
-        self.discard_native_keyframes(reference);
         self.detach_native_rtp(reference);
         if let Some(source) = self.native_rtp.publications.get_mut(&reference) {
             source.enabled = false;

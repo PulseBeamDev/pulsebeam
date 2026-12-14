@@ -543,22 +543,18 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     participant.native_rtp_demand(other_kind, false);
     assert!(participant.native_rtp.publications[&resource(7)].demanded);
     assert!(!participant.native_rtp.bind_source(other_kind, fanout));
-    assert_eq!(
-        participant
-            .native_rtp
-            .keyframe_mid(other_kind, track::SourceEncoding::Ssrc(77.into()),),
-        None
-    );
-    let route = participant
-        .native_rtp
-        .ingress_route(77, Mid::from("camera"), None)
-        .unwrap();
-    assert_eq!(
-        Some(route.upstream_slot),
-        participant.native_rtp.publications[&resource(7)].slot
-    );
-    assert_eq!(route.encoding, track::SourceEncoding::Ssrc(77.into()));
     let video_slot = participant.native_rtp.publications[&resource(7)].slot;
+    assert!(video_slot.is_some());
+    assert_eq!(
+        participant.native_rtp.ingress_slot(77, video_id, fanout),
+        video_slot
+    );
+    assert!(
+        !participant
+            .native_rtp
+            .admits_ingress(77, other_kind, fanout)
+    );
+    assert!(!participant.native_rtp.admits_ingress(999, video_id, fanout));
     let now = Instant::now();
     {
         let ssrc = 77;
@@ -579,11 +575,6 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         };
         participant.handle_event(now, Event::EncodingDiscovered(info), &mut sink);
         let mut builder = crate::rtp::test_utils::H264StreamBuilder::new(ssrc, 1000, 90_000, now);
-        let encoding = track::SourceEncoding::Ssrc(ssrc.into());
-        assert_eq!(
-            participant.native_rtp.keyframe_mid(video_id, encoding),
-            Some(Mid::from("camera"))
-        );
         for packet in builder.keyframe(2) {
             assert!(packet.ext_vals.rid.is_none());
             let incoming = pulsebeam_rtc::RtpPacket {
@@ -599,34 +590,13 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
                 payload: bytes::Bytes::copy_from_slice(&packet.payload),
                 extensions: Vec::new(),
             };
-            participant.measure_incoming_rtp(incoming, Mid::from("camera"), None);
+            participant.measure_incoming_rtp(incoming, Mid::from("camera"), None, now, &mut sink);
         }
         assert_eq!(
             participant.native_rtp.fabric_measurement_slot(ssrc),
             video_slot
         );
-        participant.enqueue_remote_keyframe((video_id, encoding), KeyframeRequestKind::Pli);
     }
-    for encoding in &encodings {
-        assert!(
-            participant
-                .pending_keyframe_requests
-                .contains(&(Mid::from("camera"), *encoding))
-        );
-    }
-    assert_eq!(participant.pending_keyframe_requests.len(), 1);
-    assert_eq!(
-        participant
-            .native_rtp
-            .keyframe_mid(video_id, track::SourceEncoding::Ssrc(999.into())),
-        None
-    );
-    assert_eq!(
-        participant
-            .native_rtp
-            .keyframe_mid(video_id, track::SourceEncoding::Rid(None)),
-        None
-    );
     let video_binding = participant.native_rtp.publications[&resource(7)]
         .binding
         .description()
@@ -671,12 +641,8 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
                 .is_none()
         );
     }
-    assert!(participant.pending_keyframe_requests.is_empty());
-    participant.enqueue_remote_keyframe((video_id, encodings[0]), KeyframeRequestKind::Pli);
-    assert!(participant.pending_keyframe_requests.is_empty());
+    assert!(!participant.native_rtp.admits_ingress(77, video_id, fanout));
     participant.complete_native_resource_cutoff(resource(7), true);
     assert!(participant.native_rtp.publications.is_empty());
-    assert!(participant.pending_keyframe_requests.is_empty());
-    assert!(participant.last_keyframe_request.is_empty());
     assert!(participant.disconnect_reason.is_none());
 }

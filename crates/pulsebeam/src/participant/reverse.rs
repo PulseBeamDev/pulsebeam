@@ -38,13 +38,6 @@ pub(crate) struct ReversePacket {
     dedup: ReverseDedup,
 }
 
-pub(crate) enum ReverseInput {
-    Keyframe {
-        encoding: SourceEncoding,
-        kind: KeyframeRequestKind,
-    },
-}
-
 impl ReversePacket {
     #[cfg(test)]
     pub(crate) fn keyframe(encoding: impl Into<SourceEncoding>, kind: KeyframeRequestKind) -> Self {
@@ -101,7 +94,7 @@ impl ReversePacket {
         self.dedup
     }
 
-    pub(crate) fn decode(self) -> Option<ReverseInput> {
+    pub(crate) fn decode(self) -> Option<(SourceEncoding, KeyframeRequestKind)> {
         let (&tag, body) = self.payload.split_first()?;
         match tag {
             KEYFRAME => Self::decode_keyframe(body),
@@ -109,7 +102,7 @@ impl ReversePacket {
         }
     }
 
-    fn decode_keyframe(body: &[u8]) -> Option<ReverseInput> {
+    fn decode_keyframe(body: &[u8]) -> Option<(SourceEncoding, KeyframeRequestKind)> {
         let (&kind, body) = body.split_first()?;
         let kind = match kind {
             PLI => KeyframeRequestKind::Pli,
@@ -134,7 +127,7 @@ impl ReversePacket {
             }
             _ => return None,
         };
-        Some(ReverseInput::Keyframe { encoding, kind })
+        Some((encoding, kind))
     }
 }
 
@@ -147,10 +140,7 @@ mod tests {
         let packet = ReversePacket::keyframe(Some(Rid::from("f")), KeyframeRequestKind::Fir);
         assert!(matches!(
             packet.decode(),
-            Some(ReverseInput::Keyframe {
-                encoding: SourceEncoding::Rid(Some(rid)),
-                kind: KeyframeRequestKind::Fir,
-            }) if rid == Rid::from("f")
+            Some((SourceEncoding::Rid(Some(rid)),KeyframeRequestKind::Fir)) if rid == Rid::from("f")
         ));
         let ridless = ReversePacket::keyframe(None, KeyframeRequestKind::Pli)
             .dedup()
@@ -160,7 +150,7 @@ mod tests {
             let packet = ReversePacket::keyframe(encoding, KeyframeRequestKind::Pli);
             assert_ne!(packet.dedup().key(), ridless);
             assert!(
-                matches!(packet.decode(), Some(ReverseInput::Keyframe { encoding: actual, kind: KeyframeRequestKind::Pli }) if actual == encoding)
+                matches!(packet.decode(), Some((actual,KeyframeRequestKind::Pli)) if actual == encoding)
             );
             let mut packet = ReversePacket::keyframe(encoding, KeyframeRequestKind::Pli);
             let mut extended = packet.payload.to_vec();

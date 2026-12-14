@@ -267,7 +267,6 @@ impl Connection {
             self.authorization_expiry =
                 Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
             self.stream_writer.discard();
-            self.transport.discard_mutations();
             self.quiesce_native_data();
             self.quiesce_native_receivers();
             self.quiesce_native_rtp();
