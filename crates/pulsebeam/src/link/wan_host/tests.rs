@@ -669,7 +669,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let start = (1 << 32) | 0x18000;
     let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
-    let (port, mut rx) = control.create_port().unwrap();
+    let (port, _rx) = control.create_port().unwrap();
     let (_, tx) = control
         .bind_send(LinkDestination {
             port,
@@ -723,8 +723,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         None,
     )
     .unwrap();
-    let mut actor =
-        pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+    let mut actor = spawned.try_recv().unwrap();
     let connection = ConnectionId::new();
     let (sink, _subscriber) = fabric.subscriber(connection, None).unwrap();
     let subscribe = || {
@@ -750,14 +749,14 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             rtx: None,
             target: LiveTarget::Local(vec![
                 ChildInstall {
-                    child: sibling,
-                    tx: other_tx.clone(),
-                    receipt: other_receipt,
-                },
-                ChildInstall {
                     child,
                     tx: tx.clone(),
                     receipt,
+                },
+                ChildInstall {
+                    child: sibling,
+                    tx: other_tx.clone(),
+                    receipt: other_receipt,
                 },
             ]),
             report,
@@ -806,7 +805,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         .unwrap()
         .unwrap();
     right.poll(now).unwrap();
-    assert_eq!(rx.try_recv_batch(&mut Vec::new(), 2), 0);
+    assert!(actor.try_import().is_none());
     assert!(!activity.observed());
     assert!(matches!(
         active.try_recv(),
@@ -815,13 +814,13 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     installed.send(Some(child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
-    crate::fabric::turn(&mut actor);
+    actor.apply_changes();
     assert!(viewer.is_live());
     viewer.revoke();
     right.poll(now).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, None);
     let replacement = subscribe();
-    crate::fabric::turn(&mut actor);
+    actor.apply_changes();
     right.poll(now).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, Some(now));
     for (delta, sequence, payload, sealed_len) in
@@ -843,24 +842,20 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             .unwrap()
             .unwrap();
         right.poll(now).unwrap();
-        let mut frames = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-        let frame = frames.pop().unwrap();
-        assert_eq!(frame.tag, delivery_tag(address));
+        let image = actor.try_import().unwrap();
+        assert!(actor.try_import().is_none());
         if delta == 1 {
-            assert_eq!(other.try_recv_batch(&mut frames, 2), 1);
-            let copy = frames.pop().unwrap();
+            let mut copies = Vec::new();
+            assert_eq!(other.try_recv_batch(&mut copies, 2), 1);
+            let copy = copies.pop().unwrap();
             assert_eq!(copy.tag, delivery_tag(sibling.destination));
-            assert_eq!(copy.received_at, frame.received_at);
-            assert!(frame.received_at.wall.is_some());
-            let (ShardFrame::FabricWanImage(first), ShardFrame::FabricWanImage(second)) =
-                (&frame.packet, &copy.packet)
-            else {
-                panic!("expected a single authenticated image on both destinations")
+            assert!(copy.received_at.wall.is_some());
+            let ShardFrame::FabricWanImage(second) = &copy.packet else {
+                panic!("expected a sibling observation")
             };
-            assert!(std::ptr::eq(first.image.payload(), second.image.payload()));
+            assert!(std::ptr::eq(image.image.payload(), second.image.payload()));
             assert_ne!(
-                first.parent().unwrap().cutoff.id(),
+                image.parent().unwrap().cutoff.id(),
                 second.parent().unwrap().cutoff.id()
             );
             let full = (0..4096)
@@ -873,18 +868,26 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             assert_eq!(full.kind, pulsebeam_link::SendErrorKind::Full);
         } else {
             other_tx.cutoff().unwrap().fence();
-            assert_eq!(other.try_recv_batch(&mut frames, 2), 0);
+            assert_eq!(other.try_recv_batch(&mut Vec::new(), 2), 0);
             assert!(other.drop_counts().stale > 0);
         }
         let expected = u64::try_from(sealed_len).unwrap();
         assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
         assert_eq!(right.socket.counters().received_bytes - received, expected);
 
-        assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
-            if image.position == position
-                && image.parent().is_some_and(|p| p.ingress == child.input.ingress && p.window == window && p.cutoff.id() == cutoff.id())
+        assert!(
+            image.position == position
+                && image
+                    .parent()
+                    .is_some_and(|p| p.ingress == child.input.ingress
+                        && p.window == window
+                        && p.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
-                && image.image.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len)));
+                && image
+                    .image
+                    .wan_received_bytes()
+                    .is_some_and(|bytes| usize::from(bytes.get()) == sealed_len)
+        );
     }
     assert!(activity.observed());
     let oversize = packet(0x18003, 1205).unwrap();
@@ -975,13 +978,13 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         .unwrap()
         .unwrap();
     right.poll(now).unwrap();
-    let mut frames = Vec::new();
-    assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-    assert!(matches!(frames.pop().unwrap().packet,
-        ShardFrame::FabricWanImage(image)
-        if image.position == position
-            && image.parent().is_some_and(|p| p.ingress == repair.ingress() && p.window == window && p.cutoff.id() == cutoff.id() && p.expires == repair.expires)
-        && image.image.same_content(&original)));
+    let image = actor.try_import().unwrap();
+    assert_eq!(image.position, position);
+    assert!(image.parent().is_some_and(|p| p.ingress == repair.ingress()
+        && p.window == window
+        && p.cutoff.id() == cutoff.id()
+        && p.expires == repair.expires));
+    assert!(image.image.same_content(&original));
     left.driver.retire(repair_send);
     repair_cutoff.fence();
     right.poll(now).unwrap();
@@ -1063,14 +1066,14 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         while frames.len() < positions.len() {
             right.socket.readable().await.unwrap();
             right.poll(now).unwrap();
-            rx.try_recv_batch(&mut frames, positions.len());
+            frames.extend(std::iter::from_fn(|| actor.try_import()));
         }
     })
     .await
     .unwrap();
     for ((_, wanted, position, _), frame) in positions.into_iter().zip(frames) {
-        assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
-            if image.parent().is_some_and(|p| p.window == wanted) && image.position == position));
+        assert_eq!(frame.parent().unwrap().window, wanted);
+        assert_eq!(frame.position, position);
     }
     assert!(replacement.request_refresh());
     right.poll(now).unwrap();
@@ -1087,8 +1090,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         .unwrap()
         .unwrap();
     right.poll(now).unwrap();
+    let held = actor.try_import().unwrap();
+    assert!(held.live(held.arrival));
     cutoff.fence();
-    assert_eq!(rx.try_recv_batch(&mut Vec::new(), 2), 0);
+    assert!(!held.live(held.arrival));
     assert!(next_cutoff.is_live());
     drop(right);
     assert!(!next_cutoff.is_live());
@@ -1107,7 +1112,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
-    let (port, mut rx) = control.create_port().unwrap();
+    let (port, _rx) = control.create_port().unwrap();
     let mut fabric = crate::fabric::Control::new();
     let mut spawned = fabric.capture_publication_actor();
     let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "wan");
@@ -1118,6 +1123,15 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
     let mut now = Instant::now();
     let expires = now + Duration::from_secs(2);
+    let connection = ConnectionId::new();
+    let (sink, mut viewer) = fabric.subscriber(connection, None).unwrap();
+    let _viewer = fabric
+        .try_install(
+            &owner.publisher().source(),
+            &sink,
+            crate::route::fabric::subscriber::Subscriber::new(connection, publication),
+        )
+        .unwrap();
     let mut held: Option<crate::fabric::SharedPacket> = None;
     for generation in [1, 2] {
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
@@ -1245,11 +1259,8 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             .unwrap()
             .unwrap();
         right.poll(now).unwrap();
-        let mut frames = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-        let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
-            panic!("media expected")
-        };
+        crate::fabric::turn(&mut actor);
+        let image = viewer.try_receive().unwrap().packet;
         assert_eq!(image.position, position);
         assert!(image.image.same_content(&packet));
         assert_eq!(
@@ -1259,7 +1270,6 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 .map(std::num::NonZeroU16::get),
             Some(1230)
         );
-        crate::fabric::turn(&mut actor);
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), onward.egress.readable())
             .await
             .unwrap();

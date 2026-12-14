@@ -97,7 +97,7 @@ async fn prove_regional_lanes() {
         router_reservation.local_addr().unwrap(),
     ];
     let stop = CancellationToken::new();
-    let (port, mut mailbox, router_links) = {
+    let (port, _mailbox, router_links) = {
         let mut control = link_control(origin);
         let (port, mailbox) = control.create_port().unwrap();
         (port, mailbox, control)
@@ -231,7 +231,7 @@ async fn prove_regional_lanes() {
         &mut imports,
     )
     .await;
-    let _import = imports.try_recv().unwrap();
+    let mut import = imports.try_recv().unwrap();
     let packet = FabricPacket::new(
         Header {
             profile: Profile::Opaque,
@@ -244,17 +244,16 @@ async fn prove_regional_lanes() {
     )
     .unwrap();
     let _export = source.export_fixture(tx, packet.clone()).unwrap();
+    let image = time::timeout(Duration::from_secs(2), import.next_import())
+        .await
+        .expect("pinned WAN media did not reach the imported publication");
     assert!(
-        time::timeout(Duration::from_secs(2), mailbox.readable())
-            .await
-            .expect("pinned WAN media did not reach the receiving shard")
+        image
+            .parent()
+            .is_some_and(|p| p.ingress.association == receiver && p.window == window)
     );
-    let mut received = Vec::new();
-    assert_eq!(mailbox.try_recv_batch(&mut received, 1), 1);
-    assert!(matches!(
-        received.pop().unwrap().packet,
-        ShardFrame::FabricWanImage(image) if image.parent().is_some_and(|p| p.ingress.association == receiver && p.window == window) && image.position == window.start() && image.image.same_content(&packet)
-    ));
+    assert_eq!(image.position, window.start());
+    assert!(image.image.same_content(&packet));
 
     assert!(edge_control.is_ready() && router_control.is_ready());
     stop.cancel();

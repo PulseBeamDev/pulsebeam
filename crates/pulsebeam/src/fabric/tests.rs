@@ -8,6 +8,30 @@ use pulsebeam_runtime::rt::ManagedService;
 
 use super::*;
 
+impl Driver {
+    pub(crate) fn apply_changes(&mut self) {
+        while let Ok(change) = self.changes.try_recv() {
+            self.change(change);
+        }
+    }
+}
+
+#[cfg(feature = "transport-conformance")]
+impl Driver {
+    pub(crate) fn try_import(&mut self) -> Option<SharedPacket> {
+        self.packets.try_recv().ok().map(|input| input.packet)
+    }
+
+    pub(crate) async fn wait_import(&mut self) {
+        assert!(self.packets.readable().await);
+    }
+
+    pub(crate) async fn next_import(&mut self) -> SharedPacket {
+        self.wait_import().await;
+        self.try_import().unwrap()
+    }
+}
+
 fn h264() -> Emission {
     Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap()
 }
@@ -843,9 +867,7 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     }
     let last = install(&source, &sink);
     let overflow = install(&sibling.source(), &sink);
-    while let Ok(change) = driver.changes.try_recv() {
-        driver.change(change);
-    }
+    driver.apply_changes();
     assert!(last.is_live());
     assert_eq!(driver.branches, 64);
     assert_eq!(overflow.install_state(), InstallState::Refused);
@@ -894,9 +916,7 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     assert!(driver.sweep.is_none());
     assert!(!driver.sources.contains_key(&source.0.key));
     assert_eq!(driver.branches, 0);
-    while let Ok(change) = driver.changes.try_recv() {
-        driver.change(change);
-    }
+    driver.apply_changes();
     let fresh = install(&sibling.source(), &sink);
     let mut service = ManagedService::without_socket(driver);
     turn(&mut service);

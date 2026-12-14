@@ -107,7 +107,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         LinkTime::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap())
     })
     .unwrap();
-    let (port, mut mailbox) = control.create_port().unwrap();
+    let (port, _mailbox) = control.create_port().unwrap();
     let mut links = Links::new(control, vec![port], origin);
     let address = "127.0.0.1:0".parse().unwrap();
     let (sender_host, sender) = wan_host::Service::bind(address, origin, None)
@@ -294,7 +294,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .window;
     pulsebeam_runtime::task::yield_now().await;
     assert!(links.wan_offers(peer).is_empty());
-    let mut live_import = ManagedService::without_socket(spawned.try_recv().unwrap());
+    let mut live_import = spawned.try_recv().unwrap();
     let (installed, child, live_cutoff) = gate.unwrap();
     installed.send(Some(child)).unwrap();
     let offers = pulsebeam_runtime::time::timeout(timeout, async {
@@ -385,18 +385,16 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     )
     .unwrap();
     let _first = source.export_fixture(tx.clone(), packet.clone()).unwrap();
+    let image = pulsebeam_runtime::time::timeout(timeout, live_import.next_import())
+        .await
+        .unwrap();
     assert!(
-        pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
-            .await
-            .unwrap()
+        image
+            .parent()
+            .is_some_and(|p| p.ingress == child.input.ingress && p.window == live_window)
     );
-    let mut frames = Vec::new();
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
-    assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
-        if image.parent().is_some_and(|p| p.ingress == child.input.ingress && p.window == live_window)
-            && image.position == start && image.image.same_content(&packet))
-    );
+    assert_eq!(image.position, start);
+    assert!(image.image.same_content(&packet));
 
     // The original reached this ingress, but a downstream consumer missed
     // it. Request it on the exact live parent without a shard repair writer.
@@ -408,15 +406,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             pulsebeam_link::wan::LiveDeadline::new(deadline.into_std()),
         )
         .request(start, deadline, &send_cutoff);
-    assert!(
-        pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
-            .await
-            .unwrap()
-    );
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
-    let ShardFrame::FabricWanImage(repaired) = frames.pop().unwrap().packet else {
-        panic!("media expected");
-    };
+    let repaired = pulsebeam_runtime::time::timeout(timeout, live_import.next_import())
+        .await
+        .unwrap();
     assert_eq!(repaired.position, start);
     assert_eq!(repaired.parent().unwrap().ingress, child.input.ingress);
     assert_eq!(repaired.parent().unwrap().window, live_window);
@@ -486,7 +478,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (report, mut receipt) = oneshot::channel();
     assert!(!relay_tx.accepts_live(Instant::now(), &repaired));
     relay_source.export(relay_tx.clone(), report);
-    crate::fabric::turn(&mut live_import);
+    live_import.apply_changes();
     assert!(receipt.try_recv().unwrap());
     assert!(relay_tx.accepts_live(Instant::now(), &repaired));
     assert!(relay_tx.is_live());
@@ -684,8 +676,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .unwrap();
     let (sink, mut viewer) = fabric.subscriber(receiver, None).unwrap();
     let authority = fabric.try_install(&imported, &sink, grant).unwrap();
-    let mut service = ManagedService::without_socket(spawned.try_recv().unwrap());
-    crate::fabric::turn(&mut service);
+    let mut actor = spawned.try_recv().unwrap();
+    actor.apply_changes();
     assert!(authority.is_live());
     let replacement_ack = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
@@ -741,20 +733,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let _replacement = replacement_source
         .export_fixture(replacement_tx, opaque.clone())
         .unwrap();
-    assert!(
-        pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
-            .await
-            .unwrap()
-    );
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 2), 1);
-    let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
-        panic!("expected an authenticated primary");
-    };
-    assert_eq!(image.parent().unwrap().window, replacement_window);
-    assert_eq!(image.position, start);
+    pulsebeam_runtime::time::timeout(timeout, actor.wait_import())
+        .await
+        .unwrap();
+    let mut service = ManagedService::without_socket(actor);
     crate::fabric::turn(&mut service);
     let held = viewer.try_receive().unwrap();
-    assert!(std::sync::Arc::ptr_eq(&held.packet, &image));
+    assert_eq!(held.packet.parent().unwrap().window, replacement_window);
+    assert_eq!(held.packet.position, start);
     assert!(held.packet.image.same_content(&opaque));
     assert!(held.packet.live(Instant::now()));
     assert!(viewer.try_receive().is_none());
