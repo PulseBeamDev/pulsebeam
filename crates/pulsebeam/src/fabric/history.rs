@@ -7,7 +7,7 @@ use pulsebeam_core::{
     rtp_window::Receipts,
 };
 
-use super::{Dd, Packet, RefreshSignal};
+use super::{Dd, InputDomain, Packet, RefreshSignal};
 pub(crate) fn observe_descriptor(
     context: &mut SourceContext,
     frames: &mut Frames,
@@ -311,16 +311,134 @@ struct RepairRange {
     missing: std::ops::Range<u64>,
     frontier: u64,
     parents: Parents,
-    omitted: u64,
     expires: pulsebeam_runtime::time::Instant,
 }
 
-/// The forwarding frontier never rewinds. The bounded ledger distinguishes
-/// new late observations from same-position replays without retaining images.
 #[derive(Default)]
 pub(super) struct History {
-    seen: Receipts<64>,
+    full: Input,
+    protected: Option<Box<Protection>>,
+}
+
+#[derive(Default)]
+struct Protection {
+    base: Input,
+    playout: Playout,
+}
+
+// Only a hole actually exposed on this output can be filled, even if
+// both inputs independently observe the loss.
+#[derive(Default)]
+struct Playout {
+    before_overlap: Option<u64>,
+    offered: Receipts<64>,
     omitted: u64,
+    holes: std::collections::VecDeque<OutputGap>,
+}
+
+struct OutputGap {
+    missing: std::ops::Range<u64>,
+    frontier: u64,
+    omitted: u64,
+}
+
+impl Playout {
+    fn admit(&mut self, packet: &Packet, frontier: &mut u64, late: bool) -> Option<u64> {
+        let position = packet.position;
+        if self.before_overlap.is_some_and(|last| position <= last) {
+            // Earlier reservations belong exclusively to the full input.
+            return (late && packet.domain() == InputDomain::Full).then_some(position);
+        }
+        let Some(last) = self.offered.highest().or(self.before_overlap) else {
+            self.offered.record(position);
+            return Some(position);
+        };
+        if position <= last {
+            if !late {
+                return None;
+            }
+            let gap = self
+                .holes
+                .iter()
+                .find(|gap| gap.missing.contains(&position))?;
+            *frontier = (*frontier).min(gap.frontier);
+            return self
+                .offered
+                .record(position)
+                .then_some(position.checked_sub(gap.omitted)?);
+        }
+        let start = last.checked_add(1)?;
+        let end = packet.omission_start().max(start);
+        if start < end {
+            if self.holes.len() == super::REORDER_PACKETS {
+                self.holes.pop_front();
+            }
+            self.holes.push_back(OutputGap {
+                missing: start..end,
+                frontier: *frontier,
+                omitted: self.omitted,
+            });
+        }
+        self.omitted = self.omitted.checked_add(position.checked_sub(end)?)?;
+        self.offered.record(position);
+        position.checked_sub(self.omitted)
+    }
+}
+
+impl History {
+    pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
+        let input = match packet.domain() {
+            InputDomain::Full => &self.full,
+            InputDomain::Protected => &self.protected.as_ref()?.base,
+        };
+        input.expected(packet, initial)
+    }
+
+    fn input(&mut self, domain: InputDomain) -> &mut Input {
+        match domain {
+            InputDomain::Full => &mut self.full,
+            InputDomain::Protected => {
+                let protection = self.protected.get_or_insert_with(|| {
+                    let mut protection = Box::<Protection>::default();
+                    protection.playout.before_overlap = self.full.seen.highest();
+                    protection
+                });
+                &mut protection.base
+            }
+        }
+    }
+
+    pub(super) fn peer_proof(&mut self, packet: &Packet, dd: Option<&Dd>) -> PeerProof {
+        self.input(packet.domain())
+            .peer_proof(packet.image.header().profile, packet.position, dd)
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        packet: &Packet,
+        frontier: &mut u64,
+        export_proof: bool,
+        origin: &super::Origin,
+    ) -> Result<(u64, Option<Dd>, bool), ()> {
+        let (dd, fills_hole) =
+            self.input(packet.domain())
+                .observe(packet, frontier, export_proof, origin)?;
+        let projected = match &mut self.protected {
+            Some(protection) => protection
+                .playout
+                .admit(packet, frontier, fills_hole)
+                .ok_or(())?,
+            None => packet.position,
+        };
+        Ok((projected, dd, fills_hole))
+    }
+}
+
+/// Receipts and dependency evidence belong to a single input sequence space.
+/// Multiple parents can protect the same base, but never a full-stream gap.
+#[derive(Default)]
+struct Input {
+    seen: Receipts<64>,
     parents: Parents,
     repairs: std::collections::VecDeque<RepairRange>,
     context: SourceContext,
@@ -329,13 +447,8 @@ pub(super) struct History {
     base: BaseProjection,
 }
 
-impl History {
-    pub(super) fn peer_proof(
-        &mut self,
-        profile: Profile,
-        position: u64,
-        dd: Option<&Dd>,
-    ) -> PeerProof {
+impl Input {
+    fn peer_proof(&mut self, profile: Profile, position: u64, dd: Option<&Dd>) -> PeerProof {
         let mut proof = dd.map_or(PeerProof::Unknown, |dd| {
             PeerProof::classify(profile, &self.context, &dd.qualified, dd.frame, || {
                 Some(dd.proof.clone())
@@ -347,7 +460,7 @@ impl History {
         proof
     }
 
-    pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
+    fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
         self.seen
             .highest()
             .map(|high| high.saturating_add(1))
@@ -361,13 +474,13 @@ impl History {
     }
 
     /// Err means no forwarding, including evidence-only late observations.
-    pub(super) fn observe(
+    fn observe(
         &mut self,
         packet: &Packet,
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
-    ) -> Result<(u64, Option<Dd>, bool), ()> {
+    ) -> Result<(Option<Dd>, bool), ()> {
         let position = packet.position;
         let high = self.seen.highest();
         let late = high.is_some_and(|high| position < high);
@@ -412,8 +525,7 @@ impl History {
             }
             let range = range.ok_or(())?;
             *frontier = (*frontier).min(range.frontier);
-            let projected = position.checked_sub(range.omitted).ok_or(())?;
-            return Ok((projected, None, true));
+            return Ok((None, true));
         }
         // Both arms may carry the same preceding primary. A duplicate can
         // establish its own parent, but never a second delivery.
@@ -441,16 +553,11 @@ impl History {
                         missing: start..end,
                         frontier: *frontier,
                         parents: self.parents.clone(),
-                        omitted: self.omitted,
                         expires,
                     });
                 }
             }
             if end < position {
-                self.omitted = self
-                    .omitted
-                    .checked_add(position.saturating_sub(end))
-                    .ok_or(())?;
                 self.context.bridge_context_neutral_before(position, |gap| {
                     packet.omission_start() <= gap.start
                 });
@@ -463,9 +570,8 @@ impl History {
         if let Some(parent) = packet.parent() {
             self.parents.push(parent.cutoff.id());
         }
-        let projected = position.checked_sub(self.omitted).ok_or(())?;
         let proof = self.descriptor(packet, raw, export_proof, origin.refresh.as_ref())?;
-        Ok((projected, proof, false))
+        Ok((proof, false))
     }
 
     fn descriptor(

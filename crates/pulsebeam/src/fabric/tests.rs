@@ -569,17 +569,43 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         u64::from(head + 3)
     );
 
+    // An equal position on the newly installed base is not the full path's
+    // missing packet. It still establishes the protected DD context.
+    let (_, base) = link.bind_send(destination()).unwrap();
+    let protected = |position, raw: &[u8], omitted| {
+        let mut image = imported(position, base.cutoff().unwrap(), MAX_AGE, Live);
+        let input = Arc::get_mut(&mut image).unwrap();
+        input.image = packet(position, Some(raw)).image.clone();
+        let protection = input.parent.as_mut().unwrap();
+        protection.domain = InputDomain::Protected;
+        protection.omitted = omitted;
+        image
+    };
+    publisher.publish(protected(
+        head + 2,
+        &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0],
+        None,
+    ));
+    publisher.publish(protected(head + 3, &[0xc0, 0, 11], None));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    assert!(late.try_receive().is_none());
+
     // A later authenticated omission changes future positions, not the hole.
-    let mut next = imported(head + 6, parent.clone(), MAX_AGE, Live);
-    let protection = Arc::get_mut(&mut next).unwrap().parent.as_mut().unwrap();
-    protection.domain = InputDomain::Protected;
-    protection.omitted = pulsebeam_core::fabric::wan::OmissionRun::new(2);
-    publisher.publish(next);
+    publisher.publish(protected(
+        head + 6,
+        &[0xc0, 0, 14],
+        pulsebeam_core::fabric::wan::OmissionRun::new(2),
+    ));
     turn(&mut service);
     for inbox in [&mut stable, &mut late] {
         let next = inbox.try_receive().unwrap();
         assert_eq!(next.packet.position, u64::from(head + 6));
         assert_eq!(next.projected, u64::from(head + 4));
+        assert_eq!(
+            next.dd.unwrap().qualified.structure_sequence,
+            u64::from(head + 2)
+        );
     }
 
     let (_, unrelated) = link.bind_send(destination()).unwrap();

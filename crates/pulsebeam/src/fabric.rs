@@ -761,6 +761,11 @@ impl Packet {
         }
     }
 
+    fn domain(&self) -> InputDomain {
+        self.parent()
+            .map_or(InputDomain::Full, |parent| parent.domain)
+    }
+
     fn omission_start(&self) -> u64 {
         self.parent()
             .filter(|parent| parent.domain == InputDomain::Protected)
@@ -1272,11 +1277,9 @@ impl Fanout {
                         if self.fills_hole {
                             return PeerProof::Unknown;
                         }
-                        publication.history.peer_proof(
-                            publication.source.profile(),
-                            self.packet.position,
-                            self.dd.as_deref(),
-                        )
+                        publication
+                            .history
+                            .peer_proof(&self.packet, self.dd.as_deref())
                     });
                     branch.send(Instant::now(), &self.packet, proof);
                     continue;
@@ -1353,7 +1356,7 @@ struct Held {
 
 pub(crate) struct Driver {
     packets: Receiver<Ingress>,
-    held: BTreeMap<(SourceKey, u64), Held>,
+    held: BTreeMap<((SourceKey, InputDomain), u64), Held>,
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
     branches: usize,
@@ -1495,12 +1498,12 @@ impl Driver {
         }
     }
 
-    fn next_held(&self, now: Instant) -> Option<(Instant, SourceKey)> {
+    fn next_held(&self, now: Instant) -> Option<(Instant, (SourceKey, InputDomain))> {
         self.held
             .iter()
             .map(|(&(key, _), held)| {
                 let blocked = held.ingress.slot.source.is_live()
-                    && self.sources.get(&key).is_some_and(|publication| {
+                    && self.sources.get(&key.0).is_some_and(|publication| {
                         publication.has_gap_before(&held.ingress.packet)
                     });
                 (if blocked { held.deadline } else { now }, key)
@@ -1548,6 +1551,7 @@ impl Driver {
         } else {
             // An arrival that fills a hole inherits the frontier of the packet
             // which exposed it, even if another installation has since won.
+            let key = (key, packet.domain());
             let coordinate = (key, packet.position);
             let next = self.held.range(coordinate..=(key, u64::MAX)).next();
             if next.is_some_and(|(pending, _)| *pending == coordinate) {
