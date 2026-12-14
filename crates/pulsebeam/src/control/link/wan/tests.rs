@@ -290,7 +290,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             gate = Some((installed, child, cutoff.cutoff));
             receipt
         })
-        .unwrap();
+        .unwrap()
+        .window;
     pulsebeam_runtime::task::yield_now().await;
     assert!(links.wan_offers(peer).is_empty());
     let mut live_import = ManagedService::without_socket(spawned.try_recv().unwrap());
@@ -538,7 +539,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             gate = Some((installed, child, cutoff.cutoff));
             receipt
         })
-        .unwrap();
+        .unwrap()
+        .window;
     let _routed_import = spawned.try_recv().unwrap();
     let (installed, routed_child, routed_cutoff) = gate.unwrap();
     links.reap();
@@ -662,7 +664,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             installed.send(Some(child)).unwrap();
             receipt
         })
-        .unwrap();
+        .unwrap()
+        .window;
     assert_ne!(replacement_window.ssrc(), live_window.ssrc());
     let imported = imported.unwrap();
     assert_eq!(

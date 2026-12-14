@@ -383,7 +383,7 @@ impl Input {
         now: Instant,
     ) -> Option<Self> {
         let source = permit.source;
-        let window = actor.stage_peer_wan_live_receive(
+        let ack = actor.stage_peer_wan_live_receive(
             now,
             WanLiveReceiveSpec {
                 peer: hop.upstream.network,
@@ -394,7 +394,6 @@ impl Input {
                 expires: permit.expires,
             },
         )?;
-        let ack = source.ack(window, None);
         Some(Self::new(permit, hop, ack))
     }
 

@@ -466,17 +466,19 @@ fn receive(
     if installed.base_only || addresses.is_empty() {
         return None;
     }
-    installed.window = actor.stage_peer_wan_live_receive(
-        now,
-        WanLiveReceiveSpec {
-            peer: upstream.network,
-            source,
-            addresses,
-            canonical_ingress: installed.canonical,
-            path: ReceivePath::Routed(upstream.link),
-            expires,
-        },
-    );
+    installed.window = actor
+        .stage_peer_wan_live_receive(
+            now,
+            WanLiveReceiveSpec {
+                peer: upstream.network,
+                source,
+                addresses,
+                canonical_ingress: installed.canonical,
+                path: ReceivePath::Routed(upstream.link),
+                expires,
+            },
+        )
+        .map(|ack| ack.window);
     installed.window
 }
 

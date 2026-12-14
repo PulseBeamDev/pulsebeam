@@ -3079,7 +3079,7 @@ impl ControllerActor {
         &mut self,
         now: pulsebeam_runtime::time::Instant,
         spec: super::link::wan::WanLiveReceiveSpec,
-    ) -> Option<pulsebeam_core::fabric::wan::Window> {
+    ) -> Option<peer_ownership::relay::fabric::WanLiveRouteAck> {
         let links = self.links.as_mut()?;
         let updates = &mut self.updates;
         let generation = self.lifecycle.next_generation();

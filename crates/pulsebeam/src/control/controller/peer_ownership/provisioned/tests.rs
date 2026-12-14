@@ -411,9 +411,9 @@ async fn open_data(
     };
     // The socket owner rejects receive installs until its DTLS path has a lease.
     // Retry only after a rejected install is reaped, not while one is pending.
-    let (window, ack) = time::timeout(Duration::from_secs(2), async {
+    let ack = time::timeout(Duration::from_secs(2), async {
         loop {
-            let window = receiver
+            let staged = receiver
                 .stage_wan_live_receive(Instant::now(), spec(), |child, _| {
                     let (install, receipt) = oneshot::channel();
                     install.send(Some(child)).unwrap();
@@ -422,7 +422,8 @@ async fn open_data(
                 .unwrap();
             loop {
                 if let Some(ack) = receiver.wan_offers(receiver_peer).first() {
-                    return (window, *ack);
+                    assert_eq!(staged, *ack);
+                    return *ack;
                 }
                 if !receiver.wan_receive_pending_for_test(receiver_peer) {
                     drop(imports.try_recv().unwrap());
@@ -460,5 +461,5 @@ async fn open_data(
     })
     .await
     .expect("pinned WAN send window was not accepted");
-    (source, tx, window)
+    (source, tx, ack.window)
 }

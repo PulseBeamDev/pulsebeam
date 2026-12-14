@@ -614,7 +614,7 @@ impl Links {
             LiveNetworkChild,
             wan_host::LiveBinding,
         ) -> oneshot::Receiver<Option<LiveNetworkChild>>,
-    ) -> Result<Window, BindError> {
+    ) -> Result<WanLiveRouteAck, BindError> {
         self.reap();
         let WanLiveReceiveSpec {
             peer: network,
@@ -834,7 +834,7 @@ impl Links {
                 repair: None,
             },
         );
-        Ok(window)
+        Ok(source.ack(window, rtx))
     }
 
     pub(in crate::control) fn accept_wan_retirements(
