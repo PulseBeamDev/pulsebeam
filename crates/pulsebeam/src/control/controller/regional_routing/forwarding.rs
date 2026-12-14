@@ -8,7 +8,7 @@ use pulsebeam_runtime::time::Instant;
 
 use super::{
     super::peer_ownership::relay::wan_source::Lineage,
-    Member, ROUTED_READ_TTL, RegionTree,
+    Link, Member, ROUTED_READ_TTL, RegionTree,
     frames::{Frame, HOPS, Request},
 };
 
@@ -16,12 +16,6 @@ use super::{
 mod tests;
 
 const MAX_FLIGHTS: usize = 64;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Link {
-    pub(super) member: Member,
-    pub(super) stream: NonZeroU64,
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Ticket {

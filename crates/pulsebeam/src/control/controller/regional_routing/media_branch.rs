@@ -28,8 +28,7 @@ use crate::control::{
 };
 
 use super::{
-    Member, RegionTree,
-    forwarding::Link,
+    Link, Member, RegionTree,
     frames::{HOPS, Request},
     media_permit::{self, permit_check},
     media_read::Row,

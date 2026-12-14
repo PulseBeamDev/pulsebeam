@@ -19,10 +19,7 @@ use crate::{
             ControllerActor,
             ownership::observations::PublicationFact,
             peer_ownership::relay::{
-                self,
-                fabric::WanLiveRouteAck,
-                wan_source::{Lineage, WanSourceWindow},
-                wan_transit,
+                self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit,
             },
         },
         link::{
@@ -309,46 +306,6 @@ impl Receives {
         self.transit
             .get(&peer)
             .is_some_and(|sends| sends.retired(label))
-    }
-
-    fn receive_window(&self, upstream: Edge, label: NonZeroU32) -> Option<Window> {
-        self.installed.values().find_map(|installed| {
-            installed
-                .window
-                .filter(|window| installed.upstream == upstream && window.ssrc() == label)
-        })
-    }
-
-    pub(super) fn retire_remote_label(
-        &self,
-        links: &mut MediaLinks,
-        upstream: Edge,
-        label: NonZeroU32,
-    ) {
-        if let Some(window) = self.receive_window(upstream, label) {
-            links.retire_routed_wan_receive(upstream.network, window);
-        }
-    }
-
-    pub(super) fn bind_forward_path(
-        &self,
-        links: &mut MediaLinks,
-        upstream: Edge,
-        label: NonZeroU32,
-        lineage: Lineage,
-        local: Member,
-        now: Instant,
-    ) {
-        if let Some(window) = self.receive_window(upstream, label) {
-            links.bind_routed_wan_lineage(
-                upstream.network,
-                window,
-                upstream.link.member,
-                local,
-                lineage,
-                now,
-            );
-        }
     }
 
     pub(super) fn announce_paths<'a>(
@@ -706,7 +663,7 @@ fn receive(
             source,
             addresses,
             canonical_ingress: installed.canonical,
-            path: ReceivePath::Routed(upstream.link.member),
+            path: ReceivePath::Routed(upstream.link),
             ordered,
             expires,
         },

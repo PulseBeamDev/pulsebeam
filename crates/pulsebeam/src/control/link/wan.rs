@@ -24,10 +24,16 @@ const RECEIVE_LIMIT: usize = crate::control::controller::peer_ownership::relay::
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
 mod tests;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::control) struct RegionalStream {
+    pub member: Member,
+    pub stream: NonZeroU64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::control) enum ReceivePath {
     Provisioned(Option<Member>),
-    Routed(Member),
+    Routed(RegionalStream),
     Protected(Member),
 }
 
@@ -35,7 +41,8 @@ impl ReceivePath {
     fn member(self) -> Option<Member> {
         match self {
             Self::Provisioned(member) => member,
-            Self::Routed(member) | Self::Protected(member) => Some(member),
+            Self::Routed(link) => Some(link.member),
+            Self::Protected(member) => Some(member),
         }
     }
 
@@ -368,11 +375,30 @@ impl Links {
         self.wan.contains_key(&peer)
     }
 
+    pub(in crate::control) fn retire_routed_label(
+        &mut self,
+        upstream: NetworkId,
+        label: NonZeroU32,
+        sender: RegionalStream,
+    ) {
+        if let Some(receive) = self
+            .wan
+            .get(&upstream)
+            .and_then(|peer| peer.receives.get(&label))
+            && receive
+                .live
+                .as_ref()
+                .is_some_and(|live| live.path == ReceivePath::Routed(sender))
+        {
+            self.retire_routed_wan_receive(upstream, receive.window);
+        }
+    }
+
     pub(in crate::control) fn bind_routed_wan_lineage(
         &mut self,
         upstream: NetworkId,
-        window: Window,
-        sender: Member,
+        label: NonZeroU32,
+        sender: RegionalStream,
         receiver: Member,
         lineage: Lineage,
         now: Instant,
@@ -380,15 +406,14 @@ impl Links {
         let Some(live) = self
             .wan
             .get_mut(&upstream)
-            .and_then(|peer| peer.receives.get_mut(&window.ssrc()))
-            .filter(|receive| {
-                receive.window == window && receive.pending.is_none() && now < receive.expires()
-            })
+            .and_then(|peer| peer.receives.get_mut(&label))
+            .filter(|receive| receive.pending.is_none() && now < receive.expires())
             .and_then(|receive| receive.live.as_mut())
             .filter(|live| live.path == ReceivePath::Routed(sender))
         else {
             return;
         };
+        let sender = sender.member;
         let Some(origin) = live.source.origin else {
             return;
         };

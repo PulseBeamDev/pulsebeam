@@ -48,7 +48,8 @@ mod media_read;
 #[cfg(feature = "sim")]
 mod sim;
 
-use forwarding::{Arrival, Forwarding, Link, Links, Router};
+use crate::control::link::wan::RegionalStream as Link;
+use forwarding::{Arrival, Forwarding, Links, Router};
 pub(super) fn recognizes(frame: &[u8]) -> bool {
     frames::recognizes(frame) || discovery::recognizes(frame)
 }
@@ -591,15 +592,21 @@ impl Routing {
                     if let Some(edge) = router.links.media_edge(from)
                         && let Some(links) = actor.links.as_mut()
                     {
-                        self.media_receives
-                            .bind_forward_path(links, edge, label, path, self.local, now);
+                        links.bind_routed_wan_lineage(
+                            edge.network,
+                            label,
+                            edge.link,
+                            self.local,
+                            path,
+                            now,
+                        );
                     }
                 }
                 Some(Arrival::BranchRetired(label)) => {
                     if let Some(edge) = router.links.media_edge(from)
                         && let Some(links) = actor.links.as_mut()
                     {
-                        self.media_receives.retire_remote_label(links, edge, label);
+                        links.retire_routed_label(edge.network, label, edge.link);
                     }
                 }
                 _ => {}

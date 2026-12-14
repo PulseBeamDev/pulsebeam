@@ -502,14 +502,18 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let mut routed = spec();
     routed.source = routed_source;
-    routed.path = ReceivePath::Routed(other_boot);
+    let stream = |member| RegionalStream {
+        member,
+        stream: NonZeroU64::MIN,
+    };
+    routed.path = ReceivePath::Routed(stream(other_boot));
     assert!(matches!(
         links.stage_wan_live_receive(now, routed, |_, _| panic!("stale boot installed")),
         Err(BindError::Closed)
     ));
     let mut routed = spec();
     routed.source = routed_source;
-    routed.path = ReceivePath::Routed(sender);
+    routed.path = ReceivePath::Routed(stream(sender));
     let now = Instant::now();
     let routed_expires = now + timeout;
     routed.expires = routed_expires;
@@ -565,30 +569,28 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .unwrap()
         .extend(sender.node)
         .unwrap();
-    links.bind_routed_wan_lineage(
-        sender_peer,
-        routed_window,
-        sender,
-        receiver_member,
-        path,
-        now,
-    );
-    links.bind_routed_wan_lineage(
-        peer,
-        routed_window,
-        other_relay,
-        receiver_member,
-        competing,
-        now,
-    );
-    links.bind_routed_wan_lineage(peer, routed_window, sender, receiver_member, cycle, now);
+    let label = routed_window.ssrc();
+    let stale = RegionalStream {
+        member: sender,
+        stream: NonZeroU64::new(2).unwrap(),
+    };
+    links.retire_routed_label(peer, label, stale);
+    assert!(routed_cutoff.is_live());
+    for (network, from, lineage) in [
+        (sender_peer, stream(sender), path),
+        (peer, stream(other_relay), competing),
+        (peer, stale, competing),
+        (peer, stream(sender), cycle),
+    ] {
+        links.bind_routed_wan_lineage(network, label, from, receiver_member, lineage, now);
+    }
     assert!(
         links
             .wan_transit_input(peer, routed_source, Some(routed_window), now)
             .is_none()
     );
     for announced in [path, competing] {
-        links.bind_routed_wan_lineage(peer, routed_window, sender, receiver_member, announced, now);
+        links.bind_routed_wan_lineage(peer, label, stream(sender), receiver_member, announced, now);
         assert_eq!(
             links.wan_transit_input(peer, routed_source, Some(routed_window), now),
             Some((routed_child, routed_expires, Some(path)))
@@ -602,7 +604,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     links.retire_routed_wan_receive(peer, live_window);
     assert!(routed_cutoff.is_live());
     for _ in 0..2 {
-        links.retire_routed_wan_receive(peer, routed_window);
+        links.retire_routed_label(peer, label, stream(sender));
         assert!(!routed_cutoff.is_live());
         assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
         assert!(

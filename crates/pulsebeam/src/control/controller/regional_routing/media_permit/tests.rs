@@ -271,7 +271,8 @@ fn check_branch(
     use crate::control::controller::{
         peer_ownership::relay::fabric::WanLiveRouteAck,
         regional_routing::{
-            forwarding::{Arrival, Forwarding, Link, Links, Router},
+            Link,
+            forwarding::{Arrival, Forwarding, Links, Router},
             frames::{Frame, HOPS, Request},
             media_branch::{self, Edge, Leases, ProtectionPath},
             media_read::Row,
