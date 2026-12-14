@@ -95,7 +95,7 @@ pub(super) enum Output {
 }
 
 impl Output {
-    fn key(&self) -> VideoOutput {
+    pub(super) fn key(&self) -> VideoOutput {
         match self {
             Self::Media { mid, .. } => VideoOutput::Rtp(*mid),
             Self::Sctp { writer, .. } => VideoOutput::Sctp(writer.installation().channel()),
@@ -130,7 +130,10 @@ impl Output {
                     (position, &delivery.packet.image.as_view(), output),
                     None,
                     now,
-                )
+                )?;
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::wan_repair::rtc_enqueued(&delivery.packet);
+                Ok(())
             }
             Output::Sctp { writer, projection } => {
                 admit_channel(projection, delivery, output, now, unix_now, |packet| {
@@ -352,9 +355,6 @@ impl Inbox {
         self.pictures.retain(|key, picture| {
             if !picture.live(now, unix_now) {
                 return false;
-            }
-            if !picture.complete() {
-                return true;
             }
             let Some(binding) = self.bindings.get_mut(&picture.authority) else {
                 return false;

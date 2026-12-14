@@ -316,7 +316,13 @@ pub(crate) fn dd_cursor_before_first_offer(position: u64, cursor: Option<u64>) {
     });
 }
 
-pub(crate) fn vp9_rtc_enqueued(position: u64, timestamp: u32) {
+pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
+    if packet.parent().is_none() || packet.image.header().profile != Profile::Vp9 {
+        return;
+    }
+    super::record_routing_counter("fabric_rtp_vp9_wan_enqueued");
+    let position = packet.position;
+    let timestamp = packet.image.header().timestamp;
     PROBE.with_borrow_mut(|probe| {
         if let Some(target) = probe
             .as_mut()
@@ -342,6 +348,9 @@ pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
             packet.image.header().timestamp,
             enqueued,
         );
+    }
+    if profile == Profile::Vp9 && enqueued != 0 {
+        super::record_routing_counter("fabric_network_vp9_branch_offer");
     }
     if profile == Profile::Opus && enqueued != 0 {
         super::record_routing_counter("fabric_network_opus_receive");

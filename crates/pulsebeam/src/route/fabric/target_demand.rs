@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
+use pulsebeam_core::dd::evidence::{DecodeTarget, ProjectionContext, TargetSet};
 use pulsebeam_runtime::time::{Duration, Instant};
 
 pub(crate) const MAX_LEASE: Duration = Duration::from_secs(1);
@@ -15,6 +15,26 @@ pub(crate) enum Projection {
 }
 
 impl Projection {
+    pub(crate) fn viewer(
+        context: Option<ProjectionContext>,
+        desired: DecodeTarget,
+        incumbent: Option<DecodeTarget>,
+        allowed: Option<u32>,
+    ) -> Self {
+        let mut targets = TargetSet::single(desired);
+        if let Some(previous) = incumbent {
+            let active = TargetSet::single(previous);
+            // Keep the incumbent until entry unless the hop can fund only the replacement.
+            if !allowed.is_some_and(|mask| mask & active.mask() == 0 && mask & targets.mask() != 0)
+            {
+                targets = targets.union(active);
+            }
+        }
+        context
+            .and_then(|context| Self::targets(context, targets))
+            .unwrap_or(Self::Whole)
+    }
+
     pub(crate) fn targets(context: ProjectionContext, targets: TargetSet) -> Option<Self> {
         (targets.mask() & !context.active_targets == 0)
             .then_some(Self::Targets { context, targets })
@@ -102,6 +122,26 @@ impl Demand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_demand_retains_only_a_usable_incumbent() {
+        let context = Some(ProjectionContext {
+            attachment: 100,
+            active_targets: 3,
+        });
+        let base = DecodeTarget::new(0).unwrap();
+        let high = DecodeTarget::new(1).unwrap();
+        let demand =
+            |next, previous, allowed| match Projection::viewer(context, next, previous, allowed) {
+                Projection::Targets { targets, .. } => targets.mask(),
+                Projection::Whole => panic!("expected targeted demand"),
+            };
+        assert_eq!(demand(base, None, None), 0b01);
+        assert_eq!(demand(base, Some(high), None), 0b11);
+        assert_eq!(demand(base, Some(high), Some(0b01)), 0b01);
+        assert_eq!(demand(base, Some(high), Some(0b00)), 0b11);
+        assert_eq!(demand(high, None, Some(0b01)), 0b10);
+    }
 
     #[test]
     fn unions_only_comparable_evidence_and_respects_whole_demand() {

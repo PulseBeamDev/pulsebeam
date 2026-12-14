@@ -538,7 +538,7 @@ mod tests {
         route::{
             RouteId,
             fabric::{
-                local::{Emission, SourceFanout, ViewerDemand},
+                local::{Emission, SourceFanout},
                 target_demand::{MAX_LEASE, Update, VersionedUpdate},
             },
         },
@@ -651,8 +651,19 @@ mod tests {
             relays.offer(now, input, fanout.transit(position).unwrap(), &mut report);
             report
         };
-        let requested =
-            |fanout: &SourceFanout| fanout.viewer_projection(|_, _| ViewerDemand::Include);
+        let requested = |fanout: &SourceFanout| {
+            fanout
+                .destinations()
+                .filter_map(|(branch, _)| {
+                    Some(Projection::viewer(
+                        fanout.projection_context(),
+                        fanout.branch_target(branch)?,
+                        None,
+                        None,
+                    ))
+                })
+                .reduce(Projection::union)
+        };
         let lease = |generation, projection| VersionedUpdate {
             generation: NonZeroU64::new(generation).unwrap(),
             update: Update::Lease {

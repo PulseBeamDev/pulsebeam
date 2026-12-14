@@ -1,7 +1,7 @@
 use pulsebeam_core::dd::{
     DecodeTargetIndication::NotPresent,
     TemplateDependencyStructure,
-    evidence::{Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus},
+    evidence::{Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionContext},
     output::Mode,
 };
 use pulsebeam_rtc::RtcConnection;
@@ -20,6 +20,7 @@ pub(in crate::participant) struct Selector {
     // A Link source already identifies one encoding across its SSRC windows.
     pub(super) encoding: Option<RtpSourceEncoding>,
     active: Option<Selection>,
+    context: Option<ProjectionContext>,
 }
 
 struct Selection {
@@ -34,7 +35,26 @@ impl Selector {
         Self {
             encoding,
             active: None,
+            context: None,
         }
+    }
+
+    pub(in crate::participant) fn demand(
+        &self,
+        desired: DecodeTarget,
+        allowed: Option<u32>,
+    ) -> crate::route::fabric::target_demand::Projection {
+        let incumbent = self
+            .active
+            .as_ref()
+            .filter(|active| !active.branch.awaiting_entry())
+            .map(|active| active.branch.selected_target());
+        crate::route::fabric::target_demand::Projection::viewer(
+            self.context,
+            desired,
+            incumbent,
+            allowed,
+        )
     }
 }
 
@@ -108,11 +128,27 @@ impl Picture {
         true
     }
 
-    pub(super) fn complete(&self) -> bool {
-        self.packets.last().is_some_and(|last| {
-            last.packet.image.header().marker
-                && proved_dd(last).is_some_and(|dd| dd.qualified.descriptor.end_of_frame)
-        })
+    fn complete(&self, target: DecodeTarget) -> bool {
+        let Some(last) = self.packets.last() else {
+            return false;
+        };
+        let Some(dd) = proved_dd(last) else {
+            return false;
+        };
+        if !dd.qualified.descriptor.end_of_frame {
+            return false;
+        }
+        // Only a projected hop can omit the layer carrying the source marker.
+        // Local publishers must finish the entire picture before a switch.
+        if last.packet.image.header().marker || last.packet.parent().is_none() {
+            return last.packet.image.header().marker;
+        }
+        self.packets
+            .first()
+            .and_then(proved_dd)
+            .and_then(|first| first.qualified.descriptor.attached_structure.as_deref())
+            .and_then(|structure| final_spatial(structure, target))
+            == Some(dd.qualified.descriptor.frame_dependencies.spatial_id)
     }
 
     fn project(
@@ -192,6 +228,12 @@ pub(super) fn deliver(
         Output::Sctp { writer, projection } => (projection.active(scope), writer.packet_budget()),
     };
     let dd = proved_dd(&delivery);
+    if let Some(dd) = dd {
+        selector.context = Some(ProjectionContext {
+            attachment: dd.qualified.structure_sequence,
+            active_targets: dd.qualified.active_targets,
+        });
+    }
     let starts = dd.zip(desired).is_some_and(|(dd, target)| {
         let descriptor = &dd.qualified.descriptor;
         descriptor.start_of_frame
@@ -286,9 +328,6 @@ pub(super) fn deliver(
         return;
     }
 
-    if !pictures.get(&sender).is_some_and(Picture::complete) {
-        return;
-    }
     let Some(entry) = pictures.remove(&sender) else {
         return;
     };
@@ -321,6 +360,9 @@ pub(super) fn retry_entry(
     else {
         return false;
     };
+    if !entry.complete(target) {
+        return true;
+    }
     let mut blocked = false;
     let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);
     let admission = (|| {
@@ -358,6 +400,12 @@ pub(super) fn retry_entry(
                 owner
                     .queue_direct_video_entry(*mid, scope, views.into_iter(), now)
                     .ok()?;
+                #[cfg(feature = "sim")]
+                for (index, _) in &projected {
+                    if let Some(delivery) = entry.packets.get(*index) {
+                        crate::sim_metrics::wan_repair::rtc_enqueued(&delivery.packet);
+                    }
+                }
             }
             Output::Sctp { writer, projection } => {
                 let mut staged = projection.clone();

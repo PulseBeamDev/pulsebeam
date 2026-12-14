@@ -138,6 +138,13 @@ impl History {
         let position = packet.position;
         let high = self.seen.highest();
         let late = high.is_some_and(|high| position <= high);
+        #[cfg(feature = "sim")]
+        if packet.parent().is_some()
+            && packet.image.header().profile == Profile::Vp9
+            && self.seen.check(position).is_ok()
+        {
+            crate::sim_metrics::wan_repair::dd_cursor_before_first_offer(position, high);
+        }
         let raw = packet
             .image
             .extensions()
@@ -231,6 +238,16 @@ impl History {
             let _ = self.context.observe(position, None);
             return Err(());
         };
+        #[cfg(feature = "sim")]
+        if packet.parent().is_some() && packet.image.header().profile == Profile::Vp9 {
+            crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
+            if qualified
+                .as_ref()
+                .is_some_and(|dd| dd.descriptor.attached_structure.is_some())
+            {
+                crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
+            }
+        }
         let frame = qualified.as_ref().map_or(FrameStatus::Unresolved, |dd| {
             self.frames.observe(position, dd)
         });

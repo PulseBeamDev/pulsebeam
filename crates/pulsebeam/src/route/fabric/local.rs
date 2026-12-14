@@ -277,15 +277,6 @@ pub struct SourceFanout {
     evidence: Option<Box<SourceEvidence>>,
 }
 
-pub(crate) enum ViewerDemand<Branch> {
-    Unauthorized,
-    Include,
-    Staged {
-        replacement: Branch,
-        allowed_targets: Option<u32>,
-    },
-}
-
 #[derive(Default)]
 struct SourceEvidence {
     context: SourceContext,
@@ -708,60 +699,11 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn viewer_projection(
+    #[cfg(test)]
+    pub(super) fn projection_context(
         &self,
-        mut viewer: impl FnMut(
-            ParticipantHandle,
-            FabricBranchHandle,
-        ) -> ViewerDemand<FabricBranchHandle>,
-    ) -> Option<super::target_demand::Projection> {
-        use super::target_demand::Projection;
-        let context = self
-            .evidence
-            .as_ref()
-            .and_then(|evidence| evidence.context.projection_demand_context());
-        self.branches
-            .iter()
-            .filter_map(|(&handle, branch)| {
-                match viewer(branch.destination, handle) {
-                    ViewerDemand::Unauthorized => return None,
-                    ViewerDemand::Staged {
-                        replacement,
-                        allowed_targets,
-                    } => {
-                        let previous = branch.filter.as_deref();
-                        let next = self
-                            .branches
-                            .get(&replacement)
-                            .filter(|next| next.destination == branch.destination)
-                            .and_then(|next| next.filter.as_deref());
-                        if replacement != handle
-                            && let (Some(previous), Some(next)) = (previous, next)
-                        {
-                            let budget_forces_switch = allowed_targets.is_some_and(|mask| {
-                                mask & (1 << previous.selected_target().index()) == 0
-                                    && mask & (1 << next.selected_target().index()) != 0
-                            });
-                            // Keep the RTP leg until the replacement has a qualified entry,
-                            // but don't request enhancements that the hop cannot carry.
-                            if previous.awaiting_entry() || budget_forces_switch {
-                                return None;
-                            }
-                        }
-                    }
-                    ViewerDemand::Include => {}
-                }
-                Some(
-                    branch
-                        .filter
-                        .as_ref()
-                        .and_then(|branch| {
-                            Projection::targets(context?, branch.requested_targets())
-                        })
-                        .unwrap_or(Projection::Whole),
-                )
-            })
-            .reduce(Projection::union)
+    ) -> Option<pulsebeam_core::dd::evidence::ProjectionContext> {
+        self.evidence.as_ref()?.context.projection_demand_context()
     }
 
     pub(crate) fn destinations(
@@ -1100,13 +1042,6 @@ impl SourceFanout {
             }
         }
         self.high = Some(high);
-        #[cfg(feature = "sim")]
-        if self.emission.profile() == Profile::Vp9 && new_live && ingress.is_some() {
-            crate::sim_metrics::wan_repair::dd_cursor_before_first_offer(
-                sequence,
-                self.evidence.as_ref().and_then(|dd| dd.ordered_through),
-            );
-        }
         if ordered {
             let late_h264 = new_live
                 && ingress.is_some()

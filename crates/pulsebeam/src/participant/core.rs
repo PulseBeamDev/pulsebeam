@@ -1222,7 +1222,7 @@ impl Connection {
                 };
                 let selected = selected_encoding.is_some()
                     || projected_link
-                        && (emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+                        && (emission.profile() != pulsebeam_core::fabric::Profile::H264
                             || self.requests_decode_target(mid));
                 if !self.bind_rtp_output(mid, primary, emission, selected, true) {
                     return false;
@@ -1407,6 +1407,36 @@ impl Connection {
         };
         self.direct_rtp = Some(inbox);
         deadline
+    }
+
+    pub(crate) fn viewer_projection(
+        &self,
+        track: TrackHandle,
+        source: &crate::fabric::Source,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+        now: Instant,
+    ) -> Option<crate::route::fabric::target_demand::Projection> {
+        let binding = self.direct_rtp.as_ref()?.binding(
+            grant.publication(),
+            grant.target().receiver,
+            None,
+        )?;
+        if !binding.authority.covers(source, grant)
+            || !self.fabric_io_authorized()
+            || !binding.authority.is_live_at(native_data::unix_now())
+            || !self.direct_native_rtp_active(&binding.authority)
+        {
+            return None;
+        }
+        let Some(selector) = &binding.selected else {
+            return Some(crate::route::fabric::target_demand::Projection::Whole);
+        };
+        let target =
+            self.direct_selected_target(binding.output.key(), grant.publication(), None)?;
+        Some(selector.demand(
+            pulsebeam_core::dd::evidence::DecodeTarget::new(target)?,
+            self.wan_allowed_targets(track, now),
+        ))
     }
 
     pub(super) fn direct_selected_target(

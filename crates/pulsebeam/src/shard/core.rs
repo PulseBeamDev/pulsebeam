@@ -277,16 +277,6 @@ impl ShardCore {
         if let Ok(report) = result
             && let Some(source) = self.execution.runtime.network_fabric_source(address)
         {
-            #[cfg(feature = "sim")]
-            if profile == pulsebeam_core::fabric::Profile::Vp9 {
-                crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
-                if report.dd_structure.is_some() {
-                    crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
-                }
-                if report.enqueued != 0 {
-                    crate::sim_metrics::record_routing_counter("fabric_network_vp9_branch_offer");
-                }
-            }
             if !data {
                 if let Some(capture) = capture
                     && report.enqueued != 0
@@ -299,9 +289,8 @@ impl ShardCore {
                     );
                 }
                 #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::Vp9
-                    || (profile == pulsebeam_core::fabric::Profile::Opus
-                        && self.execution.runtime.transit_source(source))
+                if profile == pulsebeam_core::fabric::Profile::Opus
+                    && self.execution.runtime.transit_source(source)
                 {
                     crate::sim_metrics::wan_repair::admitted(
                         profile,
@@ -777,40 +766,14 @@ impl ShardExecution {
         sample: crate::shard_update::SampleViewerProjection,
     ) {
         let now = Instant::now();
-        let runtime = &self.runtime;
-        let result = runtime.sample_viewer_projection(sample.child, |destination, branch| {
-            use crate::route::fabric::local::ViewerDemand;
-            let Some(receiver) = self
-                .registry
-                .resolve_mut(destination)
-                .filter(|receiver| receiver.fabric_io_authorized())
-            else {
-                return ViewerDemand::Unauthorized;
-            };
-            let Some(replacement) = runtime
-                .rtp_subscription_for(destination, branch)
-                .and_then(|(_, slot)| {
-                    (slot.active == Some(branch))
-                        .then_some(slot.selected)
-                        .flatten()
-                })
-                .filter(|&replacement| {
-                    replacement != branch
-                        && runtime
-                            .fabric_handoff_owner(replacement, destination)
-                            .is_some()
-                })
-            else {
-                return ViewerDemand::Include;
-            };
-            let allowed_targets = runtime
-                .fabric_branch_video_source(branch)
-                .and_then(|(track, _)| receiver.wan_allowed_targets(track, now));
-            ViewerDemand::Staged {
-                replacement,
-                allowed_targets,
-            }
-        });
+        let result = self.runtime.sample_viewer_projection(
+            sample.child,
+            |destination, track, source, grant| {
+                self.registry
+                    .resolve_mut(destination)?
+                    .viewer_projection(track, source, grant, now)
+            },
+        );
         let _ = sample.result.send(result);
     }
 
@@ -2385,15 +2348,7 @@ impl ShardExecution {
                             video_source,
                             now,
                         )?;
-                        let header = packet.header();
-                        #[cfg(feature = "sim")]
-                        if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
-                            crate::sim_metrics::wan_repair::vp9_rtc_enqueued(
-                                sequence,
-                                header.timestamp,
-                            );
-                        }
-                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>(header.profile)
+                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>(packet.header().profile)
                     },
                 ) {
                     Ok(Some(_profile)) => {
@@ -2410,13 +2365,6 @@ impl ShardExecution {
                             #[cfg(feature = "sim")]
                             {
                                 crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
-                                if _profile == pulsebeam_core::fabric::Profile::Vp9
-                                    && self.runtime.is_windowed_network_fabric_source(source)
-                                {
-                                    crate::sim_metrics::record_routing_counter(
-                                        "fabric_rtp_vp9_wan_enqueued",
-                                    );
-                                }
                                 if whep {
                                     crate::sim_metrics::record_routing_counter(
                                         "fabric_whep_rtp_enqueued",

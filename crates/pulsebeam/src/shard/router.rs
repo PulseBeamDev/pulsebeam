@@ -1506,48 +1506,42 @@ impl ShardRuntime {
         child: LiveNetworkChild,
         mut viewer: impl FnMut(
             ParticipantHandle,
-            FabricLocalBranch,
-        ) -> crate::route::fabric::local::ViewerDemand<FabricLocalBranch>,
+            TrackHandle,
+            &crate::fabric::Source,
+            &Subscriber,
+        ) -> Option<crate::route::fabric::target_demand::Projection>,
     ) -> Option<crate::route::fabric::target_demand::Projection> {
-        use crate::route::fabric::{local::ViewerDemand, target_demand::Projection};
-        let Some(handle) = self.network_fabric_source(child.destination) else {
-            return Some(Projection::Whole);
-        };
-        let Some(source) = self.fabric_sources.get(&handle) else {
-            return Some(Projection::Whole);
-        };
+        use crate::route::fabric::target_demand::Projection;
+        let handle = self.network_fabric_source(child.destination)?;
+        let source = self.fabric_sources.get(&handle)?;
         let FabricIngress::Network {
             children,
             wan_transit,
             ..
         } = &source.ingress
         else {
-            return Some(Projection::Whole);
+            return None;
         };
-        if *wan_transit
-            || !children
-                .iter()
-                .any(|path| path.spec == child && path.binding.cutoff.is_live())
-        {
+        let path = children
+            .iter()
+            .find(|path| path.spec == child && path.binding.cutoff.is_live())?;
+        if *wan_transit {
             return Some(Projection::Whole);
         }
-        source.fanout.viewer_projection(|destination, branch| {
-            let current = FabricLocalBranch {
-                source: handle,
-                branch,
-            };
-            match viewer(destination, current) {
-                ViewerDemand::Unauthorized => ViewerDemand::Unauthorized,
-                ViewerDemand::Staged {
-                    replacement,
-                    allowed_targets,
-                } if replacement.source == handle => ViewerDemand::Staged {
-                    replacement: replacement.branch,
-                    allowed_targets,
-                },
-                ViewerDemand::Include | ViewerDemand::Staged { .. } => ViewerDemand::Include,
-            }
-        })
+        let publisher = path.binding.source.as_ref()?;
+        self.tracks
+            .get(source.track)?
+            .subscriptions
+            .iter()
+            .filter_map(|entry| {
+                viewer(
+                    entry.destination,
+                    source.track,
+                    publisher,
+                    &entry.subscriber,
+                )
+            })
+            .reduce(Projection::union)
     }
 
     pub(super) fn projected_network_track(
