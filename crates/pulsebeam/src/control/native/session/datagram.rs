@@ -105,12 +105,8 @@ impl NativeSession {
         Some(parameters)
     }
 
-    pub(crate) fn control_sctp_parameters(
-        &self,
-        resource: u64,
-    ) -> Option<&wire::SctpDataV1Parameters> {
-        let wire::track_binding::Transport::SctpDataV1(parameters) =
-            self.control_transport(resource)?
+    pub(crate) fn control_sctp_parameters(&self, resource: u64) -> Option<&wire::SctpRtpInstance> {
+        let wire::track_binding::Transport::Sctp(parameters) = self.control_transport(resource)?
         else {
             return None;
         };

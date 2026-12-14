@@ -85,49 +85,30 @@ pub(crate) fn resolve_media(
 pub(crate) fn resolve_bytes(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
-    attachment: Option<&wire::WebByteInstance>,
-    installed: Option<&wire::SctpDataV1Parameters>,
+    attachment: Option<&wire::SctpRtpInstance>,
+    installed: Option<&wire::SctpRtpInstance>,
 ) -> Result<wire::ResourceSpec, wire::FailureCode> {
     use wire::{
         FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
         resource_spec::Declaration,
     };
     let action = intent.action.as_ref().ok_or(Invalid)?;
-    let (direction, delivery, settings) = match action {
-        Action::Publication(value) => {
-            (Direction::ClientToEdge, value.data_delivery, value.settings)
-        }
-        Action::Subscription(value) => {
-            (Direction::EdgeToClient, value.data_delivery, value.settings)
-        }
+    let (direction, settings) = match action {
+        Action::Publication(value) => (Direction::ClientToEdge, value.settings),
+        Action::Subscription(value) => (Direction::EdgeToClient, value.settings),
         Action::Retire(_) | Action::Selector(_) => return Err(Invalid),
     };
-    if !profile.same_envelope(&RtpProfile::sctp_byte_record(profile.id, direction)) {
+    if !profile.same_envelope(&RtpProfile::sctp_opaque(profile.id, direction)) {
         return Err(Invalid);
     }
-    let delivery = delivery.ok_or(Invalid)?;
-    let parameters = match (attachment, installed) {
-        (Some(instance), None) => wire::SctpDataV1Parameters {
-            stream_id: Some(instance.stream_id),
-            channel_incarnation: u64::from(instance.primary),
-            delivery,
-            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-            rtp_ssrc: instance.primary,
-        },
-        (None, Some(current)) if current.delivery == delivery => *current,
-        _ => return Err(Invalid),
-    };
-    if parameters.rtp_scope().is_none() {
-        return Err(Invalid);
-    }
-    let binding = Some(wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(parameters)),
-    });
+    let parameters = attachment.xor(installed).ok_or(Invalid)?;
+    parameters.rtp_scope().ok_or(Invalid)?;
+    let binding = Some(parameters.track_binding());
     let declaration = match action {
         Action::Publication(publication) => Declaration::Publication(wire::PublicationSpec {
             track_id: publication.name.clone(),
             kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                delivery,
+                delivery: publication.data_delivery.ok_or(Invalid)?,
                 binding,
             })),
         }),
@@ -174,17 +155,14 @@ pub(crate) fn bootstrap(
         };
         let codec = template.codec;
         let parameters = codec.parameters;
-        let kind = if parameters.name == "opus" {
-            "audio"
-        } else {
-            "video"
-        };
+        let name = parameters.name.ok_or(InvalidProfile)?;
+        let kind = if name == "opus" { "audio" } else { "video" };
         let mut profile = RtpProfile {
             id: 1,
             direction,
             format: PayloadFormat::Media {
                 codec: wire::CodecFormat {
-                    mime_type: format!("{kind}/{}", parameters.name),
+                    mime_type: format!("{kind}/{name}"),
                     clock_rate: parameters.clock_rate,
                     channels: parameters.channels.map(u32::from),
                     parameters: parameters
@@ -225,7 +203,7 @@ pub(crate) fn bootstrap(
             return Err(InvalidProfile);
         }
         let id = u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?;
-        profiles.push(RtpProfile::sctp_byte_record(id, direction));
+        profiles.push(RtpProfile::sctp_opaque(id, direction));
     }
     let bootstrap = WebResourceBootstrap {
         generation,

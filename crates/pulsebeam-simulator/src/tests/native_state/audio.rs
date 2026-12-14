@@ -77,7 +77,7 @@ fn parameters(binding: &client::Binding) -> anyhow::Result<wire::RtpParameters> 
             payload_type: Some(u32::from(codec.payload_type)),
             rtx_payload_type: None,
             feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
-            format: Some(format),
+            format: Some(format.into()),
         }),
         header_extensions: binding
             .extensions

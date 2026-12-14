@@ -166,16 +166,12 @@ impl NegotiatedSessionFacts {
                         .codecs
                         .iter()
                         .filter_map(|codec| {
-                            let name = match codec.profile {
-                                crate::CodecProfile::Opus => "opus",
-                                crate::CodecProfile::Vp8 => "vp8",
-                                crate::CodecProfile::Vp9 { .. } => "vp9",
-                                crate::CodecProfile::H264 { .. } => "h264",
-                                crate::CodecProfile::Av1 { .. } => "av1",
-                                crate::CodecProfile::Control | crate::CodecProfile::ByteRecord => {
-                                    return None;
-                                }
-                            };
+                            if matches!(
+                                codec.profile,
+                                crate::CodecProfile::Control | crate::CodecProfile::Opaque
+                            ) {
+                                return None;
+                            }
                             Some(crate::RtpReceiveCodec {
                                 feedback: crate::RtpReceiveFeedback {
                                     congestion: match self.inbound_feedback {
@@ -187,7 +183,6 @@ impl NegotiatedSessionFacts {
                                     pli: codec.pli,
                                 },
                                 payload_type: codec.payload_type,
-                                name: name.into(),
                                 clock_rate: codec.clock_rate,
                                 channels: codec.channels.map(u16::from),
                                 profile: Some(codec.profile),
@@ -477,7 +472,7 @@ impl SectionBuild {
                 payload_type: codec.payload_type,
                 repair_payload_type: codec.retransmission_payload_type,
                 parameters: crate::RtpCodecParameters {
-                    name: name.to_owned(),
+                    name: Some(name.to_owned()),
                     clock_rate: codec.clock_rate,
                     channels: codec.channels.map(u16::from),
                     fmtp: codec_fmtp(raw, codec.payload_type)?,
@@ -1402,7 +1397,10 @@ fn parse_codecs(
                 let fmtp = codec_fmtp(raw, pt)?;
                 let Some(capability) = capabilities.codecs.iter().find(|capability| {
                     let parameters = &capability.parameters;
-                    parameters.name.eq_ignore_ascii_case(name)
+                    parameters
+                        .name
+                        .as_ref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
                         && parameters.clock_rate == clock_rate
                         && parameters.channels == spec.channels.map(u16::from)
                         && parameters.fmtp == fmtp
@@ -2454,7 +2452,7 @@ mod tests {
             codecs: vec![
                 crate::RtpCodecCapability {
                     parameters: crate::RtpCodecParameters {
-                        name: "opus".into(),
+                        name: Some("opus".into()),
                         clock_rate: 48000,
                         channels: Some(2),
                         fmtp: BTreeMap::new(),
@@ -2464,7 +2462,7 @@ mod tests {
                 },
                 crate::RtpCodecCapability {
                     parameters: crate::RtpCodecParameters {
-                        name: "h264".into(),
+                        name: Some("h264".into()),
                         clock_rate: 90000,
                         channels: None,
                         fmtp: [
@@ -2555,7 +2553,7 @@ mod tests {
             };
             assert!(accept(config()).is_err());
             let video = crate::RtpCodecParameters {
-                name: name.to_ascii_lowercase(),
+                name: Some(name.to_ascii_lowercase()),
                 clock_rate: 90_000,
                 channels: None,
                 fmtp: if fmtp.is_empty() {
@@ -2569,7 +2567,7 @@ mod tests {
                 codecs: vec![
                     crate::RtpCodecCapability {
                         parameters: crate::RtpCodecParameters {
-                            name: "opus".into(),
+                            name: Some("opus".into()),
                             clock_rate: 48_000,
                             channels: Some(2),
                             fmtp: BTreeMap::new(),

@@ -28,8 +28,8 @@ pub(crate) fn bootstrap() -> WebResourceBootstrap {
         generation: NonZeroU64::MIN,
         media_packet_bytes: NonZeroU16::new(1200).unwrap(),
         profiles: vec![
-            RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
-            RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
+            RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
+            RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
         ],
     }
 }
@@ -57,8 +57,8 @@ pub(super) fn publisher(mode: DataDelivery) -> (Agent, Control, state::ResourceR
     (agent, control, request)
 }
 
-pub(super) fn data_binding(request: &state::ResourceRequest) -> &state::WebByteInstance {
-    let Some(state::resource_request::Attachment::WebByte(binding)) = &request.attachment else {
+pub(super) fn data_binding(request: &state::ResourceRequest) -> &state::SctpRtpInstance {
+    let Some(state::resource_request::Attachment::Sctp(binding)) = &request.attachment else {
         panic!("missing channel binding")
     };
     binding

@@ -8,7 +8,7 @@ use crate::{
 pub(in crate::agent) struct Channel {
     id: ChannelId,
     generation: Generation,
-    binding: state::SctpDataV1Parameters,
+    binding: state::SctpRtpInstance,
     stream: message::ByteStream,
 }
 
@@ -16,7 +16,7 @@ impl Channel {
     pub(super) fn prepare(
         id: ChannelId,
         generation: Generation,
-        binding: state::SctpDataV1Parameters,
+        binding: state::SctpRtpInstance,
         prepared: &PreparedDataChannel,
     ) -> Option<Self> {
         let scope = binding.rtp_scope()?;
@@ -24,7 +24,7 @@ impl Channel {
             || !prepared.negotiated
             || prepared.ordered
             || prepared.reliability != DataChannelReliability::MaxRetransmits(0)
-            || Some(u32::from(prepared.stream_id)) != binding.stream_id
+            || u32::from(prepared.stream_id) != binding.stream_id
         {
             return None;
         }
@@ -41,7 +41,7 @@ impl Channel {
     pub(super) fn matches_binding(
         self,
         generation: Generation,
-        binding: state::SctpDataV1Parameters,
+        binding: state::SctpRtpInstance,
     ) -> bool {
         self.generation == generation && self.binding == binding
     }

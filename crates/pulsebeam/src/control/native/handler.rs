@@ -232,7 +232,7 @@ impl StateProtocolHandler {
                                 installed_lite.as_ref().ok_or(Invalid)?,
                             )
                         }
-                        (ResourceCarrier::Web, None, None, Some(Attachment::WebByte(attached))) => {
+                        (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {
                             crate::control::rtp::web::resolve_bytes(
                                 profile,
                                 intent,

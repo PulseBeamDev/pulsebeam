@@ -105,9 +105,12 @@ fn audio_parameters(cname: String) -> wire::RtpParameters {
         mid: "receive".into(),
         codec: Some(wire::RtpCodecParameters {
             payload_type: Some(111),
-            format: Some(wire::CodecFormat::from(wire::codec_format::Codec::Opus(
-                wire::OpusParameters::default(),
-            ))),
+            format: Some(
+                wire::CodecFormat::from(wire::codec_format::Codec::Opus(
+                    wire::OpusParameters::default(),
+                ))
+                .into(),
+            ),
             feedback: vec![wire::RtcpFeedback::TransportCc.into()],
             ..Default::default()
         }),
@@ -500,7 +503,7 @@ fn publication_keeps_exact_binding_and_fences_delayed_ready() {
         &parameters,
     )
     .unwrap();
-    let format = parameters.codec.as_ref().unwrap().format.clone();
+    let format = parameters.codec.as_ref().unwrap().media_format().cloned();
     let spec = |enabled| wire::ResourceSpec {
         settings: Some(wire::ResourceSettings {
             enabled: Some(enabled),
@@ -665,13 +668,11 @@ fn resource() -> Resource {
 
 fn binding(stream: u32) -> wire::TrackBinding {
     wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(
-            wire::SctpDataV1Parameters {
-                stream_id: Some(stream),
-                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-                channel_incarnation: u64::from(stream),
-                rtp_ssrc: stream,
-                delivery: wire::DataDelivery::Ordered as i32,
+        transport: Some(wire::track_binding::Transport::Sctp(
+            wire::SctpRtpInstance {
+                stream_id: stream,
+                primary: stream,
+                rtcp_sender: 99,
             },
         )),
     }
@@ -697,10 +698,7 @@ fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {
 
 #[test]
 fn replacement_waits_for_cutoff_and_releases_its_memory() {
-    let mut client = authorized(vec![RtpProfile::sctp_byte_record(
-        3,
-        Direction::ClientToEdge,
-    )]);
+    let mut client = authorized(vec![RtpProfile::sctp_opaque(3, Direction::ClientToEdge)]);
     let now = Duration::ZERO;
     let session_bytes = client.session().unwrap().encoded_len();
     client.stage(resource(), Some(spec(true, 3))).unwrap();
@@ -723,10 +721,11 @@ fn replacement_waits_for_cutoff_and_releases_its_memory() {
     let replacement = poll(&mut client, now);
     assert!(matches!(
         replacement.attachment,
-        Some(wire::resource_request::Attachment::WebByte(
-            wire::WebByteInstance {
+        Some(wire::resource_request::Attachment::Sctp(
+            wire::SctpRtpInstance {
                 stream_id: 4,
-                primary: 4
+                primary: 4,
+                rtcp_sender: 99
             }
         ))
     ));

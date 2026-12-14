@@ -115,7 +115,7 @@ impl DirectDataSource {
 
 struct DataPublication {
     channel: crate::media::ChannelId,
-    parameters: wire::SctpDataV1Parameters,
+    parameters: wire::SctpRtpInstance,
     lane: DataLane,
     meta: track::TrackMeta,
     admitted: bool,

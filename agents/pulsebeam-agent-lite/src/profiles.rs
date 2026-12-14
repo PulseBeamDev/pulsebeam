@@ -118,14 +118,11 @@ fn was_offered(profile: &RtpProfile, offer: &DirectionCapabilities) -> bool {
                     && (!repair || offered.rtx_supported)
                     && feedback_fits(&offered.feedback)
             }),
-            PayloadFormat::ByteRecord { clock_rate } => {
-                offer.byte_record.as_ref().is_some_and(|offered| {
-                    offered.clock_rate == *clock_rate
-                        && *clock_rate == RtpCodecParameters::byte_record(false).clock_rate
-                        && (!repair || offered.rtx_supported)
-                        && feedback_fits(&offered.feedback)
-                })
-            }
+            PayloadFormat::Opaque { clock_rate } => offer.opaque.iter().any(|offered| {
+                offered.clock_rate == *clock_rate
+                    && (!repair || offered.rtx_supported)
+                    && feedback_fits(&offered.feedback)
+            }),
         }
 }
 
@@ -141,7 +138,7 @@ fn codec(profile: &RtpProfile) -> Result<(MediaKind, RtpCodec), InvalidProfile> 
             (
                 kind,
                 RtpCodecParameters {
-                    name: format.name,
+                    name: Some(format.name),
                     clock_rate: format.clock_rate,
                     channels: format.channels,
                     fmtp: format.fmtp,
@@ -149,18 +146,13 @@ fn codec(profile: &RtpProfile) -> Result<(MediaKind, RtpCodec), InvalidProfile> 
                 },
             )
         }
-        PayloadFormat::ByteRecord { .. } => {
-            let parameters = RtpCodecParameters::byte_record(profile.rtx_payload_type.is_some());
-            if parameters.feedback.len() != profile.feedback.len()
-                || !profile
-                    .feedback
-                    .iter()
-                    .all(|item| parameters.feedback.contains(item))
-            {
-                return Err(InvalidProfile);
-            }
-            (MediaKind::Data, parameters)
-        }
+        PayloadFormat::Opaque { clock_rate } => (
+            MediaKind::Data,
+            RtpCodecParameters::opaque(
+                (*clock_rate).into(),
+                profile.feedback.iter().cloned().collect(),
+            ),
+        ),
     };
     Ok((
         kind,

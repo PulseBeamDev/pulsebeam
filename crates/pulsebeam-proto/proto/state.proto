@@ -408,26 +408,18 @@ message VideoReceiveOptions {
 // packet indices, replay state and RTCP attribution. Terminal replacements use
 // fresh RTP identities or reset-gated SCTP channels, never source relabeling.
 message TrackBinding {
-  reserved 2;
-  reserved "sctp";
-
   oneof transport {
     RtpParameters rtp = 1;
-    SctpDataV1Parameters sctp_data_v1 = 3;
+    SctpRtpInstance sctp = 2;
   }
 }
 
-// One client-allocated negotiated payload channel, independent of DTLS role.
-// Reuse requires completed protocol reset at both endpoints and fencing of old
-// messages/channel callbacks. Close notification or confirmed absence alone is
-// not a reset barrier. Actual association capacity must be known first.
-message SctpDataV1Parameters {
-  // Required: 1..65534 and below the actual usable association ceiling.
-  optional uint32 stream_id = 1;
-  fixed64 channel_incarnation = 3;
-  DataDelivery delivery = 4;
-  uint32 packet_format = 7; // Required DATA profile reference.
-  fixed32 rtp_ssrc = 8; // Nonzero primary SSRC for this channel lifetime.
+// One negotiated unordered payload channel. Stream 1 carries resource control.
+// Reset gates stream reuse. New installations use fresh sender identities.
+message SctpRtpInstance {
+  uint32 stream_id = 1;
+  fixed32 primary = 2;
+  fixed32 rtcp_sender = 3; // Nonzero receiver report SSRC, distinct from primary.
 }
 
 // Complete RTP facts for one local sender/receiver. These are not discovery IDs or
@@ -472,8 +464,11 @@ message RtpCodecParameters {
   // Negotiated feedback spellings. Backend admission selects congestion-control policy.
   repeated string feedback = 3;
 
-  // Required admitted primary format.
-  CodecFormat format = 4;
+  // Exactly one. Opaque application bytes have no codec name or FMTP.
+  oneof format {
+    CodecFormat media = 4;
+    uint32 opaque_clock_rate = 5;
+  }
 }
 
 
@@ -632,7 +627,6 @@ message ControlSubscription {
   uint32 profile_id = 3; // Nonzero reference into the agreed directional table.
   ResourceSettings settings = 4; // Required; the profile determines the receive variant.
   optional uint64 binding_id = 5; // Nonzero exact binding when present.
-  optional DataDelivery data_delivery = 6; // Required delivery policy for SCTP byte reception.
 }
 
 // Complete desired membership query. Carries no RTP attachment and grants no binding.
@@ -687,14 +681,8 @@ message ResourceRequest {
   oneof attachment {
     LiteRtpInstance lite = 24;
     WebRtpInstance web = 25;
-    WebByteInstance web_byte = 54;
+    SctpRtpInstance sctp = 54;
   }
-}
-
-// Actual negotiated unordered SCTP stream and its never-reused primary SSRC.
-message WebByteInstance {
-  uint32 stream_id = 1;
-  fixed32 primary = 2;
 }
 
 message WebRtpInstance {

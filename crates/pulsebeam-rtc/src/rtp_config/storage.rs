@@ -60,7 +60,7 @@ struct PayloadSize(usize);
 
 impl PayloadSize {
     fn codec(&mut self, codec: &RtpCodecParameters) -> Option<()> {
-        self.add(codec.name.capacity())?;
+        self.add(codec.name.as_ref().map_or(0, String::capacity))?;
         self.array::<(String, String)>(codec.fmtp.len())?;
         for (key, value) in &codec.fmtp {
             self.add(key.capacity())?;

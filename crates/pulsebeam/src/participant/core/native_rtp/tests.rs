@@ -64,7 +64,7 @@ fn spec(enabled: bool) -> wire::ResourceSpec {
                 binding: Some(wire::TrackBinding { transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
                     extmap_allow_mixed: None,
                     mid: "mic".into(),
-                    codec: Some(wire::RtpCodecParameters { payload_type: Some(111), rtx_payload_type: None, feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()], format: Some(opus()) }),
+                    codec: Some(wire::RtpCodecParameters { payload_type: Some(111), rtx_payload_type: None, feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()], format: Some(opus().into()) }),
                     header_extensions: vec![wire::RtpHeaderExtensionParameters { id: 1, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.as_str().into() }, wire::RtpHeaderExtensionParameters { id: 2, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01.as_str().into() }],
                     encodings: vec![wire::RtpEncodingParameters { require_descriptor: false, ssrc: Some(0), rtx_ssrc: None, rid: String::new(), scalability_mode: None }],
                     rtcp: Some(wire::RtcpParameters { cname: "component-source-cname".into(), reduced_size: false }),
@@ -131,7 +131,7 @@ fn video_spec(
                                         feedback: vec![
                                             wire::RtcpFeedback::TransportCc.as_str().into(),
                                         ],
-                                        format: Some(format),
+                                        format: Some(format.into()),
                                         ..Default::default()
                                     }),
                                     header_extensions,
@@ -574,7 +574,6 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             rid: None,
             payloads: Box::new([pulsebeam_rtc::RtpPayloadInfo {
                 payload_type: binding.codec.payload_type,
-                name: binding.codec.parameters.name.as_str().into(),
                 clock_rate: binding.codec.parameters.clock_rate,
             }]),
         };

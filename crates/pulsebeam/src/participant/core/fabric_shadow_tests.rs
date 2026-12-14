@@ -422,7 +422,7 @@ fn endpoint_pair_at(
             RtpCapabilities {
                 codecs: vec![RtpCodecCapability {
                     parameters: RtpCodecParameters {
-                        name: name.into(),
+                        name: Some(name.into()),
                         clock_rate: 90_000,
                         channels: None,
                         fmtp,
@@ -708,7 +708,6 @@ fn topic_request(
             publication_id: track.id().as_str(),
             profile_id: 2,
             settings,
-            data_delivery,
             binding_id: None,
         }),
     };
@@ -719,9 +718,10 @@ fn topic_request(
             revision: 1,
             action: Some(action),
         }),
-        attachment: Some(Attachment::WebByte(wire::WebByteInstance {
+        attachment: Some(Attachment::Sctp(wire::SctpRtpInstance {
             stream_id: stream.get().into(),
             primary: if source.is_some() { 2 } else { 1 },
+            rtcp_sender: 99,
         })),
     }
 }
@@ -1044,8 +1044,8 @@ fn fabric_native_control(
     use pulsebeam_proto::native_lite::{Direction, RtpProfile};
     let mut control = fabric_native_control_with_capabilities(config, now, None);
     control.web_profiles(vec![
-        RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
-        RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
+        RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
+        RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
     ]);
     control
 }
@@ -3463,7 +3463,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         |(reference, mid, ssrc)| {
             let (mut rtp, settings) = audio_receiver_parameters();
             rtp.mid = mid.into();
-            rtp.codec.as_mut().unwrap().format.clone_from(&audio.format);
+            rtp.codec.as_mut().unwrap().format = audio.format.clone().map(Into::into);
             rtp.encodings[0].ssrc = Some(ssrc);
             let request = rx.send_media(
                 path.receiver(),
@@ -3678,7 +3678,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             codec: Some(wire::RtpCodecParameters {
                 payload_type: Some(u32::from(if receiving { rx_pt } else { tx_pt })),
                 rtx_payload_type: receiving.then_some(u32::from(rx_rtx)),
-                format: Some(format.clone()),
+                format: Some(format.clone().into()),
                 feedback: if receiving {
                     answer_feedback.clone()
                 } else {

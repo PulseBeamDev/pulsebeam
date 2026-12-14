@@ -86,26 +86,18 @@ fn intent(
                 };
                 (profile.id, attachment, None)
             }
-            Some(Transport::SctpDataV1(parameters))
-                if data && parameters.channel_incarnation == u64::from(parameters.rtp_ssrc) =>
-            {
+            Some(Transport::Sctp(parameters)) if data => {
                 let profile = bootstrap
-                    .select_byte_record(direction)
+                    .select_topic(direction)
                     .map_err(|_| invalid.clone())?;
-                let attachment = if binding_id.is_none() {
-                    Some(Attachment::WebByte(wire::WebByteInstance {
-                        stream_id: parameters.stream_id.ok_or_else(|| invalid.clone())?,
-                        primary: parameters.rtp_ssrc,
-                    }))
-                } else {
-                    None
-                };
                 parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
-                let mode = parameters.delivery;
-                if delivery.is_some_and(|declared| declared != mode) {
-                    return Err(invalid);
-                }
-                (profile.id, attachment, Some(mode))
+                (
+                    profile.id,
+                    binding_id
+                        .is_none()
+                        .then_some(Attachment::Sctp(*parameters)),
+                    delivery,
+                )
             }
             _ => return Err(invalid),
         };

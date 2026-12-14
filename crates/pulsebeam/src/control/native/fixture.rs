@@ -51,7 +51,7 @@ pub(crate) fn audio_receiver_parameters() -> (wire::RtpParameters, wire::Resourc
             payload_type: Some(111),
             rtx_payload_type: None,
             feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
-            format: Some(opus()),
+            format: Some(opus().into()),
         }),
         header_extensions: [
             wire::RtpHeaderExtensionType::RtpHeaderExtensionMid,
@@ -76,15 +76,13 @@ pub(crate) fn audio_receiver_parameters() -> (wire::RtpParameters, wire::Resourc
     (parameters, settings)
 }
 
-pub(crate) fn data_v1_binding(stream: u32) -> wire::TrackBinding {
+pub(crate) fn sctp_binding(stream: u32) -> wire::TrackBinding {
     wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(
-            wire::SctpDataV1Parameters {
-                stream_id: Some(stream),
-                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-                channel_incarnation: u64::from(stream),
-                rtp_ssrc: 3,
-                delivery: wire::DataDelivery::Latest as i32,
+        transport: Some(wire::track_binding::Transport::Sctp(
+            wire::SctpRtpInstance {
+                stream_id: stream,
+                primary: 3,
+                rtcp_sender: 99,
             },
         )),
     }

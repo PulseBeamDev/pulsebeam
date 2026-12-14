@@ -131,7 +131,6 @@ fn sender_report_correspondence_preserves_wire_facts() {
                     pli: false,
                 },
                 payload_type: 111,
-                name: "opus".into(),
                 clock_rate: 48_000,
                 channels: Some(2),
                 profile: Some(crate::CodecProfile::Opus),

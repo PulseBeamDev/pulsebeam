@@ -94,12 +94,10 @@ pub enum Event {
     Warning(ConnectionWarning),
 }
 
-/// A primary payload type's codec name and RTP clock at encoding discovery.
+/// A primary payload type and RTP clock at encoding discovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpPayloadInfo {
     pub payload_type: u8,
-    /// Lowercase RTP codec name, independent of its payload-type assignment.
-    pub name: Box<str>,
     pub clock_rate: u32,
 }
 

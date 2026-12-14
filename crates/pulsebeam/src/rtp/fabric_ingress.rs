@@ -215,17 +215,8 @@ impl RtpIngress {
             .profile
             .and_then(crate::control::rtp::packet_profile)
             .ok_or(BindError::Codec)?;
-        let (name, channels) = match profile {
-            Profile::Opus => ("opus", Some(2)),
-            Profile::ByteRecord => (pulsebeam_rtc::BYTE_RECORD_CODEC, None),
-            Profile::Vp8 => ("vp8", None),
-            Profile::Vp9 => ("vp9", None),
-            Profile::H264 => ("h264", None),
-            Profile::Av1 => ("av1", None),
-            Profile::Data => return Err(BindError::Codec),
-        };
-        if codec.name.as_ref() != name
-            || codec.channels != channels
+        if profile == Profile::Data
+            || codec.channels != (profile == Profile::Opus).then_some(2)
             || codec.clock_rate != profile.clock_rate()
         {
             return Err(BindError::Codec);

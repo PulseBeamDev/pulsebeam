@@ -115,7 +115,7 @@ pub(crate) enum ReceiveTransport {
 }
 
 pub(crate) struct FabricDataReceiver {
-    pub(crate) parameters: wire::SctpDataV1Parameters,
+    pub(crate) parameters: wire::SctpRtpInstance,
     pub(crate) incarnation: Option<std::num::NonZeroU64>,
 }
 
@@ -153,13 +153,13 @@ pub(crate) fn receiver_target(
         .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let source = PublicationKey::new(kind, id);
     if kind == TrackKind::Data
-        && !wire::validation::is_byte_record_binding(subscription.binding.as_ref())
+        && !wire::validation::is_opaque_rtp(subscription.binding.as_ref())
         && !matches!(
             subscription
                 .binding
                 .as_ref()
                 .and_then(|binding| binding.transport.as_ref()),
-            Some(wire::track_binding::Transport::SctpDataV1(_))
+            Some(wire::track_binding::Transport::Sctp(_))
         )
     {
         return Err(wire::FailureCode::Unsupported);
@@ -190,14 +190,14 @@ fn receiver(
     ) {
         (
             Some(wire::track::Kind::Data(data)),
-            Some(wire::track_binding::Transport::SctpDataV1(parameters)),
+            Some(wire::track_binding::Transport::Sctp(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
             let incarnation = match source.fabric_data_source() {
                 Some(source) if web => Some(source),
                 None if data.byte_record => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
-            if !parameters.matches_delivery(data.delivery) {
+            if parameters.rtp_scope().is_none() {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
@@ -265,7 +265,7 @@ fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire:
 pub(crate) struct DataPublication {
     pub(crate) track_id: TrackId,
     pub(crate) lane: DataLane,
-    pub(crate) parameters: wire::SctpDataV1Parameters,
+    pub(crate) parameters: wire::SctpRtpInstance,
     pub(crate) enabled: bool,
 }
 
@@ -316,17 +316,17 @@ pub(crate) fn publication(
     let enabled = enabled(spec);
     let plan = match &declaration.kind {
         Some(wire::publication_spec::Kind::Data(data))
-            if !wire::validation::is_byte_record_binding(data.binding.as_ref()) =>
+            if !wire::validation::is_opaque_rtp(data.binding.as_ref()) =>
         {
             let lane = data_lane(data.delivery)?;
-            let Some(wire::track_binding::Transport::SctpDataV1(parameters)) = data
+            let Some(wire::track_binding::Transport::Sctp(parameters)) = data
                 .binding
                 .as_ref()
                 .and_then(|binding| binding.transport.as_ref())
             else {
                 return Err(wire::FailureCode::Unsupported);
             };
-            if !parameters.matches_delivery(data.delivery) {
+            if parameters.rtp_scope().is_none() {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
             Publication::Data(Box::new(DataPublication {

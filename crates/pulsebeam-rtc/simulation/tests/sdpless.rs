@@ -43,7 +43,7 @@ fn sender_rtcp(session: &mut Native, transceiver: SessionTransceiverId) -> clien
 
 fn opus() -> RtpCodecParameters {
     RtpCodecParameters {
-        name: "opus".into(),
+        name: Some("opus".into()),
         clock_rate: 48000,
         channels: Some(2),
         fmtp: [
@@ -57,7 +57,7 @@ fn opus() -> RtpCodecParameters {
 }
 fn video_codec(name: &str) -> RtpCodecParameters {
     RtpCodecParameters {
-        name: name.into(),
+        name: Some(name.into()),
         clock_rate: 90000,
         channels: None,
         fmtp: match name {
@@ -88,7 +88,7 @@ fn profile() -> RtpCapabilities {
         ]
         .into_iter()
         .map(|parameters| pulsebeam_rtc::RtpCodecCapability {
-            repair: parameters.name != "opus",
+            repair: parameters.name.as_deref() != Some("opus"),
             parameters,
         })
         .collect(),
@@ -114,7 +114,7 @@ fn client_capabilities(profile: &RtpCapabilities) -> client::Capabilities {
                 let p = &supported.parameters;
                 client::CodecCapability {
                     parameters: client::CodecParameters {
-                        name: p.name.clone(),
+                        name: p.name.clone().unwrap(),
                         clock_rate: p.clock_rate,
                         channels: p.channels,
                         fmtp: p.fmtp.clone(),
@@ -148,7 +148,7 @@ fn binding(value: &client::Binding) -> RtpBinding {
         codec: RtpCodec {
             payload_type: value.codec.payload_type,
             parameters: RtpCodecParameters {
-                name: value.codec.parameters.name.clone(),
+                name: Some(value.codec.parameters.name.clone()),
                 clock_rate: value.codec.parameters.clock_rate,
                 channels: value.codec.parameters.channels,
                 fmtp: value.codec.parameters.fmtp.clone(),
@@ -1023,12 +1023,6 @@ fn publication_passage(pump: &Pump<'_>, start: usize, binding: &RtpBinding) {
                 info.payloads.as_ref(),
                 &[pulsebeam_rtc::RtpPayloadInfo {
                     payload_type: binding.codec.payload_type,
-                    name: binding
-                        .codec
-                        .parameters
-                        .name
-                        .to_ascii_lowercase()
-                        .into_boxed_str(),
                     clock_rate: binding.codec.parameters.clock_rate,
                 }]
             );

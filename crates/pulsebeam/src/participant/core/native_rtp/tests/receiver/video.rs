@@ -24,7 +24,7 @@ fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wir
             binding: Some(wire::TrackBinding { transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
                 extmap_allow_mixed: None,
                 mid: mid.into(),
-                codec: Some(wire::RtpCodecParameters { payload_type: Some(96), format: Some(format), feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()], ..Default::default() }),
+                codec: Some(wire::RtpCodecParameters { payload_type: Some(96), format: Some(format.into()), feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()], ..Default::default() }),
                 encodings: vec![wire::RtpEncodingParameters { ssrc: Some(ssrc), ..Default::default() }],
                 rtcp: Some(wire::RtcpParameters { cname: "component-video-receiver".into(), reduced_size: false }),
                 header_extensions: vec![wire::RtpHeaderExtensionParameters { id: 1, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.as_str().into() }, wire::RtpHeaderExtensionParameters { id: 2, uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01.as_str().into() }],
@@ -138,7 +138,7 @@ pub(super) fn check(
     source.format = parameters
         .codec
         .as_ref()
-        .and_then(|codec| codec.format.clone());
+        .and_then(|codec| codec.media_format().cloned());
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, video);
     for (reference, spec) in [

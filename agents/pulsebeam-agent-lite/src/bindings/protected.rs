@@ -218,16 +218,18 @@ fn pair(at: Instant) -> (RtcConnection, RtcConnection, NegotiatedProfiles) {
             ..Default::default()
         },
         extension_forms: vec![ExtensionForm::Mixed],
-        byte_record: Some(ByteRecordCapability {
-            clock_rate: 90_000,
+        opaque: vec![OpaqueCapability {
+            clock_rate: Default::default(),
             feedback: vec!["ack ccfb".into(), "nack".into()],
             rtx_supported: true,
-        }),
+        }],
     };
     let table = ProfileTable::new(vec![RtpProfile {
         id: 4,
         direction: Direction::ClientToEdge,
-        format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        format: PayloadFormat::Opaque {
+            clock_rate: Default::default(),
+        },
         payload_type: 107,
         rtx_payload_type: Some(108),
         header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -236,7 +238,7 @@ fn pair(at: Instant) -> (RtcConnection, RtcConnection, NegotiatedProfiles) {
         }],
         extension_form: ExtensionForm::Mixed,
         rtcp_mode: wire::RtcpMode::ReducedSize,
-        feedback: directional.byte_record.as_ref().unwrap().feedback.clone(),
+        feedback: directional.opaque.first().unwrap().feedback.clone(),
     }])
     .unwrap();
     let profiles = NegotiatedProfiles::check(

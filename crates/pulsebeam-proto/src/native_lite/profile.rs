@@ -61,11 +61,11 @@ impl DirectionalCapabilities {
 #[serde(deny_unknown_fields)]
 pub struct DirectionCapabilities {
     /// Codec capabilities are for media. RTCP modes and extension URIs also
-    /// apply to byte records in this direction.
+    /// apply to opaque payloads in this direction.
     pub rtp: RtpCapabilities,
     pub extension_forms: Vec<ExtensionForm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub byte_record: Option<ByteRecordCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opaque: Vec<OpaqueCapability>,
 }
 
 impl DirectionCapabilities {
@@ -73,9 +73,12 @@ impl DirectionCapabilities {
         validation::validate_capabilities(&self.rtp).map_err(|_| InvalidProfile)?;
         if self.extension_forms.len() > 3
             || !unique(&self.extension_forms)
-            || self.byte_record.as_ref().is_some_and(|data| {
-                OpaqueClock::try_from(data.clock_rate).is_err() || !bounded_feedback(&data.feedback)
-            })
+            || self.opaque.len() > 2
+            || matches!(self.opaque.as_slice(), [a, b] if a.clock_rate == b.clock_rate)
+            || self
+                .opaque
+                .iter()
+                .any(|data| !bounded_feedback(&data.feedback))
         {
             return Err(InvalidProfile);
         }
@@ -83,13 +86,22 @@ impl DirectionCapabilities {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "u32", into = "u32")]
 pub enum OpaqueClock {
     Khz48,
     #[default]
     Khz90,
 }
 
+impl From<OpaqueClock> for u32 {
+    fn from(clock: OpaqueClock) -> Self {
+        match clock {
+            OpaqueClock::Khz48 => 48_000,
+            OpaqueClock::Khz90 => 90_000,
+        }
+    }
+}
 impl TryFrom<u32> for OpaqueClock {
     type Error = InvalidProfile;
     fn try_from(rate: u32) -> Result<Self, Self::Error> {
@@ -152,11 +164,11 @@ impl OpaqueProfile<'_> {
     }
 }
 
-/// Support for the RFC 307 byte-record RTP payload, not a delivery guarantee.
+/// Packet capabilities for one timebase, independent of topic semantics.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ByteRecordCapability {
-    pub clock_rate: u32,
+pub struct OpaqueCapability {
+    pub clock_rate: OpaqueClock,
     pub feedback: Vec<String>,
     pub rtx_supported: bool,
 }
@@ -165,7 +177,7 @@ pub struct ByteRecordCapability {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PayloadFormat {
     Media { codec: CodecFormat },
-    ByteRecord { clock_rate: u32 },
+    Opaque { clock_rate: OpaqueClock },
 }
 
 /// Exact RTP/RTCP facts for one reusable slot template. This carries no MID,
@@ -193,10 +205,22 @@ impl RtpProfile {
         carrier: ResourceCarrier,
         packet_bytes: NonZeroUsize,
     ) -> Result<OpaqueProfile<'_>, InvalidProfile> {
-        let PayloadFormat::ByteRecord { clock_rate } = self.format else {
+        let PayloadFormat::Opaque { clock_rate } = self.format else {
             return Err(InvalidProfile);
         };
         self.validate_for(carrier)?;
+        Self::validate_opaque_budget(carrier, packet_bytes)?;
+        Ok(OpaqueProfile {
+            rtp: self,
+            clock: clock_rate,
+            packet_bytes,
+        })
+    }
+
+    fn validate_opaque_budget(
+        carrier: ResourceCarrier,
+        packet_bytes: NonZeroUsize,
+    ) -> Result<(), InvalidProfile> {
         let ceiling = match carrier {
             ResourceCarrier::Lite => 1216,
             ResourceCarrier::Web => usize::from(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
@@ -204,18 +228,16 @@ impl RtpProfile {
         if !(13..=ceiling).contains(&packet_bytes.get()) {
             return Err(InvalidProfile);
         }
-        Ok(OpaqueProfile {
-            rtp: self,
-            clock: OpaqueClock::try_from(clock_rate)?,
-            packet_bytes,
-        })
+        Ok(())
     }
 
-    pub fn sctp_byte_record(id: u32, direction: Direction) -> Self {
+    pub fn sctp_opaque(id: u32, direction: Direction) -> Self {
         Self {
             id,
             direction,
-            format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+            format: PayloadFormat::Opaque {
+                clock_rate: Default::default(),
+            },
             payload_type: crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
             rtx_payload_type: None,
             header_extensions: Vec::new(),
@@ -256,7 +278,7 @@ impl RtpProfile {
         if applied.extmap_allow_mixed.unwrap_or(false) != (extension_form == ExtensionForm::Mixed) {
             return Err(InvalidProfile);
         }
-        let mut format = codec.format.clone().ok_or(InvalidProfile)?;
+        let mut format = codec.media_format().ok_or(InvalidProfile)?.clone();
         format
             .parameters
             .sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -315,7 +337,7 @@ impl RtpProfile {
                 payload_type: Some(u32::from(self.payload_type)),
                 rtx_payload_type: self.rtx_payload_type.map(u32::from),
                 feedback: self.feedback.clone(),
-                format: Some(codec.clone()),
+                format: Some(codec.clone().into()),
             }),
             header_extensions: self.header_extensions.clone(),
             encodings: instance
@@ -345,10 +367,10 @@ impl RtpProfile {
     }
 
     fn validate_for(&self, carrier: ResourceCarrier) -> Result<(), InvalidProfile> {
-        let data = matches!(self.format, PayloadFormat::ByteRecord { .. });
+        let data = matches!(self.format, PayloadFormat::Opaque { .. });
         if carrier == ResourceCarrier::Web && data {
             return (self.id != 0
-                && self.same_envelope(&Self::sctp_byte_record(self.id, self.direction)))
+                && self.same_envelope(&Self::sctp_opaque(self.id, self.direction)))
             .then_some(())
             .ok_or(InvalidProfile);
         }
@@ -356,8 +378,7 @@ impl RtpProfile {
             PayloadFormat::Media { codec } => {
                 !validation::validate_format(codec).map_err(|_| InvalidProfile)?
             }
-            PayloadFormat::ByteRecord { clock_rate } => {
-                OpaqueClock::try_from(*clock_rate)?;
+            PayloadFormat::Opaque { .. } => {
                 if self
                     .feedback
                     .iter()
@@ -410,7 +431,7 @@ impl RtpProfile {
                 || (self.extension_form == ExtensionForm::OneByte && extension.id > 14)
                 || sdp::extension_uri(&extension.uri).is_err()
                 || !webrtc_media && TWCC_URIS.contains(&extension.uri.as_str())
-                || matches!(self.format, PayloadFormat::ByteRecord { .. })
+                || matches!(self.format, PayloadFormat::Opaque { .. })
                     && ![
                         MID_URI,
                         RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.as_str(),
@@ -487,9 +508,9 @@ impl ProfileTable {
         for profile in &profiles {
             profile.validate_for(carrier)?;
             if carrier == ResourceCarrier::Web
-                && matches!(profile.format, PayloadFormat::ByteRecord { .. })
+                && matches!(profile.format, PayloadFormat::Opaque { .. })
             {
-                // SCTP byte records are separate from the PeerConnection RTP namespace.
+                // SCTP payload types are separate from the PeerConnection RTP namespace.
                 continue;
             }
             let namespace = match profile.direction {
@@ -556,8 +577,8 @@ impl WebResourceBootstrap {
             .ok_or(InvalidProfile)
     }
 
-    pub fn select_byte_record(&self, direction: Direction) -> Result<&RtpProfile, InvalidProfile> {
-        let expected = RtpProfile::sctp_byte_record(1, direction);
+    pub fn select_topic(&self, direction: Direction) -> Result<&RtpProfile, InvalidProfile> {
+        let expected = RtpProfile::sctp_opaque(1, direction);
         self.profiles
             .iter()
             .find(|profile| profile.same_envelope(&expected))
@@ -578,7 +599,7 @@ impl WebResourceBootstrap {
                 .iter()
                 .cloned()
                 .map(|profile| {
-                    let budget = if matches!(profile.format, PayloadFormat::ByteRecord { .. }) {
+                    let budget = if matches!(profile.format, PayloadFormat::Opaque { .. }) {
                         byte_budget
                     } else {
                         budget
@@ -605,8 +626,8 @@ impl AppliedProfiles {
         templates: Vec<(RtpProfile, NonZeroUsize)>,
     ) -> Result<Self, InvalidProfile> {
         for (profile, budget) in &templates {
-            if matches!(profile.format, PayloadFormat::ByteRecord { .. }) {
-                profile.opaque(carrier, *budget)?;
+            if matches!(profile.format, PayloadFormat::Opaque { .. }) {
+                RtpProfile::validate_opaque_budget(carrier, *budget)?;
             }
         }
         let (profiles, budgets): (Vec<_>, BTreeMap<_, _>) = templates
@@ -657,7 +678,7 @@ impl AppliedProfiles {
         };
         let profile = profile.ok_or(InvalidProfile)?;
         let is_data = match &profile.format {
-            PayloadFormat::ByteRecord { .. } if receive.is_none() => true,
+            PayloadFormat::Opaque { .. } if receive.is_none() => true,
             PayloadFormat::Media { codec } => {
                 let audio = validation::validate_format(codec).map_err(|_| InvalidProfile)?;
                 if data_publication.is_none()
@@ -678,20 +699,14 @@ impl AppliedProfiles {
             (ResourceCarrier::Lite, Some(Attachment::Lite(instance))) => {
                 profile.accepts_lite_instance(instance)
             }
-            (ResourceCarrier::Web, Some(Attachment::WebByte(_))) => is_data,
+            (ResourceCarrier::Web, Some(Attachment::Sctp(_))) => is_data,
             (ResourceCarrier::Web, Some(Attachment::Web(instance))) if !is_data => instance
                 .encodings
                 .iter()
                 .all(|encoding| encoding.repair.is_some() == repair),
             _ => false,
         };
-        let wrong_delivery = match action {
-            Action::Subscription(value) => {
-                value.data_delivery.is_some() != (self.carrier == ResourceCarrier::Web && is_data)
-            }
-            _ => data_publication.is_some_and(|data| data != is_data),
-        };
-        if !attachment_matches || wrong_delivery {
+        if !attachment_matches || data_publication.is_some_and(|data| data != is_data) {
             return Err(InvalidProfile);
         }
         let budget = self

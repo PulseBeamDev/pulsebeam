@@ -307,13 +307,11 @@ fn declaration() -> wire::ResourceSpec {
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
                     delivery: wire::DataDelivery::Latest as i32,
                     binding: Some(wire::TrackBinding {
-                        transport: Some(wire::track_binding::Transport::SctpDataV1(
-                            wire::SctpDataV1Parameters {
-                                stream_id: Some(1),
-                                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-                                channel_incarnation: 1,
-                                rtp_ssrc: 1,
-                                delivery: wire::DataDelivery::Latest as i32,
+                        transport: Some(wire::track_binding::Transport::Sctp(
+                            wire::SctpRtpInstance {
+                                stream_id: 2,
+                                primary: 1,
+                                rtcp_sender: 99,
                             },
                         )),
                     }),
@@ -328,18 +326,16 @@ fn retain_publication(
     work: Preparation,
     deadline: Option<Instant>,
 ) -> (ChannelId, pulsebeam_rtc::DataChannelInstallation) {
-    let channel = crate::media::ChannelId::from_value(1);
+    let channel = crate::media::ChannelId::from_value(2);
     // Exercise the retained runtime receipt directly, not SCTP admission or an Installed claim.
     participant
         .native_data
         .channels
         .insert(channel, work.reference);
-    let parameters = wire::SctpDataV1Parameters {
-        stream_id: Some(1),
-        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-        channel_incarnation: 1,
-        rtp_ssrc: 1,
-        delivery: wire::DataDelivery::Latest as i32,
+    let parameters = wire::SctpRtpInstance {
+        stream_id: 2,
+        primary: 1,
+        rtcp_sender: 99,
     };
     let installation = participant
         .transport
@@ -380,7 +376,7 @@ fn retain_publication(
 }
 
 #[test]
-fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
+fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
     let mut participant = participant();
     let mut sink = MockParticipantSink::new();
     let mut spec = declaration();
@@ -390,16 +386,14 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
     let Some(wire::publication_spec::Kind::Data(data)) = &mut publication.kind else {
         panic!("DATA publication")
     };
-    let parameters = wire::SctpDataV1Parameters {
-        stream_id: Some(1),
-        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-        channel_incarnation: 7,
-        rtp_ssrc: 7,
-        delivery: wire::DataDelivery::Latest as i32,
+    let parameters = wire::SctpRtpInstance {
+        stream_id: 2,
+        primary: 7,
+        rtcp_sender: 99,
     };
     data.delivery = wire::DataDelivery::Latest as i32;
     data.binding = Some(wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(parameters)),
+        transport: Some(wire::track_binding::Transport::Sctp(parameters)),
     });
 
     participant.change(1, 1, Some(spec), &mut sink);
@@ -416,7 +410,7 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
     );
 
     participant.native_data_opened(
-        ChannelId::from_value(1),
+        ChannelId::from_value(2),
         crate::participant::transport::fabric_data_config(parameters).unwrap(),
         &mut sink,
     );

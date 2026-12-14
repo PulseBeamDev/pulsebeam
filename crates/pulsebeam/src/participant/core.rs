@@ -2778,7 +2778,6 @@ mod upstream_route_table_tests {
                             ..Default::default()
                         },
                         payload_type: 96,
-                        name: "h264".into(),
                         clock_rate: 90_000,
                         channels: None,
                         profile: Some(pulsebeam_rtc::CodecProfile::H264 {

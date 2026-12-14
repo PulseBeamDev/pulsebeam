@@ -172,23 +172,19 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
                                 || matches!(action, Some(Action::Publication(value)) if value.data_delivery.is_none()))
                     }
                     (_, Some(Attachment::Web(instance))) => valid_web_instance(instance),
-                    (Some(Action::Publication(value)), Some(Attachment::WebByte(instance))) => {
+                    (Some(Action::Publication(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
                             && value.data_delivery.is_some()
-                            && valid_web_byte_instance(instance)
+                            && instance.rtp_scope().is_some()
                     }
-                    (Some(Action::Subscription(value)), Some(Attachment::WebByte(instance))) => {
+                    (Some(Action::Subscription(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
-                            && value.data_delivery.is_some()
-                            && valid_web_byte_instance(instance)
+                            && value.settings.is_some_and(|settings| settings.receive.is_none())
+                            && instance.rtp_scope().is_some()
                     }
-                    (_, Some(Attachment::WebByte(_))) => false,
+                    (_, Some(Attachment::Sctp(_))) => false,
                 }
         })
-}
-
-fn valid_web_byte_instance(instance: &super::WebByteInstance) -> bool {
-    (1..u32::from(u16::MAX)).contains(&instance.stream_id) && instance.primary != 0
 }
 
 impl TryFrom<&super::RtpParameters> for WebRtpInstance {
@@ -403,11 +399,10 @@ fn valid_intent(intent: &ControlIntent) -> bool {
                     && valid_publication_id(&subscription.publication_id)
                     && subscription.profile_id != 0
                     && subscription.binding_id != Some(0)
-                    && subscription.data_delivery.is_none_or(valid_delivery)
-                    && subscription.settings.as_ref().is_some_and(|settings| {
-                        valid_subscription_settings(settings)
-                            && (subscription.data_delivery.is_none() || settings.receive.is_none())
-                    })
+                    && subscription
+                        .settings
+                        .as_ref()
+                        .is_some_and(valid_subscription_settings)
             }
             Some(Action::Selector(selector)) => {
                 selector.enabled.is_some()
@@ -615,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn sctp_byte_attachment_is_only_the_initial_stream_and_primary() {
+    fn sctp_attachment_binds_the_initial_stream_and_rtcp_sender() {
         let mut publication = publication();
         publication.binding_id = None;
         publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
@@ -626,31 +621,31 @@ mod tests {
                 revision: 2,
                 action: Some(Action::Publication(publication)),
             }),
-            attachment: Some(resource_request::Attachment::WebByte(
-                super::super::WebByteInstance {
+            attachment: Some(resource_request::Attachment::Sctp(
+                super::super::SctpRtpInstance {
                     stream_id: 7,
                     primary: 42,
+                    rtcp_sender: 43,
                 },
             )),
         };
         let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
-        assert!(encoded.ends_with(&[0xb2, 3, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert!(encoded.ends_with(&[0xb2, 3, 12, 8, 7, 21, 42, 0, 0, 0, 29, 43, 0, 0, 0]));
         assert_eq!(
             decode_resource_request(&encoded, MAX_CONTROL_BYTES),
             Ok(request.clone())
         );
         let mut subscription = subscription();
         subscription.settings = Some(settings(true, None));
-        subscription.data_delivery = Some(super::super::DataDelivery::Ordered.into());
         request.intent.as_mut().unwrap().action = Some(Action::Subscription(subscription.clone()));
         let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
-        assert!(encoded.ends_with(&[0xb2, 3, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert!(encoded.ends_with(&[0xb2, 3, 12, 8, 7, 21, 42, 0, 0, 0, 29, 43, 0, 0, 0]));
         assert_eq!(
             decode_resource_request(&encoded, MAX_CONTROL_BYTES),
             Ok(request.clone())
         );
 
-        subscription.data_delivery = None;
+        subscription.binding_id = Some(42);
         request.intent.as_mut().unwrap().action = Some(Action::Subscription(subscription));
         assert_eq!(
             encode_resource_request(&request, MAX_CONTROL_BYTES),
@@ -661,7 +656,7 @@ mod tests {
         publication.binding_id = None;
         publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
         request.intent.as_mut().unwrap().action = Some(Action::Publication(publication));
-        let resource_request::Attachment::WebByte(instance) = request.attachment.as_mut().unwrap()
+        let resource_request::Attachment::Sctp(instance) = request.attachment.as_mut().unwrap()
         else {
             panic!()
         };
@@ -711,7 +706,6 @@ mod tests {
             profile_id: 8,
             settings: Some(settings(true, Some(Receive::Audio(AudioReceiveOptions {})))),
             binding_id: None,
-            data_delivery: None,
         }
     }
 

@@ -250,23 +250,15 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
 }
 
 fn validate_data_binding(binding: Option<&TrackBinding>, delivery: i32) -> Result {
-    if is_byte_record_binding(binding) {
-        if !known::<DataDelivery>(delivery) {
-            return Err(ValidationError::Binding);
-        }
-        return validate_binding(binding, TrackKind::Data, true);
+    if !known::<DataDelivery>(delivery) {
+        return Err(ValidationError::Binding);
     }
-    let data = binding
-        .and_then(SctpDataV1Parameters::from_track)
-        .ok_or(ValidationError::Binding)?;
-    data.matches_delivery(delivery)
-        .then_some(())
-        .ok_or(ValidationError::Binding)
+    validate_binding(binding, TrackKind::Data, true)
 }
 
 fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
     match binding.and_then(|b| b.transport.as_ref()) {
-        Some(track_binding::Transport::SctpDataV1(sctp))
+        Some(track_binding::Transport::Sctp(sctp))
             if kind == TrackKind::Data && sctp.rtp_scope().is_some() =>
         {
             Ok(())
@@ -297,19 +289,16 @@ pub fn validate_rtp(rtp: &RtpParameters, kind: TrackKind, publication: bool) -> 
     Ok(())
 }
 
-pub const BYTE_RECORD_MIME: &str = "application/pulsebeam-byte-record";
-pub const BYTE_RECORD_CLOCK_RATE: u32 = 90_000;
-
-pub fn is_byte_record_binding(binding: Option<&TrackBinding>) -> bool {
+pub fn is_opaque_rtp(binding: Option<&TrackBinding>) -> bool {
     let Some(track_binding::Transport::Rtp(rtp)) =
         binding.and_then(|binding| binding.transport.as_ref())
     else {
         return false;
     };
-    rtp.codec
-        .as_ref()
-        .and_then(|codec| codec.format.as_ref())
-        .is_some_and(|format| format.mime_type == BYTE_RECORD_MIME)
+    matches!(
+        rtp.codec.as_ref().and_then(|codec| codec.format.as_ref()),
+        Some(rtp_codec_parameters::Format::OpaqueClockRate(_))
+    )
 }
 
 /// Checks known RTP fields without granting admission for missing SSRCs or CNAME.
@@ -335,11 +324,10 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
     let audio = kind == TrackKind::Audio;
     if kind == TrackKind::Data {
         let repair = codec.rtx_payload_type.is_some();
-        if format.mime_type != BYTE_RECORD_MIME
-            || format.clock_rate != BYTE_RECORD_CLOCK_RATE
-            || format.channels.is_some()
-            || !format.parameters.is_empty()
-            || codec.feedback.len() != if repair { 2 } else { 1 }
+        if !matches!(
+            format,
+            rtp_codec_parameters::Format::OpaqueClockRate(48_000 | 90_000)
+        ) || codec.feedback.len() != if repair { 2 } else { 1 }
             || !codec.feedback.iter().any(|item| item == "ack ccfb")
             || repair
                 && !codec
@@ -356,7 +344,7 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
             return Err(ValidationError::Format);
         }
     } else if !matches!(kind, TrackKind::Audio | TrackKind::Video)
-        || validate_format(format)? != audio
+        || validate_format(codec.media_format().ok_or(ValidationError::Format)?)? != audio
         || audio && video_feedback(&codec.feedback)
     {
         return Err(ValidationError::Format);
@@ -474,7 +462,7 @@ pub fn bindings_equivalent(left: Option<&TrackBinding>, right: Option<&TrackBind
         left.and_then(|v| v.transport.as_ref()),
         right.and_then(|v| v.transport.as_ref()),
     ) {
-        (Some(Transport::SctpDataV1(left)), Some(Transport::SctpDataV1(right))) => left == right,
+        (Some(Transport::Sctp(left)), Some(Transport::Sctp(right))) => left == right,
         (Some(Transport::Rtp(left)), Some(Transport::Rtp(right))) => {
             left.mid == right.mid
                 && left.rtcp == right.rtcp
@@ -486,7 +474,14 @@ pub fn bindings_equivalent(left: Option<&TrackBinding>, right: Option<&TrackBind
                             && left.rtx_payload_type == right.rtx_payload_type
                             && same_members(&left.feedback, &right.feedback)
                             && match (&left.format, &right.format) {
-                                (Some(left), Some(right)) => formats_equivalent(left, right),
+                                (
+                                    Some(rtp_codec_parameters::Format::Media(left)),
+                                    Some(rtp_codec_parameters::Format::Media(right)),
+                                ) => formats_equivalent(left, right),
+                                (
+                                    Some(rtp_codec_parameters::Format::OpaqueClockRate(left)),
+                                    Some(rtp_codec_parameters::Format::OpaqueClockRate(right)),
+                                ) => left == right,
                                 _ => false,
                             }
                     }

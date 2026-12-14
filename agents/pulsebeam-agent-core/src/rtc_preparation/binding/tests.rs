@@ -118,7 +118,7 @@ fn actual_envelope_recovery_preserves_format_presence_zero_and_extension_ids() {
         };
         assert_eq!(actual.extmap_allow_mixed, Some(true));
         let codec = actual.codec.unwrap();
-        assert_eq!(codec.format, Some(format));
+        assert_eq!(codec.media_format(), Some(&format));
         assert_eq!(codec.payload_type, Some(0));
         assert_eq!(
             codec.rtx_payload_type,

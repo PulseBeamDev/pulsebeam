@@ -7,7 +7,7 @@ mod patch_proof;
 
 fn codec() -> RtpCodecParameters {
     RtpCodecParameters {
-        name: "vp8".into(),
+        name: Some("vp8".into()),
         clock_rate: 90000,
         channels: None,
         fmtp: BTreeMap::new(),
@@ -68,10 +68,13 @@ fn binding(mid: &str, primary: u32) -> RtpBinding {
         }],
     }
 }
-fn byte_record_capabilities() -> RtpCapabilities {
+fn opaque_capabilities() -> RtpCapabilities {
     RtpCapabilities {
         codecs: vec![RtpCodecCapability {
-            parameters: RtpCodecParameters::byte_record(true),
+            parameters: RtpCodecParameters::opaque(
+                90_000,
+                ["ack ccfb".into(), "nack".into()].into(),
+            ),
             repair: true,
         }],
         extensions: [MID_EXTENSION.to_owned()].into(),
@@ -80,17 +83,18 @@ fn byte_record_capabilities() -> RtpCapabilities {
     }
 }
 
-fn byte_record_binding() -> RtpBinding {
+fn opaque_binding() -> RtpBinding {
     let mut data = binding("data", 100);
     data.kind = MediaKind::Data;
-    data.codec.parameters = RtpCodecParameters::byte_record(true);
+    data.codec.parameters =
+        RtpCodecParameters::opaque(90_000, ["ack ccfb".into(), "nack".into()].into());
     data.extensions.retain(|ext| ext.uri == MID_EXTENSION);
     data
 }
 
 #[test]
-fn byte_record_compiler_requires_exact_typed_format_and_rtx_feedback() {
-    let caps = byte_record_capabilities();
+fn opaque_compiler_requires_exact_typed_format_and_rtx_feedback() {
+    let caps = opaque_capabilities();
     assert!(matches!(
         ConnectionConfig {
             rtp_capabilities: Some(caps.clone()),
@@ -105,10 +109,10 @@ fn byte_record_compiler_requires_exact_typed_format_and_rtx_feedback() {
     );
 
     let compiler = RtpBindingCompiler::new(caps).unwrap();
-    let mut data = byte_record_binding();
+    let mut data = opaque_binding();
     assert_eq!(
         data.codec.parameters.profile(),
-        Some(crate::CodecProfile::ByteRecord)
+        Some(crate::CodecProfile::Opaque)
     );
     assert!(compiler.compile(data.clone()).is_ok());
 
@@ -135,11 +139,11 @@ fn byte_record_compiler_requires_exact_typed_format_and_rtx_feedback() {
         compiler.compile(data.clone()),
         Err(RtpConfigurationError::Invalid)
     ));
-    data.codec.parameters = RtpCodecParameters::byte_record(false);
+    data.codec.parameters = RtpCodecParameters::opaque(90_000, ["ack ccfb".into()].into());
     assert!(compiler.compile(data.clone()).is_ok());
 
-    let mutations: [fn(&mut RtpCodecParameters); 7] = [
-        |codec| codec.clock_rate = 48_000,
+    let mutations: [fn(&mut RtpCodecParameters); 5] = [
+        |codec| codec.clock_rate = 44_100,
         |codec| codec.channels = Some(1),
         |codec| {
             codec.fmtp.insert("extra".to_owned(), "1".to_owned());
@@ -147,12 +151,6 @@ fn byte_record_compiler_requires_exact_typed_format_and_rtx_feedback() {
         |codec| codec.feedback.clear(),
         |codec| {
             codec.feedback.insert("transport-cc".to_owned());
-        },
-        |codec| {
-            codec.feedback.insert("nack pli".to_owned());
-        },
-        |codec| {
-            codec.feedback.insert("ccm fir".to_owned());
         },
     ];
     for mutate in mutations {
@@ -194,7 +192,7 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     let b_params = b.parameters().clone();
     use pulsebeam_core::dd::WEBRTC_URI as DD;
     use pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI;
-    let mut capabilities = byte_record_capabilities();
+    let mut capabilities = opaque_capabilities();
     let mut video = binding("video", 200);
     video.codec.payload_type = 98;
     video.codec.repair_payload_type = Some(99);
@@ -249,7 +247,7 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
         Err(RtpConfigurationError::Invalid)
     );
 
-    let data = byte_record_binding();
+    let data = opaque_binding();
     let mut reserved = data.clone();
     reserved.mid = CONTROL_MID.to_owned();
     assert_eq!(
@@ -273,7 +271,7 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     let receive = edge.rtp_receive_binding(100).unwrap();
     assert_eq!(
         receive.primary_codec.profile,
-        Some(crate::CodecProfile::ByteRecord)
+        Some(crate::CodecProfile::Opaque)
     );
     assert_eq!(receive.declared_repair_ssrc, Some(101));
 
@@ -874,7 +872,7 @@ fn data_only_start_declares_feedback_and_atomic_duplex_encoding_configuration() 
     let mut caps = capabilities();
     caps.codecs.extend((0..128).map(|index| RtpCodecCapability {
         parameters: RtpCodecParameters {
-            name: "opus".into(),
+            name: Some("opus".into()),
             clock_rate: 48000,
             channels: Some(2),
             fmtp: BTreeMap::from([(
@@ -1216,7 +1214,7 @@ fn identity_storage_is_bounded_and_failed_updates_do_not_consume_it() {
 
     let mut formats = capabilities();
     let mut vp9 = codec();
-    vp9.name = "vp9".into();
+    vp9.name = Some("vp9".into());
     vp9.fmtp.insert("profile-id".into(), "0".into());
     formats.codecs.push(RtpCodecCapability {
         parameters: vp9.clone(),
@@ -1420,7 +1418,7 @@ fn metadata_storage_and_guard_budgets_replace_binding_and_lifetime_quotas() {
     assert_eq!(registry.issued.len(), 1028);
 
     let mut light = binding("solo", 700);
-    light.codec.parameters.name = "vp9".into();
+    light.codec.parameters.name = Some("vp9".into());
     light
         .codec
         .parameters
@@ -1455,7 +1453,9 @@ fn metadata_storage_and_guard_budgets_replace_binding_and_lifetime_quotas() {
     type InflateCaps = fn(&mut RtpCapabilities);
     let cap_inflaters: [(&str, InflateCaps); 7] = [
         ("codec vector", |c| c.codecs.reserve(100)),
-        ("codec name", |c| c.codecs[0].parameters.name.reserve(4096)),
+        ("codec name", |c| {
+            c.codecs[0].parameters.name.as_mut().unwrap().reserve(4096);
+        }),
         ("FMTP key", |c| {
             let fmtp = &mut c.codecs[1].parameters.fmtp;
             let (mut key, value) = fmtp.pop_first().unwrap();
@@ -1526,7 +1526,9 @@ fn metadata_storage_and_guard_budgets_replace_binding_and_lifetime_quotas() {
             rid.push('q');
             b.encodings[0].rid = Some(rid);
         }),
-        ("codec name", |b| b.codec.parameters.name.reserve(4096)),
+        ("codec name", |b| {
+            b.codec.parameters.name.as_mut().unwrap().reserve(4096);
+        }),
         ("FMTP key", |b| {
             let (mut key, value) = b.codec.parameters.fmtp.pop_first().unwrap();
             key.reserve(4096);
@@ -1743,7 +1745,7 @@ fn malformed_and_unsupported_envelopes_cannot_partially_replace_accepted_media()
     next.outbound[0].extensions.remove(1);
     cases.push(next);
     let mut next = configured.clone();
-    next.outbound[0].codec.parameters.name = "unknown".into();
+    next.outbound[0].codec.parameters.name = Some("unknown".into());
     cases.push(next);
     let mut next = configured.clone();
     next.outbound[0].encodings[0].rid = Some("invalid rid".into());
@@ -1816,7 +1818,7 @@ fn configured_ingress_admits_only_exact_primary_repair_mid_payload_and_rid() {
         bootstrap_facts.extensions[0].attributes = Some("bootstrap-attributes".into());
         let mut extra = bootstrap_facts.payloads[0].clone();
         extra.payload_type = 98;
-        let extra_payload_bytes = std::mem::size_of_val(&extra) + extra.name.len();
+        let extra_payload_bytes = std::mem::size_of_val(&extra);
         bootstrap_facts.payloads =
             vec![bootstrap_facts.payloads[0].clone(), extra].into_boxed_slice();
         bootstrap_facts.ssrc_repairs = Box::new([]);
@@ -2825,7 +2827,7 @@ fn installed_encoding_activity_updates_only_operational_membership() {
 fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_enum_conversion() {
     let mut caps = capabilities();
     let mut opus = codec();
-    opus.name = "opus".into();
+    opus.name = Some("opus".into());
     opus.clock_rate = 48000;
     opus.channels = Some(2);
     opus.fmtp.insert("useinbandfec".into(), "1".into());
@@ -2835,14 +2837,14 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
         assert!(incompatible.profile().is_none());
     }
     let mut h264 = codec();
-    h264.name = "h264".into();
+    h264.name = Some("h264".into());
     h264.fmtp.insert("packetization-mode".into(), "1".into());
     h264.fmtp.insert("profile-level-id".into(), "42e01f".into());
     let mut vp9 = codec();
-    vp9.name = "vp9".into();
+    vp9.name = Some("vp9".into());
     vp9.fmtp.insert("profile-id".into(), "0".into());
     let mut av1 = codec();
-    av1.name = "av1".into();
+    av1.name = Some("av1".into());
     av1.fmtp.extend([
         ("profile".into(), "1".into()),
         ("level-idx".into(), "12".into()),
@@ -2852,7 +2854,7 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
         [opus, h264, vp9, av1]
             .into_iter()
             .map(|parameters| RtpCodecCapability {
-                repair: parameters.name != "vp9",
+                repair: parameters.name.as_deref() != Some("vp9"),
                 parameters,
             }),
     );
@@ -2860,7 +2862,7 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
     for supported in &caps.codecs {
         let parameters = &supported.parameters;
         let mut media = binding("v", 100);
-        media.kind = if parameters.name == "opus" {
+        media.kind = if parameters.name.as_deref() == Some("opus") {
             MediaKind::Audio
         } else {
             MediaKind::Video
@@ -2888,12 +2890,11 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
         let facts = staged[0].0.ingress_facts();
         let codec = &facts.payloads[0];
         assert_eq!(codec.payload_type, 96);
-        assert_eq!(codec.name.as_ref(), parameters.name.to_ascii_lowercase());
         assert_eq!(codec.clock_rate, parameters.clock_rate);
         assert_eq!(codec.channels, parameters.channels);
         assert_eq!(
             codec.profile,
-            match parameters.name.as_str() {
+            match parameters.name.as_deref().unwrap() {
                 "vp8" => Some(crate::CodecProfile::Vp8),
                 "vp9" => Some(crate::CodecProfile::Vp9 { profile_id: 0 }),
                 "opus" => Some(crate::CodecProfile::Opus),
@@ -2917,7 +2918,7 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
 fn av1_binding_does_not_borrow_advertisement_from_another_profile() {
     let mut caps = capabilities();
     let mut stock = codec();
-    stock.name = "av1".into();
+    stock.name = Some("av1".into());
     stock.fmtp.extend([
         ("profile".into(), "0".into()),
         ("level-idx".into(), "5".into()),
@@ -2962,7 +2963,7 @@ fn av1_config_defaults_and_reserved_parameters() {
         ("unknown", "0"),
     ] {
         let mut params = codec();
-        params.name = "av1".into();
+        params.name = Some("av1".into());
         params.fmtp.insert(key.into(), value.into());
         assert_eq!(
             validate_codec(&params),

@@ -36,7 +36,7 @@ fn create(ufrag: &str) -> Create {
     let direction = DirectionCapabilities {
         rtp: Default::default(),
         extension_forms: Vec::new(),
-        byte_record: None,
+        opaque: vec![],
     };
     Create {
         room: ROOM.into(),

@@ -22,9 +22,16 @@ unsupported configuration for that intent without changing a live binding.
 and named FMTP parameters. Feedback and header extensions use their transport
 names and URIs, not a closed wire enum. Descriptions retain unknown parameters
 and formats; validation does not grant transport or decoder support. Structural
-RTP validity does not select congestion control. The current RTC backend requires
-`transport-cc` feedback and a supported transport-wide CC extension before
-installing either a publication or a subscription; there is no silent fallback.
+RTP validity does not select congestion control. Apply the feedback and
+extension map negotiated for that direction.
+
+Opaque Data selects a packet profile, not a `CodecFormat`. Its clock is 48,000
+or 90,000 ticks per second. Neither the clock nor a literal track label grants
+media permissions or priority. Lite reserves payload types 126 and 127 for
+control. A WebRTC payload binding uses an unordered SCTP stream distinct from
+control, a primary SSRC and a separate RTCP reporter SSRC. The topic layer
+uses whole-stream 90,000 Hz profiles on both carriers. Its delivery mode is
+not part of the channel identity.
 
 Use the explicitly advertised capability intersection and actual engine
 observations before installing media. Unsupported resources fail locally without

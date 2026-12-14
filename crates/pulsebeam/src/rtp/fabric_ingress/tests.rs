@@ -36,7 +36,6 @@ fn h264() -> EndpointBinding {
                 ..Default::default()
             },
             payload_type: 102,
-            name: "h264".into(),
             clock_rate: 90_000,
             channels: None,
             profile: Some(CodecProfile::H264 {
@@ -343,7 +342,6 @@ fn installed_codec_and_extmap_have_to_be_qualified() {
 #[test]
 fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
     let mut binding = h264();
-    binding.codec.name = "av1".into();
     binding.codec.profile = Some(CodecProfile::Av1 {
         profile: 1,
         level_idx: 31,
@@ -354,7 +352,6 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         Err(BindError::Codec)
     ));
     let mut binding = h264();
-    binding.codec.name = "av1".into();
     binding.codec.profile = Some(CodecProfile::Av1 {
         profile: 1,
         level_idx: 12,

@@ -42,16 +42,16 @@ fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
 }
 
 fn fabric_wire(
-    parameters: pulsebeam_proto::state::SctpDataV1Parameters,
+    parameters: pulsebeam_proto::state::SctpRtpInstance,
 ) -> Option<pulsebeam_rtc::BareRtp> {
     let scope = parameters.rtp_scope()?;
     pulsebeam_rtc::BareRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)
 }
 
 pub(super) fn fabric_data_config(
-    parameters: pulsebeam_proto::state::SctpDataV1Parameters,
+    parameters: pulsebeam_proto::state::SctpRtpInstance,
 ) -> Option<pulsebeam_rtc::DataChannelConfig> {
-    let stream = u16::try_from(parameters.stream_id?).ok()?;
+    let stream = u16::try_from(parameters.stream_id).ok()?;
     Some(pulsebeam_rtc::DataChannelConfig {
         protocol: "pulsebeam.data.v1".into(),
         framing: pulsebeam_rtc::DataChannelFraming::Primary(fabric_wire(parameters)?),
@@ -69,7 +69,7 @@ fn sdp_fabric_profile(
 ) -> Option<pulsebeam_core::fabric::Profile> {
     use pulsebeam_rtc::CodecProfile;
     match codec {
-        CodecProfile::ByteRecord | CodecProfile::Av1 { .. } => None,
+        CodecProfile::Opaque | CodecProfile::Av1 { .. } => None,
         _ => crate::control::rtp::packet_profile(codec),
     }
 }
@@ -654,7 +654,7 @@ impl RtcDriver {
 
     pub(super) fn install_fabric_data(
         &mut self,
-        parameters: pulsebeam_proto::state::SctpDataV1Parameters,
+        parameters: pulsebeam_proto::state::SctpRtpInstance,
     ) -> Result<pulsebeam_rtc::DataChannelInstallation, super::policy::ExecutionFailureKind> {
         use super::policy::ExecutionFailureKind;
         let config = fabric_data_config(parameters).ok_or(ExecutionFailureKind::Invalid)?;
@@ -668,9 +668,9 @@ impl RtcDriver {
     pub(super) fn bind_rtp_data(
         &self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        parameters: pulsebeam_proto::state::SctpDataV1Parameters,
+        parameters: pulsebeam_proto::state::SctpRtpInstance,
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
-        if parameters.stream_id != Some(u32::from(installation.channel().value())) {
+        if parameters.stream_id != u32::from(installation.channel().value()) {
             return None;
         }
         self.rtc
@@ -1477,14 +1477,13 @@ mod tests {
         );
         assert!(transport.sdp.as_ref().unwrap().inbound_media.is_empty());
         let mid = Mid::from("dynamic");
-        let info = |ssrc, payload_type, name: &str, kind| pulsebeam_rtc::EncodingInfo {
+        let info = |ssrc, payload_type, kind| pulsebeam_rtc::EncodingInfo {
             mid: mid.as_str().into(),
             ssrc,
             kind,
             rid: None,
             payloads: Box::new([pulsebeam_rtc::RtpPayloadInfo {
                 payload_type,
-                name: name.into(),
                 clock_rate: 48_000,
             }]),
         };
@@ -1496,7 +1495,7 @@ mod tests {
             rtp_timestamp: 2000,
         };
         transport.defer_fabric_sender_report(report);
-        transport.register_encoding(info(0, 111, "opus", MediaKind::Audio));
+        transport.register_encoding(info(0, 111, MediaKind::Audio));
         // SSRC-only reports from before registration do not enter Fabric.
         assert!(
             transport
@@ -1531,16 +1530,16 @@ mod tests {
         assert!(!transport.accepts_primary(&header, mid, None));
         assert!(!transport.accepts_primary(&header, mid, Some(Rid::new("other").unwrap())));
         transport.retire_encoding(0);
-        transport.register_encoding(info(1, 112, "opus", MediaKind::Audio));
+        transport.register_encoding(info(1, 112, MediaKind::Audio));
         assert!(!transport.accepts_primary(&header, mid, Some(rid)));
         header.ssrc = 1;
         header.payload_type = 112;
         assert!(transport.accepts_primary(&header, mid, None));
         transport.defer_fabric_sender_report(pulsebeam_rtc::SenderReport { ssrc: 1, ..report });
         transport.retire_encoding(1);
-        transport.register_encoding(info(1, 112, "opus", MediaKind::Audio));
+        transport.register_encoding(info(1, 112, MediaKind::Audio));
         assert_eq!(transport.claim_fabric_sender_report(1, mid), None);
-        transport.register_encoding(info(2, 96, "vp8", MediaKind::Video));
+        transport.register_encoding(info(2, 96, MediaKind::Video));
         header.ssrc = 2;
         header.payload_type = 96;
         assert!(transport.accepts_primary(&header, mid, None));
@@ -1569,7 +1568,7 @@ mod tests {
             tracing::Span::none(),
         );
         let parameters = RtpCodecParameters {
-            name: "vp8".into(),
+            name: Some("vp8".into()),
             clock_rate: 90_000,
             channels: None,
             fmtp: Default::default(),

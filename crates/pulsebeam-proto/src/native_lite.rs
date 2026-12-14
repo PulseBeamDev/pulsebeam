@@ -14,8 +14,8 @@ mod tests;
 
 pub use bootstrap::{Bootstrap, Create, InvalidBootstrap};
 pub use profile::{
-    ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
-    ExtensionForm, InvalidProfile, MAX_RTP_PROFILES, OpaqueClock, OpaqueForwarding, OpaqueProfile,
+    CCFB, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm, InvalidProfile,
+    MAX_RTP_PROFILES, OpaqueCapability, OpaqueClock, OpaqueForwarding, OpaqueProfile,
     OpaqueRequirements, OpaqueService, PayloadFormat, ProfileTable, RtpProfile,
 };
 

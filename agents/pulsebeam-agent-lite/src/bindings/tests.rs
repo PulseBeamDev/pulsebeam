@@ -10,8 +10,8 @@ use pulsebeam_agent_core::{
 use pulsebeam_core::rtp_wire::RtpHeader;
 use pulsebeam_proto::{
     native_lite::{
-        AssociationRole, Bootstrap, ByteRecordCapability, CCFB, ControlBinding,
-        DirectionCapabilities, DirectionalCapabilities, ProfileTable, RtpProfile, UdpAssociation,
+        AssociationRole, Bootstrap, CCFB, ControlBinding, DirectionCapabilities,
+        DirectionalCapabilities, OpaqueCapability, ProfileTable, RtpProfile, UdpAssociation,
     },
     state::{self as wire, datagram},
 };
@@ -30,16 +30,18 @@ fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
             ..Default::default()
         },
         extension_forms: vec![ExtensionForm::OneByte],
-        byte_record: Some(ByteRecordCapability {
-            clock_rate: 90_000,
+        opaque: vec![OpaqueCapability {
+            clock_rate: Default::default(),
             feedback: vec![CCFB.into(), "nack".into()],
             rtx_supported: true,
-        }),
+        }],
     };
     let profile = |id, direction| RtpProfile {
         id,
         direction,
-        format: pulsebeam_proto::native_lite::PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        format: pulsebeam_proto::native_lite::PayloadFormat::Opaque {
+            clock_rate: Default::default(),
+        },
         payload_type: PT,
         rtx_payload_type: Some(PT + 1),
         header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -48,7 +50,7 @@ fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
         }],
         extension_form: ExtensionForm::OneByte,
         rtcp_mode: wire::RtcpMode::ReducedSize,
-        feedback: capability.byte_record.as_ref().unwrap().feedback.clone(),
+        feedback: capability.opaque.first().unwrap().feedback.clone(),
     };
     let (attempt, _) = crate::ClientAttempt::prepare(
         GEN,

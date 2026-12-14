@@ -47,8 +47,6 @@ pub(super) fn resolve(
             publication_id: sub.publication_id.clone(),
             profile_id: 1,
             settings: spec.settings,
-            data_delivery: (sub.kind() == wire::TrackKind::Data)
-                .then_some(wire::DataDelivery::Latest as i32),
             binding_id: None,
         }),
         _ => panic!("media execution"),

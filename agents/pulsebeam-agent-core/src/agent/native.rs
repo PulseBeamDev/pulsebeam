@@ -16,7 +16,7 @@ pub(super) struct PayloadChannel {
     pub state: PayloadState,
     pub restart: bool,
     pub offer: Option<Offer>,
-    pub(super) data_v1: state::SctpDataV1Parameters,
+    pub(super) instance: state::SctpRtpInstance,
     pub(super) rtp_receiver: Option<Box<crate::message::Receiver>>,
     pub(super) sender: Option<Box<rtp::Sender>>,
 }
@@ -51,7 +51,7 @@ impl PayloadChannel {
         if self.sender.is_some() && !self.current_data_publisher(generation, live) {
             return None;
         }
-        rtp::Channel::prepare(channel, generation, self.data_v1, prepared?)
+        rtp::Channel::prepare(channel, generation, self.instance, prepared?)
     }
 
     pub(super) fn current_data_publisher(
@@ -63,7 +63,7 @@ impl PayloadChannel {
             && self
                 .sender
                 .as_ref()
-                .is_some_and(|sender| sender.channel.matches_binding(generation, self.data_v1))
+                .is_some_and(|sender| sender.channel.matches_binding(generation, self.instance))
     }
 
     pub(super) fn settle_data_sender(&mut self, now: Duration, retiring: bool) {
@@ -92,7 +92,7 @@ impl PayloadChannel {
     }
 
     fn binding(&self) -> state::TrackBinding {
-        self.data_v1.track_binding()
+        self.instance.track_binding()
     }
 }
 
@@ -321,7 +321,7 @@ fn binding_matches_format(
     };
     rtp.codec
         .as_ref()
-        .and_then(|codec| codec.format.as_ref())
+        .and_then(state::RtpCodecParameters::media_format)
         .is_some_and(|format| {
             expected.is_none_or(|expected| state::validation::formats_equivalent(expected, format))
                 && video_codec.is_none_or(|codec| codec.matches(format))
@@ -629,6 +629,17 @@ fn payload(
             .ok()?
             .association_max_channels?
             .min(u32::from(u16::MAX));
+        let channel = loop {
+            let candidate = ids.channel();
+            if candidate != session.signaling_channel && !session.payloads.contains_key(&candidate)
+            {
+                break candidate;
+            }
+        };
+        // Reserve the upper SSRC half for receiver reports. A stream reset never reuses a channel ID.
+        let primary = u32::try_from(channel.get())
+            .ok()
+            .filter(|id| *id < (1 << 31))?;
         let stream = if session
             .reusable_streams
             .first()
@@ -643,20 +654,10 @@ fn payload(
             session.next_stream = session.next_stream.checked_add(1)?;
             stream
         };
-        let channel = loop {
-            let candidate = ids.channel();
-            if candidate != session.signaling_channel && !session.payloads.contains_key(&candidate)
-            {
-                break candidate;
-            }
-        };
-        let packet_format = pulsebeam_proto::data_endpoint::FABRIC_PACKET;
-        let parameters = state::SctpDataV1Parameters {
-            stream_id: Some(u32::from(stream)),
-            packet_format,
-            channel_incarnation: channel.get(),
-            rtp_ssrc: u32::try_from(channel.get()).ok()?,
-            delivery: delivery.into(),
+        let parameters = state::SctpRtpInstance {
+            stream_id: u32::from(stream),
+            primary,
+            rtcp_sender: primary | (1 << 31),
         };
         session.payloads.insert(
             channel,
@@ -667,7 +668,7 @@ fn payload(
                 state: PayloadState::Active,
                 restart: false,
                 offer,
-                data_v1: parameters,
+                instance: parameters,
                 rtp_receiver: None,
                 sender: None,
             },
@@ -2253,7 +2254,7 @@ impl Agent {
                         {
                             if installed_data_source(&active.state, physical).is_some() {
                                 if physical.rtp_receiver.is_none() {
-                                    let parameters = physical.data_v1;
+                                    let parameters = physical.instance;
                                     physical.rtp_receiver = active
                                         .data_preparations
                                         .get(&channel)
@@ -2272,8 +2273,8 @@ impl Agent {
                             }
                             let retired_current = retired_binding
                                 .as_deref()
-                                .and_then(state::SctpDataV1Parameters::from_track)
-                                == Some(physical.data_v1);
+                                .and_then(state::SctpRtpInstance::from_track)
+                                == Some(physical.instance);
                             if evaluates_current || retired_current {
                                 physical.clear_receiver();
                             }

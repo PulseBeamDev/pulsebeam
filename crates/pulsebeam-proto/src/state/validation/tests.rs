@@ -21,12 +21,10 @@ fn publication() -> ResourceSpec {
             kind: Some(publication_spec::Kind::Data(DataPublication {
                 delivery: DataDelivery::Lossy as i32,
                 binding: Some(TrackBinding {
-                    transport: Some(track_binding::Transport::SctpDataV1(SctpDataV1Parameters {
-                        stream_id: Some(1),
-                        packet_format: crate::data_endpoint::FABRIC_PACKET,
-                        channel_incarnation: 1,
-                        rtp_ssrc: 1,
-                        delivery: DataDelivery::Lossy as i32,
+                    transport: Some(track_binding::Transport::Sctp(SctpRtpInstance {
+                        stream_id: 2,
+                        primary: 1,
+                        rtcp_sender: 99,
                     })),
                 }),
             })),
@@ -35,8 +33,8 @@ fn publication() -> ResourceSpec {
 }
 
 #[test]
-fn data_v1_requires_its_exact_negotiated_transport_variant() {
-    fn specification(parameters: SctpDataV1Parameters, delivery: DataDelivery) -> ResourceSpec {
+fn sctp_coordinates_are_independent_of_topic_delivery() {
+    fn specification(parameters: SctpRtpInstance, delivery: DataDelivery) -> ResourceSpec {
         let mut spec = publication();
         let Some(resource_spec::Declaration::Publication(publication)) = spec.declaration.as_mut()
         else {
@@ -47,22 +45,21 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
         };
         data.delivery = delivery as i32;
         data.binding = Some(TrackBinding {
-            transport: Some(track_binding::Transport::SctpDataV1(parameters)),
+            transport: Some(track_binding::Transport::Sctp(parameters)),
         });
         spec
     }
-    let fmt = SctpDataV1Parameters {
-        stream_id: Some(7),
-        packet_format: crate::data_endpoint::FABRIC_PACKET,
-        channel_incarnation: u64::MAX,
-        rtp_ssrc: 3,
-        delivery: DataDelivery::Lossy as i32,
+    let fmt = SctpRtpInstance {
+        stream_id: 7,
+        primary: 3,
+        rtcp_sender: 99,
     };
     let requested = specification(fmt, DataDelivery::Lossy);
     assert_eq!(
         fmt.rtp_scope(),
         Some(crate::data_endpoint::SctpRtpScope {
             ssrc: core::num::NonZeroU32::new(3).unwrap(),
+            rtcp_sender: core::num::NonZeroU32::new(99).unwrap(),
             payload_type: 110,
             plaintext_bytes: 1_058,
         })
@@ -72,29 +69,25 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
     assert_eq!(ResourceSpec::decode(bytes.as_slice()).unwrap(), requested);
     assert_ne!(bytes, publication().encode_to_vec());
     for rejected in [
-        SctpDataV1Parameters {
-            packet_format: 0,
+        SctpRtpInstance {
+            rtcp_sender: 0,
             ..fmt
         },
-        SctpDataV1Parameters {
-            packet_format: 2,
+        SctpRtpInstance {
+            rtcp_sender: fmt.primary,
             ..fmt
         },
-        SctpDataV1Parameters {
-            channel_incarnation: 0,
+        SctpRtpInstance { primary: 0, ..fmt },
+        SctpRtpInstance {
+            stream_id: 1,
             ..fmt
         },
-        SctpDataV1Parameters { rtp_ssrc: 0, ..fmt },
-        SctpDataV1Parameters {
-            stream_id: Some(0),
+        SctpRtpInstance {
+            stream_id: 65535,
             ..fmt
         },
-        SctpDataV1Parameters {
-            delivery: DataDelivery::Unspecified as i32,
-            ..fmt
-        },
-        SctpDataV1Parameters {
-            delivery: DataDelivery::Latest as i32,
+        SctpRtpInstance {
+            stream_id: 0,
             ..fmt
         },
     ] {
@@ -105,7 +98,7 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
     }
     assert_eq!(
         validation::validate_spec(&specification(fmt, DataDelivery::Ordered)),
-        Err(ValidationError::Binding)
+        Ok(())
     );
 }
 
@@ -119,9 +112,7 @@ fn data_binding_requires_a_negotiated_transport() {
     let Some(publication_spec::Kind::Data(data)) = publication.kind.as_mut() else {
         panic!("DATA fixture")
     };
-    let retired = TrackBinding::decode(&[0x12, 2, 8, 1][..]).unwrap();
-    assert!(retired.transport.is_none());
-    let active = data.binding.replace(retired);
+    let active = data.binding.replace(TrackBinding::default());
     assert_eq!(
         validation::validate_spec(spec),
         Err(ValidationError::Binding)
@@ -145,9 +136,9 @@ fn rtp() -> RtpParameters {
             payload_type: Some(0),
             rtx_payload_type: None,
             feedback: vec![RtcpFeedback::TransportCc.into()],
-            format: Some(CodecFormat::from(codec_format::Codec::Opus(
-                OpusParameters::default(),
-            ))),
+            format: Some(
+                CodecFormat::from(codec_format::Codec::Opus(OpusParameters::default())).into(),
+            ),
         }),
         header_extensions: vec![
             RtpHeaderExtensionParameters {
@@ -288,9 +279,9 @@ fn receive_replacements_preserve_explicit_zero_and_reject_not_clamp() {
             binding: Some(TrackBinding {
                 transport: Some(track_binding::Transport::Rtp(RtpParameters {
                     codec: Some(RtpCodecParameters {
-                        format: Some(CodecFormat::from(codec_format::Codec::Vp8(
-                            Vp8Parameters {},
-                        ))),
+                        format: Some(
+                            CodecFormat::from(codec_format::Codec::Vp8(Vp8Parameters {})).into(),
+                        ),
                         ..rtp().codec.unwrap()
                     }),
                     ..rtp()
@@ -360,10 +351,9 @@ fn immutable_declarations_use_codec_defaults_without_reassociating_sources() {
             uri: RtpHeaderExtensionType::RtpHeaderExtensionRid.into(),
             id: 2,
         });
-    binding.codec.as_mut().unwrap().format =
-        Some(CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters {
-            profile_id: None,
-        })));
+    binding.codec.as_mut().unwrap().format = Some(
+        CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters { profile_id: None })).into(),
+    );
     binding
         .codec
         .as_mut()
@@ -372,10 +362,12 @@ fn immutable_declarations_use_codec_defaults_without_reassociating_sources() {
         .push(RtcpFeedback::Nack.into());
     let original = video(binding.clone());
     let mut explicit = binding.clone();
-    explicit.codec.as_mut().unwrap().format =
-        Some(CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters {
+    explicit.codec.as_mut().unwrap().format = Some(
+        CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters {
             profile_id: Some(0),
-        })));
+        }))
+        .into(),
+    );
     explicit.codec.as_mut().unwrap().feedback.reverse();
     explicit.header_extensions.reverse();
     let mut equivalent = video(explicit);
@@ -461,12 +453,11 @@ fn immutable_declarations_use_codec_defaults_without_reassociating_sources() {
     let Some(publication_spec::Kind::Data(d)) = &mut p.kind else {
         panic!("data")
     };
-    let Some(track_binding::Transport::SctpDataV1(sctp)) =
-        d.binding.as_mut().unwrap().transport.as_mut()
+    let Some(track_binding::Transport::Sctp(sctp)) = d.binding.as_mut().unwrap().transport.as_mut()
     else {
         panic!("sctp")
     };
-    sctp.stream_id = Some(2);
+    sctp.stream_id = 3;
     assert!(!validation::declarations_equivalent(data, &moved));
 }
 

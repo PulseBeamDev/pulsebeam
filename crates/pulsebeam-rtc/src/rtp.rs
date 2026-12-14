@@ -176,7 +176,6 @@ impl RtpReceiveFeedback {
 pub struct RtpReceiveCodec {
     pub feedback: RtpReceiveFeedback,
     pub payload_type: u8,
-    pub name: Box<str>,
     pub clock_rate: u32,
     pub channels: Option<u16>,
     pub profile: Option<crate::CodecProfile>,
@@ -186,7 +185,6 @@ impl RtpReceiveCodec {
     pub(crate) fn discovery_info(&self) -> crate::RtpPayloadInfo {
         crate::RtpPayloadInfo {
             payload_type: self.payload_type,
-            name: self.name.clone(),
             clock_rate: self.clock_rate,
         }
     }

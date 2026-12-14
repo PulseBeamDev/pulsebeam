@@ -10,8 +10,6 @@ use usage::{Usage, UsageChanges};
 use crate::{MediaKind, PacketFeedbackKind};
 
 pub(crate) const CONTROL_CODEC: &str = "pulsebeam-control";
-pub const BYTE_RECORD_CODEC: &str = "pulsebeam-byte-record";
-const BYTE_RECORD_CLOCK_RATE: u32 = 90_000;
 pub const MID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub const RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub const REPAIRED_RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
@@ -20,7 +18,8 @@ pub const TWCC_EXTENSION: &str =
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpCodecParameters {
-    pub name: String,
+    /// None for an explicitly opaque payload. Stock codecs always have a name.
+    pub name: Option<String>,
     pub clock_rate: u32,
     pub channels: Option<u16>,
     pub fmtp: BTreeMap<String, String>,
@@ -28,21 +27,15 @@ pub struct RtpCodecParameters {
 }
 
 impl RtpCodecParameters {
-    /// Typed byte-record format. Set `repair` only with an RTX mapping.
-    pub fn byte_record(repair: bool) -> Self {
-        let mut feedback = BTreeSet::from(["ack ccfb".to_owned()]);
-        if repair {
-            feedback.insert("nack".to_owned());
-        }
+    pub fn opaque(clock_rate: u32, feedback: BTreeSet<String>) -> Self {
         Self {
-            name: BYTE_RECORD_CODEC.to_owned(),
-            clock_rate: BYTE_RECORD_CLOCK_RATE,
+            name: None,
+            clock_rate,
             channels: None,
             fmtp: BTreeMap::new(),
             feedback,
         }
     }
-
     /// Format facts after validating the clock, channels and codec parameters.
     pub fn profile(&self) -> Option<crate::CodecProfile> {
         validate_codec(self).ok()?;
@@ -51,20 +44,21 @@ impl RtpCodecParameters {
 
     fn validated_profile(&self) -> Option<crate::CodecProfile> {
         use crate::CodecProfile;
-        if self.name.eq_ignore_ascii_case(CONTROL_CODEC) {
+        let Some(name) = self.name.as_deref() else {
+            return Some(CodecProfile::Opaque);
+        };
+        if name.eq_ignore_ascii_case(CONTROL_CODEC) {
             Some(CodecProfile::Control)
-        } else if self.is_byte_record() {
-            Some(CodecProfile::ByteRecord)
-        } else if self.name.eq_ignore_ascii_case("opus") {
+        } else if name.eq_ignore_ascii_case("opus") {
             Some(CodecProfile::Opus)
-        } else if self.name.eq_ignore_ascii_case("vp8") {
+        } else if name.eq_ignore_ascii_case("vp8") {
             Some(CodecProfile::Vp8)
-        } else if self.name.eq_ignore_ascii_case("vp9") {
+        } else if name.eq_ignore_ascii_case("vp9") {
             let profile_id = self.fmtp.get("profile-id").map_or("0", String::as_str);
             Some(CodecProfile::Vp9 {
                 profile_id: profile_id.parse().ok()?,
             })
-        } else if self.name.eq_ignore_ascii_case("h264") {
+        } else if name.eq_ignore_ascii_case("h264") {
             Some(CodecProfile::H264 {
                 profile_level_id: self
                     .fmtp
@@ -79,10 +73,6 @@ impl RtpCodecParameters {
         } else {
             av1_profile(&self.fmtp)
         }
-    }
-
-    fn is_byte_record(&self) -> bool {
-        self.name.eq_ignore_ascii_case(BYTE_RECORD_CODEC)
     }
 }
 
@@ -349,7 +339,6 @@ impl PhysicalBinding {
         let binding = &self.binding;
         let codec = &binding.codec;
         let encoding = self.encoding();
-        let name = codec.parameters.name.to_ascii_lowercase().into_boxed_str();
         let profile = codec.parameters.profile();
         crate::negotiation::IngressMediaFacts {
             kind: binding.kind,
@@ -363,7 +352,6 @@ impl PhysicalBinding {
                     pli: codec.parameters.feedback.contains("nack pli"),
                 },
                 payload_type: codec.payload_type,
-                name,
                 clock_rate: codec.parameters.clock_rate,
                 channels: codec.parameters.channels,
                 profile,
@@ -498,10 +486,10 @@ impl RtpCapabilities {
             && crate::negotiation::matches_single_video_rfc8888_offer(offer, self)
     }
 
-    pub(crate) fn contains_byte_record(&self) -> bool {
+    pub(crate) fn contains_opaque(&self) -> bool {
         self.codecs
             .iter()
-            .any(|codec| codec.parameters.is_byte_record())
+            .any(|codec| codec.parameters.name.is_none())
     }
 
     pub(crate) fn validate(&self) -> Result<usize, RtpConfigurationError> {
@@ -510,7 +498,7 @@ impl RtpCapabilities {
             .ok_or(RtpConfigurationError::Capacity)?;
         for codec in &self.codecs {
             validate_codec(&codec.parameters)?;
-            if codec.parameters.is_byte_record()
+            if codec.parameters.name.is_none()
                 && (self.feedback != PacketFeedbackKind::Rfc8888
                     || codec.parameters.feedback.contains("nack") != codec.repair)
             {
@@ -1196,7 +1184,7 @@ fn validate_binding(
     if profile.kind() != binding.kind {
         return Err(Error::Invalid);
     }
-    if profile == crate::CodecProfile::ByteRecord {
+    if profile == crate::CodecProfile::Opaque {
         let codec = &binding.codec;
         if !matches!(binding.encodings.as_slice(), [encoding] if encoding.rid.is_none())
             || codec.parameters.feedback.contains("nack") != codec.repair_payload_type.is_some()
@@ -1271,8 +1259,11 @@ fn validate_binding(
 }
 
 fn same_codec_format(left: &RtpCodecParameters, right: &RtpCodecParameters) -> bool {
-    left.name.eq_ignore_ascii_case(&right.name)
-        && left.clock_rate == right.clock_rate
+    (match (&left.name, &right.name) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }) && left.clock_rate == right.clock_rate
         && left.channels == right.channels
         && left.fmtp == right.fmtp
 }
@@ -1316,7 +1307,7 @@ pub(crate) fn av1_profile(fmtp: &BTreeMap<String, String>) -> Option<crate::Code
 }
 
 fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationError> {
-    let name = codec.name.to_ascii_lowercase();
+    let name = codec.name.as_deref().map(str::to_ascii_lowercase);
     if codec.fmtp.len() > 64
         || codec.feedback.len() > 16
         || codec
@@ -1332,32 +1323,31 @@ fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationErro
     {
         return Err(RtpConfigurationError::Invalid);
     }
-    let supported = match name.as_str() {
-        CONTROL_CODEC => {
+    let supported = match name.as_deref() {
+        Some(CONTROL_CODEC) => {
             codec.clock_rate == 90_000
                 && codec.channels.is_none()
                 && codec.fmtp.is_empty()
                 && !codec.feedback.contains("nack pli")
                 && !codec.feedback.contains("ccm fir")
         }
-        BYTE_RECORD_CODEC => {
-            codec.clock_rate == BYTE_RECORD_CLOCK_RATE
+        None => {
+            matches!(codec.clock_rate, 48_000 | 90_000)
                 && codec.channels.is_none()
                 && codec.fmtp.is_empty()
                 && codec.feedback.contains("ack ccfb")
-                && codec
-                    .feedback
-                    .iter()
-                    .all(|f| matches!(f.as_str(), "ack ccfb" | "nack"))
+                && codec.feedback.iter().all(|f| f != "transport-cc")
         }
-        "opus" => {
+        Some("opus") => {
             codec.clock_rate == 48000
                 && codec.channels == Some(2)
                 && !codec.feedback.contains("nack pli")
                 && !codec.feedback.contains("ccm fir")
         }
-        "vp8" => codec.clock_rate == 90000 && codec.channels.is_none() && codec.fmtp.is_empty(),
-        "vp9" => {
+        Some("vp8") => {
+            codec.clock_rate == 90000 && codec.channels.is_none() && codec.fmtp.is_empty()
+        }
+        Some("vp9") => {
             codec.clock_rate == 90000
                 && codec.channels.is_none()
                 && codec.fmtp.keys().all(|k| k == "profile-id")
@@ -1366,12 +1356,12 @@ fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationErro
                     .get("profile-id")
                     .is_none_or(|v| matches!(v.as_str(), "0" | "2"))
         }
-        "av1" => {
+        Some("av1") => {
             codec.clock_rate == 90000
                 && codec.channels.is_none()
                 && av1_profile(&codec.fmtp).is_some()
         }
-        "h264" => {
+        Some("h264") => {
             codec.clock_rate == 90000
                 && codec.channels.is_none()
                 && codec

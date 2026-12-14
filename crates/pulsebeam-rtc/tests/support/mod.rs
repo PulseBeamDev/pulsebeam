@@ -2044,8 +2044,10 @@ impl<M> PeerFixture<M> {
                     now,
                     &mut |packet: pulsebeam_rtc::AuthenticatedRtp<'_>| {
                         let header = packet.wire_header();
-                        if packet.primary_codec.name.as_ref() != "h264"
-                            || packet.wire_payload().is_empty()
+                        if !matches!(
+                            packet.primary_codec.profile,
+                            Some(pulsebeam_rtc::CodecProfile::H264 { .. })
+                        ) || packet.wire_payload().is_empty()
                         {
                             return;
                         }

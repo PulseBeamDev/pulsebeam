@@ -253,8 +253,7 @@ impl IngressOwner {
             {
                 if !facts.payloads.iter().all(|codec| {
                     previous.payload(codec.payload_type).is_some_and(|old| {
-                        old.name == codec.name
-                            && old.channels == codec.channels
+                        old.channels == codec.channels
                             && old.clock_rate == codec.clock_rate
                             && old.profile == codec.profile
                             && old.feedback.permits(codec.feedback)
@@ -1590,7 +1589,6 @@ mod tests {
                         pli: true,
                     },
                     payload_type: 96,
-                    name: "h264".into(),
                     clock_rate: 90_000,
                     channels: None,
                     profile: Some(crate::CodecProfile::H264 {
@@ -2309,7 +2307,7 @@ mod tests {
             .unwrap()
             .checked_add(3 * std::mem::size_of::<QueuedEvent>())
             .unwrap();
-        let payload_metadata = std::mem::size_of::<crate::RtpPayloadInfo>() + "h264".len();
+        let payload_metadata = std::mem::size_of::<crate::RtpPayloadInfo>();
         let initial_metadata = 2 * "v".len() + payload_metadata;
         ingress.max_runtime_bytes = total + initial_metadata;
         let mut oversized = rid_packet(11, 1, None);
@@ -2897,7 +2895,6 @@ mod tests {
                     pli: true,
                 },
                 payload_type: 96,
-                name: "h264".into(),
                 clock_rate: 90_000,
                 channels: None,
                 profile: Some(crate::CodecProfile::H264 {
@@ -2988,8 +2985,7 @@ mod tests {
             rtcp::Rfc8888Status::Received { .. }
         ));
         assert_eq!(ingress.test_runtime_bytes(), required);
-        let metadata =
-            2 * "video".len() + std::mem::size_of::<crate::RtpPayloadInfo>() + "h264".len();
+        let metadata = 2 * "video".len() + std::mem::size_of::<crate::RtpPayloadInfo>();
         ingress.max_runtime_bytes = required + 2 * std::mem::size_of::<QueuedEvent>() + metadata;
         let capacity = ingress.events.capacity();
         let staged = ingress.prepare_events(ingress.runtime_bytes, 1, 2).unwrap();

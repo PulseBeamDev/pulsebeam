@@ -472,7 +472,7 @@ fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
                 transport: Some(state::track_binding::Transport::Rtp(state::RtpParameters {
                     mid,
                     codec: Some(state::RtpCodecParameters {
-                        format: Some(h264.clone()),
+                        format: Some(h264.clone().into()),
                         ..Default::default()
                     }),
                     ..Default::default()

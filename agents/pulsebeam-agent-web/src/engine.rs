@@ -1541,8 +1541,8 @@ mod tests {
                         "profile": "pulsebeam.media.v1", "rtp_capabilities": {},
                         "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer",
                         "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": [
-                            RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
-                            RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
+                            RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
+                            RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
                         ] }
                     }))
                     .unwrap(),

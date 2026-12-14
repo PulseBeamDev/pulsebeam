@@ -179,21 +179,24 @@ pub(super) fn video_parameters(binding: &client::Binding) -> anyhow::Result<wire
                 .as_ref()
                 .map(|repair| u32::from(repair.payload_type)),
             feedback: binding.codec.parameters.feedback.iter().cloned().collect(),
-            format: Some(wire::CodecFormat {
-                mime_type: format!("video/{}", binding.codec.parameters.name),
-                clock_rate: binding.codec.parameters.clock_rate,
-                channels: None,
-                parameters: binding
-                    .codec
-                    .parameters
-                    .fmtp
-                    .iter()
-                    .map(|(name, value)| wire::CodecParameter {
-                        name: name.clone(),
-                        value: value.clone(),
-                    })
-                    .collect(),
-            }),
+            format: Some(
+                wire::CodecFormat {
+                    mime_type: format!("video/{}", binding.codec.parameters.name),
+                    clock_rate: binding.codec.parameters.clock_rate,
+                    channels: None,
+                    parameters: binding
+                        .codec
+                        .parameters
+                        .fmtp
+                        .iter()
+                        .map(|(name, value)| wire::CodecParameter {
+                            name: name.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                }
+                .into(),
+            ),
         }),
         header_extensions: binding
             .extensions

@@ -170,7 +170,6 @@ impl TrackIntent {
                 profile_id,
                 settings,
                 binding_id,
-                data_delivery,
             }),
         }
     }

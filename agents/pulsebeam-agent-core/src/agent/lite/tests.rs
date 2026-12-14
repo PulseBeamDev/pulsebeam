@@ -37,8 +37,8 @@ fn profiles() -> ProfileTable {
         rtcp_mode: wire::RtcpMode::ReducedSize,
         feedback: vec![CCFB.into()],
     };
-    let bytes = || PayloadFormat::ByteRecord {
-        clock_rate: wire::validation::BYTE_RECORD_CLOCK_RATE,
+    let bytes = || PayloadFormat::Opaque {
+        clock_rate: Default::default(),
     };
     ProfileTable::new(vec![
         profile(1, Direction::ClientToEdge, 120, bytes()),

@@ -37,7 +37,6 @@ pub(super) fn facts_bytes(facts: &IngressMediaFacts) -> Option<usize> {
         size_of_val(facts.extensions.as_ref()),
     ]
     .into_iter()
-    .chain(facts.payloads.iter().map(|payload| payload.name.len()))
     .chain(facts.rids.iter().map(|rid| rid.len()))
     .chain(
         facts
@@ -375,7 +374,6 @@ mod tests {
                     pli: true,
                 },
                 payload_type: 96,
-                name: "h264".into(),
                 clock_rate: 90_000,
                 channels: None,
                 profile: None,
@@ -393,7 +391,6 @@ mod tests {
             size_of::<(u64, IngressMediaFacts)>()
                 + 1
                 + size_of::<crate::RtpReceiveCodec>()
-                + "h264".len()
                 + size_of::<u32>()
         );
         let discovery = crate::Event::EncodingDiscovered(crate::EncodingInfo {
@@ -409,7 +406,7 @@ mod tests {
         });
         assert_eq!(
             events::owned_bytes(&discovery),
-            Some(2 + size_of::<crate::RtpPayloadInfo>() + "h264".len())
+            Some(2 + size_of::<crate::RtpPayloadInfo>())
         );
         let owner = size_of::<(u32, u64)>();
         let groups = size_of::<(u64, BTreeSet<u32>)>()
@@ -484,7 +481,7 @@ mod tests {
                     payloads.push(extra);
                     f.payloads = payloads.into_boxed_slice();
                 },
-                size_of::<crate::RtpReceiveCodec>() + "h264".len(),
+                size_of::<crate::RtpReceiveCodec>(),
                 0,
             ),
             (

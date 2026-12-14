@@ -307,9 +307,14 @@ impl Agent {
                 .find(|p| matches(&p.format))
                 .map(|p| p.id)
         };
-        let byte_profile = |direction| {
+        let topic_profile = |direction| {
             profile(direction, &|format| {
-                matches!(format, PayloadFormat::ByteRecord { .. })
+                matches!(
+                    format,
+                    PayloadFormat::Opaque {
+                        clock_rate: pulsebeam_proto::native_lite::OpaqueClock::Khz90
+                    }
+                )
             })
         };
         let receive_profile = |codec: &wire::CodecFormat| {
@@ -352,7 +357,7 @@ impl Agent {
                     .media_publication_owner(desired.kind, &desired.track_id),
             ));
         }
-        if let Some(id) = byte_profile(Direction::ClientToEdge) {
+        if let Some(id) = topic_profile(Direction::ClientToEdge) {
             for desired in &self.desired.topics.publishers {
                 targets.push(publication(
                     LiteResource::DataPublication(desired.topic.clone()),
@@ -436,7 +441,7 @@ impl Agent {
                 ));
             }
         }
-        if let Some(id) = byte_profile(Direction::EdgeToClient) {
+        if let Some(id) = topic_profile(Direction::EdgeToClient) {
             for (selector, demand) in self.desired.topics.source_demand(&self.resources) {
                 if let Some((track, mode)) = control
                     .sources

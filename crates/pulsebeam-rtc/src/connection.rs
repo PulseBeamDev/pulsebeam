@@ -202,7 +202,7 @@ impl RtcConnection {
         capabilities: crate::RtpCapabilities,
     ) -> Result<(), crate::RtpConfigurationError> {
         // Only the typed UDP bootstrap can initialize capabilities with byte records.
-        if self.rtp_configuration.capabilities.is_none() && capabilities.contains_byte_record() {
+        if self.rtp_configuration.capabilities.is_none() && capabilities.contains_opaque() {
             return Err(crate::RtpConfigurationError::Unsupported);
         }
         self.install_rtp_capabilities(capabilities)

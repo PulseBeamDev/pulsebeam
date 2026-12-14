@@ -15,7 +15,7 @@ use pulsebeam_rtc::{
 use wire::STOCK_AV1_PARAMETERS;
 
 pub(crate) fn is_stock_av1(codec: &RtpCodecParameters) -> bool {
-    codec.name == "av1"
+    codec.name.as_deref() == Some("av1")
         && codec.clock_rate == 90_000
         && codec.channels.is_none()
         && codec.fmtp.len() == STOCK_AV1_PARAMETERS.len()
@@ -42,7 +42,7 @@ pub(crate) fn packet_profile(
     use pulsebeam_rtc::CodecProfile;
     match codec {
         CodecProfile::Opus => Some(Profile::Opus),
-        CodecProfile::ByteRecord => Some(Profile::ByteRecord),
+        CodecProfile::Opaque => Some(Profile::ByteRecord),
         CodecProfile::H264 {
             packetization_mode: 1,
             ..
@@ -261,7 +261,7 @@ fn codec_parameters(
     let parameters =
         wire::sdp::codec_parameters(format).map_err(|_| RtpConfigurationError::Invalid)?;
     Ok(RtpCodecParameters {
-        name: parameters.name,
+        name: Some(parameters.name),
         clock_rate: parameters.clock_rate,
         channels: parameters.channels,
         fmtp: parameters.fmtp,
@@ -313,19 +313,6 @@ fn binding(
         .codec
         .as_ref()
         .ok_or(Failure::InvalidConfiguration)?;
-    let format = codec.format.as_ref().ok_or(Failure::InvalidConfiguration)?;
-    // The fixed RTC backend currently admits exact normalized format envelopes.
-    // This is not directional source/decoder compatibility or an intersection.
-    let capability = capabilities
-        .codecs
-        .iter()
-        .find(|capability| {
-            capability
-                .format
-                .as_ref()
-                .is_some_and(|supported| validation::formats_equivalent(format, supported))
-        })
-        .ok_or(Failure::Unsupported)?;
     let rtcp = parameters
         .rtcp
         .as_ref()
@@ -339,31 +326,50 @@ fn binding(
         .rtcp_modes
         .iter()
         .any(|value| value == mode.as_str())
-        || codec.rtx_payload_type.is_some() && !capability.rtx_supported
-        || codec
-            .feedback
-            .iter()
-            .any(|value| !capability.feedback.contains(value))
         || parameters
             .header_extensions
             .iter()
             .any(|extension| !capabilities.header_extensions.contains(&extension.uri))
-        || parameters.encodings.iter().any(|encoding| {
-            encoding.scalability_mode.as_deref().is_some_and(|mode| {
-                match validation::negotiated_video_mode(format, capability, mode) {
-                    Ok(mode) => {
-                        publication && deferred_native_video_mode(&format.mime_type, mode.mode())
-                    }
-                    Err(_) => true,
-                }
-            })
-        })
     {
         return Err(Failure::Unsupported);
     }
-    let selected = if kind == wire::TrackKind::Data {
-        pulsebeam_rtc::RtpCodecParameters::byte_record(codec.rtx_payload_type.is_some())
+    let selected = if let Some(wire::rtp_codec_parameters::Format::OpaqueClockRate(clock_rate)) =
+        codec.format
+    {
+        RtpCodecParameters::opaque(clock_rate, codec.feedback.iter().cloned().collect())
     } else {
+        let format = codec.media_format().ok_or(Failure::InvalidConfiguration)?;
+        // The fixed RTC backend currently admits exact normalized format envelopes.
+        // This is not directional source/decoder compatibility or an intersection.
+        let capability = capabilities
+            .codecs
+            .iter()
+            .find(|capability| {
+                capability
+                    .format
+                    .as_ref()
+                    .is_some_and(|supported| validation::formats_equivalent(format, supported))
+            })
+            .ok_or(Failure::Unsupported)?;
+        if codec.rtx_payload_type.is_some() && !capability.rtx_supported
+            || codec
+                .feedback
+                .iter()
+                .any(|item| !capability.feedback.contains(item))
+            || parameters.encodings.iter().any(|encoding| {
+                encoding.scalability_mode.as_deref().is_some_and(|mode| {
+                    match validation::negotiated_video_mode(format, capability, mode) {
+                        Ok(mode) => {
+                            publication
+                                && deferred_native_video_mode(&format.mime_type, mode.mode())
+                        }
+                        Err(_) => true,
+                    }
+                })
+            })
+        {
+            return Err(Failure::Unsupported);
+        }
         let mut selected = codec_parameters(format).map_err(failure_code)?;
         selected.feedback = codec
             .feedback
@@ -439,7 +445,7 @@ mod tests {
             codec: Some(wire::RtpCodecParameters {
                 payload_type: Some(96),
                 feedback: vec![wire::RtcpFeedback::TransportCc.into()],
-                format: Some(wire::CodecFormat::stock_h264()),
+                format: Some(wire::CodecFormat::stock_h264().into()),
                 ..Default::default()
             }),
             header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -517,7 +523,7 @@ mod tests {
                     }],
                     codec: Some(wire::RtpCodecParameters {
                         payload_type: Some(96),
-                        format: Some(format.clone()),
+                        format: Some(format.clone().into()),
                         ..Default::default()
                     }),
                     encodings: vec![wire::RtpEncodingParameters {

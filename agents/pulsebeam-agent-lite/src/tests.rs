@@ -19,7 +19,7 @@ fn prepare() -> (ClientAttempt, UdpAssociation) {
     let direction = native_lite::DirectionCapabilities {
         rtp: Default::default(),
         extension_forms: vec![],
-        byte_record: None,
+        opaque: vec![],
     };
     prepare_with(DirectionalCapabilities {
         client_to_edge: direction.clone(),
@@ -157,10 +157,10 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
 }
 
 #[test]
-fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
+fn establishes_only_offered_profiles_and_installs_exact_opaque_facts() {
     use pulsebeam_proto::{
         native_lite::{
-            ByteRecordCapability, Direction, DirectionCapabilities, ExtensionForm, PayloadFormat,
+            Direction, DirectionCapabilities, ExtensionForm, OpaqueCapability, PayloadFormat,
             ProfileTable, RtpProfile,
         },
         state as wire,
@@ -173,23 +173,25 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
             ..Default::default()
         },
         extension_forms: vec![ExtensionForm::OneByte],
-        byte_record: Some(ByteRecordCapability {
-            clock_rate: 90_000,
+        opaque: vec![OpaqueCapability {
+            clock_rate: Default::default(),
             feedback: feedback.clone(),
             rtx_supported: true,
-        }),
+        }],
     };
     let mut offered = DirectionalCapabilities {
         client_to_edge: directional.clone(),
         edge_to_client: DirectionCapabilities {
-            byte_record: None,
+            opaque: vec![],
             ..directional
         },
     };
     let profile = RtpProfile {
         id: 4,
         direction: Direction::ClientToEdge,
-        format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        format: PayloadFormat::Opaque {
+            clock_rate: Default::default(),
+        },
         payload_type: 107,
         rtx_payload_type: Some(108),
         header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -228,8 +230,8 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
     ));
     offered
         .client_to_edge
-        .byte_record
-        .as_mut()
+        .opaque
+        .first_mut()
         .unwrap()
         .rtx_supported = false;
     assert!(matches!(
@@ -240,8 +242,8 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
     ));
     offered
         .client_to_edge
-        .byte_record
-        .as_mut()
+        .opaque
+        .first_mut()
         .unwrap()
         .rtx_supported = true;
     assert!(matches!(

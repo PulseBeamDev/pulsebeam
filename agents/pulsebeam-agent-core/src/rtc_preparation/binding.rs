@@ -115,7 +115,7 @@ pub(super) fn prepared_rtp_binding(
                 .as_ref()
                 .map(|repair| u32::from(repair.payload_type)),
             feedback,
-            format: capability.format.clone(),
+            format: capability.format.clone().map(Into::into),
         }),
         header_extensions,
         encodings,

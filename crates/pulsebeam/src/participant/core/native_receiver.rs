@@ -689,8 +689,6 @@ impl Connection {
                 {
                     return Err(ExecutionFailureKind::Conflict);
                 }
-                crate::control::native::data_lane(fabric.parameters.delivery)
-                    .map_err(|_| ExecutionFailureKind::Invalid)?;
                 Ok(ReceiveTransport::Sctp {
                     channel,
                     binding: fabric,

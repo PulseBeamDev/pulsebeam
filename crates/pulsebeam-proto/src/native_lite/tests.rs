@@ -31,9 +31,11 @@ fn media(id: u32, direction: Direction) -> RtpProfile {
     }
 }
 
-fn byte_record(id: u32, direction: Direction) -> RtpProfile {
+fn opaque(id: u32, direction: Direction) -> RtpProfile {
     RtpProfile {
-        format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        format: PayloadFormat::Opaque {
+            clock_rate: Default::default(),
+        },
         ..media(id, direction)
     }
 }
@@ -49,7 +51,7 @@ fn web_template_uses_only_the_applied_rtp_envelope() {
         codec: Some(crate::state::RtpCodecParameters {
             payload_type: Some(109),
             rtx_payload_type: Some(110),
-            format: Some(codec),
+            format: Some(codec.into()),
             feedback: vec!["transport-cc".into()],
         }),
         header_extensions: vec![RtpHeaderExtensionParameters {
@@ -233,13 +235,13 @@ fn applied_profiles_hold_direction_carrier_format_and_packet_budget() {
 fn exact_profiles_round_trip_without_reinterpreting_direction()
 -> Result<(), Box<dyn std::error::Error>> {
     let upload = media(17, Direction::ClientToEdge);
-    let download = byte_record(3, Direction::EdgeToClient);
+    let download = opaque(3, Direction::EdgeToClient);
     let table = ProfileTable::new(vec![upload.clone(), download.clone()])?;
     let json = serde_json::to_value(&table)?;
     assert_eq!(json[0]["direction"], "edge_to_client");
     assert_eq!(
         json[0]["format"],
-        json!({"kind": "byte_record", "clock_rate": 90000})
+        json!({"kind": "opaque", "clock_rate": 90000})
     );
     assert_eq!(json[1]["format"]["codec"]["mime_type"], "audio/opus");
     assert_eq!(
@@ -273,7 +275,7 @@ fn opaque_choices_are_independent_of_the_sampling_clock() {
         RtpHeaderExtensionAbsoluteCaptureTime as Act,
         RtpHeaderExtensionWebRtcDependencyDescriptor as Dd,
     };
-    let mut data = byte_record(1, Direction::ClientToEdge);
+    let mut data = opaque(1, Direction::ClientToEdge);
     let budget = std::num::NonZeroUsize::new(1216).unwrap();
     let requirements = OpaqueRequirements {
         service: OpaqueService::LowDelay,
@@ -282,7 +284,9 @@ fn opaque_choices_are_independent_of_the_sampling_clock() {
         refreshable: true,
     };
     for (rate, clock) in [(48_000, OpaqueClock::Khz48), (90_000, OpaqueClock::Khz90)] {
-        data.format = PayloadFormat::ByteRecord { clock_rate: rate };
+        data.format = PayloadFormat::Opaque {
+            clock_rate: OpaqueClock::try_from(rate).unwrap(),
+        };
         let bare = data.opaque(ResourceCarrier::Lite, budget).unwrap();
         assert_eq!(bare.clock, clock);
         assert!(bare.permits(OpaqueRequirements::default(), OpaqueService::Normal));
@@ -317,8 +321,10 @@ fn opaque_choices_are_independent_of_the_sampling_clock() {
         described.rtx_payload_type = None;
         assert!(described.validate().is_err());
     }
-    data.format = PayloadFormat::ByteRecord { clock_rate: 44_100 };
-    assert!(data.validate().is_err());
+    assert!(
+        serde_json::from_value::<PayloadFormat>(json!({"kind":"opaque","clock_rate":44100}))
+            .is_err()
+    );
 }
 
 #[test]
@@ -333,10 +339,7 @@ fn table_rejects_ambiguous_ids_and_mappings() -> Result<(), Box<dyn std::error::
         Err(InvalidProfile)
     );
     assert_eq!(
-        ProfileTable::new(vec![
-            upload.clone(),
-            byte_record(3, Direction::ClientToEdge)
-        ]),
+        ProfileTable::new(vec![upload.clone(), opaque(3, Direction::ClientToEdge)]),
         Err(InvalidProfile)
     );
     assert_eq!(
@@ -467,7 +470,7 @@ fn offer() -> Value {
             "edge_to_client": {
                 "rtp": {"header_extensions": [MID_URI], "rtcp_modes": ["compound"]},
                 "extension_forms": ["one_byte"],
-                "byte_record": {"clock_rate": 90000, "feedback": ["ack ccfb"], "rtx_supported": false}
+                "opaque": [{"clock_rate": 90000, "feedback": ["ack ccfb"], "rtx_supported": false}]
             }
         }
     })
@@ -500,15 +503,16 @@ fn request_requires_room_and_bounds_the_proof_and_capabilities()
         request
             .capabilities
             .get(Direction::ClientToEdge)
-            .byte_record
-            .is_none()
+            .opaque
+            .is_empty()
     );
     assert!(
         request
             .capabilities
             .get(Direction::EdgeToClient)
-            .byte_record
-            .is_some()
+            .opaque
+            .first()
+            .is_some_and(|capability| capability.clock_rate == OpaqueClock::Khz90)
     );
     request.capabilities.client_to_edge.rtp = RtpCapabilities {
         codecs: vec![RtpCodecCapability::default()],

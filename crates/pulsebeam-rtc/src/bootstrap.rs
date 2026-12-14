@@ -157,7 +157,7 @@ impl UdpRtpBootstrap {
             return Err(AcceptError::InvalidConfiguration);
         }
         let parameters = RtpCodecParameters {
-            name: CONTROL_CODEC.to_owned(),
+            name: Some(CONTROL_CODEC.to_owned()),
             clock_rate: CONTROL_CLOCK_RATE,
             channels: None,
             fmtp: Default::default(),

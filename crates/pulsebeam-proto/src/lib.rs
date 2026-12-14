@@ -13,20 +13,33 @@ pub mod state {
 
     include!(concat!(env!("OUT_DIR"), "/pulsebeam.media.v1.rs"));
 
-    impl SctpDataV1Parameters {
+    impl From<CodecFormat> for rtp_codec_parameters::Format {
+        fn from(value: CodecFormat) -> Self {
+            Self::Media(alloc::boxed::Box::new(value))
+        }
+    }
+    impl RtpCodecParameters {
+        pub fn media_format(&self) -> Option<&CodecFormat> {
+            match self.format.as_ref()? {
+                rtp_codec_parameters::Format::Media(format) => Some(format),
+                _ => None,
+            }
+        }
+    }
+
+    impl SctpRtpInstance {
         pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
             use crate::data_endpoint::{
-                FABRIC_PACKET, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
+                SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
             };
-            if !matches!(self.stream_id, Some(1..=65534))
-                || self.channel_incarnation == 0
-                || self.packet_format != FABRIC_PACKET
-                || self.delivery() == DataDelivery::Unspecified
+            if !(2..u32::from(u16::MAX)).contains(&self.stream_id)
+                || self.primary == self.rtcp_sender
             {
                 return None;
             }
             Some(SctpRtpScope {
-                ssrc: core::num::NonZeroU32::new(self.rtp_ssrc)?,
+                ssrc: core::num::NonZeroU32::new(self.primary)?,
+                rtcp_sender: core::num::NonZeroU32::new(self.rtcp_sender)?,
                 payload_type: SCTP_RTP_PAYLOAD_TYPE,
                 plaintext_bytes: SCTP_RTP_PLAINTEXT_BYTES,
             })
@@ -35,19 +48,15 @@ pub mod state {
         pub fn from_track(binding: &TrackBinding) -> Option<Self> {
             use track_binding::Transport;
             match binding.transport.as_ref()? {
-                Transport::SctpDataV1(parameters) => Some(*parameters),
+                Transport::Sctp(parameters) => Some(*parameters),
                 _ => None,
             }
         }
 
         pub fn track_binding(self) -> TrackBinding {
             TrackBinding {
-                transport: Some(track_binding::Transport::SctpDataV1(self)),
+                transport: Some(track_binding::Transport::Sctp(self)),
             }
-        }
-
-        pub fn matches_delivery(self, delivery: i32) -> bool {
-            self.delivery == delivery && self.rtp_scope().is_some()
         }
     }
 

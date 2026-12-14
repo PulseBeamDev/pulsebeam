@@ -3949,7 +3949,7 @@ fn parse_web_answer(
         .map_err(|_| "create response contains invalid resource profiles".to_string())?;
     for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
         body.resources
-            .select_byte_record(direction)
+            .select_topic(direction)
             .map_err(|_| "missing Web byte-record profile".to_string())?;
     }
     validate_answer(&body.answer)?;

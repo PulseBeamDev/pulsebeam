@@ -118,16 +118,21 @@ pub(crate) fn select(
             });
             rtc.codecs.push(RtpCodecCapability { parameters, repair });
         }
-        if let Some(byte_record) = offered.byte_record.as_ref().filter(|profile| {
-            profile.clock_rate == validation::BYTE_RECORD_CLOCK_RATE
+        if let Some(opaque) = offered.opaque.iter().find(|profile| {
+            profile.clock_rate == pulsebeam_proto::native_lite::OpaqueClock::Khz90
                 && profile.feedback.iter().any(|item| item == CCFB)
         }) {
-            let repair = byte_record.rtx_supported
-                && byte_record
+            let repair = opaque.rtx_supported
+                && opaque
                     .feedback
                     .iter()
                     .any(|item| item == wire::RtcpFeedback::Nack.as_str());
-            let parameters = pulsebeam_rtc::RtpCodecParameters::byte_record(repair);
+            let mut feedback = std::collections::BTreeSet::from([CCFB.to_owned()]);
+            if repair {
+                feedback.insert(wire::RtcpFeedback::Nack.as_str().to_owned());
+            }
+            let parameters =
+                pulsebeam_rtc::RtpCodecParameters::opaque(opaque.clock_rate.into(), feedback);
             let payload_type = payload_types.next().ok_or(InvalidProfile)?;
             let rtx_payload_type = repair
                 .then(|| payload_types.next().ok_or(InvalidProfile))
@@ -135,8 +140,8 @@ pub(crate) fn select(
             profiles.push(RtpProfile {
                 id: u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?,
                 direction,
-                format: PayloadFormat::ByteRecord {
-                    clock_rate: parameters.clock_rate,
+                format: PayloadFormat::Opaque {
+                    clock_rate: opaque.clock_rate,
                 },
                 payload_type,
                 rtx_payload_type,
@@ -159,14 +164,16 @@ pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities 
     let mut header_extensions = std::collections::BTreeSet::new();
     let mut rtcp_modes = std::collections::BTreeSet::new();
     for profile in table.iter() {
-        let mut selected = profile
-            .media_capability()
-            .unwrap_or_else(|| wire::RtpCodecCapability {
-                format: Some(byte_record_format()),
-                feedback: profile.feedback.clone(),
-                rtx_supported: profile.rtx_payload_type.is_some(),
-                scalability_modes: Vec::new(),
-            });
+        header_extensions.extend(
+            profile
+                .header_extensions
+                .iter()
+                .map(|extension| extension.uri.clone()),
+        );
+        rtcp_modes.insert(profile.rtcp_mode.as_str().to_owned());
+        let Some(mut selected) = profile.media_capability() else {
+            continue;
+        };
         if let Some(codec) = codecs
             .iter_mut()
             .find(|codec| codec.format == selected.format)
@@ -179,26 +186,11 @@ pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities 
         } else {
             codecs.push(selected);
         }
-        header_extensions.extend(
-            profile
-                .header_extensions
-                .iter()
-                .map(|extension| extension.uri.clone()),
-        );
-        rtcp_modes.insert(profile.rtcp_mode.as_str().to_owned());
     }
     wire::RtpCapabilities {
         codecs,
         header_extensions: header_extensions.into_iter().collect(),
         rtcp_modes: rtcp_modes.into_iter().collect(),
-    }
-}
-
-fn byte_record_format() -> wire::CodecFormat {
-    wire::CodecFormat {
-        mime_type: validation::BYTE_RECORD_MIME.into(),
-        clock_rate: validation::BYTE_RECORD_CLOCK_RATE,
-        ..Default::default()
     }
 }
 
@@ -228,10 +220,13 @@ pub(crate) fn resolve_media(
                 } else {
                     wire::TrackKind::Video
                 },
-                codec.clone(),
+                codec.clone().into(),
             )
         }
-        PayloadFormat::ByteRecord { .. } => (wire::TrackKind::Data, byte_record_format()),
+        PayloadFormat::Opaque { clock_rate } => (
+            wire::TrackKind::Data,
+            wire::rtp_codec_parameters::Format::OpaqueClockRate((*clock_rate).into()),
+        ),
     };
     let binding = wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {

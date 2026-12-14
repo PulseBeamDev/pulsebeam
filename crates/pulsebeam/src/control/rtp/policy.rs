@@ -84,7 +84,7 @@ pub(crate) fn publication(
         format: parameters
             .codec
             .as_ref()
-            .and_then(|codec| codec.format.clone()),
+            .and_then(|codec| codec.media_format().cloned()),
         byte_record_lane,
         fabric_dd_video,
         enabled,
@@ -126,15 +126,14 @@ pub(crate) fn receiver(
         .transpose()
         .map_err(|_| wire::FailureCode::Unsupported)?;
     if matches!(source, Track::Audio(_))
-        && (binding.codec.parameters.name != "opus" || encoding.rid.is_some())
+        && (profile != pulsebeam_core::fabric::Profile::Opus || encoding.rid.is_some())
     {
         return Err(wire::FailureCode::Unsupported);
     }
     let format = parameters
         .codec
         .as_ref()
-        .and_then(|codec| codec.format.as_ref())
-        .ok_or(wire::FailureCode::InvalidConfiguration)?;
+        .and_then(wire::RtpCodecParameters::media_format);
     let source_format = match source {
         Track::Audio(audio) if kind == wire::TrackKind::Audio => audio.format.as_ref(),
         Track::Video(video) if kind == wire::TrackKind::Video => video.format.as_ref(),
@@ -142,7 +141,9 @@ pub(crate) fn receiver(
         _ => return Err(wire::FailureCode::Unsupported),
     };
     if kind != wire::TrackKind::Data
-        && source_format.is_none_or(|source| !wire::validation::formats_equivalent(source, format))
+        && source_format
+            .zip(format)
+            .is_none_or(|(source, format)| !wire::validation::formats_equivalent(source, format))
     {
         return Err(wire::FailureCode::Incompatible);
     }
@@ -249,7 +250,7 @@ mod tests {
                 codec: Some(wire::RtpCodecParameters {
                     payload_type: Some(96),
                     rtx_payload_type: None,
-                    format: capabilities.codecs[1].format.clone(),
+                    format: capabilities.codecs[1].format.clone().map(Into::into),
                     feedback: vec![wire::RtcpFeedback::TransportCc.into()],
                 }),
                 header_extensions: extensions
