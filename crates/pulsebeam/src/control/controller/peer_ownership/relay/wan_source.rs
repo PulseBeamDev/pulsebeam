@@ -8,6 +8,7 @@ use pulsebeam_core::{
     },
     identity::NodeId,
 };
+use pulsebeam_proto::state::{DataTrack, Track, track};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -408,6 +409,19 @@ impl WanSourceWindow {
             .any(|(key, endpoint)| self.matches_fact(*key, endpoint))
     }
 
+    pub(in crate::control) fn matches_data(self, facts: DataTrack) -> bool {
+        match self.publisher.emission.profile() {
+            Profile::Opaque => Emission::opaque(facts) == Some(self.publisher.emission),
+            Profile::Data => {
+                facts.topic_delivery.is_some()
+                    && facts.clock_rate == 90_000
+                    && !facts.require_descriptor
+                    && !facts.require_capture_time
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::control) fn matches_fact(
         self,
         key: EndpointKey,
@@ -419,9 +433,13 @@ impl WanSourceWindow {
                 .publications
                 .iter()
                 .any(|fact| match self.publisher.emission.profile() {
-                    Profile::Data => fact
-                        .data_publisher(self.publisher.connection)
-                        .is_some_and(|data| PublisherAnchor::from(data) == self.publisher),
+                    Profile::Data | Profile::Opaque => {
+                        matches!(fact.descriptor.kind, Some(track::Kind::Data(data)) if self.matches_data(data))
+                            && fact.data_publisher(self.publisher.connection).is_some_and(|data| {
+                                data.publication == self.publisher.publication
+                                    && data.incarnation == self.publisher.incarnation
+                            })
+                    }
                     profile => {
                         self.publisher.emission.supports_wan_rtp()
                             && fact.wan_rtp_publication()
@@ -485,11 +503,28 @@ impl From<WanSourceWindow> for WireWanSourceWindow {
 }
 
 impl WireWanSourceWindow {
-    pub(in crate::control) fn decode(self) -> Option<WanSourceWindow> {
-        let emission =
-            Emission::from_wire_profile(self.profile, self.extensions, MAJOR, REGISTRY_REVISION)?;
+    pub(in crate::control) fn decode<'a>(
+        self,
+        descriptors: impl IntoIterator<Item = &'a Track>,
+    ) -> Option<WanSourceWindow> {
+        let emission = if self.profile == Profile::Opaque as u8 {
+            let id = self.publication.as_str();
+            let descriptor = descriptors
+                .into_iter()
+                .find(|track| track.publication_id == id)?;
+            let Some(track::Kind::Data(data)) = descriptor.kind else {
+                return None;
+            };
+            let emission = Emission::opaque(data)?;
+            if emission.wire_profile().1 != self.extensions {
+                return None;
+            }
+            emission
+        } else {
+            Emission::from_wire_profile(self.profile, self.extensions, MAJOR, REGISTRY_REVISION)?
+        };
         let publication = match emission.profile() {
-            Profile::Data => PublicationKey::Data(self.publication),
+            Profile::Data | Profile::Opaque => PublicationKey::Data(self.publication),
             Profile::Opus => PublicationKey::Audio(self.publication),
             profile if emission.supports_wan_rtp() && profile.is_video() => {
                 PublicationKey::Video(self.publication)

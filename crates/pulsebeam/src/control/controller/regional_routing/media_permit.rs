@@ -90,15 +90,16 @@ fn matches_descriptor(
         && descriptor.participant_id == endpoint.participant.as_str()
         && descriptor.track_id == track.as_str()
         && descriptor.publication_id == source.publisher.publication.as_str()
-        && matches!(
-            (
-                source.publisher.publication.kind(),
-                descriptor.kind.as_ref()
-            ),
-            (TrackKind::Audio, Some(Kind::Audio(_)))
-                | (TrackKind::Video, Some(Kind::Video(_)))
-                | (TrackKind::Data, Some(Kind::Data(_)))
-        )
+        && match (
+            source.publisher.publication.kind(),
+            descriptor.kind.as_ref(),
+        ) {
+            (TrackKind::Audio, Some(Kind::Audio(_))) | (TrackKind::Video, Some(Kind::Video(_))) => {
+                true
+            }
+            (TrackKind::Data, Some(Kind::Data(data))) => source.matches_data(*data),
+            _ => false,
+        }
 }
 
 pub(super) struct LivePublisher<'a> {
@@ -259,7 +260,7 @@ pub(super) fn verify(
     {
         return None;
     }
-    let source = claim.source.decode()?;
+    let source = claim.source.decode([descriptor])?;
     if source.offer_cut.is_some()
         || source.origin != Some(origin)
         || !matches_descriptor(source, expected, track, descriptor)

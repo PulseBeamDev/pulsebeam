@@ -254,13 +254,17 @@ pub(in crate::control) fn decode_wan(data: &[u8]) -> Result<Decoded, Error> {
         return Err(Error::Capacity);
     }
     let routes = relay::fabric::decode_wan(wan_routes).ok_or(Error::Invalid)?;
+    let endpoints = decode_endpoints(endpoints)?;
+    let descriptors = endpoints
+        .iter()
+        .flat_map(|(_, endpoint)| &endpoint.publications)
+        .map(|fact| &fact.descriptor);
     let sources = wan_sources
         .into_vec()
         .into_iter()
-        .map(WireWanSourceWindow::decode)
+        .map(|source| source.decode(descriptors.clone()))
         .collect::<Option<Box<[_]>>>()
         .ok_or(Error::Invalid)?;
-    let endpoints = decode_endpoints(endpoints)?;
     validate_wan_sources(&sources, &endpoints)?;
     Ok(Decoded {
         revision,
@@ -907,14 +911,30 @@ mod tests {
             Err(Error::Invalid)
         );
         let fact = &mut snapshot[0].1.publications[0];
-        fact.descriptor.kind = Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered)));
+        let opaque = DataTrack {
+            clock_rate: 48_000,
+            dependency_descriptor: true,
+            require_descriptor: true,
+            capture_time: true,
+            require_capture_time: true,
+            low_delay: true,
+            portable_bytes: Some(1058),
+            ..Default::default()
+        };
+        fact.descriptor.kind = Some(track::Kind::Data(opaque));
         fact.layers = Box::new([]);
         let (endpoint, owner) = &snapshot[0];
         let publisher = owner.publications[0]
             .data_publisher(owner.claim.connection())
             .unwrap();
-        let window =
-            WanSourceWindow::from_sample(endpoint.room, publisher.into(), u64::from(u32::MAX) + 7);
+        let window = WanSourceWindow::from_sample(
+            endpoint.room,
+            PublisherAnchor {
+                emission: Emission::opaque(opaque).unwrap(),
+                ..publisher.into()
+            },
+            u64::from(u32::MAX) + 7,
+        );
         let bytes = encode(
             NonZeroU64::MIN,
             authority(),
@@ -934,6 +954,21 @@ mod tests {
             .unwrap();
         assert_eq!(advertised.fabric_data_source(), source);
         let mut invalid: WanImage = serde_json::from_slice(&bytes).unwrap();
+        let mut mismatched = snapshot;
+        mismatched[0].1.publications[0].descriptor.kind =
+            Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered)));
+        assert!(matches!(
+            encode(
+                NonZeroU64::MIN,
+                authority(),
+                &mismatched,
+                WanRoutes {
+                    sources: Box::new([window]),
+                    ..Default::default()
+                }
+            ),
+            Err(Error::Invalid)
+        ));
         invalid.endpoints[0].publications[0].fabric_data_source = None;
         assert!(matches!(
             decode_wan(&serde_json::to_vec(&invalid).unwrap()),
