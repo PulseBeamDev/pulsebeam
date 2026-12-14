@@ -22,6 +22,7 @@ pub(super) struct MediaInbox {
 
 #[derive(Clone, Copy)]
 pub(super) struct VideoBudget {
+    measured_bps: u32,
     pub share_bps: u32,
     pub expires: Instant,
 }
@@ -64,6 +65,7 @@ pub(super) struct Egress {
     blocked: Lanes<Option<Blocked>>,
     departures: Departures,
     budget_at: Option<Instant>,
+    payload_floor: Option<u64>,
 }
 
 #[derive(Default)]
@@ -747,11 +749,18 @@ impl Egress {
 
     fn publish_budget(&mut self, now: Instant, snapshot: impl FnOnce() -> Option<wan::SendBudget>) {
         let Some(inbox) = &self.inbox else { return };
+        // A point sample can miss the entire time a burst spends queued.
+        let snapshot = snapshot();
+        self.payload_floor = snapshot.as_ref().map(|budget| {
+            self.payload_floor
+                .map_or(budget.payload_bps, |floor| floor.min(budget.payload_bps))
+        });
         if self.budget_at.is_some_and(|after| now < after) {
             return;
         }
         self.budget_at = now.checked_add(std::time::Duration::from_millis(100));
-        let budget = snapshot().and_then(|snapshot| {
+        let floor = self.payload_floor.take();
+        let budget = snapshot.and_then(|snapshot| {
             // Adjacent position windows of one encoding share a single rate.
             let mut sources = std::collections::BTreeSet::new();
             let flows = self
@@ -775,11 +784,20 @@ impl Egress {
                     sources.insert((publication.publication_id(), active.route.spec().authority))
                 })
                 .count();
-            let share = (snapshot.payload_bps / 100)
+            let share = (floor? / 100)
                 .saturating_mul(85)
                 .checked_div(u64::try_from(flows).ok()?)?;
+            let measured_bps = u32::try_from(share).unwrap_or(u32::MAX);
+            // Demand samples every 150 ms, slower than our 100 ms publication.
+            // A dip between pulls must interrupt the receiver's upgrade window.
+            let share_bps = (*inbox.budget.borrow())
+                .filter(|previous| now < previous.expires)
+                .map_or(measured_bps, |previous| {
+                    measured_bps.min(previous.measured_bps)
+                });
             Some(VideoBudget {
-                share_bps: u32::try_from(share).unwrap_or(u32::MAX),
+                measured_bps,
+                share_bps,
                 expires: Instant::from_std(snapshot.valid_until),
             })
         });
@@ -898,6 +916,7 @@ impl Egress {
         if changed {
             self.queued = Schedule::default();
             self.budget_at = None;
+            self.payload_floor = None;
             if let Some(inbox) = &self.inbox {
                 inbox.budget.send_replace(None);
             }
