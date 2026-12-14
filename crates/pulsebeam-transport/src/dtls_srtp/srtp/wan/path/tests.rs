@@ -113,7 +113,7 @@ fn replacement_and_mtu_failure_invalidate_inflight_replies() {
     assert!(path.lease(now + INTERVAL).is_some());
     let now = now + 2 * INTERVAL;
     let inflight = probe(&mut path, now, FULL);
-    path.fail_mtu(now, moved);
+    path.invalidate(now, moved);
     assert!(!path.reply(now, inflight));
     assert_eq!(path.lease(now), None);
 }

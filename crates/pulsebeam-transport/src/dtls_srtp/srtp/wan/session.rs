@@ -37,7 +37,6 @@ pub enum Error {
     Incompatible,
     Window,
     Control,
-    FeedbackTimeout,
     Time,
     Capacity,
     Closed,
@@ -229,7 +228,7 @@ impl Session {
         if matches!(result, Handoff::Dropped(Dropped::Mtu))
             && let Some(path) = &mut self.path
         {
-            path.fail_mtu(self.now, self.binding);
+            path.invalidate(self.now, self.binding);
         }
         Ok(result)
     }
@@ -346,7 +345,7 @@ impl Session {
                     if send(self.binding.peer, wire) == SocketOutcome::Mtu
                         && let Some(path) = &mut self.path
                     {
-                        path.fail_mtu(self.now, self.binding);
+                        path.invalidate(self.now, self.binding);
                     }
                 }
                 Output::ApplicationData(_) => return Err(Error::Incompatible),

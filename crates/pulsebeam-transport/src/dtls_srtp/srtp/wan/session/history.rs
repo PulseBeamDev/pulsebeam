@@ -387,8 +387,14 @@ impl Session {
         // A window expiring at the deadline no longer requires feedback.
         self.prune_windows()?;
         if due(&self.history) {
-            self.close();
-            return Err(Error::FeedbackTimeout);
+            // Missing media reports invalidate the path proof, not the
+            // authenticated control association. Fence every old ticket before
+            // accepting another reply, including one for an outstanding probe.
+            self.path
+                .as_mut()
+                .ok_or(Error::Window)?
+                .invalidate(now, self.binding);
+            self.prune_windows()?;
         }
         Ok(())
     }
@@ -404,6 +410,9 @@ impl Session {
         }
         self.advance(now)?;
         self.enforce_feedback_deadline(now)?;
+        if self.lease(now).is_none() {
+            return Err(Error::Window);
+        }
         let (plaintext, index) = self
             .protector
             .as_mut()

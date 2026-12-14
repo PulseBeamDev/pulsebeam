@@ -97,7 +97,7 @@ impl Path {
         true
     }
 
-    pub fn fail_mtu(&mut self, now: Instant, binding: Binding) {
+    pub(super) fn invalidate(&mut self, now: Instant, binding: Binding) {
         if binding == self.binding && self.advance(now) {
             self.challenge = None;
             self.qualified = None;
@@ -120,7 +120,7 @@ impl Path {
             Handoff::Accepted(write) if write.bytes() == MAX_DATAGRAM_BYTES => {
                 self.challenge = Some(id);
             }
-            Handoff::Dropped(Dropped::Mtu) => self.fail_mtu(now, self.binding),
+            Handoff::Dropped(Dropped::Mtu) => self.invalidate(now, self.binding),
             _ => {}
         }
         Ok(())

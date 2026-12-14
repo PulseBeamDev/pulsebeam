@@ -452,13 +452,19 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         }),
         Submission::Accepted { .. }
     ));
-    assert!(matches!(
-        client.tick(after_idle + Duration::from_secs(2), &mut |_, _| {
-            panic!("expired feedback lease must fence transport output")
-        }),
-        Err(Error::FeedbackTimeout)
-    ));
-    assert!(client.is_closed());
+    let timeout = after_idle + Duration::from_secs(2);
+    client
+        .tick(timeout, &mut |_, bytes| {
+            assert_eq!(
+                bytes[1], 204,
+                "only control can leave after feedback expiry"
+            );
+            SocketOutcome::Accepted { bytes: bytes.len() }
+        })
+        .unwrap();
+    assert!(client.control_ready());
+    assert!(client.lease(timeout).is_none());
+    assert!(client.send_budget(timeout).is_none());
 }
 
 #[test]
@@ -817,12 +823,20 @@ fn feedback_timeout_tracks_only_authorized_send_windows() {
         if !expire {
             assert!(client.retire_window(retired));
         }
-        let result = client.tick(deadline, &mut wire.send(false));
+        let original = client.lease(now).unwrap();
+        client.tick(deadline, &mut wire.send(false)).unwrap();
         if other_in_flight {
-            assert!(matches!(result, Err(Error::FeedbackTimeout)));
+            assert!(client.lease(deadline).is_none());
+            assert!(client.control_ready());
+            wire.deliver(deadline, &mut client, &mut server);
+            assert_ne!(client.lease(deadline).unwrap(), original);
+            assert!(
+                client
+                    .feedback_window(Direction::Send, NonZeroU32::new(2).unwrap(), deadline)
+                    .is_none()
+            );
         } else {
-            result.unwrap();
-            assert!(client.lease(deadline).is_some());
+            assert_eq!(client.lease(deadline), Some(original));
         }
     }
 }

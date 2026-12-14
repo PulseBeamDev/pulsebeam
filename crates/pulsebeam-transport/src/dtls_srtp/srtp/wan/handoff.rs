@@ -127,7 +127,7 @@ impl Protector {
         }
         let handoff = write::finish(prepared, wire_len, outcome);
         if matches!(handoff, Handoff::Dropped(Dropped::Mtu)) {
-            path.fail_mtu(now, binding);
+            path.invalidate(now, binding);
         }
         handoff
     }
