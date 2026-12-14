@@ -200,6 +200,26 @@ impl Inbox {
         })
     }
 
+    pub(super) fn refresh_match(
+        &self,
+        output: VideoOutput,
+        (publication, selector): crate::track::StreamId,
+        unix_now: u64,
+    ) -> Option<&Match> {
+        let mut matches = self.bindings.values().filter(|binding| {
+            binding.output.key() == output
+                && binding.authority.grant().publication() == publication
+                && binding.authority.is_live_at(unix_now)
+                && binding.selected.as_ref().is_none_or(|selection| {
+                    let encoding = selection.encoding;
+                    selector == crate::track::SourceEncoding::Rid(None)
+                        || selector.matches(encoding.primary, encoding.rid)
+                })
+        });
+        let binding = matches.next()?;
+        matches.next().is_none().then_some(&binding.authority)
+    }
+
     pub(super) fn install(&mut self, binding: Binding) {
         self.bindings.insert(binding.authority.id(), binding);
     }

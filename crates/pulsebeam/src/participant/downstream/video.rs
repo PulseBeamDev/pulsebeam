@@ -103,7 +103,6 @@ pub struct VideoAllocator {
     ctx: LogCtx,
     tracks: SecondaryMap<TrackHandle, Track>,
     track_handles: HashMap<PublicationKey, TrackHandle>,
-    active_track_handles: HashMap<PublicationKey, TrackHandle>,
     last_reconciled: HashSet<(TrackHandle, DownstreamSlotKey)>,
     desired_ctrl: BitrateController,
     current_allocation: Bitrate,
@@ -162,7 +161,6 @@ impl VideoAllocator {
             ctx,
             tracks: SecondaryMap::new(),
             track_handles: HashMap::new(),
-            active_track_handles: HashMap::new(),
             slots: slotmap::SlotMap::with_capacity_and_key(VIDEO_MAX_SLOTS),
             routes: SecondaryMap::new(),
             owned_slots: HashMap::new(),
@@ -195,41 +193,16 @@ impl VideoAllocator {
         debug_assert!(previous.is_none(), "a TrackHandle must be installed once");
     }
 
-    pub(crate) fn activate_track_binding(
-        &mut self,
-        key: TrackHandle,
-        publication_id: PublicationKey,
-    ) {
-        debug_assert_eq!(self.track_handles.get(&publication_id), Some(&key));
-        let previous = self.active_track_handles.insert(publication_id, key);
-        debug_assert!(previous.is_none() || previous == Some(key));
-    }
-
-    pub(crate) fn deactivate_track_binding(
-        &mut self,
-        key: TrackHandle,
-        publication_id: PublicationKey,
-    ) {
-        debug_assert_eq!(self.active_track_handles.get(&publication_id), Some(&key));
-        if self.active_track_handles.get(&publication_id) == Some(&key) {
-            self.active_track_handles.remove(&publication_id);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn add_track(&mut self, track: Track) {
         let key = self.test_keys.insert(());
-        let publication_id = track.id();
         self.install_track(key, track);
-        self.activate_track_binding(key, publication_id);
     }
 
     pub fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
         let Some(key) = self.track_handles.remove(publication_id) else {
             return false;
         };
-        debug_assert!(!self.active_track_handles.contains_key(publication_id));
-        self.active_track_handles.remove(publication_id);
         let removed = self.tracks.remove(key);
         debug_assert!(removed.is_some(), "track index must resolve to catalog");
         plog_info!(self.ctx, %publication_id, "video track removed");
@@ -568,7 +541,6 @@ impl VideoAllocator {
         let unfunded = engine.cheapest_unfunded(&views, &decisions);
 
         let mut changed = false;
-        let _keyframe_requests: Vec<KeyframeRequest> = Vec::new();
         for view in &views {
             let Some(decision) = decisions.get(view.key) else {
                 continue;
@@ -622,20 +594,26 @@ impl VideoAllocator {
         self.current_allocation
     }
 
-    pub fn handle_keyframe_request(
+    pub(crate) fn refresh_video(
         &mut self,
         now: Instant,
-        req: KeyframeRequest,
-    ) -> Option<(TrackHandle, &TrackLayer)> {
+        request: Option<KeyframeRequest>,
+        mut refresh: impl FnMut(VideoOutput, StreamId) -> bool,
+    ) {
         for slot in self.slots.values_mut() {
-            if slot.output == VideoOutput::Rtp(req.mid) && slot.rid == req.rid && !slot.paused {
-                let layer = slot.target()?;
-                let fanout = self.active_track_handles.get(&layer.meta.id).copied()?;
-                slot.request_keyframe(now);
-                return slot.target().map(|layer| (fanout, layer));
+            if let Some(req) = &request {
+                if slot.output == VideoOutput::Rtp(req.mid) && slot.rid == req.rid && !slot.paused {
+                    if let Some(layer) = slot.target()
+                        && refresh(slot.output, layer.stream_id())
+                    {
+                        slot.request_keyframe(now);
+                    }
+                    return;
+                }
+            } else {
+                slot.pli_retry(now, &mut refresh);
             }
         }
-        None
     }
 
     #[inline]
@@ -804,25 +782,6 @@ impl VideoAllocator {
         }
     }
 
-    pub(crate) fn poll_slow(
-        &mut self,
-        now: Instant,
-        _bandwidth: Bitrate,
-        events: &mut impl ParticipantSink,
-    ) {
-        self.reconcile_routes(events);
-        self.retry_keyframe_requests(now, events);
-    }
-
-    fn retry_keyframe_requests(&mut self, now: Instant, events: &mut impl ParticipantSink) {
-        let track_handles = &self.active_track_handles;
-        for (_, slot) in &mut self.slots {
-            slot.pli_retry(now, events, |publication_id| {
-                track_handles.get(&publication_id).copied()
-            });
-        }
-    }
-
     pub(crate) fn reconcile_routes(&mut self, events: &mut impl ParticipantSink) {
         let mut current = HashSet::new();
         for (slot_key, slot) in &self.slots {
@@ -978,7 +937,8 @@ impl VideoAllocator {
         true
     }
 
-    pub(super) fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
+    #[cfg(test)]
+    fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
         self.track_handles
             .get(publication_id)
             .and_then(|key| self.tracks.get(*key))
@@ -1188,12 +1148,7 @@ impl Slot {
         self.keyframe_last_at = Some(now);
     }
 
-    fn pli_retry(
-        &mut self,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-        fanout_for: impl Fn(PublicationKey) -> Option<TrackHandle>,
-    ) {
+    fn pli_retry(&mut self, now: Instant, refresh: impl FnOnce(VideoOutput, StreamId) -> bool) {
         if self.paused {
             return;
         }
@@ -1212,27 +1167,13 @@ impl Slot {
         {
             return;
         }
-        // The fanout key is what addresses the request to the publisher's shard,
-        // and it arrives asynchronously: the control plane publishes it in the
-        // view delta that installs this subscription, some time after the
-        // subscribe. Until it lands the shard can only drop the request, so
-        // issuing one now would burn a retry - and enough of those reach
-        // keepalive cadence having never sent a single PLI, which leaves the
-        // subscriber black until something else happens to ask.
-        //
-        // Media dropped in that same window is fine and self-heals, because more
-        // of it is always coming. A keyframe request is one-shot; losing it
-        // costs the whole stream.
-        let Some(fanout) = fanout_for(staging.stream_id().0) else {
-            return;
-        };
-
         let last_at = self.keyframe_last_at;
         let retries = self.keyframe_retries;
 
         let should_request =
             last_at.is_none_or(|last| now.duration_since(last) >= self.keyframe_interval);
-        if !should_request {
+        // A pending installation is not a failed attempt. Keep the first retry due.
+        if !should_request || !refresh(self.output, staging.stream_id()) {
             return;
         }
 
@@ -1261,14 +1202,6 @@ impl Slot {
                 "slot still waiting for a usable keyframe; using low-frequency keep-alive PLIs"
             );
         }
-
-        events.request_reverse(
-            fanout,
-            crate::participant::reverse::ReversePacket::keyframe(
-                staging.stream_id().1,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
-        );
     }
 
     fn switch_to(&mut self, new_layer: &TrackLayer, force: bool) -> bool {
@@ -3271,18 +3204,12 @@ mod assignment_tests {
             publication_id
         );
         assert_eq!(allocator.assigned_slot_count(), 0);
-        let key = allocator.track_handles[&publication_id];
-        allocator.deactivate_track_binding(key, publication_id);
         allocator.remove_track(&publication_id);
         assert_eq!(allocator.native_mapping_slots().count(), 0);
     }
 
-    /// The fanout bindings a subscription has once its view delta has landed.
-    ///
-    /// Tests that exercise retry cadence need this: an empty map means the
-    /// binding has not arrived yet, and no request may be issued in that state.
     #[test]
-    fn route_subscription_initializes_keyframe_retry_state() {
+    fn retry_waits_for_the_installed_encoding() {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 1);
         add_slots(&mut allocator, 1);
@@ -3304,51 +3231,16 @@ mod assignment_tests {
         let now = Instant::now();
         let mut queue = MockParticipantSink::new();
         allocator.reconcile_routes(&mut queue);
-        assert_eq!(
-            queue.reverse_requests.len(),
-            0,
-            "reconcile_routes no longer emits an immediate keyframe request"
-        );
-
-        let mut queue = MockParticipantSink::new();
-        allocator.retry_keyframe_requests(now, &mut queue);
-        assert_eq!(
-            queue.reverse_requests.len(),
-            1,
-            "retry_keyframe_requests should not send an immediate duplicate PLI after reconcile_routes"
-        );
-        let (fanout, requested_layer) = allocator
-            .handle_keyframe_request(now, request)
-            .expect("an active downstream target must resolve its reverse route");
-        assert_eq!(requested_layer.stream_id(), low.stream_id());
-        assert_eq!(fanout, allocator.active_track_handles[&low.meta.id]);
-
-        // Before the view delta lands there is nothing to address the request
-        // to, and the shard would only drop it. Issuing anyway burns a retry,
-        // and enough of those reach keepalive cadence having never sent a PLI -
-        // which leaves the subscriber black. See
-        // `late_joiner_receives_earlier_participant_in_both_directions_test`.
-        let mut unbound = MockParticipantSink::new();
-        let mut fresh = setup_allocator();
-        let fresh_tracks = add_tracks(&mut fresh, 1);
-        add_slots(&mut fresh, 1);
-        let low = fresh
-            .track(&fresh_tracks.ids[0])
-            .unwrap()
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-        let slot = fresh.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(None, Some(&low));
-        slot.paused = false;
-        fresh.reconcile_routes(&mut unbound);
-        fresh.active_track_handles.clear();
-        fresh.retry_keyframe_requests(now, &mut unbound);
-        assert_eq!(
-            unbound.reverse_requests.len(),
-            0,
-            "a keyframe request must not be issued before its fanout binding exists"
-        );
+        allocator.refresh_video(now, None, |_, _| false);
+        let mut requests = Vec::new();
+        for request in [None, None, Some(request)] {
+            allocator.refresh_video(now, request, |output, stream| {
+                assert_eq!(output, VideoOutput::Rtp(Mid::from("s0")));
+                requests.push(stream);
+                true
+            });
+        }
+        assert_eq!(requests, [low.stream_id(); 2]);
     }
 
     #[test]
@@ -3393,11 +3285,6 @@ mod assignment_tests {
             queue.deactivate_track_calls.len(),
             0,
             "routes are tracked per track, so staging and active layers share one subscription"
-        );
-        assert_eq!(
-            queue.reverse_requests.len(),
-            0,
-            "reconcile_routes does not request keyframes directly"
         );
     }
 
@@ -3503,8 +3390,6 @@ mod assignment_tests {
         add_slots(&mut allocator, 1);
         allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
         assert_eq!(allocator.assigned_slot_count(), 1);
-        let key = allocator.track_handles[&tracks.ids[0]];
-        allocator.deactivate_track_binding(key, tracks.ids[0]);
         allocator.remove_track(&tracks.ids[0]);
         assert_eq!(allocator.assigned_slot_count(), 0);
     }
@@ -4013,22 +3898,12 @@ mod slot_switch_tests {
         fx.ingest_all(&high, &f);
         assert!(fx.emitted.len() > before);
 
-        // PLI is what unblocks the switch. The fanout binding is what addresses
-        // it: without one the shard can only drop the request, so `pli_retry`
-        // withholds it rather than burning a retry on a request that cannot land.
-        let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
-        let mut keys: SlotMap<TrackHandle, ()> = SlotMap::with_key();
-        let fanouts: HashMap<PublicationKey, TrackHandle> =
-            [(low.stream_id().0, keys.insert(()))].into_iter().collect();
-        fx.slot
-            .pli_retry(Instant::now(), &mut sink, |publication_id| {
-                fanouts.get(&publication_id).copied()
-            });
-        assert_eq!(
-            sink.reverse_requests.first().copied(),
-            fanouts.get(&low.stream_id().0).copied(),
-            "a deferred switch must keep asking the publisher for a keyframe"
-        );
+        let mut requested = None;
+        fx.slot.pli_retry(Instant::now(), |_, stream| {
+            requested = Some(stream);
+            true
+        });
+        assert_eq!(requested, Some(low.stream_id()));
 
         // And once the publisher answers, the switch completes.
         let kf = lo.keyframe(2);
@@ -4059,17 +3934,18 @@ mod slot_switch_tests {
 
             let requested_at = t0 + Duration::from_millis(1);
             fx.slot.request_keyframe(requested_at);
-            let mut keys: SlotMap<TrackHandle, ()> = SlotMap::with_key();
-            let fanout = keys.insert(());
-            let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
-            let retry = |slot: &mut Slot, now, sink: &mut _| {
-                slot.pli_retry(now, sink, |id| (id == high.meta.id).then_some(fanout));
+            let mut sink = Vec::new();
+            let retry = |slot: &mut Slot, now, sink: &mut Vec<StreamId>| {
+                slot.pli_retry(now, |_, stream| {
+                    sink.push(stream);
+                    true
+                });
             };
             retry(&mut fx.slot, requested_at, &mut sink);
-            assert!(sink.reverse_requests.is_empty(), "no immediate duplicate");
+            assert!(sink.is_empty(), "no immediate duplicate");
             let first_retry = requested_at + KEYFRAME_FIRST_RETRY;
             retry(&mut fx.slot, first_retry, &mut sink);
-            assert_eq!(sink.reverse_requests, [fanout]);
+            assert_eq!(sink, [high.stream_id()]);
 
             // Drop the first response entirely. Another encoding's fresh keyframe
             // and the selected encoding's old segment must not end recovery.
@@ -4082,26 +3958,21 @@ mod slot_switch_tests {
             fx.slot.request_keyframe(repeated_at);
             retry(&mut fx.slot, second_retry, &mut sink);
             assert_eq!(
-                sink.reverse_requests,
-                [fanout],
+                sink,
+                [high.stream_id()],
                 "a repeated receiver PLI defers the server retry without restarting recovery"
             );
             assert_eq!(fx.slot.recovery_requested_at, Some(requested_at));
             let second_retry = repeated_at + KEYFRAME_FIRST_RETRY.saturating_mul(2);
             retry(&mut fx.slot, second_retry, &mut sink);
-            assert_eq!(sink.reverse_requests, [fanout, fanout]);
+            assert_eq!(sink, [high.stream_id(); 2]);
 
             let incomplete = hi.keyframe(3);
             fx.ingest_all(&high, &incomplete[..incomplete.len().saturating_sub(1)]);
             assert_eq!(fx.slot.recovery_requested_at, Some(requested_at));
             let third_retry = second_retry + KEYFRAME_FIRST_RETRY.saturating_mul(4);
             retry(&mut fx.slot, third_retry, &mut sink);
-            assert_eq!(sink.reverse_requests, [fanout, fanout, fanout]);
-            for packet in sink.reverse_packets {
-                assert!(
-                    matches!(packet.decode(), Some(crate::participant::reverse::ReverseInput::Keyframe { encoding, kind: crate::media::KeyframeRequestKind::Pli }) if encoding == high.encoding)
-                );
-            }
+            assert_eq!(sink, [high.stream_id(); 3]);
 
             let before = fx.emitted.len();
             fx.ingest_all(&high, &hi.keyframe(3));
@@ -4112,13 +3983,13 @@ mod slot_switch_tests {
                 &fx.emitted[before..],
                 "stable receiver recovery after lost and unusable responses",
             );
-            let mut done = crate::participant::event::test_utils::MockParticipantSink::new();
+            let mut done = Vec::new();
             retry(
                 &mut fx.slot,
                 third_retry + KEYFRAME_KEEPALIVE_INTERVAL,
                 &mut done,
             );
-            assert!(done.reverse_requests.is_empty());
+            assert!(done.is_empty());
 
             fx.slot.request_keyframe(third_retry);
             fx.slot.switch_to(&low, false);
@@ -4132,7 +4003,7 @@ mod slot_switch_tests {
                 third_retry + KEYFRAME_KEEPALIVE_INTERVAL,
                 &mut done,
             );
-            assert!(done.reverse_requests.is_empty(), "stopping retires retries");
+            assert!(done.is_empty(), "stopping retires retries");
         }
     }
 

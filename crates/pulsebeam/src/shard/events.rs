@@ -7,7 +7,6 @@ use crate::keys::TrackHandle;
 #[cfg(test)]
 use crate::participant::event::FabricPublication;
 use crate::participant::event::ParticipantSink;
-use crate::participant::reverse::ReversePacket;
 use crate::track::{Track, TrackMeta};
 
 /// The shard-local binding of the participant emitting into the pipeline.
@@ -76,10 +75,6 @@ pub(super) enum ShardInternalEvent {
     FabricRefresh {
         destination: ParticipantHandle,
         branch: crate::shard::router::FabricLocalBranch,
-    },
-    ReverseRequested {
-        stream: TrackHandle,
-        packet: ReversePacket,
     },
 }
 
@@ -337,14 +332,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         if let Some(branch) = crate::shard::router::FabricLocalBranch::from_scope(scope) {
             self.pipeline.request_fabric_refresh(self.key, branch);
         }
-    }
-
-    fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Internal(
-                ShardInternalEvent::ReverseRequested { stream, packet },
-            ));
     }
 
     #[inline]

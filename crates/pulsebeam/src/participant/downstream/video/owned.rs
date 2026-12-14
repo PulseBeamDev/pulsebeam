@@ -74,7 +74,6 @@ impl VideoAllocator {
     pub(crate) fn forget_owned_track(&mut self, key: TrackHandle, publication_id: PublicationKey) {
         if self.track_handles.get(&publication_id) == Some(&key) {
             self.track_handles.remove(&publication_id);
-            self.active_track_handles.remove(&publication_id);
             self.tracks.remove(key);
         }
     }

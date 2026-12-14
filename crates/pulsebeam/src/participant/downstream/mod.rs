@@ -11,15 +11,14 @@ use crate::entity::PublicationKey;
 use crate::entity::TrackKind;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_trace};
-use crate::media::{KeyframeRequest, MediaKind, Mid, Pt, Rid, Ssrc};
+use crate::media::{MediaKind, Mid, Pt, Rid, Ssrc};
 use crate::participant::downstream::video::START_BANDWIDTH;
-use crate::participant::event::ParticipantSink;
 pub use crate::participant::intent::AudioIntent;
 #[cfg(test)]
 use crate::rtp::RtpPacket;
 #[cfg(test)]
 use crate::track::StreamWriter;
-use crate::track::{Track, TrackLayer, TrackMeta};
+use crate::track::{Track, TrackMeta};
 pub use audio::DownstreamAudio;
 use indexmap::IndexMap;
 use pulsebeam_runtime::time::Instant;
@@ -190,29 +189,11 @@ impl Downstream {
         self.audio_tracks.insert(id, track.meta().clone());
     }
 
-    pub(crate) fn activate_track_binding(
-        &mut self,
-        key: TrackHandle,
-        publication_id: PublicationKey,
-    ) {
-        if let Some(entry) = self.catalog.get_mut(key) {
-            entry.bound = true;
-        }
-        if self.video.track(&publication_id).is_some() {
-            self.video.activate_track_binding(key, publication_id);
-        }
-    }
-
-    pub(crate) fn deactivate_track_binding(
-        &mut self,
-        key: TrackHandle,
-        publication_id: PublicationKey,
-    ) {
-        if let Some(entry) = self.catalog.get_mut(key) {
-            entry.bound = false;
-        }
-        if self.video.track(&publication_id).is_some() {
-            self.video.deactivate_track_binding(key, publication_id);
+    pub(crate) fn set_bound(&mut self, key: TrackHandle, publication: PublicationKey, bound: bool) {
+        if let Some(entry) = self.catalog.get_mut(key)
+            && entry.publication_id == publication
+        {
+            entry.bound = bound;
         }
     }
 
@@ -288,11 +269,6 @@ impl Downstream {
         self.last_desired
     }
 
-    pub(crate) fn reconcile_routes(&mut self, now: Instant, events: &mut impl ParticipantSink) {
-        self.video
-            .poll_slow(now, self.available_bandwidth.current(), events);
-    }
-
     #[cfg(test)]
     pub fn on_forward_rtp(
         &mut self,
@@ -320,14 +296,6 @@ impl Downstream {
     #[cfg(test)]
     pub fn take_audio_speakers_changed(&mut self) -> bool {
         self.audio.take_speakers_changed()
-    }
-
-    pub fn handle_keyframe_request(
-        &mut self,
-        now: Instant,
-        req: KeyframeRequest,
-    ) -> Option<(TrackHandle, &TrackLayer)> {
-        self.video.handle_keyframe_request(now, req)
     }
 }
 

@@ -46,6 +46,7 @@ pub(crate) enum ReverseInput {
 }
 
 impl ReversePacket {
+    #[cfg(test)]
     pub(crate) fn keyframe(encoding: impl Into<SourceEncoding>, kind: KeyframeRequestKind) -> Self {
         let mut payload = Vec::with_capacity(11);
         payload.push(KEYFRAME);

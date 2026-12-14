@@ -1505,16 +1505,9 @@ impl ShardExecution {
                         remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
                         direct_demand: plan.direct_demand,
-                        reverse_route: plan
-                            .compiled_network_reverse
-                            .as_ref()
-                            .or(plan.compiled_reverse.as_ref())
-                            .cloned(),
                     }),
                 );
-                plan.compiled_remote.len().saturating_add(usize::from(
-                    plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
-                ))
+                plan.compiled_remote.len()
             }
             None => usize::from(self.runtime.apply_fabric_plan(track_handle, None)),
         };
@@ -2953,16 +2946,6 @@ impl ShardExecution {
                             }
                         }
                     }
-                    crate::shard::events::ShardInternalEvent::ReverseRequested {
-                        stream,
-                        packet,
-                    } => {
-                        let Some(plan) = self.runtime.fabric_plan(stream) else {
-                            debug_assert!(false, "reverse packet has no owned track plan");
-                            continue;
-                        };
-                        self.runtime.route_reverse(packet, plan);
-                    }
                 },
             }
         }
@@ -3928,7 +3911,7 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn compiled_network_reverse_overrides_the_local_reverse_route() {
+    async fn stale_compilation_cannot_replace_the_live_route() {
         let shard = ShardId::new(0);
         let (_, update_rx) = crate::shard_update::new_shard_update(shard);
         let origin = Instant::now();
@@ -3990,7 +3973,7 @@ mod wrong_owner_tests {
             reverse_route: Some(local.address),
             compiled_remote: vec![local.clone()],
             compiled_reverse: Some(local.clone()),
-            compiled_network_reverse: Some(reverse.clone()),
+            compiled_network_reverse: Some(reverse),
             ..Default::default()
         };
         assert_eq!(
@@ -3999,7 +3982,7 @@ mod wrong_owner_tests {
                     publication_id,
                     plan: Some(plan.clone())
                 }),
-            2
+            1
         );
 
         // The candidate has a different epoch, but kept the previous Link
@@ -4019,7 +4002,6 @@ mod wrong_owner_tests {
         );
         let installed = core.execution.runtime.fabric_plan(handle).unwrap();
         assert_eq!(installed.remote, vec![local]);
-        assert_eq!(installed.reverse_route, Some(reverse));
     }
 
     #[cfg(debug_assertions)]

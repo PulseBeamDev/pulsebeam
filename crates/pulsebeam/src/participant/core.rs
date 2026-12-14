@@ -512,7 +512,7 @@ impl Connection {
             return;
         };
         debug_assert_eq!(candidate.publication_id, publication_id);
-        self.downstream.activate_track_binding(key, publication_id);
+        self.downstream.set_bound(key, publication_id, true);
     }
 
     fn deactivate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
@@ -521,8 +521,7 @@ impl Connection {
             return;
         };
         debug_assert_eq!(candidate.publication_id, publication_id);
-        self.downstream
-            .deactivate_track_binding(key, publication_id);
+        self.downstream.set_bound(key, publication_id, false);
     }
 
     fn remove_track_candidate(&mut self, key: TrackHandle, publication_id: PublicationKey) {
@@ -774,6 +773,30 @@ impl Connection {
             })
     }
 
+    fn refresh_video(&mut self, now: Instant, request: Option<crate::media::KeyframeRequest>) {
+        let Some(inbox) = &self.direct_rtp else {
+            return;
+        };
+        if !self.fabric_io_authorized() {
+            return;
+        }
+        let unix_now = native_data::unix_now();
+        self.downstream
+            .video
+            .refresh_video(now, request, |output, stream| {
+                let Some(authority) = inbox.refresh_match(output, stream, unix_now) else {
+                    return false;
+                };
+                if let Some(reference) = authority.grant().target().receiver
+                    && (self.native_execution.is_fenced(reference)
+                        || !self.native_receivers.active_match(reference, authority))
+                {
+                    return false;
+                }
+                authority.request_refresh()
+            });
+    }
+
     fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) {
         // Measure before allocating: the monitors produce this tick's numbers,
         // and running the allocator first would decide against last tick's.
@@ -781,7 +804,8 @@ impl Connection {
         self.native_rtp.poll_stats(&mut self.upstream, now);
         self.native_data.poll_stats(now);
         let assignments_changed = self.update_downstream_allocations(now);
-        self.downstream.reconcile_routes(now, events);
+        self.downstream.video.reconcile_routes(events);
+        self.refresh_video(now, None);
         self.transport
             .set_desired_bitrate(self.downstream.desired_bitrate());
         if assignments_changed {
@@ -943,7 +967,8 @@ impl Connection {
                 let assignments_changed = self.update_downstream_allocations(now);
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
-                self.downstream.reconcile_routes(now, events);
+                self.downstream.video.reconcile_routes(events);
+                self.refresh_video(now, None);
                 if assignments_changed {
                     self.stage_allocated_rtp_receivers(events);
                 }
@@ -1932,7 +1957,9 @@ impl Connection {
                         .as_ref()
                         .and_then(|inbox| inbox.authority(scope))
                     {
-                        if authority.is_live_at(native_data::unix_now()) {
+                        if authority.is_live_at(native_data::unix_now())
+                            && self.direct_native_rtp_active(authority)
+                        {
                             authority.request_refresh();
                         }
                     } else {
@@ -1941,13 +1968,8 @@ impl Connection {
                 }
             }
             Event::KeyframeRequested { ssrc } => {
-                if let Some(req) = self.transport.keyframe_request(ssrc)
-                    && let Some((fanout, layer)) = self.downstream.handle_keyframe_request(now, req)
-                {
-                    events.request_reverse(
-                        fanout,
-                        ReversePacket::keyframe(layer.encoding, KeyframeRequestKind::Pli),
-                    );
+                if let Some(req) = self.transport.keyframe_request(ssrc) {
+                    self.refresh_video(now, Some(req));
                 }
             }
             Event::BandwidthEstimate(available) => self

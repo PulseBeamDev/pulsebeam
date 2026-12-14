@@ -2,7 +2,6 @@ use crate::fabric::FabricRefresh;
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::media::Mid;
-use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection, SourceFanout,
 };
@@ -278,7 +277,6 @@ pub(crate) struct InstalledTrackPlan {
     pub remote: Vec<crate::shard_update::CompiledRoute>,
     pub wan_transit: bool,
     pub direct_demand: bool,
-    pub reverse_route: Option<crate::shard_update::CompiledRoute>,
 }
 
 struct LocalSubscription {
@@ -2800,21 +2798,6 @@ impl ShardRuntime {
         handle
     }
 
-    pub fn route_reverse(&self, packet: ReversePacket, plan: &InstalledTrackPlan) {
-        let Some(target) = &plan.reverse_route else {
-            // Feedback can arrive before the peer provisions its reverse leg.
-            return;
-        };
-        let _ = super::worker::send_link_frame(
-            &target.tx,
-            target.clock_origin,
-            ShardFrame::Reverse {
-                address: target.address,
-                packet,
-            },
-        );
-    }
-
     pub fn resolve_reverse(&self, action: RouteAction) -> Option<(ParticipantHandle, TrackHandle)> {
         let RouteAction::Reverse { target } = action else {
             debug_assert!(false, "reverse frame resolved a non-reverse route");
@@ -3112,39 +3095,6 @@ mod tests {
         assert_eq!(
             authorize(&other, other_scope),
             Some(FabricOwner::Local(publisher))
-        );
-    }
-
-    #[test]
-    fn reverse_packet_uses_the_generic_reverse_route() {
-        let mut links =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (port, mut rx) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
-                port,
-                tag: pulsebeam_link::DeliveryTag::from_raw(0),
-            })
-            .unwrap();
-        let target =
-            crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(2), 9), 1);
-        let plan = InstalledTrackPlan {
-            reverse_route: Some(crate::shard_update::CompiledRoute {
-                address: target,
-                tx,
-                clock_origin: pulsebeam_runtime::time::Instant::now(),
-            }),
-            ..Default::default()
-        };
-        ShardRuntime::new(ShardId::new(0)).route_reverse(
-            ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli),
-            &plan,
-        );
-
-        let mut frames = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-        assert!(
-            matches!(&frames[0].packet, ShardFrame::Reverse { address, .. } if *address == target)
         );
     }
 }

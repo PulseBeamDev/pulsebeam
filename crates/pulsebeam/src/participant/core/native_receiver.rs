@@ -209,6 +209,12 @@ impl NativeReceivers {
             && self.receiver_ready(receiver)
     }
 
+    pub(super) fn active_match(&self, reference: u64, authority: &crate::fabric::Match) -> bool {
+        self.receivers.get(&reference).is_some_and(|receiver| {
+            receiver.direct.contains_key(&authority.id()) && self.receiver_ready(receiver)
+        })
+    }
+
     fn receiver_ready(&self, receiver: &Receiver) -> bool {
         receiver.enabled
             && receiver.installed()
@@ -394,9 +400,9 @@ impl Connection {
             }
             source.bound = bound;
             if bound {
-                self.downstream.activate_track_binding(handle, track);
+                self.downstream.set_bound(handle, track, true);
             } else {
-                self.downstream.deactivate_track_binding(handle, track);
+                self.downstream.set_bound(handle, track, false);
             }
             self.native_receivers.queue_source(id);
         }
@@ -1145,14 +1151,7 @@ impl Connection {
             return true;
         };
         !self.native_callback_fenced(reference)
-            && self
-                .native_receivers
-                .receivers
-                .get(&reference)
-                .is_some_and(|receiver| {
-                    receiver.direct.contains_key(&authority.id())
-                        && self.native_receivers.receiver_ready(receiver)
-                })
+            && self.native_receivers.active_match(reference, authority)
     }
 
     pub(crate) fn observe_temporal_structure(

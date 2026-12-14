@@ -1,6 +1,4 @@
-use super::reverse::ReversePacket;
 use crate::entity::PublicationKey;
-use crate::keys::TrackHandle;
 use crate::track::{Track, TrackMeta};
 
 #[cfg(test)]
@@ -32,7 +30,6 @@ pub(crate) trait ParticipantSink {
         enabled: bool,
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
-    fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket);
     fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope);
     fn exit(&mut self);
 
@@ -89,8 +86,6 @@ pub mod test_utils {
         pub unpublish_track_calls: Vec<PublicationKey>,
         pub owned_subscriptions: Vec<(u64, PublicationKey, bool)>,
         pub owned_unsubscribes: Vec<u64>,
-        pub reverse_requests: Vec<TrackHandle>,
-        pub reverse_packets: Vec<ReversePacket>,
         pub exit_count: usize,
         pub fabric_media: Vec<(crate::shard::router::FabricSourceHandle, usize)>,
         pub fabric_publications: Vec<(crate::control::native::Preparation, PublicationKey)>,
@@ -151,11 +146,6 @@ pub mod test_utils {
         }
 
         fn request_fabric_refresh(&mut self, _scope: pulsebeam_rtc::MediaScope) {}
-
-        fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
-            self.reverse_requests.push(stream);
-            self.reverse_packets.push(packet);
-        }
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);
