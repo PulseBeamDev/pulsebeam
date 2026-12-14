@@ -163,6 +163,7 @@ struct Probe {
 struct Target {
     association: NetworkId,
     alias: NonZeroU32,
+    first_rtx: Option<u16>,
     held: Option<(Box<[u8]>, Option<Ecn>)>,
     repaired_packet: Option<OwnedPacket>,
     report: Report,
@@ -223,6 +224,27 @@ pub(crate) fn active(from: SocketAddr, to: SocketAddr) -> bool {
     })
 }
 
+// The network may reorder the two attempts. Identify the first at the
+// writer, then consume the fault on that exact datagram at the receiver.
+pub(crate) fn submitted(from: SocketAddr, to: SocketAddr, bytes: &[u8]) {
+    PROBE.with_borrow_mut(|probe| {
+        let Some(target) = probe
+            .as_mut()
+            .filter(|probe| probe.lose_first_repair && probe.from == from && probe.to == to)
+            .and_then(|probe| probe.target.as_mut())
+            .filter(|target| target.first_rtx.is_none())
+        else {
+            return;
+        };
+        if let [0x80 | 0x90, _, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes
+            && u32::from_be_bytes([*a, *b, *c, *d]) == target.alias.get()
+            && u32::from_be_bytes([*t0, *t1, *t2, *t3]) == target.report.live_wire_timestamp
+        {
+            target.first_rtx = Some(u16::from_be_bytes([*hi, *lo]));
+        }
+    });
+}
+
 pub(crate) fn drop_first_rtx(
     association: NetworkId,
     alias: NonZeroU32,
@@ -240,6 +262,7 @@ pub(crate) fn drop_first_rtx(
         if target.association != association
             || target.alias != alias
             || target.report.live_wire_timestamp != timestamp
+            || target.first_rtx != Some(sequence)
             || target.report.dropped_repair.is_some()
         {
             return false;
@@ -270,6 +293,7 @@ pub(crate) fn filter(
             probe.target = Some(Target {
                 association,
                 alias,
+                first_rtx: None,
                 held: Some((bytes, ecn)),
                 repaired_packet: None,
                 report: Report {
@@ -339,7 +363,11 @@ pub(crate) fn authenticated(
 
 pub(crate) fn release_original(association: NetworkId) -> Option<(Box<[u8]>, Option<Ecn>)> {
     PROBE.with_borrow_mut(|probe| {
-        let target = probe.as_mut()?.target.as_mut()?;
+        let probe = probe.as_mut()?;
+        let target = probe.target.as_mut()?;
+        if probe.lose_first_repair {
+            target.report.dropped_repair?;
+        }
         target
             .report
             .opened_repair

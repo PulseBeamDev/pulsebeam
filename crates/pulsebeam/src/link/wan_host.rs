@@ -1071,6 +1071,10 @@ fn send(
     ect0: bool,
 ) -> SocketOutcome {
     let report = socket.try_send_one(destination, payload, None, ect0);
+    #[cfg(feature = "sim")]
+    if report.accepted == 1 {
+        crate::sim_metrics::wan_repair::submitted(socket.local_addr(), destination, payload);
+    }
     let bytes = payload.len();
     match (report.accepted, report.stop) {
         (1, _) if ect0 => SocketOutcome::AcceptedEct0 { bytes },
