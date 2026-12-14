@@ -180,8 +180,10 @@ impl SendProjection {
             .projection
             .filter(|&proof| excludes(requested, proof));
         let deadline = expires.min(transit.work.expires_at());
+        // An omission must be proved by a later packet in this same window.
         if fresh
             && let Some(proof) = exclusion
+            && position.checked_add(1).is_some_and(|next| tx.covers(next))
             && deadline > now
             && self.pending.len() < usize::from(OmissionRun::MAX)
         {

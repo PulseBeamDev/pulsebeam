@@ -192,6 +192,14 @@ impl Lineage {
     }
 }
 
+/// Only the sampled window updates target costs. An adjacent window has no
+/// update, while an unavailable measurement explicitly withdraws old costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::control) enum LadderSample {
+    Unavailable,
+    Measured(MeasuredTargetLadder),
+}
+
 /// One publisher-owned position window, before the receiver allocates its SSRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::control) struct WanSourceWindow {
@@ -200,7 +208,7 @@ pub(in crate::control) struct WanSourceWindow {
     pub sequence_anchor: u64,
     pub window_start: u64,
     pub timing: Option<WanTimingPoint>,
-    pub ladder: Option<MeasuredTargetLadder>,
+    pub ladder: Option<LadderSample>,
     // Routing provenance, not the owner or signer of the publication.
     pub origin: Option<Member>,
     pub lineage: Option<Lineage>,
@@ -245,11 +253,15 @@ impl WanSourceWindow {
     }
 
     pub(in crate::control) fn with_ladder(mut self, ladder: Option<MeasuredTargetLadder>) -> Self {
-        self.ladder = ladder.filter(|&ladder| {
-            self.publisher.emission.profile() == Profile::Vp9
-                && Window::start_for(ladder.through) == self.window_start
-                && ladder.valid()
-        });
+        self.ladder = match (self.publisher.emission.profile(), ladder) {
+            (Profile::Vp9, Some(value))
+                if Window::start_for(value.through) == self.window_start && value.valid() =>
+            {
+                Some(LadderSample::Measured(value))
+            }
+            (Profile::Vp9, None) => Some(LadderSample::Unavailable),
+            _ => None,
+        };
         self
     }
 
@@ -259,16 +271,15 @@ impl WanSourceWindow {
         expires: pulsebeam_runtime::time::Instant,
         now: pulsebeam_runtime::time::Instant,
     ) {
-        // Only the sampled window is authoritative; prearmed windows do not withdraw it.
-        if self.publisher.emission.profile() != Profile::Vp9
-            || Window::start_for(self.sequence_anchor) != self.window_start
-        {
-            return;
-        }
+        let ladder = match self.ladder {
+            Some(LadderSample::Measured(value)) => Some(value),
+            Some(LadderSample::Unavailable) => None,
+            None => return,
+        };
         let Some(video) = track.as_video() else {
             return;
         };
-        let _refreshed = video.refresh_wan_ladder(self.publisher, self.ladder, expires, now);
+        let _refreshed = video.refresh_wan_ladder(self.publisher, ladder, expires, now);
         #[cfg(feature = "sim")]
         if _refreshed && video.wan_ladder(now).is_some() {
             crate::sim_metrics::record_routing_counter("wan_vp9_ladder_installed");
@@ -440,7 +451,7 @@ pub(in crate::control) struct WireWanSourceWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timing: Option<WanTimingPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ladder: Option<MeasuredTargetLadder>,
+    ladder: Option<LadderSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,9 +518,15 @@ impl WireWanSourceWindow {
             timing: self.timing.filter(|point| {
                 Window::start_for(self.sequence_anchor) == self.window_start && point.valid()
             }),
-        }
-        .with_ladder(self.ladder);
-        (Window::start_for(self.window_start) == self.window_start && source.forms() == self.forms)
+        };
+        let source = match self.ladder {
+            Some(LadderSample::Measured(value)) => source.with_ladder(Some(value)),
+            Some(LadderSample::Unavailable) => source.with_ladder(None),
+            None => source,
+        };
+        (source.ladder == self.ladder
+            && Window::start_for(self.window_start) == self.window_start
+            && source.forms() == self.forms)
             .then_some(source)
     }
 }

@@ -752,6 +752,8 @@ impl Egress {
         }
         self.budget_at = now.checked_add(std::time::Duration::from_millis(100));
         let budget = snapshot().and_then(|snapshot| {
+            // Adjacent position windows of one encoding share a single rate.
+            let mut sources = std::collections::BTreeSet::new();
             let flows = self
                 .routes
                 .values()
@@ -761,6 +763,16 @@ impl Egress {
                         && active.route.spec().purpose == Purpose::Live
                         && active.route.descriptor().profile()
                             == pulsebeam_core::fabric::Profile::Vp9
+                })
+                .filter(|active| {
+                    let Some(FeedbackSink::Shard(target)) = &active.feedback else {
+                        return true;
+                    };
+                    let publication = match target.owner {
+                        FeedbackOwner::Publisher(source) => source.publication,
+                        FeedbackOwner::Transit(input) => input.publication,
+                    };
+                    sources.insert((publication.publication_id(), active.route.spec().authority))
                 })
                 .count();
             let share = (snapshot.payload_bps / 100)

@@ -301,7 +301,10 @@ impl OwnerReads {
                         if previous.publisher == source.publisher
                             && previous.window_start == source.window_start
                         {
-                            source = previous.with_ladder(source.ladder);
+                            source = WanSourceWindow {
+                                ladder: source.ladder,
+                                ..*previous
+                            };
                         } else {
                             *previous = source;
                         }

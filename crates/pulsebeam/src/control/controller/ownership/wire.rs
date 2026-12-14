@@ -285,6 +285,10 @@ fn validate_wan_sources(sources: &[WanSourceWindow], snapshot: &Snapshot) -> Res
     for &source in sources {
         let windows = scopes.entry(source.scope()).or_default();
         if windows.len() >= WINDOWS_PER_SOURCE
+            || (source.ladder.is_some()
+                && windows
+                    .iter()
+                    .any(|window: &WanSourceWindow| window.ladder.is_some()))
             || pulsebeam_core::fabric::wan::Window::start_for(source.window_start)
                 != source.window_start
             || !source.present_in(snapshot)
@@ -620,24 +624,21 @@ mod tests {
         );
         let offered = vp9.with_ladder(Some(ladder));
         assert!(offered.same_window(vp9));
-        assert_eq!(offered.ladder, Some(ladder));
-        let planned = crate::control::controller::peer_ownership::relay::wan_source::plan_windows(
-            vec![offered],
-            &[vp9],
-            2,
-        );
+        use relay::wan_source::{LadderSample, plan_windows};
+        assert_eq!(offered.ladder, Some(LadderSample::Measured(ladder)));
+        let planned = plan_windows(vec![offered], &[vp9], 2);
         assert_eq!(planned[0], offered);
         assert!(planned[1].ladder.is_none());
-        let withdrawn = crate::control::controller::peer_ownership::relay::wan_source::plan_windows(
-            vec![vp9],
-            &planned,
-            2,
-        );
-        assert_eq!(withdrawn[0], vp9);
-        let vp9 = offered;
-        let decoded = decode_wan(&encode(&endpoints, vp9).unwrap()).unwrap();
+        let ladder = crate::rtp::monitor::MeasuredTargetLadder {
+            through: planned[1].window_start + 1,
+            ..ladder
+        };
+        let current = WanSourceWindow::from_sample(room, vp9.publisher, ladder.through);
+        let rollover = plan_windows(vec![current.with_ladder(Some(ladder))], &planned, 3);
+        assert!(rollover[1].same_window(planned[1]));
+        let decoded = decode_wan(&encode(&endpoints, rollover[1]).unwrap()).unwrap();
         let sources = decoded.wan.sources;
-        assert_eq!(sources.as_ref(), &[vp9]);
+        assert_eq!(sources.as_ref(), &[rollover[1]]);
         let (endpoint, observed) = &decoded.endpoints[0];
         let routed = PublicationFact::routed_track(
             *endpoint,
@@ -645,7 +646,18 @@ mod tests {
             &observed.publications[0].descriptor,
         )
         .unwrap();
-        assert!(routed.as_video().unwrap().guarantees_video_dd);
+        let video = routed.as_video().unwrap();
+        assert!(video.guarantees_video_dd);
+        let now = pulsebeam_runtime::time::Instant::now();
+        let expires = now + std::time::Duration::from_secs(1);
+        for window in [sources[0], rollover[2], rollover[0]] {
+            window.refresh_track_ladder(&routed, expires, now);
+        }
+        assert_eq!(video.wan_ladder(now), Some(ladder));
+        let withdrawn = plan_windows(vec![current.with_ladder(None)], &rollover, 2);
+        withdrawn[1].refresh_track_ladder(&routed, expires, now);
+        assert_eq!(video.wan_ladder(now), None);
+        assert!(validate_wan_sources(&[offered, rollover[1]], &endpoints).is_err());
 
         let bare_vp8 = source(Profile::Vp8, publication);
         assert!(matches!(encode(&endpoints, bare_vp8), Err(Error::Invalid)));

@@ -894,10 +894,13 @@ impl Association {
                 && views
                     .sources
                     .iter()
-                    .find(|source| source.scope() == key)
-                    .is_none_or(|source| {
+                    .filter(|source| source.scope() == key)
+                    .all(|source| {
                         source.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
-                            && source.ladder.is_none()
+                            && !matches!(
+                                source.ladder,
+                                Some(super::relay::wan_source::LadderSample::Measured(_))
+                            )
                     });
             batch.push(assertion);
             if batch.len() == interest::BATCH {
