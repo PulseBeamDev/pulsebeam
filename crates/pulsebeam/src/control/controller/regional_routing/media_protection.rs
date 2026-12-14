@@ -184,9 +184,15 @@ impl Transit {
                         old.input.retire_routed(links, now, &mut updates);
                     }
                     let upstream = hop.upstream.network;
-                    let Some(input) =
-                        Input::stage_routed(actor, permit, hop, upstream, Vec::new(), now)
-                    else {
+                    let Some(input) = Input::stage_routed(
+                        actor,
+                        permit,
+                        hop,
+                        upstream,
+                        Vec::new(),
+                        Some((lease.downstream.network, key.1)),
+                        now,
+                    ) else {
                         continue;
                     };
                     Relay {
@@ -373,6 +379,7 @@ impl Input {
         hop: Hop,
         canonical: NetworkId,
         addresses: Vec<NodeRouteAddress>,
+        transit: Option<(NetworkId, NonZeroU32)>,
         now: Instant,
     ) -> Option<Self> {
         let source = permit.source;
@@ -383,7 +390,7 @@ impl Input {
                 source,
                 addresses,
                 canonical_ingress: canonical,
-                path: ReceivePath::Protected(hop.upstream.link),
+                path: ReceivePath::Protected(hop.upstream.link, transit),
                 ordered: false,
                 expires: permit.expires,
             },
@@ -468,6 +475,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
             hop,
             canonical,
             self.addresses.clone(),
+            None,
             self.now,
         )
     }

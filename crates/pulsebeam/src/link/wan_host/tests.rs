@@ -354,9 +354,11 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
                 report,
             })
             .unwrap();
-        (receipt, activity, actor, owner, input, cutoff, deadline)
+        (
+            receipt, activity, actor, owner, input, cutoff, deadline, fabric,
+        )
     };
-    let (mut active, warm, mut actor, owner, input, inbound, lease) =
+    let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
         stage(&commands, &mut control, window);
     assert!(matches!(
         active.try_recv(),
@@ -365,7 +367,8 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
     assert_eq!(warm.last_observed(), None);
-    let (mut duplicate, _, _actor, _owner, _, rejected, _) = stage(&commands, &mut control, window);
+    let (mut duplicate, _, _actor, _owner, _, rejected, _, _) =
+        stage(&commands, &mut control, window);
     right.poll(now).unwrap();
     assert!(duplicate.try_recv().unwrap().is_err());
     assert!(!rejected.is_live());
@@ -388,7 +391,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         dd.bit(),
     )
     .unwrap();
-    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _) =
+    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _, _) =
         stage(&terminal_commands, &mut onward_control, downstream);
     terminal.poll(now).unwrap();
     assert_eq!(receipt.try_recv().unwrap().unwrap(), downstream);
@@ -417,6 +420,16 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     let std::task::Poll::Ready(Some(output)) = pending.poll() else {
         panic!("warm transit reservation required")
     };
+    let local = owner.independent(None).unwrap();
+    let viewer = ConnectionId::new();
+    let (sink, mut playback) = fabric.subscriber(viewer, None).unwrap();
+    let viewing = fabric
+        .try_install(
+            &local.publisher().source(),
+            &sink,
+            crate::route::fabric::subscriber::Subscriber::new(viewer, input.publication),
+        )
+        .unwrap();
     let (result, mut installed) = oneshot::channel();
     owner.publisher().source().export(output.clone(), result);
     crate::fabric::turn(&mut actor);
@@ -469,6 +482,11 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(warm.last_observed(), Some(now));
     crate::fabric::turn(&mut actor);
+    assert!(viewing.is_live());
+    assert!(playback.try_receive().is_none());
+    drop(local);
+    assert!(!viewing.is_live());
+    assert!(output.is_live());
     let parent = ParentSend {
         cutoff: output.cutoff(),
         window: downstream,

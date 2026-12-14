@@ -421,13 +421,9 @@ pub(crate) struct PublicationActor {
     clippy::disallowed_types,
     reason = "one owner shared by concurrent receive windows"
 )]
-pub(crate) struct Import(Arc<(PublicationActor, Publisher)>);
+pub(crate) struct Import(Arc<PublicationActor>, Arc<Publisher>);
 
 impl Import {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "shared only at window installation"
-    )]
     pub(crate) fn new(
         control: &Control,
         publication: PublicationKey,
@@ -436,22 +432,24 @@ impl Import {
         initial_sequence: Option<u16>,
     ) -> Option<Self> {
         let actor = control.publication_actor(publication)?;
-        let publisher = actor.create_publisher(
-            emission,
-            (emission.profile() == Profile::Opaque).then_some(incarnation),
+        let publisher = actor.imported_publisher(emission, Some(incarnation), initial_sequence)?;
+        Some(Self(actor.into(), publisher.into()))
+    }
+
+    // A transit permit may share execution but never the viewer's playout,
+    // receipt history or refresh target.
+    pub(crate) fn independent(&self, initial_sequence: Option<u16>) -> Option<Self> {
+        let source = &self.1.source.0;
+        let publisher = self.0.imported_publisher(
+            source.emission,
+            source.data_incarnation,
             initial_sequence,
-            emission
-                .portable_bytes
-                .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
-            None,
-            crate::route::fabric::network_repair::supports_media_refresh(emission.profile())
-                .then(|| RefreshSignal::Link(Default::default())),
         )?;
-        Some(Self(Arc::new((actor, publisher))))
+        Some(Self(self.0.clone(), publisher.into()))
     }
 
     pub(crate) fn publisher(&self) -> &Publisher {
-        &self.0.1
+        &self.1
     }
 
     pub(crate) fn sample(
@@ -459,12 +457,11 @@ impl Import {
         parent: pulsebeam_link::BindingId,
     ) -> oneshot::Receiver<Option<Projection>> {
         let (reply, receipt) = oneshot::channel();
-        let (actor, publisher) = self.0.as_ref();
-        let _ =
-            actor
-                .lifecycle
-                .queue
-                .try_send(Change::Sample(publisher.source.0.key, parent, reply));
+        let _ = self
+            .0
+            .lifecycle
+            .queue
+            .try_send(Change::Sample(self.1.source.0.key, parent, reply));
         receipt
     }
 
@@ -477,6 +474,25 @@ impl Import {
 }
 
 impl PublicationActor {
+    fn imported_publisher(
+        &self,
+        emission: Emission,
+        incarnation: Option<NonZeroU64>,
+        initial_sequence: Option<u16>,
+    ) -> Option<Publisher> {
+        self.create_publisher(
+            emission,
+            incarnation.filter(|_| emission.profile() == Profile::Opaque),
+            initial_sequence,
+            emission
+                .portable_bytes
+                .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
+            None,
+            crate::route::fabric::network_repair::supports_media_refresh(emission.profile())
+                .then(|| RefreshSignal::Link(Default::default())),
+        )
+    }
+
     pub(crate) fn publisher(
         &self,
         emission: Emission,
@@ -1290,7 +1306,7 @@ impl Installed {
 struct Fanout {
     source: SourceKey,
     packet: SharedPacket,
-    projected: Option<u64>,
+    projected: u64,
     fills_hole: bool,
     dd: Option<Arc<Dd>>,
     peer: Option<PeerProof>,
@@ -1326,9 +1342,6 @@ impl Fanout {
                     continue;
                 }
             };
-            let Some(projected) = self.projected else {
-                continue;
-            };
             if !authority.is_live() {
                 continue;
             }
@@ -1339,7 +1352,7 @@ impl Fanout {
             let _queued = out.try_send(Delivery {
                 authority: authority.clone(),
                 packet: self.packet.clone(),
-                projected,
+                projected: self.projected,
                 fills_hole: self.fills_hole,
                 dd: self.dd.clone(),
             });

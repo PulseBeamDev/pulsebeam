@@ -34,14 +34,14 @@ pub(in crate::control) struct RegionalStream {
 pub(in crate::control) enum ReceivePath {
     Provisioned(Option<Member>),
     Routed(RegionalStream),
-    Protected(RegionalStream),
+    Protected(RegionalStream, Option<(NetworkId, NonZeroU32)>),
 }
 
 impl ReceivePath {
     fn member(self) -> Option<Member> {
         match self {
             Self::Provisioned(member) => member,
-            Self::Routed(link) | Self::Protected(link) => Some(link.member),
+            Self::Routed(link) | Self::Protected(link, _) => Some(link.member),
         }
     }
 
@@ -50,7 +50,14 @@ impl ReceivePath {
     }
 
     fn protected(self) -> bool {
-        matches!(self, Self::Protected(_))
+        matches!(self, Self::Protected(..))
+    }
+
+    fn transit(self) -> Option<(NetworkId, NonZeroU32)> {
+        match self {
+            Self::Protected(_, target) => target,
+            _ => None,
+        }
     }
 }
 
@@ -349,7 +356,7 @@ impl Links {
             && receive
                 .live
                 .as_ref()
-                .is_some_and(|live| matches!(live.path, ReceivePath::Routed(link) | ReceivePath::Protected(link) if link == sender))
+                .is_some_and(|live| matches!(live.path, ReceivePath::Routed(link) | ReceivePath::Protected(link, _) if link == sender))
         {
             self.retire_routed_wan_receive(upstream, receive.window);
         }
@@ -449,7 +456,7 @@ impl Links {
                     live.path.routed() && !live.path.protected() && live.source.lineage.is_some()
                 }
                 wan_host::SendPolicy::Protected { .. } => {
-                    live.path.protected() && live.addresses.is_empty()
+                    live.path.transit() == Some((peer, ack.window.ssrc()))
                 }
             }
             || ack.rtx.is_some() != live.rtx.is_some()
@@ -621,7 +628,7 @@ impl Links {
         } = spec;
         let publisher = source.publisher;
         if expires <= now
-            || (addresses.is_empty() && !path.protected())
+            || addresses.is_empty() != path.transit().is_some()
             || addresses.len() > crate::route::fabric::local::MAX_BRANCHES
             || !self.is_wan_peer(canonical_ingress)
             || (ordered && publisher.emission.profile() != fabric::Profile::Opaque)
@@ -638,6 +645,7 @@ impl Links {
         }
         let alternatives = path
             .member()
+            .filter(|_| path.transit().is_none())
             .map_or(0, |_| self.regional_receive_count(source, path.protected()));
         let warming = alternatives != 0;
         let peer = self.wan.get_mut(&network).ok_or(BindError::Closed)?;
@@ -667,6 +675,7 @@ impl Links {
                     && existing.source.publisher.incarnation == publisher.incarnation
                     && existing.source.window_start == source.window_start
                     && existing.path.protected() == path.protected()
+                    && existing.path.transit() == path.transit()
             })
         {
             return Err(BindError::Closed);
@@ -686,14 +695,24 @@ impl Links {
                         && receive.bindings.iter().any(|(_, cutoff)| cutoff.is_live())
                 })
                 .filter_map(|receive| receive.live.as_ref())
-                .find(|live| {
+                .filter(|live| {
                     live.source.room == source.room
                         && live.source.origin == source.origin
                         && live.source.publisher == publisher
                         && (source.origin.is_some() || live.canonical_ingress == canonical_ingress)
-                });
+                })
+                .min_by_key(|live| live.path.transit().is_some());
+            // A zero anchor can precede the first submission. A later sample
+            // is a high-water mark, not an origin.
+            let initial = (source.sequence_anchor == 0).then_some(0);
             match existing {
-                Some(live) => live.publication.clone(),
+                Some(live) if path.transit().is_none() && live.path.transit().is_none() => {
+                    live.publication.clone()
+                }
+                Some(live) => live
+                    .publication
+                    .independent(initial)
+                    .ok_or(BindError::Capacity)?,
                 None => {
                     let worker = addresses
                         .first()
@@ -704,9 +723,7 @@ impl Links {
                         publisher.publication,
                         publisher.emission,
                         publisher.incarnation,
-                        // A zero anchor can precede the first submission. A
-                        // later sample is a high-water mark, not an origin.
-                        (source.sequence_anchor == 0).then_some(0),
+                        initial,
                     )
                     .ok_or(BindError::Capacity)?
                 }
@@ -889,7 +906,11 @@ impl Links {
                 receive
                     .live
                     .as_ref()
-                    .filter(|live| live.path.protected() == protected && live.regional.is_some())
+                    .filter(|live| {
+                        live.path.transit().is_none()
+                            && live.path.protected() == protected
+                            && live.regional.is_some()
+                    })
                     .is_some_and(|live| {
                         let offered = live.source;
                         offered.room == source.room
@@ -1015,8 +1036,7 @@ impl Links {
         now: Instant,
     ) -> Option<LiveInput> {
         let route = self.routed_input(peer, ack.window, now)?;
-        (route.live.path.protected() && route.live.addresses.is_empty() && route.ack() == ack)
-            .then_some(route.live.input)
+        (route.live.path.transit().is_some() && route.ack() == ack).then_some(route.live.input)
     }
 
     pub(in crate::control) fn protected_wan_source(
