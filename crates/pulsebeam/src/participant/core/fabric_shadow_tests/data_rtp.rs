@@ -377,7 +377,41 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             subscriber.try_receive()
         })
         .unwrap();
-    authority.revoke();
+    let picture = || {
+        let mut batch = outgoing.batch();
+        for sequence in 1..=3 {
+            batch
+                .push(pulsebeam_rtc::ChannelPacket {
+                    sequence,
+                    marker: sequence == 3,
+                    payload: b"entry",
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        batch
+    };
+    let mut checks = 0;
+    let at = rx.at();
+    assert_eq!(
+        rx.rtc.send_rtp_data_batch(at, picture(), || {
+            checks += 1;
+            if checks == 2 {
+                authority.revoke();
+            }
+            held.authority.is_live()
+        }),
+        Err((1, WriteError::InvalidState))
+    );
+    assert_eq!(checks, 2);
+    for _ in 0..64 {
+        rx.step(|_, _| {});
+    }
+    let [first] = rx.pair.data_received.as_slice() else {
+        panic!("only the committed prefix may cross the channel")
+    };
+    assert_eq!(output.primary().parse(&first.data).unwrap().sequence, 1);
+    rx.pair.data_received.clear();
     assert!(!held.authority.is_live());
     assert_eq!(
         admit_channel(
@@ -394,6 +428,11 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     rx.rtc
         .cancel_data_channel_installation(at, outgoing.installation())
         .unwrap();
+    assert_eq!(
+        rx.rtc
+            .send_rtp_data_batch(at, picture(), || panic!("stale writer")),
+        Err((0, WriteError::InvalidState))
+    );
     assert_eq!(
         rx.rtc.send_rtp_data(
             at,

@@ -719,6 +719,24 @@ impl Association {
         }
     }
 
+    // The caller holds exclusive association access through submission. Include
+    // the last lifecycle ID, not the cursor after it: u64::MAX is usable once.
+    pub(crate) fn can_buffer(&self, count: usize, bytes: usize) -> bool {
+        self.next_lifecycle != 0
+            && count
+                .checked_sub(1)
+                .and_then(|last| u64::try_from(last).ok())
+                .and_then(|last| self.next_lifecycle.checked_add(last))
+                .is_some()
+            && self
+                .buffered_payload_bytes
+                .checked_add(bytes)
+                .is_some_and(|total| total <= self.max_buffered_bytes)
+            && count
+                .checked_mul(LIFECYCLE_BYTES)
+                .is_some_and(|extra| self.runtime_fits(extra))
+    }
+
     pub(crate) fn send_installed(
         &mut self,
         at: Instant,
@@ -775,14 +793,7 @@ impl Association {
             {
                 return Err(WriteError::InvalidRtp);
             }
-            if self
-                .buffered_payload_bytes
-                .checked_add(payload_bytes)
-                .is_none_or(|total| total > self.max_buffered_bytes)
-            {
-                return Err(WriteError::WouldBlock);
-            }
-            if !self.runtime_fits(LIFECYCLE_BYTES) {
+            if !self.can_buffer(1, payload_bytes) {
                 return Err(WriteError::WouldBlock);
             }
             let (ppid, payload) = match &message {
@@ -3347,7 +3358,16 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
+        assert!(left.can_buffer(2, left.max_buffered_bytes));
+        assert!(!left.can_buffer(2, left.max_buffered_bytes + 1));
+        assert!(!left.can_buffer(usize::MAX, 1));
+        let runtime = left.max_runtime_bytes;
+        left.max_runtime_bytes = left.runtime_bytes().unwrap() + LIFECYCLE_BYTES;
+        assert!(!left.can_buffer(2, 2));
+        assert!(left.can_buffer(1, 1));
+        left.max_runtime_bytes = runtime;
         left.next_lifecycle = u64::MAX;
+        assert!(!left.can_buffer(2, 2));
         left.send(now, id, DataMessage::Binary(Bytes::from_static(b"last")))
             .unwrap();
         assert_eq!(left.next_lifecycle, 0);

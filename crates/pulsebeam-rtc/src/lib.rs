@@ -36,7 +36,7 @@ mod test_support;
 pub use bootstrap::{
     CONTROL_MID, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream, UdpRtpParameters, UdpRtpRole,
 };
-pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel};
+pub use connection::{AcceptedConnection, RtcConnection, RtpDataBatch, RtpDataChannel};
 pub use id::{DataChannelId, SenderId};
 pub use io::*;
 pub use negotiation::ValidatedOffer;
