@@ -65,6 +65,7 @@ pub struct Emission {
     pub(crate) clock_rate: u32,
     pub(crate) service: pulsebeam_core::fabric::PacketService,
     pub(crate) require_capture_time: bool,
+    pub(crate) portable_bytes: Option<u16>,
 }
 
 impl Emission {
@@ -73,6 +74,7 @@ impl Emission {
         clock_rate: 90_000,
         service: pulsebeam_core::fabric::PacketService::Normal,
         require_capture_time: false,
+        portable_bytes: None,
         mask: 0,
         minimum_revision: 0,
         selectable: false,
@@ -100,6 +102,7 @@ impl Emission {
             clock_rate: profile.clock_rate(),
             service: profile.default_service(),
             require_capture_time: false,
+            portable_bytes: None,
             selectable: matches!(profile, Profile::H264 | Profile::Vp8 | Profile::Vp9)
                 && mask & bit(ExtensionKind::DependencyDescriptor) != 0,
         })
@@ -116,6 +119,9 @@ impl Emission {
         self.selectable = facts.require_descriptor;
         self.clock_rate = facts.clock_rate;
         self.require_capture_time = facts.require_capture_time;
+        if let Some(bytes) = facts.portable_bytes {
+            self.portable_bytes = Some(pulsebeam_proto::state::channel_limit(bytes)?);
+        }
         if facts.low_delay {
             self.service = pulsebeam_core::fabric::PacketService::LowDelay;
         }

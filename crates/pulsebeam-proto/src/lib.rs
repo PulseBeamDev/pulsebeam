@@ -27,21 +27,29 @@ pub mod state {
         }
     }
 
+    pub fn channel_limit(value: u32) -> Option<u16> {
+        u16::try_from(value)
+            .ok()
+            .filter(|bytes| (13..=crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES).contains(bytes))
+    }
     impl OpaqueOptions {
         pub fn topic(mode: DataDelivery) -> Self {
             Self {
                 topic_delivery: Some(mode.into()),
+                portable_bytes: Some(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into()),
                 ..Self::default()
             }
         }
         pub fn valid(self) -> bool {
-            self.topic_delivery.is_none_or(|mode| {
-                !self.require_descriptor
-                    && matches!(
-                        DataDelivery::try_from(mode),
-                        Ok(DataDelivery::Latest | DataDelivery::Lossy | DataDelivery::Ordered)
-                    )
-            })
+            self.portable_bytes
+                .is_none_or(|size| channel_limit(size).is_some())
+                && self.topic_delivery.is_none_or(|mode| {
+                    !self.require_descriptor
+                        && matches!(
+                            DataDelivery::try_from(mode),
+                            Ok(DataDelivery::Latest | DataDelivery::Lossy | DataDelivery::Ordered)
+                        )
+                })
         }
     }
 
@@ -50,43 +58,51 @@ pub mod state {
             Self {
                 clock_rate: 90_000,
                 topic_delivery: Some(mode.into()),
+                portable_bytes: Some(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into()),
                 ..Self::default()
             }
         }
     }
 
     impl SctpRtpInstance {
+        pub fn valid(&self) -> bool {
+            (2..u32::from(u16::MAX)).contains(&self.stream_id)
+                && self.primary != 0
+                && self.rtcp_sender != 0
+                && self.primary != self.rtcp_sender
+        }
+        pub fn install(self, clock_rate: u32, packet_bytes: u16) -> SctpRtpParameters {
+            SctpRtpParameters {
+                clock_rate,
+                packet_bytes: packet_bytes.into(),
+                instance: Some(self),
+            }
+        }
+    }
+
+    impl SctpRtpParameters {
         pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
-            use crate::data_endpoint::{
-                SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
-            };
-            if !(2..u32::from(u16::MAX)).contains(&self.stream_id)
-                || self.primary == self.rtcp_sender
-            {
+            let instance = self.instance.filter(SctpRtpInstance::valid)?;
+            if !matches!(self.clock_rate, 48_000 | 90_000) {
                 return None;
             }
-            Some(SctpRtpScope {
-                ssrc: core::num::NonZeroU32::new(self.primary)?,
-                rtcp_sender: core::num::NonZeroU32::new(self.rtcp_sender)?,
-                payload_type: SCTP_RTP_PAYLOAD_TYPE,
-                plaintext_bytes: SCTP_RTP_PLAINTEXT_BYTES,
+            Some(crate::data_endpoint::SctpRtpScope {
+                stream_id: u16::try_from(instance.stream_id).ok()?,
+                ssrc: core::num::NonZeroU32::new(instance.primary)?,
+                rtcp_sender: core::num::NonZeroU32::new(instance.rtcp_sender)?,
+                payload_type: crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+                plaintext_bytes: channel_limit(self.packet_bytes)?,
             })
         }
-
         pub fn from_track(binding: &TrackBinding) -> Option<Self> {
-            use track_binding::Transport;
             match binding.transport.as_ref()? {
-                Transport::Sctp(parameters) => parameters.instance,
+                track_binding::Transport::Sctp(parameters) => Some(*parameters),
                 _ => None,
             }
         }
-
-        pub fn track_binding(self, clock_rate: u32) -> TrackBinding {
+        pub fn track_binding(self) -> TrackBinding {
             TrackBinding {
-                transport: Some(track_binding::Transport::Sctp(SctpRtpParameters {
-                    clock_rate,
-                    instance: Some(self),
-                })),
+                transport: Some(track_binding::Transport::Sctp(self)),
             }
         }
     }

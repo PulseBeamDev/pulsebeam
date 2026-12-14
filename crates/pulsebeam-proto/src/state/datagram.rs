@@ -175,12 +175,12 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
                     (Some(Action::Publication(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
                             && value.opaque.is_some()
-                            && instance.rtp_scope().is_some()
+                            && instance.valid()
                     }
                     (Some(Action::Subscription(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
                             && value.settings.is_some_and(|settings| matches!(settings.receive, None | Some(resource_settings::Receive::Video(_))))
-                            && instance.rtp_scope().is_some()
+                            && instance.valid()
                     }
                     (_, Some(Attachment::Sctp(_))) => false,
                 }
@@ -1272,6 +1272,15 @@ mod tests {
             1;
             MAX_CATALOG_CURSOR_BYTES - excess
         ]));
+        // Shrinking the cursor can also shorten its Protobuf length varint.
+        let remaining = MAX_CONTROL_BYTES - result.encoded_len();
+        if let Some(Outcome::Page(ControlCatalogPage {
+            progress: Some(Progress::NextCursor(cursor)),
+            ..
+        })) = result.outcome.as_mut()
+        {
+            cursor.resize(cursor.len() + remaining, 1);
+        }
         let exact = encode_catalog_result(&result, usize::MAX).unwrap();
         assert_eq!(exact.len(), MAX_CONTROL_BYTES);
         assert_eq!(decode_catalog_result(&exact, usize::MAX).unwrap(), result);

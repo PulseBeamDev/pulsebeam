@@ -129,6 +129,9 @@ pub fn validate_track(track: &Track) -> Result {
         }
         track::Kind::Data(data)
             if matches!(data.clock_rate, 48_000 | 90_000)
+                && data
+                    .portable_bytes
+                    .is_none_or(|bytes| super::channel_limit(bytes).is_some())
                 && (!data.require_descriptor || data.dependency_descriptor)
                 && (!data.require_capture_time || data.capture_time)
                 && data.topic_delivery.is_none_or(|hint| {
@@ -266,13 +269,7 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
 fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
     match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::Sctp(sctp))
-            if kind == TrackKind::Data
-                && matches!(sctp.clock_rate, 48_000 | 90_000)
-                && sctp
-                    .instance
-                    .as_ref()
-                    .and_then(SctpRtpInstance::rtp_scope)
-                    .is_some() =>
+            if kind == TrackKind::Data && sctp.rtp_scope().is_some() =>
         {
             Ok(())
         }

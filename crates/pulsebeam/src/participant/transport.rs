@@ -42,9 +42,8 @@ fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
 }
 
 fn fabric_wire(
-    parameters: pulsebeam_proto::state::SctpRtpInstance,
+    scope: pulsebeam_proto::data_endpoint::SctpRtpScope,
 ) -> Option<pulsebeam_rtc::ChannelWire> {
-    let scope = parameters.rtp_scope()?;
     let primary = pulsebeam_rtc::PrimaryRtp::new(
         scope.ssrc.get(),
         scope.payload_type,
@@ -59,9 +58,9 @@ fn fabric_wire(
 
 pub(super) fn fabric_data_config(
     direction: pulsebeam_rtc::RtpDirection,
-    parameters: pulsebeam_proto::state::SctpRtpInstance,
+    parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
 ) -> Option<pulsebeam_rtc::DataChannelConfig> {
-    let stream = u16::try_from(parameters.stream_id).ok()?;
+    let stream = parameters.stream_id;
     Some(pulsebeam_rtc::DataChannelConfig {
         protocol: "".into(),
         framing: pulsebeam_rtc::DataChannelFraming::Primary(direction, fabric_wire(parameters)?),
@@ -665,7 +664,7 @@ impl RtcDriver {
     pub(super) fn install_fabric_data(
         &mut self,
         direction: pulsebeam_rtc::RtpDirection,
-        parameters: pulsebeam_proto::state::SctpRtpInstance,
+        parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     ) -> Result<pulsebeam_rtc::DataChannelInstallation, super::policy::ExecutionFailureKind> {
         use super::policy::ExecutionFailureKind;
         let config =
@@ -680,9 +679,9 @@ impl RtcDriver {
     pub(super) fn bind_rtp_data(
         &self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        parameters: pulsebeam_proto::state::SctpRtpInstance,
+        parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
-        if parameters.stream_id != u32::from(installation.channel().value()) {
+        if parameters.stream_id != installation.channel().value() {
             return None;
         }
         self.rtc

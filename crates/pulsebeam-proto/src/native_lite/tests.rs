@@ -116,6 +116,7 @@ fn web_template_uses_only_the_applied_rtp_envelope() {
     );
     let mut browser = WebResourceBootstrap {
         generation: 1_u64.try_into().unwrap(),
+        sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
         media_packet_bytes: 1216_u16.try_into().unwrap(),
         profiles: vec![RtpProfile {
             payload_type: 45,
@@ -238,6 +239,7 @@ fn channel_templates_are_scoped_by_direction_and_clock_not_sdp_payload_type() {
     sdp.payload_type = crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE;
     let mut browser = WebResourceBootstrap {
         generation: 1_u64.try_into().unwrap(),
+        sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
         media_packet_bytes: 1216_u16.try_into().unwrap(),
         profiles: vec![sdp],
     };
@@ -266,6 +268,11 @@ fn channel_templates_are_scoped_by_direction_and_clock_not_sdp_payload_type() {
             }
         }
     }
+    for (size, valid) in [(1036, true), (1058, true), (1059, false), (12, false)] {
+        browser.sctp_packet_bytes = std::num::NonZeroU16::new(size).unwrap();
+        assert_eq!(browser.applied_profiles().is_ok(), valid);
+    }
+    browser.sctp_packet_bytes = std::num::NonZeroU16::new(1058).unwrap();
     let channel = browser.profiles[1].clone();
     browser.profiles[1].header_extensions[0] = channel.header_extensions[1].clone();
     assert!(browser.applied_profiles().is_err());
@@ -324,6 +331,7 @@ fn opaque_choices_are_independent_of_the_sampling_clock() {
     let mut data = opaque(1, Direction::ClientToEdge);
     let budget = std::num::NonZeroUsize::new(1216).unwrap();
     let requirements = OpaqueRequirements {
+        portable_bytes: None,
         service: OpaqueService::LowDelay,
         forwarding: OpaqueForwarding::Described,
         capture_time: true,

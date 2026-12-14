@@ -9,7 +9,7 @@ use pulsebeam_core::rtp_wire::channel::{ChannelMessage, ChannelWire, RtpDirectio
 pub(in crate::agent) struct Channel {
     id: ChannelId,
     generation: Generation,
-    binding: state::SctpRtpInstance,
+    binding: state::SctpRtpParameters,
     wire: ChannelWire,
 }
 
@@ -17,7 +17,7 @@ impl Channel {
     pub(super) fn prepare(
         id: ChannelId,
         generation: Generation,
-        binding: state::SctpRtpInstance,
+        binding: state::SctpRtpParameters,
         prepared: &PreparedDataChannel,
     ) -> Option<Self> {
         let scope = binding.rtp_scope()?;
@@ -25,7 +25,7 @@ impl Channel {
             || !prepared.negotiated
             || prepared.ordered
             || prepared.reliability != DataChannelReliability::MaxRetransmits(0)
-            || u32::from(prepared.stream_id) != binding.stream_id
+            || prepared.stream_id != scope.stream_id
         {
             return None;
         }
@@ -50,7 +50,7 @@ impl Channel {
     pub(super) fn matches_binding(
         self,
         generation: Generation,
-        binding: state::SctpRtpInstance,
+        binding: state::SctpRtpParameters,
     ) -> bool {
         self.generation == generation && self.binding == binding
     }

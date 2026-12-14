@@ -82,7 +82,8 @@ pub(crate) fn sctp_binding(stream: u32) -> wire::TrackBinding {
         primary: 3,
         rtcp_sender: 99,
     }
-    .track_binding(90_000)
+    .install(90_000, 1058)
+    .track_binding()
 }
 
 pub(crate) fn execution_handoff(
@@ -108,6 +109,7 @@ pub(crate) fn web_bootstrap(
 ) -> pulsebeam_proto::native_lite::WebResourceBootstrap {
     pulsebeam_proto::native_lite::WebResourceBootstrap {
         generation: std::num::NonZeroU64::MIN,
+        sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
         media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
         profiles,
     }

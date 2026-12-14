@@ -70,6 +70,16 @@ pub(crate) fn publication(
     }
     let opaque = options
         .map(|request| {
+            if let Some(limit) = request.portable_bytes
+                && pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+                    wire::channel_limit(limit).ok_or(Unsupported)?,
+                    request.require_descriptor,
+                    request.require_capture_time.then_some(16),
+                )
+                .is_none_or(|n| n == 0)
+            {
+                return Err(Unsupported);
+            }
             let codec = parameters.codec.as_ref().ok_or(Unsupported)?;
             request
                 .admit(
@@ -344,6 +354,7 @@ mod tests {
                     && facts.topic_delivery.is_none()
             );
             let described = wire::OpaqueOptions {
+                portable_bytes: None,
                 low_delay: true,
                 require_descriptor: true,
                 require_capture_time: true,

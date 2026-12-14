@@ -1099,6 +1099,7 @@ impl Track {
         Self::native_data_publication(meta, lane, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn native_data_publication(
         meta: TrackMeta,
         lane: DataLane,
@@ -1549,7 +1550,7 @@ mod data_track {
     }
 
     impl DataLane {
-        pub(super) fn topic_facts(self) -> pulsebeam_proto::state::DataTrack {
+        pub(crate) fn topic_facts(self) -> pulsebeam_proto::state::DataTrack {
             use pulsebeam_proto::state::{DataDelivery, DataTrack};
             DataTrack::topic(match self {
                 Self::Latest => DataDelivery::Latest,

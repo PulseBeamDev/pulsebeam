@@ -115,7 +115,7 @@ pub(crate) enum ReceiveTransport {
 }
 
 pub(crate) struct FabricDataReceiver {
-    pub(crate) parameters: wire::SctpRtpInstance,
+    pub(crate) parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     pub(crate) incarnation: Option<std::num::NonZeroU64>,
 }
 
@@ -196,19 +196,21 @@ fn receiver(
                 return Err(wire::FailureCode::Incompatible);
             }
             let parameters = parameters
-                .instance
-                .as_ref()
+                .rtp_scope()
                 .ok_or(wire::FailureCode::InvalidConfiguration)?;
+            if data
+                .portable_bytes
+                .is_none_or(|limit| limit > u32::from(parameters.plaintext_bytes))
+            {
+                return Err(wire::FailureCode::Incompatible);
+            }
             let incarnation = match source.fabric_data_source() {
                 Some(source) if web => Some(source),
                 None if data.clock_rate == 90_000 && !data.require_descriptor => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
-            if parameters.rtp_scope().is_none() {
-                return Err(wire::FailureCode::InvalidConfiguration);
-            }
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
-                parameters: *parameters,
+                parameters,
                 incarnation,
             })))
         }
@@ -275,7 +277,7 @@ fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire:
 pub(crate) struct DataPublication {
     pub(crate) track_id: TrackId,
     pub(crate) lane: DataLane,
-    pub(crate) parameters: wire::SctpRtpInstance,
+    pub(crate) parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     pub(crate) enabled: bool,
 }
 
@@ -348,17 +350,13 @@ pub(crate) fn publication(
                 return Err(wire::FailureCode::Incompatible);
             }
             let parameters = parameters
-                .instance
-                .as_ref()
+                .rtp_scope()
                 .ok_or(wire::FailureCode::InvalidConfiguration)?;
-            if parameters.rtp_scope().is_none() {
-                return Err(wire::FailureCode::InvalidConfiguration);
-            }
             Publication::Data(Box::new(DataPublication {
                 track_id: TrackId::new(&declaration.track_id)
                     .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
                 lane,
-                parameters: *parameters,
+                parameters,
                 enabled,
             }))
         }

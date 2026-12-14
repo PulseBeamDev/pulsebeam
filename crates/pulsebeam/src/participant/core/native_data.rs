@@ -7,6 +7,7 @@ use crate::control::native::{
     ExecutionDeferral, Preparation, PreparedResource, Publication, ResourceExecution,
 };
 use crate::participant::policy::{ExecutionFailure, ExecutionFailureKind, ExecutionScope};
+#[cfg(test)]
 use pulsebeam_proto::state as wire;
 
 #[cfg(test)]
@@ -128,7 +129,7 @@ impl DirectDataSource {
 
 struct DataPublication {
     channel: crate::media::ChannelId,
-    parameters: wire::SctpRtpInstance,
+    parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     lane: DataLane,
     meta: track::TrackMeta,
     admitted: bool,
@@ -654,7 +655,7 @@ impl Connection {
         crate::fabric::Source,
     )> {
         let publication = self.native_data.publications.get(&reference)?;
-        let scope = publication.parameters.rtp_scope()?;
+        let scope = publication.parameters;
         let source = publication.direct.as_ref()?.publisher.source();
         Some((
             publication.meta.clone(),
@@ -747,11 +748,9 @@ impl Connection {
         publication.enabled = enabled;
         publication.preparation = None;
         let first_admission = publication.admit();
-        let track = Track::native_data_publication(
-            publication.meta.clone(),
-            publication.lane,
-            Some(source),
-        );
+        let mut facts = publication.lane.topic_facts();
+        facts.portable_bytes = Some(publication.parameters.plaintext_bytes.into());
+        let track = Track::opaque(publication.meta.clone(), facts, Some(source));
         if first_admission {
             events.publish_track(track.clone());
         }

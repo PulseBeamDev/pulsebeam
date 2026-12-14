@@ -5,6 +5,24 @@ use crate::{
     rtcp::{self, ReportBlock, SenderReport},
 };
 
+/// An output can attach a full DD structure even when this packet only used a template ID.
+/// Both channel metadata fields use RFC 8285 two-byte elements, independent of UDP IDs.
+pub fn projected_payload_budget(
+    packet_bytes: u16,
+    descriptor: bool,
+    capture_time: Option<usize>,
+) -> Option<usize> {
+    if capture_time.is_some_and(|len| !matches!(len, 8 | 16)) {
+        return None;
+    }
+    let extensions = descriptor
+        .then_some((1, crate::dd::MAX_DD_LEN))
+        .into_iter()
+        .chain(capture_time.map(|len| (2, len)));
+    let header = super::PacketLayout::new(0, extensions, super::RtpExtensionForm::TwoByte)?;
+    usize::from(packet_bytes).checked_sub(header.wire_bytes())
+}
+
 /// Primary direction relative to one end of the association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RtpDirection {

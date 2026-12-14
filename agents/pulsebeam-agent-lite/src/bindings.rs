@@ -188,6 +188,24 @@ fn has_metadata(
             }))
 }
 
+fn portable_limit(extensions: &[RtpExtension], facts: Option<&DataTrack>) -> Option<usize> {
+    let Some(bytes) = facts.and_then(|data| data.portable_bytes) else {
+        return Some(usize::MAX);
+    };
+    let dd = extensions
+        .iter()
+        .any(|ext| ext.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI);
+    let capture = extensions
+        .iter()
+        .find(|ext| ext.uri.as_ref() == ABS_CAPTURE_TIME_URI)
+        .map(|ext| ext.value.len());
+    pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+        pulsebeam_proto::state::channel_limit(bytes)?,
+        dd,
+        capture,
+    )
+}
+
 /// One normalized primary. The immutable bytes can be shared with independent consumers.
 pub struct Primary<'a> {
     pub scope: MediaScope,
@@ -243,14 +261,19 @@ impl<'a> Sender<'a> {
         self
     }
 
+    /// Smaller of the protected path budget and any requested cross-carrier ceiling.
+    /// A projected descriptor may attach a full template even on a short input.
     pub fn payload_budget(&self, extensions: &[RtpExtension]) -> Option<usize> {
         let installed = self.installed.as_ref()?;
         if !has_metadata(installed.instance, installed.facts, extensions) {
             return None;
         }
-        installed
-            .rtp
-            .udp_payload_budget(installed.instance.primary, extensions, self.max_udp_bytes)
+        let udp = installed.rtp.udp_payload_budget(
+            installed.instance.primary,
+            extensions,
+            self.max_udp_bytes,
+        )?;
+        Some(udp.min(portable_limit(extensions, installed.facts)?))
     }
 
     /// Wake the shared pump on this deadline or on new input.
@@ -284,6 +307,14 @@ impl<'a> Sender<'a> {
                 packet,
             });
         }
+        if portable_limit(&packet.extensions, facts)
+            .is_none_or(|budget| packet.payload.len() > budget)
+        {
+            return Err(RejectedRtp {
+                packet,
+                reason: WriteError::RtpTooLarge,
+            });
+        }
         let prepared = self
             .rtc
             .prepare_rtp_bounded(
@@ -311,8 +342,7 @@ impl<'a> Sender<'a> {
         self.ready(at, packet).map(Ready::submit)
     }
 
-    /// Submit one topic fragment that also fits an RTP-over-SCTP subscriber.
-    /// UDP-only applications can use the full payload budget with `message::Sender::try_send`.
+    /// Submit one fragment using the installed size contract. Topics reserve cross-carrier space.
     /// On backpressure the message retains its cursor. Drive the pump before retrying.
     pub fn submit_message(
         self,
@@ -320,13 +350,7 @@ impl<'a> Sender<'a> {
         elapsed: Duration,
         sender: &mut message::Sender,
     ) -> Result<message::SendStep, WriteError> {
-        const TOPIC_PAYLOAD: usize = pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES
-            as usize
-            - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES;
-        let budget = self
-            .payload_budget(&[])
-            .ok_or(WriteError::InvalidState)?
-            .min(TOPIC_PAYLOAD);
+        let budget = self.payload_budget(&[]).ok_or(WriteError::InvalidState)?;
         sender.try_send(elapsed, budget, |fragment| {
             self.submit(
                 at,

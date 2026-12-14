@@ -16,7 +16,7 @@ pub(super) struct PayloadChannel {
     pub state: PayloadState,
     pub restart: bool,
     pub offer: Option<Offer>,
-    pub(super) instance: state::SctpRtpInstance,
+    pub(super) parameters: state::SctpRtpParameters,
     pub(super) rtp_receiver: Option<Box<rtp::Receiver>>,
     pub(super) sender: Option<Box<rtp::Sender>>,
 }
@@ -51,7 +51,7 @@ impl PayloadChannel {
         if self.sender.is_some() && !self.current_data_publisher(generation, live) {
             return None;
         }
-        rtp::Channel::prepare(channel, generation, self.instance, prepared?)
+        rtp::Channel::prepare(channel, generation, self.parameters, prepared?)
     }
 
     pub(super) fn current_data_publisher(
@@ -63,7 +63,7 @@ impl PayloadChannel {
             && self
                 .sender
                 .as_ref()
-                .is_some_and(|sender| sender.channel.matches_binding(generation, self.instance))
+                .is_some_and(|sender| sender.channel.matches_binding(generation, self.parameters))
     }
 
     pub(super) fn settle_data_sender(&mut self, now: Duration, retiring: bool) {
@@ -92,7 +92,7 @@ impl PayloadChannel {
     }
 
     fn binding(&self) -> state::TrackBinding {
-        self.instance.track_binding(90_000)
+        self.parameters.track_binding()
     }
 }
 
@@ -668,7 +668,8 @@ fn payload(
             stream_id: u32::from(stream),
             primary,
             rtcp_sender: primary | (1 << 31),
-        };
+        }
+        .install(90_000, session.state.sctp_packet_bytes());
         session.payloads.insert(
             channel,
             PayloadChannel {
@@ -678,7 +679,7 @@ fn payload(
                 state: PayloadState::Active,
                 restart: false,
                 offer,
-                instance: parameters,
+                parameters,
                 rtp_receiver: None,
                 sender: None,
             },
@@ -2270,7 +2271,7 @@ impl Agent {
                         {
                             if installed_data_source(&active.state, physical).is_some() {
                                 if physical.rtp_receiver.is_none() {
-                                    let parameters = physical.instance;
+                                    let parameters = physical.parameters;
                                     physical.rtp_receiver = active
                                         .data_preparations
                                         .get(&channel)
@@ -2289,8 +2290,8 @@ impl Agent {
                             }
                             let retired_current = retired_binding
                                 .as_deref()
-                                .and_then(state::SctpRtpInstance::from_track)
-                                == Some(physical.instance);
+                                .and_then(state::SctpRtpParameters::from_track)
+                                == Some(physical.parameters);
                             if evaluates_current || retired_current {
                                 physical.clear_receiver();
                             }

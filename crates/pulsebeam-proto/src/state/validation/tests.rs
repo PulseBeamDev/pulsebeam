@@ -26,7 +26,8 @@ fn publication() -> ResourceSpec {
                         primary: 1,
                         rtcp_sender: 99,
                     }
-                    .track_binding(90_000),
+                    .install(90_000, 1058)
+                    .track_binding(),
                 ),
             })),
         })),
@@ -45,7 +46,7 @@ fn sctp_coordinates_are_independent_of_topic_delivery() {
             panic!("DATA fixture")
         };
         data.opaque = Some(crate::state::OpaqueOptions::topic(delivery));
-        data.binding = Some(parameters.track_binding(90_000));
+        data.binding = Some(parameters.install(90_000, 1058).track_binding());
         spec
     }
     let fmt = SctpRtpInstance {
@@ -55,8 +56,9 @@ fn sctp_coordinates_are_independent_of_topic_delivery() {
     };
     let requested = specification(fmt, DataDelivery::Lossy);
     assert_eq!(
-        fmt.rtp_scope(),
+        fmt.install(90_000, 1058).rtp_scope(),
         Some(crate::data_endpoint::SctpRtpScope {
+            stream_id: 7,
             ssrc: core::num::NonZeroU32::new(3).unwrap(),
             rtcp_sender: core::num::NonZeroU32::new(99).unwrap(),
             payload_type: 110,

@@ -313,7 +313,18 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert_eq!(live.rtp.extensions[0].id, 3);
     assert_eq!(scope, live.scope);
     assert!(bindings.authorizes(scope));
-    assert!(bindings.sender(scope).payload_budget(&[]).is_some());
+    let budget = bindings.sender(scope).payload_budget(&[]).unwrap();
+    assert_eq!(budget, 1046);
+    let over = RtpPayload {
+        timestamp: 87,
+        marker: true,
+        payload: vec![1; budget + 1].into(),
+        extensions: Vec::new(),
+    };
+    let refused = bindings.sender(scope).submit(at, over.clone()).unwrap_err();
+    assert_eq!(refused.reason, WriteError::RtpTooLarge);
+    assert_eq!(refused.packet, over);
+    assert_eq!(bindings.sender(scope).payload_budget(&[]), Some(budget));
     for inner in [
         Event::KeyframeRequested {
             ssrc: actual.primary,

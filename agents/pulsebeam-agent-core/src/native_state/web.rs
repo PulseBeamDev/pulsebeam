@@ -97,7 +97,10 @@ fn intent(
                 )
                 .map_err(|_| invalid.clone())?;
             let instance = parameters.instance.ok_or_else(|| invalid.clone())?;
-            instance.rtp_scope().ok_or_else(|| invalid.clone())?;
+            parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
+            if parameters.packet_bytes != u32::from(bootstrap.sctp_packet_bytes.get()) {
+                return Err(invalid);
+            }
             (
                 profile.id,
                 binding_id.is_none().then_some(Attachment::Sctp(instance)),
@@ -141,6 +144,9 @@ impl WebResources {
     }
 }
 impl NativeState {
+    pub(crate) fn sctp_packet_bytes(&self) -> u16 {
+        self.web.bootstrap.sctp_packet_bytes.get()
+    }
     pub(crate) fn catalog_control(&self) -> &ResourceControl {
         &self.web.control
     }

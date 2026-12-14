@@ -166,6 +166,8 @@ message DataTrack {
   bool refreshable = 7;
   // Only for the optional whole-stream topic consumer. Not a subscription key.
   optional DataDelivery topic_delivery = 8;
+  // Maximum projected channel packet, including DD template attachment. Absent for UDP-only.
+  optional uint32 portable_bytes = 9;
 }
 
 enum DataDelivery {
@@ -264,6 +266,8 @@ message OpaqueOptions {
   bool require_capture_time = 3;
   bool refreshable = 4;
   optional DataDelivery topic_delivery = 5;
+  // Maximum projected channel packet, including DD template attachment. Absent for UDP-only.
+  optional uint32 portable_bytes = 6;
 }
 
 message DataPublication {
@@ -431,6 +435,7 @@ message TrackBinding {
 message SctpRtpParameters {
   uint32 clock_rate = 1;
   SctpRtpInstance instance = 2;
+  uint32 packet_bytes = 3; // Expanded from the accepted association, never a cold attachment.
 }
 
 // One negotiated unordered payload channel. Stream 1 carries resource control.

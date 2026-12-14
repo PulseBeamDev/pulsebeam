@@ -696,6 +696,11 @@ impl Association {
         Ok(())
     }
 
+    pub(crate) fn message_limit(&self) -> usize {
+        self.max_inbound_message_bytes
+            .min(self.max_outbound_message_bytes)
+    }
+
     pub(crate) fn primary(
         &self,
         installation: DataChannelInstallation,

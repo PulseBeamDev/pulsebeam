@@ -3932,6 +3932,9 @@ impl ControllerActor {
                     let profiles = super::rtp::web::bootstrap(
                         state.connection_id,
                         std::mem::take(&mut rtc.rtp_templates),
+                        rtc.connection
+                            .data_message_limit()
+                            .ok_or(NegotiatorError::InvalidResources)?,
                     )
                     .map_err(|_| NegotiatorError::InvalidResources)?;
                     StagedAnswer::Web {

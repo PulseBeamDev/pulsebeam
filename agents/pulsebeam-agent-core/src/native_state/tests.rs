@@ -16,6 +16,7 @@ fn client(profiles: Vec<RtpProfile>) -> NativeState {
         1,
         WebResourceBootstrap {
             generation: NonZeroU64::new(17).unwrap(),
+            sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
             media_packet_bytes: NonZeroU16::new(1200).unwrap(),
             profiles,
         },
@@ -671,7 +672,8 @@ fn binding(stream: u32) -> wire::TrackBinding {
         primary: stream,
         rtcp_sender: 99,
     }
-    .track_binding(90_000)
+    .install(90_000, 1058)
+    .track_binding()
 }
 
 fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {

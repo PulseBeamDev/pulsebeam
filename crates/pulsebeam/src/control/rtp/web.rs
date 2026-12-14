@@ -84,6 +84,7 @@ pub(crate) fn resolve_media(
 
 pub(crate) fn resolve_sctp(
     profile: &RtpProfile,
+    budget: std::num::NonZeroUsize,
     intent: &wire::ControlIntent,
     attachment: Option<&wire::SctpRtpInstance>,
     installed: Option<&wire::SctpRtpParameters>,
@@ -112,8 +113,15 @@ pub(crate) fn resolve_sctp(
         }
         _ => return Err(Invalid),
     };
-    instance.rtp_scope().ok_or(Invalid)?;
-    let binding = Some(instance.track_binding(clock_rate));
+    let parameters = instance.install(
+        clock_rate,
+        u16::try_from(budget.get()).map_err(|_| Invalid)?,
+    );
+    parameters.rtp_scope().ok_or(Invalid)?;
+    if installed.is_some_and(|old| *old != parameters) {
+        return Err(Invalid);
+    }
+    let binding = Some(parameters.track_binding());
     let declaration = match action {
         Action::Publication(publication) => Declaration::Publication(wire::PublicationSpec {
             track_id: publication.name.clone(),
@@ -139,6 +147,7 @@ pub(crate) fn resolve_sctp(
 pub(crate) fn bootstrap(
     connection: crate::entity::ConnectionId,
     templates: Vec<RtpTemplate>,
+    channel_limit: usize,
 ) -> Result<WebResourceBootstrap, InvalidProfile> {
     let [_, _, _, _, _, _, _, _, a, b, c, d, e, f, g, h] = *connection.as_bytes();
     let generation =
@@ -212,6 +221,12 @@ pub(crate) fn bootstrap(
     let bootstrap = WebResourceBootstrap {
         generation,
         media_packet_bytes,
+        sctp_packet_bytes: NonZeroU16::new(
+            u16::try_from(channel_limit)
+                .unwrap_or(u16::MAX)
+                .min(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
+        )
+        .ok_or(InvalidProfile)?,
         profiles,
     };
     bootstrap.applied_profiles()?;

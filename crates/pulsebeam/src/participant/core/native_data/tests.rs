@@ -312,7 +312,8 @@ fn declaration() -> wire::ResourceSpec {
                             primary: 1,
                             rtcp_sender: 99,
                         }
-                        .track_binding(90_000),
+                        .install(90_000, 1058)
+                        .track_binding(),
                     ),
                 })),
             },
@@ -336,6 +337,7 @@ fn retain_publication(
         primary: 1,
         rtcp_sender: 99,
     };
+    let parameters = parameters.install(90_000, 1058).rtp_scope().unwrap();
     let installation = participant
         .transport
         .install_fabric_data(pulsebeam_rtc::RtpDirection::Receive, parameters)
@@ -391,7 +393,8 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
         rtcp_sender: 99,
     };
     data.opaque = Some(wire::OpaqueOptions::topic(wire::DataDelivery::Latest));
-    data.binding = Some(parameters.track_binding(90_000));
+    data.binding = Some(parameters.install(90_000, 1058).track_binding());
+    let parameters = parameters.install(90_000, 1058).rtp_scope().unwrap();
 
     participant.change(1, 1, Some(spec), &mut sink);
     let pending = participant

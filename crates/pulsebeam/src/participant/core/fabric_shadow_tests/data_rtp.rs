@@ -158,12 +158,13 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         primary: 66,
         rtcp_sender: 99,
     };
-    let input_scope = parameters.rtp_scope().unwrap();
+    let input_scope = parameters.install(90_000, 1058).rtp_scope().unwrap();
     let output_scope = SctpRtpInstance {
         primary: 77,
         rtcp_sender: 98,
         ..parameters
     }
+    .install(90_000, 1058)
     .rtp_scope()
     .unwrap();
     let wire = |scope: pulsebeam_proto::data_endpoint::SctpRtpScope| {

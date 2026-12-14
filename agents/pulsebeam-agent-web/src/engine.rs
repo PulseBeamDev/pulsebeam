@@ -1536,7 +1536,7 @@ mod tests {
                         "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
                         "profile": "pulsebeam.media.v1", "rtp_capabilities": {},
                         "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer",
-                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": RtpProfile::sctp_templates(0).unwrap() }
+                        "resources": { "generation": 1, "media_packet_bytes": 1200, "sctp_packet_bytes":1058, "profiles": RtpProfile::sctp_templates(0).unwrap() }
                     }))
                     .unwrap(),
                 },

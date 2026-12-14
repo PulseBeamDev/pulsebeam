@@ -776,7 +776,8 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
                             primary: 1,
                             rtcp_sender: 99,
                         }
-                        .track_binding(90_000),
+                        .install(90_000, 1058)
+                        .track_binding(),
                     ),
                 })),
             },
@@ -792,7 +793,11 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
         primary: 3,
         rtcp_sender: 99,
     };
-    let sctp = parameters.track_binding(90_000).transport.unwrap();
+    let sctp = parameters
+        .install(90_000, 1058)
+        .track_binding()
+        .transport
+        .unwrap();
     let spec = |delivery: wire::DataDelivery, transport| {
         let mut spec = publication("events", true);
         let Some(wire::resource_spec::Declaration::Publication(publication)) =
@@ -815,7 +820,10 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
     else {
         panic!("DATA execution plan")
     };
-    assert_eq!(data.parameters, parameters);
+    assert_eq!(
+        data.parameters,
+        parameters.install(90_000, 1058).rtp_scope().unwrap()
+    );
     assert!(
         crate::control::native::publication(&spec(wire::DataDelivery::Latest, sctp.clone()), None)
             .is_ok()
@@ -835,7 +843,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
     assert!(
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
         ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data)), .. }
-            if data.parameters == parameters)
+            if data.parameters == parameters.install(90_000,1058).rtp_scope().unwrap())
     );
 }
 
@@ -1437,6 +1445,25 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             observed.kind,
             Some(wire::track::Kind::Data(wire::DataTrack::topic(expected)))
         );
+        let compatible = subscription(&observed.publication_id);
+        let mut smaller = compatible.clone();
+        let Some(wire::resource_spec::Declaration::Subscription(sub)) = &mut smaller.declaration
+        else {
+            panic!()
+        };
+        let Some(wire::track_binding::Transport::Sctp(parameters)) =
+            &mut sub.binding.as_mut().unwrap().transport
+        else {
+            panic!()
+        };
+        parameters.packet_bytes = 1036;
+        let admit = |spec| crate::control::native::receiver(spec, &source, &observed, None, true);
+        assert!(admit(&compatible).is_ok());
+        assert!(matches!(
+            admit(&smaller),
+            Err(wire::FailureCode::Incompatible)
+        ));
+        assert!(admit(&compatible).is_ok());
         let descriptor = observed;
         let mut spec = publication(&label, true);
         let Some(wire::resource_spec::Declaration::Publication(declaration)) =

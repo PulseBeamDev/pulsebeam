@@ -556,6 +556,7 @@ async fn raw_tracks(
             },
             pulsebeam_agent_lite::native_lite::OpaqueClock::Khz90,
             OpaqueRequirements {
+                portable_bytes: timed.then(|| std::num::NonZeroU16::new(1040).unwrap()),
                 refreshable: timed,
                 capture_time: timed,
                 ..Default::default()
@@ -594,14 +595,29 @@ async fn raw_tracks(
         let budget = sender
             .payload_budget(&extensions)
             .context("opaque packet budget")?;
-        ensure!(budget > usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES));
+        if timed {
+            // One two-byte ACT element occupies three aligned words.
+            ensure!(budget == 1040 - 12 - 4 - 12);
+        } else {
+            ensure!(budget > usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES));
+        }
         let packet = RtpPayload {
             timestamp: 0x87654321,
             marker: false,
             payload: vec![byte; budget].into(),
             extensions,
         };
-        sender.submit(Instant::now().into(), packet.clone())?;
+        let over = RtpPayload {
+            payload: vec![byte; budget + 1].into(),
+            ..packet.clone()
+        };
+        let refused = sender
+            .submit(Instant::now().into(), over.clone())
+            .unwrap_err();
+        ensure!(refused.reason == WriteError::RtpTooLarge && refused.packet == over);
+        tx.bindings_mut()?
+            .sender(source)
+            .submit(Instant::now().into(), packet.clone())?;
         let receive = async {
             loop {
                 let event = next(rx).await?;

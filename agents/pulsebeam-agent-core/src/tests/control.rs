@@ -26,6 +26,7 @@ pub(super) fn response() -> HttpResponse {
 pub(crate) fn bootstrap() -> WebResourceBootstrap {
     WebResourceBootstrap {
         generation: NonZeroU64::MIN,
+        sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
         media_packet_bytes: NonZeroU16::new(1200).unwrap(),
         profiles: RtpProfile::sctp_templates(0).unwrap(),
     }

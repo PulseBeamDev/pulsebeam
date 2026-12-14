@@ -63,13 +63,14 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             .is_err()
     );
     bindings::install(&mut edge, Direction::EdgeToClient, binding.clone()).unwrap();
+    let facts = wire::DataTrack::topic(wire::DataDelivery::Latest);
     let mut submit = |client: &mut RtcConnection, now: Instant, sender: &mut message::Sender| {
         Sender {
             rtc: client,
             installed: Some(SendLeg {
                 rtp: &binding,
                 instance: &instance,
-                facts: None,
+                facts: Some(&facts),
                 scope,
                 next: &mut next,
             }),

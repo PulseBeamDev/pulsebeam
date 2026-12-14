@@ -67,6 +67,7 @@ pub enum DropReason {
     DuplicateExtension,
     MissingDependencyDescriptor,
     MissingCaptureTime,
+    ProjectionTooLarge,
     InvalidDependencyDescriptor(pulsebeam_core::dd::DdReadError),
     MixerAttribution,
     EmptyMedia,
@@ -453,6 +454,24 @@ impl RtpIngress {
             })
         {
             return Err(DropReason::MissingCaptureTime);
+        }
+        if let Some(limit) = self.emission.portable_bytes
+            && let Some((_, media)) = &packet
+        {
+            let dd = media
+                .extensions
+                .iter()
+                .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor);
+            let capture = media
+                .extensions
+                .iter()
+                .find(|ext| ext.kind == ExtensionKind::AbsoluteCaptureTime)
+                .map(|ext| ext.value.len());
+            if pulsebeam_core::rtp_wire::channel::projected_payload_budget(limit, dd, capture)
+                .is_none_or(|size| media.payload.len() > size)
+            {
+                return Err(DropReason::ProjectionTooLarge);
+            }
         }
         Ok(packet)
     }

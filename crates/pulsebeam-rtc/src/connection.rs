@@ -931,6 +931,11 @@ impl RtcConnection {
         Ok(())
     }
 
+    /// Smaller of the local receive reservation and peer send ceiling, available before open.
+    pub fn data_message_limit(&self) -> Option<usize> {
+        self.sctp.as_ref().map(Association::message_limit)
+    }
+
     /// Actual bidirectional SCTP stream count, not the number of free channels.
     /// IDs must be below this count. None means SCTP is not connected/available.
     pub fn data_channel_capacity(&self) -> Option<u16> {

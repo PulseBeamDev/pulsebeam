@@ -164,6 +164,32 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
             .unwrap()
             .is_some()
     );
+    let portable = RtpIngress::bind_opaque(
+        opaque,
+        pulsebeam_proto::state::DataTrack {
+            portable_bytes: Some(1058),
+            ..facts
+        },
+    )
+    .unwrap();
+    // 12 fixed, 4 extension header, 255 DD + 16 ACT + two 2-byte elements, rounded to 276.
+    let exact = [3; 766];
+    let over = [3; 767];
+    for (payload, expected) in [(exact.as_slice(), true), (over.as_slice(), false)] {
+        let extensions = [(12, dd), (10, &[9; 16][..])];
+        let result = portable.normalize_test(wire(payload, false), extensions);
+        if expected {
+            assert!(result.unwrap().is_some());
+        } else {
+            assert!(matches!(result, Err(DropReason::ProjectionTooLarge)));
+        }
+        assert!(
+            described
+                .normalize_test(wire(payload, false), extensions)
+                .unwrap()
+                .is_some()
+        );
+    }
     for ingress in [stock, described] {
         for (repair, payload) in [(false, &[3][..]), (true, &[0, 9, 3][..])] {
             assert!(matches!(

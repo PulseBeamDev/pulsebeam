@@ -9,6 +9,7 @@ pub const SCTP_RTP_PLAINTEXT_BYTES: u16 = 1_058;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SctpRtpScope {
+    pub stream_id: u16,
     pub ssrc: core::num::NonZeroU32,
     pub rtcp_sender: core::num::NonZeroU32,
     pub payload_type: u8,

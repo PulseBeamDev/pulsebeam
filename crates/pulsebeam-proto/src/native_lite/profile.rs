@@ -129,6 +129,8 @@ pub enum OpaqueForwarding {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OpaqueRequirements {
+    /// Bound the projected RTP message when subscribing across carriers. None keeps the native UDP ceiling.
+    pub portable_bytes: Option<NonZeroU16>,
     pub service: OpaqueService,
     pub forwarding: OpaqueForwarding,
     pub capture_time: bool,
@@ -158,6 +160,7 @@ impl OpaqueProfile<'_> {
 impl From<OpaqueRequirements> for crate::state::OpaqueOptions {
     fn from(request: OpaqueRequirements) -> Self {
         Self {
+            portable_bytes: request.portable_bytes.map(|size| size.get().into()),
             low_delay: request.service == OpaqueService::LowDelay,
             require_descriptor: request.forwarding == OpaqueForwarding::Described,
             require_capture_time: request.capture_time,
@@ -201,6 +204,7 @@ impl crate::state::OpaqueOptions {
             require_capture_time: self.require_capture_time,
             refreshable: self.refreshable,
             topic_delivery: self.topic_delivery,
+            portable_bytes: self.portable_bytes,
         })
     }
 }
@@ -622,6 +626,7 @@ pub enum ResourceCarrier {
 pub struct WebResourceBootstrap {
     pub generation: NonZeroU64,
     pub media_packet_bytes: NonZeroU16,
+    pub sctp_packet_bytes: NonZeroU16,
     pub profiles: Vec<RtpProfile>,
 }
 
@@ -663,9 +668,7 @@ impl WebResourceBootstrap {
             return Err(InvalidProfile);
         }
         let budget = NonZeroUsize::from(self.media_packet_bytes);
-        let byte_budget = NonZeroU16::new(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES)
-            .map(NonZeroUsize::from)
-            .ok_or(InvalidProfile)?;
+        let byte_budget = NonZeroUsize::from(self.sctp_packet_bytes);
         AppliedProfiles::new(
             ResourceCarrier::Web,
             self.profiles
