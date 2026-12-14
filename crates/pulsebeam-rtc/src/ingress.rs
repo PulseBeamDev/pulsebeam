@@ -251,19 +251,15 @@ impl IngressOwner {
                 .and_then(|key| self.media.get(key))
                 .filter(|previous| previous.mid == facts.mid && previous.kind == facts.kind)
             {
-                if !facts
-                    .feedback_payloads
-                    .iter()
-                    .all(|pt| previous.feedback_payloads.contains(pt))
-                    || !facts
-                        .nack_payloads
-                        .iter()
-                        .all(|pt| previous.nack_payloads.contains(pt))
-                    || !facts
-                        .pli_payloads
-                        .iter()
-                        .all(|pt| previous.pli_payloads.contains(pt))
-                    || previous.rtcp_reduced_size != facts.rtcp_reduced_size
+                if !facts.payloads.iter().all(|codec| {
+                    previous.payload(codec.payload_type).is_some_and(|old| {
+                        old.name == codec.name
+                            && old.channels == codec.channels
+                            && old.clock_rate == codec.clock_rate
+                            && old.profile == codec.profile
+                            && old.feedback.permits(codec.feedback)
+                    })
+                }) || previous.rtcp_reduced_size != facts.rtcp_reduced_size
                     || physical
                         .binding
                         .extmap_allow_mixed
@@ -328,7 +324,6 @@ impl IngressOwner {
                     || old.mid != facts.mid
                     || old.kind != facts.kind
                     || old.rtcp_cname.is_some() && old.rtcp_cname != facts.rtcp_cname
-                    || !facts.payloads.iter().all(|p| old.payloads.contains(p))
                     || !facts.repairs.iter().all(|p| old.repairs.contains(p))
                     || !facts.extensions.iter().all(|p| old.extensions.contains(p))
                 {
@@ -431,8 +426,8 @@ impl IngressOwner {
                 encoding.media = media;
                 encoding.receiver.set_nack(
                     self.media[&media]
-                        .nack_payloads
-                        .contains(&encoding.payload_type),
+                        .payload(encoding.payload_type)
+                        .is_some_and(|codec| codec.feedback.nack),
                 );
                 if let Some(owned) = self.encodings_by_media.get_mut(&old) {
                     owned.remove(&ssrc);
@@ -762,7 +757,8 @@ impl IngressOwner {
             self.drop();
             return;
         }
-        if facts.feedback_payloads.contains(&primary_type) {
+        let feedback = primary_codec.feedback;
+        if feedback.congestion {
             let twcc = facts
                 .extensions
                 .iter()
@@ -914,10 +910,7 @@ impl IngressOwner {
             rid: None,
             retired: false,
             payload_type: primary_type,
-            receiver: ReceiveStream::new(
-                clock_rate,
-                self.media[&media].nack_payloads.contains(&primary_type),
-            ),
+            receiver: ReceiveStream::new(clock_rate, feedback.nack),
         });
         let Some(state) = new_encoding
             .as_mut()
@@ -940,9 +933,7 @@ impl IngressOwner {
             && state.receiver.is_highest(sequence)
         {
             state.payload_type = primary_type;
-            state
-                .receiver
-                .set_nack(facts.nack_payloads.contains(&primary_type));
+            state.receiver.set_nack(feedback.nack);
         }
         if let Some(rid) = &learned_rid {
             state.rid = Some(rid.clone());
@@ -1297,14 +1288,12 @@ impl IngressOwner {
                     && self
                         .media
                         .get(&encoding.media)
-                        .is_some_and(|media| media.pli_payloads.contains(&encoding.payload_type))
+                        .and_then(|media| media.payload(encoding.payload_type))
+                        .is_some_and(|codec| codec.feedback.pli)
             }
             None => self.control_media(ssrc).is_some_and(|media| {
                 !media.payloads.is_empty()
-                    && media
-                        .payloads
-                        .iter()
-                        .all(|codec| media.pli_payloads.contains(&codec.payload_type))
+                    && media.payloads.iter().all(|codec| codec.feedback.pli)
                     && media.ssrcs.contains(&ssrc)
                     && !media.ssrc_repairs.iter().any(|(repair, _)| *repair == ssrc)
             }),
@@ -1595,6 +1584,11 @@ mod tests {
                 rtcp_reduced_size: false,
                 mid: "v".into(),
                 payloads: Box::new([RtpReceiveCodec {
+                    feedback: crate::RtpReceiveFeedback {
+                        congestion: true,
+                        nack: true,
+                        pli: true,
+                    },
                     payload_type: 96,
                     name: "h264".into(),
                     clock_rate: 90_000,
@@ -1605,10 +1599,7 @@ mod tests {
                         level_asymmetry_allowed: false,
                     }),
                 }]),
-                feedback_payloads: Box::new([96]),
                 repairs: Box::new([(97, 96)]),
-                nack_payloads: Box::new([96]),
-                pli_payloads: Box::new([96]),
                 ssrc_repairs: Box::new([]),
                 ssrcs: Box::new([]),
                 rids: Box::new(["q".into(), "h".into()]),
@@ -2497,7 +2488,7 @@ mod tests {
 
         let mut plain_facts = rid_ingress(now).media[&0].clone();
         plain_facts.rtcp_reduced_size = true;
-        plain_facts.nack_payloads = Box::new([]);
+        plain_facts.payloads[0].feedback.nack = false;
         let smaller = runtime::bytes(&plain_facts, false).unwrap();
         let plain_storage = runtime::media_bytes(&plain_facts).unwrap();
         assert!(smaller.checked_mul(2).unwrap() < charge);
@@ -2900,6 +2891,11 @@ mod tests {
             rtcp_reduced_size: false,
             mid: "video".into(),
             payloads: Box::new([RtpReceiveCodec {
+                feedback: crate::RtpReceiveFeedback {
+                    congestion: true,
+                    nack: true,
+                    pli: true,
+                },
                 payload_type: 96,
                 name: "h264".into(),
                 clock_rate: 90_000,
@@ -2910,10 +2906,7 @@ mod tests {
                     level_asymmetry_allowed: false,
                 }),
             }]),
-            feedback_payloads: Box::new([96]),
             repairs: Box::new([(97, 96)]),
-            nack_payloads: Box::new([96]),
-            pli_payloads: Box::new([96]),
             ssrc_repairs: Box::new([(12, 11), (12, 11)]),
             ssrcs: Box::new([11, 12]),
             rids: Box::new([]),
@@ -2946,12 +2939,12 @@ mod tests {
         ));
         let mut ingress =
             IngressOwner::new(Box::new([facts]), 4096, required, 99, [b'r'; 32], feedback).unwrap();
-        let pli = std::mem::take(&mut ingress.media.get_mut(&0).unwrap().pli_payloads);
+        ingress.media.get_mut(&0).unwrap().payloads[0].feedback.pli = false;
         assert_eq!(
             ingress.keyframe_request(11),
             Err(crate::WriteError::UnknownEncoding)
         );
-        ingress.media.get_mut(&0).unwrap().pli_payloads = pli;
+        ingress.media.get_mut(&0).unwrap().payloads[0].feedback.pli = true;
         let request = ingress.keyframe_request(11).unwrap();
         assert_eq!(&request[..4], &[0x81, 206, 0, 2]);
         assert_eq!(&request[4..8], &99_u32.to_be_bytes());

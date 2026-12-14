@@ -146,10 +146,27 @@ pub struct SenderReportTime {
 
 pub(crate) type RtpObserver<'a> = dyn for<'packet> FnMut(AuthenticatedRtp<'packet>) + 'a;
 
+/// Feedback this receiver may send for the negotiated primary payload type.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RtpReceiveFeedback {
+    pub congestion: bool,
+    pub nack: bool,
+    pub pli: bool,
+}
+
+impl RtpReceiveFeedback {
+    pub(crate) fn permits(self, requested: Self) -> bool {
+        (!requested.congestion || self.congestion)
+            && (!requested.nack || self.nack)
+            && (!requested.pli || self.pli)
+    }
+}
+
 /// Primary format selected by the receive binding, before RTX decapsulation.
 /// `profile` is absent for codecs without a structured RTC profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpReceiveCodec {
+    pub feedback: RtpReceiveFeedback,
     pub payload_type: u8,
     pub name: Box<str>,
     pub clock_rate: u32,

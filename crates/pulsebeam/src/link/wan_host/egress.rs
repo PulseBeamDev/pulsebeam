@@ -1,5 +1,6 @@
 use std::{fmt, num::NonZeroU64, task::Poll};
 
+use pulsebeam_core::fabric::PacketService;
 use pulsebeam_link::{BindError, BindingCutoff, BindingId, wan::Codec};
 use pulsebeam_runtime::sync::oneshot;
 
@@ -29,26 +30,26 @@ pub(super) type BudgetReader = pulsebeam_runtime::sync::watch::Receiver<Option<V
 
 pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
     let [
-        (audio, audio_rx),
+        (low_delay, low_delay_rx),
         (protected, protected_rx),
         (live, live_rx),
         (repair, repair_rx),
     ] = Class::ALL.map(|class| pulsebeam_queue::bounded(class.inbox_ring_size()));
     let (budget, watch) = pulsebeam_runtime::sync::watch::channel(None);
     (
-        Lanes([audio, protected, live, repair]),
+        Lanes([low_delay, protected, live, repair]),
         MediaInbox {
-            lanes: Lanes([audio_rx, protected_rx, live_rx, repair_rx]),
+            lanes: Lanes([low_delay_rx, protected_rx, live_rx, repair_rx]),
             budget,
         },
         watch,
     )
 }
 
-fn media_class(window: Window, purpose: Purpose, protected: bool) -> Class {
+fn media_class(service: PacketService, purpose: Purpose, protected: bool) -> Class {
     match purpose {
         Purpose::Repair { .. } | Purpose::Rtx(_) => Class::Repair,
-        Purpose::Live if window.profile() == pulsebeam_core::fabric::Profile::Opus => Class::Audio,
+        Purpose::Live if service == PacketService::LowDelay => Class::LowDelay,
         Purpose::Live if protected => Class::Protected,
         Purpose::Live => Class::Live,
     }
@@ -111,6 +112,7 @@ impl Drop for Departures {
 }
 
 struct Active {
+    class: Class,
     route: Staged<Window>,
     protection: Option<Envelope>,
     deadline: Option<wan::LiveDeadline>,
@@ -126,14 +128,6 @@ struct ActiveRtx {
 }
 
 impl Active {
-    fn class(&self) -> Class {
-        media_class(
-            self.route.descriptor(),
-            self.route.spec().purpose,
-            self.protection.is_some(),
-        )
-    }
-
     fn expires(&self) -> std::time::Instant {
         let own = self
             .deadline
@@ -287,6 +281,7 @@ impl From<Window> for SendAck {
 }
 
 pub(crate) struct Install {
+    class: Class,
     protected_wire_bps: Option<NonZeroU64>,
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
@@ -360,7 +355,7 @@ impl SendFixture {
             purpose: Purpose::Live,
             expires,
             deadline: None,
-            class: media_class(window, Purpose::Live, false),
+            class: media_class(window.profile().default_service(), Purpose::Live, false),
             sender,
             repair: None,
         };
@@ -527,7 +522,7 @@ impl WanTx {
                 mode: MediaMode::Live(omitted),
             })
             .is_ok();
-        if self.class == Class::Audio {
+        if self.class == Class::LowDelay {
             opus_egress_event(if queued {
                 "fabric_wan_opus_intake"
             } else {
@@ -607,7 +602,11 @@ impl Commands {
             SendPolicy::Protected { wire_bps } => Some(wire_bps),
             _ => None,
         };
-        let class = media_class(window, spec.purpose, protected_wire_bps.is_some());
+        let class = media_class(
+            window.profile().default_service(),
+            spec.purpose,
+            protected_wire_bps.is_some(),
+        );
         let tx = WanTx {
             cutoff: cutoff.clone(),
             parent: parent.as_ref().map(SendParent::gate),
@@ -632,6 +631,7 @@ impl Commands {
             receipt,
         };
         self.try_send(Command::Send(Box::new(Install {
+            class,
             protected_wire_bps,
             cutoff,
             parent,
@@ -683,12 +683,12 @@ impl Egress {
             }
         }
         if let Some(MediaInbox {
-            lanes: Lanes([audio, protected, live, repair]),
+            lanes: Lanes([low_delay, protected, live, repair]),
             ..
         }) = &mut self.inbox
         {
             pulsebeam_runtime::select! {
-                _ = ready(audio) => {},
+                _ = ready(low_delay) => {},
                 _ = ready(protected) => {},
                 _ = ready(live) => {},
                 _ = ready(repair) => {},
@@ -742,13 +742,13 @@ impl Egress {
                     break;
                 };
                 let Some(route) = self.route(now, media.scope) else {
-                    if class == Class::Audio {
+                    if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_intake_stale");
                     }
                     continue;
                 };
                 let (required, omitted, extra) = match media.mode {
-                    MediaMode::Live(omitted) => (route.class(), omitted, 0),
+                    MediaMode::Live(omitted) => (route.class, omitted, 0),
                     MediaMode::Rtx(_) if route.rtx.is_some() => {
                         (Class::Repair, None, size_of::<u16>())
                     }
@@ -762,7 +762,8 @@ impl Egress {
                     continue;
                 };
                 let cost = cost.saturating_add(extra);
-                if !self.queued.push(class, window.ssrc(), cost, media) && class == Class::Audio {
+                if !self.queued.push(class, window.ssrc(), cost, media) && class == Class::LowDelay
+                {
                     opus_egress_event("fabric_wan_opus_schedule_full");
                 }
             }
@@ -909,6 +910,7 @@ impl WanHost {
 
     pub(super) fn install_send(&mut self, now: Instant, install: Install) {
         let Install {
+            class,
             protected_wire_bps,
             cutoff,
             parent,
@@ -1058,6 +1060,7 @@ impl WanHost {
             self.egress.routes.insert(
                 window.ssrc(),
                 Active {
+                    class,
                     route,
                     protection,
                     deadline,
@@ -1110,7 +1113,7 @@ impl WanHost {
                 .routes
                 .values()
                 .fold(Lanes::<bool>::default(), |mut live, active| {
-                    let class = active.class();
+                    let class = active.class;
                     if Class::PRIORITY.contains(&class)
                         && active.is_live()
                         && now.into_std() < active.expires()
@@ -1230,7 +1233,7 @@ impl WanHost {
             let (prepared, wait) = match self.submit_with_reserve(now, prepared, reserve) {
                 Submission::Retry(prepared) => (prepared, Wait::Writable),
                 Submission::Deferred { prepared, deadline } => {
-                    if class == Class::Audio {
+                    if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_deferred");
                     }
                     (prepared, Wait::Congestion(deadline))
@@ -1243,7 +1246,7 @@ impl WanHost {
                     if let Some(funding) = funding {
                         self.egress.commit_funding(funding);
                     }
-                    if class == Class::Audio {
+                    if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_sent");
                     }
                     self.egress.departures.accepted(now, queued_at, bytes);
@@ -1255,7 +1258,7 @@ impl WanHost {
                     {
                         self.egress.commit_funding(funding);
                     }
-                    if class == Class::Audio {
+                    if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_transport_dropped");
                     }
                     continue;

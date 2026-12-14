@@ -142,12 +142,11 @@ impl Sender {
     }
 
     fn allows_refresh(&self, request: &crate::rtcp::KeyframeRequest) -> bool {
-        self.facts.kind == MediaKind::Video
-            && if request.fir.is_some() {
-                self.facts.fir
-            } else {
-                self.facts.pli
-            }
+        if request.fir.is_some() {
+            self.facts.fir
+        } else {
+            self.facts.pli
+        }
     }
 }
 

@@ -10,19 +10,19 @@ const CYCLE: [Class; 3] = [Class::Live, Class::Live, Class::Repair];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Class {
-    Audio,
+    LowDelay,
     Protected,
     Live,
     Repair,
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 4] = [Self::Audio, Self::Protected, Self::Live, Self::Repair];
-    pub(super) const PRIORITY: [Self; 2] = [Self::Audio, Self::Protected];
+    pub(super) const ALL: [Self; 4] = [Self::LowDelay, Self::Protected, Self::Live, Self::Repair];
+    pub(super) const PRIORITY: [Self; 2] = [Self::LowDelay, Self::Protected];
 
     pub(super) const fn precedes(self, other: Self) -> bool {
         match self {
-            Self::Audio => !matches!(other, Self::Audio),
+            Self::LowDelay => !matches!(other, Self::LowDelay),
             Self::Protected => matches!(other, Self::Live | Self::Repair),
             _ => false,
         }
@@ -31,7 +31,7 @@ impl Class {
     // One entry in the lane's inbox budget belongs to the receiver prefetch.
     pub(super) const fn inbox_ring_size(self) -> NonZeroUsize {
         match self {
-            Self::Audio => const { NonZeroUsize::new(47).unwrap() },
+            Self::LowDelay => const { NonZeroUsize::new(47).unwrap() },
             Self::Protected | Self::Live => const { NonZeroUsize::new(127).unwrap() },
             Self::Repair => const { NonZeroUsize::new(15).unwrap() },
         }
@@ -49,9 +49,9 @@ impl<T> Index<Class> for Lanes<T> {
     type Output = T;
 
     fn index(&self, class: Class) -> &T {
-        let [audio, protected, live, repair] = &self.0;
+        let [low_delay, protected, live, repair] = &self.0;
         match class {
-            Class::Audio => audio,
+            Class::LowDelay => low_delay,
             Class::Protected => protected,
             Class::Live => live,
             Class::Repair => repair,
@@ -61,9 +61,9 @@ impl<T> Index<Class> for Lanes<T> {
 
 impl<T> IndexMut<Class> for Lanes<T> {
     fn index_mut(&mut self, class: Class) -> &mut T {
-        let [audio, protected, live, repair] = &mut self.0;
+        let [low_delay, protected, live, repair] = &mut self.0;
         match class {
-            Class::Audio => audio,
+            Class::LowDelay => low_delay,
             Class::Protected => protected,
             Class::Live => live,
             Class::Repair => repair,
@@ -187,15 +187,37 @@ mod tests {
     }
 
     #[test]
-    fn blocked_live_lane_does_not_stop_audio() {
+    fn blocked_live_lane_does_not_stop_low_delay() {
+        use super::super::{Purpose, media_class};
+        use pulsebeam_core::fabric::{PacketService, Profile};
         let mut schedule = Schedule::default();
-        assert!(schedule.push(Class::Live, NonZeroU32::MIN, QUANTUM, 0));
-        assert!(schedule.push(Class::Audio, NonZeroU32::MIN, 160, 1));
+        let live = media_class(PacketService::Normal, Purpose::Live, false);
+        for profile in [Profile::H264, Profile::Vp9, Profile::ByteRecord] {
+            assert_eq!(
+                media_class(profile.default_service(), Purpose::Live, false),
+                live
+            );
+        }
+        let urgent = media_class(PacketService::LowDelay, Purpose::Live, false);
+        assert_eq!(
+            media_class(Profile::Opus.default_service(), Purpose::Live, false),
+            urgent
+        );
+        assert_eq!(
+            media_class(
+                PacketService::LowDelay,
+                Purpose::Repair { position: 1 },
+                false
+            ),
+            Class::Repair
+        );
+        assert!(schedule.push(live, NonZeroU32::MIN, QUANTUM, 0));
+        assert!(schedule.push(urgent, NonZeroU32::MIN, 160, 1));
         assert_eq!(
             schedule.pick(|class, queued| queued && class != Class::Live),
-            Some(Class::Audio)
+            Some(Class::LowDelay)
         );
-        assert_eq!(schedule.pop(Class::Audio), Some(1));
+        assert_eq!(schedule.pop(Class::LowDelay), Some(1));
         assert_eq!(
             schedule.pick(|class, queued| queued && class != Class::Live),
             None
@@ -229,7 +251,7 @@ mod tests {
         }
         assert!(!schedule.push(Class::Live, flow(1), QUANTUM, 99));
         assert!(schedule.push(Class::Live, flow(2), QUANTUM, 100));
-        assert!(schedule.push(Class::Audio, flow(3), QUANTUM, 101));
+        assert!(schedule.push(Class::LowDelay, flow(3), QUANTUM, 101));
         assert!(schedule.push(Class::Repair, flow(4), QUANTUM, 102));
         assert!(schedule.push(Class::Protected, flow(5), QUANTUM, 103));
         assert_eq!(next(&mut schedule), Some(101));

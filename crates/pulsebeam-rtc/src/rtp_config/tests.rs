@@ -2812,6 +2812,11 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
     opus.clock_rate = 48000;
     opus.channels = Some(2);
     opus.fmtp.insert("useinbandfec".into(), "1".into());
+    for refresh in ["nack pli", "ccm fir"] {
+        let mut incompatible = opus.clone();
+        incompatible.feedback.insert(refresh.into());
+        assert!(incompatible.profile().is_none());
+    }
     let mut h264 = codec();
     h264.name = "h264".into();
     h264.fmtp.insert("packetization-mode".into(), "1".into());

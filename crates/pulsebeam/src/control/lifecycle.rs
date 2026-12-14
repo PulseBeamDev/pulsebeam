@@ -501,6 +501,10 @@ impl TrackLifecycle {
         if track.meta().connection_id != meta.connection_id
             || self.ingress.contains_key(&identity)
             || !compatible
+            || source
+                .direct
+                .as_ref()
+                .is_some_and(|direct| direct.emission() != emission)
         {
             return None;
         }
@@ -2006,7 +2010,6 @@ impl TrackLifecycle {
                                 shard,
                                 grant: grant.clone(),
                                 source: capability.clone(),
-                                emission: source.emission,
                                 selected_encoding,
                             },
                         );
@@ -3232,7 +3235,6 @@ mod tests {
                 .contains_key(&(identity, ShardId::new(1)))
         );
         let (_fabric, actor, _service) = crate::fabric::Control::fixture(publication);
-        let publisher = actor.publisher(profile, None, None).unwrap();
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
             rid: None,
@@ -3242,6 +3244,7 @@ mod tests {
         if selected && profile == Profile::Av1 {
             emission = emission.with_required_av1_dd().unwrap();
         }
+        let publisher = actor.publisher(emission, None, None).unwrap();
         let changes = lifecycle
             .set_local_rtp_source_ready(
                 &meta,

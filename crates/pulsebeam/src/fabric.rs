@@ -32,7 +32,7 @@ use pulsebeam_runtime::{
 use crate::{
     entity::{ConnectionId, PublicationKey},
     route::fabric::{
-        local::{DD_REORDER_WAIT, MAX_AGE, MAX_BRANCHES, OwnedPacket},
+        local::{DD_REORDER_WAIT, Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         subscriber::Subscriber as Grant,
     },
 };
@@ -275,7 +275,9 @@ pub(crate) struct Source(Arc<Origin>);
 struct Origin {
     key: SourceKey,
     publication: PublicationKey,
-    format: SourceFormat,
+    emission: Emission,
+    data_incarnation: Option<NonZeroU64>,
+    packet_budget: usize,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
@@ -285,11 +287,6 @@ struct Origin {
     )]
     scope: Arc<PublicationScope>,
     lifecycle: Weak<LifecycleSender>,
-}
-
-enum SourceFormat {
-    Rtp(Profile),
-    Data(NonZeroU64),
 }
 
 impl std::fmt::Debug for Source {
@@ -305,17 +302,15 @@ impl Source {
     }
 
     pub(crate) fn profile(&self) -> Profile {
-        match self.0.format {
-            SourceFormat::Rtp(profile) => profile,
-            SourceFormat::Data(_) => Profile::ByteRecord,
-        }
+        self.0.emission.profile()
+    }
+
+    pub(crate) fn emission(&self) -> Emission {
+        self.0.emission
     }
 
     pub(crate) fn data_incarnation(&self) -> Option<NonZeroU64> {
-        match self.0.format {
-            SourceFormat::Rtp(_) => None,
-            SourceFormat::Data(incarnation) => Some(incarnation),
-        }
+        self.0.data_incarnation
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -336,15 +331,16 @@ pub(crate) struct PublicationActor {
 impl PublicationActor {
     pub(crate) fn publisher(
         &self,
-        profile: Profile,
+        emission: Emission,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
-        if profile == Profile::Data {
+        if emission.profile() == Profile::Data {
             return None;
         }
         self.create_publisher(
-            SourceFormat::Rtp(profile),
+            emission,
+            None,
             pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
             expiry,
             refresh,
@@ -357,7 +353,13 @@ impl PublicationActor {
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<Publisher> {
-        self.create_publisher(SourceFormat::Data(incarnation), packet_budget, expiry, None)
+        self.create_publisher(
+            Emission::BYTE_RECORD,
+            Some(incarnation),
+            packet_budget,
+            expiry,
+            None,
+        )
     }
 
     #[allow(
@@ -366,7 +368,8 @@ impl PublicationActor {
     )]
     fn create_publisher(
         &self,
-        format: SourceFormat,
+        emission: Emission,
+        data_incarnation: Option<NonZeroU64>,
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
@@ -379,11 +382,12 @@ impl PublicationActor {
             return None;
         }
         Some(Publisher {
-            packet_budget,
             source: Source(Arc::new(Origin {
                 key: scope.gate.fabric.allocate()?,
                 publication: self.publication,
-                format,
+                emission,
+                data_incarnation,
+                packet_budget,
                 expiry,
                 refresh,
                 gate: Gate::new(scope.gate.fabric.clone()),
@@ -409,7 +413,6 @@ impl Drop for PublicationActor {
     reason = "the unique encoding owner issues retirement on drop"
 )]
 pub(crate) struct Publisher {
-    packet_budget: usize,
     source: Source,
     ingress: Sender<Ingress>,
     lifecycle: Arc<LifecycleSender>,
@@ -418,7 +421,8 @@ pub(crate) struct Publisher {
 impl Publisher {
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_live()
-            && packet.image.rtp_plaintext_len() <= self.packet_budget
+            && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
+            && self.source.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self.ingress.try_send(Ingress { slot, packet });
@@ -443,7 +447,7 @@ impl Drop for Publisher {
     reason = "a queued refresh must not keep its own source alive"
 )]
 pub(crate) struct RefreshSignal {
-    pending: Sender<Weak<Authority>>,
+    pending: Option<Sender<Weak<Authority>>>,
     measurements: Option<Sender<Measurement>>,
     wake: Waker,
 }
@@ -453,17 +457,19 @@ pub(crate) struct RefreshSignal {
     reason = "pending refresh borrows, but never owns, match authority"
 )]
 pub(crate) struct RefreshInbox {
-    inbox: Receiver<Weak<Authority>>,
+    inbox: Option<Receiver<Weak<Authority>>>,
     measurements: Option<Receiver<Measurement>>,
     deferred: Option<Weak<Authority>>,
 }
 
 impl RefreshInbox {
-    pub(crate) fn channel(wake: Waker, measure: bool) -> (RefreshSignal, Self) {
+    pub(crate) fn channel(wake: Waker, refresh: bool, measure: bool) -> (RefreshSignal, Self) {
         let (measurements, reports) = measure
             .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
             .unzip();
-        let (pending, inbox) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let (pending, inbox) = refresh
+            .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
+            .unzip();
         (
             RefreshSignal {
                 pending,
@@ -489,7 +495,11 @@ impl RefreshInbox {
             weak.upgrade()
                 .is_some_and(|authority| Match(authority).is_live_at(unix_now))
         };
-        let pending = self.inbox.try_recv().ok().filter(live);
+        let pending = self
+            .inbox
+            .as_mut()
+            .and_then(|queue| queue.try_recv().ok())
+            .filter(live);
         let previous = self.deferred.take();
         let Some(request) = pending.or_else(|| previous.filter(live)) else {
             return false;
@@ -668,7 +678,8 @@ impl Match {
     pub(crate) fn request_refresh(&self) {
         if self.is_live()
             && let Some(refresh) = self.0.source.0.refresh.as_ref()
-            && refresh.pending.try_send(Arc::downgrade(&self.0)).is_ok()
+            && let Some(pending) = &refresh.pending
+            && pending.try_send(Arc::downgrade(&self.0)).is_ok()
         {
             refresh.wake.wake_by_ref();
         }
@@ -1126,11 +1137,7 @@ impl Driver {
             reason = "the image carries the low 32 bits of the extended source position"
         )]
         let sequence = packet.position as u32;
-        if !source.is_live()
-            || header.profile != source.profile()
-            || header.sequence != sequence
-            || !packet.live(now)
-        {
+        if !source.is_live() || header.sequence != sequence || !packet.live(now) {
             return;
         }
         let key = source.0.key;

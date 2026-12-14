@@ -270,6 +270,7 @@ pub(crate) struct DataPublication {
 }
 
 pub(crate) struct RtpPublication {
+    pub(crate) profile: pulsebeam_core::fabric::Profile,
     pub(crate) track_id: TrackId,
     pub(crate) kind: TrackKind,
     pub(crate) binding: CompiledRtpBinding,
@@ -338,40 +339,7 @@ pub(crate) fn publication(
         }
         _ => {
             let rtp = rtp.ok_or(wire::FailureCode::Unsupported)?;
-            let (track_id, kind, binding) = policy::publication(spec, rtp)?;
-            let kind = match kind {
-                wire::TrackKind::Audio => TrackKind::Audio,
-                wire::TrackKind::Video => TrackKind::Video,
-                wire::TrackKind::Data => TrackKind::Data,
-                _ => return Err(wire::FailureCode::Unsupported),
-            };
-            let byte_record_lane = match &declaration.kind {
-                Some(wire::publication_spec::Kind::Data(data)) => Some(data_lane(data.delivery)?),
-                _ => None,
-            };
-            let (_, _, parameters) = policy::publication_declaration(spec)
-                .ok_or(wire::FailureCode::InvalidConfiguration)?;
-            let format = parameters
-                .codec
-                .as_ref()
-                .and_then(|codec| codec.format.clone());
-            let fabric_dd_video = kind == TrackKind::Video
-                && parameters.encodings.iter().any(|encoding| {
-                    encoding.require_descriptor
-                        || encoding
-                            .scalability_mode
-                            .as_deref()
-                            .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
-                });
-            Publication::Rtp(Box::new(RtpPublication {
-                track_id,
-                kind,
-                binding,
-                format,
-                byte_record_lane,
-                fabric_dd_video,
-                enabled,
-            }))
+            Publication::Rtp(Box::new(policy::publication(spec, rtp, enabled)?))
         }
     };
     let bytes = plan.execution_bytes(spec.encoded_len());

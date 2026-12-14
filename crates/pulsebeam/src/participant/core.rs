@@ -1070,10 +1070,6 @@ impl Connection {
         self.downstream.video.wan_allowed_targets(track, now)
     }
 
-    pub(crate) fn is_whip(&self) -> bool {
-        self.signaling_profile == SignalingProtocol::Whip
-    }
-
     pub(crate) fn whep_rtp_output(
         &self,
         publication: PublicationKey,
@@ -1137,7 +1133,7 @@ impl Connection {
             return false;
         };
         let mut mappings = arrayvec::ArrayVec::<_, 1>::new();
-        if profile == pulsebeam_core::fabric::Profile::Opus
+        if emission.includes(ExtensionKind::AudioLevel)
             && let Some(id) = self
                 .transport
                 .fabric_rtp_extension_id(mid, primary, AUDIO_LEVEL_URI)
@@ -1218,18 +1214,17 @@ impl Connection {
         &mut self,
         control: &crate::fabric::Control,
         source: &crate::fabric::Source,
-        emission: crate::route::fabric::local::Emission,
         selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         grant: crate::route::fabric::subscriber::Subscriber,
         wakes: &pulsebeam_runtime::rt::EndpointWakes<crate::entity::ConnectionId>,
     ) -> bool {
         if grant.connection() != self.connection_id
             || !grant.is_live()
-            || source.profile() != emission.profile()
             || !self.fabric_io_authorized()
         {
             return false;
         }
+        let emission = source.emission();
         let publication = grant.publication();
         let receiver = grant.target().receiver;
         use super::direct_rtp::{Output, Selector};
@@ -2732,6 +2727,10 @@ mod upstream_route_table_tests {
                     rid: Some(rid.as_str().into()),
                     primary_ssrc: 77,
                     codec: pulsebeam_rtc::RtpReceiveCodec {
+                        feedback: pulsebeam_rtc::RtpReceiveFeedback {
+                            pli: true,
+                            ..Default::default()
+                        },
                         payload_type: 96,
                         name: "h264".into(),
                         clock_rate: 90_000,

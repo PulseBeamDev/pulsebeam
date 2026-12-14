@@ -30,10 +30,7 @@ pub(super) fn facts_bytes(facts: &IngressMediaFacts) -> Option<usize> {
         facts.mid.len(),
         facts.rtcp_cname.as_ref().map_or(0, String::capacity),
         size_of_val(facts.payloads.as_ref()),
-        size_of_val(facts.feedback_payloads.as_ref()),
         size_of_val(facts.repairs.as_ref()),
-        size_of_val(facts.nack_payloads.as_ref()),
-        size_of_val(facts.pli_payloads.as_ref()),
         size_of_val(facts.ssrc_repairs.as_ref()),
         size_of_val(facts.ssrcs.as_ref()),
         size_of_val(facts.rids.as_ref()),
@@ -124,7 +121,7 @@ pub(super) fn bytes(facts: &IngressMediaFacts, strict: bool) -> Option<usize> {
         })?
         .checked_add(rid_index)?
         .checked_add(ReceiveStream::missing_bytes(
-            !facts.nack_payloads.is_empty(),
+            facts.payloads.iter().any(|codec| codec.feedback.nack),
         )?)?
         .checked_add(rid)
 }
@@ -372,16 +369,18 @@ mod tests {
             rtcp_reduced_size: false,
             mid: "v".into(),
             payloads: Box::new([crate::RtpReceiveCodec {
+                feedback: crate::RtpReceiveFeedback {
+                    congestion: true,
+                    nack: true,
+                    pli: true,
+                },
                 payload_type: 96,
                 name: "h264".into(),
                 clock_rate: 90_000,
                 channels: None,
                 profile: None,
             }]),
-            feedback_payloads: Box::new([96]),
             repairs: Box::new([]),
-            nack_payloads: Box::new([96]),
-            pli_payloads: Box::new([96]),
             ssrc_repairs: Box::new([]),
             ssrcs: Box::new([11]),
             rids: Box::new([]),
@@ -395,7 +394,6 @@ mod tests {
                 + 1
                 + size_of::<crate::RtpReceiveCodec>()
                 + "h264".len()
-                + 3 // Congestion feedback, NACK and PLI payload numbers.
                 + size_of::<u32>()
         );
         let discovery = crate::Event::EncodingDiscovered(crate::EncodingInfo {
@@ -476,7 +474,7 @@ mod tests {
             Some(baseline + groups + size_of::<(u8, u8)>() + 2 * size_of::<(u32, u32)>() + owner)
         );
         type Change = fn(&mut IngressMediaFacts);
-        let changes: [(Change, usize, usize); 9] = [
+        let changes: [(Change, usize, usize); 7] = [
             (|f| f.mid = "video".into(), 4, 0),
             (
                 |f| {
@@ -489,13 +487,11 @@ mod tests {
                 size_of::<crate::RtpReceiveCodec>() + "h264".len(),
                 0,
             ),
-            (|f| f.feedback_payloads = Box::new([96, 98]), 1, 0),
             (
                 |f| f.repairs = Box::new([(97, 96)]),
                 size_of::<(u8, u8)>(),
                 0,
             ),
-            (|f| f.nack_payloads = Box::new([96, 98]), 1, 0),
             (
                 |f| f.ssrc_repairs = Box::new([(12, 11)]),
                 size_of::<(u32, u32)>(),

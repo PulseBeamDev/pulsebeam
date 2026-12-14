@@ -357,6 +357,11 @@ impl PhysicalBinding {
             rtcp_reduced_size: binding.rtcp.reduced_size,
             mid: binding.mid.clone().into_boxed_str(),
             payloads: vec![crate::RtpReceiveCodec {
+                feedback: crate::RtpReceiveFeedback {
+                    congestion: true,
+                    nack: codec.parameters.feedback.contains("nack"),
+                    pli: codec.parameters.feedback.contains("nack pli"),
+                },
                 payload_type: codec.payload_type,
                 name,
                 clock_rate: codec.parameters.clock_rate,
@@ -364,22 +369,9 @@ impl PhysicalBinding {
                 profile,
             }]
             .into_boxed_slice(),
-            feedback_payloads: vec![codec.payload_type].into_boxed_slice(),
             repairs: codec
                 .repair_payload_type
                 .map(|pt| (pt, codec.payload_type))
-                .into_iter()
-                .collect(),
-            nack_payloads: if codec.parameters.feedback.contains("nack") {
-                vec![codec.payload_type].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
-            pli_payloads: codec
-                .parameters
-                .feedback
-                .contains("nack pli")
-                .then_some(codec.payload_type)
                 .into_iter()
                 .collect(),
             ssrc_repairs: encoding
@@ -1357,7 +1349,12 @@ fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationErro
                     .iter()
                     .all(|f| matches!(f.as_str(), "ack ccfb" | "nack"))
         }
-        "opus" => codec.clock_rate == 48000 && codec.channels == Some(2),
+        "opus" => {
+            codec.clock_rate == 48000
+                && codec.channels == Some(2)
+                && !codec.feedback.contains("nack pli")
+                && !codec.feedback.contains("ccm fir")
+        }
         "vp8" => codec.clock_rate == 90000 && codec.channels.is_none() && codec.fmtp.is_empty(),
         "vp9" => {
             codec.clock_rate == 90000

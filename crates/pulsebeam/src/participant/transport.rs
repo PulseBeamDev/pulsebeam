@@ -67,17 +67,10 @@ pub(super) fn fabric_data_config(
 fn sdp_fabric_profile(
     codec: pulsebeam_rtc::CodecProfile,
 ) -> Option<pulsebeam_core::fabric::Profile> {
-    use pulsebeam_core::fabric::Profile;
     use pulsebeam_rtc::CodecProfile;
     match codec {
-        CodecProfile::Opus => Some(Profile::Opus),
-        CodecProfile::Vp8 => Some(Profile::Vp8),
-        CodecProfile::Vp9 { profile_id: 0 } => Some(Profile::Vp9),
-        CodecProfile::H264 {
-            packetization_mode: 1,
-            ..
-        } => Some(Profile::H264),
-        _ => None,
+        CodecProfile::ByteRecord | CodecProfile::Av1 { .. } => None,
+        _ => crate::control::rtp::packet_profile(codec),
     }
 }
 

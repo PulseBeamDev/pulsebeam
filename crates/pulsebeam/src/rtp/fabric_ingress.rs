@@ -15,9 +15,7 @@ use pulsebeam_core::fabric::{
     Extension, ExtensionKind, ExtensionWidth, Profile,
     media_source::{Anchors, Input, Limits, MediaCopy, MediaIdentity, Position, Rejected},
 };
-use pulsebeam_rtc::{
-    AuthenticatedRtp, CodecProfile, RtpHeader, RtpReceiveCodec, RtpReceiveExtension,
-};
+use pulsebeam_rtc::{AuthenticatedRtp, RtpHeader, RtpReceiveCodec, RtpReceiveExtension};
 
 pub use pulsebeam_rtc::RtpExtensionForm as ExtensionForm;
 
@@ -93,7 +91,7 @@ impl RtpIngress {
             profile,
             binding,
             binding.extension_form(),
-            if profile == Profile::Opus
+            if ExtensionKind::AudioLevel.is_permitted_on(profile)
                 && binding.receive_extensions.iter().any(|mapping| {
                     mapping.uri.as_ref() == AUDIO_LEVEL_URI
                         && matches!(mapping.attributes.as_deref(), None | Some("vad=on"))
@@ -123,13 +121,10 @@ impl RtpIngress {
     /// Bind an encoding that must not deliver media without negotiated DD.
     pub(crate) fn bind_dd_encoding(binding: pulsebeam_rtc::RtpReceiveBinding<'_>) -> Option<Self> {
         let form = binding.extension_form();
-        let profile = match binding.primary_codec.name.as_ref() {
-            "h264" => Profile::H264,
-            "vp8" => Profile::Vp8,
-            "vp9" => Profile::Vp9,
-            "av1" => Profile::Av1,
-            _ => return None,
-        };
+        let profile = crate::control::rtp::packet_profile(binding.primary_codec.profile?)?;
+        if !profile.is_video() {
+            return None;
+        }
         let mut ingress = Self::bind_whole(
             profile,
             binding,
@@ -215,37 +210,24 @@ impl RtpIngress {
         {
             return Err(BindError::Encoding);
         }
-        let profile = match (
-            binding.codec.name.as_ref(),
-            binding.codec.profile,
-            binding.codec.channels,
-        ) {
-            ("opus", Some(CodecProfile::Opus), Some(2)) => Profile::Opus,
-            (pulsebeam_rtc::BYTE_RECORD_CODEC, Some(CodecProfile::ByteRecord), None) => {
-                Profile::ByteRecord
-            }
-            ("vp8", Some(CodecProfile::Vp8), None) => Profile::Vp8,
-            ("vp9", Some(CodecProfile::Vp9 { profile_id: 0 }), None) => Profile::Vp9,
-            (
-                "h264",
-                Some(CodecProfile::H264 {
-                    packetization_mode: 1,
-                    ..
-                }),
-                None,
-            ) => Profile::H264,
-            (
-                "av1",
-                Some(CodecProfile::Av1 {
-                    profile: 0..=2,
-                    level_idx: 0..=23,
-                    tier: 0..=1,
-                }),
-                None,
-            ) => Profile::Av1,
-            _ => return Err(BindError::Codec),
+        let codec = &binding.codec;
+        let profile = codec
+            .profile
+            .and_then(crate::control::rtp::packet_profile)
+            .ok_or(BindError::Codec)?;
+        let (name, channels) = match profile {
+            Profile::Opus => ("opus", Some(2)),
+            Profile::ByteRecord => (pulsebeam_rtc::BYTE_RECORD_CODEC, None),
+            Profile::Vp8 => ("vp8", None),
+            Profile::Vp9 => ("vp9", None),
+            Profile::H264 => ("h264", None),
+            Profile::Av1 => ("av1", None),
+            Profile::Data => return Err(BindError::Codec),
         };
-        if binding.codec.clock_rate != profile.clock_rate() {
+        if codec.name.as_ref() != name
+            || codec.channels != channels
+            || codec.clock_rate != profile.clock_rate()
+        {
             return Err(BindError::Codec);
         }
         if binding.extension_form == ExtensionForm::Mixed && !binding.allow_mixed_extensions {
@@ -318,6 +300,10 @@ impl RtpIngress {
 
     pub(crate) fn mid(&self) -> Option<crate::media::Mid> {
         crate::media::Mid::new(&self.binding.mid).ok()
+    }
+
+    pub(crate) fn refreshable(&self) -> bool {
+        self.binding.codec.feedback.pli
     }
 
     pub(crate) const fn primary_ssrc(&self) -> u32 {

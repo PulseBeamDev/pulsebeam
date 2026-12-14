@@ -1,39 +1,42 @@
-use super::{Admission, fabric_profile, is_stock_av1, publication_binding, receiving_binding};
+use super::{Admission, fabric_profile, publication_binding, receiving_binding};
 use crate::entity::TrackId;
 use crate::media::{Mid, Rid};
 use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
 use crate::track::Track;
 use pulsebeam_proto::state::{self as wire, resource_spec};
-use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
-
-pub(crate) fn publication_declaration(
-    spec: &wire::ResourceSpec,
-) -> Option<(&str, wire::TrackKind, &wire::RtpParameters)> {
-    let resource_spec::Declaration::Publication(publication) = spec.declaration.as_ref()? else {
-        return None;
-    };
-    let (kind, binding) = match publication.kind.as_ref()? {
-        wire::publication_spec::Kind::Audio(audio) => {
-            (wire::TrackKind::Audio, audio.binding.as_ref()?)
-        }
-        wire::publication_spec::Kind::Video(video) => {
-            (wire::TrackKind::Video, video.binding.as_ref()?)
-        }
-        wire::publication_spec::Kind::Data(data) => (wire::TrackKind::Data, data.binding.as_ref()?),
-    };
-    let wire::track_binding::Transport::Rtp(parameters) = binding.transport.as_ref()? else {
-        return None;
-    };
-    Some((&publication.track_id, kind, parameters))
-}
+use pulsebeam_rtc::MediaKind;
 
 pub(crate) fn publication(
     spec: &wire::ResourceSpec,
     rtp: Admission<'_>,
-) -> Result<(TrackId, wire::TrackKind, CompiledRtpBinding), wire::FailureCode> {
-    let (label, kind, parameters) =
-        publication_declaration(spec).ok_or(wire::FailureCode::Unsupported)?;
-    let track_id = TrackId::new(label).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
+    enabled: bool,
+) -> Result<crate::control::native::RtpPublication, wire::FailureCode> {
+    use crate::control::native::{RtpPublication, data_lane, track_kind};
+    use wire::FailureCode::Unsupported;
+    let Some(resource_spec::Declaration::Publication(publication)) = &spec.declaration else {
+        return Err(Unsupported);
+    };
+    let (kind, binding, byte_record_lane) = match publication.kind.as_ref().ok_or(Unsupported)? {
+        wire::publication_spec::Kind::Audio(audio) => {
+            (wire::TrackKind::Audio, &audio.binding, None)
+        }
+        wire::publication_spec::Kind::Video(video) => {
+            (wire::TrackKind::Video, &video.binding, None)
+        }
+        wire::publication_spec::Kind::Data(data) => (
+            wire::TrackKind::Data,
+            &data.binding,
+            Some(data_lane(data.delivery)?),
+        ),
+    };
+    let Some(wire::track_binding::Transport::Rtp(parameters)) = binding
+        .as_ref()
+        .and_then(|binding| binding.transport.as_ref())
+    else {
+        return Err(Unsupported);
+    };
+    let track_id =
+        TrackId::new(&publication.track_id).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let binding = publication_binding(parameters, kind, rtp.capabilities)?;
     // Layered RTC publication requires negotiated dependency metadata.
     let dependency_descriptor = parameters
@@ -65,7 +68,27 @@ pub(crate) fn publication(
     {
         return Err(wire::FailureCode::Unsupported);
     }
-    Ok((track_id, kind, rtp.compile(binding)?))
+    let fabric_dd_video = kind == wire::TrackKind::Video
+        && parameters.encodings.iter().any(|encoding| {
+            encoding.require_descriptor
+                || encoding
+                    .scalability_mode
+                    .as_deref()
+                    .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
+        });
+    Ok(RtpPublication {
+        track_id,
+        kind: track_kind(kind as i32).ok_or(Unsupported)?,
+        profile,
+        binding: rtp.compile(binding)?,
+        format: parameters
+            .codec
+            .as_ref()
+            .and_then(|codec| codec.format.clone()),
+        byte_record_lane,
+        fabric_dd_video,
+        enabled,
+    })
 }
 
 fn spatial_dd_mode(mode: Option<&str>) -> bool {
@@ -90,7 +113,8 @@ pub(crate) fn receiver(
     let kind = wire::TrackKind::try_from(subscription.kind)
         .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let binding = receiving_binding(parameters, kind, rtp.capabilities)?;
-    fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
+    let profile =
+        fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
     let [encoding] = binding.encodings.as_slice() else {
         return Err(wire::FailureCode::InvalidConfiguration);
     };
@@ -136,14 +160,13 @@ pub(crate) fn receiver(
     if !selected && video.is_some_and(|options| options.exact_target.is_some()) {
         return Err(wire::FailureCode::Unsupported);
     }
-    if binding.codec.parameters.name == "av1"
-        && (!is_stock_av1(&binding.codec.parameters)
-            || !selected
-                && video.as_ref().is_some_and(|options| {
-                    options.height_ceiling.is_some()
-                        || options.minimum_height != 0
-                        || options.minimum_fps != 0
-                }))
+    let require_exact_fid = !selected && profile == pulsebeam_core::fabric::Profile::Av1;
+    if require_exact_fid
+        && video.as_ref().is_some_and(|options| {
+            options.height_ceiling.is_some()
+                || options.minimum_height != 0
+                || options.minimum_fps != 0
+        })
     {
         return Err(wire::FailureCode::Unsupported);
     }
@@ -151,7 +174,8 @@ pub(crate) fn receiver(
     let payload_type = binding.codec.payload_type.into();
     let kind = binding.kind;
     Ok(ReceiverRtpConfiguration {
-        require_exact_fid: !selected && binding.codec.parameters.name == "av1",
+        require_exact_fid,
+        profile,
         binding: rtp.compile(binding)?,
         mid,
         rid,
@@ -263,7 +287,7 @@ mod tests {
                     },
                 )),
             };
-            publication(&spec, Admission::fixture(&capabilities)).map(|(_, _, binding)| binding)
+            publication(&spec, Admission::fixture(&capabilities), true).map(|plan| plan.binding)
         };
         assert_eq!(publish(1, false).unwrap().description().encodings.len(), 1);
         assert_eq!(publish(1, true).unwrap().description().encodings.len(), 1);

@@ -80,10 +80,7 @@ pub(crate) struct IngressMediaFacts {
     pub(crate) rtcp_reduced_size: bool,
     pub(crate) mid: Box<str>,
     pub(crate) payloads: Box<[crate::RtpReceiveCodec]>,
-    pub(crate) feedback_payloads: Box<[u8]>,
     pub(crate) repairs: Box<[(u8, u8)]>,
-    pub(crate) nack_payloads: Box<[u8]>,
-    pub(crate) pli_payloads: Box<[u8]>,
     pub(crate) ssrc_repairs: Box<[(u32, u32)]>,
     pub(crate) ssrcs: Box<[u32]>,
     pub(crate) rids: Box<[Box<str>]>,
@@ -92,6 +89,10 @@ pub(crate) struct IngressMediaFacts {
 }
 
 impl IngressMediaFacts {
+    pub(crate) fn payload(&self, pt: u8) -> Option<&crate::RtpReceiveCodec> {
+        self.payloads.iter().find(|codec| codec.payload_type == pt)
+    }
+
     pub(crate) fn declared_repair_ssrc(&self, ssrc: u32) -> Option<u32> {
         self.ssrc_repairs
             .iter()
@@ -176,6 +177,15 @@ impl NegotiatedSessionFacts {
                                 }
                             };
                             Some(crate::RtpReceiveCodec {
+                                feedback: crate::RtpReceiveFeedback {
+                                    congestion: match self.inbound_feedback {
+                                        Some(PacketFeedbackKind::TransportWide) => codec.twcc,
+                                        Some(PacketFeedbackKind::Rfc8888) => codec.rfc8888,
+                                        None => false,
+                                    },
+                                    nack: codec.nack,
+                                    pli: codec.pli,
+                                },
                                 payload_type: codec.payload_type,
                                 name: name.into(),
                                 clock_rate: codec.clock_rate,
@@ -183,16 +193,6 @@ impl NegotiatedSessionFacts {
                                 profile: Some(codec.profile),
                             })
                         })
-                        .collect(),
-                    feedback_payloads: section
-                        .codecs
-                        .iter()
-                        .filter(|codec| match self.inbound_feedback {
-                            Some(PacketFeedbackKind::TransportWide) => codec.twcc,
-                            Some(PacketFeedbackKind::Rfc8888) => codec.rfc8888,
-                            None => false,
-                        })
-                        .map(|codec| codec.payload_type)
                         .collect(),
                     repairs: section
                         .codecs
@@ -202,18 +202,6 @@ impl NegotiatedSessionFacts {
                                 .retransmission_payload_type
                                 .map(|repair| (repair, codec.payload_type))
                         })
-                        .collect(),
-                    nack_payloads: section
-                        .codecs
-                        .iter()
-                        .filter(|codec| codec.nack)
-                        .map(|codec| codec.payload_type)
-                        .collect(),
-                    pli_payloads: section
-                        .codecs
-                        .iter()
-                        .filter(|codec| codec.pli)
-                        .map(|codec| codec.payload_type)
                         .collect(),
                     ssrc_repairs: section
                         .ssrc_groups

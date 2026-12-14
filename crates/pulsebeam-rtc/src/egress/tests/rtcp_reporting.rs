@@ -125,6 +125,11 @@ fn sender_report_correspondence_preserves_wire_facts() {
             rtcp_reduced_size: false,
             mid: "audio".into(),
             payloads: Box::new([crate::RtpReceiveCodec {
+                feedback: crate::RtpReceiveFeedback {
+                    congestion: false,
+                    nack: false,
+                    pli: false,
+                },
                 payload_type: 111,
                 name: "opus".into(),
                 clock_rate: 48_000,
@@ -132,10 +137,7 @@ fn sender_report_correspondence_preserves_wire_facts() {
                 profile: Some(crate::CodecProfile::Opus),
             }]),
             ssrcs: Box::new([reporter]),
-            feedback_payloads: Box::new([]),
             repairs: Box::new([]),
-            nack_payloads: Box::new([]),
-            pli_payloads: Box::new([]),
             ssrc_repairs: Box::new([]),
             rids: Box::new([]),
             extensions: Box::new([]),

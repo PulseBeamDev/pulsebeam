@@ -23,7 +23,22 @@ pub enum Profile {
     ByteRecord = 102,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketService {
+    Normal,
+    LowDelay,
+}
+
 impl Profile {
+    pub const fn default_service(self) -> PacketService {
+        match self {
+            Self::Opus => PacketService::LowDelay,
+            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Data | Self::ByteRecord => {
+                PacketService::Normal
+            }
+        }
+    }
+
     pub const fn clock_rate(self) -> u32 {
         match self {
             Self::Opus => 48_000,

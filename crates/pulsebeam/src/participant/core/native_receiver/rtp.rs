@@ -7,7 +7,7 @@ use pulsebeam_rtc::{
 pub(super) struct RtpReceiver {
     pub(super) video_options: Option<VideoPolicy>,
     pub(super) kind: MediaKind,
-    pub(super) fabric_profile: Option<pulsebeam_core::fabric::Profile>,
+    pub(super) fabric_profile: pulsebeam_core::fabric::Profile,
     pending: Option<CompiledRtpBinding>,
     require_exact_fid: bool,
     mid: Mid,
@@ -19,9 +19,6 @@ pub(super) struct RtpReceiver {
 
 impl RtpReceiver {
     pub(super) fn new(configuration: ReceiverRtpConfiguration) -> Self {
-        let codec = &configuration.binding.description().codec.parameters;
-        let fabric_profile = crate::control::rtp::fabric_profile(codec)
-            .filter(|profile| profile.is_video() == (configuration.kind == MediaKind::Video));
         let fid = match configuration.binding.description().encodings.as_slice() {
             [encoding] if encoding.rid.is_none() => {
                 encoding.repair.map(|repair| [encoding.primary, repair])
@@ -29,7 +26,7 @@ impl RtpReceiver {
             _ => None,
         };
         Self {
-            fabric_profile,
+            fabric_profile: configuration.profile,
             video_options: configuration.video,
             kind: configuration.kind,
             pending: Some(configuration.binding),

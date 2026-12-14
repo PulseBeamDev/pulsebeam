@@ -61,7 +61,7 @@ pub struct Emission {
     profile: Profile,
     mask: u16,
     minimum_revision: u8,
-    required_av1_dd: bool,
+    selectable: bool,
 }
 
 impl Emission {
@@ -69,7 +69,7 @@ impl Emission {
         profile: Profile::Data,
         mask: 0,
         minimum_revision: 0,
-        required_av1_dd: false,
+        selectable: false,
     };
 
     pub(crate) const BYTE_RECORD: Self = Self {
@@ -91,7 +91,8 @@ impl Emission {
             profile,
             mask,
             minimum_revision,
-            required_av1_dd: false,
+            selectable: matches!(profile, Profile::H264 | Profile::Vp8 | Profile::Vp9)
+                && mask & bit(ExtensionKind::DependencyDescriptor) != 0,
         })
     }
 
@@ -104,30 +105,27 @@ impl Emission {
     }
 
     pub(crate) fn carries_video_dd(self) -> bool {
-        self.profile.is_video() && self.includes(ExtensionKind::DependencyDescriptor)
+        self.selectable
+            || (self.profile == Profile::Av1 && self.includes(ExtensionKind::DependencyDescriptor))
     }
 
     pub(crate) fn with_required_av1_dd(mut self) -> Option<Self> {
         if self.profile != Profile::Av1 || !self.carries_video_dd() {
             return None;
         }
-        self.required_av1_dd = true;
+        self.selectable = true;
         Some(self)
     }
 
     pub(crate) fn selects_dd_encoding(self) -> bool {
-        match self.profile {
-            Profile::Av1 => self.required_av1_dd,
-            Profile::H264 | Profile::Vp8 | Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data | Profile::ByteRecord | Profile::Opus => false,
-        }
+        self.selectable
     }
 
     pub(crate) fn supports_wan_rtp(self) -> bool {
         match self.profile {
             Profile::Opus | Profile::H264 => true,
             // WAN source metadata carries the extension set, not the AV1 DD guarantee.
-            Profile::Av1 => !self.required_av1_dd,
+            Profile::Av1 => !self.selectable,
             Profile::Vp8 => !self.carries_video_dd(),
             Profile::Vp9 => self.carries_video_dd(),
             Profile::Data | Profile::ByteRecord => false,
@@ -144,23 +142,13 @@ impl Emission {
 
     pub(crate) fn from_wire_profile(pt: u8, mask: u16, major: u8, revision: u8) -> Option<Self> {
         let profile = Profile::from_pt(pt).ok()?;
-        let mut minimum_revision = 0;
+        let mut extensions = arrayvec::ArrayVec::<_, 8>::new();
         for id in 0_u8..16 {
-            if mask & (1 << id) == 0 {
-                continue;
+            if mask & (1 << id) != 0 {
+                extensions.try_push(ExtensionKind::from_id(id).ok()?).ok()?;
             }
-            let kind = ExtensionKind::from_id(id).ok()?;
-            if !kind.is_permitted_on(profile) {
-                return None;
-            }
-            minimum_revision = minimum_revision.max(kind.minimum_revision());
         }
-        let emission = Self {
-            profile,
-            mask,
-            minimum_revision,
-            required_av1_dd: false,
-        };
+        let emission = Self::new(profile, &extensions)?;
         emission.fits_registry(major, revision).then_some(emission)
     }
 

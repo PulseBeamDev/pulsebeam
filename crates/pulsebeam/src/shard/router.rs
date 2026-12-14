@@ -571,10 +571,10 @@ impl ShardRuntime {
         }
         let track = self.tracks.get_mut(bound.track)?;
         let control = self.fabric.as_ref()?;
-        let profile = bound.fanout.emission().profile();
+        let emission = bound.fanout.emission();
         bound.direct_publisher = track
             .publication_actor(control)?
-            .publisher(profile, expiry, refresh);
+            .publisher(emission, expiry, refresh);
         bound.direct_publisher.as_ref().map(|_| ())
     }
 
@@ -1994,7 +1994,7 @@ impl ShardRuntime {
         )>,
         deferred: Option<pulsebeam_rtc::SenderReport>,
     ) -> bool {
-        use pulsebeam_clock::time::{Binding, ClockRate, DomainId, Generation};
+        use pulsebeam_clock::time::{Binding, DomainId, Generation};
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
             return false;
         };
@@ -2012,13 +2012,8 @@ impl ShardRuntime {
         {
             return false;
         }
-        use pulsebeam_core::fabric::Profile;
-        let rate = match bound.fanout.emission().profile() {
-            Profile::Opus => ClockRate::OPUS,
-            Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 | Profile::ByteRecord => {
-                ClockRate::VIDEO
-            }
-            Profile::Data => return false,
+        let Some(rate) = crate::route::fabric::capture_rate(identity.profile()) else {
+            return false;
         };
         let clock = reference.and_then(|(now, reference)| {
             crate::rtp::publisher_clock::PublisherClock::admit(

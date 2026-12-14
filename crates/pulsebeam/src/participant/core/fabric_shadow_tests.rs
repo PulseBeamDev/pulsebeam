@@ -889,10 +889,7 @@ fn exercise_direct_data_match(
     assert_eq!(foreign.channel(), local.channel());
     assert_ne!(foreign, local);
     // No packed receiving route or DATA control receipt is needed for install.
-    use crate::route::fabric::{
-        local::Emission,
-        subscriber::{Interests, Target},
-    };
+    use crate::route::fabric::subscriber::{Interests, Target};
     use pulsebeam_runtime::rt::{EndpointWakes, ManagedService};
     use std::{
         future::Future,
@@ -931,19 +928,15 @@ fn exercise_direct_data_match(
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.source(),
-        Emission::BYTE_RECORD,
         None,
         grant.clone(),
         &wakes,
     ));
-    assert!(shard.receiver().install_direct_rtp(
-        &fabric,
-        &source,
-        Emission::BYTE_RECORD,
-        None,
-        grant.clone(),
-        &wakes,
-    ));
+    assert!(
+        shard
+            .receiver()
+            .install_direct_rtp(&fabric, &source, None, grant.clone(), &wakes,)
+    );
     assert_eq!(shard.receiver().take_direct_install_reports().count(), 0);
     turn();
     let report = shard

@@ -1262,7 +1262,6 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::InstallDirectRtp {
                 grant,
                 source,
-                emission,
                 selected_encoding,
                 ..
             } => {
@@ -1276,7 +1275,6 @@ impl ShardExecution {
                     owner.install_direct_rtp(
                         fabric,
                         source,
-                        *emission,
                         *selected_encoding,
                         grant.clone(),
                         &self.fabric_wakes,
@@ -1674,20 +1672,7 @@ impl ShardExecution {
         emission: Emission,
     ) -> Option<FabricSourceHandle> {
         let primary = ingress.primary_ssrc();
-        use pulsebeam_core::fabric::Profile;
-        let profile = emission.profile();
-        let whip = self
-            .registry
-            .resolve_mut(publisher)
-            .is_some_and(|owner| owner.is_whip());
-        let refresh = if emission.selects_dd_encoding()
-            || matches!(profile, Profile::H264 | Profile::Av1)
-            || (whip && profile.is_video())
-        {
-            std::num::NonZeroU32::new(primary)
-        } else {
-            None
-        };
+        let refresh = std::num::NonZeroU32::new(primary).filter(|_| ingress.refreshable());
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
@@ -1706,15 +1691,13 @@ impl ShardExecution {
         if self.runtime.fabric.is_some()
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
-            let channel = profile
-                .is_video()
-                .then(|| {
-                    self.fabric_wakes.register(owner.connection_id).map(|wake| {
-                        crate::fabric::RefreshInbox::channel(wake, emission.selects_dd_encoding())
-                    })
-                })
-                .flatten();
-            if !profile.is_video() || channel.is_some() {
+            let measure = emission.selects_dd_encoding();
+            let feedback = refresh.is_some() || measure;
+            let channel = feedback
+                .then(|| self.fabric_wakes.register(owner.connection_id))
+                .flatten()
+                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh.is_some(), measure));
+            if !feedback || channel.is_some() {
                 let (signal, inbox) = channel.unzip();
                 if self
                     .runtime

@@ -12,6 +12,7 @@ use pulsebeam_rtc::{CompiledRtpBinding, CompiledRtpConfigurationPatch};
 mod tests;
 
 struct RtpPublication {
+    profile: pulsebeam_core::fabric::Profile,
     track: Track,
     slot: Option<UpstreamSlotKey>,
     binding: CompiledRtpBinding,
@@ -194,19 +195,6 @@ fn execution_bytes(spec_bytes: usize, encodings: usize) -> usize {
         .saturating_add(Connection::native_execution_metadata_bytes())
 }
 
-impl RtpPublication {
-    fn whole_source_fabric_profile(&self) -> Option<pulsebeam_core::fabric::Profile> {
-        let description = self.binding.description();
-        let [_] = description.encodings.as_slice() else {
-            return None;
-        };
-        if self.fabric_dd_video {
-            return None;
-        }
-        crate::control::rtp::fabric_profile(&description.codec.parameters)
-    }
-}
-
 impl Connection {
     pub(crate) fn prepare_local_rtp_ingress(
         &self,
@@ -214,12 +202,14 @@ impl Connection {
         fanout: TrackHandle,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         let source = self.fabric_publication(publication, fanout)?;
-        let profile = source.whole_source_fabric_profile()?;
+        if source.fabric_dd_video {
+            return None;
+        }
         let [encoding] = source.binding.description().encodings.as_slice() else {
             return None;
         };
         let binding = self.fabric_encoding_binding(source, encoding)?;
-        let ingress = RtpIngress::bind_local_endpoint(profile, binding)?;
+        let ingress = RtpIngress::bind_local_endpoint(source.profile, binding)?;
         Some((source.track.meta().clone(), ingress))
     }
 
@@ -299,6 +289,7 @@ impl Connection {
             return;
         };
         let RtpPublicationPlan {
+            profile,
             track_id,
             kind,
             mut binding,
@@ -500,6 +491,7 @@ impl Connection {
         self.native_rtp.publications.insert(
             reference,
             RtpPublication {
+                profile,
                 track: track.clone(),
                 slot,
                 binding,

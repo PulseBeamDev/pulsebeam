@@ -56,20 +56,21 @@ pub(crate) struct WindowTiming {
     pub capture: pulsebeam_clock::deadline::Timing,
 }
 
+pub(crate) fn capture_rate(
+    profile: pulsebeam_core::fabric::Profile,
+) -> Option<pulsebeam_clock::time::ClockRate> {
+    if profile == pulsebeam_core::fabric::Profile::Data {
+        return None;
+    }
+    pulsebeam_clock::time::ClockRate::new(profile.clock_rate())
+}
+
 impl WindowTiming {
     pub(crate) fn capture_for(
         self,
         image: &NetworkPacket,
     ) -> Option<pulsebeam_clock::deadline::Timing> {
-        use pulsebeam_clock::time::ClockRate;
-        use pulsebeam_core::fabric::Profile;
-        let rate = match image.window.profile() {
-            Profile::Opus => ClockRate::OPUS,
-            Profile::Av1 | Profile::H264 | Profile::Vp8 | Profile::Vp9 | Profile::ByteRecord => {
-                ClockRate::VIDEO
-            }
-            Profile::Data => return None,
-        };
+        let rate = capture_rate(image.window.profile())?;
         (self.position == image.position
             && rate.timestamp(self.capture.instant).ok()?.0 == image.packet.header().timestamp)
             .then_some(self.capture)

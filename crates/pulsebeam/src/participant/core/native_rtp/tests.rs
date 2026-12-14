@@ -354,11 +354,13 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             format: Some(opus())
         }))
     );
-    let (_, _, mut compiled) = crate::control::rtp::policy::publication(
+    let mut compiled = crate::control::rtp::policy::publication(
         &spec(true),
         crate::control::rtp::Admission::fixture(&capabilities()),
+        true,
     )
-    .unwrap();
+    .unwrap()
+    .binding;
     compiled.set_active(true);
     assert_eq!(source.binding.description(), compiled.description());
     assert!(source.binding.description().encodings[0].active);

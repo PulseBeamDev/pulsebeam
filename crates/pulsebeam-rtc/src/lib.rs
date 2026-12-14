@@ -49,7 +49,7 @@ pub use pulsebeam_transport::dtls_srtp::init_ice_entropy;
 pub use rtp::{
     AuthenticatedRtp, BoundedRtp, MediaScope, RtpClockAnchor, RtpExtension, RtpExtensionForm,
     RtpHeader, RtpPacket, RtpPayload, RtpReceiveBinding, RtpReceiveCodec, RtpReceiveExtension,
-    RtpWrite, SenderReport, SenderReportTime,
+    RtpReceiveFeedback, RtpWrite, SenderReport, SenderReportTime,
 };
 pub use sctp::{DataChannelInstallation, DataChannelInstallationState};
 pub use session::{

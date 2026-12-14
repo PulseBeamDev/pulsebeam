@@ -3,6 +3,7 @@ use std::{num::NonZeroU16, time::Duration};
 use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError, media_source::Admission};
 
 use super::*;
+use pulsebeam_rtc::CodecProfile;
 
 const ACT: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time";
 const AL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
@@ -30,6 +31,10 @@ fn h264() -> EndpointBinding {
         rid: Some("h".into()),
         primary_ssrc: 11,
         codec: RtpReceiveCodec {
+            feedback: pulsebeam_rtc::RtpReceiveFeedback {
+                pli: true,
+                ..Default::default()
+            },
             payload_type: 102,
             name: "h264".into(),
             clock_rate: 90_000,

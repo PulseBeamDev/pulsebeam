@@ -891,7 +891,7 @@ impl Connection {
         let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
             return None;
         };
-        (rtp.fabric_profile == Some(profile)).then(|| (rtp.mid(), rtp.ssrc().into()))
+        (rtp.fabric_profile == profile).then(|| (rtp.mid(), rtp.ssrc().into()))
     }
 
     pub(super) fn direct_native_data_output(
@@ -1123,9 +1123,8 @@ impl Connection {
 
     pub(super) fn stage_allocated_rtp_receivers(&self, events: &mut impl ParticipantSink) {
         for (&reference, receiver) in &self.native_receivers.receivers {
-            if self
-                .ready_rtp_binding(receiver)
-                .is_some_and(|(_, _, _, profile)| profile.is_video())
+            if matches!(&receiver.transport, ReceiveTransport::Rtp(rtp) if rtp.video_options.is_some())
+                && self.ready_rtp_binding(receiver).is_some()
             {
                 events.stage_local_rtp_receiver(reference);
             }
@@ -1166,7 +1165,7 @@ impl Connection {
             receiver.handle?,
             rtp.mid(),
             rtp.ssrc().into(),
-            rtp.fabric_profile?,
+            rtp.fabric_profile,
         ))
     }
 

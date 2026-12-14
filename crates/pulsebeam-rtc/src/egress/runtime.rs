@@ -8,8 +8,7 @@ use super::{
     RetiringSender, Sender,
 };
 use crate::{
-    AcceptError, MediaKind, RtpConfigurationError, RtpExtension, RtpWrite,
-    scheduler::SenderScheduler,
+    AcceptError, RtpConfigurationError, RtpExtension, RtpWrite, scheduler::SenderScheduler,
 };
 
 mod retirement;
@@ -57,7 +56,7 @@ fn sender_index_bytes(sender: &Sender) -> Option<usize> {
     let mid_member = size_of::<u64>();
     let rtcp_sender = size_of::<u64>();
     let report_ready = size_of::<u64>();
-    let keyframe_ready = if sender.facts.kind == MediaKind::Video {
+    let keyframe_ready = if sender.facts.pli || sender.facts.fir {
         size_of::<u64>()
     } else {
         0

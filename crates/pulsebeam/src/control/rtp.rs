@@ -27,14 +27,20 @@ pub(crate) fn is_stock_av1(codec: &RtpCodecParameters) -> bool {
         })
 }
 
-/// Fabric subset of the RTC format compiler. AV1 fallback is restricted to
-/// the explicitly negotiated stock format; other VP9 profiles are RTC-only.
-pub(crate) fn fabric_profile(
-    codec: &RtpCodecParameters,
+fn fabric_profile(codec: &RtpCodecParameters) -> Option<pulsebeam_core::fabric::Profile> {
+    let profile = codec.profile()?;
+    if matches!(profile, pulsebeam_rtc::CodecProfile::Av1 { .. }) && !is_stock_av1(codec) {
+        return None;
+    }
+    packet_profile(profile)
+}
+
+pub(crate) fn packet_profile(
+    codec: pulsebeam_rtc::CodecProfile,
 ) -> Option<pulsebeam_core::fabric::Profile> {
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_rtc::CodecProfile;
-    match codec.profile()? {
+    match codec {
         CodecProfile::Opus => Some(Profile::Opus),
         CodecProfile::ByteRecord => Some(Profile::ByteRecord),
         CodecProfile::H264 {
@@ -43,7 +49,11 @@ pub(crate) fn fabric_profile(
         } => Some(Profile::H264),
         CodecProfile::Vp8 => Some(Profile::Vp8),
         CodecProfile::Vp9 { profile_id: 0 } => Some(Profile::Vp9),
-        CodecProfile::Av1 { .. } if is_stock_av1(codec) => Some(Profile::Av1),
+        CodecProfile::Av1 {
+            profile: 0..=2,
+            level_idx: 0..=23,
+            tier: 0..=1,
+        } => Some(Profile::Av1),
         _ => None,
     }
 }

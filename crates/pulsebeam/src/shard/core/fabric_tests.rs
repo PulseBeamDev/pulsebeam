@@ -408,7 +408,6 @@ pub(crate) struct DirectRtpFixture {
     grants: crate::route::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
-    emission: Emission,
     selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
 }
 
@@ -479,7 +478,6 @@ impl DirectRtpFixture {
             grants: Default::default(),
             publication,
             source,
-            emission,
             selected_encoding: (matches!(
                 emission.profile(),
                 Profile::H264 | Profile::Av1 | Profile::Vp9
@@ -516,7 +514,6 @@ impl DirectRtpFixture {
                     selected_encoding: grant.target().receiver.and(self.selected_encoding),
                     grant,
                     source: self.source.clone(),
-                    emission: self.emission,
                 });
         }
         assert!(
