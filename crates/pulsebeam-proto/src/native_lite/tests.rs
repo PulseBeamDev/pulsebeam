@@ -268,6 +268,60 @@ fn exact_profiles_round_trip_without_reinterpreting_direction()
 }
 
 #[test]
+fn opaque_choices_are_independent_of_the_sampling_clock() {
+    use crate::state::RtpHeaderExtensionType::{
+        RtpHeaderExtensionAbsoluteCaptureTime as Act,
+        RtpHeaderExtensionWebRtcDependencyDescriptor as Dd,
+    };
+    let mut data = byte_record(1, Direction::ClientToEdge);
+    let budget = std::num::NonZeroUsize::new(1216).unwrap();
+    let requirements = OpaqueRequirements {
+        service: OpaqueService::LowDelay,
+        forwarding: OpaqueForwarding::Described,
+        capture_time: true,
+        refreshable: true,
+    };
+    for (rate, clock) in [(48_000, OpaqueClock::Khz48), (90_000, OpaqueClock::Khz90)] {
+        data.format = PayloadFormat::ByteRecord { clock_rate: rate };
+        let bare = data.opaque(ResourceCarrier::Lite, budget).unwrap();
+        assert_eq!(bare.clock, clock);
+        assert!(bare.permits(OpaqueRequirements::default(), OpaqueService::Normal));
+        assert!(!bare.permits(requirements, OpaqueService::LowDelay));
+        let mut described = data.clone();
+        described.feedback.push("nack pli".into());
+        for (id, extension) in [(4, Dd), (5, Act)] {
+            assert!(
+                !described
+                    .opaque(ResourceCarrier::Lite, budget)
+                    .unwrap()
+                    .permits(requirements, OpaqueService::LowDelay)
+            );
+            described
+                .header_extensions
+                .push(RtpHeaderExtensionParameters {
+                    id,
+                    uri: extension.into(),
+                });
+        }
+        let profile = described.opaque(ResourceCarrier::Lite, budget).unwrap();
+        assert!(profile.permits(requirements, OpaqueService::LowDelay));
+        assert!(!profile.permits(requirements, OpaqueService::Normal));
+        assert!(
+            described
+                .opaque(
+                    ResourceCarrier::Lite,
+                    std::num::NonZeroUsize::new(1217).unwrap()
+                )
+                .is_err()
+        );
+        described.rtx_payload_type = None;
+        assert!(described.validate().is_err());
+    }
+    data.format = PayloadFormat::ByteRecord { clock_rate: 44_100 };
+    assert!(data.validate().is_err());
+}
+
+#[test]
 fn table_rejects_ambiguous_ids_and_mappings() -> Result<(), Box<dyn std::error::Error>> {
     let upload = media(17, Direction::ClientToEdge);
     assert_eq!(
@@ -335,6 +389,14 @@ fn selected_profiles_reject_missing_or_inconsistent_wire_facts()
         uri: "http://www.webrtc.org/experiments/rtp-hdrext/transport-wide-cc-01".into(),
         id: 8,
     });
+    for pt in [0, 63, 95, 126, 127] {
+        let mut invalid = profile.clone();
+        invalid.payload_type = pt;
+        assert!(invalid.validate().is_err());
+        invalid.payload_type = 111;
+        invalid.rtx_payload_type = Some(pt);
+        assert!(invalid.validate().is_err());
+    }
     for invalid in [
         invalid_uri,
         twcc,
@@ -495,7 +557,7 @@ fn answer_carries_physical_identity_and_reserves_the_control_mapping()
         "association": association("edge"),
         "control": {
             "client": [1001, 1002], "edge": [2001, 2002], "mid_extension_id": 3,
-            "payload_type": 120, "repair_payload_type": 121
+            "payload_type": 126, "repair_payload_type": 127
         },
         "profiles": [media(4, Direction::ClientToEdge)]
     });
@@ -508,7 +570,7 @@ fn answer_carries_physical_identity_and_reserves_the_control_mapping()
     answer.control.edge = edge;
     answer.control.payload_type = 112;
     assert_eq!(answer.validate(), Err(InvalidBootstrap::Control));
-    answer.control.payload_type = 120;
+    answer.control.payload_type = 126;
     answer.control.mid_extension_id = 2;
     assert_eq!(answer.validate(), Err(InvalidBootstrap::Control));
     Ok(())

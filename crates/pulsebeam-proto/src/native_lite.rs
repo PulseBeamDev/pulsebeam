@@ -15,7 +15,8 @@ mod tests;
 pub use bootstrap::{Bootstrap, Create, InvalidBootstrap};
 pub use profile::{
     ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
-    ExtensionForm, InvalidProfile, MAX_RTP_PROFILES, PayloadFormat, ProfileTable, RtpProfile,
+    ExtensionForm, InvalidProfile, MAX_RTP_PROFILES, OpaqueClock, OpaqueForwarding, OpaqueProfile,
+    OpaqueRequirements, OpaqueService, PayloadFormat, ProfileTable, RtpProfile,
 };
 
 pub const MAX_UDP_CANDIDATES: usize = 16;
@@ -33,6 +34,10 @@ pub struct ControlBinding {
 }
 
 impl ControlBinding {
+    pub const PRIMARY_PT: u8 = 126;
+    pub const REPAIR_PT: u8 = 127;
+    pub const MEDIA_TYPES: std::ops::Range<u8> = 96..Self::PRIMARY_PT;
+
     /// Connection-local wire epoch derived from the authenticated answer's
     /// protected edge identities. The carrier still authenticates each packet.
     pub fn resource_generation(&self) -> Option<core::num::NonZeroU64> {

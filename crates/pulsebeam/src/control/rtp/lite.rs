@@ -7,8 +7,6 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{PacketFeedbackKind, RtpCapabilities, RtpCodecCapability};
 
-pub(in crate::control) const CONTROL_PT: u8 = 126;
-pub(in crate::control) const CONTROL_RTX_PT: u8 = 127;
 pub(in crate::control) const MID_EXTENSION_ID: u8 = 1;
 
 pub(crate) fn select(
@@ -69,7 +67,7 @@ pub(crate) fn select(
                 .iter()
                 .map(|extension| extension.uri.clone()),
         );
-        let mut payload_types = 96..CONTROL_PT;
+        let mut payload_types = pulsebeam_proto::native_lite::ControlBinding::MEDIA_TYPES;
         for supported in &edge.codecs {
             let Some(format) = &supported.format else {
                 continue;

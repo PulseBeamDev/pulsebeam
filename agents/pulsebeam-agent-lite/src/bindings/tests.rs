@@ -79,8 +79,8 @@ fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
                 control: ControlBinding {
                     client: [10, 11],
                     edge: [12, 13],
-                    payload_type: 114,
-                    repair_payload_type: 115,
+                    payload_type: 126,
+                    repair_payload_type: 127,
                     mid_extension_id: 3,
                 },
                 profiles: ProfileTable::new(vec![

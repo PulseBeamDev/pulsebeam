@@ -112,6 +112,23 @@ fn byte_record_compiler_requires_exact_typed_format_and_rtx_feedback() {
     );
     assert!(compiler.compile(data.clone()).is_ok());
 
+    for pt in [95, 126, 127] {
+        let mut reserved = data.clone();
+        reserved.codec.payload_type = pt;
+        assert!(compiler.compile(reserved).is_err());
+        let mut reserved = data.clone();
+        reserved.codec.repair_payload_type = Some(pt);
+        assert!(compiler.compile(reserved).is_err());
+    }
+    let mut extra = data.clone();
+    extra.encodings.push(RtpEncoding {
+        primary: 700,
+        repair: Some(701),
+        rid: None,
+        active: true,
+    });
+    assert!(compiler.compile(extra).is_err());
+
     data.encodings[0].repair = None;
     data.codec.repair_payload_type = None;
     assert!(matches!(

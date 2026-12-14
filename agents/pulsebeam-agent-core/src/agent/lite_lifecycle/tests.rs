@@ -66,8 +66,8 @@ fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResp
         control: ControlBinding {
             client: [1001, 1002],
             edge: [2001, 2002],
-            payload_type: 120,
-            repair_payload_type: 121,
+            payload_type: 126,
+            repair_payload_type: 127,
             mid_extension_id: 3,
         },
         profiles: ProfileTable::new(Vec::new()).unwrap(),

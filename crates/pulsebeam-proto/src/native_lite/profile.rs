@@ -73,14 +73,82 @@ impl DirectionCapabilities {
         validation::validate_capabilities(&self.rtp).map_err(|_| InvalidProfile)?;
         if self.extension_forms.len() > 3
             || !unique(&self.extension_forms)
-            || self
-                .byte_record
-                .as_ref()
-                .is_some_and(|data| data.clock_rate == 0 || !bounded_feedback(&data.feedback))
+            || self.byte_record.as_ref().is_some_and(|data| {
+                OpaqueClock::try_from(data.clock_rate).is_err() || !bounded_feedback(&data.feedback)
+            })
         {
             return Err(InvalidProfile);
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpaqueClock {
+    Khz48,
+    #[default]
+    Khz90,
+}
+
+impl TryFrom<u32> for OpaqueClock {
+    type Error = InvalidProfile;
+    fn try_from(rate: u32) -> Result<Self, Self::Error> {
+        match rate {
+            48_000 => Ok(Self::Khz48),
+            90_000 => Ok(Self::Khz90),
+            _ => Err(InvalidProfile),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpaqueService {
+    #[default]
+    Normal,
+    LowDelay,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpaqueForwarding {
+    #[default]
+    Whole,
+    Described,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpaqueRequirements {
+    pub service: OpaqueService,
+    pub forwarding: OpaqueForwarding,
+    pub capture_time: bool,
+    pub refreshable: bool,
+}
+
+/// The encoding's directional packet facts, independent of application labels and grants.
+pub struct OpaqueProfile<'a> {
+    pub rtp: &'a RtpProfile,
+    pub clock: OpaqueClock,
+    pub packet_bytes: NonZeroUsize,
+}
+
+impl OpaqueProfile<'_> {
+    pub fn permits(&self, requirements: OpaqueRequirements, service: OpaqueService) -> bool {
+        let mapped = |kind: RtpHeaderExtensionType| {
+            self.rtp
+                .header_extensions
+                .iter()
+                .any(|ext| ext.uri == kind.as_str())
+        };
+        (requirements.service == OpaqueService::Normal || service == OpaqueService::LowDelay)
+            && (requirements.forwarding == OpaqueForwarding::Whole
+                || mapped(RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor))
+            && (!requirements.capture_time
+                || mapped(RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime))
+            && (!requirements.refreshable
+                || self
+                    .rtp
+                    .feedback
+                    .iter()
+                    .any(|item| item == RtcpFeedback::NackPli.as_str()))
     }
 }
 
@@ -120,6 +188,29 @@ pub struct RtpProfile {
 }
 
 impl RtpProfile {
+    pub fn opaque(
+        &self,
+        carrier: ResourceCarrier,
+        packet_bytes: NonZeroUsize,
+    ) -> Result<OpaqueProfile<'_>, InvalidProfile> {
+        let PayloadFormat::ByteRecord { clock_rate } = self.format else {
+            return Err(InvalidProfile);
+        };
+        self.validate_for(carrier)?;
+        let ceiling = match carrier {
+            ResourceCarrier::Lite => 1216,
+            ResourceCarrier::Web => usize::from(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
+        };
+        if !(13..=ceiling).contains(&packet_bytes.get()) {
+            return Err(InvalidProfile);
+        }
+        Ok(OpaqueProfile {
+            rtp: self,
+            clock: OpaqueClock::try_from(clock_rate)?,
+            packet_bytes,
+        })
+    }
+
     pub fn sctp_byte_record(id: u32, direction: Direction) -> Self {
         Self {
             id,
@@ -265,16 +356,28 @@ impl RtpProfile {
             PayloadFormat::Media { codec } => {
                 !validation::validate_format(codec).map_err(|_| InvalidProfile)?
             }
-            PayloadFormat::ByteRecord { clock_rate: 0 } => return Err(InvalidProfile),
-            PayloadFormat::ByteRecord { .. } => false,
+            PayloadFormat::ByteRecord { clock_rate } => {
+                OpaqueClock::try_from(*clock_rate)?;
+                if self
+                    .feedback
+                    .iter()
+                    .any(|f| f == RtcpFeedback::Nack.as_str())
+                    != self.rtx_payload_type.is_some()
+                {
+                    return Err(InvalidProfile);
+                }
+                false
+            }
+        };
+        let valid_pt = |pt: u8| match carrier {
+            ResourceCarrier::Lite => super::ControlBinding::MEDIA_TYPES.contains(&pt),
+            ResourceCarrier::Web => validation::mux_payload_type(pt.into()),
         };
         if self.id == 0
-            || !validation::mux_payload_type(self.payload_type.into())
-            || self.rtx_payload_type.is_some_and(|pt| {
-                !validation::mux_payload_type(pt.into())
-                    || (carrier == ResourceCarrier::Lite && pt < 96)
-                    || pt == self.payload_type
-            })
+            || !valid_pt(self.payload_type)
+            || self
+                .rtx_payload_type
+                .is_some_and(|pt| !valid_pt(pt) || pt == self.payload_type)
             || !matches!(self.rtcp_mode, RtcpMode::Compound | RtcpMode::ReducedSize)
             || !bounded_feedback(&self.feedback)
             || carrier == ResourceCarrier::Lite && !self.feedback.iter().any(|f| f == CCFB)
@@ -286,7 +389,7 @@ impl RtpProfile {
                     (ResourceCarrier::Lite, _, CCFB) => false,
                     (ResourceCarrier::Lite, _, name) => match RtcpFeedback::try_from(name) {
                         Ok(RtcpFeedback::Nack) => false,
-                        Ok(RtcpFeedback::NackPli | RtcpFeedback::CcmFir) => !video,
+                        Ok(RtcpFeedback::NackPli | RtcpFeedback::CcmFir) => !video && !data,
                         _ => true,
                     },
                 })
@@ -307,6 +410,14 @@ impl RtpProfile {
                 || (self.extension_form == ExtensionForm::OneByte && extension.id > 14)
                 || sdp::extension_uri(&extension.uri).is_err()
                 || !webrtc_media && TWCC_URIS.contains(&extension.uri.as_str())
+                || matches!(self.format, PayloadFormat::ByteRecord { .. })
+                    && ![
+                        MID_URI,
+                        RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.as_str(),
+                        RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor
+                            .as_str(),
+                    ]
+                    .contains(&extension.uri.as_str())
                 || maps.by_id.contains_key(&extension.id)
                 || maps.by_uri.contains_key(extension.uri.as_str())
             {
@@ -493,6 +604,11 @@ impl AppliedProfiles {
         carrier: ResourceCarrier,
         templates: Vec<(RtpProfile, NonZeroUsize)>,
     ) -> Result<Self, InvalidProfile> {
+        for (profile, budget) in &templates {
+            if matches!(profile.format, PayloadFormat::ByteRecord { .. }) {
+                profile.opaque(carrier, *budget)?;
+            }
+        }
         let (profiles, budgets): (Vec<_>, BTreeMap<_, _>) = templates
             .into_iter()
             .map(|(profile, budget)| {

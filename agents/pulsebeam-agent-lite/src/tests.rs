@@ -84,8 +84,8 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
     let control = ControlBinding {
         client: [10, 11],
         edge: [12, 13],
-        payload_type: 114,
-        repair_payload_type: 115,
+        payload_type: 126,
+        repair_payload_type: 127,
         mid_extension_id: 1,
     };
     let (client, reflected) = prepare();
@@ -123,7 +123,7 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
             ..control
         },
         ControlBinding {
-            repair_payload_type: 114,
+            repair_payload_type: 126,
             ..control
         },
         ControlBinding {
@@ -208,8 +208,8 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         control: ControlBinding {
             client: [10, 11],
             edge: [12, 13],
-            payload_type: 114,
-            repair_payload_type: 115,
+            payload_type: 126,
+            repair_payload_type: 127,
             mid_extension_id: 3,
         },
         profiles: ProfileTable::new(vec![profile]).unwrap(),

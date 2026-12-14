@@ -75,15 +75,11 @@ impl Bootstrap {
         }
         self.control.validate()?;
         for profile in self.profiles.iter() {
-            let reserved =
-                |pt| pt == self.control.payload_type || pt == self.control.repair_payload_type;
             let mid_id = u32::from(self.control.mid_extension_id);
-            if reserved(profile.payload_type)
-                || profile.rtx_payload_type.is_some_and(reserved)
-                || profile
-                    .header_extensions
-                    .iter()
-                    .any(|ext| (ext.uri == MID_URI) != (ext.id == mid_id))
+            if profile
+                .header_extensions
+                .iter()
+                .any(|ext| (ext.uri == MID_URI) != (ext.id == mid_id))
             {
                 return Err(InvalidBootstrap::Control);
             }
@@ -97,9 +93,8 @@ impl ControlBinding {
         let ssrcs: BTreeSet<_> = self.client.into_iter().chain(self.edge).collect();
         if ssrcs.len() != 4
             || ssrcs.contains(&0)
-            || !(96..=127).contains(&self.payload_type)
-            || !(96..=127).contains(&self.repair_payload_type)
-            || self.payload_type == self.repair_payload_type
+            || self.payload_type != Self::PRIMARY_PT
+            || self.repair_payload_type != Self::REPAIR_PT
             || self.mid_extension_id == 0
         {
             return Err(InvalidBootstrap::Control);

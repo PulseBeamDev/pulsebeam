@@ -1198,11 +1198,12 @@ fn validate_binding(
     }
     if profile == crate::CodecProfile::ByteRecord {
         let codec = &binding.codec;
-        if codec.parameters.feedback.contains("nack") != codec.repair_payload_type.is_some()
-            || !(96..=127).contains(&codec.payload_type)
+        if !matches!(binding.encodings.as_slice(), [encoding] if encoding.rid.is_none())
+            || codec.parameters.feedback.contains("nack") != codec.repair_payload_type.is_some()
+            || !(96..=125).contains(&codec.payload_type)
             || codec
                 .repair_payload_type
-                .is_some_and(|pt| !(96..=127).contains(&pt))
+                .is_some_and(|pt| !(96..=125).contains(&pt))
         {
             return Err(Error::Invalid);
         }

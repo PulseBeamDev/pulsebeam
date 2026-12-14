@@ -354,8 +354,8 @@ impl Negotiator {
         let control = ControlBinding {
             client: [client_primary, client_repair],
             edge: [edge_primary, edge_repair],
-            payload_type: super::rtp::lite::CONTROL_PT,
-            repair_payload_type: super::rtp::lite::CONTROL_RTX_PT,
+            payload_type: ControlBinding::PRIMARY_PT,
+            repair_payload_type: ControlBinding::REPAIR_PT,
             mid_extension_id: super::rtp::lite::MID_EXTENSION_ID,
         };
         let connection = bootstrap
