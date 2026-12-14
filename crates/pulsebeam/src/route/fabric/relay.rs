@@ -241,12 +241,6 @@ impl SendProjection {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum PeerRepairLookup {
-    Media(MediaRepairLookup),
-    Refresh(MediaRepairLookup),
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct MediaRepairLookup {
     pub(crate) parent: MediaRepairParent,
@@ -268,17 +262,9 @@ impl MediaRepairParent {
     }
 }
 
-impl PeerRepairLookup {
-    pub(crate) fn shard(&self) -> crate::id::ShardId {
-        match self {
-            Self::Media(lookup) | Self::Refresh(lookup) => lookup.parent.shard(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct LocatedRepair {
-    pub(crate) lookup: Box<PeerRepairLookup>,
+    pub(crate) lookup: Box<MediaRepairLookup>,
     pub(crate) sequence: u64,
     pub(crate) expires: Instant,
 }
@@ -403,6 +389,18 @@ impl LiveRelays {
                 branch.projection = None;
             }
         }
+    }
+
+    pub(crate) fn admits_refresh(
+        &self,
+        input: LiveNetworkChild,
+        request: &crate::link::wan_host::RefreshRequest,
+        now: Instant,
+    ) -> bool {
+        self.branches
+            .iter()
+            .flat_map(|branch| &branch.paths)
+            .any(|path| path.input == input && path.tx.matches_refresh(request, now))
     }
 
     pub(crate) fn rtx_writer(

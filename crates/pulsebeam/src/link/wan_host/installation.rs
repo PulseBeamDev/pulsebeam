@@ -12,7 +12,7 @@ type Report = oneshot::Sender<Result<Window, Error>>;
 
 pub(crate) struct Commands {
     peer: NetworkId,
-    sender: pulsebeam_queue::Sender<Command>,
+    pub(super) sender: pulsebeam_queue::Sender<Command>,
     pub(super) media: super::egress::MediaSenders,
     budget: super::egress::BudgetReader,
 }
@@ -40,6 +40,20 @@ impl Commands {
 
     pub(crate) fn peer(&self) -> NetworkId {
         self.peer
+    }
+
+    pub(crate) fn live_binding(
+        &self,
+        window: Window,
+        cutoff: pulsebeam_link::BindingCutoff,
+    ) -> LiveBinding {
+        LiveBinding {
+            cutoff,
+            feedback: crate::route::fabric::network_repair::supports_media_refresh(
+                window.profile(),
+            )
+            .then(|| self.sender.clone()),
+        }
     }
 
     pub(crate) fn repair_upstream(
@@ -115,6 +129,61 @@ impl RepairUpstream {
     }
 }
 
+pub(crate) struct LiveBinding {
+    pub cutoff: pulsebeam_link::BindingCutoff,
+    feedback: Option<pulsebeam_queue::Sender<Command>>,
+}
+
+impl std::fmt::Debug for LiveBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveBinding")
+            .field("cutoff", &self.cutoff)
+            .field("refresh", &self.feedback.is_some())
+            .finish()
+    }
+}
+
+impl LiveBinding {
+    #[cfg(test)]
+    pub(crate) fn without_refresh(cutoff: pulsebeam_link::BindingCutoff) -> Self {
+        Self {
+            cutoff,
+            feedback: None,
+        }
+    }
+
+    pub(crate) fn request_refresh(
+        &self,
+        input: LiveNetworkChild,
+        expires: Instant,
+        downstream: Option<RefreshRequest>,
+    ) {
+        if self.cutoff.is_live()
+            && let Some(sender) = &self.feedback
+        {
+            let _ = sender.try_send(Command::Pli(Box::new(Pli::Live {
+                input,
+                binding: self.cutoff.id(),
+                expires,
+                downstream,
+            })));
+        }
+    }
+}
+
+pub(crate) enum Pli {
+    Live {
+        input: LiveNetworkChild,
+        binding: pulsebeam_link::BindingId,
+        expires: Instant,
+        downstream: Option<RefreshRequest>,
+    },
+    Warm {
+        window: Window,
+        downstream: RefreshRequest,
+    },
+}
+
 pub(crate) struct UpstreamMiss {
     pub input: LiveNetworkChild,
     pub binding: pulsebeam_link::BindingId,
@@ -136,6 +205,7 @@ pub(crate) enum Command {
     ForwardWarm(Box<super::warm::Forward>),
     LookupWarm(super::warm::Lookup),
     NackUpstream(Box<UpstreamMiss>),
+    Pli(Box<Pli>),
     SelectProjection {
         window: Window,
         incarnation: std::num::NonZeroU64,

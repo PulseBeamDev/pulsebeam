@@ -211,7 +211,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let live_window = links
         .stage_wan_live_receive(now, spec(), |child, cutoff| {
             let (installed, receipt) = oneshot::channel();
-            gate = Some((installed, child, cutoff));
+            gate = Some((installed, child, cutoff.cutoff));
             receipt
         })
         .unwrap();
@@ -356,16 +356,19 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             .unwrap()
     );
     assert_eq!(writer_mailbox.try_recv_batch(&mut feedback, 1), 1);
-    let ShardFrame::WanRtx(request) = feedback.pop().unwrap().packet else {
+    let ShardFrame::WanFeedback(feedback) = feedback.pop().unwrap().packet else {
         panic!("exact protected feedback expected");
     };
-    assert_eq!(request.position(), start + 1);
     assert!(
-        matches!(request.owner, wan_host::RepairOwner::Publisher(owner) if owner == source.publisher)
+        matches!(feedback.owner,wan_host::FeedbackOwner::Publisher(owner) if owner==source.publisher)
     );
+    let wan_host::Feedback::Nack(request) = feedback.kind else {
+        panic!("expected NACK")
+    };
+    assert_eq!(request.position(), start + 1);
     assert!(tx.matches_repair(&request, Instant::now()));
     let expected = at(1);
-    tx.send_rtx(*request, Instant::now(), deadline, expected.clone());
+    tx.send_rtx(request, Instant::now(), deadline, expected.clone());
     let repaired = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
             assert!(mailbox.readable().await);
@@ -471,7 +474,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let routed_window = links
         .stage_wan_live_receive(now, routed, |child, cutoff| {
             let (installed, receipt) = oneshot::channel();
-            gate = Some((installed, child, cutoff));
+            gate = Some((installed, child, cutoff.cutoff));
             receipt
         })
         .unwrap();

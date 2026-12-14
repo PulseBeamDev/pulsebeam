@@ -49,6 +49,7 @@ impl Fence {
 /// handle owns the observation; dropping it revokes the socket-side window.
 /// An install receipt is not proof of a media packet, or of a decodable frame.
 pub(crate) struct WarmReceive {
+    sender: pulsebeam_queue::Sender<Command>,
     fence: Fence,
     status: watch::Receiver<Status>,
 }
@@ -56,6 +57,10 @@ pub(crate) struct WarmReceive {
 impl WarmReceive {
     pub(crate) fn peer(&self) -> NetworkId {
         self.fence.peer
+    }
+
+    pub(crate) fn send_parent(&self) -> SendParent {
+        SendParent::Warm(self.fence(), self.sender.clone())
     }
 
     pub(crate) fn fence(&self) -> Fence {
@@ -138,6 +143,7 @@ pub(super) struct Active {
     fence: Fence,
     status: watch::Sender<Status>,
     output: Option<WanTx>,
+    pub(super) last_pli: Option<Instant>,
     cache: VecDeque<CachedPacket>,
 }
 
@@ -148,6 +154,18 @@ impl Active {
 
     pub(super) fn live(&self, now: Instant) -> bool {
         self.fence.is_live() && now.into_std() < self.expires()
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        now: Instant,
+        window: Window,
+        request: &RefreshRequest,
+    ) -> Option<(Staged<Window>, &mut Option<Instant>)> {
+        (self.live(now)
+            && self.window.descriptor() == window
+            && self.output.as_ref()?.matches_refresh(request, now))
+        .then_some((self.window, &mut self.last_pli))
     }
 
     pub(super) fn deliver(
@@ -239,6 +257,7 @@ impl Commands {
             status,
         }))?;
         Ok(WarmReceive {
+            sender: self.sender.clone(),
             fence,
             status: updates,
         })
@@ -300,6 +319,7 @@ impl WanHost {
                 fence,
                 status,
                 output: None,
+                last_pli: None,
                 cache: VecDeque::new(),
             },
         );

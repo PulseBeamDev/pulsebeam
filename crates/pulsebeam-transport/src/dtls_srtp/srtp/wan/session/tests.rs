@@ -572,7 +572,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     );
     assert_eq!(nack.get(0..2), Some([0x81, 205].as_slice()));
     let requests = client.receive_feedback(at, binding(true), &nack).unwrap();
-    let [request] = requests.as_slice() else {
+    let [Feedback::Nack(request)] = requests.as_slice() else {
         panic!("one missing position expected");
     };
     assert_eq!(
@@ -583,6 +583,29 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         }
     );
     assert!(client.receive_feedback(at, binding(true), &nack).is_err());
+    let mut pli = Vec::new();
+    assert!(
+        server
+            .send_pli(at, primary_tx, &mut |_, _| panic!(
+                "wrong-direction PLI reached writer"
+            ))
+            .is_err()
+    );
+    assert!(
+        server
+            .send_pli(at, primary_rx, &mut |_, bytes| {
+                pli.extend_from_slice(bytes);
+                SocketOutcome::Accepted { bytes: bytes.len() }
+            })
+            .unwrap()
+    );
+    assert_eq!(pli[..4], [0x81, 206, 0, 2]);
+    assert!(client.receive_feedback(at, binding(false), &pli).is_err());
+    assert_eq!(
+        client.receive_feedback(at, binding(true), &pli).unwrap(),
+        [Feedback::Pli(primary_tx)]
+    );
+    assert!(client.receive_feedback(at, binding(true), &pli).is_err());
     assert!(client.history.send.observations().feedback.is_empty());
     client
         .receive_feedback(at, binding(true), &feedback_wire(&mut server, at))

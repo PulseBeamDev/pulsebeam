@@ -572,7 +572,7 @@ impl Session {
         })
     }
 
-    pub(super) fn repair_window(&self, ssrc: NonZeroU32, now: Instant) -> Option<WindowTicket> {
+    pub(super) fn live_sender(&self, ssrc: NonZeroU32, now: Instant) -> Option<WindowTicket> {
         let ticket = self.windows.0.get(&(Direction::Send, ssrc))?.ticket;
         (ticket.spec.purpose == Purpose::Live && self.active_deadline(ticket, now).is_some())
             .then_some(ticket)

@@ -10,7 +10,7 @@ use crate::{
     link::wan_host::{ParentSend, WarmFence, WarmRepairPacket},
     route::fabric::{
         network_repair::MAX_REPAIR_LIFETIME,
-        relay::{LocatedRepair, MediaRepairLookup, MediaRepairParent, PeerRepairLookup},
+        relay::{LocatedRepair, MediaRepairParent},
     },
 };
 
@@ -114,20 +114,6 @@ impl Grant {
                 let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(route, update));
             }
         }
-    }
-
-    pub(in crate::control::controller) fn into_refresh(
-        self,
-        demand: Demand,
-    ) -> Option<PeerRepairLookup> {
-        let Source::Shard(parent) = self.path else {
-            return None;
-        };
-        crate::route::fabric::network_repair::supports_media_refresh(self.parent.window.profile())
-            .then_some(PeerRepairLookup::Refresh(MediaRepairLookup {
-                parent: *parent,
-                position: demand.position,
-            }))
     }
 }
 
@@ -242,9 +228,7 @@ mod tests {
         entity::{ConnectionId, TrackKind},
         id::ShardId,
         route::fabric::{
-            CompiledPublisherSend, LiveNextHop,
-            local::Emission,
-            relay::{MediaRepairLookup, PeerRepairLookup},
+            CompiledPublisherSend, LiveNextHop, local::Emission, relay::MediaRepairLookup,
         },
         shard_update::PublisherAnchor,
     };
@@ -313,10 +297,10 @@ mod tests {
             located = Some((
                 result,
                 LocatedRepair {
-                    lookup: Box::new(PeerRepairLookup::Media(MediaRepairLookup {
+                    lookup: Box::new(MediaRepairLookup {
                         parent: *parent,
                         position: demand.position,
-                    })),
+                    }),
                     sequence: demand.position,
                     expires,
                 },

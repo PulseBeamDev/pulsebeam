@@ -125,13 +125,13 @@ impl Drop for NetworkMediaRepair {
 struct NetworkChild {
     ingress: NonZeroU64,
     spec: LiveNetworkChild,
-    lifetime: pulsebeam_link::BindingCutoff,
+    binding: crate::link::wan_host::LiveBinding,
     media_gaps: crate::route::fabric::network_repair::MediaGaps,
 }
 
 impl Drop for NetworkChild {
     fn drop(&mut self) {
-        self.lifetime.fence();
+        self.binding.cutoff.fence();
     }
 }
 
@@ -155,7 +155,6 @@ enum FabricIngress {
         sequence_anchor: u64,
         children: Vec<NetworkChild>,
         media_repairs: Vec<NetworkMediaRepair>,
-        last_media_refresh: Option<Instant>,
         last_ingress: NonZeroU64,
         members: Vec<ParticipantHandle>,
         wan_transit: bool,
@@ -169,7 +168,7 @@ impl FabricIngress {
             Self::Network { children, .. } => ingress.is_some_and(|ingress| {
                 children
                     .iter()
-                    .any(|child| child.ingress == ingress && child.lifetime.is_live())
+                    .any(|child| child.ingress == ingress && child.binding.cutoff.is_live())
             }),
             _ => ingress.is_none(),
         }
@@ -184,7 +183,7 @@ impl FabricIngress {
                 members.retain(|member| authorized(*member));
                 if before != members.len() && members.is_empty() {
                     for child in children {
-                        child.lifetime.fence();
+                        child.binding.cutoff.fence();
                     }
                 }
             }
@@ -765,7 +764,7 @@ impl ShardRuntime {
     pub(super) fn install_live_network_child(
         &mut self,
         child: LiveNetworkChild,
-        lifetime: pulsebeam_link::BindingCutoff,
+        binding: crate::link::wan_host::LiveBinding,
     ) -> Option<LiveNetworkChild> {
         let RouteAction::Forward { target } = self.routes.resolve(child.destination)? else {
             return None;
@@ -773,7 +772,7 @@ impl ShardRuntime {
         let track = self.tracks.get(target)?;
         let plan = track.plan.as_ref()?;
         let subscribers = &track.subscriptions;
-        if !lifetime.is_live()
+        if !binding.cutoff.is_live()
             || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
             || self.publication_id(target) != Some(child.publication)
             || !child.window.map_or_else(
@@ -838,9 +837,9 @@ impl ShardRuntime {
                 return None;
             }
             if let Some(existing) = children.iter().find(|entry| entry.spec == child) {
-                return existing.lifetime.is_live().then_some(child);
+                return existing.binding.cutoff.is_live().then_some(child);
             }
-            children.retain(|entry| entry.lifetime.is_live());
+            children.retain(|entry| entry.binding.cutoff.is_live());
             if children.len() >= MAX_BRANCHES {
                 return None;
             }
@@ -848,7 +847,7 @@ impl ShardRuntime {
             children.push(NetworkChild {
                 ingress,
                 spec: child,
-                lifetime,
+                binding,
                 media_gaps: Default::default(),
             });
             *last_ingress = ingress;
@@ -878,11 +877,10 @@ impl ShardRuntime {
                         children: vec![NetworkChild {
                             ingress: NonZeroU64::MIN,
                             spec: child,
-                            lifetime,
+                            binding,
                             media_gaps: Default::default(),
                         }],
                         media_repairs: Vec::new(),
-                        last_media_refresh: None,
                         last_ingress: NonZeroU64::MIN,
                         members: destinations().collect(),
                         wan_transit: plan.wan_transit,
@@ -913,7 +911,7 @@ impl ShardRuntime {
     pub(super) fn is_windowed_network_fabric_source(&self, source: FabricSourceHandle) -> bool {
         self.fabric_sources.get(&source).is_some_and(|bound| {
             matches!(&bound.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|child| child.spec.window.is_some() && child.lifetime.is_live()))
+                if children.iter().any(|child| child.spec.window.is_some() && child.binding.cutoff.is_live()))
         })
     }
 
@@ -957,7 +955,7 @@ impl ShardRuntime {
         };
         if !children
             .iter()
-            .any(|child| child.spec == compiled.input && child.lifetime.is_live())
+            .any(|child| child.spec == compiled.input && child.binding.cutoff.is_live())
             || compiled.input.ingress.association == compiled.next.peer
         {
             return false;
@@ -985,7 +983,7 @@ impl ShardRuntime {
         };
         children
             .iter()
-            .any(|child| child.spec == route.input && child.lifetime.is_live())
+            .any(|child| child.spec == route.input && child.binding.cutoff.is_live())
             && relays.apply_demand(now, route, update)
     }
 
@@ -1031,16 +1029,16 @@ impl ShardRuntime {
             || (members.is_empty() && !*wan_transit)
             || !children
                 .iter()
-                .any(|parent| parent.spec == child.parent && parent.lifetime.is_live())
+                .any(|parent| parent.spec == child.parent && parent.binding.cutoff.is_live())
         {
             return false;
         }
         media_repairs.retain(|repair| {
             now < repair.child.expires
                 && repair.lifetime.is_live()
-                && children
-                    .iter()
-                    .any(|parent| parent.spec == repair.child.parent && parent.lifetime.is_live())
+                && children.iter().any(|parent| {
+                    parent.spec == repair.child.parent && parent.binding.cutoff.is_live()
+                })
         });
         if media_repairs.len() >= 32
             || media_repairs
@@ -1083,9 +1081,9 @@ impl ShardRuntime {
                 && repair.child.position == position
                 && now < repair.child.expires
                 && repair.lifetime.is_live()
-                && children
-                    .iter()
-                    .any(|parent| parent.spec == repair.child.parent && parent.lifetime.is_live())
+                && children.iter().any(|parent| {
+                    parent.spec == repair.child.parent && parent.binding.cutoff.is_live()
+                })
         })?;
         let repair = media_repairs.swap_remove(index);
         let parent = repair.child.parent;
@@ -1118,7 +1116,7 @@ impl ShardRuntime {
         let path = children.iter_mut().find(|child| {
             child.spec.destination == address
                 && child.spec.ingress == ingress
-                && child.lifetime.is_live()
+                && child.binding.cutoff.is_live()
         })?;
         let (position, expires) = path
             .media_gaps
@@ -1164,7 +1162,7 @@ impl ShardRuntime {
             .find(|child| {
                 child.spec.destination == address
                     && child.spec.ingress == ingress
-                    && child.lifetime.is_live()
+                    && child.binding.cutoff.is_live()
             })
             .ok_or(Rejection::Binding)?;
         let input = child.spec;
@@ -1187,7 +1185,7 @@ impl ShardRuntime {
             position,
             arrival,
             window,
-            child.lifetime.clone(),
+            child.binding.cutoff.clone(),
             expires,
         );
         let admission = bound
@@ -1198,7 +1196,7 @@ impl ShardRuntime {
             Err(error) => {
                 if error == Rejection::Conflict {
                     for child in children {
-                        child.lifetime.fence();
+                        child.binding.cutoff.fence();
                     }
                     media_repairs.clear();
                 }
@@ -1428,7 +1426,7 @@ impl ShardRuntime {
                 let permitted = plan.is_some_and(|plan| plan.wan_transit);
                 if *wan_transit && !permitted && members.is_empty() {
                     for child in children {
-                        child.lifetime.fence();
+                        child.binding.cutoff.fence();
                     }
                 }
                 *wan_transit = permitted;
@@ -1541,7 +1539,7 @@ impl ShardRuntime {
         if *wan_transit
             || !children
                 .iter()
-                .any(|path| path.spec == child && path.lifetime.is_live())
+                .any(|path| path.spec == child && path.binding.cutoff.is_live())
         {
             return Some(Projection::Whole);
         }
@@ -2285,7 +2283,7 @@ impl ShardRuntime {
             FabricOwner::Shard(binding) => self.shard_fabric_track(binding) == Some(source.track),
             FabricOwner::Network => {
                 matches!(&source.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|child| child.lifetime.is_live()))
+                if children.iter().any(|child| child.binding.cutoff.is_live()))
             }
         };
         (bound && source.fanout.authorizes(handle.branch, destination)).then_some(owner)
@@ -2330,92 +2328,72 @@ impl ShardRuntime {
         &mut self,
         source: FabricSourceHandle,
         now: Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        if !crate::route::fabric::network_repair::supports_media_refresh(
-            bound.fanout.emission().profile(),
-        ) {
-            return None;
-        }
+        relay: Option<(LiveNetworkChild, crate::link::wan_host::RefreshRequest)>,
+    ) {
+        let Some(bound) = self.fabric_sources.get_mut(&source) else {
+            return;
+        };
         let FabricIngress::Network {
-            children,
-            last_media_refresh,
-            ..
+            children, relays, ..
         } = &mut bound.ingress
         else {
-            return None;
+            return;
         };
-        if last_media_refresh.is_some_and(|last| {
-            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-        }) {
-            return None;
-        }
-        let live = children.iter().filter(|child| child.lifetime.is_live());
-        let high = bound.fanout.live_sequence_anchor(now);
-        let (path, position) = high
-            .and_then(|position| {
-                live.clone()
-                    .find(|child| {
-                        child
-                            .spec
-                            .window
-                            .is_some_and(|window| window.contains(position))
-                    })
-                    .map(|path| (path, position))
-            })
-            .or_else(|| {
-                live.filter_map(|path| Some((path, path.spec.window?.start())))
-                    .max_by_key(|(_, start)| *start)
-            })?;
-        *last_media_refresh = Some(now);
-        Some(crate::route::fabric::network_repair::MediaInterest {
-            parent: path.spec,
-            branch: path.ingress,
-            position,
-            expires: now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
-        })
+        let Some(mut expires) =
+            now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        else {
+            return;
+        };
+        let mut live = children
+            .iter()
+            .filter(|child| child.binding.cutoff.is_live());
+        let (path, downstream) = if let Some((input, request)) = relay {
+            if !relays.admits_refresh(input, &request, now) {
+                return;
+            }
+            expires = expires.min(request.expires());
+            (live.find(|path| path.spec == input), Some(request))
+        } else {
+            let high = bound.fanout.live_sequence_anchor(now);
+            let path = live
+                .filter_map(|path| Some((path, path.spec.window?)))
+                .max_by_key(|(_, window)| {
+                    (
+                        high.is_some_and(|position| window.contains(position)),
+                        window.start(),
+                    )
+                })
+                .map(|(path, _)| path);
+            (path, None)
+        };
+        let Some(path) = path else { return };
+        path.binding.request_refresh(path.spec, expires, downstream);
     }
 
-    pub(super) fn relay_media_refresh(
+    pub(super) fn request_publisher_pli(
         &mut self,
-        route: &crate::route::fabric::CompiledLiveRelay,
-        position: u64,
+        source: FabricSourceHandle,
+        anchor: crate::shard_update::PublisherAnchor,
+        pli: &crate::link::wan_host::RefreshRequest,
         now: Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
-        let source = self.network_fabric_source(route.input.destination)?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let FabricIngress::Network {
-            children,
-            relays,
-            last_media_refresh,
+        request: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        let Some(FabricIngress::Publisher {
+            publisher_sends,
+            refresh: Some(refresh),
             ..
-        } = &mut bound.ingress
+        }) = self
+            .fabric_sources
+            .get_mut(&source)
+            .map(|bound| &mut bound.ingress)
         else {
-            return None;
+            return false;
         };
-        if !route.tx.covers(position) || !relays.has_live_path(route, now) {
-            return None;
-        }
-        let upstream = children
-            .iter()
-            .find(|child| child.spec == route.input && child.lifetime.is_live())?;
-        let window = upstream.spec.window?;
-        if !crate::route::fabric::network_repair::supports_media_refresh(window.profile())
-            || !window.contains(position)
-            || last_media_refresh.is_some_and(|last| {
-                now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-            })
-        {
-            return None;
-        }
-        let interest = crate::route::fabric::network_repair::MediaInterest {
-            parent: upstream.spec,
-            branch: upstream.ingress,
-            position,
-            expires: now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
-        };
-        *last_media_refresh = Some(now);
-        Some(interest)
+        publisher_sends.iter().any(|hop| {
+            hop.route.publisher == anchor
+                && hop.lifetime.is_live()
+                && hop.route.tx.matches_refresh(pli, now)
+        }) && refresh.request(now, request)
     }
 
     pub(super) fn request_fabric_refresh(
@@ -2597,14 +2575,15 @@ impl ShardRuntime {
         &self,
         source: FabricSourceHandle,
         now: pulsebeam_runtime::time::Instant,
+        owner: crate::link::wan_host::FeedbackOwner,
         request: crate::link::wan_host::RepairRequest,
     ) -> Option<()> {
-        use crate::link::wan_host::RepairOwner;
+        use crate::link::wan_host::FeedbackOwner;
         let bound = self.fabric_sources.get(&source)?;
         let position = request.position();
-        let (writer, ingress) = match (request.owner, &bound.ingress) {
+        let (writer, ingress) = match (owner, &bound.ingress) {
             (
-                RepairOwner::Publisher(publisher),
+                FeedbackOwner::Publisher(publisher),
                 FabricIngress::Publisher {
                     publisher_sends, ..
                 },
@@ -2615,7 +2594,7 @@ impl ShardRuntime {
                 (&found.route.tx, None)
             }
             (
-                RepairOwner::Transit(input),
+                FeedbackOwner::Transit(input),
                 FabricIngress::Network {
                     children, relays, ..
                 },
@@ -2625,7 +2604,7 @@ impl ShardRuntime {
                 }
                 let child = children
                     .iter()
-                    .find(|child| child.spec == input && child.lifetime.is_live())?;
+                    .find(|child| child.spec == input && child.binding.cutoff.is_live())?;
                 (
                     relays.rtx_writer(input, &request, now)?,
                     Some(child.ingress),
@@ -2670,7 +2649,7 @@ impl ShardRuntime {
                 }
                 let child = children
                     .iter()
-                    .find(|child| child.spec == route.input && child.lifetime.is_live())?;
+                    .find(|child| child.spec == route.input && child.binding.cutoff.is_live())?;
                 (bound, Some(child.ingress), &route.tx)
             }
             MediaRepairParent::Publisher(route) => {
@@ -2707,11 +2686,11 @@ impl ShardRuntime {
         publisher_source: Option<FabricSourceHandle>,
         now: pulsebeam_runtime::time::Instant,
     ) -> Option<crate::route::fabric::relay::LocatedRepair> {
-        use crate::route::fabric::relay::{LocatedRepair, PeerRepairLookup};
+        use crate::route::fabric::relay::LocatedRepair;
         let (_, expires) = self.media_repair_cache(&lookup, publisher_source, now)?;
         Some(LocatedRepair {
             sequence: lookup.position,
-            lookup: Box::new(PeerRepairLookup::Media(lookup)),
+            lookup: Box::new(lookup),
             expires,
         })
     }
@@ -2722,10 +2701,9 @@ impl ShardRuntime {
         handoff: crate::route::fabric::relay::PeerRepairHandoff,
         publisher_source: Option<FabricSourceHandle>,
     ) {
-        use crate::route::fabric::relay::PeerRepairLookup;
         let located = &handoff.located;
-        if let PeerRepairLookup::Media(lookup) = located.lookup.as_ref()
-            && lookup.position == located.sequence
+        let lookup = &located.lookup;
+        if lookup.position == located.sequence
             && let Some((cached, expires)) = self.media_repair_cache(lookup, publisher_source, now)
         {
             let expires = expires.min(located.expires);

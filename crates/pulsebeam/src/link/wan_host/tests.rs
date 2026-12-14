@@ -403,7 +403,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             SendPolicy::Protected {
                 wire_bps: NonZeroU64::new(1_000_000).unwrap(),
             },
-            Some(SendParent::Warm(warm.fence())),
+            Some(warm.send_parent()),
         )
         .unwrap();
     onward.poll(now).unwrap();
@@ -473,6 +473,34 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     .unwrap();
     assert!(terminal.receives.is_empty());
 
+    now = Instant::now();
+    let primary = terminal.warm[&downstream_label].window;
+    let send_pli = |host: &mut WanHost, at: Instant| {
+        assert!(
+            host.driver
+                .send_pli(at.into_std(), primary, &mut |destination, bytes| send(
+                    &mut host.socket,
+                    destination,
+                    bytes,
+                    false
+                ))
+                .unwrap()
+        );
+    };
+    send_pli(&mut terminal, now);
+    let receive_pli = async |onward: &mut WanHost, right: &mut WanHost| {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
+            onward.socket.readable().await.unwrap();
+            onward.poll(now).unwrap();
+            assert!(right.commands.as_mut().unwrap().readable().await);
+        })
+        .await
+        .unwrap();
+    };
+    receive_pli(&mut onward, &mut right).await;
+    right.poll(now).unwrap();
+    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
+
     let mut present = commands.lookup_warm(warm.fence(), position).unwrap();
     let mut skipped = commands.lookup_warm(warm.fence(), position - 1).unwrap();
     right.poll(now).unwrap();
@@ -483,6 +511,17 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
 
     assert!(warm.renew(now, expires + Duration::from_secs(1)));
     assert_eq!(warm.installed(expires), Some(window));
+    send_pli(&mut terminal, now);
+    receive_pli(&mut onward, &mut right).await;
+    right.poll(now + Duration::from_millis(1)).unwrap();
+    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
+
+    let later = now + crate::track::KEYFRAME_DEBOUNCE;
+    send_pli(&mut terminal, now);
+    receive_pli(&mut onward, &mut right).await;
+    output.cutoff().fence();
+    right.poll(later).unwrap();
+    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
     drop(warm);
     assert!(!cached.is_live(now));
     assert!(!output.is_live());

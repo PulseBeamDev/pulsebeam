@@ -233,9 +233,9 @@ pub(crate) enum ShardUpdateOp {
 }
 
 #[derive(Debug)]
-pub(crate) struct InstallNetworkChild<T> {
+pub(crate) struct InstallNetworkChild<T, B = pulsebeam_link::BindingCutoff> {
     pub child: T,
-    pub lifetime: pulsebeam_link::BindingCutoff,
+    pub lifetime: B,
     pub result: oneshot::Sender<Option<T>>,
 }
 
@@ -297,7 +297,7 @@ pub(crate) struct PublisherInterest {
 
 #[derive(Debug)]
 pub(crate) struct LocateRelayRepair {
-    pub lookup: crate::route::fabric::relay::PeerRepairLookup,
+    pub lookup: crate::route::fabric::relay::MediaRepairLookup,
     pub result: oneshot::Sender<Option<crate::route::fabric::relay::LocatedRepair>>,
 }
 
@@ -321,7 +321,8 @@ pub(crate) struct ShardUpdate {
     pub lifecycle: Vec<ShardUpdateOp>,
     pub plans: Vec<TrackPlanUpdate>,
     pub interests: Vec<FabricInterests>,
-    pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
+    pub fabric_children:
+        Vec<InstallNetworkChild<LiveNetworkChild, crate::link::wan_host::LiveBinding>>,
     pub media_repair_children:
         Vec<InstallNetworkChild<crate::route::fabric::network_repair::MediaRepairChild>>,
     pub source_anchors: Vec<SamplePublisherAnchor>,
@@ -397,11 +398,11 @@ impl ShardUpdate {
             && self
                 .repair_lookups
                 .iter()
-                .all(|record| record.lookup.shard() == shard)
+                .all(|record| record.lookup.parent.shard() == shard)
             && self
                 .repair_handoffs
                 .iter()
-                .all(|handoff| handoff.located.lookup.shard() == shard)
+                .all(|handoff| handoff.located.lookup.parent.shard() == shard)
             && self
                 .fabric_relays
                 .iter()
@@ -449,7 +450,7 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
         child: LiveNetworkChild,
-        lifetime: pulsebeam_link::BindingCutoff,
+        lifetime: crate::link::wan_host::LiveBinding,
     ) -> oneshot::Receiver<Option<LiveNetworkChild>> {
         let commit = self
             .staged
@@ -563,7 +564,7 @@ impl ShardUpdateWriter {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || handoff.located.lookup.shard() != self.shard {
+        if commit.generation != generation || handoff.located.lookup.parent.shard() != self.shard {
             pulsebeam_runtime::fatal!("a relay repair handoff must target its shard generation");
         }
         commit.repair_handoffs.push(handoff);
@@ -572,12 +573,12 @@ impl ShardUpdateWriter {
     pub(crate) fn stage_relay_repair_lookup(
         &mut self,
         generation: u64,
-        lookup: crate::route::fabric::relay::PeerRepairLookup,
+        lookup: crate::route::fabric::relay::MediaRepairLookup,
     ) -> oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || lookup.shard() != self.shard {
+        if commit.generation != generation || lookup.parent.shard() != self.shard {
             pulsebeam_runtime::fatal!("a relay repair lookup must target its shard generation");
         }
         let (result, receipt) = oneshot::channel();

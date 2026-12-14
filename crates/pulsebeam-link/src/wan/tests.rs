@@ -443,16 +443,25 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
             .unwrap()
     );
     let (_, nack) = wire.pop_front().unwrap();
-    let Ingress::Repair(requests) = tx
+    let Ingress::Feedback(requests) = tx
         .receive(at, tx.binding(), &nack, &mut capture(&mut wire))
         .unwrap()
         .unwrap()
     else {
         panic!("authenticated NACK must reach the writer");
     };
-    let [request] = requests.as_slice() else {
+    let [Feedback::Nack(request)] = requests.as_slice() else {
         panic!("expected one missing position");
     };
+    assert!(rx.send_pli(at, receive, &mut capture(&mut wire)).unwrap());
+    let (_, pli) = wire.pop_front().unwrap();
+    let Some(Ingress::Feedback(feedback)) = tx
+        .receive(at, tx.binding(), &pli, &mut capture(&mut wire))
+        .unwrap()
+    else {
+        panic!("expected protected PLI")
+    };
+    assert_eq!(feedback, [Feedback::Pli(send)]);
     assert_eq!(request.primary(), send);
     assert_eq!(request.position(), window.start + 1);
     let encode = |codec: &TestCodec, primary: Staged<TestWindow>, dst: &mut [u8]| {

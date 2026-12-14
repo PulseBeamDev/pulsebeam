@@ -204,7 +204,7 @@ pub(crate) enum ShardFrame {
     },
     Fabric(crate::route::fabric::ShardOffer),
     FabricRefresh(crate::route::fabric::ShardBinding),
-    WanRtx(Box<crate::link::wan_host::RepairRequest>),
+    WanFeedback(Box<crate::link::wan_host::FeedbackRequest>),
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
@@ -229,7 +229,6 @@ pub(crate) enum ShardEvent {
     },
     DirectRtpMatchSettled(crate::fabric::InstallReport),
     NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),
-    NetworkMediaRefresh(Box<crate::route::fabric::network_repair::MediaInterest>),
     TransportAuthenticated {
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
@@ -317,7 +316,7 @@ pub(crate) fn send_link_frame(
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
-        ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => return false,
+        ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => return false,
         ShardFrame::Reverse { .. } | ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
@@ -348,7 +347,7 @@ pub(super) fn bind_received_frame(
                 && binding.destination.shard() != shard
                 && received.tag == shard_tag(shard)
         }
-        ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => false,
+        ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => false,
         ShardFrame::Reverse { address, .. } => {
             let Some(destination) = tagged_route() else {
                 return false;
@@ -667,11 +666,11 @@ impl ShardWorker {
                     deliver_fabric(ingress, image);
                     continue;
                 }
-                ShardFrame::WanRtx(request) => {
+                ShardFrame::WanFeedback(request) => {
                     if request.shard == self.router.shard_id
                         && received.tag == shard_tag(request.shard)
                     {
-                        self.core.on_wan_rtx(now, *request);
+                        self.core.on_wan_feedback(now, *request);
                     }
                     continue;
                 }

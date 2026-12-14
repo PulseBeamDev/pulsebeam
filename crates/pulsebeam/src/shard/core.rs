@@ -202,24 +202,42 @@ impl ShardCore {
         self.execution.on_shard_frames(frames, now, router);
     }
 
-    pub(super) fn on_wan_rtx(
+    pub(super) fn on_wan_feedback(
         &mut self,
         now: Instant,
+        request: crate::link::wan_host::FeedbackRequest,
+    ) {
+        use crate::link::wan_host::Feedback;
+        match request.kind {
+            Feedback::Nack(nack) => self.on_wan_rtx(now, request.owner, nack),
+            Feedback::Pli(pli) => {
+                self.execution
+                    .forward_peer_media_refresh(request.owner, pli, now);
+            }
+        }
+    }
+
+    fn on_wan_rtx(
+        &mut self,
+        now: Instant,
+        owner: crate::link::wan_host::FeedbackOwner,
         request: crate::link::wan_host::RepairRequest,
     ) {
-        use crate::link::wan_host::RepairOwner;
-        let source = match request.owner {
-            RepairOwner::Publisher(publisher) => publisher
+        use crate::link::wan_host::FeedbackOwner;
+        let source = match owner {
+            FeedbackOwner::Publisher(publisher) => publisher
                 .data_publisher()
                 .and_then(|publisher| self.execution.authorized_data_publisher_source(publisher))
                 .map(|(_, source)| source),
-            RepairOwner::Transit(parent) => self
+            FeedbackOwner::Transit(parent) => self
                 .execution
                 .runtime
                 .network_fabric_source(parent.destination),
         };
         if let Some(source) = source {
-            self.execution.runtime.answer_wan_rtx(source, now, request);
+            self.execution
+                .runtime
+                .answer_wan_rtx(source, now, owner, request);
         }
     }
 
@@ -830,7 +848,7 @@ impl ShardExecution {
     pub(super) fn install_live_network_child(
         &mut self,
         child: crate::route::fabric::LiveNetworkChild,
-        lifetime: pulsebeam_link::BindingCutoff,
+        lifetime: crate::link::wan_host::LiveBinding,
     ) -> Option<crate::route::fabric::LiveNetworkChild> {
         let track = self.runtime.track_handle(child.publication)?;
         if !self.runtime.fabric_subscribers(track).all(|member| {
@@ -1098,17 +1116,9 @@ impl ShardExecution {
         &mut self,
         request: crate::shard_update::LocateRelayRepair,
     ) {
-        use crate::route::fabric::relay::PeerRepairLookup;
-        if request.result.is_closed() && !matches!(&request.lookup, PeerRepairLookup::Refresh(_)) {
-            return;
-        }
-        let now = Instant::now();
-        match request.lookup {
-            PeerRepairLookup::Refresh(lookup) => self.forward_peer_media_refresh(lookup, now),
-            PeerRepairLookup::Media(lookup) => {
-                let located = self.locate_peer_media_repair(lookup, now);
-                let _ = request.result.send(located);
-            }
+        if !request.result.is_closed() {
+            let located = self.locate_peer_media_repair(request.lookup, Instant::now());
+            let _ = request.result.send(located);
         }
     }
 
@@ -1123,47 +1133,35 @@ impl ShardExecution {
 
     fn forward_peer_media_refresh(
         &mut self,
-        lookup: crate::route::fabric::relay::MediaRepairLookup,
+        owner: crate::link::wan_host::FeedbackOwner,
+        request: crate::link::wan_host::RefreshRequest,
         now: Instant,
     ) {
-        use crate::route::fabric::relay::MediaRepairParent;
-        match lookup.parent {
-            MediaRepairParent::Relay(route) => {
-                let interest = self
-                    .runtime
-                    .relay_media_refresh(&route, lookup.position, now);
-                tracing::debug!(
-                    position = lookup.position,
-                    forwarded = interest.is_some(),
-                    "Resolved WAN media relay refresh"
-                );
-                if let Some(interest) = interest {
-                    self.pipeline
-                        .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
+        use crate::link::wan_host::FeedbackOwner;
+        match owner {
+            FeedbackOwner::Transit(input) => {
+                if let Some(source) = self.runtime.network_fabric_source(input.destination) {
+                    self.runtime
+                        .network_media_refresh(source, now, Some((input, request)));
                 }
             }
-            MediaRepairParent::Publisher(route) => {
-                let profile = route.publisher.emission.profile();
-                if !crate::route::fabric::network_repair::supports_media_refresh(profile) {
-                    return;
-                }
-                let Some((publisher, source)) =
-                    self.authorized_rtp_publisher_source(route.publisher)
-                else {
+            FeedbackOwner::Publisher(anchor) => {
+                let Some((publisher, source)) = self.authorized_rtp_publisher_source(anchor) else {
                     return;
                 };
-                let registry = &mut self.registry;
-                let requested = self.runtime.request_peer_media_refresh(
-                    source,
-                    &route,
-                    lookup.position,
-                    now,
-                    |ssrc| Self::deliver_fabric_refresh(registry, source, publisher, ssrc),
-                );
-                #[cfg(not(feature = "sim"))]
-                let _ = requested;
+                let requested =
+                    self.runtime
+                        .request_publisher_pli(source, anchor, &request, now, |ssrc| {
+                            Self::deliver_fabric_refresh(
+                                &mut self.registry,
+                                source,
+                                publisher,
+                                ssrc,
+                            )
+                        });
+                tracing::debug!(?anchor, requested, "Resolved publisher WAN PLI");
                 #[cfg(feature = "sim")]
-                if requested && profile == pulsebeam_core::fabric::Profile::H264 {
+                if requested && anchor.emission.profile() == pulsebeam_core::fabric::Profile::H264 {
                     crate::sim_metrics::record_routing_counter("fabric_wan_h264_refresh");
                 }
             }
@@ -1197,24 +1195,17 @@ impl ShardExecution {
         &mut self,
         handoff: crate::route::fabric::relay::PeerRepairHandoff,
     ) {
-        use crate::route::fabric::relay::PeerRepairLookup;
+        use crate::route::fabric::relay::MediaRepairParent;
         let now = Instant::now();
-        let publisher_source = match handoff.located.lookup.as_ref() {
-            PeerRepairLookup::Refresh(_) => return,
-            PeerRepairLookup::Media(lookup) => {
-                use crate::route::fabric::relay::MediaRepairParent;
-                match &lookup.parent {
-                    MediaRepairParent::Publisher(route) => {
-                        let Some((_, source)) =
-                            self.authorized_rtp_publisher_source(route.publisher)
-                        else {
-                            return;
-                        };
-                        Some(source)
-                    }
-                    MediaRepairParent::Relay(_) => None,
-                }
+        let publisher_source = match &handoff.located.lookup.parent {
+            MediaRepairParent::Publisher(route) => {
+                let Some((_, source)) = self.authorized_rtp_publisher_source(route.publisher)
+                else {
+                    return;
+                };
+                Some(source)
             }
+            MediaRepairParent::Relay(_) => None,
         };
         self.runtime
             .send_peer_repair(now, handoff, publisher_source);
@@ -2296,10 +2287,8 @@ impl ShardExecution {
                 ?selected,
                 "Staged WAN video projection"
             );
-            if let Some(interest) = self.runtime.network_media_refresh(source, Instant::now()) {
-                self.pipeline
-                    .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
-            }
+            self.runtime
+                .network_media_refresh(source, Instant::now(), None);
         } else if requires_dd
             || matches!(
                 profile,
@@ -2630,10 +2619,8 @@ impl ShardExecution {
             .projected_network_track(branch.source())
             .is_some()
         {
-            if let Some(interest) = self.runtime.network_media_refresh(branch.source(), now) {
-                self.pipeline
-                    .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
-            }
+            self.runtime
+                .network_media_refresh(branch.source(), now, None);
             return;
         }
         let registry = &mut self.registry;
@@ -2926,13 +2913,11 @@ impl ShardExecution {
                                     self.request_fabric_refresh(destination, branch, now());
                                 }
                                 Some(crate::shard::router::FabricOwner::Network) => {
-                                    if let Some(interest) =
-                                        self.runtime.network_media_refresh(branch.source(), now())
-                                    {
-                                        self.pipeline.push_shard_event(
-                                            ShardEvent::NetworkMediaRefresh(Box::new(interest)),
-                                        );
-                                    }
+                                    self.runtime.network_media_refresh(
+                                        branch.source(),
+                                        now(),
+                                        None,
+                                    );
                                 }
                                 None => {}
                             }
@@ -3120,7 +3105,7 @@ impl ShardExecution {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
-            ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => {}
+            ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => {}
             ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
         }
     }

@@ -364,6 +364,12 @@ impl History {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feedback {
+    Nack(RepairRequest),
+    Pli(WindowTicket),
+}
+
 impl Session {
     pub fn ecn_marking_allowed(&self) -> bool {
         !self.history.ecn.bleached
@@ -392,7 +398,7 @@ impl Session {
         now: Instant,
         binding: Binding,
         wire: &[u8],
-    ) -> Result<Vec<RepairRequest>, Error> {
+    ) -> Result<Vec<Feedback>, Error> {
         if binding != self.binding || self.lease(now).is_none() {
             return Err(Error::Window);
         }
@@ -406,7 +412,7 @@ impl Session {
             .map_err(Error::Protection)?;
         let invalid = |_| Error::Protection(SrtpError::InvalidPacket.into());
         let mut reports = Vec::new();
-        let mut repairs = Vec::new();
+        let mut requests = Vec::new();
         let mut seen = BTreeSet::new();
         for packet in RtcpCompound::parse(&plaintext).map_err(invalid)? {
             let packet = packet.map_err(invalid)?;
@@ -429,20 +435,29 @@ impl Session {
                 reports.push((base, timestamp, report));
             } else if let Some(nack) = packet.nack().map_err(invalid)?
                 && let Some(ssrc) = NonZeroU32::new(nack.media_ssrc())
-                && let Some(window) = self.repair_window(ssrc, now)
+                && let Some(window) = self.live_sender(ssrc, now)
             {
                 for position in nack
                     .sequences()
                     .filter_map(|sequence| window.spec().admits(sequence))
                 {
-                    if !seen.insert((ssrc, position)) {
+                    if !seen.insert((ssrc, Some(position))) {
                         continue;
                     }
-                    if repairs.len() >= MAX_REQUESTED_PACKETS {
+                    if requests.len() >= MAX_REQUESTED_PACKETS {
                         return Err(Error::Capacity);
                     }
-                    repairs.push(RepairRequest { window, position });
+                    requests.push(Feedback::Nack(RepairRequest { window, position }));
                 }
+            } else if let Some(pli) = packet.pli().map_err(invalid)?
+                && let Some(ssrc) = NonZeroU32::new(pli.media_ssrc())
+                && let Some(window) = self.live_sender(ssrc, now)
+                && seen.insert((ssrc, None))
+            {
+                if requests.len() >= MAX_REQUESTED_PACKETS {
+                    return Err(Error::Capacity);
+                }
+                requests.push(Feedback::Pli(window));
             }
         }
         if !reports.is_empty()
@@ -451,11 +466,29 @@ impl Session {
             self.close();
             return Err(error);
         }
-        Ok(repairs)
+        Ok(requests)
     }
 
-    /// Send feedback for one exact receive ticket. The caller owns hole timing
-    /// and can try a later coalesced NACK while the original hole is useful.
+    fn feedback_deadline(&mut self, now: Instant, receive: WindowTicket) -> Result<Instant, Error> {
+        self.advance(now)?;
+        let spec = receive.spec();
+        if spec.direction != Direction::Receive || spec.purpose != Purpose::Live {
+            return Err(Error::Window);
+        }
+        self.active_deadline(receive, now).ok_or(Error::Window)
+    }
+
+    pub fn send_pli(
+        &mut self,
+        now: Instant,
+        receive: WindowTicket,
+        send: &mut Send<'_>,
+    ) -> Result<bool, Error> {
+        let expires = self.feedback_deadline(now, receive)?;
+        let bytes = pulsebeam_core::rtcp::pli(self.reporter()?, receive.spec().ssrc.get());
+        Ok(self.submit_rtcp(now, expires, &bytes, send))
+    }
+
     pub fn send_nack(
         &mut self,
         now: Instant,
@@ -463,12 +496,8 @@ impl Session {
         pair: (u16, u16),
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
-        self.advance(now)?;
+        let expires = self.feedback_deadline(now, receive)?;
         let spec = receive.spec();
-        if spec.direction != Direction::Receive || spec.purpose != Purpose::Live {
-            return Err(Error::Window);
-        }
-        let expires = self.active_deadline(receive, now).ok_or(Error::Window)?;
         if GenericNack::pair_sequences(pair).any(|sequence| spec.admits(sequence).is_none()) {
             return Err(Error::Window);
         }

@@ -84,14 +84,20 @@ pub struct Received<P, W> {
 
 pub enum Ingress<P, W> {
     Media(Received<P, W>),
-    Repair(Vec<Repair<W>>),
+    Feedback(Vec<Feedback<W>>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feedback<W> {
+    Nack(Repair<W>),
+    Pli(Staged<W>),
 }
 
 /// A request resolved against the exact send ticket, not just its wire alias.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Repair<W> {
     primary: Staged<W>,
-    request: pulsebeam_transport::dtls_srtp::wan::session::RepairRequest,
+    position: u64,
 }
 
 impl<W: Copy> Repair<W> {
@@ -100,7 +106,7 @@ impl<W: Copy> Repair<W> {
     }
 
     pub const fn position(self) -> u64 {
-        self.request.position
+        self.position
     }
 }
 
@@ -387,6 +393,24 @@ where
         Ok(RepairStream(route))
     }
 
+    fn receive_ticket(&self, primary: Staged<W>) -> Result<WindowTicket, Error> {
+        if self.windows.get(&(Direction::Receive, primary.spec().ssrc)) != Some(&primary) {
+            return Err(Error::Scope);
+        }
+        Ok(primary.route)
+    }
+
+    pub fn send_pli(
+        &mut self,
+        now: Instant,
+        primary: Staged<W>,
+        send: &mut Send<'_>,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .session
+            .send_pli(now, self.receive_ticket(primary)?, send)?)
+    }
+
     pub fn send_nack(
         &mut self,
         now: Instant,
@@ -394,11 +418,9 @@ where
         pair: (u16, u16),
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
-        let spec = primary.spec();
-        if self.windows.get(&(Direction::Receive, spec.ssrc)) != Some(&primary) {
-            return Err(Error::Scope);
-        }
-        Ok(self.session.send_nack(now, primary.route, pair, send)?)
+        Ok(self
+            .session
+            .send_nack(now, self.receive_ticket(primary)?, pair, send)?)
     }
 
     /// Serialize the retained image using the original primary mapping. Only
@@ -422,7 +444,10 @@ where
         Ok(self.session.prepare_rtx(
             now,
             stream.0,
-            repair.request,
+            pulsebeam_transport::dtls_srtp::wan::session::RepairRequest {
+                window: primary.route,
+                position: repair.position,
+            },
             repair_sequence,
             original,
             expires,
@@ -553,16 +578,26 @@ where
             (PacketKind::RtpRtcp, Some(192..=223)) => {
                 let result = self.session.receive_feedback(now, binding, bytes);
                 self.sync_control();
+                use pulsebeam_transport::dtls_srtp::wan::session::Feedback as Request;
+                let resolve = |ticket: WindowTicket| {
+                    self.windows
+                        .get(&(Direction::Send, ticket.spec().ssrc))
+                        .filter(|primary| primary.route == ticket)
+                        .copied()
+                };
                 let requests: Vec<_> = result?
                     .into_iter()
                     .filter_map(|request| {
-                        let primary = *self
-                            .windows
-                            .get(&(Direction::Send, request.window.spec().ssrc))?;
-                        (primary.route == request.window).then_some(Repair { primary, request })
+                        Some(match request {
+                            Request::Pli(ticket) => Feedback::Pli(resolve(ticket)?),
+                            Request::Nack(request) => Feedback::Nack(Repair {
+                                primary: resolve(request.window)?,
+                                position: request.position,
+                            }),
+                        })
                     })
                     .collect();
-                Ok((!requests.is_empty()).then_some(Ingress::Repair(requests)))
+                Ok((!requests.is_empty()).then_some(Ingress::Feedback(requests)))
             }
             (PacketKind::RtpRtcp, _) => {
                 let opened = self.session.open_media_with_ecn(now, binding, bytes, ecn)?;

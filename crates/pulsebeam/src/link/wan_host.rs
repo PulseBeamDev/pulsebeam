@@ -39,10 +39,10 @@ mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
 pub(crate) use egress::{
-    ParentSend, PendingTx, RepairOwner, RepairRequest, RepairTarget, SendAck, SendParent,
-    SendPolicy, WanTx,
+    Feedback, FeedbackOwner, FeedbackRequest, FeedbackTarget, ParentSend, PendingTx,
+    RefreshRequest, RepairRequest, SendAck, SendParent, SendPolicy, WanTx,
 };
-pub(crate) use installation::{ChildInstall, Commands, ReceiveCommand};
+pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand};
 use installation::{Command, Pending};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
 pub(crate) use warm::{CachedPacket as WarmRepairPacket, Fence as WarmFence, WarmReceive};
@@ -123,6 +123,7 @@ impl ReceiveActivity {
 struct LiveReceive {
     window: Staged<Window>,
     projection_selected: bool,
+    last_pli: Option<Instant>,
     protected: bool,
     deadline: Option<wan::LiveDeadline>,
     activity: Option<ReceiveActivity>,
@@ -346,6 +347,7 @@ impl WanHost {
         Ok(LiveReceive {
             window: staged,
             projection_selected: protected,
+            last_pli: None,
             protected,
             deadline,
             activity,
@@ -578,6 +580,7 @@ impl WanHost {
                 }
                 Ok(Command::ForwardWarm(forward)) => self.forward_warm(now, *forward),
                 Ok(Command::LookupWarm(lookup)) => self.lookup_warm(now, lookup),
+                Ok(Command::Pli(request)) => self.send_pli(now, *request),
                 Ok(Command::NackUpstream(miss)) => self.coalesce_upstream(now, *miss),
                 Ok(Command::SelectProjection {
                     window,
@@ -651,28 +654,88 @@ impl WanHost {
         Ok(())
     }
 
-    fn coalesce_upstream(&mut self, now: Instant, miss: installation::UpstreamMiss) {
-        if now >= miss.expires || !miss.downstream.is_live() {
-            return;
-        }
-        let Some(window) = miss
-            .input
-            .window
-            .filter(|window| window.contains(miss.position))
-        else {
-            return;
-        };
-        let Some(route) = self.receives.get_mut(&window.ssrc()).filter(|route| {
+    fn feedback_route(
+        receives: &mut BTreeMap<NonZeroU32, LiveReceive>,
+        input: LiveNetworkChild,
+        binding: pulsebeam_link::BindingId,
+    ) -> Option<&mut LiveReceive> {
+        let window = input.window?;
+        receives.get_mut(&window.ssrc()).filter(|route| {
             route.window.descriptor() == window
                 && route.destinations.iter().any(|destination| {
-                    destination.child == miss.input
+                    destination.child == input
                         && destination.tx.is_live()
                         && destination
                             .tx
                             .local_cutoff()
-                            .is_some_and(|cutoff| cutoff.id() == miss.binding)
+                            .is_some_and(|cutoff| cutoff.id() == binding)
                 })
-        }) else {
+        })
+    }
+
+    fn send_pli(&mut self, now: Instant, request: installation::Pli) {
+        use installation::Pli;
+        let (primary, last) = match request {
+            Pli::Live {
+                input,
+                binding,
+                expires,
+                downstream,
+            } => {
+                let Some(route) = Self::feedback_route(&mut self.receives, input, binding) else {
+                    return;
+                };
+                if now.into_std() >= route.expires()
+                    || now >= expires
+                    || downstream.is_some_and(|edge| !edge.live_at(now))
+                {
+                    return;
+                }
+                (route.window, &mut route.last_pli)
+            }
+            Pli::Warm { window, downstream } => {
+                let Some(route) = self
+                    .warm
+                    .get_mut(&window.ssrc())
+                    .and_then(|route| route.refresh(now, window, &downstream))
+                else {
+                    return;
+                };
+                route
+            }
+        };
+        if last.is_some_and(|last| {
+            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
+        }) {
+            return;
+        }
+        let socket = &mut self.socket;
+        if self
+            .driver
+            .send_pli(now.into_std(), primary, &mut |destination, bytes| {
+                send(socket, destination, bytes, false)
+            })
+            .unwrap_or(false)
+        {
+            tracing::debug!(peer=?self.id,window=?primary.descriptor(), "Submitted upstream WAN PLI");
+            *last = Some(now);
+        }
+    }
+
+    fn coalesce_upstream(&mut self, now: Instant, miss: installation::UpstreamMiss) {
+        if now >= miss.expires || !miss.downstream.is_live() {
+            return;
+        }
+        if !miss
+            .input
+            .window
+            .is_some_and(|window| window.contains(miss.position))
+        {
+            return;
+        }
+        #[cfg(feature = "sim")]
+        let id = self.id;
+        let Some(route) = Self::feedback_route(&mut self.receives, miss.input, miss.binding) else {
             return;
         };
         let expires = route.expires().min(miss.expires.into_std());
@@ -684,8 +747,8 @@ impl WanHost {
                 .schedule
                 .request(highest, miss.position, now.into_std(), expires);
             #[cfg(feature = "sim")]
-            if window.profile() == pulsebeam_core::fabric::Profile::Data {
-                crate::sim_metrics::record_wan_data_miss((self.id, route.window), miss.position);
+            if route.window.descriptor().profile() == pulsebeam_core::fabric::Profile::Data {
+                crate::sim_metrics::record_wan_data_miss((id, route.window), miss.position);
             }
         }
     }
@@ -749,9 +812,12 @@ impl WanHost {
         self.sync_lease(now);
         match received {
             Ok(Some(wan::Ingress::Media(image))) => self.deliver(image, observed, now),
-            Ok(Some(wan::Ingress::Repair(requests))) => {
+            Ok(Some(wan::Ingress::Feedback(requests))) => {
                 #[cfg(feature = "sim")]
                 for request in &requests {
+                    let wan::Feedback::Nack(request) = request else {
+                        continue;
+                    };
                     let window = request.primary().descriptor();
                     if window.profile() == pulsebeam_core::fabric::Profile::Data {
                         crate::sim_metrics::record_wan_data_nack(
@@ -761,7 +827,7 @@ impl WanHost {
                         );
                     }
                 }
-                self.dispatch_repairs(now, observed, requests);
+                self.dispatch_feedback(now, observed, requests);
             }
             Err(error) if self.driver.is_closed() => return Err(error.into()),
             _ => {}

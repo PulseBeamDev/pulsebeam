@@ -13,6 +13,7 @@ pub use pulsebeam_feedback::Ecn;
 use crate::fabric_wan::Capability;
 
 mod history;
+pub use history::Feedback;
 mod routes;
 pub use routes::{LiveDeadline, Opened, Purpose, RepairRequest, Rtx, WindowSpec, WindowTicket};
 

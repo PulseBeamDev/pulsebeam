@@ -295,20 +295,6 @@ impl Peer {
         }
     }
 
-    pub(in crate::control) fn request_media_refresh(
-        &self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-    ) {
-        let Some(association) = self.association.as_ref().filter(|association| {
-            association.network == interest.parent.ingress.association
-                && association.lane.is_ready()
-        }) else {
-            return;
-        };
-        media_repair::Demand::send_refresh(&association.lane, association.epoch, interest, now);
-    }
-
     pub(in crate::control) fn request_media_repair(
         &mut self,
         interest: crate::route::fabric::network_repair::MediaInterest,
@@ -826,10 +812,9 @@ impl Association {
         &mut self,
         actor: &mut ControllerActor,
         demand: media_repair::Demand,
-        refresh: bool,
         now: Instant,
     ) {
-        use crate::route::fabric::relay::{MediaRepairLookup, PeerRepairLookup};
+        use crate::route::fabric::relay::MediaRepairLookup;
         let publisher = self
             .wan_publishers
             .media_repair_grant(self.network, demand, now);
@@ -846,20 +831,13 @@ impl Association {
         let (Some(grant), None) = (grants.next(), grants.next()) else {
             return;
         };
-        if refresh {
-            if let Some(refresh) = grant.into_refresh(demand) {
-                let _ = actor.stage_repair_lookups(vec![refresh]);
-            }
-            return;
-        }
         self.media_repairs
             .demand(demand, grant, now, |source| match source {
                 media_repair::Source::Shard(parent) => actor
-                    .stage_repair_lookups(vec![PeerRepairLookup::Media(MediaRepairLookup {
+                    .stage_repair_lookup(MediaRepairLookup {
                         parent: *parent,
                         position: demand.position,
-                    })])
-                    .pop()
+                    })
                     .map(media_repair::Receipt::Shard),
                 media_repair::Source::Warm(fence) => actor
                     .links
@@ -1043,11 +1021,7 @@ impl Association {
                     continue;
                 }
                 if let Some(demand) = media_repair::Demand::decode(&bytes) {
-                    self.receive_media_repair_demand(actor, demand, false, now);
-                    continue;
-                }
-                if let Some(refresh) = media_repair::Demand::decode_refresh(&bytes) {
-                    self.receive_media_repair_demand(actor, refresh, true, now);
+                    self.receive_media_repair_demand(actor, demand, now);
                     continue;
                 }
                 if let Some(demand) = media_repair::Ready::read_demand(&bytes) {

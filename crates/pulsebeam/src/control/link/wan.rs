@@ -301,7 +301,7 @@ impl Links {
             ack.window,
             spec,
             wan_host::SendPolicy::Protected { wire_bps },
-            Some(wan_host::SendParent::Warm(input.fence())),
+            Some(input.send_parent()),
         )
     }
 
@@ -356,7 +356,7 @@ impl Links {
         let acknowledged = self.scoped_send_ack(
             ack,
             shard,
-            wan_host::RepairOwner::Publisher(source.publisher),
+            wan_host::FeedbackOwner::Publisher(source.publisher),
         )?;
         self.stage_wan_send(peer, expected, acknowledged, spec, policy, None)
     }
@@ -533,7 +533,7 @@ impl Links {
         let acknowledged = self.scoped_send_ack(
             ack,
             input.destination.shard(),
-            wan_host::RepairOwner::Transit(input),
+            wan_host::FeedbackOwner::Transit(input),
         )?;
         let repair = if ack.rtx.is_some() {
             let commands = &self.wan.get(&upstream).ok_or(BindError::Closed)?.commands;
@@ -605,16 +605,19 @@ impl Links {
         &self,
         ack: WanLiveRouteAck,
         shard: ShardId,
-        owner: wan_host::RepairOwner,
+        owner: wan_host::FeedbackOwner,
     ) -> Result<wan_host::SendAck, BindError> {
-        let repair = if let Some(alias) = ack.rtx {
+        let pli =
+            crate::route::fabric::network_repair::supports_media_refresh(ack.window.profile());
+        let feedback = if ack.rtx.is_some() || pli {
             let tx = self
                 .wan_writers
                 .get(shard.index())
                 .filter(|tx| tx.is_live())
                 .ok_or(BindError::Closed)?;
-            Some(wan_host::RepairTarget {
-                alias,
+            Some(wan_host::FeedbackTarget {
+                rtx: ack.rtx,
+                pli,
                 shard,
                 owner,
                 tx: tx.clone(),
@@ -624,7 +627,7 @@ impl Links {
         };
         Ok(wan_host::SendAck {
             window: ack.window,
-            repair,
+            feedback,
         })
     }
 
@@ -685,7 +688,7 @@ impl Links {
         spec: WanLiveReceiveSpec,
         mut stage_child: impl FnMut(
             LiveNetworkChild,
-            BindingCutoff,
+            wan_host::LiveBinding,
         ) -> oneshot::Receiver<Option<LiveNetworkChild>>,
     ) -> Result<Window, BindError> {
         self.reap();
@@ -742,6 +745,7 @@ impl Links {
         )
         .map_err(|_| BindError::UnsupportedProfile)?;
         let bindings = self.bind_wan_locals(&live.addresses)?;
+        let commands = &self.wan.get(&live.peer).ok_or(BindError::Closed)?.commands;
         let built = live
             .addresses
             .iter()
@@ -766,7 +770,7 @@ impl Links {
                 Ok(ChildInstall {
                     child,
                     tx: tx.clone(),
-                    receipt: stage_child(child, cutoff),
+                    receipt: stage_child(child, commands.live_binding(window, cutoff)),
                 })
             })
             .collect::<Result<Vec<_>, BindError>>();

@@ -2389,21 +2389,6 @@ impl ControllerActor {
 
     fn handle_shard_event(&mut self, (shard, event): ShardEventMessage) {
         match event {
-            ShardEvent::NetworkMediaRefresh(interest) => {
-                if interest.parent.destination.shard() != shard {
-                    return;
-                }
-                let now = pulsebeam_runtime::time::Instant::now();
-                if let Some(peer) = self
-                    .provisioned_peers
-                    .iter()
-                    .find(|peer| peer.matches_network(interest.parent.ingress.association))
-                {
-                    peer.request_media_refresh(*interest, now);
-                } else if let Some(routing) = &self.regional_routing {
-                    routing.request_border_media_refresh(*interest, now);
-                }
-            }
             ShardEvent::NetworkMediaRepair(interest) => {
                 if interest.parent.destination.shard() != shard {
                     return;
@@ -3237,25 +3222,11 @@ impl ControllerActor {
         now: pulsebeam_runtime::time::Instant,
         spec: super::link::wan::WanLiveReceiveSpec,
     ) -> Option<pulsebeam_core::fabric::wan::Window> {
-        self.stage_live_children(|links, stage| links.stage_wan_live_receive(now, spec, stage).ok())
-    }
-
-    fn stage_live_children<T>(
-        &mut self,
-        stage: impl FnOnce(
-            &mut super::link::Links,
-            &mut dyn FnMut(
-                crate::route::fabric::LiveNetworkChild,
-                pulsebeam_link::BindingCutoff,
-            )
-                -> oneshot::Receiver<Option<crate::route::fabric::LiveNetworkChild>>,
-        ) -> Option<T>,
-    ) -> Option<T> {
         let links = self.links.as_mut()?;
         let updates = &mut self.updates;
         let generation = self.lifecycle.next_generation();
         let mut staged = Vec::new();
-        let receive = stage(links, &mut |child, lifetime| {
+        let receive = links.stage_wan_live_receive(now, spec, |child, lifetime| {
             let shard = child.destination.shard();
             if let Some(writer) = updates
                 .get_mut(shard.index())
@@ -3273,7 +3244,7 @@ impl ControllerActor {
             self.mark_update_touched(shard);
         }
         self.publish_staged();
-        receive
+        receive.ok()
     }
 
     fn receive_wan_video_budget(
@@ -3494,7 +3465,7 @@ impl ControllerActor {
         &mut self,
         handoff: crate::route::fabric::relay::PeerRepairHandoff,
     ) -> bool {
-        let shard = handoff.located.lookup.shard();
+        let shard = handoff.located.lookup.parent.shard();
         let Some(writer) = self
             .updates
             .get_mut(shard.index())
@@ -3509,28 +3480,19 @@ impl ControllerActor {
         true
     }
 
-    fn stage_repair_lookups(
+    fn stage_repair_lookup(
         &mut self,
-        lookups: Vec<crate::route::fabric::relay::PeerRepairLookup>,
-    ) -> Vec<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
-        if lookups.is_empty() {
-            return Vec::new();
-        }
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::with_capacity(lookups.len());
-        for lookup in lookups {
-            let shard = lookup.shard();
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                receipts.push(writer.stage_relay_repair_lookup(generation, lookup));
-                self.mark_update_touched(shard);
-            }
-        }
+        lookup: crate::route::fabric::relay::MediaRepairLookup,
+    ) -> Option<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
+        let shard = lookup.parent.shard();
+        let writer = self
+            .updates
+            .get_mut(shard.index())
+            .filter(|writer| !writer.is_closed())?;
+        let receipt = writer.stage_relay_repair_lookup(self.lifecycle.next_generation(), lookup);
+        self.mark_update_touched(shard);
         self.publish_staged();
-        receipts
+        Some(receipt)
     }
 
     fn stage_publisher_send(

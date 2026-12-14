@@ -57,7 +57,11 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let (adjacent, _) = link
         .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
         .unwrap();
-    let lifetime = || link.receive_port_cutoff(binding, port).unwrap();
+    let lifetime = || {
+        crate::link::wan_host::LiveBinding::without_refresh(
+            link.receive_port_cutoff(binding, port).unwrap(),
+        )
+    };
     let window = pulsebeam_core::fabric::wan::Window::new(
         Profile::Opus,
         1 << 32,
@@ -247,8 +251,13 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         )
         .unwrap(),
     };
-    let mut receipt =
-        writer.stage_live_network_child(3, next, link.receive_port_cutoff(adjacent, port).unwrap());
+    let mut receipt = writer.stage_live_network_child(
+        3,
+        next,
+        crate::link::wan_host::LiveBinding::without_refresh(
+            link.receive_port_cutoff(adjacent, port).unwrap(),
+        ),
+    );
     assert_eq!(
         execution.runtime.offer_live_network(
             destination,
@@ -282,7 +291,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             ladder: None,
         })
     );
-    lifetime().fence();
+    lifetime().cutoff.fence();
     assert!(
         execution
             .runtime

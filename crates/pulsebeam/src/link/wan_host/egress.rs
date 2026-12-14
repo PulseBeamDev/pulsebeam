@@ -118,12 +118,12 @@ struct Active {
     deadline: Option<wan::LiveDeadline>,
     cutoff: BindingCutoff,
     parent: Option<ParentGate>,
+    feedback: Option<FeedbackSink>,
     rtx: Option<ActiveRtx>,
 }
 
 struct ActiveRtx {
     stream: wan::RepairStream,
-    target: RepairTarget,
     sequence: u16,
 }
 
@@ -198,7 +198,7 @@ pub(crate) enum SendParent {
         repair: Option<super::installation::RepairUpstream>,
     },
     Repair(ParentSend),
-    Warm(super::warm::Fence),
+    Warm(super::warm::Fence, pulsebeam_queue::Sender<Command>),
 }
 
 #[derive(Clone)]
@@ -228,7 +228,7 @@ impl SendParent {
         match self {
             Self::Transit { cutoff, .. } => ParentGate::Local(cutoff.clone()),
             Self::Repair(parent) => ParentGate::Local(parent.cutoff.clone()),
-            Self::Warm(fence) => ParentGate::Warm(fence.clone()),
+            Self::Warm(fence, _) => ParentGate::Warm(fence.clone()),
         }
     }
 }
@@ -240,15 +240,41 @@ pub(crate) enum SendPolicy {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum RepairOwner {
+pub(crate) enum FeedbackOwner {
     Publisher(crate::shard_update::PublisherAnchor),
     Transit(LiveNetworkChild),
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RepairRequest {
-    pub owner: RepairOwner,
+pub(crate) struct FeedbackRequest {
+    pub owner: FeedbackOwner,
     pub shard: crate::id::ShardId,
+    pub kind: Feedback,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Feedback {
+    Nack(RepairRequest),
+    Pli(RefreshRequest),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RefreshRequest {
+    scope: Scope,
+    downstream: BindingCutoff,
+}
+
+impl RefreshRequest {
+    pub(crate) fn expires(&self) -> Instant {
+        self.scope.deadline
+    }
+    pub(crate) fn live_at(&self, now: Instant) -> bool {
+        now < self.expires() && self.downstream.is_live()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RepairRequest {
     scope: Scope,
     request: wan::Repair<Window>,
 }
@@ -259,23 +285,32 @@ impl RepairRequest {
     }
 }
 
-pub(crate) struct RepairTarget {
-    pub alias: NonZeroU32,
-    pub owner: RepairOwner,
+enum FeedbackSink {
+    Shard(Box<FeedbackTarget>),
+    Warm {
+        window: Window,
+        sender: pulsebeam_queue::Sender<Command>,
+    },
+}
+
+pub(crate) struct FeedbackTarget {
+    pub pli: bool,
+    pub rtx: Option<NonZeroU32>,
+    pub owner: FeedbackOwner,
     pub shard: crate::id::ShardId,
     pub tx: LinkTx<ShardFrame>,
 }
 
 pub(crate) struct SendAck {
     pub window: Window,
-    pub repair: Option<RepairTarget>,
+    pub feedback: Option<FeedbackTarget>,
 }
 
 impl From<Window> for SendAck {
     fn from(window: Window) -> Self {
         Self {
             window,
-            repair: None,
+            feedback: None,
         }
     }
 }
@@ -416,12 +451,20 @@ impl WanTx {
         self.cutoff.clone()
     }
 
+    fn matches_feedback(&self, scope: Scope, now: Instant) -> bool {
+        self.cutoff.id() == scope.binding
+            && self.window == scope.window
+            && self.is_live()
+            && now < scope.deadline.min(self.expires())
+    }
+
+    pub(crate) fn matches_refresh(&self, request: &RefreshRequest, now: Instant) -> bool {
+        self.matches_feedback(request.scope, now)
+    }
+
     pub(crate) fn matches_repair(&self, request: &RepairRequest, now: Instant) -> bool {
         self.repair.is_some()
-            && self.cutoff.id() == request.scope.binding
-            && self.window == request.scope.window
-            && self.is_live()
-            && now < request.scope.deadline.min(self.expires())
+            && self.matches_feedback(request.scope, now)
             && self.covers(request.position())
     }
 
@@ -616,15 +659,19 @@ impl Commands {
             deadline: deadline.clone(),
             class,
             sender: self.media[class].clone(),
-            repair: acknowledged.repair.as_ref().map(|_| {
-                Box::new(RepairTx {
-                    sender: self.media[Class::Repair].clone(),
-                    upstream: match &parent {
-                        Some(SendParent::Transit { repair, .. }) => repair.clone(),
-                        _ => None,
-                    },
-                })
-            }),
+            repair: acknowledged
+                .feedback
+                .as_ref()
+                .and_then(|target| target.rtx)
+                .map(|_| {
+                    Box::new(RepairTx {
+                        sender: self.media[Class::Repair].clone(),
+                        upstream: match &parent {
+                            Some(SendParent::Transit { repair, .. }) => repair.clone(),
+                            _ => None,
+                        },
+                    })
+                }),
         };
         let pending = PendingTx {
             tx: Some(tx),
@@ -855,11 +902,11 @@ impl Egress {
 }
 
 impl WanHost {
-    pub(super) fn dispatch_repairs(
+    pub(super) fn dispatch_feedback(
         &self,
         now: Instant,
         observed: ReceiveTime,
-        requests: Vec<wan::Repair<Window>>,
+        requests: Vec<wan::Feedback<Window>>,
     ) {
         let Some(repair_limit) =
             now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
@@ -867,9 +914,11 @@ impl WanHost {
             return;
         };
         for request in requests {
-            let primary = request.primary();
+            let primary = match request {
+                wan::Feedback::Nack(repair) => repair.primary(),
+                wan::Feedback::Pli(primary) => primary,
+            };
             let window = primary.descriptor();
-            tracing::debug!(target: "pulsebeam::link::wan_host::repair", ?window, position = request.position(), "authenticated WAN NACK");
             let Some(active) = self
                 .egress
                 .routes
@@ -878,7 +927,9 @@ impl WanHost {
             else {
                 continue;
             };
-            let Some(rtx) = &active.rtx else { continue };
+            let Some(target) = &active.feedback else {
+                continue;
+            };
             let deadline = repair_limit.min(Instant::from_std(active.expires()));
             if now >= deadline {
                 continue;
@@ -888,19 +939,43 @@ impl WanHost {
                 window,
                 deadline,
             };
-            let RepairTarget {
-                owner, shard, tx, ..
-            } = &rtx.target;
+            if matches!(request, wan::Feedback::Pli(_)) {
+                tracing::debug!(peer=?self.id,?window,"Received live WAN PLI");
+            }
+            let refresh = || RefreshRequest {
+                scope,
+                downstream: active.cutoff.clone(),
+            };
+            let target = match target {
+                FeedbackSink::Warm { window, sender } => {
+                    if matches!(request, wan::Feedback::Pli(_)) {
+                        let _ = sender.try_send(Command::Pli(Box::new(
+                            super::installation::Pli::Warm {
+                                window: *window,
+                                downstream: refresh(),
+                            },
+                        )));
+                    }
+                    continue;
+                }
+                FeedbackSink::Shard(target) => target,
+            };
+            let kind = match request {
+                wan::Feedback::Nack(request) if active.rtx.is_some() => {
+                    Feedback::Nack(RepairRequest { scope, request })
+                }
+                wan::Feedback::Pli(_) if target.pli => Feedback::Pli(refresh()),
+                _ => continue,
+            };
             let expires = LinkTime::from_nanos(
                 u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
                     .unwrap_or(u64::MAX),
             );
-            let _ = tx.try_send_received(
-                ShardFrame::WanRtx(Box::new(RepairRequest {
-                    owner: *owner,
-                    shard: *shard,
-                    scope,
-                    request,
+            let _ = target.tx.try_send_received(
+                ShardFrame::WanFeedback(Box::new(FeedbackRequest {
+                    owner: target.owner,
+                    shard: target.shard,
+                    kind,
                 })),
                 observed,
                 expires,
@@ -950,7 +1025,7 @@ impl WanHost {
                     .ok()
                         == Some(window)
             }
-            (Purpose::Live, Some(SendParent::Warm(fence))) => {
+            (Purpose::Live, Some(SendParent::Warm(fence, _))) => {
                 protected_wire_bps.is_some()
                     && fence.is_live()
                     && now.into_std() < fence.expires()
@@ -984,9 +1059,15 @@ impl WanHost {
         };
         if window != acknowledged.window
             || !allowed_parent
-            || (acknowledged.repair.is_some()
-                && (spec.purpose != Purpose::Live
-                    || window.profile() != pulsebeam_core::fabric::Profile::Data))
+            || acknowledged.feedback.as_ref().is_some_and(|target| {
+                spec.purpose != Purpose::Live
+                    || (target.rtx.is_some()
+                        && window.profile() != pulsebeam_core::fabric::Profile::Data)
+                    || (target.pli
+                        && !crate::route::fabric::network_repair::supports_media_refresh(
+                            window.profile(),
+                        ))
+            })
             || !cutoff.is_live()
             || report.is_closed()
             || self.egress.routes.contains_key(&window.ssrc())
@@ -1035,17 +1116,18 @@ impl WanHost {
             .activate_send(now, route, acknowledged.window, spec)
             .and_then(|()| {
                 acknowledged
-                    .repair
-                    .map(|target| {
+                    .feedback
+                    .as_ref()
+                    .and_then(|target| target.rtx)
+                    .map(|alias| {
                         let stream = self.driver.install_rtx(
                             now.into_std(),
                             route,
-                            target.alias,
+                            alias,
                             window.payload_types(),
                         )?;
                         Ok(ActiveRtx {
                             stream,
-                            target,
                             sequence: 0,
                         })
                     })
@@ -1066,6 +1148,19 @@ impl WanHost {
                     deadline,
                     cutoff,
                     parent: parent.as_ref().map(SendParent::gate),
+                    feedback: match parent {
+                        Some(SendParent::Warm(fence, sender))
+                            if crate::route::fabric::network_repair::supports_media_refresh(
+                                window.profile(),
+                            ) =>
+                        {
+                            Some(FeedbackSink::Warm {
+                                window: fence.window,
+                                sender,
+                            })
+                        }
+                        _ => acknowledged.feedback.map(Box::new).map(FeedbackSink::Shard),
+                    },
                     rtx,
                 },
             );

@@ -359,23 +359,6 @@ impl Routing {
         ]
     }
 
-    pub(super) fn request_border_media_refresh(
-        &self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-    ) {
-        if let Some((_, lane)) = self
-            .borders
-            .values()
-            .find(|border| border.media == Some(interest.parent.ingress.association))
-            .and_then(Border::live)
-        {
-            super::peer_ownership::media_repair::Demand::send_refresh(
-                lane, self.epoch, interest, now,
-            );
-        }
-    }
-
     pub(super) fn catalog_coverage_members(&self) -> impl Iterator<Item = Member> + '_ {
         self.tree
             .catalog_coverage_members()
@@ -451,8 +434,6 @@ impl Routing {
     }
 
     fn drive(&mut self, actor: &mut ControllerActor, now: Instant) {
-        use super::peer_ownership::media_repair::Demand;
-        let mut refreshes = Vec::new();
         let mut target_updates = Vec::new();
         let mut target_budgets = Vec::new();
         for (&member, border) in &mut self.borders {
@@ -474,10 +455,6 @@ impl Routing {
                         }
                     } else if frames::recognizes(&bytes) {
                         self.inbox.push_back((Link { member, stream }, bytes));
-                    } else if let Some((network, demand)) =
-                        border.media.zip(Demand::decode_refresh(&bytes))
-                    {
-                        refreshes.push((network, demand));
                     } else if let Some((network, demand)) = border
                         .media
                         .zip(super::peer_ownership::target_demand::Demand::decode(&bytes))
@@ -492,17 +469,6 @@ impl Routing {
                 }
             }
         }
-        let refreshes = refreshes
-            .into_iter()
-            .filter_map(|(network, demand)| {
-                let [origin, relay, _] = self.media_repair_grants(actor, network, demand, now);
-                let ((Some(grant), None) | (None, Some(grant))) = (origin, relay) else {
-                    return None;
-                };
-                grant.into_refresh(demand)
-            })
-            .collect();
-        let _ = actor.stage_repair_lookups(refreshes);
         if actor
             .receipt_trust
             .as_ref()
