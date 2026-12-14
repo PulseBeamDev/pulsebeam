@@ -525,6 +525,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
                 cutoff,
                 expires: local.arrival + age,
                 capture: None,
+                domain: crate::fabric::InputDomain::Full,
                 omitted: None,
             },
         )
@@ -570,12 +571,9 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 
     // A later authenticated omission changes future positions, not the hole.
     let mut next = imported(head + 6, parent.clone(), MAX_AGE, Live);
-    Arc::get_mut(&mut next)
-        .unwrap()
-        .parent
-        .as_mut()
-        .unwrap()
-        .omitted = pulsebeam_core::fabric::wan::OmissionRun::new(2);
+    let protection = Arc::get_mut(&mut next).unwrap().parent.as_mut().unwrap();
+    protection.domain = InputDomain::Protected;
+    protection.omitted = pulsebeam_core::fabric::wan::OmissionRun::new(2);
     publisher.publish(next);
     turn(&mut service);
     for inbox in [&mut stable, &mut late] {

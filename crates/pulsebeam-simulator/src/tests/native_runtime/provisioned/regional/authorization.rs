@@ -150,7 +150,9 @@ pub(super) async fn prove_cutoff(
     .await
     .context("no protected repair was requested before credential replacement")?;
     anyhow::ensure!(
-        pending.dropped_live == [2, 1] && pending.independent_offers == 0,
+        pending.dropped_full == 1
+            && pending.dropped_protected == [1, 1]
+            && pending.independent_offers == 0,
         "repair was not pending: {pending:?}"
     );
     pulsebeam_sim_net::set_pair(standby, edge, pulsebeam_sim_net::Path::Held)?;

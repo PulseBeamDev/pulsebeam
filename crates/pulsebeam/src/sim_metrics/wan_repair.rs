@@ -22,8 +22,10 @@ struct ProtectedProbe {
 #[derive(Clone, Copy, Debug)]
 pub struct ProtectedReport {
     pub position: u64,
+    pub full_position: u64,
     pub timestamp: u32,
-    pub dropped_live: [usize; 2],
+    pub dropped_full: usize,
+    pub dropped_protected: [usize; 2],
     pub independent_requested: bool,
     pub independent_offers: usize,
     pub repaired_timestamp: Option<u32>,
@@ -52,13 +54,15 @@ pub(crate) fn protected_edge(peer: SocketAddr, local: SocketAddr) -> bool {
     })
 }
 
-pub(crate) fn select_protected_base(position: u64, timestamp: u32) {
+pub(crate) fn select_protected_base(full_position: u64, position: u64, timestamp: u32) {
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe {
             probe.target.get_or_insert(ProtectedReport {
                 position,
                 timestamp,
-                dropped_live: [0; 2],
+                full_position,
+                dropped_full: 0,
+                dropped_protected: [0; 2],
                 independent_requested: false,
                 independent_offers: 0,
                 repaired_timestamp: None,
@@ -67,7 +71,15 @@ pub(crate) fn select_protected_base(position: u64, timestamp: u32) {
     });
 }
 
-pub(crate) fn protected_loss(edge: Edge, network: NetworkId, position: u64, repair: bool) -> bool {
+pub(crate) fn protected_loss(
+    edge: Edge,
+    network: NetworkId,
+    domain: crate::fabric::InputDomain,
+    position: u64,
+    timestamp: u32,
+    repair: bool,
+) -> bool {
+    use crate::fabric::InputDomain;
     PROTECTED.with_borrow_mut(|probe| {
         let Some(probe) = probe else {
             return false;
@@ -75,20 +87,29 @@ pub(crate) fn protected_loss(edge: Edge, network: NetworkId, position: u64, repa
         let Some(index) = probe.edges.iter().position(|&candidate| candidate == edge) else {
             return false;
         };
-        let Some(target) = probe
-            .target
-            .as_mut()
-            .filter(|target| target.position == position)
-        else {
+        let Some(target) = probe.target.as_mut().filter(|target| {
+            target.timestamp == timestamp
+                && position
+                    == match domain {
+                        InputDomain::Full => target.full_position,
+                        InputDomain::Protected => target.position,
+                    }
+        }) else {
             return false;
         };
+        if domain == InputDomain::Full {
+            if !repair {
+                target.dropped_full += 1;
+            }
+            return true;
+        }
         probe.networks[index] = Some(network);
         if repair {
             // In addition to losing the exact live position, the primary is
             // unavailable for this repair. The independent cache is intact.
             return index == 0;
         }
-        target.dropped_live[index] += 1;
+        target.dropped_protected[index] += 1;
         true
     })
 }
@@ -337,11 +358,14 @@ pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
 }
 
 pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
-    let Some(ingress) = packet.parent().map(|parent| parent.ingress) else {
+    let Some(parent) = packet.parent() else {
         return;
     };
+    let ingress = parent.ingress;
     let profile = packet.image.header().profile;
-    if profile == Profile::H264 && ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly {
+    if parent.domain == crate::fabric::InputDomain::Protected
+        && ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly
+    {
         admitted_protected_repair(
             ingress.association,
             packet.position,

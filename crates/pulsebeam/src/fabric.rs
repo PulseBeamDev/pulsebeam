@@ -720,8 +720,15 @@ pub(crate) struct Packet {
     parent: Option<Parent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InputDomain {
+    Full,
+    Protected,
+}
+
 #[derive(Debug)]
 pub(crate) struct Parent {
+    pub domain: InputDomain,
     pub ingress: pulsebeam_link::FabricIngress,
     pub window: pulsebeam_core::fabric::wan::Window,
     pub cutoff: pulsebeam_link::BindingCutoff,
@@ -756,6 +763,7 @@ impl Packet {
 
     fn omission_start(&self) -> u64 {
         self.parent()
+            .filter(|parent| parent.domain == InputDomain::Protected)
             .and_then(|parent| parent.omitted)
             .and_then(|run| run.positions(self.position))
             .map_or(self.position, |range| range.start)
@@ -1129,6 +1137,7 @@ impl LinkBranch {
                 #[cfg(feature = "sim")]
                 if image.header().marker {
                     crate::sim_metrics::wan_repair::select_protected_base(
+                        position,
                         position,
                         image.header().timestamp,
                     );

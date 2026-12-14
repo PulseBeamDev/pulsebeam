@@ -814,7 +814,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                         "exact H264 repair did not arrive over the independent relay: {:?}",
                         wan_repair::protected_report(),
                     )).and_then(|report| {
-                        anyhow::ensure!(report.dropped_live[0] >= 2 && report.dropped_live[1] == 1,
+                        anyhow::ensure!(report.dropped_full == 1 && report.dropped_protected == [1, 1],
                             "all copies of the exact position must be lost: {report:?}");
                         anyhow::ensure!(report.independent_offers == 1 && report.repaired_timestamp == Some(report.timestamp),
                             "repair did not fill the original position exactly once: {report:?}");

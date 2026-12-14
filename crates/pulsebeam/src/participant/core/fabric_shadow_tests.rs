@@ -4192,6 +4192,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                     cutoff: cutoff.clone(),
                     expires,
                     capture: None,
+                    domain: crate::fabric::InputDomain::Full,
                     omitted: None,
                 },
             )

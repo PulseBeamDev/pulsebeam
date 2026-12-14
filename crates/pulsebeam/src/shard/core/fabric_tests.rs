@@ -152,6 +152,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 expires: now + std::time::Duration::from_millis(50),
                 window,
                 cutoff,
+                domain: crate::fabric::InputDomain::Full,
                 omitted: None,
                 capture: None,
             },

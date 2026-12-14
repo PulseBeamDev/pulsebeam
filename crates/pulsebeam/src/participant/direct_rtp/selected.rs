@@ -573,6 +573,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                 sequence.into(),
                 now,
                 Parent {
+                    domain: crate::fabric::InputDomain::Full,
                     ingress: pulsebeam_link::FabricIngress {
                         association,
                         key: pulsebeam_link::NodeRouteKey::from_bytes(

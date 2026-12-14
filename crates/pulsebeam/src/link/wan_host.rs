@@ -22,6 +22,7 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
 use crate::{
+    fabric::InputDomain,
     route::fabric::{
         LiveNetworkChild,
         local::{MAX_BRANCHES, OwnedPacket},
@@ -121,7 +122,7 @@ struct LiveReceive {
     publication: Option<installation::BoundImport>,
     window: Staged<Window>,
     last_pli: Option<Instant>,
-    protected: bool,
+    domain: InputDomain,
     deadline: Option<wan::LiveDeadline>,
     activity: Option<ReceiveActivity>,
     timing: Option<crate::route::fabric::WindowTiming>,
@@ -185,7 +186,7 @@ impl Drop for LiveReceive {
 
 struct RepairReceive {
     window: Staged<Window>,
-    primary: Window,
+    primary: Staged<Window>,
     parent: pulsebeam_link::BindingCutoff,
     ingress: pulsebeam_link::FabricIngress,
     tx: LinkTx<ShardFrame>,
@@ -335,7 +336,11 @@ impl WanHost {
             publication: None,
             window: staged,
             last_pli: None,
-            protected,
+            domain: if protected {
+                InputDomain::Protected
+            } else {
+                InputDomain::Full
+            },
             deadline,
             activity,
             timing: timing.filter(|point| point.position == first.sequence_anchor),
@@ -358,16 +363,16 @@ impl WanHost {
         {
             return Err(Error::Binding);
         }
-        let primary = child.parent.window;
-        let parent = self
+        let live = self
             .receives
-            .get(&primary.ssrc())
+            .get(&child.parent.window.ssrc())
             .filter(|live| child.expires.into_std() <= live.expires())
-            .and_then(|live| {
-                live.destinations
-                    .iter()
-                    .find(|destination| destination.child == child.parent && destination.tx != tx)
-            })
+            .ok_or(Error::Binding)?;
+        let primary = live.window;
+        let parent = live
+            .destinations
+            .iter()
+            .find(|destination| destination.child == child.parent && destination.tx != tx)
             .and_then(|destination| destination.tx.cutoff())
             .ok_or(Error::Binding)?;
         let spec = WindowSpec {
@@ -678,12 +683,11 @@ impl WanHost {
             &mut |destination, payload| send(socket, destination, payload, false),
             |codec, ticket, plaintext| {
                 let selected = ticket.spec().purpose == Purpose::Live
-                    && (receives
+                    && (receives.get(&ticket.spec().ssrc).is_some_and(|route| {
+                        route.window == ticket && route.domain == InputDomain::Protected
+                    }) || warm
                         .get(&ticket.spec().ssrc)
-                        .is_some_and(|route| route.window == ticket && route.protected)
-                        || warm
-                            .get(&ticket.spec().ssrc)
-                            .is_some_and(|route| route.window == ticket));
+                        .is_some_and(|route| route.window == ticket));
                 codec.decode_live(ticket.descriptor(), plaintext, selected)
             },
         );
@@ -739,9 +743,13 @@ impl WanHost {
         let route = self
             .receives
             .get(&label)
-            .map(|live| (live.window, false))
-            .or_else(|| self.repairs.get(&label).map(|repair| (repair.window, true)));
-        let Some((route, repair)) = route else {
+            .map(|live| (live.window, live.domain, false))
+            .or_else(|| {
+                let repair = self.repairs.get(&label)?;
+                let primary = self.repair_parent(repair)?;
+                Some((repair.window, primary.domain, true))
+            });
+        let Some((route, domain, repair)) = route else {
             return Some(bytes);
         };
         let window = route.descriptor();
@@ -758,7 +766,14 @@ impl WanHost {
             }
             Profile::H264
                 if protected_probe
-                    && wan_repair::protected_loss((peer, local), self.id, position, repair) =>
+                    && wan_repair::protected_loss(
+                        (peer, local),
+                        self.id,
+                        domain,
+                        position,
+                        u32::from_be_bytes([*t0, *t1, *t2, *t3]),
+                        repair,
+                    ) =>
             {
                 None
             }
@@ -901,13 +916,14 @@ impl WanHost {
         let expires = LinkTime::from_nanos(u64::try_from(expiry.as_nanos()).unwrap_or(u64::MAX));
         let handoff = |tx: &LinkTx<ShardFrame>,
                        ingress,
-                       window,
+                       route: &LiveReceive,
                        cutoff,
                        capture,
                        publication: Option<&installation::BoundImport>| {
             let parent = crate::fabric::Parent {
+                domain: route.domain,
                 ingress,
-                window,
+                window: route.window.descriptor(),
                 cutoff,
                 expires: deadline,
                 capture,
@@ -959,7 +975,7 @@ impl WanHost {
                         return;
                     }
                 }
-                if route.protected {
+                if route.domain == InputDomain::Protected {
                     tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, ?omitted, "protected viewer authenticated");
                 }
                 let capture = route
@@ -981,7 +997,7 @@ impl WanHost {
                             handoff(
                                 &destination.tx,
                                 destination.child.ingress,
-                                image.route.descriptor(),
+                                route,
                                 cutoff,
                                 capture,
                                 publication.take(),
@@ -992,32 +1008,38 @@ impl WanHost {
                     if let Some(activity) = &route.activity {
                         activity.last.send_replace(Some(now));
                     }
-                    if !route.protected {
+                    if route.domain == InputDomain::Full {
                         route.activity = None;
                     }
                 }
             }
             Purpose::Repair { position } => {
-                let Some(repair) = self.repairs.get(&spec.ssrc).filter(|repair| {
-                    repair.window == image.route
-                        && position == image.position
-                        && repair.parent.is_live()
-                }) else {
+                let Some(repair) = self
+                    .repairs
+                    .get(&spec.ssrc)
+                    .filter(|repair| repair.window == image.route && position == image.position)
+                else {
                     return;
                 };
-                handoff(
-                    &repair.tx,
-                    repair.ingress,
-                    repair.primary,
-                    repair.parent.clone(),
-                    None,
-                    self.receives
-                        .get(&repair.primary.ssrc())
-                        .and_then(|route| route.publication.as_ref()),
-                );
+                if let Some(parent) = self.repair_parent(repair) {
+                    handoff(
+                        &repair.tx,
+                        repair.ingress,
+                        parent,
+                        repair.parent.clone(),
+                        None,
+                        parent.publication.as_ref(),
+                    );
+                }
             }
             Purpose::Rtx(_) => (), // The transport resolves RTX into its primary window.
         }
+    }
+
+    fn repair_parent(&self, repair: &RepairReceive) -> Option<&LiveReceive> {
+        self.receives
+            .get(&repair.primary.spec().ssrc)
+            .filter(|route| route.window == repair.primary && repair.parent.is_live())
     }
 
     fn sync_lease(&mut self, now: Instant) {
