@@ -1,6 +1,9 @@
 use pulsebeam_core::{
     dd::evidence::{FrameProof, FrameStatus, Frames, ProjectionEvidence, Qualified, SourceContext},
-    fabric::{ExtensionKind, Profile},
+    fabric::{
+        ExtensionKind, Profile,
+        wan::{OmissionRun, Window},
+    },
     rtp_window::Receipts,
 };
 
@@ -26,7 +29,7 @@ pub(crate) fn observe_descriptor(
 pub(crate) enum PeerProof {
     #[default]
     Unknown,
-    Base(FrameProof),
+    Base(FrameProof, Option<OmissionRun>),
     Enhancement(FrameProof),
     Attachment,
     Targets(ProjectionEvidence, FrameProof),
@@ -61,7 +64,7 @@ impl PeerProof {
                 return Self::Unknown;
             }
             if descriptor.temporal_id() == 0 {
-                return proof().map_or(Self::Unknown, Self::Base);
+                return proof().map_or(Self::Unknown, |frame| Self::Base(frame, None));
             }
             if descriptor.attached_structure.is_none()
                 && descriptor.active_decode_targets.is_none()
@@ -78,9 +81,41 @@ impl PeerProof {
         }
         Self::Unknown
     }
+}
 
-    pub(crate) fn is_base(&self) -> bool {
-        matches!(self, Self::Base(proof) if !proof.is_contradicted())
+#[derive(Default)]
+struct BaseProjection {
+    through: Option<u64>,
+    pending: std::collections::VecDeque<FrameProof>,
+}
+
+impl BaseProjection {
+    // Both protection arms must agree even if one is installed mid-run or
+    // refuses an earlier packet. Never project across a gap or SSRC window.
+    fn observe(&mut self, position: u64, proof: &mut PeerProof) {
+        if self.through.and_then(|last| last.checked_add(1)) != Some(position)
+            || Window::start_for(position) == position
+        {
+            self.pending.clear();
+        }
+        self.through = Some(position);
+        if let PeerProof::Enhancement(frame) = proof {
+            if self.pending.len() == usize::from(OmissionRun::MAX) {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(frame.clone());
+            return;
+        }
+        if let PeerProof::Base(_, omitted) = proof {
+            let run = self
+                .pending
+                .iter()
+                .rev()
+                .take_while(|frame| !frame.is_contradicted())
+                .count();
+            *omitted = u8::try_from(run).ok().and_then(OmissionRun::new);
+        }
+        self.pending.clear();
     }
 }
 
@@ -291,13 +326,25 @@ pub(super) struct History {
     context: SourceContext,
     frames: Frames,
     pending: Measurement,
+    base: BaseProjection,
 }
 
 impl History {
-    pub(super) fn peer_proof(&self, profile: Profile, dd: &Dd) -> PeerProof {
-        PeerProof::classify(profile, &self.context, &dd.qualified, dd.frame, || {
-            Some(dd.proof.clone())
-        })
+    pub(super) fn peer_proof(
+        &mut self,
+        profile: Profile,
+        position: u64,
+        dd: Option<&Dd>,
+    ) -> PeerProof {
+        let mut proof = dd.map_or(PeerProof::Unknown, |dd| {
+            PeerProof::classify(profile, &self.context, &dd.qualified, dd.frame, || {
+                Some(dd.proof.clone())
+            })
+        });
+        if profile == Profile::H264 {
+            self.base.observe(position, &mut proof);
+        }
+        proof
     }
 
     pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {

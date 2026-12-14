@@ -36,7 +36,7 @@ use crate::{
     link::wan_host::WanTx,
     route::fabric::{
         local::{Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
-        relay::{BaseProjection, SendProjection},
+        relay::SendProjection,
         subscriber::Subscriber as Grant,
         target_demand::{Demand, VersionedUpdate},
     },
@@ -376,7 +376,7 @@ impl Source {
             return;
         };
         let projection = if tx.is_protected_base() {
-            LinkProjection::Base(BaseProjection::default())
+            LinkProjection::Base
         } else if self.profile() == Profile::Vp9 {
             LinkProjection::Selected(Demand::default(), SendProjection::default())
         } else {
@@ -1089,7 +1089,7 @@ enum Change {
 
 enum LinkProjection {
     Whole,
-    Base(BaseProjection),
+    Base,
     Selected(Demand, SendProjection),
 }
 
@@ -1117,7 +1117,25 @@ impl LinkBranch {
                     );
                 }
             }
-            LinkProjection::Base(base) => base.send(now, tx, packet, proof),
+            LinkProjection::Base => {
+                let PeerProof::Base(frame, omitted) = proof else {
+                    return;
+                };
+                if frame.is_contradicted() || !tx.accepts_live(now, packet) {
+                    return;
+                }
+                let position = packet.position;
+                let image = &packet.image;
+                #[cfg(feature = "sim")]
+                if image.header().marker {
+                    crate::sim_metrics::wan_repair::select_protected_base(
+                        position,
+                        image.header().timestamp,
+                    );
+                }
+                let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
+                tx.send_live(now, packet, position, omitted);
+            }
             LinkProjection::Selected(demand, projection) => {
                 let _omitted = projection.project(
                     now,
@@ -1242,11 +1260,14 @@ impl Fanout {
                         continue;
                     }
                     let proof = self.peer.get_or_insert_with(|| {
-                        self.dd.as_ref().map_or(PeerProof::Unknown, |dd| {
-                            publication
-                                .history
-                                .peer_proof(publication.source.profile(), dd)
-                        })
+                        if self.fills_hole {
+                            return PeerProof::Unknown;
+                        }
+                        publication.history.peer_proof(
+                            publication.source.profile(),
+                            self.packet.position,
+                            self.dd.as_deref(),
+                        )
                     });
                     branch.send(Instant::now(), &self.packet, proof);
                     continue;

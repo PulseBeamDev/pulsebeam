@@ -363,40 +363,72 @@ fn write_dd_test_packet(
 
 #[test]
 fn protection_requires_qualified_h264_base_packets() {
-    use crate::fabric::PeerProof;
-    let mut source = SourceEvidence::default();
-    let mut writer = DependencyDescriptorWriter::new();
-    let mut resolve = |position, image| {
-        let evidence = source
-            .qualify_position(position, &image, None, None)
-            .unwrap();
-        PeerProof::resolve(
-            Profile::H264,
-            &source.context,
-            &mut source.frames,
-            evidence.as_ref(),
-        )
+    use crate::{
+        fabric::{Control, Packet, turn},
+        link::wan_host::SendFixture,
     };
-    let base = &resolve(100, dd_test_packet(&mut writer, 100, 10, true, false));
-    let enhancement = &resolve(101, dd_test_packet(&mut writer, 101, 11, false, true));
-    let unknown = &resolve(102, packet(102, b"no DD"));
-    assert!(base.is_base());
-    assert!(matches!(enhancement, PeerProof::Enhancement(_)));
-    assert!(matches!(unknown, PeerProof::Unknown));
-    let mut projection = crate::route::fabric::relay::BaseProjection::default();
-    assert_eq!(projection.observe(10, base), None);
-    assert_eq!(projection.observe(11, enhancement), None);
-    assert_eq!(projection.observe(12, enhancement), None);
-    assert_eq!(projection.observe(13, base), OmissionRun::new(2));
-    assert_eq!(projection.observe(14, unknown), None);
-    assert_eq!(projection.observe(14, enhancement), None);
-    assert_eq!(projection.observe(15, base), None);
-    assert_eq!(projection.observe(16, enhancement), None);
-    assert_eq!(projection.observe(18, base), None);
-    assert_eq!(projection.observe(19, enhancement), None);
-    assert_eq!(projection.observe(20, unknown), None);
-    assert_eq!(projection.observe(21, enhancement), None);
-    assert_eq!(projection.observe(22, base), OmissionRun::new(1));
+    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_runtime::{rt::ManagedService, sync::oneshot};
+    use std::num::NonZeroU32;
+
+    let (_, actor, driver) = Control::fixture(
+        crate::entity::ConnectionId::new()
+            .fixture_publication(pulsebeam_core::identity::TrackKind::Video, "protected"),
+    );
+    let mut service = ManagedService::without_socket(driver);
+    let dd = ExtensionKind::DependencyDescriptor;
+    let emission = Emission::new(Profile::H264, &[dd]).unwrap();
+    let publisher = actor.publisher(emission, None, None).unwrap();
+    let now = Instant::now();
+    let fixture = |ssrc| {
+        let window = Window::new(Profile::H264, 0, 1, ssrc, dd.bit()).unwrap();
+        SendFixture::new(window, now + Duration::from_secs(2))
+    };
+    let (mut primary, peer, first) = fixture(NonZeroU32::MIN);
+    let (mut standby, other, second) = fixture(NonZeroU32::new(2).unwrap());
+    let first = primary.protected(peer, &first);
+    let install = |service: &mut ManagedService<_>, tx| {
+        let (result, mut receipt) = oneshot::channel();
+        publisher.source().export(tx, result);
+        turn(service);
+        assert!(receipt.try_recv().unwrap());
+    };
+    let mut writer = DependencyDescriptorWriter::new();
+    let mut offer = |service: &mut ManagedService<_>, position: u16, attach, enhancement| {
+        let image = dd_test_packet(&mut writer, position.into(), position, attach, enhancement);
+        publisher.publish(Packet::local(image, position.into(), now).into());
+        turn(service);
+    };
+    install(&mut service, first.clone());
+    offer(&mut service, 100, true, false);
+    offer(&mut service, 101, false, true);
+    install(&mut service, standby.protected(other, &second));
+    offer(&mut service, 102, false, true);
+    assert_eq!(primary.take(), Some((100, None)));
+    assert_eq!(standby.take(), None);
+    offer(&mut service, 103, false, false);
+    assert_eq!(standby.take(), Some((103, OmissionRun::new(2))));
+    offer(&mut service, 104, false, true);
+    offer(&mut service, 105, false, false);
+    assert_eq!(standby.take(), Some((105, OmissionRun::new(1))));
+    assert_eq!(primary.take(), Some((103, OmissionRun::new(2))));
+    assert_eq!(
+        primary.take(),
+        None,
+        "one saturated arm cannot block the other"
+    );
+
+    offer(&mut service, 106, false, true);
+    first.retire_publisher();
+    install(&mut service, primary.protected(peer, &first));
+    offer(&mut service, 107, false, false);
+    assert_eq!(primary.take(), Some((107, OmissionRun::new(1))));
+    assert_eq!(standby.take(), Some((107, OmissionRun::new(1))));
+    publisher.publish(Packet::local(packet(108, b"no DD"), 108, now).into());
+    turn(&mut service);
+    offer(&mut service, 109, true, false);
+    assert_eq!(primary.take(), Some((109, None)));
+    assert_eq!(standby.take(), Some((109, None)));
 }
 
 #[test]

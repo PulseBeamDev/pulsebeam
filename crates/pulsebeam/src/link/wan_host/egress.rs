@@ -446,6 +446,13 @@ impl SendFixture {
         }
     }
 
+    pub(crate) fn protected(&mut self, peer: NetworkId, template: &WanTx) -> WanTx {
+        WanTx {
+            class: Class::Protected,
+            ..self.publisher(peer, template)
+        }
+    }
+
     pub(crate) fn take(&mut self) -> Option<(u64, Option<OmissionRun>)> {
         self.take_packet()
             .map(|(position, omitted, _)| (position, omitted))

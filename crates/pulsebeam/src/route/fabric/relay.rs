@@ -1,72 +1,8 @@
-use pulsebeam_core::{dd::evidence::FrameProof, fabric::wan::OmissionRun};
 use pulsebeam_runtime::time::Instant;
 
 use super::target_demand::Projection;
 use crate::fabric::{PeerProof, SharedPacket};
 use crate::link::wan_host::WanTx;
-
-#[derive(Default)]
-pub(crate) struct BaseProjection {
-    through: Option<u64>,
-    omitted: std::collections::VecDeque<FrameProof>,
-}
-
-impl BaseProjection {
-    pub(super) fn observe(&mut self, position: u64, proof: &PeerProof) -> Option<OmissionRun> {
-        if self.through.is_some_and(|through| position <= through) {
-            return None;
-        }
-        if self.through.and_then(|through| through.checked_add(1)) != Some(position) {
-            self.omitted.clear();
-        }
-        self.through = Some(position);
-        if let PeerProof::Enhancement(frame) = proof {
-            if self.omitted.len() == usize::from(OmissionRun::MAX) {
-                self.omitted.pop_front();
-            }
-            self.omitted.push_back(frame.clone());
-            return None;
-        }
-        let run = self
-            .omitted
-            .iter()
-            .rev()
-            .take_while(|frame| !frame.is_contradicted())
-            .count();
-        self.omitted.clear();
-        proof
-            .is_base()
-            .then_some(run)
-            .and_then(|len| OmissionRun::new(u8::try_from(len).ok()?))
-    }
-
-    pub(crate) fn send(
-        &mut self,
-        now: Instant,
-        tx: &WanTx,
-        packet: &SharedPacket,
-        proof: &PeerProof,
-    ) {
-        if !tx.accepts_live(now, packet) {
-            return;
-        }
-        let position = packet.position;
-        let omitted = self.observe(position, proof);
-        if !proof.is_base() {
-            return;
-        }
-        let image = &packet.image;
-        #[cfg(feature = "sim")]
-        if image.header().marker {
-            crate::sim_metrics::wan_repair::select_protected_base(
-                position,
-                image.header().timestamp,
-            );
-        }
-        let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
-        tx.send_live(now, packet, position, omitted);
-    }
-}
 
 /// Retain tentative exclusions until the next contiguous output is admitted.
 /// A gap, demand change or contradicted proof still permits ordinary forwarding.
