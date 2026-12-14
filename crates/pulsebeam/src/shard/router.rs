@@ -45,8 +45,7 @@ impl FabricSourceHandle {
     }
 }
 
-// Preserve the provisioned ingress and DATA reservation independently of
-// local/shard-only RTP, which is limited by the installed publication set.
+// Peer receive and topic export reservations are independent of local publications.
 const MAX_RESERVED_FABRIC_SOURCES: usize = 4;
 
 fn fabric_reservations_full(sources: &IndexMap<FabricSourceHandle, FabricSource>) -> bool {
@@ -476,6 +475,12 @@ impl ShardRuntime {
     }
 
     /// A Fabric source is opted in explicitly, never by an ordinary track plan.
+    fn next_incarnation(&mut self) -> Option<NonZeroU64> {
+        let incarnation = NonZeroU64::new(self.last_fabric_incarnation.checked_add(1)?)?;
+        self.last_fabric_incarnation = incarnation.get();
+        Some(incarnation)
+    }
+
     pub(crate) fn install_fabric_source(
         &mut self,
         track: TrackHandle,
@@ -483,6 +488,26 @@ impl ShardRuntime {
         emission: Emission,
         refresh_ssrc: Option<std::num::NonZeroU32>,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    ) -> Option<FabricSourceHandle> {
+        let incarnation = self.next_incarnation()?;
+        self.install_source(
+            track,
+            publisher,
+            emission,
+            refresh_ssrc,
+            encoding,
+            incarnation,
+        )
+    }
+
+    fn install_source(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        emission: Emission,
+        refresh_ssrc: Option<std::num::NonZeroU32>,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        incarnation: NonZeroU64,
     ) -> Option<FabricSourceHandle> {
         use crate::entity::TrackKind;
 
@@ -509,8 +534,6 @@ impl ShardRuntime {
         {
             return None;
         }
-        let incarnation = NonZeroU64::new(self.last_fabric_incarnation.checked_add(1)?)?;
-        self.last_fabric_incarnation = incarnation.get();
         let source = FabricSourceHandle::allocate()?;
         self.fabric_sources.insert(
             source,
@@ -558,10 +581,10 @@ impl ShardRuntime {
     pub(super) fn direct_data_publisher(
         &mut self,
         track: TrackHandle,
-        incarnation: NonZeroU64,
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<crate::fabric::Publisher> {
+        let incarnation = self.next_incarnation()?;
         self.tracks
             .get_mut(track)?
             .publication_actor(self.fabric.as_ref()?)?
@@ -1821,6 +1844,34 @@ impl ShardRuntime {
         Some(FabricLocalBranch { source, branch })
     }
 
+    pub(super) fn install_data_export(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        route: CompiledPublisherSend,
+        lifetime: pulsebeam_link::BindingCutoff,
+        now: Instant,
+    ) -> bool {
+        if let Some(source) = self.fabric_source_for_track(track) {
+            return self.install_publisher_send(source, route, lifetime, now);
+        }
+        let Some(source) = self.install_source(
+            track,
+            publisher,
+            Emission::DATA,
+            None,
+            None,
+            route.publisher.incarnation,
+        ) else {
+            return false;
+        };
+        if self.install_publisher_send(source, route, lifetime, now) {
+            return true;
+        }
+        self.retire_fabric_source(source);
+        false
+    }
+
     pub(super) fn install_publisher_send(
         &mut self,
         source: FabricSourceHandle,
@@ -1924,6 +1975,9 @@ impl ShardRuntime {
             } = &mut bound.ingress
         {
             publisher_sends.retain(|hop| hop.route.tx != route.tx);
+            if publisher_sends.is_empty() && bound.fanout.emission() == Emission::DATA {
+                self.retire_fabric_source(source);
+            }
         }
         true
     }
@@ -2119,16 +2173,21 @@ impl ShardRuntime {
         Ok(report)
     }
 
-    pub(super) fn has_data_relay(
+    pub(super) fn data_export(
         &self,
-        source: FabricSourceHandle,
+        track: TrackHandle,
         publisher: ParticipantHandle,
-    ) -> bool {
-        self.fabric_sources.get(&source).is_some_and(|bound| {
-            matches!(&bound.ingress,
-            FabricIngress::Publisher { participant, publisher_sends, .. }
-                if *participant == publisher && !publisher_sends.is_empty())
-        })
+    ) -> Option<FabricSourceHandle> {
+        let source = self.fabric_source_for_track(track)?;
+        let FabricIngress::Publisher {
+            participant,
+            publisher_sends,
+            ..
+        } = &self.fabric_sources.get(&source)?.ingress
+        else {
+            return None;
+        };
+        (*participant == publisher && !publisher_sends.is_empty()).then_some(source)
     }
 
     pub(super) fn relay_direct_data(

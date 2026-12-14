@@ -72,26 +72,10 @@ impl NativeExecution {
     }
 }
 
-struct AdmittedDataPublication {
-    meta: track::TrackMeta,
-}
-
-enum DataPublicationState {
-    Pending(entity::TrackId),
-    Admitted(AdmittedDataPublication),
-}
-
-struct FabricPublisher {
-    parameters: wire::SctpDataV1Parameters,
-    candidate: Option<PublicationKey>,
-    source: Option<NonZeroU64>,
-    direct: Option<DirectDataSource>,
-}
-
 struct DirectDataSource {
     publisher: crate::fabric::Publisher,
     binding: pulsebeam_rtc::RtpDataChannel,
-    relay: FabricSourceHandle,
+    track: TrackHandle,
     high: Option<u64>,
 }
 
@@ -124,16 +108,18 @@ impl DirectDataSource {
         };
         self.high = Some(self.high.map_or(position, |high| high.max(position)));
         let packet = crate::fabric::Packet::local(image, position, at).into();
-        events.relay_direct_data(self.relay, &packet);
+        events.relay_direct_data(self.track, &packet);
         self.publisher.publish(packet);
     }
 }
 
 struct DataPublication {
     channel: crate::media::ChannelId,
-    fabric: Option<FabricPublisher>,
+    parameters: wire::SctpDataV1Parameters,
     lane: DataLane,
-    state: DataPublicationState,
+    meta: track::TrackMeta,
+    admitted: bool,
+    direct: Option<DirectDataSource>,
     enabled: bool,
     opened: bool,
     installation: pulsebeam_rtc::DataChannelInstallation,
@@ -144,11 +130,8 @@ struct DataPublication {
 }
 
 impl DataPublication {
-    fn admitted(&self) -> Option<&AdmittedDataPublication> {
-        match &self.state {
-            DataPublicationState::Pending(_) => None,
-            DataPublicationState::Admitted(admitted) => Some(admitted),
-        }
+    fn admit(&mut self) -> bool {
+        !std::mem::replace(&mut self.admitted, true)
     }
 }
 
@@ -174,7 +157,7 @@ impl NativeData {
             .get(&channel)
             .and_then(|reference| self.publications.get(reference))
             .is_some_and(|publication| {
-                publication.enabled && publication.admitted().is_some() && !publication.retiring
+                publication.enabled && publication.admitted && !publication.retiring
             })
     }
 
@@ -448,10 +431,10 @@ impl Connection {
                 return;
             }
         };
-        if self.scope.joined_room().is_none() {
+        let Some(room) = self.scope.joined_room() else {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
-        }
+        };
         let DataPublicationPlan {
             track_id,
             lane,
@@ -464,24 +447,14 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         };
-        let fabric = Some(FabricPublisher {
-            parameters,
-            candidate: None,
-            source: None,
-            direct: None,
-        });
         if let Some(existing) = self.native_data.publications.get_mut(&work.reference) {
-            if existing.channel != channel || !existing.opened {
-                self.complete_native_preparation(work, Err(ExecutionFailureKind::Conflict.into()));
-            } else if let Some(fabric) = &mut existing.fabric
-                && fabric.source.is_none()
+            if existing.channel != channel || existing.parameters != parameters || !existing.opened
             {
+                self.complete_native_preparation(work, Err(ExecutionFailureKind::Conflict.into()));
+            } else if !existing.admitted {
                 existing.enabled = enabled;
                 existing.preparation = Some(work);
-                let publication = *fabric
-                    .candidate
-                    .get_or_insert_with(|| PublicationKey::Data(entity::PublicationId::mint()));
-                events.stage_fabric_publisher(work, publication);
+                events.stage_fabric_publisher(work, existing.meta.id);
             } else {
                 self.commit_native_data(work, enabled, events);
             }
@@ -497,16 +470,7 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         }
-        let installation = match if let Some(fabric) = &fabric {
-            self.transport
-                .install_fabric_data(fabric.parameters)
-                .map_err(|reason| match reason {
-                    pulsebeam_rtc::WriteError::WouldBlock => ExecutionFailureKind::Capacity,
-                    _ => ExecutionFailureKind::Conflict,
-                })
-        } else {
-            self.transport.open_native_data(channel, lane)
-        } {
+        let installation = match self.transport.install_fabric_data(parameters) {
             Ok(installation) => installation,
             Err(code) => {
                 self.complete_native_preparation(work, Err(code.into()));
@@ -522,9 +486,17 @@ impl Connection {
             reference,
             DataPublication {
                 channel,
-                fabric,
+                parameters,
                 lane,
-                state: DataPublicationState::Pending(track_id),
+                meta: track::TrackMeta {
+                    room,
+                    id: PublicationKey::Data(entity::PublicationId::mint()),
+                    origin: self.participant_id,
+                    connection_id: self.connection_id,
+                    track_id: Some(track_id),
+                },
+                admitted: false,
+                direct: None,
                 enabled,
                 opened: false,
                 installation,
@@ -566,20 +538,14 @@ impl Connection {
         ) {
             return;
         }
-        let expected = if let Some(fabric) = &publication.fabric {
-            super::super::transport::fabric_data_config(fabric.parameters).filter(|_| {
+        let expected =
+            super::super::transport::fabric_data_config(publication.parameters).filter(|_| {
                 self.transport
-                    .bind_rtp_data(publication.installation, fabric.parameters)
+                    .bind_rtp_data(publication.installation, publication.parameters)
                     .is_some()
-            })
-        } else {
-            Some(super::super::transport::native_data_config(
-                channel,
-                publication.lane,
-            ))
-        };
+            });
         if Some(config) != expected {
-            if publication.admitted().is_some() {
+            if publication.admitted {
                 self.native_data_closed(channel, events);
             } else {
                 self.fail_native_data(reference, ExecutionFailureKind::Conflict);
@@ -590,28 +556,9 @@ impl Connection {
         if let Some(deadline) = publication.deadline.take() {
             self.native_data.deadlines.remove(&(deadline, reference));
         }
-        if let Some(fabric) = &mut publication.fabric {
-            if let Some(work) = publication.preparation {
-                let id = *fabric
-                    .candidate
-                    .get_or_insert_with(|| PublicationKey::Data(entity::PublicationId::mint()));
-                events.stage_fabric_publisher(work, id);
-            }
-            return;
+        if let Some(work) = publication.preparation {
+            events.stage_fabric_publisher(work, publication.meta.id);
         }
-        let Some(work) = publication.preparation.take() else {
-            return;
-        };
-        let enabled = publication.enabled;
-        if self.native_callback_fenced(reference) {
-            self.drop_unpublished_native_data(work);
-            return;
-        }
-        self.commit_native_data(work, enabled, events);
-        if self.native_callback_fenced(reference) {
-            self.drop_unpublished_native_data(work);
-        }
-        self.evaluate_native_preparations(events);
     }
 
     pub(crate) fn prepared_native_fabric_publisher(
@@ -621,23 +568,22 @@ impl Connection {
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         self.native_preparation_time(work)?;
         let publication = self.native_data.publications.get(&work.reference)?;
-        let fabric = publication.fabric.as_ref()?;
         if !publication.opened
             || publication.preparation != Some(work)
-            || fabric.candidate != Some(id)
-            || fabric.source.is_some()
+            || publication.meta.id != id
+            || publication.admitted
         {
             return None;
         }
         self.transport
-            .bind_rtp_data(publication.installation, fabric.parameters)
+            .bind_rtp_data(publication.installation, publication.parameters)
     }
 
     pub(crate) fn complete_native_fabric_publisher(
         &mut self,
         work: Preparation,
         id: PublicationKey,
-        source: Option<(NonZeroU64, crate::fabric::Publisher, FabricSourceHandle)>,
+        source: Option<(crate::fabric::Publisher, TrackHandle)>,
         events: &mut impl ParticipantSink,
     ) -> bool {
         if !self
@@ -646,9 +592,8 @@ impl Connection {
             .get(&work.reference)
             .is_some_and(|publication| {
                 publication.preparation == Some(work)
-                    && publication.fabric.as_ref().is_some_and(|fabric| {
-                        fabric.candidate == Some(id) && fabric.source.is_none()
-                    })
+                    && publication.meta.id == id
+                    && !publication.admitted
             })
         {
             return false;
@@ -657,23 +602,19 @@ impl Connection {
             self.drop_unpublished_native_data(work);
             return false;
         };
-        let Some((source, publisher, relay)) = source else {
+        let Some((publisher, track)) = source else {
             self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
             return false;
         };
         let Some(publication) = self.native_data.publications.get_mut(&work.reference) else {
             return false;
         };
-        let Some(fabric) = &mut publication.fabric else {
-            return false;
-        };
-        fabric.direct = Some(DirectDataSource {
+        publication.direct = Some(DirectDataSource {
             publisher,
             binding,
-            relay,
+            track,
             high: None,
         });
-        fabric.source = Some(source);
         let enabled = publication.enabled;
         if !self.commit_native_data(work, enabled, events) {
             self.drop_unpublished_native_data(work);
@@ -692,33 +633,40 @@ impl Connection {
         crate::fabric::Source,
     )> {
         let publication = self.native_data.publications.get(&reference)?;
-        let fabric = publication.fabric.as_ref()?;
-        let scope = fabric.parameters.rtp_scope()?;
+        let scope = publication.parameters.rtp_scope()?;
+        let source = publication.direct.as_ref()?.publisher.source();
         Some((
-            publication.admitted()?.meta.clone(),
-            fabric.source?,
+            publication.meta.clone(),
+            source.data_incarnation()?,
             crate::route::fabric::RtpSourceEncoding {
                 primary: scope.ssrc.get().into(),
                 rid: None,
                 payload_type: scope.payload_type.into(),
             },
-            fabric.direct.as_ref()?.publisher.source(),
+            source,
         ))
     }
 
-    pub(crate) fn direct_data_anchor(&self, relay: FabricSourceHandle) -> Option<u64> {
+    pub(crate) fn direct_data_anchor(
+        &self,
+        publication_id: PublicationKey,
+        incarnation: NonZeroU64,
+    ) -> Option<u64> {
+        if !self.fabric_io_authorized() {
+            return None;
+        }
         self.native_data
             .publications
             .iter()
             .find_map(|(&reference, publication)| {
-                let fabric = publication.fabric.as_ref()?;
-                let source = fabric.direct.as_ref()?;
-                (source.relay == relay
+                let source = publication.direct.as_ref()?;
+                (publication.meta.id == publication_id
+                    && source.publisher.source().data_incarnation() == Some(incarnation)
                     && !publication.retiring
                     && !self.native_callback_fenced(reference)
                     && self
                         .transport
-                        .bind_rtp_data(publication.installation, fabric.parameters)
+                        .bind_rtp_data(publication.installation, publication.parameters)
                         .is_some())
                 .then_some(source.high.unwrap_or(0))
             })
@@ -737,15 +685,9 @@ impl Connection {
         let Some(publication) = self.native_data.publications.get_mut(&reference) else {
             return;
         };
-        let enabled = authorized
-            && publication.enabled
-            && publication.admitted().is_some()
-            && !publication.retiring;
-        let Some(source) = publication
-            .fabric
-            .as_mut()
-            .and_then(|fabric| fabric.direct.as_mut())
-        else {
+        let enabled =
+            authorized && publication.enabled && publication.admitted && !publication.retiring;
+        let Some(source) = &mut publication.direct else {
             return;
         };
         if enabled
@@ -766,24 +708,25 @@ impl Connection {
         let Some(work) = self.current_native_preparation(work) else {
             return false;
         };
-        let Some(reference) = NonZeroU64::new(work.reference) else {
+        let Some(source) = self
+            .native_data
+            .publications
+            .get(&work.reference)
+            .and_then(|p| p.direct.as_ref())
+            .and_then(|direct| direct.publisher.source().data_incarnation())
+        else {
             return false;
         };
-        if !self.native_data.publications.contains_key(&reference.get()) {
-            return false;
-        }
         let Some(now) = self.finish_native_preparation(work) else {
             return false;
         };
-        let Some((publication, first_admission)) = self.admit_native_data(reference) else {
+        let Some(publication) = self.native_data.publications.get_mut(&work.reference) else {
             return false;
         };
         publication.enabled = enabled;
-        let Some(admitted) = publication.admitted() else {
-            return false;
-        };
-        let source = publication.fabric.as_ref().and_then(|fabric| fabric.source);
-        let track = Track::byte_record(admitted.meta.clone(), publication.lane, source);
+        publication.preparation = None;
+        let first_admission = publication.admit();
+        let track = Track::byte_record(publication.meta.clone(), publication.lane, Some(source));
         if first_admission {
             events.publish_track(track.clone());
         }
@@ -796,35 +739,7 @@ impl Connection {
             },
             now,
         );
-        if let Some(publication) = self.native_data.publications.get_mut(&work.reference) {
-            publication.preparation = None;
-        }
         true
-    }
-
-    fn admit_native_data(&mut self, reference: NonZeroU64) -> Option<(&mut DataPublication, bool)> {
-        let room = self.scope.joined_room()?;
-        let publication = self.native_data.publications.get_mut(&reference.get())?;
-        let first_admission = if let DataPublicationState::Pending(track_id) = &publication.state {
-            let id = if let Some(fabric) = &publication.fabric {
-                fabric.source?;
-                fabric.candidate?
-            } else {
-                PublicationKey::Data(entity::PublicationId::mint())
-            };
-            let meta = track::TrackMeta {
-                room,
-                id,
-                origin: self.participant_id,
-                connection_id: self.connection_id,
-                track_id: Some(*track_id),
-            };
-            publication.state = DataPublicationState::Admitted(AdmittedDataPublication { meta });
-            true
-        } else {
-            false
-        };
-        Some((publication, first_admission))
     }
 
     fn drop_unpublished_native_data(&mut self, work: Preparation) {
@@ -833,7 +748,7 @@ impl Connection {
             .native_data
             .publications
             .get(&reference)
-            .is_some_and(|publication| publication.admitted().is_none())
+            .is_some_and(|publication| !publication.admitted)
             && let Some(publication) = self.native_data.remove(reference)
         {
             let _ = self
@@ -895,11 +810,9 @@ impl Connection {
         if let Some(work) = publication.preparation.take() {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Retired.into()));
         }
-        if let Some(admitted) = publication.admitted() {
-            let meta = admitted.meta.clone();
-            if let Some(fabric) = &mut publication.fabric {
-                fabric.direct = None;
-            }
+        if publication.admitted {
+            let meta = publication.meta.clone();
+            publication.direct = None;
             publication.enabled = false;
             publication.deadline = None;
             publication.retiring = true;
@@ -938,9 +851,7 @@ impl Connection {
     pub(super) fn fence_native_data(&mut self, reference: u64) {
         if let Some(publication) = self.native_data.publications.get_mut(&reference) {
             publication.enabled = false;
-            if let Some(fabric) = &mut publication.fabric {
-                fabric.direct = None;
-            }
+            publication.direct = None;
         }
     }
 

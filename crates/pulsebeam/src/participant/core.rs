@@ -1530,10 +1530,6 @@ impl Connection {
         })
     }
 
-    pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_io_authorized() && self.direct_data_anchor(source).is_some()
-    }
-
     pub(crate) fn prepare_whip_rtp_ingress(
         &mut self,
         publication: PublicationKey,

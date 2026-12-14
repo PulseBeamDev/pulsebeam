@@ -40,7 +40,7 @@ pub(crate) trait ParticipantSink {
     fn publish_fabric_packet(&mut self, publication: FabricPublication);
     fn relay_direct_data(
         &mut self,
-        source: crate::shard::router::FabricSourceHandle,
+        track: crate::keys::TrackHandle,
         packet: &crate::fabric::SharedPacket,
     );
     fn publish_fabric_media(
@@ -167,7 +167,7 @@ pub mod test_utils {
 
         fn relay_direct_data(
             &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
+            _track: crate::keys::TrackHandle,
             _packet: &crate::fabric::SharedPacket,
         ) {
         }

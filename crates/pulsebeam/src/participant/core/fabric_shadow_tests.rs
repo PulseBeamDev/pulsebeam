@@ -791,7 +791,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
     assert!(fabric_confirmation(&mut control, shard.publisher(), None).is_none());
     shard.flush_receiver_feedback_with_clock(|| publisher.clock.monotonic);
     let live = fabric_confirmation(&mut control, shard.publisher(), None)
-        .expect("shard acknowledged the publisher route");
+        .expect("the publication actor accepted the source");
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
     let track = shard.take_published_track(id).unwrap();
     assert_eq!(track.id().as_str(), live.track.unwrap().publication_id);
@@ -969,11 +969,15 @@ fn exercise_direct_data_match(
     for _ in 0..16 {
         subscriber.step(shard.receiver(), None);
     }
-    let message = subscriber
+    let mut received = subscriber
         .data_received
         .iter()
-        .find(|message| message.id == subscriber_channel)
-        .unwrap();
+        .filter(|message| message.id == subscriber_channel);
+    let message = received.next().unwrap();
+    assert!(
+        received.next().is_none(),
+        "one authorized copy per subscription"
+    );
     let wire = pulsebeam_rtc::BareRtp::new(
         2,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,

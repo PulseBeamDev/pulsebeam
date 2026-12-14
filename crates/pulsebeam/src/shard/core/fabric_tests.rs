@@ -1035,6 +1035,15 @@ impl FabricRtpFixture {
     ) -> Option<u64> {
         let shard = self.execution.shard_id;
         let (mut writer, reader) = crate::shard_update::new_shard_update(shard);
+        if let Some(track) = self.execution.runtime.track_handle(publisher.publication) {
+            assert!(
+                self.execution
+                    .runtime
+                    .fabric_source_for_track(track)
+                    .is_none(),
+                "local topics must not reserve peer history"
+            );
+        }
         let mut receipt = writer.stage_publisher_anchor(1, publisher.into());
         writer.publish().unwrap();
         let mut updates = crate::shard::updates::ShardUpdateApplication::new(shard, reader);

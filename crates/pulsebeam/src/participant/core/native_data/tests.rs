@@ -334,20 +334,33 @@ fn retain_publication(
         .native_data
         .channels
         .insert(channel, work.reference);
+    let parameters = wire::SctpDataV1Parameters {
+        stream_id: Some(1),
+        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
+        channel_incarnation: 1,
+        rtp_ssrc: 1,
+        delivery: wire::DataDelivery::Latest as i32,
+    };
     let installation = participant
         .transport
-        .install_data_channel(crate::participant::transport::native_data_config(
-            channel,
-            DataLane::Ordered,
-        ))
+        .install_fabric_data(parameters)
         .unwrap();
+    let meta = track::TrackMeta {
+        room: participant.scope.joined_room().unwrap(),
+        id: PublicationKey::Data(entity::PublicationId::mint()),
+        origin: participant.participant_id,
+        connection_id: participant.connection_id,
+        track_id: Some(entity::TrackId::new("camera-updates").unwrap()),
+    };
     participant.native_data.publications.insert(
         work.reference,
         DataPublication {
             channel,
-            fabric: None,
-            lane: DataLane::Ordered,
-            state: DataPublicationState::Pending(entity::TrackId::new("camera-updates").unwrap()),
+            parameters,
+            direct: None,
+            admitted: false,
+            meta,
+            lane: DataLane::Lossy,
             enabled: false,
             opened: false,
             installation,
@@ -668,9 +681,10 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     let sequence = participant.native_execution.sequence;
     participant.native_data_closed(channel, &mut sink);
     assert_eq!(participant.native_execution.sequence, sequence);
+    let parameters = participant.native_data.publications[&resource(1)].parameters;
     participant.native_data_opened(
         channel,
-        crate::participant::transport::native_data_config(channel, DataLane::Ordered),
+        crate::participant::transport::fabric_data_config(parameters).unwrap(),
         &mut sink,
     );
     let pending = participant
@@ -679,20 +693,16 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         .get_mut(&resource(1))
         .unwrap();
     assert!(!pending.opened && !pending.retiring && pending.preparation.is_some());
-    assert!(pending.admitted().is_none());
+    assert!(!pending.admitted);
     pending.opened = true;
-    let reference = NonZeroU64::new(work.reference).unwrap();
-    let (publication, first) = participant.admit_native_data(reference).unwrap();
-    assert!(first);
-    publication.enabled = true;
-    let admitted = publication.admitted().unwrap();
-    let track = Track::data_publication(admitted.meta.clone(), publication.lane);
+    assert!(pending.admit());
+    pending.enabled = true;
+    let track = Track::data_publication(pending.meta.clone(), pending.lane);
     assert_eq!(track.publication_label().as_deref(), Some("camera-updates"));
     assert!(!track.requires_reverse_route());
     let id = track.id();
-    let (publication, first) = participant.admit_native_data(reference).unwrap();
-    assert!(!first);
-    assert_eq!(publication.admitted().unwrap().meta.id, id);
+    assert!(!pending.admit());
+    assert_eq!(pending.meta.id, id);
     let sequence = participant.native_execution.sequence;
     assert!(!participant.native_callback_fenced(resource(1)));
     participant.fence_native_resource(resource(1));

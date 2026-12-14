@@ -41,27 +41,6 @@ fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(value)
 }
 
-pub(super) fn native_data_config(
-    cid: ChannelId,
-    lane: crate::track::DataLane,
-) -> pulsebeam_rtc::DataChannelConfig {
-    let ordered = lane == crate::track::DataLane::Ordered;
-    pulsebeam_rtc::DataChannelConfig {
-        id: Some(cid),
-        framing: pulsebeam_rtc::DataChannelFraming::Messages,
-        label: "".into(),
-        protocol: "".into(),
-        negotiated: true,
-        ordered,
-        reliability: if ordered {
-            pulsebeam_rtc::DataReliability::Reliable
-        } else {
-            pulsebeam_rtc::DataReliability::MaxRetransmits(0)
-        },
-        priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
-    }
-}
-
 fn fabric_wire(
     parameters: pulsebeam_proto::state::SctpDataV1Parameters,
 ) -> Option<pulsebeam_rtc::BareRtp> {
@@ -76,7 +55,12 @@ pub(super) fn fabric_data_config(
     Some(pulsebeam_rtc::DataChannelConfig {
         protocol: "pulsebeam.data.v1".into(),
         framing: pulsebeam_rtc::DataChannelFraming::Primary(fabric_wire(parameters)?),
-        ..native_data_config(ChannelId::from_value(stream), crate::track::DataLane::Lossy)
+        id: Some(ChannelId::from_value(stream)),
+        label: "".into(),
+        negotiated: true,
+        ordered: false,
+        reliability: pulsebeam_rtc::DataReliability::MaxRetransmits(0),
+        priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
     })
 }
 
@@ -652,37 +636,6 @@ impl RtcDriver {
             _ => TransportPollOutput::Pending,
         }
     }
-    pub(super) fn open_native_data(
-        &mut self,
-        cid: ChannelId,
-        lane: crate::track::DataLane,
-    ) -> Result<pulsebeam_rtc::DataChannelInstallation, super::policy::ExecutionFailureKind> {
-        use super::policy::ExecutionFailureKind;
-        let Some(capacity) = self.rtc.data_channel_capacity() else {
-            tracing::debug!(?cid, "native data association capacity unavailable");
-            return Err(ExecutionFailureKind::Conflict);
-        };
-        if cid.value() == 0 || cid.value() >= capacity {
-            tracing::debug!(
-                ?cid,
-                capacity,
-                "native data stream outside association capacity"
-            );
-            return Err(ExecutionFailureKind::Conflict);
-        }
-        let config = native_data_config(cid, lane);
-        match self.install_data_channel(config) {
-            Ok(installation) => Ok(installation),
-            Err(reason) => {
-                tracing::debug!(?cid, ?reason, "native data RTC open rejected");
-                Err(match reason {
-                    pulsebeam_rtc::WriteError::WouldBlock => ExecutionFailureKind::Capacity,
-                    _ => ExecutionFailureKind::Conflict,
-                })
-            }
-        }
-    }
-
     pub(crate) fn discard_mutations(&mut self) {
         self.pending_mutations.clear();
     }
@@ -709,10 +662,14 @@ impl RtcDriver {
     pub(super) fn install_fabric_data(
         &mut self,
         parameters: pulsebeam_proto::state::SctpDataV1Parameters,
-    ) -> Result<pulsebeam_rtc::DataChannelInstallation, pulsebeam_rtc::WriteError> {
-        let config =
-            fabric_data_config(parameters).ok_or(pulsebeam_rtc::WriteError::InvalidState)?;
+    ) -> Result<pulsebeam_rtc::DataChannelInstallation, super::policy::ExecutionFailureKind> {
+        use super::policy::ExecutionFailureKind;
+        let config = fabric_data_config(parameters).ok_or(ExecutionFailureKind::Invalid)?;
         self.install_data_channel(config)
+            .map_err(|reason| match reason {
+                pulsebeam_rtc::WriteError::WouldBlock => ExecutionFailureKind::Capacity,
+                _ => ExecutionFailureKind::Conflict,
+            })
     }
 
     pub(super) fn bind_rtp_data(

@@ -367,15 +367,11 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         });
     }
 
-    fn relay_direct_data(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        packet: &crate::fabric::SharedPacket,
-    ) {
-        if self
+    fn relay_direct_data(&mut self, track: TrackHandle, packet: &crate::fabric::SharedPacket) {
+        if let Some(source) = self
             .runtime
             .as_deref()
-            .is_some_and(|runtime| runtime.has_data_relay(source, self.key))
+            .and_then(|runtime| runtime.data_export(track, self.key))
         {
             self.pipeline
                 .push_packet(QueuedPublication::DirectDataRelay {
