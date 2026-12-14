@@ -491,7 +491,10 @@ async fn session(
             let carried_dd = counter("fabric_rtp_av1_dd_enqueued");
             let mut decoded = 0;
             let mut last_timestamp = None;
-            for frame in 0..12_u32 {
+            // The first delta can outrun the DD template on the jittered
+            // downlink. Keep the startup bound, then drive the stock encoder
+            // through one refresh interval without forcing a keyframe.
+            for frame in 0..24_u32 {
                 push_stock(&mut publisher.session, source, frame)?;
                 tokio::time::sleep(Duration::from_millis(34)).await;
                 while let Some(picture) = viewer.session.try_raw_video_frame(sink)? {
@@ -500,10 +503,16 @@ async fn session(
                     last_timestamp = Some(picture.rtp_timestamp);
                     decoded += 1;
                 }
+                if frame == 11 {
+                    anyhow::ensure!(decoded > 0, "no initial stock AV1 decode");
+                }
+                if decoded >= 3 {
+                    break;
+                }
             }
             anyhow::ensure!(
-                decoded >= 2,
-                "stock AV1 with negotiated DD did not decode: {decoded}"
+                decoded >= 3,
+                "stock AV1 with negotiated DD did not sustain decode: {decoded}"
             );
             assert!(
                 counter("fabric_rtp_av1_dd_enqueued") > carried_dd,
