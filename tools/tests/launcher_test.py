@@ -328,12 +328,12 @@ class LauncherContractTest(unittest.TestCase):
         commands = self.root / "bin"
         commands.mkdir()
         uname = commands / "uname"
-        uname.write_text("#!/usr/bin/env bash\necho Darwin\n")
+        uname.write_text('#!/usr/bin/env bash\nif [[ "$1" == -m ]]; then echo x86_64; else echo FreeBSD; fi\n')
         uname.chmod(0o755)
         self.env["PATH"] = str(commands) + os.pathsep + self.env["PATH"]
         result = self.run_launcher("test")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"requires a supported Linux host", result.stderr)
+        self.assertIn(b"Bazel bootstrap supports Linux and macOS", result.stderr)
 
 
 if __name__ == "__main__":
