@@ -212,14 +212,14 @@ impl Connection {
         &self,
         publication: PublicationKey,
         fanout: TrackHandle,
-    ) -> Option<(crate::track::TrackMeta, RtpIngressShadow)> {
+    ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         let source = self.fabric_publication(publication, fanout)?;
         let profile = source.whole_source_fabric_profile()?;
         let [encoding] = source.binding.description().encodings.as_slice() else {
             return None;
         };
         let binding = self.fabric_encoding_binding(source, encoding)?;
-        let ingress = RtpIngressShadow::bind_local_endpoint(profile, binding)?;
+        let ingress = RtpIngress::bind_local_endpoint(profile, binding)?;
         Some((source.track.meta().clone(), ingress))
     }
 
@@ -229,7 +229,7 @@ impl Connection {
         fanout: TrackHandle,
     ) -> Option<(
         crate::track::TrackMeta,
-        arrayvec::ArrayVec<RtpIngressShadow, { crate::track::MAX_SIMULCAST_LAYERS }>,
+        arrayvec::ArrayVec<RtpIngress, { crate::track::MAX_SIMULCAST_LAYERS }>,
     )> {
         let source = self.fabric_publication(publication, fanout)?;
         let description = source.binding.description();
@@ -240,7 +240,7 @@ impl Connection {
         for encoding in &description.encodings {
             let binding = self.fabric_encoding_binding(source, encoding)?;
             ingresses
-                .try_push(RtpIngressShadow::bind_dd_encoding(binding)?)
+                .try_push(RtpIngress::bind_dd_encoding(binding)?)
                 .ok()?;
         }
         Some((source.track.meta().clone(), ingresses))

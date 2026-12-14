@@ -1685,7 +1685,7 @@ impl ShardExecution {
         &mut self,
         track: crate::keys::TrackHandle,
         publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
         emission: Emission,
     ) -> Option<FabricSourceHandle> {
         let primary = ingress.primary_ssrc();
@@ -1815,7 +1815,7 @@ impl ShardExecution {
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
     ) -> bool {
         self.attach_fabric_ingress_at(source, publisher, ingress, Instant::now())
     }
@@ -1824,7 +1824,7 @@ impl ShardExecution {
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        mut ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+        mut ingress: crate::rtp::fabric_ingress::RtpIngress,
         now: Instant,
     ) -> bool {
         let Some(publication) = self.runtime.local_fabric_publication(source, publisher) else {

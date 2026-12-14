@@ -1,6 +1,6 @@
 use std::{num::NonZeroU16, time::Duration};
 
-use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError};
+use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError, media_source::IdentityAdmission};
 
 use super::*;
 
@@ -81,7 +81,7 @@ fn wire(payload: &[u8], is_repair: bool) -> Wire<'_> {
     }
 }
 
-impl RtpIngressShadow {
+impl RtpIngress {
     fn normalize_test<'a>(
         &self,
         wire: Wire<'a>,
@@ -106,13 +106,13 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         allow_mixed_extensions: true,
     };
     assert!(
-        RtpIngressShadow::bind_dd_encoding(pulsebeam_rtc::RtpReceiveBinding {
+        RtpIngress::bind_dd_encoding(pulsebeam_rtc::RtpReceiveBinding {
             receive_extensions: &endpoint.receive_extensions[1..],
             ..binding
         })
         .is_none()
     );
-    let ingress = RtpIngressShadow::bind_dd_encoding(binding).unwrap();
+    let ingress = RtpIngress::bind_dd_encoding(binding).unwrap();
     for (repair, payload) in [(false, &[3][..]), (true, &[0, 9, 3][..])] {
         assert!(matches!(
             ingress.normalize_test(wire(payload, repair), []),
@@ -133,7 +133,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
 
 #[test]
 fn normalized_repair_binds_osn_and_only_qualified_capture_clock() {
-    let shadow = RtpIngressShadow::new(h264(), Anchors::default(), limits()).unwrap();
+    let ingress = RtpIngress::new(h264(), Anchors::default(), limits()).unwrap();
     let incoming = [0x12, 0x34, 0xa1, 0xa2];
     let hints = [
         (4, &[2, 3][..]),
@@ -146,7 +146,7 @@ fn normalized_repair_binds_osn_and_only_qualified_capture_clock() {
             first_csrc: csrc,
             ..wire(&incoming, true)
         };
-        let (sequence, normalized) = shadow.normalize_test(packet, hints).unwrap().unwrap();
+        let (sequence, normalized) = ingress.normalize_test(packet, hints).unwrap().unwrap();
         assert_eq!(sequence, 0x1234);
         let Input::Media(media) = normalized.as_input() else {
             panic!("expected media");
@@ -171,29 +171,29 @@ fn normalized_repair_binds_osn_and_only_qualified_capture_clock() {
 
 #[test]
 fn fixed_two_byte_rejects_changed_form_and_duplicate_selected_ids() {
-    let shadow = RtpIngressShadow::new(h264(), Anchors::default(), limits()).unwrap();
+    let ingress = RtpIngress::new(h264(), Anchors::default(), limits()).unwrap();
     let wrong_form = Wire {
         extension_profile: Some(0xbede),
         ..wire(b"opaque", false)
     };
     assert!(matches!(
-        shadow.normalize_test(wrong_form, []),
+        ingress.normalize_test(wrong_form, []),
         Err(DropReason::ExtensionForm)
     ));
     let duplicate = [(12, &[0xc0, 0, 1][..]), (12, &[0xc0, 0, 1][..])];
     assert!(matches!(
-        shadow.normalize_test(wire(b"opaque", false), duplicate),
+        ingress.normalize_test(wire(b"opaque", false), duplicate),
         Err(DropReason::DuplicateExtension)
     ));
     let mut binding = h264();
     binding.allow_csrc_stripping = false;
-    let shadow = RtpIngressShadow::new(binding, Anchors::default(), limits()).unwrap();
+    let ingress = RtpIngress::new(binding, Anchors::default(), limits()).unwrap();
     let mixer = Wire {
         first_csrc: Some(42),
         ..wire(b"opaque", false)
     };
     assert!(matches!(
-        shadow.normalize_test(mixer, []),
+        ingress.normalize_test(mixer, []),
         Err(DropReason::MixerAttribution)
     ));
 }
@@ -209,13 +209,13 @@ fn remapped_hint_has_same_canonical_value_across_negotiated_forms() {
         let mut binding = h264();
         binding.extension_form = form;
         binding.allow_mixed_extensions = mixed;
-        let shadow = RtpIngressShadow::new(binding, Anchors::default(), limits()).unwrap();
+        let ingress = RtpIngress::new(binding, Anchors::default(), limits()).unwrap();
         for (profile, allowed) in [0xbede, 0x1007].into_iter().zip(expected) {
             let input = Wire {
                 extension_profile: Some(profile),
                 ..wire(b"opaque", false)
             };
-            let result = shadow.normalize_test(input, hint);
+            let result = ingress.normalize_test(input, hint);
             if allowed {
                 let (_, normalized) = result.unwrap().unwrap();
                 let Input::Media(media) = normalized.as_input() else {
@@ -237,13 +237,13 @@ fn remapped_hint_has_same_canonical_value_across_negotiated_forms() {
 
 #[test]
 fn only_padded_primary_reserves_position() {
-    let shadow = RtpIngressShadow::new(h264(), Anchors::default(), limits()).unwrap();
+    let ingress = RtpIngress::new(h264(), Anchors::default(), limits()).unwrap();
     for repair in [false, true] {
         let padded = Wire {
             padding: 20,
             ..wire(&[], repair)
         };
-        let input = shadow.normalize_test(padded, []).unwrap();
+        let input = ingress.normalize_test(padded, []).unwrap();
         if repair {
             assert!(input.is_none());
         } else {
@@ -253,11 +253,11 @@ fn only_padded_primary_reserves_position() {
         }
     }
     assert!(matches!(
-        shadow.normalize_test(wire(&[], false), []),
+        ingress.normalize_test(wire(&[], false), []),
         Err(DropReason::EmptyMedia)
     ));
     assert!(matches!(
-        shadow.normalize_test(
+        ingress.normalize_test(
             Wire {
                 padding: 20,
                 ..wire(&[], false)
@@ -268,7 +268,7 @@ fn only_padded_primary_reserves_position() {
     ));
     let malformed_hint = [(12, &[0, 1][..])];
     assert!(matches!(
-        shadow.normalize_test(
+        ingress.normalize_test(
             Wire {
                 padding: 20,
                 ..wire(&[], false)
@@ -280,14 +280,14 @@ fn only_padded_primary_reserves_position() {
         )))
     ));
     assert!(matches!(
-        shadow.normalize_test(wire(&[1], false), [(12, &[0xc0, 0, 1, 0x80][..])]),
+        ingress.normalize_test(wire(&[1], false), [(12, &[0xc0, 0, 1, 0x80][..])]),
         Err(DropReason::InvalidDependencyDescriptor(
             pulsebeam_core::dd::DdReadError::Truncated
         ))
     ));
     for payload in [&[0_u8][..], &[0, 1][..]] {
         assert!(matches!(
-            shadow.normalize_test(wire(payload, true), []),
+            ingress.normalize_test(wire(payload, true), []),
             Err(DropReason::RepairPayload)
         ));
     }
@@ -315,13 +315,13 @@ fn installed_codec_and_extmap_have_to_be_qualified() {
         level_asymmetry_allowed: false,
     });
     assert!(matches!(
-        RtpIngressShadow::new(binding, Anchors::default(), limits()),
+        RtpIngress::new(binding, Anchors::default(), limits()),
         Err(BindError::Codec)
     ));
     let mut binding = h264();
     binding.extension_form = ExtensionForm::Mixed;
     assert!(matches!(
-        RtpIngressShadow::new(binding, Anchors::default(), limits()),
+        RtpIngress::new(binding, Anchors::default(), limits()),
         Err(BindError::Extensions)
     ));
     let mut binding = h264();
@@ -330,7 +330,7 @@ fn installed_codec_and_extmap_have_to_be_qualified() {
         ext(9, pulsebeam_core::dd::URI, None),
     ]);
     assert!(matches!(
-        RtpIngressShadow::new(binding, Anchors::default(), limits()),
+        RtpIngress::new(binding, Anchors::default(), limits()),
         Err(BindError::Extensions)
     ));
 }
@@ -345,7 +345,7 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         tier: 0,
     });
     assert!(matches!(
-        RtpIngressShadow::new(binding, Anchors::default(), limits()),
+        RtpIngress::new(binding, Anchors::default(), limits()),
         Err(BindError::Codec)
     ));
     let mut binding = h264();
@@ -355,15 +355,15 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         level_idx: 12,
         tier: 0,
     });
-    let mut shadow = RtpIngressShadow::new(binding, Anchors::default(), limits()).unwrap();
-    let (sequence, media) = shadow
+    let mut ingress = RtpIngress::new(binding, Anchors::default(), limits()).unwrap();
+    let (sequence, media) = ingress
         .normalize_test(wire(b"opaque AV1", false), [])
         .unwrap()
         .unwrap();
     let now = Instant::now();
     assert!(matches!(
-        shadow.observer.as_mut().unwrap().admit(now, now, sequence, media.as_input()),
-        Ok(Admission::Media { packet, .. }) if packet.header().profile == Profile::Av1 && packet.payload() == b"opaque AV1"
+        ingress.take_identity().unwrap().admit(now, now, Position::LowSequence(sequence), media.as_input(), |_| None),
+        Ok(IdentityAdmission::Media { original: Some(packet), .. }) if packet.header().profile == Profile::Av1 && packet.payload() == b"opaque AV1"
     ));
 }
 
@@ -401,7 +401,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
         binding.qualified_extensions.push(kind);
     }
     binding.receive_extensions = extmap.into_boxed_slice();
-    let mut shadow = RtpIngressShadow::new(binding, Anchors::default(), limits()).unwrap();
+    let mut ingress = RtpIngress::new(binding, Anchors::default(), limits()).unwrap();
     // Four streams of four spatial layers with four temporal rates each. Rates
     // occupy 170 bytes and geometry occupies 80, plus five allocation bytes.
     let mut vla = vec![0x3f, 0xff, 0xff, 0xff, 0xff];
@@ -429,16 +429,20 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
         first_csrc: Some(42),
         ..wire(&oversized[..budget + 1], false)
     };
-    let (sequence, media) = shadow.normalize_test(input, hints).unwrap().unwrap();
-    let Admission::Media {
-        first: true,
-        packet,
+    let (sequence, media) = ingress.normalize_test(input, hints).unwrap().unwrap();
+    let IdentityAdmission::Media {
+        original: Some(packet),
         ..
-    } = shadow
-        .observer
-        .as_mut()
+    } = ingress
+        .take_identity()
         .unwrap()
-        .admit(now, now, sequence, media.as_input())
+        .admit(
+            now,
+            now,
+            Position::LowSequence(sequence),
+            media.as_input(),
+            |_| None,
+        )
         .unwrap()
     else {
         panic!("the logical packet must retain all authenticated media");

@@ -1,5 +1,74 @@
 use super::*;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Admission<'a> {
+    Padding,
+    Media {
+        sequence: u64,
+        first: bool,
+        arrival: Instant,
+        packet: &'a FabricPacket<Box<[u8]>>,
+    },
+}
+
+struct MediaSource {
+    identity: MediaIdentity,
+    originals: BTreeMap<u64, FabricPacket<Box<[u8]>>>,
+}
+
+impl MediaSource {
+    fn new(profile: Profile, anchors: Anchors, limits: Limits) -> Option<Self> {
+        Some(Self {
+            identity: MediaIdentity::new(profile, anchors, limits)?,
+            originals: BTreeMap::new(),
+        })
+    }
+
+    fn admit(
+        &mut self,
+        now: Instant,
+        arrival: Instant,
+        low_sequence: u16,
+        input: Input<'_>,
+    ) -> Result<Admission<'_>, Rejected> {
+        let originals = &self.originals;
+        let accepted = self.identity.admit(
+            now,
+            arrival,
+            Position::LowSequence(low_sequence),
+            input,
+            |sequence| originals.get(&sequence),
+        )?;
+        let oldest = self.identity.oldest();
+        while self
+            .originals
+            .first_key_value()
+            .is_some_and(|(&key, _)| key < oldest)
+        {
+            self.originals.pop_first();
+        }
+        Ok(match accepted {
+            IdentityAdmission::Padding => Admission::Padding,
+            IdentityAdmission::Media {
+                sequence,
+                arrival,
+                original,
+            } => {
+                let first = original.is_some();
+                if let Some(original) = original {
+                    self.originals.insert(sequence, original);
+                }
+                Admission::Media {
+                    sequence,
+                    arrival,
+                    first,
+                    packet: self.originals.get(&sequence).ok_or(Rejected::Stale)?,
+                }
+            }
+        })
+    }
+}
+
 fn source(positions: u16, anchors: Anchors) -> MediaSource {
     MediaSource::new(
         Profile::H264,
@@ -33,7 +102,7 @@ fn dd(value: &[u8]) -> Extension<'_> {
 
 #[test]
 fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
-    let mut identity = source(8, Anchors::default()).into_identity();
+    let mut identity = source(8, Anchors::default()).identity;
     let now = Instant::now();
     let idle = now + Duration::from_secs(3);
     let mut admit = |at, position, input| identity.admit(at, at, position, input, |_| None);
@@ -88,7 +157,7 @@ fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
 
 #[test]
 fn canonical_sequence_retains_high_bits_across_wrap_and_rejects_window_jumps() {
-    let mut identity = source(8, Anchors::default()).into_identity();
+    let mut identity = source(8, Anchors::default()).identity;
     let now = Instant::now();
     let mut admit = |raw| {
         identity.admit(
@@ -126,7 +195,7 @@ fn canonical_sequence_retains_high_bits_across_wrap_and_rejects_window_jumps() {
 
 #[test]
 fn canonical_primary_resumes_idle_without_reopening_old_positions() {
-    let mut identity = source(8, Anchors::default()).into_identity();
+    let mut identity = source(8, Anchors::default()).identity;
     let now = Instant::now();
     let idle = now + Duration::from_secs(3);
     let mut admit =
@@ -255,7 +324,7 @@ fn identity_retries_require_the_owners_exact_retained_original() {
 #[test]
 fn compatible_copies_cannot_extend_first_arrival_or_reopen_evicted_positions() {
     let now = Instant::now();
-    let mut identity = source(4, Anchors::default()).into_identity();
+    let mut identity = source(4, Anchors::default()).identity;
     let position = Position::CanonicalSequence(30);
     let authored = || media(false, 500, &[]);
     let IdentityAdmission::Media {
@@ -467,11 +536,11 @@ fn authenticated_anchors_and_clock_ambiguity_leave_raw_timestamp_intact() {
     assert!(
         matches!(first, Admission::Media { sequence: 0x1_0000_0001, packet, .. } if packet.header().sequence == 1)
     );
-    assert_eq!(source.extended_timestamp(0), Some(0x1_0000_0000));
+    assert_eq!(source.identity.extended_timestamp(0), Some(0x1_0000_0000));
     let half = 1 << 31;
     let tied = source.admit(now, now, 2, media(false, half, &[])).unwrap();
     assert!(matches!(tied, Admission::Media { packet, .. } if packet.header().timestamp == half));
-    assert_eq!(source.extended_timestamp(0), None);
+    assert_eq!(source.identity.extended_timestamp(0), None);
     assert!(source.admit(now, now, 3, media(false, 7, &[])).is_ok());
-    assert_eq!(source.extended_timestamp(7), None);
+    assert_eq!(source.identity.extended_timestamp(7), None);
 }

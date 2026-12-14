@@ -837,7 +837,7 @@ impl FabricRtpFixture {
 
     pub(crate) fn attach_publisher_ingress_with_clock(
         &mut self,
-        ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
         at: Instant,
         global: pulsebeam_clock::time::GlobalInstant,
     ) -> bool {
@@ -1118,7 +1118,7 @@ impl FabricRtpFixture {
 
     pub(crate) fn attach_publisher_ingress(
         &mut self,
-        ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
     ) -> bool {
         let (source, publisher) = (self.binding().source, self.publisher);
         self.publisher_execution()

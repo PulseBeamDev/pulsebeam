@@ -13,10 +13,7 @@ use std::{num::NonZeroU16, time::Instant};
 use arrayvec::ArrayVec;
 use pulsebeam_core::fabric::{
     Extension, ExtensionKind, ExtensionWidth, Profile,
-    media_source::{
-        Admission, Anchors, Input, Limits, MediaCopy, MediaIdentity, MediaSource, Position,
-        Rejected,
-    },
+    media_source::{Anchors, Input, Limits, MediaCopy, MediaIdentity, Position, Rejected},
 };
 use pulsebeam_rtc::{
     AuthenticatedRtp, CodecProfile, RtpHeader, RtpReceiveCodec, RtpReceiveExtension,
@@ -32,7 +29,7 @@ pub struct RepairBinding {
 
 /// Exact endpoint facts approved by the publication owner for one source
 /// incarnation. Callers also qualify packetization, any codec limits and each
-/// selected hint for that producer. A new binding requires a new shadow.
+/// selected hint for that producer. A replacement has its own primary identity.
 pub struct EndpointBinding {
     pub mid: Box<str>,
     pub rid: Option<Box<str>>,
@@ -79,28 +76,15 @@ pub enum DropReason {
     Admission(Rejected),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Observation {
-    Padding,
-    Media {
-        sequence: u64,
-        first: bool,
-        wan_plaintext_bytes: usize,
-    },
-}
-
-/// Disabled-by-default diagnostic path. This owns only shadow identity state,
-/// never subscriber queues or the RTC receive path. Its caller must scope it to
-/// one authorized transport and discard it when the binding retires.
-pub struct RtpIngressShadow {
+pub struct RtpIngress {
     binding: EndpointBinding,
     selected: ArrayVec<(u8, ExtensionKind), 8>,
     profile: Profile,
-    observer: Option<MediaSource>,
+    identity: Option<MediaIdentity>,
     requires_descriptor: bool,
 }
 
-impl RtpIngressShadow {
+impl RtpIngress {
     pub(crate) fn bind_local_endpoint(
         profile: Profile,
         binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
@@ -298,12 +282,12 @@ impl RtpIngressShadow {
                 .try_push((id, kind))
                 .map_err(|_| BindError::Extensions)?;
         }
-        let source = MediaSource::new(profile, anchors, limits).ok_or(BindError::Limits)?;
+        let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
             binding,
             selected,
             profile,
-            observer: Some(source),
+            identity: Some(identity),
             requires_descriptor: false,
         })
     }
@@ -340,44 +324,8 @@ impl RtpIngressShadow {
         self.binding.primary_ssrc
     }
 
-    pub fn observe(
-        &mut self,
-        now: Instant,
-        packet: AuthenticatedRtp<'_>,
-    ) -> Result<Observation, DropReason> {
-        Ok(match self.admit(now, packet)? {
-            Admission::Padding => Observation::Padding,
-            Admission::Media {
-                sequence,
-                first,
-                packet,
-                ..
-            } => Observation::Media {
-                sequence,
-                first,
-                wan_plaintext_bytes: packet.rtp_plaintext_len(),
-            },
-        })
-    }
-
-    fn admit(
-        &mut self,
-        now: Instant,
-        packet: AuthenticatedRtp<'_>,
-    ) -> Result<Admission<'_>, DropReason> {
-        let arrival = packet.arrival;
-        let Some((sequence, input)) = self.normalize_packet(packet)? else {
-            return Ok(Admission::Padding);
-        };
-        self.observer
-            .as_mut()
-            .ok_or(DropReason::Binding)?
-            .admit(now, arrival, sequence, input.as_input())
-            .map_err(DropReason::Admission)
-    }
-
     pub(crate) fn take_identity(&mut self) -> Option<MediaIdentity> {
-        self.observer.take().map(MediaSource::into_identity)
+        self.identity.take()
     }
 
     pub(crate) fn prepare(
@@ -583,6 +531,7 @@ struct Normalized<'a> {
     extension_width: Option<ExtensionWidth>,
 }
 
+#[cfg(test)]
 impl Normalized<'_> {
     fn as_input(&self) -> Input<'_> {
         if self.payload.is_empty() {

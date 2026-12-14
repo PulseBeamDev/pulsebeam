@@ -275,7 +275,7 @@ impl Pair {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
                 } else {
-                    connection.poll_transport(now, sink)
+                    connection.poll_transport(sink)
                 };
                 match output {
                     TransportPollOutput::Event(event) => {
@@ -1123,7 +1123,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     let mut ingress = None;
     let mut observe = |packet: AuthenticatedRtp<'_>| {
         ingress = Some(
-            RtpIngressShadow::bind_whole(
+            RtpIngress::bind_whole(
                 pulsebeam_core::fabric::Profile::Opus,
                 packet.binding(),
                 ExtensionForm::OneByte,
@@ -1165,45 +1165,23 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     assert_eq!(authorized.id, publication_id);
     let ingress = ingress.unwrap();
     assert_eq!(qualified.primary_ssrc(), ingress.primary_ssrc());
-    assert!(connection.attach_fabric_media_shadow(publication_id, ingress));
+    let source = FabricSourceHandle::allocate().unwrap();
+    assert!(connection.attach_fabric_media_source(publication_id, ingress, source));
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
-        if connection
-            .media_ingress
-            .values()
-            .any(|shadow| shadow.observation.is_some())
-        {
+        if !sink.fabric_media.is_empty() {
             break;
         }
     }
-    let shadow = connection.media_ingress.values().next().unwrap();
-    let observation = shadow.observation.unwrap();
-    assert!(matches!(
-        observation,
-        Observation::Media {
-            first: true,
-            wan_plaintext_bytes: 15,
-            ..
-        }
-    ));
-
-    let fenced = crate::shard::router::FabricSourceHandle::allocate().unwrap();
-    let shadow = connection.media_ingress.values_mut().next().unwrap();
-    shadow.publisher_source = Some(fenced);
-    shadow.observation = None;
-    connection.fenced_fabric_sources.insert(fenced);
-    assert!(!connection.fabric_source_authorized(fenced));
+    assert_eq!(sink.fabric_media, [(source, 3)]);
+    connection.fence_fabric_media(source);
+    assert!(!connection.fabric_source_authorized(source));
     write(&mut pair, 80, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
     }
-    assert!(
-        connection
-            .media_ingress
-            .values()
-            .all(|shadow| shadow.observation.is_none())
-    );
+    assert_eq!(sink.fabric_media, [(source, 3)]);
 }
 
 #[test]
@@ -1259,7 +1237,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
             shard.publisher(),
             Some(&mut |packet: AuthenticatedRtp<'_>| {
                 assert_eq!(packet.primary_ssrc, *ssrc);
-                let mut shadow = RtpIngressShadow::bind_whole(
+                let binding = RtpIngress::bind_whole(
                     Profile::H264,
                     packet.binding(),
                     ExtensionForm::OneByte,
@@ -1272,15 +1250,15 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
                     },
                 )
                 .unwrap();
-                assert_eq!(
-                    shadow.observe(packet.arrival, packet),
-                    Ok(Observation::Media {
-                        sequence: 99,
-                        first: true,
-                        wan_plaintext_bytes: 1162,
-                    })
-                );
-                ingress = Some(shadow);
+                assert_eq!(packet.wire_header().sequence, 99);
+                let input = binding.prepare(packet).unwrap().unwrap();
+                input.with_input(|input| {
+                    let pulsebeam_core::fabric::media_source::Input::Media(media) = input else {
+                        panic!("primary was padding")
+                    };
+                    assert_eq!(media.payload.len(), 1150);
+                });
+                ingress = Some(binding);
             }),
         );
         if ingress.is_some() {
@@ -1580,7 +1558,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
                         ExtensionForm::OneByte
                     };
                     binding = Some(
-                        RtpIngressShadow::bind_whole(
+                        RtpIngress::bind_whole(
                             Profile::Opus,
                             negotiated,
                             form,
@@ -1788,7 +1766,7 @@ async fn prove_stock_video_on_capped_udp(
                             ExtensionForm::OneByte
                         };
                         binding = Some(
-                            RtpIngressShadow::bind_whole(
+                            RtpIngress::bind_whole(
                                 profile,
                                 packet.binding(),
                                 form,
@@ -2409,7 +2387,7 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport(now, sink)
+                    publisher.poll_transport(sink)
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2682,7 +2660,7 @@ impl NativeParticipantUdp {
         });
         let _ = receiver.transport.receive_pending(self.now);
         for _ in 0..64 {
-            match receiver.poll_transport(self.now, &mut sink) {
+            match receiver.poll_transport(&mut sink) {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
@@ -4340,7 +4318,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
             shard.publisher(),
             Some(&mut |rtp: AuthenticatedRtp<'_>| {
                 ingress = Some(
-                    RtpIngressShadow::bind_whole(
+                    RtpIngress::bind_whole(
                         profile,
                         rtp.binding(),
                         ExtensionForm::OneByte,

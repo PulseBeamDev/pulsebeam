@@ -91,6 +91,7 @@ pub mod test_utils {
         pub reverse_requests: Vec<TrackHandle>,
         pub reverse_packets: Vec<ReversePacket>,
         pub exit_count: usize,
+        pub fabric_media: Vec<(crate::shard::router::FabricSourceHandle, usize)>,
         pub fabric_publications: Vec<(crate::control::native::Preparation, PublicationKey)>,
     }
 
@@ -172,10 +173,14 @@ pub mod test_utils {
 
         fn publish_fabric_media(
             &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
-            _input: crate::rtp::fabric_ingress::MediaIngress,
+            source: crate::shard::router::FabricSourceHandle,
+            input: crate::rtp::fabric_ingress::MediaIngress,
         ) {
-            panic!("Fabric media requires the shard publication sink");
+            input.with_input(|value| {
+                if let pulsebeam_core::fabric::media_source::Input::Media(media) = value {
+                    self.fabric_media.push((source, media.payload.len()));
+                }
+            });
         }
 
         fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {

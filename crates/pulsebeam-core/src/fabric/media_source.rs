@@ -61,17 +61,6 @@ pub enum Position {
     AuthenticatedPrimary(u64),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Admission<'a> {
-    Padding,
-    Media {
-        sequence: u64,
-        first: bool,
-        arrival: Instant,
-        packet: &'a FabricPacket<Box<[u8]>>,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
     Wire(WireError),
@@ -81,13 +70,6 @@ pub enum Rejected {
     Epoch,
     Conflict,
     Fenced,
-}
-
-/// Standalone observer. The dataplane can use `MediaIdentity` against its
-/// existing retained originals instead of maintaining an observer's store.
-pub struct MediaSource {
-    identity: MediaIdentity,
-    originals: BTreeMap<u64, FabricPacket<Box<[u8]>>>,
 }
 
 /// Endpoint RTP identity metadata for one source. It never retains a media
@@ -127,67 +109,6 @@ enum Clock {
     Unanchored,
     Tracking(u64),
     Ambiguous,
-}
-
-impl MediaSource {
-    pub fn new(profile: Profile, anchors: Anchors, limits: Limits) -> Option<Self> {
-        Some(Self {
-            identity: MediaIdentity::new(profile, anchors, limits)?,
-            originals: BTreeMap::new(),
-        })
-    }
-
-    pub fn into_identity(self) -> MediaIdentity {
-        self.identity
-    }
-
-    pub fn extended_timestamp(&self, raw: u32) -> Option<u64> {
-        self.identity.extended_timestamp(raw)
-    }
-
-    pub fn admit(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        low_sequence: u16,
-        input: Input<'_>,
-    ) -> Result<Admission<'_>, Rejected> {
-        let originals = &self.originals;
-        let accepted = self.identity.admit(
-            now,
-            arrival,
-            Position::LowSequence(low_sequence),
-            input,
-            |sequence| originals.get(&sequence),
-        )?;
-        let oldest = self.identity.oldest();
-        while self
-            .originals
-            .first_key_value()
-            .is_some_and(|(&key, _)| key < oldest)
-        {
-            self.originals.pop_first();
-        }
-        Ok(match accepted {
-            IdentityAdmission::Padding => Admission::Padding,
-            IdentityAdmission::Media {
-                sequence,
-                arrival,
-                original,
-            } => {
-                let first = original.is_some();
-                if let Some(original) = original {
-                    self.originals.insert(sequence, original);
-                }
-                Admission::Media {
-                    sequence,
-                    arrival,
-                    first,
-                    packet: self.originals.get(&sequence).ok_or(Rejected::Stale)?,
-                }
-            }
-        })
-    }
 }
 
 impl MediaIdentity {
