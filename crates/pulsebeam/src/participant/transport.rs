@@ -697,6 +697,18 @@ impl RtcDriver {
         self.rtc.read_rtp_data(binding, installation, message)
     }
 
+    pub(super) fn write_channel_entry(
+        &mut self,
+        batch: pulsebeam_rtc::RtpDataBatch,
+        authorized: impl FnMut() -> bool,
+    ) -> Result<(), (usize, pulsebeam_rtc::WriteError)> {
+        let result = self
+            .rtc
+            .send_rtp_data_batch(self.rtc_clock.into(), batch, authorized);
+        self.rtc_needs_drain |= !matches!(result, Err((0, _)));
+        result
+    }
+
     pub(super) fn write_rtp_data(
         &mut self,
         binding: pulsebeam_rtc::RtpDataChannel,

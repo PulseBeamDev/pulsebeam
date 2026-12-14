@@ -150,6 +150,160 @@ impl Endpoint {
 }
 
 #[test]
+fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fragment() {
+    use crate::route::fabric::{
+        RtpSourceEncoding,
+        local::Emission,
+        subscriber::{Interests, Target},
+    };
+    use pulsebeam_core::fabric::{Extension, ExtensionKind};
+    use pulsebeam_proto::{data_endpoint as channel, state as wire};
+    let sid = NonZeroU16::new(2).unwrap();
+    let (mut peer, mut config, _, _, _, id) = endpoint_pair_with_control(
+        str0m::media::MediaKind::Audio,
+        str0m::media::Direction::RecvOnly,
+        false,
+        Some(sid),
+        true,
+    );
+    let mut control = fabric_native_control(&mut config, native_data::unix_now());
+    let publication = PublicationKey::Data(PublicationId::mint());
+    let facts = wire::DataTrack {
+        clock_rate: 90_000,
+        dependency_descriptor: true,
+        require_descriptor: true,
+        portable_bytes: Some(channel::SCTP_RTP_PLAINTEXT_BYTES.into()),
+        ..Default::default()
+    };
+    let encoding = RtpSourceEncoding {
+        primary: 501.into(),
+        rid: None,
+        payload_type: 101.into(),
+    };
+    let meta = crate::track::TrackMeta {
+        room: entity::ProjectRoomKey::fixture(config.scope.room.unwrap()),
+        id: publication,
+        origin: entity::ParticipantId::new("publisher").unwrap(),
+        connection_id: entity::ConnectionId::new(),
+        track_id: Some(entity::TrackId::new("layers").unwrap()),
+    };
+    let (_upstream, track) = crate::track::new_layered_ssrcs(
+        Mid::from("source"),
+        meta,
+        vec![(encoding.primary, None)],
+        Some(facts),
+    );
+    let mut owner = Connection::new(config, ShardId::new(0), 8);
+    peer.connect(&mut owner);
+    peer.send_resource(
+        &mut owner,
+        &topic_request(Some(&track), sid, wire::DataDelivery::Lossy),
+    );
+    control.service(|_| Some(&track)).unwrap();
+    let mut sink = MockParticipantSink::new();
+    owner.begin_native_control_turn(peer.clock.monotonic, &mut sink);
+    for _ in 0..32 {
+        peer.step_with_sink(&mut owner, None, &mut sink);
+    }
+    assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_none());
+    assert_eq!(
+        sink.owned_subscriptions,
+        [(FIRST_RESOURCE, publication, true)]
+    );
+    let (fabric, actor, driver) = fabric::Control::fixture(publication);
+    let emission = Emission::new(Profile::Opaque, &[ExtensionKind::DependencyDescriptor])
+        .unwrap()
+        .with_opaque(facts)
+        .unwrap();
+    let publisher = actor.publisher(emission, None, None).unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    let mut turn = || {
+        assert!(
+            pin!(&mut service)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    let target = Target {
+        connection: owner.connection_id,
+        receiver: Some(FIRST_RESOURCE),
+    };
+    let mut interests = Interests::default();
+    let grant = interests
+        .replace(publication, &[target].into())
+        .opened
+        .pop()
+        .unwrap();
+    let wakes = pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
+    assert!(owner.install_direct_rtp(&fabric, &publisher.source(), Some(encoding), grant, &wakes));
+    turn();
+    assert_eq!(owner.take_direct_install_reports().count(), 1);
+    assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_some());
+    owner.update_downstream_allocations(peer.clock.monotonic);
+    let output = VideoOutput::Sctp(DataChannelId::from_value(sid.get()));
+    assert_eq!(
+        owner.direct_selected_target(output, publication, encoding),
+        Some(0)
+    );
+    for (sequence, raw, marker) in [
+        (101_u32, &[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0][..], false),
+        (102, &[0x40, 0, 10][..], true),
+    ] {
+        let image = FabricPacket::new(
+            Header {
+                profile: Profile::Opaque,
+                sequence,
+                marker,
+                timestamp: 3000,
+            },
+            &[Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: raw,
+            }],
+            Box::<[u8]>::from([u8::from(marker), 77]),
+        )
+        .unwrap();
+        publisher.publish(fabric::Packet::local(image, sequence.into(), Instant::now()).into());
+        turn();
+        peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        let deadline = owner.drain_direct_rtp(peer.clock.monotonic);
+        if !marker {
+            assert!(deadline.is_some());
+        }
+        for _ in 0..16 {
+            peer.step(&mut owner, None);
+        }
+        if !marker {
+            assert!(peer.data_received.is_empty());
+        }
+    }
+    let primary = PrimaryRtp::new(
+        2,
+        channel::SCTP_RTP_PAYLOAD_TYPE,
+        channel::SCTP_RTP_PLAINTEXT_BYTES,
+    )
+    .unwrap()
+    .with_metadata(channel::SCTP_DD_ID, channel::SCTP_ACT_ID)
+    .unwrap();
+    let received: Vec<_> = peer
+        .data_received
+        .iter()
+        .filter(|message| Some(message.id) == id)
+        .map(|message| primary.parse(&message.data).unwrap())
+        .collect();
+    let [first, last] = received.as_slice() else {
+        panic!("complete entry: {received:?}")
+    };
+    assert_eq!(last.sequence, first.sequence.wrapping_add(1));
+    assert_eq!(last.timestamp, first.timestamp);
+    assert!(
+        !first.marker && last.marker && first.descriptor.is_some() && last.descriptor.is_some()
+    );
+    assert_eq!(first.payload, [0, 77]);
+    assert_eq!(last.payload, [1, 77]);
+}
+
+#[test]
 fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     use pulsebeam_proto::state::SctpRtpInstance;
     use str0m::media::Direction;

@@ -206,7 +206,7 @@ fn receiver(
             }
             let incarnation = match source.fabric_data_source() {
                 Some(source) if web => Some(source),
-                None if data.clock_rate == 90_000 && !data.require_descriptor => None,
+                None => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
             Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
@@ -231,7 +231,9 @@ fn receiver(
     }?;
     let video = match &transport {
         ReceiveTransport::Rtp(rtp) => rtp.video,
-        ReceiveTransport::FabricData(_) => non_rtc_video(spec)?,
+        ReceiveTransport::FabricData(_) => {
+            policy::receiver_settings(MediaKind::Data, spec, source.described())?
+        }
     };
     Ok((
         transport,
@@ -253,25 +255,11 @@ pub(crate) fn receiver_policy(
     rtp: Option<MediaKind>,
     described: bool,
 ) -> Result<ReceiverPolicy, wire::FailureCode> {
-    let video = match rtp {
-        Some(kind) => policy::receiver_settings(kind, spec, described)?,
-        None => non_rtc_video(spec)?,
-    };
+    let video = policy::receiver_settings(rtp.unwrap_or(MediaKind::Data), spec, described)?;
     Ok(ReceiverPolicy {
         enabled: enabled(spec),
         video,
     })
-}
-
-fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire::FailureCode> {
-    if spec
-        .settings
-        .as_ref()
-        .is_none_or(|settings| settings.receive.is_none())
-    {
-        return Ok(None);
-    }
-    Err(wire::FailureCode::Unsupported)
 }
 
 pub(crate) struct DataPublication {

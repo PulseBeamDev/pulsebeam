@@ -1,11 +1,10 @@
 use super::*;
-use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
+use crate::participant::policy::ReceiverRtpConfiguration;
 use pulsebeam_rtc::{
     CompiledRtpBinding, CompiledRtpConfigurationPatch, MediaKind, RtpConfigurationError,
 };
 
 pub(super) struct RtpReceiver {
-    pub(super) video_options: Option<VideoPolicy>,
     pub(super) kind: MediaKind,
     pub(super) fabric_profile: pulsebeam_core::fabric::Profile,
     pending: Option<CompiledRtpBinding>,
@@ -27,7 +26,6 @@ impl RtpReceiver {
         };
         Self {
             fabric_profile: configuration.profile,
-            video_options: configuration.video,
             kind: configuration.kind,
             pending: Some(configuration.binding),
             require_exact_fid: configuration.require_exact_fid,

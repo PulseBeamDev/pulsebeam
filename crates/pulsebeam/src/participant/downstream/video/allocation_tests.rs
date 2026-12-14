@@ -41,7 +41,7 @@ fn scalable_camera() -> (Track, LayerStates) {
 fn view<'a>(track: &'a Track, key: DownstreamSlotKey, mid: &str, priority: u32) -> SlotView<'a> {
     SlotView {
         key,
-        mid: Mid::from(mid),
+        output: Mid::from(mid).into(),
         max_height: 720,
         height_ceiling: None,
         exact_target: None,
@@ -661,7 +661,7 @@ fn equal_priority_congestion_serves_every_peer(min_height: u32) {
         for v in &mut views {
             let quality = outcomes.iter().find(|(key, _)| *key == v.key).unwrap().1;
             if let Some(quality) = quality {
-                served.insert(v.mid);
+                served.insert(v.output);
                 v.current_quality = quality;
                 v.current_stream = v.track.by_quality(quality).map(TrackLayer::stream_id);
                 gates.insert(v.key, ResumeGate::default());
@@ -710,7 +710,7 @@ fn equal_priority_peers_take_turns_meeting_minimums_not_just_avoiding_pause() {
         fairness.observe(&views, &engine, &decisions, Bitrate::from(1_450_000), now);
         for slot in &views {
             if forwarded_quality(decisions[slot.key]) == Some(LayerQuality::High) {
-                served_minimum.insert(slot.mid);
+                served_minimum.insert(slot.output);
             }
             assert!(forwarded_quality(decisions[slot.key]).is_some());
         }
@@ -738,8 +738,8 @@ fn an_optional_pause_does_not_rotate_satisfied_protected_peers() {
         let engine = AllocationEngine::new(&views, &states);
         let decisions = engine.run_compute(Bitrate::from(350_000), &views);
         fairness.observe(&views, &engine, &decisions, Bitrate::from(350_000), now);
-        assert_eq!(views[0].mid, Mid::from("a"));
-        assert_eq!(views[1].mid, Mid::from("b"));
+        assert_eq!(views[0].output, Mid::from("a").into());
+        assert_eq!(views[1].output, Mid::from("b").into());
         assert_eq!(forwarded_quality(decisions[views[2].key]), None);
     }
 }
@@ -768,8 +768,8 @@ fn affordable_equal_priority_minimums_keep_a_stable_order() {
         );
         fairness.observe(&views, &engine, &decisions, Bitrate::from(500_000), now);
         assert_eq!(
-            views.iter().map(|v| v.mid).collect::<Vec<_>>(),
-            [Mid::from("a"), Mid::from("b"), Mid::from("c")]
+            views.iter().map(|v| v.output).collect::<Vec<_>>(),
+            [Mid::from("a"), Mid::from("b"), Mid::from("c")].map(VideoOutput::Rtp)
         );
         assert!(
             decisions

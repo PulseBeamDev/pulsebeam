@@ -10,31 +10,32 @@ impl DownstreamVideo {
 impl VideoAllocator {
     pub(crate) fn install_owned_slot(
         &mut self,
-        mid: Mid,
+        output: impl Into<VideoOutput>,
         rid: Option<Rid>,
         ssrc: Ssrc,
         pt: Pt,
     ) -> bool {
-        if self.has_slot(mid) {
+        let output = output.into();
+        if self.slots.values().any(|slot| slot.output == output) {
             return false;
         }
         let key = self
             .slots
-            .insert(Slot::output(self.ctx, None, mid, rid, ssrc, pt));
-        self.owned_slots.insert(mid, key);
+            .insert(Slot::output(self.ctx, None, output, rid, ssrc, pt));
+        self.owned_slots.insert(output, key);
         true
     }
 
     pub(crate) fn configure_owned_slot(
         &mut self,
-        mid: Mid,
+        output: impl Into<VideoOutput>,
         source: &Track,
         options: &VideoPolicy,
         active: bool,
     ) {
         let Some(slot) = self
             .owned_slots
-            .get(&mid)
+            .get(&output.into())
             .and_then(|key| self.slots.get_mut(*key))
         else {
             return;
@@ -64,8 +65,8 @@ impl VideoAllocator {
         }
     }
 
-    pub(crate) fn remove_owned_slot(&mut self, mid: Mid) {
-        if let Some(key) = self.owned_slots.remove(&mid) {
+    pub(crate) fn remove_owned_slot(&mut self, output: impl Into<VideoOutput>) {
+        if let Some(key) = self.owned_slots.remove(&output.into()) {
             self.slots.remove(key);
         }
     }
@@ -88,7 +89,7 @@ impl VideoAllocator {
         writer: &mut StreamWriter,
     ) -> bool {
         self.owned_slots
-            .get(&mid)
+            .get(&mid.into())
             .and_then(|key| self.slots.get_mut(*key))
             .is_some_and(|slot| {
                 slot.assignment == Some(track) && slot.on_rtp(track, arrival, cache, writer)

@@ -24,7 +24,7 @@ pub use audio::DownstreamAudio;
 use indexmap::IndexMap;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SecondaryMap;
-pub use video::DownstreamVideo;
+pub use video::{DownstreamVideo, VideoOutput};
 
 #[derive(Clone)]
 pub struct SlotConfig {
@@ -273,7 +273,7 @@ impl Downstream {
     pub fn update_allocations<'a>(
         &mut self,
         now: Instant,
-        owned_source: impl Fn(Mid, PublicationKey) -> Option<&'a Track>,
+        owned_source: impl Fn(VideoOutput, PublicationKey) -> Option<&'a Track>,
     ) -> bool {
         self.available_bandwidth.tick(now);
         self.dirty_allocation = false;

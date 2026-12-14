@@ -72,10 +72,31 @@ pub const MAX_BANDWIDTH: Bitrate = Bitrate::mbps(5);
 /// Default desired-rate hint for the SFU caller, independent of measured BWE.
 pub const INITIAL_BANDWIDTH: Bitrate = Bitrate::mbps(2);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum VideoOutput {
+    Rtp(Mid),
+    Sctp(crate::media::ChannelId),
+}
+
+impl From<Mid> for VideoOutput {
+    fn from(mid: Mid) -> Self {
+        Self::Rtp(mid)
+    }
+}
+
+impl std::fmt::Display for VideoOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rtp(mid) => write!(f, "{mid}"),
+            Self::Sctp(id) => write!(f, "sctp:{}", id.value()),
+        }
+    }
+}
+
 pub struct VideoAllocator {
     routes: SecondaryMap<TrackHandle, DownstreamSlotKey>,
     slots: SlotMap<DownstreamSlotKey, Slot>,
-    owned_slots: HashMap<Mid, DownstreamSlotKey>,
+    owned_slots: HashMap<VideoOutput, DownstreamSlotKey>,
     negotiated_slots: usize,
 
     // Cold
@@ -235,7 +256,7 @@ impl VideoAllocator {
         let Some(slot) = self
             .slots
             .values_mut()
-            .find(|slot| slot.mid == mid && slot.media_index.is_some())
+            .find(|slot| slot.output == VideoOutput::Rtp(mid) && slot.media_index.is_some())
         else {
             return;
         };
@@ -265,7 +286,10 @@ impl VideoAllocator {
             if slot.media_index.is_none() {
                 continue;
             }
-            let intent = intents.get(&slot.mid);
+            let VideoOutput::Rtp(mid) = slot.output else {
+                continue;
+            };
+            let intent = intents.get(&mid);
             let track = intent
                 .and_then(|intent| track_handles.get(&intent.publication_id))
                 .and_then(|key| tracks.get(*key));
@@ -374,14 +398,16 @@ impl VideoAllocator {
     }
 
     pub fn has_slot(&self, mid: Mid) -> bool {
-        self.slots.values().any(|s| s.mid == mid)
+        self.slots
+            .values()
+            .any(|s| s.output == VideoOutput::Rtp(mid))
     }
 
     #[cfg(test)]
     pub(crate) fn receiver_index(&self, mid: Mid) -> Option<u32> {
         self.slots
             .values()
-            .find(|slot| slot.mid == mid)
+            .find(|slot| slot.output == VideoOutput::Rtp(mid))
             .and_then(|slot| slot.media_index)
     }
 
@@ -416,7 +442,7 @@ impl VideoAllocator {
         &mut self,
         now: Instant,
         available_bandwidth: Bitrate,
-        owned_source: impl Fn(Mid, PublicationKey) -> Option<&'a Track>,
+        owned_source: impl Fn(VideoOutput, PublicationKey) -> Option<&'a Track>,
     ) -> (Bitrate, bool, Option<Bitrate>) {
         let available_bandwidth = available_bandwidth.max(MIN_ESTIMATE).min(MAX_BANDWIDTH);
         // 1. Prepare the input views
@@ -427,13 +453,13 @@ impl VideoAllocator {
                 let current = s.target()?;
                 let publication = current.meta.id;
                 let track = if s.media_index.is_none() {
-                    owned_source(s.mid, publication)?
+                    owned_source(s.output, publication)?
                 } else {
                     self.tracks.get(*self.track_handles.get(&publication)?)?
                 };
                 Some(SlotView {
                     key,
-                    mid: s.mid,
+                    output: s.output,
                     max_height: s.max_height,
                     height_ceiling: s.height_ceiling,
                     exact_target: s.exact_target,
@@ -602,7 +628,7 @@ impl VideoAllocator {
         req: KeyframeRequest,
     ) -> Option<(TrackHandle, &TrackLayer)> {
         for slot in self.slots.values_mut() {
-            if slot.mid == req.mid && slot.rid == req.rid && !slot.paused {
+            if slot.output == VideoOutput::Rtp(req.mid) && slot.rid == req.rid && !slot.paused {
                 let layer = slot.target()?;
                 let fanout = self.active_track_handles.get(&layer.meta.id).copied()?;
                 slot.request_keyframe(now);
@@ -649,18 +675,18 @@ impl VideoAllocator {
         track: TrackHandle,
     ) -> Option<(crate::track::SourceEncoding, u8)> {
         let source = self.tracks.get(track)?.id();
-        self.selected_source(mid, source)
+        self.selected_source(mid.into(), source)
     }
 
     pub(crate) fn selected_source(
         &self,
-        mid: Mid,
+        output: VideoOutput,
         publication: PublicationKey,
     ) -> Option<(crate::track::SourceEncoding, u8)> {
         let slot = self
             .slots
             .values()
-            .find(|slot| slot.mid == mid && !slot.paused)?;
+            .find(|slot| slot.output == output && !slot.paused)?;
         let selected = slot.target()?;
         (selected.meta.id == publication).then_some((selected.encoding, slot.fabric_target))
     }
@@ -677,13 +703,18 @@ impl VideoAllocator {
         active: bool,
     ) -> bool {
         self.tracks.get(track).is_some_and(|source| {
-            self.allows_source_encoding(mid, (source.id(), encoding, target), selected, active)
+            self.allows_source_encoding(
+                mid.into(),
+                (source.id(), encoding, target),
+                selected,
+                active,
+            )
         })
     }
 
     pub(crate) fn allows_source_encoding(
         &self,
-        mid: Mid,
+        output: VideoOutput,
         (source, encoding, target): (PublicationKey, Option<RtpSourceEncoding>, u8),
         selected: bool,
         active: bool,
@@ -691,7 +722,7 @@ impl VideoAllocator {
         let Some((_, slot)) = self
             .slots
             .iter()
-            .find(|(_, slot)| slot.mid == mid && !slot.paused)
+            .find(|(_, slot)| slot.output == output && !slot.paused)
         else {
             return false;
         };
@@ -721,13 +752,13 @@ impl VideoAllocator {
         target: u8,
     ) {
         if let Some(source) = self.tracks.get(track) {
-            self.note_source_admission(mid, source.id(), encoding, target);
+            self.note_source_admission(mid.into(), source.id(), encoding, target);
         }
     }
 
     pub(crate) fn note_source_admission(
         &mut self,
-        mid: Mid,
+        output: VideoOutput,
         source: PublicationKey,
         encoding: Option<RtpSourceEncoding>,
         target: u8,
@@ -735,7 +766,7 @@ impl VideoAllocator {
         let Some((_, slot)) = self
             .slots
             .iter_mut()
-            .find(|(_, slot)| slot.mid == mid && !slot.paused)
+            .find(|(_, slot)| slot.output == output && !slot.paused)
         else {
             return;
         };
@@ -761,7 +792,11 @@ impl VideoAllocator {
     }
 
     pub(crate) fn retire_fabric_selection(&mut self, mid: Mid) {
-        if let Some(slot) = self.slots.values_mut().find(|slot| slot.mid == mid) {
+        if let Some(slot) = self
+            .slots
+            .values_mut()
+            .find(|slot| slot.output == VideoOutput::Rtp(mid))
+        {
             slot.fabric_active = None;
             if slot.fabric_gate == FabricGate::Bridge {
                 slot.fabric_gate = FabricGate::Selected;
@@ -1049,7 +1084,7 @@ struct Slot {
     fabric_target: u8,
     fabric_gate: FabricGate,
 
-    mid: Mid,
+    output: VideoOutput,
     media_index: Option<u32>,
     rid: Option<Rid>,
     max_height: u32,
@@ -1072,7 +1107,7 @@ impl Slot {
         Self::output(
             ctx,
             Some(cfg.media_index),
-            cfg.mid,
+            cfg.mid.into(),
             cfg.rid,
             cfg.ssrc,
             cfg.pt,
@@ -1082,14 +1117,14 @@ impl Slot {
     fn output(
         ctx: LogCtx,
         media_index: Option<u32>,
-        mid: Mid,
+        output: VideoOutput,
         rid: Option<Rid>,
         _ssrc: Ssrc,
         _pt: Pt,
     ) -> Self {
         Self {
             ctx,
-            mid,
+            output,
             media_index,
             rid,
             #[cfg(test)]
@@ -1373,7 +1408,10 @@ impl Slot {
         {
             self.pli_reset();
         }
-        let (mid, rid, ssrc, pt) = (self.mid, self.rid, self.ssrc, self.pt);
+        let VideoOutput::Rtp(mid) = self.output else {
+            return false;
+        };
+        let (rid, ssrc, pt) = (self.rid, self.ssrc, self.pt);
         let before = self.switcher.active_stream();
         let ceiling = self.height_ceiling;
         let mut blocked = false;
@@ -1466,7 +1504,7 @@ pub fn log_allocation(
                     LayerQuality::Medium => "M",
                     LayerQuality::Low => "L",
                 };
-                format!("{}:{}({})", slot.mid, q, bw)
+                format!("{}:{}({})", slot.output, q, bw)
             }
             Some(AllocationDecision::ForwardTarget(l, target, bw)) => {
                 total_used_bps += bw.as_f64();
@@ -1475,10 +1513,12 @@ pub fn log_allocation(
                     LayerQuality::Medium => "M",
                     LayerQuality::Low => "L",
                 };
-                format!("{}:{}/{target:?}({})", slot.mid, q, bw)
+                format!("{}:{}/{target:?}({})", slot.output, q, bw)
             }
-            Some(AllocationDecision::Pause(_, needed)) => format!("{}:PAUSE({})", slot.mid, needed),
-            _ => format!("{}:IDLE", slot.mid),
+            Some(AllocationDecision::Pause(_, needed)) => {
+                format!("{}:PAUSE({})", slot.output, needed)
+            }
+            _ => format!("{}:IDLE", slot.output),
         };
         reports.push(entry);
     }
@@ -1654,7 +1694,7 @@ impl AllocationEngine {
 #[derive(Clone, Debug)]
 pub struct SlotView<'a> {
     pub key: DownstreamSlotKey,
-    pub mid: Mid,
+    pub output: VideoOutput,
     /// Preferred render height (px); the spatial floor can raise this target.
     pub max_height: u32,
     pub height_ceiling: Option<u32>,
@@ -2002,7 +2042,7 @@ impl AllocationEngine {
         b.priority
             .cmp(&a.priority)
             .then_with(|| b.protected().cmp(&a.protected()))
-            .then_with(|| a.mid.cmp(&b.mid))
+            .then_with(|| a.output.cmp(&b.output))
     }
 
     /// Target demand stays independent of the constrained allocation, so BWE
@@ -2592,7 +2632,7 @@ mod assignment_tests {
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let view = SlotView {
             key: keys.insert(()),
-            mid: Mid::from("s0"),
+            output: Mid::from("s0").into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2674,7 +2714,7 @@ mod assignment_tests {
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let view = SlotView {
             key: keys.insert(()),
-            mid: Mid::from("s0"),
+            output: Mid::from("s0").into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2728,7 +2768,7 @@ mod assignment_tests {
         let views = [
             SlotView {
                 key: focused,
-                mid: Mid::from("s0"),
+                output: Mid::from("s0").into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2745,7 +2785,7 @@ mod assignment_tests {
             },
             SlotView {
                 key: background,
-                mid: Mid::from("s1"),
+                output: Mid::from("s1").into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2832,7 +2872,7 @@ mod assignment_tests {
         let views = [
             SlotView {
                 key: focused_key,
-                mid: Mid::from("s0"),
+                output: Mid::from("s0").into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2849,7 +2889,7 @@ mod assignment_tests {
             },
             SlotView {
                 key: background_key,
-                mid: Mid::from("s1"),
+                output: Mid::from("s1").into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2912,7 +2952,7 @@ mod assignment_tests {
         let key = keys.insert(());
         let view = SlotView {
             key,
-            mid: Mid::from("s0"),
+            output: Mid::from("s0").into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2960,7 +3000,7 @@ mod assignment_tests {
         let key = keys.insert(());
         let mut view = SlotView {
             key,
-            mid: Mid::from("s0"),
+            output: Mid::from("s0").into(),
             max_height: 360,
             height_ceiling: None,
             exact_target: None,
@@ -3080,7 +3120,7 @@ mod assignment_tests {
             allocator
                 .slots
                 .values()
-                .find(|slot| slot.mid == Mid::from("s1"))
+                .find(|slot| slot.output == VideoOutput::Rtp(Mid::from("s1")))
                 .unwrap()
                 .assignment,
             Some(tracks.ids[2])
@@ -3256,7 +3296,7 @@ mod assignment_tests {
         slot.set_roles_for_test(None, Some(&low));
         slot.paused = false;
         let request = KeyframeRequest {
-            mid: slot.mid,
+            mid: Mid::from("s0"),
             rid: slot.rid,
             kind: crate::media::KeyframeRequestKind::Pli,
         };
@@ -3496,7 +3536,9 @@ mod assignment_tests {
         let (desired, _, _) = allocator.update_allocations(
             Instant::now(),
             Bitrate::from(5_000_000),
-            |output, publication| (output == mid && publication == track.id()).then_some(&track),
+            |output, publication| {
+                (output == VideoOutput::Rtp(mid) && publication == track.id()).then_some(&track)
+            },
         );
         assert!(allocator.track_handles.is_empty());
         assert!(desired.as_f64() > 0.0);

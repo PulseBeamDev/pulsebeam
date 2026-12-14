@@ -18,7 +18,7 @@ use crate::entity::{self, PublicationKey, TrackKind};
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
-use crate::participant::downstream::SlotConfig;
+use crate::participant::downstream::{SlotConfig, VideoOutput};
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
 use crate::participant::reverse::{ReverseInput, ReversePacket};
@@ -768,9 +768,10 @@ impl Connection {
 
     fn update_downstream_allocations(&mut self, now: Instant) -> bool {
         let receivers = &self.native_receivers;
-        self.downstream.update_allocations(now, |mid, publication| {
-            receivers.video_source(mid, publication)
-        })
+        self.downstream
+            .update_allocations(now, |output, publication| {
+                receivers.video_source(output, publication)
+            })
     }
 
     fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) {
@@ -1112,6 +1113,11 @@ impl Connection {
         self.bind_rtp_output(mid, primary, emission, requires_dd, false)
     }
 
+    fn initial_output_frame(&self) -> u16 {
+        let [a, b, ..] = *self.connection_id.as_bytes();
+        u16::from_be_bytes([a, b])
+    }
+
     fn output_timeline(
         &self,
         clock_rate: u32,
@@ -1192,7 +1198,6 @@ impl Connection {
         let Some(timeline) = self.output_timeline(emission.clock_rate) else {
             return false;
         };
-        let [a, b, ..] = *self.connection_id.as_bytes();
         let mut leg = SenderLeg::new(
             OutputLeg {
                 mid,
@@ -1203,7 +1208,7 @@ impl Connection {
             timeline,
         );
         if requires_dd {
-            leg = leg.with_required_dd_evidence(u16::from_be_bytes([a, b]));
+            leg = leg.with_required_dd_evidence(self.initial_output_frame());
         }
         if requires_dd && (!direct || profile == pulsebeam_core::fabric::Profile::H264) {
             let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
@@ -1222,7 +1227,7 @@ impl Connection {
             leg = leg.with_answer_fid(pair);
         }
         if !requires_dd && (direct || profile == pulsebeam_core::fabric::Profile::Av1) {
-            leg = leg.with_dependency_descriptors(u16::from_be_bytes([a, b]));
+            leg = leg.with_dependency_descriptors(self.initial_output_frame());
         }
         self.attach_fabric_rtp_output(
             leg,
@@ -1259,19 +1264,15 @@ impl Connection {
         let (output, dependency_descriptors) = if let Some(writer) =
             self.direct_native_data_output(&grant, source)
         {
-            if selected_encoding.is_some() {
-                return false;
-            }
             let Some(timeline) = self.output_timeline(emission.clock_rate) else {
                 return false;
             };
-            (
-                Output::Sctp {
-                    writer,
-                    projection: Box::new(crate::rtp::fabric_egress::Projection::new(timeline)),
-                },
-                false,
-            )
+            let mut projection = Box::new(crate::rtp::fabric_egress::Projection::new(timeline));
+            let described = selected_encoding.is_some();
+            if described {
+                projection.require_descriptors(self.initial_output_frame());
+            }
+            (Output::Sctp { writer, projection }, described)
         } else {
             let endpoint = if receiver.is_some() {
                 self.direct_native_rtp_output(&grant, emission.profile())
@@ -1382,6 +1383,31 @@ impl Connection {
         }
     }
 
+    pub(super) fn submit_channel_entry<'a>(
+        &mut self,
+        authority: &crate::fabric::Match,
+        batch: pulsebeam_rtc::RtpDataBatch,
+        mut parents: impl Iterator<Item = &'a crate::fabric::Packet>,
+        now: Instant,
+    ) -> Result<(), (usize, pulsebeam_rtc::WriteError)> {
+        self.advance_rtc_clock(now, now);
+        if !self.fabric_io_authorized() || !self.direct_native_rtp_active(authority) {
+            return Err((0, pulsebeam_rtc::WriteError::InvalidState));
+        }
+        self.transport.write_channel_entry(batch, || {
+            let unix_now = native_data::unix_now();
+            authority.is_live_at(unix_now)
+                && !self
+                    .native_handoff
+                    .as_ref()
+                    .is_some_and(EndpointHandoff::execution_stopped)
+                && !self
+                    .authorization_expiry
+                    .is_some_and(|expiry| expiry.is_expired_at(unix_now))
+                && parents.next().is_some_and(|packet| packet.live(now))
+        })
+    }
+
     pub(super) fn submit_direct_channel(
         &mut self,
         writer: pulsebeam_rtc::RtpDataChannel,
@@ -1434,13 +1460,13 @@ impl Connection {
 
     pub(super) fn direct_selected_target(
         &self,
-        mid: Mid,
+        output: VideoOutput,
         publication: PublicationKey,
         encoding: crate::route::fabric::RtpSourceEncoding,
     ) -> Option<u8> {
-        let (source, target) = self.downstream.video.selected_source(mid, publication)?;
+        let (source, target) = self.downstream.video.selected_source(output, publication)?;
         (source.matches(encoding.primary, encoding.rid)
-            && self.direct_selected_allows(mid, publication, encoding, target, false))
+            && self.direct_selected_allows(output, publication, encoding, target, false))
         .then_some(target)
     }
 
@@ -1465,14 +1491,14 @@ impl Connection {
 
     pub(super) fn direct_selected_allows(
         &self,
-        mid: Mid,
+        output: VideoOutput,
         publication: PublicationKey,
         encoding: crate::route::fabric::RtpSourceEncoding,
         target: u8,
         active: bool,
     ) -> bool {
         self.downstream.video.allows_source_encoding(
-            mid,
+            output,
             (publication, Some(encoding), target),
             true,
             active,
@@ -1496,14 +1522,14 @@ impl Connection {
 
     pub(super) fn note_direct_video_entry(
         &mut self,
-        mid: Mid,
+        output: VideoOutput,
         publication: PublicationKey,
         encoding: crate::route::fabric::RtpSourceEncoding,
         target: u8,
     ) {
         self.downstream
             .video
-            .note_source_admission(mid, publication, Some(encoding), target);
+            .note_source_admission(output, publication, Some(encoding), target);
     }
 
     pub(crate) fn queue_bound_fabric_rtp(

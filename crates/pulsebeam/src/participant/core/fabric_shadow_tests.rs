@@ -3922,7 +3922,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 if picture >= 18 && !temporal {
                     assert_eq!(
                         path.receiver().direct_selected_target(
-                            mid,
+                            mid.into(),
                             publication,
                             crate::route::fabric::RtpSourceEncoding {
                                 primary: tx_ssrc.into(),

@@ -187,9 +187,7 @@ impl SenderLeg {
 
     pub fn with_dependency_descriptors(mut self, initial_frame: u16) -> Self {
         if self.hints.dependency.is_some() {
-            self.projection
-                .dd
-                .get_or_insert_with(|| OutputMapper::new(initial_frame));
+            self.projection.enable_descriptors(initial_frame);
         }
         self
     }
@@ -371,6 +369,20 @@ impl Projection {
             dd_reset: None,
             strict_dd: false,
         }
+    }
+
+    fn enable_descriptors(&mut self, initial_frame: u16) {
+        self.dd
+            .get_or_insert_with(|| OutputMapper::new(initial_frame));
+    }
+
+    pub(crate) fn require_descriptors(&mut self, initial_frame: u16) {
+        self.strict_dd = true;
+        self.enable_descriptors(initial_frame);
+    }
+
+    pub(crate) fn active(&self, scope: MediaScope) -> bool {
+        self.timeline.committed_source() == Some(scope)
     }
 
     fn changes_epoch(&self, scope: MediaScope) -> bool {

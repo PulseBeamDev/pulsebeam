@@ -15,6 +15,8 @@ use crate::{
     rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection, timeline},
 };
 
+use super::downstream::VideoOutput;
+
 mod selected;
 pub(super) use selected::Selector;
 
@@ -23,7 +25,7 @@ pub(super) struct Inbox {
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
     held: Option<Delivery>,
-    pictures: BTreeMap<pulsebeam_rtc::SenderId, selected::Picture>,
+    pictures: BTreeMap<VideoOutput, selected::Picture>,
     wake: Waker,
 }
 
@@ -47,6 +49,45 @@ pub(super) enum Output {
 }
 
 impl Output {
+    fn key(&self) -> VideoOutput {
+        match self {
+            Self::Media { mid, .. } => VideoOutput::Rtp(*mid),
+            Self::Sctp { writer, .. } => VideoOutput::Sctp(writer.installation().channel()),
+        }
+    }
+
+    fn admit(
+        &mut self,
+        owner: &mut super::Connection,
+        delivery: &Delivery,
+        output: OutputEvidence,
+        now: Instant,
+        unix_now: u64,
+    ) -> Result<(), AdmissionError> {
+        let position = delivery.packet.position;
+        match self {
+            Output::Media { mid, sender } => {
+                if owner.direct_sender(*mid, *sender).is_none() {
+                    return Err(AdmissionError::Rtc(
+                        pulsebeam_rtc::WriteError::UnknownStream,
+                    ));
+                }
+                owner.queue_bound_fabric_rtp(
+                    *mid,
+                    scope(delivery.authority.id()),
+                    (position, &delivery.packet.image.as_view(), output),
+                    None,
+                    now,
+                )
+            }
+            Output::Sctp { writer, projection } => {
+                admit_channel(projection, delivery, output, now, unix_now, |packet| {
+                    owner.submit_direct_channel(*writer, packet, now)
+                })
+            }
+        }
+    }
+
     pub(super) fn same_installation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Media { sender: a, .. }, Self::Media { sender: b, .. }) => a == b,
@@ -181,13 +222,13 @@ impl Inbox {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
-        if let Output::Media { sender, .. } = &binding.output
-            && self
-                .pictures
-                .get(sender)
-                .is_some_and(|picture| picture.authority == id)
+        let key = binding.output.key();
+        if self
+            .pictures
+            .get(&key)
+            .is_some_and(|picture| picture.authority == id)
         {
-            self.pictures.remove(sender);
+            self.pictures.remove(&key);
         }
         Some((scope(id), binding.output))
     }
@@ -204,8 +245,30 @@ impl Inbox {
         unix_now: u64,
         owner: &mut super::Connection,
     ) -> Option<Instant> {
-        self.pictures
-            .retain(|_, picture| picture.live(now, unix_now));
+        self.pictures.retain(|key, picture| {
+            if !picture.live(now, unix_now) {
+                return false;
+            }
+            if !picture.complete() {
+                return true;
+            }
+            let Some(binding) = self.bindings.get_mut(&picture.authority) else {
+                return false;
+            };
+            let Some(selector) = &mut binding.selected else {
+                return false;
+            };
+            binding.output.key() == *key
+                && owner.direct_native_rtp_active(&binding.authority)
+                && selected::retry_entry(
+                    owner,
+                    &mut binding.output,
+                    selector,
+                    picture,
+                    now,
+                    unix_now,
+                )
+        });
         for _ in 0..8 {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
                 break;
@@ -232,15 +295,9 @@ impl Inbox {
                 );
             }
             if let Some(selector) = &mut binding.selected {
-                let Output::Media { mid, sender } = binding.output else {
-                    continue;
-                };
-                let Some(leg) = owner.direct_sender(mid, sender) else {
-                    continue;
-                };
                 selected::deliver(
                     owner,
-                    (leg, sender, &binding.authority),
+                    (&mut binding.output, &binding.authority),
                     selector,
                     &mut self.pictures,
                     delivery,
@@ -252,26 +309,9 @@ impl Inbox {
             let Some(output) = whole(&delivery, binding.dependency_descriptors) else {
                 continue;
             };
-            let position = delivery.packet.position;
-            let result = match &mut binding.output {
-                Output::Media { mid, sender } => {
-                    if owner.direct_sender(*mid, *sender).is_none() {
-                        continue;
-                    }
-                    owner.queue_bound_fabric_rtp(
-                        *mid,
-                        scope(delivery.authority.id()),
-                        (position, &delivery.packet.image.as_view(), output),
-                        None,
-                        now,
-                    )
-                }
-                Output::Sctp { writer, projection } => {
-                    admit_channel(projection, &delivery, output, now, unix_now, |packet| {
-                        owner.submit_direct_channel(*writer, packet, now)
-                    })
-                }
-            };
+            let result = binding
+                .output
+                .admit(owner, &delivery, output, now, unix_now);
             if matches!(
                 result,
                 Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))

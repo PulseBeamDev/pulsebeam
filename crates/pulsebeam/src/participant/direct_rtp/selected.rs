@@ -11,10 +11,10 @@ use crate::{
     fabric::{Dd, Delivery},
     participant::Connection,
     route::fabric::RtpSourceEncoding,
-    rtp::fabric_egress::{OutputEvidence, OutputLeg},
+    rtp::fabric_egress::OutputEvidence,
 };
 
-use super::{Match, scope};
+use super::{Match, Output, VideoOutput, admit_channel, scope};
 
 pub(in crate::participant) struct Selector {
     pub(super) encoding: RtpSourceEncoding,
@@ -52,12 +52,10 @@ fn proved_dd(delivery: &Delivery) -> Option<&Dd> {
 }
 
 impl Picture {
-    fn start(delivery: Delivery, leg: OutputLeg) -> Option<Self> {
+    fn start(delivery: Delivery, limit: usize) -> Option<Self> {
         // The staged images are shared. Reserve their canonical byte lengths
         // per output, independently of RTC's final projected batch admission.
-        let bytes = leg
-            .max_wire_bytes
-            .checked_mul(RtcConnection::MAX_RTP_ADMISSION_BATCH)?;
+        let bytes = limit.checked_mul(RtcConnection::MAX_RTP_ADMISSION_BATCH)?;
         Some(Self {
             authority: delivery.authority.id(),
             expires: delivery.packet.live_deadline()?,
@@ -109,7 +107,7 @@ impl Picture {
         true
     }
 
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.packets.last().is_some_and(|last| {
             last.packet.image.header().marker
                 && proved_dd(last).is_some_and(|dd| dd.qualified.descriptor.end_of_frame)
@@ -166,21 +164,32 @@ impl Picture {
 
 pub(super) fn deliver(
     owner: &mut Connection,
-    (leg, sender, authority): (OutputLeg, pulsebeam_rtc::SenderId, &Match),
+    (output, authority): (&mut Output, &Match),
     selector: &mut Selector,
-    pictures: &mut std::collections::BTreeMap<pulsebeam_rtc::SenderId, Picture>,
+    pictures: &mut std::collections::BTreeMap<VideoOutput, Picture>,
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
 ) {
-    let mid = leg.mid;
+    let sender = output.key();
     let scope = scope(authority.id());
     let publication = authority.grant().publication();
     let encoding = selector.encoding;
     let desired = owner
-        .direct_selected_target(mid, publication, encoding)
+        .direct_selected_target(sender, publication, encoding)
         .and_then(DecodeTarget::new);
-    let source_active = owner.direct_selected_active(mid, scope);
+    let (source_active, limit) = match output {
+        Output::Media { mid, sender } => {
+            let Some(leg) = owner.direct_sender(*mid, *sender) else {
+                return;
+            };
+            (
+                owner.direct_selected_active(*mid, scope),
+                leg.max_wire_bytes,
+            )
+        }
+        Output::Sctp { writer, projection } => (projection.active(scope), writer.packet_budget()),
+    };
     let dd = proved_dd(&delivery);
     let starts = dd.zip(desired).is_some_and(|(dd, target)| {
         let descriptor = &dd.qualified.descriptor;
@@ -206,7 +215,7 @@ pub(super) fn deliver(
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
     if wants_entry && starts && (picture.is_none() || belongs) {
-        let Some(start) = Picture::start(delivery, leg) else {
+        let Some(start) = Picture::start(delivery, limit) else {
             return;
         };
         pictures.insert(sender, start);
@@ -227,7 +236,7 @@ pub(super) fn deliver(
             return;
         };
         let target = active.branch.selected_target().index();
-        if !owner.direct_selected_allows(mid, publication, encoding, target, true) {
+        if !owner.direct_selected_allows(sender, publication, encoding, target, true) {
             // A policy pause intentionally omits only observed positions.
             // Never resume a dependent chain across that cut.
             active.branch.lose_context();
@@ -259,17 +268,13 @@ pub(super) fn deliver(
             Some(&dd.qualified),
             |kind| {
                 kind == Enqueue::Continue
-                    && owner
-                        .queue_bound_fabric_rtp(
-                            mid,
-                            scope,
-                            (
-                                packet.position,
-                                &image,
-                                evidence(&delivery, dd, target, position, marker, false),
-                            ),
-                            None,
+                    && output
+                        .admit(
+                            owner,
+                            &delivery,
+                            evidence(&delivery, dd, target, position, marker, false),
                             now,
+                            unix_now,
                         )
                         .is_ok()
             },
@@ -286,11 +291,40 @@ pub(super) fn deliver(
     let Some(entry) = pictures.remove(&sender) else {
         return;
     };
+    if retry_entry(owner, output, selector, &entry, now, unix_now) {
+        pictures.insert(sender, entry);
+    }
+}
+
+// Keep only the original images while blocked. Recheck the target and rebuild
+// the proposal on progress, since the incumbent can advance in the meantime.
+pub(super) fn retry_entry(
+    owner: &mut Connection,
+    output: &mut Output,
+    selector: &mut Selector,
+    entry: &Picture,
+    now: Instant,
+    unix_now: u64,
+) -> bool {
+    let Some(first) = entry.packets.first() else {
+        return false;
+    };
+    let authority = &first.authority;
+    let sender = output.key();
+    let encoding = selector.encoding;
+    let publication = authority.grant().publication();
+    let scope = scope(authority.id());
+    let Some(target) = owner
+        .direct_selected_target(sender, publication, encoding)
+        .and_then(DecodeTarget::new)
+    else {
+        return false;
+    };
+    let mut blocked = false;
     let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);
     let admission = (|| {
         // A template can change allocation while this picture is in flight.
         // No packets have been filtered yet. Project the complete entry once.
-        let target = desired?;
         let (next, projected) = entry.project(target, omitted)?;
         let target = target.index();
         if !entry.live(now, unix_now)
@@ -302,32 +336,67 @@ pub(super) fn deliver(
             return None;
         }
         let last = projected.last()?.0;
-        let views: Vec<_> = projected
-            .iter()
-            .enumerate()
-            .map(|(i, &(index, position))| {
-                let delivery = entry.packets.get(index)?;
-                let packet = &delivery.packet;
-                let dd = proved_dd(delivery)?;
-                let image = packet.image.as_view();
-                Some((
-                    packet.position,
-                    image,
-                    evidence(delivery, dd, target, position, index == last, i == 0),
-                ))
-            })
-            .collect::<Option<_>>()?;
-        owner
-            .queue_direct_video_entry(mid, scope, views.into_iter(), now)
-            .ok()?;
-        owner.note_direct_video_entry(mid, publication, encoding, target);
+        let candidates = projected.iter().enumerate().map(|(i, &(index, position))| {
+            let delivery = entry.packets.get(index)?;
+            let dd = proved_dd(delivery)?;
+            Some((
+                delivery,
+                evidence(delivery, dd, target, position, index == last, i == 0),
+            ))
+        });
+        match output {
+            Output::Media { mid, .. } => {
+                let views = candidates
+                    .map(|candidate| {
+                        let (delivery, evidence) = candidate?;
+                        let packet = &delivery.packet;
+                        Some((packet.position, packet.image.as_view(), evidence))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                owner
+                    .queue_direct_video_entry(*mid, scope, views.into_iter(), now)
+                    .ok()?;
+            }
+            Output::Sctp { writer, projection } => {
+                let mut staged = projection.clone();
+                let mut batch = writer.batch();
+                for candidate in candidates {
+                    let (delivery, evidence) = candidate?;
+                    admit_channel(&mut staged, delivery, evidence, now, unix_now, |packet| {
+                        batch.push(packet)
+                    })
+                    .ok()?;
+                }
+                let parents = projected
+                    .iter()
+                    .map_while(|(index, _)| entry.packets.get(*index))
+                    .map(|delivery| delivery.packet.as_ref());
+                match owner.submit_channel_entry(authority, batch, parents, now) {
+                    Ok(()) => *projection = staged,
+                    Err((0, pulsebeam_rtc::WriteError::WouldBlock)) => {
+                        blocked = true;
+                        return None;
+                    }
+                    Err((0, _)) => return None,
+                    Err(_) => {
+                        // A committed prefix cannot be recalled. Burn the remaining
+                        // positions and require a new independent entry.
+                        *projection = staged;
+                        selector.active = None;
+                        return None;
+                    }
+                }
+            }
+        }
+        owner.note_direct_video_entry(sender, publication, encoding, target);
         Some(next)
     })();
     if let Some(next) = admission {
         selector.active = Some(next);
-    } else {
+    } else if !blocked {
         authority.request_refresh();
     }
+    blocked
 }
 
 fn evidence(

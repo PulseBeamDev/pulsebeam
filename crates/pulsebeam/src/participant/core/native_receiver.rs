@@ -31,6 +31,7 @@ pub(crate) struct ReceiverStage {
 
 pub(super) struct Receiver {
     transport: ReceiveTransport,
+    video: Option<crate::participant::policy::VideoPolicy>,
     relay_rtp: Option<pulsebeam_rtc::RtpDataChannel>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
@@ -76,6 +77,13 @@ enum ReceiveTransport {
 }
 
 impl ReceiveTransport {
+    fn output(&self) -> VideoOutput {
+        match self {
+            Self::Rtp(rtp) => VideoOutput::Rtp(rtp.mid()),
+            Self::Sctp { channel, .. } => VideoOutput::Sctp(*channel),
+        }
+    }
+
     fn data(&self) -> Option<&crate::control::native::FabricDataReceiver> {
         match self {
             Self::Sctp { binding, .. } => Some(binding),
@@ -95,8 +103,16 @@ struct Source {
 }
 
 impl NativeReceivers {
-    pub(super) fn video_source(&self, mid: Mid, publication: PublicationKey) -> Option<&Track> {
-        let receiver = self.receivers.get(self.mids.get(&mid)?)?;
+    pub(super) fn video_source(
+        &self,
+        output: VideoOutput,
+        publication: PublicationKey,
+    ) -> Option<&Track> {
+        let reference = match output {
+            VideoOutput::Rtp(mid) => self.mids.get(&mid)?,
+            VideoOutput::Sctp(channel) => self.channels.get(&channel)?,
+        };
+        let receiver = self.receivers.get(reference)?;
         if receiver.source != publication || receiver.retiring {
             return None;
         }
@@ -534,15 +550,21 @@ impl Connection {
                 return;
             }
         };
-        let staged_video_mid = if let ReceiveTransport::Rtp(rtp) = &transport
-            && rtp.video_options.is_some()
-        {
-            if !self.downstream.video.install_owned_slot(
-                rtp.mid(),
-                rtp.rid(),
-                rtp.ssrc(),
-                rtp.payload_type(),
-            ) {
+        let staged_video = policy.video.map(|_| transport.output());
+        if let Some(output) = staged_video {
+            let (rid, ssrc, pt) = match &transport {
+                ReceiveTransport::Rtp(rtp) => (rtp.rid(), rtp.ssrc(), rtp.payload_type()),
+                ReceiveTransport::Sctp { binding, .. } => (
+                    None,
+                    binding.parameters.ssrc.get().into(),
+                    binding.parameters.payload_type.into(),
+                ),
+            };
+            if !self
+                .downstream
+                .video
+                .install_owned_slot(output, rid, ssrc, pt)
+            {
                 self.complete_native_preparation(
                     work,
                     Err(ExecutionFailureKind::Conflict
@@ -550,10 +572,7 @@ impl Connection {
                 );
                 return;
             }
-            Some(rtp.mid())
-        } else {
-            None
-        };
+        }
         let staged_audio_mid = if let ReceiveTransport::Rtp(rtp) = &transport
             && rtp.kind == MediaKind::Audio
         {
@@ -589,8 +608,8 @@ impl Connection {
         let (opened, installation) = match opened {
             Ok(state) => state,
             Err(code) => {
-                if let Some(mid) = staged_video_mid {
-                    self.downstream.video.remove_owned_slot(mid);
+                if let Some(output) = staged_video {
+                    self.downstream.video.remove_owned_slot(output);
                 }
                 if let Some(mid) = staged_audio_mid {
                     self.downstream.audio.remove_owned_slot(mid);
@@ -647,6 +666,7 @@ impl Connection {
                 direct: BTreeMap::new(),
                 enabled: false,
                 transport,
+                video: policy.video,
                 relay_rtp: None,
                 opened,
                 installation,
@@ -697,12 +717,12 @@ impl Connection {
                 })
             }
             ReceivePlan::Rtp(configuration) => {
-                let receiver = rtp::RtpReceiver::new(*configuration);
-                if receiver.kind != MediaKind::Data
-                    && receiver.video_options.is_some() != (receiver.kind == MediaKind::Video)
+                if configuration.kind != MediaKind::Data
+                    && configuration.video.is_some() != (configuration.kind == MediaKind::Video)
                 {
                     return Err(ExecutionFailureKind::Invalid);
                 }
+                let receiver = rtp::RtpReceiver::new(*configuration);
                 if self.native_receivers.mids.contains_key(&receiver.mid()) {
                     return Err(ExecutionFailureKind::Conflict);
                 }
@@ -960,11 +980,17 @@ impl Connection {
                 .remove(&(deadline, reference));
         }
         let execution = receiver.execution(true, true);
-        let source = *receiver.source.as_bytes();
-        self.native_receivers
-            .source_refs
-            .remove(&(source, reference));
-        self.native_receivers.queue_unused_source(source);
+        if receiver.video.is_none() {
+            let source = *receiver.source.as_bytes();
+            self.native_receivers
+                .source_refs
+                .remove(&(source, reference));
+            self.native_receivers.queue_unused_source(source);
+        }
+        if let Err(code) = self.apply_native_receiver_gate(reference, true) {
+            self.record_native_preparation(work, Err(code.into()), now);
+            return true;
+        }
         self.record_native_receiver_binding(reference);
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
         true
@@ -1106,8 +1132,9 @@ impl Connection {
             .get(&mid)
             .and_then(|key| self.native_receivers.receivers.get(key))
             .is_some_and(|receiver| {
-                matches!(&receiver.transport, ReceiveTransport::Rtp(rtp)
-                if rtp.video_options.as_ref().is_some_and(|video| video.exact_target.is_some()))
+                receiver
+                    .video
+                    .is_some_and(|video| video.exact_target.is_some())
             })
     }
 
@@ -1128,9 +1155,7 @@ impl Connection {
 
     pub(super) fn stage_allocated_rtp_receivers(&self, events: &mut impl ParticipantSink) {
         for (&reference, receiver) in &self.native_receivers.receivers {
-            if matches!(&receiver.transport, ReceiveTransport::Rtp(rtp) if rtp.video_options.is_some())
-                && self.ready_rtp_binding(receiver).is_some()
-            {
+            if receiver.video.is_some() && self.ready_rtp_binding(receiver).is_some() {
                 events.stage_local_rtp_receiver(reference);
             }
         }
@@ -1182,32 +1207,44 @@ impl Connection {
         let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
             return Ok(());
         };
-        match &receiver.transport {
-            ReceiveTransport::Sctp { .. } => {}
-            ReceiveTransport::Rtp(rtp) => {
-                if !active {
-                    self.stream_writer.discard_mid(rtp.mid());
-                    if !self.transport.discard_rtp(rtp.mid()) {
-                        return Err(ExecutionFailureKind::Internal);
-                    }
-                }
-                rtp.set_active(&mut self.transport, active)
-                    .map_err(ExecutionFailureKind::from)?;
-                if let Some(options) = &rtp.video_options
-                    && let Some(source) = self
-                        .native_receivers
-                        .sources
-                        .get(receiver.source.as_bytes())
-                {
-                    self.downstream.video.configure_owned_slot(
-                        rtp.mid(),
-                        &source.track,
-                        options,
-                        active,
-                    );
-                    self.downstream.dirty_allocation = true;
+        self.set_receiver_gate(reference, active, receiver.video)
+    }
+
+    fn set_receiver_gate(
+        &mut self,
+        reference: u64,
+        active: bool,
+        video: Option<crate::participant::policy::VideoPolicy>,
+    ) -> Result<(), ExecutionFailureKind> {
+        let receiver = self
+            .native_receivers
+            .receivers
+            .get_mut(&reference)
+            .ok_or(ExecutionFailureKind::Retired)?;
+        if let ReceiveTransport::Rtp(rtp) = &receiver.transport {
+            if !active {
+                self.stream_writer.discard_mid(rtp.mid());
+                if !self.transport.discard_rtp(rtp.mid()) {
+                    return Err(ExecutionFailureKind::Internal);
                 }
             }
+            rtp.set_active(&mut self.transport, active)
+                .map_err(ExecutionFailureKind::from)?;
+        }
+        receiver.video = video;
+        if let Some(options) = &receiver.video
+            && let Some(source) = self
+                .native_receivers
+                .sources
+                .get(receiver.source.as_bytes())
+        {
+            self.downstream.video.configure_owned_slot(
+                receiver.transport.output(),
+                &source.track,
+                options,
+                active,
+            );
+            self.downstream.dirty_allocation = true;
         }
         Ok(())
     }
@@ -1231,7 +1268,7 @@ impl Connection {
         }
         let video_options = policy.video;
         let discard = match &receiver.transport {
-            ReceiveTransport::Rtp(rtp) if rtp.video_options != video_options => Some(rtp.mid()),
+            ReceiveTransport::Rtp(rtp) if receiver.video != video_options => Some(rtp.mid()),
             _ => None,
         };
         let Some(source) = self
@@ -1267,7 +1304,7 @@ impl Connection {
             }
             self.stream_writer.discard_mid(mid);
         }
-        if let Err(code) = self.apply_native_receiver_gate(reference, ready) {
+        if let Err(code) = self.set_receiver_gate(reference, ready, video_options) {
             self.record_native_preparation(work, Err(code.into()), now);
             return;
         }
@@ -1276,23 +1313,6 @@ impl Connection {
             return;
         };
         receiver.enabled = enabled;
-        if let ReceiveTransport::Rtp(rtp) = &mut receiver.transport {
-            rtp.video_options = video_options;
-            if let Some(options) = &rtp.video_options
-                && let Some(source) = self
-                    .native_receivers
-                    .sources
-                    .get(receiver.source.as_bytes())
-            {
-                self.downstream.video.configure_owned_slot(
-                    rtp.mid(),
-                    &source.track,
-                    options,
-                    ready,
-                );
-                self.downstream.dirty_allocation = true;
-            }
-        }
         receiver.handle = handle;
         events.set_owned_subscription(reference, receiver.source_room, receiver.source, enabled);
         if ready && self.local_rtp_receiver(reference).is_some() {
@@ -1316,6 +1336,12 @@ impl Connection {
         &mut self,
         receiver: &Receiver,
     ) -> Result<Option<pulsebeam_rtc::DataChannelInstallation>, pulsebeam_rtc::WriteError> {
+        if receiver.video.is_some() {
+            self.downstream
+                .video
+                .remove_owned_slot(receiver.transport.output());
+            self.downstream.dirty_allocation = true;
+        }
         match &receiver.transport {
             ReceiveTransport::Sctp { .. } => {
                 if let Some(installation) = receiver.installation {
@@ -1332,10 +1358,7 @@ impl Connection {
             ReceiveTransport::Rtp(rtp) => {
                 self.media_egress.remove(&rtp.mid());
                 self.stream_writer.discard_mid(rtp.mid());
-                if rtp.video_options.is_some() {
-                    self.downstream.video.remove_owned_slot(rtp.mid());
-                    self.downstream.dirty_allocation = true;
-                } else if rtp.kind == MediaKind::Audio {
+                if rtp.kind == MediaKind::Audio {
                     self.downstream.audio.remove_owned_slot(rtp.mid());
                 }
                 if !self.transport.discard_rtp(rtp.mid())
@@ -1509,7 +1532,7 @@ impl Connection {
                             && receiver.handle == Some(handle)
                     });
             if ready && let ReceiveTransport::Rtp(rtp) = &mut receiver.transport {
-                if rtp.video_options.is_some() {
+                if receiver.video.is_some() {
                     self.downstream.video.on_owned_rtp(
                         rtp.mid(),
                         receiver.source,
