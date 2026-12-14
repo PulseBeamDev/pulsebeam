@@ -285,6 +285,7 @@ struct Origin {
     publication: PublicationKey,
     emission: Emission,
     data_incarnation: Option<NonZeroU64>,
+    initial_sequence: Option<u16>,
     packet_budget: usize,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
@@ -412,6 +413,7 @@ impl Import {
         let publisher = actor.create_publisher(
             emission,
             (emission.profile() == Profile::Opaque).then_some(incarnation),
+            None,
             emission
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
@@ -447,6 +449,7 @@ impl PublicationActor {
         self.create_publisher(
             emission,
             None,
+            None,
             pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
             expiry,
             refresh,
@@ -461,6 +464,7 @@ impl PublicationActor {
         &self,
         emission: Emission,
         data_incarnation: Option<NonZeroU64>,
+        initial_sequence: Option<u16>,
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
@@ -478,6 +482,7 @@ impl PublicationActor {
                 publication: self.publication,
                 emission,
                 data_incarnation,
+                initial_sequence,
                 packet_budget,
                 expiry,
                 refresh,
@@ -1223,6 +1228,11 @@ impl Publication {
         }
     }
 
+    fn has_gap_before(&self, packet: &Packet) -> bool {
+        self.history
+            .has_gap_before(packet, self.source.0.initial_sequence)
+    }
+
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
         if let Some(route) = self.matches.remove(&ordinal) {
             if let Some(key) = route.receiver() {
@@ -1395,7 +1405,7 @@ impl Driver {
             .map(|(&(key, _), held)| {
                 let blocked = held.ingress.slot.source.is_live()
                     && self.sources.get(&key).is_some_and(|publication| {
-                        publication.history.has_gap_before(&held.ingress.packet)
+                        publication.has_gap_before(&held.ingress.packet)
                     });
                 (if blocked { held.deadline } else { now }, key)
             })
@@ -1452,7 +1462,7 @@ impl Driver {
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Advancing history makes earlier positions evidence-only. Give
             // reordered primaries the same chance with or without descriptors.
-            if publication.history.has_gap_before(&packet) {
+            if publication.has_gap_before(&packet) {
                 let Some(deadline) = packet.deadline(DD_REORDER_WAIT) else {
                     return;
                 };
@@ -1492,7 +1502,7 @@ impl Driver {
             }
         };
         // Only a timed release, not queue pressure, warrants refresh.
-        let gap = released && publication.history.has_gap_before(&packet);
+        let gap = released && publication.has_gap_before(&packet);
         let Ok((projected, dd)) = publication.history.observe(
             &packet,
             &mut frontier,

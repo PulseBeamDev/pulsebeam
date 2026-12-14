@@ -296,10 +296,18 @@ impl History {
         })
     }
 
-    pub(super) fn has_gap_before(&self, packet: &Packet) -> bool {
+    pub(super) fn has_gap_before(&self, packet: &Packet, initial: Option<u16>) -> bool {
         self.seen
             .highest()
-            .is_some_and(|high| packet.omission_start() > high.saturating_add(1))
+            .map(|high| high.saturating_add(1))
+            .or_else(|| {
+                // Only infer a cold hole within the reorder window. A first
+                // observation far from the seed establishes its own origin.
+                initial.map(u64::from).filter(|first| {
+                    packet.position.saturating_sub(*first) <= super::REORDER_PACKETS as u64
+                })
+            })
+            .is_some_and(|next| packet.omission_start() > next)
     }
 
     /// Err means no forwarding, including evidence-only late observations.

@@ -536,14 +536,21 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     assert_eq!(pending.install_state(), InstallState::Refused);
 }
 
-#[test]
-fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let id = ConnectionId::new().fixture_publication(TrackKind::Data, "topic");
     let (control, actor, driver) = Control::fixture(id);
     let mut service = ManagedService::without_socket(driver);
     let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);
     let publisher = actor
-        .create_publisher(Emission::OPAQUE, Some(NonZeroU64::MIN), limit, None, None)
+        .create_publisher(
+            Emission::OPAQUE,
+            Some(NonZeroU64::MIN),
+            Some(0),
+            limit,
+            None,
+            None,
+        )
         .unwrap();
     let record = |sequence, bytes: usize| {
         Packet::local(
@@ -571,7 +578,12 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     publisher.publish(record(1, limit + 1));
     publisher.publish(record(1, limit));
     turn(&mut service);
+    assert!(subscriber.try_receive().is_none());
+    publisher.publish(record(0, limit));
+    turn(&mut service);
+    assert_eq!(subscriber.try_receive().unwrap().packet.position, 0);
     let held = subscriber.try_receive().unwrap();
+    assert_eq!(held.packet.position, 1);
     assert_eq!(held.packet.image.rtp_plaintext_len(), limit);
     // Thirty-one queued or prefetched packets and one active fanout.
     for position in 2..=32 {

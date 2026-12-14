@@ -580,7 +580,14 @@ impl ShardRuntime {
         self.tracks
             .get_mut(track)?
             .publication_actor(self.fabric.as_ref()?)?
-            .create_publisher(emission, Some(incarnation), packet_budget, expiry, refresh)
+            .create_publisher(
+                emission,
+                Some(incarnation),
+                Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
+                packet_budget,
+                expiry,
+                refresh,
+            )
     }
 
     pub(super) fn direct_source(

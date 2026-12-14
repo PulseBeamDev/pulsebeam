@@ -729,7 +729,7 @@ fn payload(
             PayloadChannel {
                 resource: resource.clone(),
                 plan,
-                sequence: 0,
+                sequence: pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE,
                 stream,
                 state: PayloadState::Active,
                 restart: false,

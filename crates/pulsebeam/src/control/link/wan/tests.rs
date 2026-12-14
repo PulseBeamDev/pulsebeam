@@ -679,6 +679,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .create_publisher(
             replacement_source.publisher.emission,
             Some(replacement_source.publisher.incarnation),
+            None,
             pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
             None,
             None,
