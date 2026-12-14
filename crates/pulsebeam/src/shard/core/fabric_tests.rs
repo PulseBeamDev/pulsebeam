@@ -379,12 +379,11 @@ impl DirectRtpOrigin {
         None
     }
 
-    pub(crate) fn flush(&mut self, now: Instant) -> usize {
+    pub(crate) fn assert_no_export(&mut self, now: Instant) {
         crate::shard_update::CompiledRoute::without_shard_offers(|| {
-            let count = self.execution.flush_stream_buffers(now, 64);
+            assert_eq!(self.execution.flush_stream_buffers(now, 64), 0);
             self.execution.fire_timers(now);
-            count
-        })
+        });
     }
 
     pub(crate) fn poll_refresh(&mut self, now: Instant) -> bool {
@@ -530,6 +529,10 @@ impl DirectRtpFixture {
 
     pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
         self.execution.registry.resolve_mut(self.receiver).unwrap()
+    }
+
+    pub(crate) fn available_ingress(&self) -> usize {
+        self.source.available_ingress()
     }
 
     pub(crate) fn drive_fabric(&mut self) {
@@ -1205,7 +1208,7 @@ impl FabricRtpFixture {
             },
             &mut execution.runtime,
         );
-        sink.media_clock = execution.global_clock.as_ref();
+        sink.media_clock = execution.global_clock.as_mut();
         (receiver, sink)
     }
 

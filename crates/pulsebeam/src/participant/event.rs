@@ -46,8 +46,9 @@ pub(crate) trait ParticipantSink {
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
-        input: crate::rtp::fabric_ingress::MediaIngress,
-    );
+        now: pulsebeam_runtime::time::Instant,
+        input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+    ) -> Result<(), crate::route::fabric::local::Rejection>;
     fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
         None
     }
@@ -174,13 +175,13 @@ pub mod test_utils {
         fn publish_fabric_media(
             &mut self,
             source: crate::shard::router::FabricSourceHandle,
-            input: crate::rtp::fabric_ingress::MediaIngress,
-        ) {
-            input.with_input(|value| {
-                if let pulsebeam_core::fabric::media_source::Input::Media(media) = value {
-                    self.fabric_media.push((source, media.payload.len()));
-                }
-            });
+            _now: pulsebeam_runtime::time::Instant,
+            input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+        ) -> Result<(), crate::route::fabric::local::Rejection> {
+            if let pulsebeam_core::fabric::media_source::Input::Media(media) = input.input() {
+                self.fabric_media.push((source, media.payload.len()));
+            }
+            Ok(())
         }
 
         fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {

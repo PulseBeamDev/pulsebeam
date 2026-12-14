@@ -12,9 +12,7 @@ use pulsebeam_core::{
     },
     fabric::{
         BorrowedPacket as PacketView, ExtensionKind, FabricPacket, MAJOR, Profile,
-        REGISTRY_REVISION, WireError,
-        media_source::{Admission, MediaIdentity, Rejected},
-        wan::OmissionRun,
+        REGISTRY_REVISION, media_source::MediaIdentity, wan::OmissionRun,
     },
 };
 use pulsebeam_runtime::{
@@ -204,90 +202,6 @@ pub struct Offers {
     pub suspended: usize,
     pub awaiting_entry: usize,
     pub(crate) dd_structure: Option<crate::rtp::normalize::StreamFacts>,
-    pub(crate) dd_sample: DecodeTargetSample,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DecodeTargetRateContext {
-    pub(crate) structure_origin: u64,
-    pub(crate) active_targets: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DecodeTargetSample {
-    #[default]
-    None,
-    Unknown {
-        through: u64,
-    },
-    Measured {
-        context: DecodeTargetRateContext,
-        through: u64,
-        bytes: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-        pictures: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-    },
-}
-
-impl DecodeTargetSample {
-    fn record(
-        &mut self,
-        position: u64,
-        qualified: Option<&(Qualified, FrameStatus)>,
-        source: Option<&SourceEvidence>,
-        emission: Emission,
-        payload_bytes: usize,
-    ) {
-        if let Self::Unknown { through } = self {
-            *through = (*through).max(position);
-            return;
-        }
-        let Some(qualified) = qualified.and_then(measurement_evidence) else {
-            let through = match *self {
-                Self::Measured { through, .. } => through.max(position),
-                _ => position,
-            };
-            *self = Self::Unknown { through };
-            return;
-        };
-        let structure = (matches!(emission.profile(), Profile::Vp9 | Profile::Av1)
-            && qualified.descriptor.end_of_frame)
-            .then(|| source?.context.structure_for(qualified))
-            .flatten();
-        let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
-        let context = DecodeTargetRateContext {
-            structure_origin: qualified.structure_origin,
-            active_targets: qualified.active_targets,
-        };
-        use crate::rtp::monitor::MAX_LADDER_TARGETS;
-        let (mut bytes, mut pictures) = match *self {
-            Self::Measured {
-                context: previous,
-                bytes,
-                pictures,
-                ..
-            } if previous == context => (bytes, pictures),
-            _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
-        };
-        for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
-            if (qualified.active_targets & (1 << target)) != 0
-                && qualified.descriptor.is_in_decode_target(target)
-            {
-                *total = total.saturating_add(payload_bytes);
-                if let Ok(target) = u8::try_from(target)
-                    && spatial_filtered_marker(qualified, structure, target) == Some(true)
-                {
-                    *pictures = pictures.saturating_add(1);
-                }
-            }
-        }
-        *self = Self::Measured {
-            context,
-            through: position,
-            bytes,
-            pictures,
-        };
-    }
 }
 
 impl Offers {
@@ -313,7 +227,6 @@ pub struct SourceFanout {
     publisher_interests_through: u64,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
-    media_identity: Option<Box<MediaIdentity<SharedPacket>>>,
 }
 
 pub(crate) enum ViewerDemand<Branch> {
@@ -364,7 +277,7 @@ impl SourceEvidence {
 
 // In LxT1 each picture has one frame at each retained spatial layer. The
 // source marker can be on an omitted frame, so terminate at the selected top.
-fn spatial_filtered_marker(
+pub(crate) fn spatial_filtered_marker(
     qualified: &Qualified,
     structure: Option<&pulsebeam_core::dd::TemplateDependencyStructure>,
     target: u8,
@@ -469,19 +382,16 @@ fn measurement_evidence((dd, frame): &(Qualified, FrameStatus)) -> Option<&Quali
     matches!(frame, FrameStatus::Resolved(_)).then_some(dd)
 }
 
-fn dd_structure(
-    emission: Emission,
-    (qualified, frame): &(Qualified, FrameStatus),
+pub(crate) fn dd_structure(
+    profile: Profile,
+    qualified: &Qualified,
 ) -> Option<crate::rtp::normalize::StreamFacts> {
     use crate::rtp::{monitor::MAX_LADDER_TARGETS, normalize::StreamFacts};
     let descriptor = &qualified.descriptor;
     let structure = descriptor.attached_structure.as_ref()?;
-    if !emission.selects_dd_encoding()
-        || !matches!(frame, FrameStatus::Resolved(_))
-        || !descriptor.start_of_frame
+    if !descriptor.start_of_frame
         || !descriptor.frame_dependencies.frame_diffs.is_empty()
-        || (matches!(emission.profile(), Profile::H264 | Profile::Vp8)
-            && structure.spatial_layer_count() != 1)
+        || (matches!(profile, Profile::H264 | Profile::Vp8) && structure.spatial_layer_count() != 1)
     {
         return None;
     }
@@ -512,8 +422,8 @@ fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) ->
 }
 
 #[derive(Clone, Copy)]
-enum LiveIngress {
-    Publisher,
+enum LiveIngress<'a> {
+    Publisher(Option<&'a MediaIdentity<SharedPacket>>),
     Shard {
         interests_through: u64,
     },
@@ -629,12 +539,11 @@ impl SourceFanout {
             emission,
             high: None,
             fates: BTreeMap::new(),
-            media_identity: None,
             branches: IndexMap::new(),
             last_branch: 0,
             publisher_interests_through: 0,
             fenced: false,
-            evidence: emission.selects_dd_encoding().then(Box::default),
+            evidence: None,
         }
     }
 
@@ -965,7 +874,7 @@ impl SourceFanout {
             now,
             sequence,
             Packet::local(packet, sequence, arrival).into(),
-            LiveIngress::Publisher,
+            LiveIngress::Publisher(None),
             None,
         )
     }
@@ -986,86 +895,20 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity<SharedPacket>) -> bool {
-        if self.fenced
-            || self.high.is_some()
-            || self.media_identity.is_some()
-            || self.emission.profile() != identity.profile()
-        {
-            return false;
-        }
-        self.media_identity = Some(Box::new(identity));
-        true
-    }
-
-    pub(crate) fn offer_endpoint_media(
+    pub(crate) fn offer_export(
         &mut self,
         now: Instant,
-        input: &crate::rtp::fabric_ingress::MediaIngress,
-        peer_repair: bool,
-        assign_timestamp: impl FnOnce(Instant, u32) -> u32,
-    ) -> Result<Option<(SharedPacket, bool, Offers)>, Rejection> {
-        if self.fenced {
-            return Err(Rejection::Fenced);
-        }
-        let identity = self.media_identity.as_mut().ok_or(Rejection::Binding)?;
-        let admitted = input.with_input(|media| {
-            identity.admit_with(
-                now.into(),
-                input.arrival,
-                input.position,
-                media,
-                |sequence, packet| {
-                    let arrival = Instant::from_std(input.arrival);
-                    let timestamp = assign_timestamp(arrival, packet.header().timestamp);
-                    let packet = packet.with_admitted_media_timestamp(timestamp);
-                    let packet = match input.protected_bytes {
-                        Some(bytes) => packet.with_source_protected_bytes(bytes),
-                        None => packet,
-                    };
-                    Packet::local(packet, sequence, arrival).into()
-                },
-                |packet| &packet.image,
-            )
-        });
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
-            Err(Rejected::Conflict) => {
-                self.fence();
-                return Err(Rejection::Conflict);
-            }
-            Err(Rejected::Wire(WireError::Oversize)) => {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
-                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
-                    .increment(1);
-                return Err(Rejection::Binding);
-            }
-            Err(_) => return Err(Rejection::Stale),
-        };
-        // RTP copy recognition and peer repair have independent windows.
-        // Advancing the former must not discard an entitled peer original.
-        let identity_floor = identity.oldest();
-        if !peer_repair {
-            self.retire_before(identity_floor);
-        }
-        let Admission::Media {
-            sequence,
-            first,
-            packet,
-            ..
-        } = admitted
-        else {
-            return Ok(None);
-        };
-        let report = self.offer_from(
+        packet: SharedPacket,
+        ready_at: std::time::Instant,
+        identity: &MediaIdentity<SharedPacket>,
+    ) -> Result<Offers, Rejection> {
+        self.offer_from(
             now,
-            sequence,
-            packet.clone(),
-            LiveIngress::Publisher,
-            Some(input.ready_at),
-        )?;
-        Ok(Some((packet, first, report)))
+            packet.position,
+            packet,
+            LiveIngress::Publisher(Some(identity)),
+            Some(ready_at),
+        )
     }
 
     fn fence(&mut self) {
@@ -1089,13 +932,15 @@ impl SourceFanout {
         now: Instant,
         sequence: u64,
         packet: SharedPacket,
-        origin: LiveIngress,
+        origin: LiveIngress<'_>,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
-        let (ingress, omitted, interests_through) = match origin {
-            LiveIngress::Publisher => (None, None, Some(self.publisher_interests_through)),
-            LiveIngress::Shard { interests_through } => (None, None, Some(interests_through)),
-            LiveIngress::Network { ingress, omitted } => (Some(ingress), omitted, None),
+        let (ingress, omitted, interests_through, identity) = match origin {
+            LiveIngress::Publisher(identity) => {
+                (None, None, Some(self.publisher_interests_through), identity)
+            }
+            LiveIngress::Shard { interests_through } => (None, None, Some(interests_through), None),
+            LiveIngress::Network { ingress, omitted } => (Some(ingress), omitted, None, None),
         };
         if self.fenced {
             return Err(Rejection::Fenced);
@@ -1135,6 +980,9 @@ impl SourceFanout {
         // Stock AV1 needs ordered DD even on whole-stream branches. A protected
         // H264 branch also needs ordered output to compact authenticated gaps
         // without changing any RTP positions it has already committed.
+        if self.emission.selects_dd_encoding() {
+            self.evidence.get_or_insert_with(Box::default);
+        }
         let protected_omissions = self.emission.profile() == Profile::H264 && omitted.is_some();
         if protected_omissions && let Some(evidence) = &mut self.evidence {
             evidence.protected_omissions = true;
@@ -1148,7 +996,7 @@ impl SourceFanout {
         let qualified = if ordered {
             None
         } else if let Some(evidence) = &mut self.evidence {
-            evidence.qualify_position(sequence, image, self.media_identity.as_deref(), omitted)?
+            evidence.qualify_position(sequence, image, identity, omitted)?
         } else {
             None
         };
@@ -1158,7 +1006,9 @@ impl SourceFanout {
             .then(|| {
                 qualified
                     .as_ref()
-                    .and_then(|dd| dd_structure(self.emission, dd))
+                    .filter(|_| self.emission.selects_dd_encoding())
+                    .and_then(measurement_evidence)
+                    .and_then(|dd| dd_structure(self.emission.profile(), dd))
             })
             .flatten();
         let new_live = original.is_none();
@@ -1167,16 +1017,6 @@ impl SourceFanout {
         } else {
             original.and_then(|frozen| frozen.interests_through)
         };
-        let mut dd_sample = DecodeTargetSample::None;
-        if new_live && self.emission.selects_dd_encoding() && !ordered {
-            dd_sample.record(
-                sequence,
-                qualified.as_ref(),
-                self.evidence.as_deref(),
-                self.emission,
-                image.payload().len(),
-            );
-        }
         if new_live {
             let projection = vp9_projection(self.emission, qualified.as_ref());
             let h264_base =
@@ -1228,7 +1068,7 @@ impl SourceFanout {
                     dd.protected_omissions
                         && dd.ordered_through.is_some_and(|through| sequence < through)
                 });
-            let mut report = self.offer_ordered_dd(now, high);
+            let mut report = self.offer_ordered_dd(now, high, identity);
             if late_h264 {
                 for branch in self.branches.values_mut() {
                     branch.discard_stale(now, &self.fates, |_| true);
@@ -1242,7 +1082,6 @@ impl SourceFanout {
         }
         let mut report = Offers {
             dd_structure,
-            dd_sample,
             ..Offers::default()
         };
         for branch in self.branches.values_mut() {
@@ -1262,7 +1101,12 @@ impl SourceFanout {
         Ok(report)
     }
 
-    fn offer_ordered_dd(&mut self, now: Instant, high: u64) -> Offers {
+    fn offer_ordered_dd(
+        &mut self,
+        now: Instant,
+        high: u64,
+        identity: Option<&MediaIdentity<SharedPacket>>,
+    ) -> Offers {
         let mut report = Offers::default();
         let Some(evidence) = &mut self.evidence else {
             return report;
@@ -1285,10 +1129,7 @@ impl SourceFanout {
                 .map_or(0, |proof| position.saturating_sub(proof.start.max(next)));
             let omitted = position > next && skipped == position.saturating_sub(next);
             let padding_only = position > next
-                && self
-                    .media_identity
-                    .as_ref()
-                    .is_some_and(|identity| identity.covers_padding(next..position));
+                && identity.is_some_and(|identity| identity.covers_padding(next..position));
             if position != next
                 && !omitted
                 && !padding_only
@@ -1304,26 +1145,14 @@ impl SourceFanout {
                 continue;
             }
             let qualified = evidence
-                .qualify_position(
-                    position,
-                    &frozen.packet.image,
-                    self.media_identity.as_deref(),
-                    frozen.omitted,
-                )
+                .qualify_position(position, &frozen.packet.image, identity, frozen.omitted)
                 .ok()
                 .flatten();
-            if self.emission.selects_dd_encoding() {
-                report.dd_sample.record(
-                    position,
-                    qualified.as_ref(),
-                    Some(evidence),
-                    self.emission,
-                    frozen.packet.image.payload().len(),
-                );
-            }
             if let Some(facts) = qualified
                 .as_ref()
-                .and_then(|dd| dd_structure(self.emission, dd))
+                .filter(|_| self.emission.selects_dd_encoding())
+                .and_then(measurement_evidence)
+                .and_then(|dd| dd_structure(self.emission.profile(), dd))
             {
                 report.dd_structure = Some(facts);
             }

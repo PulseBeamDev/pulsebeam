@@ -38,7 +38,8 @@ use crate::{
 };
 
 mod history;
-use history::History;
+pub(crate) use history::{DecodeTargetRateContext, DecodeTargetSample};
+use history::{History, Measurement};
 
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
 // keep the final ingress slot available to the packet that fills a hole.
@@ -298,6 +299,11 @@ impl std::fmt::Debug for Source {
 }
 
 impl Source {
+    #[cfg(test)]
+    pub(crate) fn available_ingress(&self) -> usize {
+        self.0.scope.available.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn profile(&self) -> Profile {
         match self.0.format {
             SourceFormat::Rtp(profile) => profile,
@@ -438,6 +444,7 @@ impl Drop for Publisher {
 )]
 pub(crate) struct RefreshSignal {
     pending: Sender<Weak<Authority>>,
+    measurements: Option<Sender<Measurement>>,
     wake: Waker,
 }
 
@@ -447,19 +454,32 @@ pub(crate) struct RefreshSignal {
 )]
 pub(crate) struct RefreshInbox {
     inbox: Receiver<Weak<Authority>>,
+    measurements: Option<Receiver<Measurement>>,
     deferred: Option<Weak<Authority>>,
 }
 
 impl RefreshInbox {
-    pub(crate) fn channel(wake: Waker) -> (RefreshSignal, Self) {
+    pub(crate) fn channel(wake: Waker, measure: bool) -> (RefreshSignal, Self) {
+        let (measurements, reports) = measure
+            .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
+            .unzip();
         let (pending, inbox) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
         (
-            RefreshSignal { pending, wake },
+            RefreshSignal {
+                pending,
+                wake,
+                measurements,
+            },
             Self {
                 inbox,
+                measurements: reports,
                 deferred: None,
             },
         )
+    }
+
+    pub(crate) fn measurement(&mut self) -> Option<Measurement> {
+        self.measurements.as_mut()?.try_recv().ok()
     }
 
     pub(crate) fn take(&mut self, unix_now: u64, defer: impl FnOnce() -> bool) -> bool {
@@ -1173,10 +1193,11 @@ impl Driver {
         // A settled hole cannot be repaired by a later primary. Neither
         // reordering within the window nor pressure alone warrants refresh.
         let gap = released && publication.history.has_gap_before(packet.position);
-        let Ok(dd) = publication
-            .history
-            .observe(&packet, !publication.matches.is_empty())
-        else {
+        let Ok(dd) = publication.history.observe(
+            &packet,
+            !publication.matches.is_empty(),
+            publication.source.0.refresh.as_ref(),
+        ) else {
             return;
         };
         if publication.matches.is_empty() {

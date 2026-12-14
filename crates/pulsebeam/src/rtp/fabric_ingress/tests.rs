@@ -455,17 +455,10 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
 
 #[test]
 fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
-    for peer_repair in [false, true] {
-        prove_endpoint_identity(peer_repair);
-    }
-}
-
-fn prove_endpoint_identity(peer_repair: bool) {
-    use crate::route::fabric::local::{Emission, Rejection, SourceFanout};
+    use pulsebeam_core::fabric::media_source::Admission;
     use pulsebeam_runtime::time::{Duration, Instant as ShardInstant};
 
-    let mut fanout = SourceFanout::new(Emission::new(Profile::H264, &[]).unwrap());
-    let identity = MediaIdentity::new(
+    let mut identity = MediaIdentity::new(
         Profile::H264,
         Anchors::default(),
         Limits {
@@ -475,121 +468,91 @@ fn prove_endpoint_identity(peer_repair: bool) {
         },
     )
     .unwrap();
-    assert!(fanout.bind_media_identity(identity));
-    let mut participants = slotmap::SlotMap::with_key();
-    let destination = participants.insert(());
-    let branch = fanout
-        .install_branch(destination, Emission::new(Profile::H264, &[]).unwrap())
-        .unwrap();
     let now = ShardInstant::now();
     let input =
-        |arrival: ShardInstant, sequence, bytes: Option<&[u8]>, protected_bytes| MediaIngress {
+        |arrival: ShardInstant, sequence, payload: &'static [u8], protected_bytes| MediaIngress {
             arrival: arrival.into(),
             ready_at: arrival.into(),
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),
-            media: bytes.map(|payload| OwnedCopy {
-                bytes: payload.into(),
+            media: Normalized {
+                payload,
                 marker: true,
                 timestamp: 30,
                 is_repair: false,
                 extensions: ArrayVec::new(),
                 extension_width: None,
-            }),
-        };
-    let (packet, fresh, report) = fanout
-        .offer_endpoint_media(
-            now,
-            &input(now, u16::MAX, Some(b"original"), 100),
-            peer_repair,
-            |arrival, _| {
-                assert_eq!(arrival, now);
-                0x7123_4567
             },
-        )
+        };
+    let Admission::Media {
+        packet,
+        first: true,
+        ..
+    } = input(now, u16::MAX, b"original", 100)
+        .admit(&mut identity, now, |arrival, _| {
+            assert_eq!(arrival, now);
+            0x7123_4567
+        })
         .unwrap()
-        .unwrap();
-    assert!(fresh);
-    let position = packet.position;
-    assert_eq!(position, u64::from(u16::MAX));
-    assert_eq!(report.enqueued, 1);
-    let first = packet.image.payload().as_ptr();
+    else {
+        panic!("missing first image")
+    };
     let retry = now.checked_add(Duration::from_millis(1)).unwrap();
-    let (duplicate, fresh, report) = fanout
-        .offer_endpoint_media(
-            retry,
-            &input(retry, u16::MAX, Some(b"original"), 110),
-            peer_repair,
-            |_, _| panic!("duplicate must not advance publisher clock"),
-        )
+    let no_sample = |_, _| panic!("only the first copy can advance the clock");
+    let Admission::Media {
+        packet: duplicate,
+        first: false,
+        ..
+    } = input(retry, u16::MAX, b"original", 110)
+        .admit(&mut identity, retry, no_sample)
         .unwrap()
-        .unwrap();
-    assert!(!fresh);
-    assert_eq!(duplicate.image.payload().as_ptr(), first);
-    assert_eq!(report.duplicates, 1);
-    let transit = fanout.transit(position).unwrap();
-    assert_eq!(transit.work.arrival(), now);
-    assert_eq!(transit.packet.header().timestamp, 0x7123_4567);
-    assert_eq!(transit.packet.payload().as_ptr(), first);
-    assert_eq!(
-        transit.packet.source_protected_bytes(),
-        NonZeroU16::new(100)
+    else {
+        panic!("missing duplicate")
+    };
+    assert!(std::ptr::eq(packet.as_ref(), duplicate.as_ref()));
+    assert_eq!(packet.position, u64::from(u16::MAX));
+    assert_eq!(packet.arrival, now);
+    assert_eq!(packet.image.header().timestamp, 0x7123_4567);
+    assert_eq!(packet.image.source_protected_bytes(), NonZeroU16::new(100));
+    let mut peer = crate::route::fabric::local::SourceFanout::new(
+        crate::route::fabric::local::Emission::new(Profile::H264, &[]).unwrap(),
     );
-
+    peer.offer_export(now, packet.clone(), now.into(), &identity)
+        .unwrap();
+    assert!(matches!(
+        input(retry, 3, &[], 0).admit(&mut identity, retry, no_sample),
+        Ok(Admission::Padding)
+    ));
+    assert!(matches!(
+        input(retry, u16::MAX, b"original", 100).admit(&mut identity, retry, no_sample),
+        Err(Rejected::Stale)
+    ));
+    let later = now.checked_add(Duration::from_millis(121)).unwrap();
+    let (original, expiry) = peer
+        .cached_peer_media(packet.position, None, later)
+        .unwrap();
+    assert_eq!(original.payload().as_ptr(), packet.image.payload().as_ptr());
     assert!(
-        fanout
-            .offer_endpoint_media(
-                retry,
-                &input(retry, 3, None, 0),
-                peer_repair,
-                |_, _| panic!("padding is not a clock sample")
-            )
-            .unwrap()
+        peer.cached_peer_media(packet.position, None, expiry)
             .is_none()
     );
-    if peer_repair {
-        let later = now.checked_add(Duration::from_millis(121)).unwrap();
-        let (original, expiry) = fanout.cached_peer_media(position, None, later).unwrap();
-        assert_eq!(original.payload().as_ptr(), first);
-        assert!(fanout.cached_peer_media(position, None, expiry).is_none());
-        assert!(fanout.take(later, branch, destination).is_none());
-    } else {
-        assert!(fanout.transit(position).is_none());
-        assert!(fanout.take(retry, branch, destination).is_none());
-    }
     assert!(matches!(
-        fanout.offer_endpoint_media(
-            retry,
-            &input(retry, u16::MAX, Some(b"original"), 100),
-            peer_repair,
-            |_, _| panic!("stale packet must not advance publisher clock"),
-        ),
-        Err(Rejection::Stale)
+        input(retry, 4, b"new", 120).admit(&mut identity, retry, |arrival, _| {
+            assert_eq!(arrival, retry);
+            0x7123_4568
+        }),
+        Ok(Admission::Media {
+            first: true,
+            sequence: 65540,
+            ..
+        })
     ));
-    let (packet, fresh, _) = fanout
-        .offer_endpoint_media(
-            retry,
-            &input(retry, 4, Some(b"new"), 120),
-            peer_repair,
-            |arrival, _| {
-                assert_eq!(arrival, retry);
-                0x7123_4568
-            },
-        )
-        .unwrap()
-        .unwrap();
-    let position = packet.position;
-    assert!(fresh);
-    assert_eq!(position, 65_540);
     assert!(matches!(
-        fanout.offer_endpoint_media(
-            retry,
-            &input(retry, 4, Some(b"changed"), 120),
-            peer_repair,
-            |_, _| panic!("conflicting packet must not advance publisher clock")
-        ),
-        Err(Rejection::Conflict)
+        input(retry, 4, b"changed", 120).admit(&mut identity, retry, no_sample),
+        Err(Rejected::Conflict)
     ));
-    assert!(fanout.transit(position).is_none());
-    assert!(fanout.take(retry, branch, destination).is_none());
+    assert!(matches!(
+        input(retry, 5, b"later", 120).admit(&mut identity, retry, no_sample),
+        Err(Rejected::Fenced)
+    ));
 }

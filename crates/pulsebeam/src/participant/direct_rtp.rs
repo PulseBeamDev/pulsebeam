@@ -143,12 +143,20 @@ impl Inbox {
             let Some(expires) = delivery.packet.live_deadline() else {
                 continue;
             };
-            if now < delivery.packet.arrival
-                || now >= expires
+            if now >= expires
                 || !delivery.authority.is_live_at(unix_now)
                 || !owner.direct_native_rtp_active(&delivery.authority)
             {
                 continue;
+            }
+            // Another worker can publish after this endpoint turn sampled its clock.
+            if now < delivery.packet.arrival {
+                let arrival = delivery.packet.arrival;
+                self.held = Some(delivery);
+                return Some(
+                    self.picture_deadline()
+                        .map_or(arrival, |due| arrival.min(due)),
+                );
             }
             let (mid, dependency_descriptors, selected) = match &mut binding.output {
                 Output::Media {

@@ -158,7 +158,7 @@ pub struct StreamStats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MeasuredTargetLadder {
-    pub(crate) context: crate::route::fabric::local::DecodeTargetRateContext,
+    pub(crate) context: crate::fabric::DecodeTargetRateContext,
     pub(crate) through: u64,
     pub(crate) heights: [u16; MAX_LADDER_TARGETS],
     pub(crate) payload_bps: [u32; MAX_LADDER_TARGETS],
@@ -385,10 +385,7 @@ pub struct StreamMonitor {
     cost_filter: RateFilter,
     stable_filter: RateFilter,
     target_rates: TargetRates,
-    fabric_target_context: Option<(
-        Option<crate::route::fabric::local::DecodeTargetRateContext>,
-        u64,
-    )>,
+    fabric_target_context: Option<(Option<crate::fabric::DecodeTargetRateContext>, u64)>,
 
     current_quality: StreamQuality,
     quality_transition_since: Option<Instant>,
@@ -528,9 +525,9 @@ impl StreamMonitor {
     pub(crate) fn measure_fabric_targets(
         &mut self,
         now: Instant,
-        sample: crate::route::fabric::local::DecodeTargetSample,
+        sample: crate::fabric::DecodeTargetSample,
     ) -> bool {
-        use crate::route::fabric::local::DecodeTargetSample;
+        use crate::fabric::DecodeTargetSample;
         if self.vla_inactive || self.stats.decode_target_count() < 2 {
             return false;
         }
@@ -1808,7 +1805,7 @@ mod test {
 
     #[test]
     fn fabric_costs_do_not_cross_structure_or_active_mask_changes() {
-        use crate::route::fabric::local::{DecodeTargetRateContext, DecodeTargetSample};
+        use crate::fabric::{DecodeTargetRateContext, DecodeTargetSample};
 
         let mut monitor = StreamMonitor::new(
             TrackKind::Video,

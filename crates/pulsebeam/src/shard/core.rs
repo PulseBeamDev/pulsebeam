@@ -7,9 +7,9 @@ use std::task::Context;
 
 use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
+use crate::route::fabric::local::{Emission, Offers};
 #[cfg(test)]
-use crate::route::fabric::local::OwnedPacket;
-use crate::route::fabric::local::{Emission, Offers, Rejection};
+use crate::route::fabric::local::{OwnedPacket, Rejection};
 use crate::rtp::fabric_egress::OutputEvidence;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
@@ -1718,21 +1718,15 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        let direct =
-            whip || matches!(
-                profile,
-                Profile::Opus | Profile::H264 | Profile::Av1 | Profile::ByteRecord
-            ) || emission.selects_dd_encoding();
-        if direct
-            && self.runtime.fabric.is_some()
+        if self.runtime.fabric.is_some()
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
             let channel = profile
                 .is_video()
                 .then(|| {
-                    self.fabric_wakes
-                        .register(owner.connection_id)
-                        .map(crate::fabric::RefreshInbox::channel)
+                    self.fabric_wakes.register(owner.connection_id).map(|wake| {
+                        crate::fabric::RefreshInbox::channel(wake, emission.selects_dd_encoding())
+                    })
                 })
                 .flatten();
             if !profile.is_video() || channel.is_some() {
@@ -1747,7 +1741,7 @@ impl ShardExecution {
                 }
             }
         }
-        if direct && self.runtime.fabric.is_some() && self.runtime.direct_source(source).is_none() {
+        if self.runtime.fabric.is_some() && self.runtime.direct_source(source).is_none() {
             if let Some(owner) = self.registry.resolve_mut(publisher) {
                 owner.detach_fabric_media_source(source);
             }
@@ -2687,7 +2681,7 @@ impl ShardExecution {
     ) -> Option<Instant> {
         let mut deadline: Option<Instant> = None;
         let sources = owner
-            .take_direct_refreshes(|source| {
+            .take_direct_refreshes(now, |source| {
                 let Some(until) = runtime.publisher_refresh_deadline(source, now) else {
                     return false;
                 };
@@ -2782,7 +2776,6 @@ impl ShardExecution {
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
         debug_assert!(budget > 0);
         use crate::shard::events::QueuedPublication;
-        let reference = self.global_clock.as_mut().and_then(|clock| clock.now(now));
         let mut processed = 0;
         while processed < budget {
             let Some(queued) = self.pipeline.pop_publication() else {
@@ -2790,46 +2783,17 @@ impl ShardExecution {
             };
             processed = processed.saturating_add(1);
             match queued {
-                QueuedPublication::FabricMedia {
+                QueuedPublication::MediaExport {
                     publisher,
                     source,
-                    input,
+                    packet,
+                    ready_at,
                 } => {
-                    if self.fabric_publisher_authorized(publisher, source) {
-                        match self.runtime.offer_fabric_media(
-                            source,
-                            publisher,
-                            now,
-                            &input,
-                            reference.as_ref(),
-                        ) {
-                            Ok(report) => {
-                                use crate::route::fabric::local::DecodeTargetSample;
-                                if (report.dd_structure.is_some()
-                                    || report.dd_sample != DecodeTargetSample::None)
-                                    && let Some((_, encoding)) =
-                                        self.runtime.fabric_dd_source(source)
-                                    && let Some(owner) = self.registry.resolve_mut(publisher)
-                                {
-                                    owner.measure_fabric_dd(
-                                        source,
-                                        encoding,
-                                        now,
-                                        report.dd_structure,
-                                        report.dd_sample,
-                                    );
-                                }
-                                self.drain_fabric_rtp(source, now);
-                                self.refresh_after_fabric_offer(source, now, &report);
-                            }
-                            Err(Rejection::Conflict) => {
-                                if let Some(owner) = self.registry.resolve_mut(publisher) {
-                                    owner.fence_fabric_media(source);
-                                }
-                                self.runtime.fence_local_fabric_source(source, publisher);
-                            }
-                            Err(_) => (),
-                        }
+                    if self.fabric_publisher_authorized(publisher, source)
+                        && let Ok(report) = self.runtime.export_media(source, now, packet, ready_at)
+                    {
+                        self.drain_fabric_rtp(source, now);
+                        self.refresh_after_fabric_offer(source, now, &report);
                     }
                     continue;
                 }
@@ -3327,7 +3291,7 @@ impl ShardExecution {
         };
         let refresh_deadline = Self::poll_direct_refreshes(&mut self.runtime, participant, now);
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
-        sink.media_clock = self.global_clock.as_ref();
+        sink.media_clock = self.global_clock.as_mut();
         let direct_deadline = participant.drain_direct_rtp(now);
         let deadline = participant
             .poll(now, &mut sink)

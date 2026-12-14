@@ -1,10 +1,100 @@
 use pulsebeam_core::{
-    dd::evidence::{FrameStatus, Frames, SourceContext},
-    fabric::ExtensionKind,
+    dd::evidence::{FrameStatus, Frames, Qualified, SourceContext},
+    fabric::{ExtensionKind, Profile},
     rtp_window::Receipts,
 };
 
-use super::{Dd, Packet};
+use super::{Dd, Packet, RefreshSignal};
+use crate::route::fabric::local::{dd_structure, spatial_filtered_marker};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecodeTargetRateContext {
+    pub(crate) structure_origin: u64,
+    pub(crate) active_targets: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DecodeTargetSample {
+    #[default]
+    None,
+    Unknown {
+        through: u64,
+    },
+    Measured {
+        context: DecodeTargetRateContext,
+        through: u64,
+        bytes: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
+        pictures: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
+    },
+}
+
+impl DecodeTargetSample {
+    fn record(
+        &mut self,
+        position: u64,
+        qualified: Option<&Qualified>,
+        source: &SourceContext,
+        profile: Profile,
+        payload_bytes: usize,
+    ) {
+        if let Self::Unknown { through } = self {
+            *through = (*through).max(position);
+            return;
+        }
+        let Some(qualified) = qualified else {
+            let through = match *self {
+                Self::Measured { through, .. } => through.max(position),
+                _ => position,
+            };
+            *self = Self::Unknown { through };
+            return;
+        };
+        let structure = (matches!(profile, Profile::Vp9 | Profile::Av1)
+            && qualified.descriptor.end_of_frame)
+            .then(|| source.structure_for(qualified))
+            .flatten();
+        let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+        let context = DecodeTargetRateContext {
+            structure_origin: qualified.structure_origin,
+            active_targets: qualified.active_targets,
+        };
+        use crate::rtp::monitor::MAX_LADDER_TARGETS;
+        let (mut bytes, mut pictures) = match *self {
+            Self::Measured {
+                context: previous,
+                bytes,
+                pictures,
+                ..
+            } if previous == context => (bytes, pictures),
+            _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
+        };
+        for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
+            if (qualified.active_targets & (1 << target)) != 0
+                && qualified.descriptor.is_in_decode_target(target)
+            {
+                *total = total.saturating_add(payload_bytes);
+                if let Ok(target) = u8::try_from(target)
+                    && spatial_filtered_marker(qualified, structure, target) == Some(true)
+                {
+                    *pictures = pictures.saturating_add(1);
+                }
+            }
+        }
+        *self = Self::Measured {
+            context,
+            through: position,
+            bytes,
+            pictures,
+        };
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub(crate) structure: Option<crate::rtp::normalize::StreamFacts>,
+    pub(crate) sample: DecodeTargetSample,
+}
 
 /// The forwarding frontier never rewinds. The bounded ledger distinguishes
 /// new late observations from same-position replays without retaining images.
@@ -13,6 +103,7 @@ pub(super) struct History {
     seen: Receipts<64>,
     context: SourceContext,
     frames: Frames,
+    pending: Measurement,
 }
 
 impl History {
@@ -27,6 +118,7 @@ impl History {
         &mut self,
         packet: &Packet,
         export_proof: bool,
+        feedback: Option<&RefreshSignal>,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
         let late = self.seen.highest().is_some_and(|high| position <= high);
@@ -49,10 +141,37 @@ impl History {
             let _ = self.context.observe(position, None);
             return Err(());
         };
+        let frame = qualified.as_ref().map_or(FrameStatus::Unresolved, |dd| {
+            self.frames.observe(position, dd)
+        });
+        if let Some(feedback) = feedback
+            && let Some(out) = &feedback.measurements
+        {
+            let resolved = qualified
+                .as_ref()
+                .filter(|_| matches!(frame, FrameStatus::Resolved(_)));
+            let profile = packet.image.header().profile;
+            if let Some(structure) = resolved.and_then(|dd| dd_structure(profile, dd)) {
+                self.pending.structure = Some(structure);
+            }
+            self.pending.sample.record(
+                position,
+                resolved,
+                &self.context,
+                profile,
+                packet.image.payload().len(),
+            );
+            // A slow owner coalesces counters, never packet images or a backlog of observations.
+            match out.try_send(std::mem::take(&mut self.pending)) {
+                Ok(()) => feedback.wake.wake_by_ref(),
+                Err(pulsebeam_queue::TrySendError::Full(pending)) => self.pending = pending,
+                Err(pulsebeam_queue::TrySendError::Closed(_)) => (),
+            }
+        }
         let Some(qualified) = qualified else {
             return Ok(None);
         };
-        match self.frames.observe(position, &qualified) {
+        match frame {
             FrameStatus::Contradictory(_) => Err(()),
             FrameStatus::Unresolved => Ok(None),
             FrameStatus::Resolved(frame) => Ok(if export_proof {

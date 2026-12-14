@@ -328,10 +328,10 @@ impl RtpIngress {
         self.identity.take()
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<'a>(
         &self,
-        packet: AuthenticatedRtp<'_>,
-    ) -> Result<Option<MediaIngress>, DropReason> {
+        packet: AuthenticatedRtp<'a>,
+    ) -> Result<Option<MediaIngress<'a>>, DropReason> {
         // The receiver may omit all extensions and use a full SRTP tag even
         // when the unseen source primary is reconstructed from RTX.
         if self.profile == Profile::Av1 && !packet.has_direct_full_tag_protection() {
@@ -345,20 +345,18 @@ impl RtpIngress {
             .flatten()
             .and_then(|bytes| u16::try_from(bytes).ok())
             .and_then(NonZeroU16::new);
-        self.normalize_packet(packet)?
-            .map(|(sequence, input)| {
-                MediaIngress::from_normalized(
-                    arrival,
-                    ready_at,
-                    primary_index.map_or(
-                        Position::LowSequence(sequence),
-                        Position::AuthenticatedPrimary,
-                    ),
-                    protected_bytes,
-                    input,
-                )
-            })
-            .transpose()
+        Ok(self
+            .normalize_packet(packet)?
+            .map(|(sequence, media)| MediaIngress {
+                arrival,
+                ready_at,
+                position: primary_index.map_or(
+                    Position::LowSequence(sequence),
+                    Position::AuthenticatedPrimary,
+                ),
+                protected_bytes,
+                media,
+            }))
     }
 
     fn normalize_packet<'a>(
@@ -428,88 +426,45 @@ impl RtpIngress {
     }
 }
 
-pub(crate) struct MediaIngress {
-    pub arrival: Instant,
+pub(crate) struct MediaIngress<'a> {
+    arrival: Instant,
     pub ready_at: Instant,
-    pub position: Position,
-    pub protected_bytes: Option<NonZeroU16>,
-    media: Option<OwnedCopy>,
+    position: Position,
+    protected_bytes: Option<NonZeroU16>,
+    media: Normalized<'a>,
 }
 
-struct OwnedCopy {
-    // Extension values in order, followed by the payload, in a single allocation.
-    bytes: Box<[u8]>,
-    is_repair: bool,
-    marker: bool,
-    timestamp: u32,
-    extensions: ArrayVec<(ExtensionKind, u8), 8>,
-    extension_width: Option<ExtensionWidth>,
-}
-impl MediaIngress {
-    fn from_normalized(
-        arrival: Instant,
-        ready_at: Instant,
-        position: Position,
-        protected_bytes: Option<NonZeroU16>,
-        input: Normalized<'_>,
-    ) -> Result<Self, DropReason> {
-        let media = if input.payload.is_empty() {
-            None
-        } else {
-            let size = input
-                .extensions
-                .iter()
-                .fold(input.payload.len(), |size, e| {
-                    size.saturating_add(e.value.len())
-                });
-            let mut bytes = Vec::with_capacity(size);
-            let mut extensions = ArrayVec::new();
-            for e in input.extensions {
-                let len = u8::try_from(e.value.len()).map_err(|_| DropReason::ExtensionForm)?;
-                extensions.push((e.kind, len));
-                bytes.extend_from_slice(e.value);
-            }
-            bytes.extend_from_slice(input.payload);
-            Some(OwnedCopy {
-                bytes: bytes.into_boxed_slice(),
-                is_repair: input.is_repair,
-                marker: input.marker,
-                timestamp: input.timestamp,
-                extensions,
-                extension_width: input.extension_width,
-            })
-        };
-        Ok(Self {
-            arrival,
-            ready_at,
-            position,
-            protected_bytes,
-            media,
-        })
+impl MediaIngress<'_> {
+    pub(crate) fn input(&self) -> Input<'_> {
+        self.media.as_input()
     }
 
-    pub(crate) fn with_input<T>(&self, admit: impl FnOnce(Input<'_>) -> T) -> T {
-        let Some(media) = &self.media else {
-            return admit(Input::PrimaryPadding);
-        };
-        let mut payload = media.bytes.as_ref();
-        let extensions: ArrayVec<_, 8> = media
-            .extensions
-            .iter()
-            .map(|&(kind, len)| {
-                let (value, rest) = payload.split_at(usize::from(len));
-                payload = rest;
-                Extension { kind, value }
-            })
-            .collect();
-        admit(Input::Media(MediaCopy {
-            is_repair: media.is_repair,
-            marker: media.marker,
-            timestamp: media.timestamp,
-            payload,
-            extensions: &extensions,
-            extension_width: media.extension_width,
-        }))
+    pub(crate) fn admit(
+        &self,
+        identity: &mut MediaIdentity<crate::fabric::SharedPacket>,
+        now: pulsebeam_runtime::time::Instant,
+        assign_timestamp: impl FnOnce(pulsebeam_runtime::time::Instant, u32) -> u32,
+    ) -> Result<
+        pulsebeam_core::fabric::media_source::Admission<crate::fabric::SharedPacket>,
+        Rejected,
+    > {
+        identity.admit_with(
+            now.into(),
+            self.arrival,
+            self.position,
+            self.input(),
+            |sequence, packet| {
+                let arrival = pulsebeam_runtime::time::Instant::from_std(self.arrival);
+                let timestamp = assign_timestamp(arrival, packet.header().timestamp);
+                let packet = packet.with_admitted_media_timestamp(timestamp);
+                let packet = match self.protected_bytes {
+                    Some(bytes) => packet.with_source_protected_bytes(bytes),
+                    None => packet,
+                };
+                crate::fabric::Packet::local(packet, sequence, arrival).into()
+            },
+            |packet| &packet.image,
+        )
     }
 }
 
@@ -531,7 +486,6 @@ struct Normalized<'a> {
     extension_width: Option<ExtensionWidth>,
 }
 
-#[cfg(test)]
 impl Normalized<'_> {
     fn as_input(&self) -> Input<'_> {
         if self.payload.is_empty() {

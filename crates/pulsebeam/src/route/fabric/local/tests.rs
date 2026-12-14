@@ -516,13 +516,33 @@ fn stale_filtered_head_fences_live_continuation_until_fresh_entry() {
 
 #[test]
 fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exist() {
+    use crate::fabric::{Control, DecodeTargetRateContext, DecodeTargetSample, RefreshInbox};
     use pulsebeam_core::dd::{
         DecodeTargetIndication::{NotPresent, Switch},
         DependencyDescriptor, FrameDependencyTemplate, RenderResolution,
         TemplateDependencyStructure,
     };
-    let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
-    let mut fanout = SourceFanout::new(emission);
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+    let (_, actor, driver) = Control::fixture(
+        crate::entity::ConnectionId::new()
+            .fixture_publication(pulsebeam_core::identity::TrackKind::Video, "spatial"),
+    );
+    let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), true);
+    let publisher = actor.publisher(Profile::Vp9, None, Some(signal)).unwrap();
+    let mut measure = |position, packet| {
+        publisher.publish(Packet::local(packet, position, Instant::now()).into());
+        assert!(
+            pin!(&mut service)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        inbox.measurement().unwrap()
+    };
     let base = FrameDependencyTemplate {
         dtis: [Switch, Switch].into_iter().collect(),
         ..Default::default()
@@ -550,7 +570,6 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
         .collect(),
         ..Default::default()
     };
-    let now = Instant::now();
     let mut writer = DependencyDescriptorWriter::new();
     for (index, template, bytes) in [(0, base, [6, 6, 0]), (1, upper, [0, 6, 0])] {
         let packet = write_dd_test_packet(
@@ -568,11 +587,9 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
                 ..Default::default()
             },
         );
-        let report = fanout
-            .offer(now, now, u64::from(100 + u32::from(index)), packet)
-            .unwrap();
+        let report = measure(100 + u64::from(index), packet);
         assert_eq!(
-            report.dd_sample,
+            report.sample,
             DecodeTargetSample::Measured {
                 context: DecodeTargetRateContext {
                     structure_origin: 100,
@@ -585,11 +602,10 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
         );
         assert_eq!(
             report
-                .dd_structure
+                .structure
                 .map(|facts| (facts.decode_target_heights, facts.temporal_only)),
             (index == 0).then_some((Some([180, 360, 0]), Some(false)))
         );
-        assert_eq!(report.enqueued, 0);
     }
 
     // A replacement structure can retain its render size while changing
@@ -612,11 +628,7 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
             ..Default::default()
         },
     );
-    let facts = fanout
-        .offer(now, now, 102, packet)
-        .unwrap()
-        .dd_structure
-        .unwrap();
+    let facts = measure(102, packet).structure.unwrap();
     assert_eq!(facts.temporal_only, Some(true));
     assert_eq!(facts.decode_targets, Some(2));
     assert_eq!(facts.decode_target_heights, Some([180, 180, 0]));
@@ -1069,19 +1081,6 @@ fn ordered_filter_compacts_only_qualified_omissions() {
         let packet = dd_test_packet(&mut writer, u32::from(sequence), sequence, attach, omit);
         let report = fanout.offer(now, now, u64::from(sequence), packet).unwrap();
         assert_eq!(report.omitted, usize::from(omit));
-        let selected_bytes = if omit { 0 } else { 6 };
-        assert_eq!(
-            report.dd_sample,
-            DecodeTargetSample::Measured {
-                context: DecodeTargetRateContext {
-                    structure_origin: 100,
-                    active_targets: 1
-                },
-                through: u64::from(sequence),
-                bytes: [selected_bytes, 0, 0],
-                pictures: [0; 3],
-            }
-        );
     }
     let take = |fanout: &mut SourceFanout, at, expected| {
         assert_eq!(

@@ -246,7 +246,10 @@ fn is_direct_rtp(
                     && (video.guarantees_video_dd
                         || video.format.as_ref().is_some_and(|format| {
                             format.mime_type.eq_ignore_ascii_case("video/av1")
-                                || matches!(format.known_codec(), Some(Codec::H264(_)))
+                                || matches!(
+                                    format.known_codec(),
+                                    Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
+                                )
                         }))
             }
             Track::Data(data) => {
@@ -3086,7 +3089,9 @@ mod tests {
             (Profile::H264, false),
             (Profile::H264, true),
             (Profile::Av1, false),
+            (Profile::Vp8, false),
             (Profile::Vp8, true),
+            (Profile::Vp9, false),
             (Profile::Vp9, true),
             (Profile::Av1, true),
         ] {

@@ -110,7 +110,7 @@ fn restrict(mut ladder: MeasuredTargetLadder, bps: u32) -> MeasuredTargetLadder 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::fabric::local::DecodeTargetRateContext;
+    use crate::fabric::DecodeTargetRateContext;
 
     #[test]
     fn budget_filters_measured_cost_but_retains_base_by_geometry() {

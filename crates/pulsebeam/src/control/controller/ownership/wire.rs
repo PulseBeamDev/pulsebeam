@@ -600,7 +600,7 @@ mod tests {
         video.format = CodecFormat::stock("video/vp9");
         assert!(matches!(encode(&endpoints, bare_vp9), Err(Error::Invalid)));
         let ladder = crate::rtp::monitor::MeasuredTargetLadder {
-            context: crate::route::fabric::local::DecodeTargetRateContext {
+            context: crate::fabric::DecodeTargetRateContext {
                 structure_origin: vp9.sequence_anchor,
                 active_targets: 0b101,
             },

@@ -238,16 +238,18 @@ impl BoundFabricIngress {
 
     fn input(
         &mut self,
+        now: Instant,
         rtp: pulsebeam_rtc::AuthenticatedRtp<'_>,
         events: &mut impl ParticipantSink,
-    ) {
+    ) -> Result<(), crate::route::fabric::local::Rejection> {
         if !rtp.is_repair && !rtp.wire_payload().is_empty() {
             self.loss_measurement
                 .observe_primary(rtp.wire_header().sequence);
         }
         if let Ok(Some(input)) = self.ingress.prepare(rtp) {
-            events.publish_fabric_media(self.publisher_source, input);
+            events.publish_fabric_media(self.publisher_source, now, input)?;
         }
+        Ok(())
     }
 }
 
@@ -1603,16 +1605,31 @@ impl Connection {
 
     pub(crate) fn take_direct_refreshes<'a>(
         &'a mut self,
+        now: Instant,
         mut defer: impl FnMut(FabricSourceHandle) -> bool + 'a,
     ) -> impl Iterator<Item = FabricSourceHandle> + 'a {
         let unix_now = native_data::unix_now();
+        let native_rtp = &self.native_rtp;
+        let upstream = &mut self.upstream;
+        let fenced = &self.fenced_fabric_sources;
         self.media_ingress.values_mut().filter_map(move |binding| {
             let source = binding.publisher_source;
-            binding
-                .direct_refresh
-                .as_mut()?
-                .take(unix_now, || defer(source))
-                .then_some(source)
+            let inbox = binding.direct_refresh.as_mut()?;
+            if !fenced.contains(&source)
+                && let Some(measurement) = inbox.measurement()
+                && let Some(encoding) = binding.ingress.source_encoding()
+                && let Some(slot) = native_rtp.fabric_measurement_slot(*encoding.primary)
+                && let Some(track) = upstream.track_mut(slot)
+            {
+                track.monitor.measure_fabric_dd(
+                    encoding.primary,
+                    encoding.rid,
+                    now,
+                    measurement.structure,
+                    measurement.sample,
+                );
+            }
+            inbox.take(unix_now, || defer(source)).then_some(source)
         })
     }
 
@@ -1629,6 +1646,7 @@ impl Connection {
             && self.media_ingress_authorized()
     }
 
+    #[cfg(test)]
     pub(crate) fn fence_fabric_media(&mut self, source: FabricSourceHandle) {
         self.fenced_fabric_sources.insert(source);
     }
@@ -1653,28 +1671,6 @@ impl Connection {
             .measured_fabric_ladder(encoding.primary, encoding.rid)
     }
 
-    pub(crate) fn measure_fabric_dd(
-        &mut self,
-        source: FabricSourceHandle,
-        encoding: crate::route::fabric::RtpSourceEncoding,
-        now: Instant,
-        facts: Option<crate::rtp::normalize::StreamFacts>,
-        sample: crate::route::fabric::local::DecodeTargetSample,
-    ) {
-        let primary = *encoding.primary;
-        if self
-            .media_ingress
-            .get(&primary)
-            .is_some_and(|binding| binding.publisher_source == source)
-            && let Some(slot) = self.native_rtp.fabric_measurement_slot(primary)
-            && let Some(track) = self.upstream.track_mut(slot)
-        {
-            track
-                .monitor
-                .measure_fabric_dd(encoding.primary, encoding.rid, now, facts, sample);
-        }
-    }
-
     pub(crate) fn detach_fabric_media_source(&mut self, source: FabricSourceHandle) {
         self.retain_media_ingress(|binding| binding.publisher_source != source);
     }
@@ -1696,18 +1692,22 @@ impl Connection {
                 .is_some_and(|expiry| expiry.is_expired_at(native_data::unix_now()))
     }
 
-    fn poll_transport(&mut self, events: &mut impl ParticipantSink) -> TransportPollOutput {
+    fn poll_transport(
+        &mut self,
+        now: Instant,
+        events: &mut impl ParticipantSink,
+    ) -> TransportPollOutput {
         if let Some(clock) = events.media_clock() {
             self.transport.set_sender_report_time(clock);
         }
-        if self.media_ingress.is_empty() || !self.media_ingress_authorized() {
+        if self.media_ingress.is_empty() || !self.fabric_io_authorized() {
             return self.transport.poll_output(None);
         }
         let upstream = &self.upstream;
         let native_rtp = &self.native_rtp;
         let native_authorized = self.authorization_expiry.is_some();
         let ingress = &mut self.media_ingress;
-        let fenced = &self.fenced_fabric_sources;
+        let fenced = &mut self.fenced_fabric_sources;
         let mut observer = |rtp: pulsebeam_rtc::AuthenticatedRtp<'_>| {
             let Some(binding) = ingress.get_mut(&rtp.primary_ssrc) else {
                 return;
@@ -1739,8 +1739,12 @@ impl Connection {
                         .slot_for_mid(mid)
                         .is_some_and(|(_, publication)| publication == binding.publication)
             };
-            if authorized {
-                binding.input(rtp, events);
+            if authorized
+                && let Err(crate::route::fabric::local::Rejection::Conflict) =
+                    binding.input(now, rtp, events)
+            {
+                fenced.insert(binding.publisher_source);
+                events.fence_fabric_source(binding.publisher_source);
             }
         };
         self.transport.poll_output(Some(&mut observer))
@@ -1757,7 +1761,7 @@ impl Connection {
                 return RtcDrainResult::Pending;
             }
             *work_budget = work_budget.saturating_sub(1);
-            match self.poll_transport(events) {
+            match self.poll_transport(now, events) {
                 TransportPollOutput::Pending => return RtcDrainResult::Pending,
                 TransportPollOutput::Timeout(deadline) => {
                     return RtcDrainResult::Quiescent(deadline);
@@ -2771,6 +2775,7 @@ mod upstream_route_table_tests {
             Some(current),
         );
         let _ = connection.poll_transport(
+            Instant::now(),
             &mut crate::participant::event::test_utils::MockParticipantSink::default(),
         );
         assert!(

@@ -102,12 +102,14 @@ struct FabricSource {
     ingress: FabricIngress,
     fanout: SourceFanout,
     direct_publisher: Option<crate::fabric::Publisher>,
-    publisher_clock: Option<Box<crate::rtp::publisher_clock::PublisherClock>>,
-    publisher_timing: Option<(
-        u64,
-        pulsebeam_runtime::time::Instant,
-        pulsebeam_clock::domain::Projection,
-    )>,
+    media: Option<Box<EndpointMedia>>,
+}
+
+struct EndpointMedia {
+    identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
+    clock: Option<crate::rtp::publisher_clock::PublisherClock>,
+    latest: Option<(u64, Instant)>,
+    timing: Option<(Instant, pulsebeam_clock::domain::Projection)>,
 }
 
 struct NetworkMediaRepair {
@@ -527,8 +529,7 @@ impl ShardRuntime {
                 },
                 fanout: SourceFanout::new(emission),
                 direct_publisher: None,
-                publisher_clock: None,
-                publisher_timing: None,
+                media: None,
             },
         );
         bound.media.insert_fabric(source);
@@ -700,8 +701,7 @@ impl ShardRuntime {
                 },
                 fanout: SourceFanout::new(emission),
                 direct_publisher: None,
-                publisher_clock: None,
-                publisher_timing: None,
+                media: None,
             },
         );
         bound.media.insert_fabric(source);
@@ -892,8 +892,7 @@ impl ShardRuntime {
                     },
                     fanout,
                     direct_publisher: None,
-                    publisher_clock: None,
-                    publisher_timing: None,
+                    media: None,
                 },
             );
             track.media.insert_fabric(source);
@@ -1450,13 +1449,20 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
     ) -> Option<crate::shard_update::PublisherPosition> {
         let source = self.fabric_sources.get(&source)?;
-        let sequence = source.fanout.live_sequence_anchor(now)?;
-        let timing = source.publisher_timing.and_then(|(position, at, timing)| {
-            (position == sequence
-                && now.checked_duration_since(at)?
+        let (sequence, timing) = if let Some(media) = &source.media {
+            let (position, arrival) = media.latest?;
+            if now.checked_duration_since(arrival)? >= crate::route::fabric::local::MAX_AGE {
+                return None;
+            }
+            let timing = media.timing.and_then(|(at, timing)| {
+                (now.checked_duration_since(at)?
                     < crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-                .then_some(timing)
-        });
+                    .then_some(timing)
+            });
+            (position, timing)
+        } else {
+            (source.fanout.live_sequence_anchor(now)?, None)
+        };
         Some(crate::shard_update::PublisherPosition {
             sequence,
             timing,
@@ -1791,6 +1797,7 @@ impl ShardRuntime {
         let since = interest.since;
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.track != track
+            || bound.direct_publisher.is_some()
             || match &bound.ingress {
                 FabricIngress::Shard {
                     subscriptions_through,
@@ -1945,7 +1952,10 @@ impl ShardRuntime {
         else {
             return false;
         };
-        if participant != publisher || !bound.fanout.bind_media_identity(identity) {
+        if participant != publisher
+            || bound.media.is_some()
+            || identity.profile() != bound.fanout.emission().profile()
+        {
             return false;
         }
         use pulsebeam_core::fabric::Profile;
@@ -1956,8 +1966,8 @@ impl ShardRuntime {
             }
             Profile::Data => return false,
         };
-        if let Some((now, reference)) = reference
-            && let Ok(clock) = crate::rtp::publisher_clock::PublisherClock::admit(
+        let clock = reference.and_then(|(now, reference)| {
+            crate::rtp::publisher_clock::PublisherClock::admit(
                 Binding {
                     domain: DomainId(incarnation.get()),
                     generation: Generation(0),
@@ -1968,9 +1978,14 @@ impl ShardRuntime {
                 &reference,
                 deferred,
             )
-        {
-            bound.publisher_clock = Some(Box::new(clock));
-        }
+            .ok()
+        });
+        bound.media = Some(Box::new(EndpointMedia {
+            identity,
+            clock,
+            latest: None,
+            timing: None,
+        }));
         true
     }
 
@@ -1983,20 +1998,24 @@ impl ShardRuntime {
     ) {
         if let Some(bound) = self.fabric_sources.get_mut(&source)
             && bound.ingress.owner() == FabricOwner::Local(publisher)
-            && let Some(clock) = bound.publisher_clock.as_mut()
+            && let Some(clock) = bound.media.as_mut().and_then(|media| media.clock.as_mut())
         {
             let _ = clock.report(report, now);
         }
     }
 
-    pub(super) fn offer_fabric_media(
+    pub(super) fn publish_media(
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        input: &crate::rtp::fabric_ingress::MediaIngress,
+        now: Instant,
+        input: &crate::rtp::fabric_ingress::MediaIngress<'_>,
         reference: Option<&crate::clock::reference::Estimate>,
-    ) -> Result<Offers, Rejection> {
+    ) -> Result<Option<crate::fabric::SharedPacket>, Rejection> {
+        use pulsebeam_core::fabric::{
+            WireError,
+            media_source::{Admission, Rejected},
+        };
         let bound = self
             .fabric_sources
             .get_mut(&source)
@@ -2004,6 +2023,7 @@ impl ShardRuntime {
         let FabricIngress::Publisher {
             participant,
             publisher_sends,
+            destinations,
             ..
         } = &bound.ingress
         else {
@@ -2012,41 +2032,65 @@ impl ShardRuntime {
         if *participant != publisher {
             return Err(Rejection::Binding);
         }
-        let peer_repair = publisher_sends
-            .iter()
-            .any(|hop| now < hop.route.tx.expires() && hop.route.tx.is_live());
-        let clock = &mut bound.publisher_clock;
-        let mut assigned = None;
-        let Some((packet, first, mut report)) =
-            bound
-                .fanout
-                .offer_endpoint_media(now, input, peer_repair, |arrival, timestamp| {
-                    if let Some(clock) = clock {
-                        clock.sync_host_reference(now, reference);
-                        let sample = clock.assign_sample(0, timestamp, arrival, now);
-                        assigned = Some(sample);
-                        sample.timestamp
-                    } else {
-                        // Standalone shard fixtures may omit the node clock.
-                        // Never export an endpoint RTP coordinate as canonical.
-                        0
-                    }
-                })?
-        else {
-            return Ok(Offers::default());
+        let media = bound.media.as_mut().ok_or(Rejection::Binding)?;
+        let mut timing = None;
+        let admission = input.admit(&mut media.identity, now, |arrival, timestamp| {
+            let Some(clock) = &mut media.clock else {
+                return 0;
+            };
+            clock.sync_host_reference(now, reference);
+            let sample = clock.assign_sample(0, timestamp, arrival, now);
+            timing = sample.projection;
+            sample.timestamp
+        });
+        let packet = match admission {
+            Ok(Admission::Media {
+                first: true,
+                packet,
+                ..
+            }) => packet,
+            Ok(_) => return Ok(None),
+            Err(Rejected::Conflict) => return Err(Rejection::Conflict),
+            Err(Rejected::Wire(WireError::Oversize)) => {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
+                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
+                    .increment(1);
+                return Err(Rejection::Binding);
+            }
+            Err(_) => return Err(Rejection::Stale),
         };
-        let sequence = packet.position;
-        if let Some(sample) = assigned
-            && bound.fanout.live_sequence_anchor(now) == Some(sequence)
-        {
-            bound.publisher_timing = sample
-                .projection
-                .map(|(at, projection)| (sequence, at, projection));
+        if media.latest.is_none_or(|(high, _)| packet.position > high) {
+            media.latest = Some((packet.position, packet.arrival));
+            media.timing = timing;
         }
-        if first && let Some(publisher) = &bound.direct_publisher {
-            publisher.publish(packet);
+        if let Some(actor) = &bound.direct_publisher {
+            if publisher_sends.is_empty() && destinations.is_empty() {
+                actor.publish(packet);
+                return Ok(None);
+            }
+            actor.publish(packet.clone());
         }
-        Self::forward_publisher_branches(bound, now, sequence, &mut report);
+        Ok(Some(packet))
+    }
+
+    pub(super) fn export_media(
+        &mut self,
+        source: FabricSourceHandle,
+        now: Instant,
+        packet: crate::fabric::SharedPacket,
+        ready_at: std::time::Instant,
+    ) -> Result<Offers, Rejection> {
+        let bound = self
+            .fabric_sources
+            .get_mut(&source)
+            .ok_or(Rejection::Binding)?;
+        let media = bound.media.as_ref().ok_or(Rejection::Binding)?;
+        let position = packet.position;
+        let mut report = bound
+            .fanout
+            .offer_export(now, packet, ready_at, &media.identity)?;
+        Self::forward_publisher_branches(bound, now, position, &mut report);
         Ok(report)
     }
 

@@ -94,10 +94,11 @@ pub(super) enum QueuedPublication {
         source: crate::shard::router::FabricSourceHandle,
         packet: crate::fabric::SharedPacket,
     },
-    FabricMedia {
+    MediaExport {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
-        input: crate::rtp::fabric_ingress::MediaIngress,
+        packet: crate::fabric::SharedPacket,
+        ready_at: std::time::Instant,
     },
 }
 
@@ -209,12 +210,12 @@ pub struct PipelineSinkRef<'a> {
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
     runtime: Option<&'a mut super::router::ShardRuntime>,
-    pub(super) media_clock: Option<&'a crate::clock::reference::ShardClock>,
+    pub(super) media_clock: Option<&'a mut crate::clock::reference::ShardClock>,
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
-        self.media_clock
+        self.media_clock.as_deref()
     }
 
     #[inline]
@@ -399,13 +400,25 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
-        input: crate::rtp::fabric_ingress::MediaIngress,
-    ) {
-        self.pipeline.push_packet(QueuedPublication::FabricMedia {
-            publisher: self.key,
-            source,
-            input,
-        });
+        now: pulsebeam_runtime::time::Instant,
+        input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+    ) -> Result<(), crate::route::fabric::local::Rejection> {
+        let runtime = self
+            .runtime
+            .as_mut()
+            .ok_or(crate::route::fabric::local::Rejection::Binding)?;
+        let reference = self.media_clock.as_mut().and_then(|clock| clock.now(now));
+        if let Some(packet) =
+            runtime.publish_media(source, self.key, now, &input, reference.as_ref())?
+        {
+            self.pipeline.push_packet(QueuedPublication::MediaExport {
+                publisher: self.key,
+                source,
+                packet,
+                ready_at: input.ready_at,
+            });
+        }
+        Ok(())
     }
 
     fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation) {

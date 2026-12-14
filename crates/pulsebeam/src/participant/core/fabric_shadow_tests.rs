@@ -275,7 +275,7 @@ impl Pair {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
                 } else {
-                    connection.poll_transport(sink)
+                    connection.poll_transport(now, sink)
                 };
                 match output {
                     TransportPollOutput::Event(event) => {
@@ -1252,12 +1252,11 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
                 .unwrap();
                 assert_eq!(packet.wire_header().sequence, 99);
                 let input = binding.prepare(packet).unwrap().unwrap();
-                input.with_input(|input| {
-                    let pulsebeam_core::fabric::media_source::Input::Media(media) = input else {
-                        panic!("primary was padding")
-                    };
-                    assert_eq!(media.payload.len(), 1150);
-                });
+                let pulsebeam_core::fabric::media_source::Input::Media(media) = input.input()
+                else {
+                    panic!("primary was padding")
+                };
+                assert_eq!(media.payload.len(), 1150);
                 ingress = Some(binding);
             }),
         );
@@ -2387,7 +2386,7 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport(sink)
+                    publisher.poll_transport(now, sink)
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2660,7 +2659,7 @@ impl NativeParticipantUdp {
         });
         let _ = receiver.transport.receive_pending(self.now);
         for _ in 0..64 {
-            match receiver.poll_transport(&mut sink) {
+            match receiver.poll_transport(self.now, &mut sink) {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
@@ -3385,10 +3384,12 @@ async fn flush_direct_video(
     path: &mut crate::shard::core::DirectRtpFixture,
     sequence: u32,
 ) {
+    let before = path.available_ingress();
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
         tx.step_with_sink(sender, None, &mut sink);
-        if path.origin.flush(tx.clock.monotonic) != 0 {
+        path.origin.assert_no_export(tx.clock.monotonic);
+        if path.available_ingress() < before {
             pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
             return;
         }
@@ -3896,6 +3897,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 flush_direct_video(&mut tx, &mut path, seq).await;
                 path.drive_fabric();
                 rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+                assert!(path.origin.poll_refresh(tx.clock.monotonic));
                 let (owner, mut sink) = path.origin.with_sink();
                 owner.poll_slow(tx.clock.monotonic, &mut sink);
                 path.receiver()
@@ -3991,8 +3993,19 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
         }
         assert_eq!(tx.refresh.len(), 1);
         assert_eq!(tx.refresh[0].mid, tx_mid);
+        let before = tx
+            .clock
+            .monotonic
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
         publish_direct_video(&mut tx, &mut path, tx_mid, tx_pt, 100, None).await;
         path.drive_fabric();
+        let retry = path
+            .receiver()
+            .drain_direct_rtp(before)
+            .expect("a racing arrival must arm its own wake");
+        assert!(retry > before && retry <= tx.clock.monotonic);
+        assert!(path.handoff().is_none());
         pair.clock.monotonic = pair.clock.monotonic.max(Instant::now());
         assert!(
             path.receiver()
