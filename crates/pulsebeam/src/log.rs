@@ -87,7 +87,7 @@ pub(crate) struct RelayNode {
 #[derive(Clone, Copy)]
 pub(crate) struct RelayEvidence {
     pub(crate) local: RelayNode,
-    pub(crate) peer: Option<NodeId>,
+    pub(crate) peer: NodeId,
     pub(crate) link: NetworkId,
     pub(crate) label: NodeRouteKey,
     pub(crate) project: ProjectId,
@@ -99,7 +99,7 @@ impl RelayEvidence {
         tracing::info!(target: INCIDENT, event, project = %self.project,
             "pub" = %self.publication.publication_id(), kind = kind_code(self.publication.kind()),
             node = %self.local.node, incarnation = self.local.incarnation,
-            peer = self.peer.as_ref().map(tracing::field::display), epoch = self.link.epoch(),
+            peer = %self.peer, epoch = self.link.epoch(),
             label = u32::from_be_bytes(self.label.to_bytes()), destinations,
             direction = "forward");
     }

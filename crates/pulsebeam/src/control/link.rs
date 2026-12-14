@@ -3,13 +3,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use pulsebeam_core::identity::NodeId;
 use pulsebeam_link::{BindingId, Destination, LinkControl, NetworkId, PortId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::route::NodeRouteAddress;
-use crate::route::fabric::local::Emission;
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::CompiledRoute;
 pub(super) mod wan;
@@ -32,20 +30,9 @@ struct ReceiveTarget {
     scope: RouteScope,
 }
 
-pub(super) struct LiveReceiveSpec {
-    pub peer: NetworkId,
-    pub room: ProjectRoomKey,
-    pub publication: PublicationKey,
-    pub incarnation: std::num::NonZeroU64,
-    pub sequence_anchor: u64,
-    pub emission: Emission,
-    pub addresses: Vec<NodeRouteAddress>,
-}
-
 pub(super) struct Links {
     control: LinkControl<ShardFrame>,
     wan: HashMap<NetworkId, wan::WanPeer>,
-    peer_ids: HashMap<NetworkId, NodeId>,
     node: Option<RelayNode>,
     ports: Vec<PortId>,
     wan_writers: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
@@ -65,7 +52,6 @@ impl Links {
         Self {
             control,
             wan: HashMap::new(),
-            peer_ids: HashMap::new(),
             node: None,
             ports,
             wan_writers: Vec::new(),
@@ -85,10 +71,6 @@ impl Links {
         self.node = Some(node);
     }
 
-    pub(super) fn identify_peer(&mut self, link: NetworkId, node: NodeId) {
-        self.peer_ids.insert(link, node);
-    }
-
     pub(super) fn clock_origin(&self) -> Instant {
         self.clock_origin
     }
@@ -98,13 +80,16 @@ impl Links {
         if let Some(wan) = self.wan.remove(&peer) {
             wan.retire(&mut self.control);
         }
-        self.peer_ids.remove(&peer);
     }
 
-    pub(super) fn accepts_ownership(&self, peer: NetworkId) -> bool {
+    pub(super) fn accepts_ownership(
+        &self,
+        peer: NetworkId,
+        remote: crate::cluster::mesh::Member,
+    ) -> bool {
         self.wan
             .get(&peer)
-            .is_some_and(|wan| wan.carriage == wan::Carriage::Ownership)
+            .is_some_and(|wan| wan.remote == remote && wan.carriage == wan::Carriage::Ownership)
     }
 
     pub(super) fn relay_targets(

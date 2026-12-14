@@ -15,7 +15,10 @@ use crate::{
     cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
     control::{
         core::RoomPartitionPlacement,
-        link::{Links, LiveReceiveSpec, RouteScope, wan::WanLiveReceiveSpec},
+        link::{
+            Links, RouteScope,
+            wan::{ReceivePath, WanLiveReceiveSpec},
+        },
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
@@ -158,10 +161,10 @@ async fn prove_regional_lanes() {
                 mesh::LinkCost::Fixed(config.link_cost),
             )
             .unwrap();
+        let peer = &mut actor.provisioned_peers[0];
         assert!(matches!(
-            actor.provisioned_peers[0]
-                .transport
-                .open(actor.links.as_mut().unwrap(), nodes[other]),
+            peer.transport
+                .open(actor.links.as_mut().unwrap(), peer.mesh_member()),
             Err(LinkError::Closed)
         ));
         let (candidate, candidates) = mpsc::channel(1);
@@ -336,7 +339,7 @@ async fn prove_control_round_trip(
 fn open_media(actor: &mut ControllerActor) -> (NetworkId, PeerControl) {
     let peer = &mut actor.provisioned_peers[0];
     let links = actor.links.as_mut().unwrap();
-    let (network, lane) = peer.transport.open(links, peer.remote.0).unwrap();
+    let (network, lane) = peer.transport.open(links, peer.mesh_member()).unwrap();
     assert!(lane.is_ready());
     assert!(links.is_wan_peer(network));
     (network, lane)
@@ -371,27 +374,25 @@ async fn send_data(
         receipt,
     );
     commit.send(()).unwrap();
-    let spec = || WanLiveReceiveSpec {
-        live: LiveReceiveSpec {
-            peer: receiver_peer,
-            room,
-            publication,
-            incarnation: publisher.incarnation,
-            sequence_anchor: 0,
-            emission: publisher.emission,
-            addresses: vec![address],
-        },
-        canonical_ingress: receiver_peer,
-        start,
-        forms: 0,
-        offer_cut: None,
+    let source = WanSourceWindow {
+        room,
+        publisher,
+        sequence_anchor: 0,
+        window_start: start,
+        timing: None,
+        ladder: None,
+        origin: None,
         lineage: None,
-        regional: None,
-        routed: false,
-        protected: false,
+        offer_cut: None,
+    };
+    let spec = || WanLiveReceiveSpec {
+        peer: receiver_peer,
+        source,
+        addresses: vec![address],
+        canonical_ingress: receiver_peer,
+        path: ReceivePath::Provisioned(None),
         ordered: false,
         expires: deadline,
-        timing: None,
     };
     // The socket owner rejects receive installs until its DTLS path has a lease.
     // Retry only after a rejected install is reaped, not while one is pending.
@@ -417,17 +418,6 @@ async fn send_data(
     })
     .await
     .expect("pinned WAN receive window was not accepted");
-    let source = WanSourceWindow {
-        room,
-        publisher,
-        sequence_anchor: 0,
-        window_start: start,
-        timing: None,
-        ladder: None,
-        origin: None,
-        lineage: None,
-        offer_cut: None,
-    };
     // The receiver's lease does not order the sender's socket task.
     let tx = time::timeout(Duration::from_secs(2), async {
         loop {

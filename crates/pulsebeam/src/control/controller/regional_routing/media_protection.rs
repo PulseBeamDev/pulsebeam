@@ -19,7 +19,10 @@ use crate::{
                 relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
             },
         },
-        link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+        link::{
+            Links as MediaLinks,
+            wan::{ReceivePath, WanLiveReceiveSpec},
+        },
     },
     link::wan_host::{ParentSend, PendingTx, WanTx, WarmReceive},
     route::NodeRouteAddress,
@@ -180,7 +183,12 @@ impl Update {
 impl Input {
     fn stage(links: &mut MediaLinks, permit: Permit<'_>, hop: Hop, now: Instant) -> Option<Self> {
         let (ack, receive) = links
-            .stage_protected_wan_receive(hop.upstream.network, permit.source, permit.expires)
+            .stage_protected_wan_receive(
+                hop.upstream.network,
+                hop.upstream.link.member,
+                permit.source,
+                permit.expires,
+            )
             .ok()?;
         Some(Self::new(permit, hop, ack, receive, now))
     }
@@ -549,37 +557,16 @@ impl Input<()> {
         let window = actor.stage_peer_wan_live_receive(
             now,
             WanLiveReceiveSpec {
-                live: LiveReceiveSpec {
-                    peer: hop.upstream.network,
-                    room: source.room,
-                    publication: source.publisher.publication,
-                    incarnation: source.publisher.incarnation,
-                    sequence_anchor: source.sequence_anchor,
-                    emission: source.publisher.emission,
-                    addresses,
-                },
+                peer: hop.upstream.network,
+                source,
+                addresses,
                 canonical_ingress: canonical,
-                start: source.window_start,
-                forms: source.forms(),
-                offer_cut: source.offer_cut,
-                lineage: None,
-                regional: Some((hop.upstream.link.member, source)),
-                routed: true,
-                protected: true,
+                path: ReceivePath::Protected(hop.upstream.link.member),
                 ordered: false,
                 expires: permit.expires,
-                timing: source.window_timing(),
             },
         )?;
-        let ack = WanLiveRouteAck {
-            room: source.room,
-            publication: source.publisher.publication,
-            incarnation: source.publisher.incarnation,
-            sequence_anchor: source.sequence_anchor,
-            offer_cut: source.offer_cut,
-            window,
-            rtx: None,
-        };
+        let ack = source.ack(window, None);
         Some(Self::new(permit, hop, ack, (), now))
     }
 

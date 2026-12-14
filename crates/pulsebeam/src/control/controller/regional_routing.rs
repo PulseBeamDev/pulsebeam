@@ -828,9 +828,12 @@ impl ControllerActor {
             .open_media(peer, network, routing.local.generation)
             .map_err(|error| anyhow::anyhow!("opening border media path: {error:?}"))?;
         links
-            .attach_wan_host(commands, crate::control::link::wan::Carriage::Border)
+            .attach_wan_host(
+                commands,
+                remote,
+                crate::control::link::wan::Carriage::Border,
+            )
             .map_err(|error| anyhow::anyhow!("installing border media path: {error:?}"))?;
-        links.identify_peer(network, remote.node);
         border.media = Some(network);
         Ok(())
     }

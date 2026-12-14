@@ -24,19 +24,38 @@ const RECEIVE_LIMIT: usize = crate::control::controller::peer_ownership::relay::
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
 mod tests;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::control) enum ReceivePath {
+    Provisioned(Option<Member>),
+    Routed(Member),
+    Protected(Member),
+}
+
+impl ReceivePath {
+    fn member(self) -> Option<Member> {
+        match self {
+            Self::Provisioned(member) => member,
+            Self::Routed(member) | Self::Protected(member) => Some(member),
+        }
+    }
+
+    fn routed(self) -> bool {
+        !matches!(self, Self::Provisioned(_))
+    }
+
+    fn protected(self) -> bool {
+        matches!(self, Self::Protected(_))
+    }
+}
+
 pub(in crate::control) struct WanLiveReceiveSpec {
-    pub live: LiveReceiveSpec,
+    pub peer: NetworkId,
+    pub source: WanSourceWindow,
     pub canonical_ingress: NetworkId,
-    pub start: u64,
-    pub forms: u8,
-    pub offer_cut: Option<NonZeroU64>,
-    pub lineage: Option<Lineage>,
-    pub regional: Option<(Member, WanSourceWindow)>,
-    pub routed: bool,
-    pub protected: bool,
+    pub addresses: Vec<NodeRouteAddress>,
+    pub path: ReceivePath,
     pub ordered: bool,
     pub expires: Instant,
-    pub timing: Option<crate::route::fabric::WindowTiming>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +81,7 @@ pub(in crate::control) enum Carriage {
 }
 
 pub(super) struct WanPeer {
+    pub(super) remote: Member,
     pub(super) carriage: Carriage,
     commands: Commands,
     next_label: u32,
@@ -74,25 +94,22 @@ struct Receive {
     bindings: Vec<Local>,
     window: Window,
     pending: Option<oneshot::Receiver<Result<Window, wan_host::Error>>>,
-    live: Option<LiveAdvertisement>,
+    live: Option<LiveInstallation>,
     repair: Option<MediaRepairChild>,
 }
 
-struct LiveAdvertisement {
-    ack: WanLiveRouteAck,
+struct LiveInstallation {
+    source: WanSourceWindow,
+    rtx: Option<NonZeroU32>,
     canonical_ingress: NetworkId,
     children: Vec<LiveNetworkChild>,
-    lineage: Option<Lineage>,
+    path: ReceivePath,
     regional: Option<RegionalReceive>,
-    routed: bool,
-    protected: bool,
     evidence: Option<RelayEvidence>,
     projection: target_demand::ProjectionTx,
 }
 
 struct RegionalReceive {
-    peer: Member,
-    source: WanSourceWindow,
     activity: wan_host::ReceiveActivity,
     warming: bool,
 }
@@ -202,6 +219,7 @@ impl Links {
     pub(in crate::control) fn attach_wan_host(
         &mut self,
         commands: Commands,
+        remote: Member,
         carriage: Carriage,
     ) -> Result<(), BindError> {
         if self.wan.len() >= crate::link::PEERS || self.wan.contains_key(&commands.peer()) {
@@ -210,6 +228,7 @@ impl Links {
         self.wan.insert(
             commands.peer(),
             WanPeer {
+                remote,
                 carriage,
                 commands,
                 next_label: 0,
@@ -222,34 +241,23 @@ impl Links {
     pub(in crate::control) fn stage_protected_wan_receive(
         &mut self,
         upstream: NetworkId,
+        remote: Member,
         source: WanSourceWindow,
         expires: Instant,
     ) -> Result<(WanLiveRouteAck, wan_host::WarmReceive), BindError> {
-        let peer = self.wan.get_mut(&upstream).ok_or(BindError::Closed)?;
+        let peer = self
+            .wan
+            .get_mut(&upstream)
+            .filter(|peer| peer.remote == remote)
+            .ok_or(BindError::Closed)?;
         let ssrc = peer.allocate_label()?;
-        let window = Window::new(
-            source.publisher.emission.profile(),
-            source.window_start,
-            source.forms(),
-            ssrc,
-            source.publisher.emission.wire_profile().1,
-        )
-        .map_err(|_| BindError::UnsupportedProfile)?;
+        let window = source
+            .window(ssrc)
+            .map_err(|_| BindError::UnsupportedProfile)?;
         let warming =
             peer.commands
                 .stage_warm_receive(window, source.publisher.incarnation, expires)?;
-        Ok((
-            WanLiveRouteAck {
-                room: source.room,
-                publication: source.publisher.publication,
-                incarnation: source.publisher.incarnation,
-                sequence_anchor: source.sequence_anchor,
-                offer_cut: source.offer_cut,
-                window,
-                rtx: None,
-            },
-            warming,
-        ))
+        Ok((source.ack(window, None), warming))
     }
 
     pub(in crate::control) fn lookup_protected_wan_packet(
@@ -334,14 +342,9 @@ impl Links {
             return Err(BindError::Closed);
         }
         let ssrc = ack.window.ssrc();
-        let expected = Window::new(
-            source.publisher.emission.profile(),
-            source.window_start,
-            source.forms(),
-            ssrc,
-            source.publisher.emission.wire_profile().1,
-        )
-        .map_err(|_| BindError::UnsupportedProfile)?;
+        let expected = source
+            .window(ssrc)
+            .map_err(|_| BindError::UnsupportedProfile)?;
         let spec = pulsebeam_link::wan::WindowSpec {
             authority: source.publisher.incarnation,
             direction: pulsebeam_link::wan::Direction::Send,
@@ -382,22 +385,18 @@ impl Links {
                 receive.window == window && receive.pending.is_none() && now < receive.expires()
             })
             .and_then(|receive| receive.live.as_mut())
-            .filter(|live| live.routed && !live.protected)
+            .filter(|live| live.path == ReceivePath::Routed(sender))
         else {
             return;
         };
-        let Some(origin) = live.regional.as_ref().and_then(|regional| {
-            (regional.peer == sender)
-                .then_some(regional.source.origin)
-                .flatten()
-        }) else {
+        let Some(origin) = live.source.origin else {
             return;
         };
         if (sender != origin || lineage == Lineage::root(origin.node))
             && lineage.admits(Some(origin.node), sender.node, receiver.node)
         {
             // A conflicting announcement cannot rebind a consumed alias.
-            live.lineage.get_or_insert(lineage);
+            live.source.lineage.get_or_insert(lineage);
         }
     }
 
@@ -416,8 +415,8 @@ impl Links {
             return None;
         }
         let live = receive.live.as_ref()?;
-        (live.routed && !live.protected && live.children.contains(&input))
-            .then_some(live.lineage)
+        (live.path.routed() && !live.path.protected() && live.children.contains(&input))
+            .then_some(live.source.lineage)
             .flatten()
     }
 
@@ -432,15 +431,17 @@ impl Links {
         let receives = &self.wan.get(&upstream)?.receives;
         let input_for = |receive: &Receive| {
             let live = receive.live.as_ref()?;
-            if live.routed != routed_window.is_some()
-                || live.protected
+            if live.path.routed() != routed_window.is_some()
+                || live.path.protected()
                 || receive.pending.is_some()
                 || now >= receive.expires()
-                || !source.matches_ack(live.ack)
-                || if live.routed {
-                    live.lineage.is_none()
+                || !source.same_window(live.source)
+                || source.origin != live.source.origin
+                || source.offer_cut != live.source.offer_cut
+                || if live.path.routed() {
+                    live.source.lineage.is_none()
                 } else {
-                    source.lineage != live.lineage
+                    source.lineage != live.source.lineage
                 }
             {
                 return None;
@@ -452,7 +453,7 @@ impl Links {
                         .bindings
                         .iter()
                         .any(|(_, tx)| tx.is_live() && tx.delivery_tag() == tag))
-                .then_some((*child, receive.expires(), live.lineage))
+                .then_some((*child, receive.expires(), live.source.lineage))
             })
         };
         match routed_window {
@@ -486,11 +487,11 @@ impl Links {
             .ok_or(BindError::Closed)?;
         let live = receive.live.as_ref().ok_or(BindError::Closed)?;
         if peer == upstream
-            || renewable != live.routed
-            || (live.routed && live.lineage.is_none())
+            || renewable != live.path.routed()
+            || (live.path.routed() && live.source.lineage.is_none())
             || !live.children.contains(&input)
-            || ack.rtx.is_some() != live.ack.rtx.is_some()
-            || ack.room != live.ack.room
+            || ack.rtx.is_some() != live.rtx.is_some()
+            || ack.room != live.source.room
             || ack.publication != input.publication
             || ack.incarnation != input.incarnation
             || ack.sequence_anchor != input.sequence_anchor
@@ -692,31 +693,50 @@ impl Links {
         ) -> oneshot::Receiver<Option<LiveNetworkChild>>,
     ) -> Result<Window, BindError> {
         self.reap();
-        let live = spec.live;
-        if spec.expires <= now
-            || live.addresses.is_empty()
-            || live.addresses.len() > crate::route::fabric::local::MAX_BRANCHES
-            || !self.is_wan_peer(spec.canonical_ingress)
-            || (spec.protected && !(spec.routed && spec.regional.is_some()))
-            || (spec.ordered && live.emission.profile() != fabric::Profile::Data)
+        let WanLiveReceiveSpec {
+            peer: network,
+            mut source,
+            canonical_ingress,
+            addresses,
+            path,
+            ordered,
+            expires,
+        } = spec;
+        let publisher = source.publisher;
+        if expires <= now
+            || addresses.is_empty()
+            || addresses.len() > crate::route::fabric::local::MAX_BRANCHES
+            || !self.is_wan_peer(canonical_ingress)
+            || (ordered && publisher.emission.profile() != fabric::Profile::Data)
+            || addresses.iter().enumerate().any(|(i, &address)| {
+                !self.allows_live_scope(
+                    canonical_ingress,
+                    source.room,
+                    publisher.publication,
+                    address,
+                ) || addresses.iter().take(i).any(|earlier| *earlier == address)
+            })
         {
             return Err(BindError::Closed);
         }
-        if live.addresses.iter().enumerate().any(|(i, &address)| {
-            !self.allows_live_scope(spec.canonical_ingress, live.room, live.publication, address)
-                || live
-                    .addresses
-                    .iter()
-                    .take(i)
-                    .any(|earlier| *earlier == address)
-        }) {
+        let alternatives = path
+            .member()
+            .map_or(0, |_| self.regional_receive_count(source, path.protected()));
+        let warming = alternatives != 0;
+        let peer = self.wan.get_mut(&network).ok_or(BindError::Closed)?;
+        if path.member().is_some_and(|remote| peer.remote != remote)
+            || (!path.routed() && peer.carriage != Carriage::Ownership)
+        {
             return Err(BindError::Closed);
         }
-        let alternatives = spec.regional.map_or(0, |(_, source)| {
-            self.regional_receive_count(source, spec.protected)
-        });
-        let warming = alternatives != 0;
-        let peer = self.wan.get_mut(&live.peer).ok_or(BindError::Closed)?;
+        if path.routed() {
+            if source.offer_cut.is_some() || source.origin.is_none() {
+                return Err(BindError::Closed);
+            }
+            // A regional permit identifies the origin, not a relay's upstream path.
+            source.lineage = (source.origin == Some(peer.remote) && !path.protected())
+                .then(|| Lineage::root(peer.remote.node));
+        }
         if alternatives >= 2 || peer.receives.len() >= RECEIVE_LIMIT {
             return Err(BindError::Capacity);
         }
@@ -725,45 +745,39 @@ impl Links {
             .values()
             .filter_map(|receive| receive.live.as_ref())
             .any(|existing| {
-                existing.ack.room == live.room
-                    && existing.ack.publication == live.publication
-                    && existing.ack.incarnation == live.incarnation
-                    && existing.ack.window.start() == spec.start
-                    && existing.protected == spec.protected
+                existing.source.room == source.room
+                    && existing.source.publisher.publication == publisher.publication
+                    && existing.source.publisher.incarnation == publisher.incarnation
+                    && existing.source.window_start == source.window_start
+                    && existing.path.protected() == path.protected()
             })
         {
             return Err(BindError::Closed);
         }
         let ssrc = peer.allocate_label()?;
-        let rtx = spec.ordered.then(|| peer.allocate_label()).transpose()?;
-        let window = Window::new(
-            live.emission.profile(),
-            spec.start,
-            spec.forms,
-            ssrc,
-            live.emission.wire_profile().1,
-        )
-        .map_err(|_| BindError::UnsupportedProfile)?;
-        let bindings = self.bind_wan_locals(&live.addresses)?;
-        let commands = &self.wan.get(&live.peer).ok_or(BindError::Closed)?.commands;
-        let built = live
-            .addresses
+        let rtx = ordered.then(|| peer.allocate_label()).transpose()?;
+        let window = source
+            .window(ssrc)
+            .map_err(|_| BindError::UnsupportedProfile)?;
+        let bindings = self.bind_wan_locals(&addresses)?;
+        let commands = &self.wan.get(&network).ok_or(BindError::Closed)?.commands;
+        let built = addresses
             .iter()
             .zip(&bindings)
             .map(|(&destination, (_, tx))| {
                 let child = LiveNetworkChild {
                     ingress: FabricIngress {
-                        association: live.peer,
+                        association: network,
                         key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
                         purpose: pulsebeam_link::FabricPurpose::Live,
                     },
                     destination,
-                    publication: live.publication,
-                    incarnation: live.incarnation,
-                    sequence_anchor: live.sequence_anchor,
+                    publication: publisher.publication,
+                    incarnation: publisher.incarnation,
+                    sequence_anchor: source.sequence_anchor,
                     major: fabric::MAJOR,
                     revision: fabric::REGISTRY_REVISION,
-                    emission: live.emission,
+                    emission: publisher.emission,
                     window: Some(window),
                 };
                 let cutoff = tx.cutoff().ok_or(BindError::Closed)?;
@@ -783,23 +797,19 @@ impl Links {
         };
         let live_children = children.iter().map(|install| install.child).collect();
         let (report, installed) = oneshot::channel();
-        let Some(peer) = self.wan.get_mut(&live.peer) else {
+        let Some(peer) = self.wan.get_mut(&network) else {
             unbind(&mut self.control, bindings);
             return Err(BindError::Closed);
         };
-        let regional = spec.regional.map(|(member, source)| RegionalReceive {
-            peer: member,
-            source,
-            activity: wan_host::ReceiveActivity::new(spec.protected),
+        let regional = path.member().map(|_| RegionalReceive {
+            activity: wan_host::ReceiveActivity::new(path.protected()),
             warming,
         });
-        let deadline = Some(pulsebeam_link::wan::LiveDeadline::new(
-            spec.expires.into_std(),
-        ));
+        let deadline = Some(pulsebeam_link::wan::LiveDeadline::new(expires.into_std()));
         if let Err(error) = peer.commands.try_send(ReceiveCommand::Live {
-            expires: spec.expires,
+            expires,
             deadline: deadline.clone(),
-            timing: spec.timing,
+            timing: source.window_timing(),
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
             rtx,
             children,
@@ -808,39 +818,29 @@ impl Links {
             unbind(&mut self.control, bindings);
             return Err(error);
         }
-        let ack = WanLiveRouteAck {
-            room: live.room,
-            publication: live.publication,
-            incarnation: live.incarnation,
-            sequence_anchor: live.sequence_anchor,
-            offer_cut: spec.offer_cut,
-            window,
-            rtx,
-        };
         peer.receives.insert(
             ssrc,
             Receive {
-                expires: spec.expires,
+                expires,
                 deadline,
                 bindings,
                 window,
                 pending: Some(installed),
-                live: Some(LiveAdvertisement {
-                    ack,
-                    canonical_ingress: spec.canonical_ingress,
+                live: Some(LiveInstallation {
+                    source,
+                    rtx,
+                    path,
+                    canonical_ingress,
                     children: live_children,
-                    lineage: spec.lineage,
                     regional,
-                    routed: spec.routed,
-                    protected: spec.protected,
                     projection: target_demand::ProjectionTx::default(),
                     evidence: self.node.map(|local| RelayEvidence {
                         local,
-                        peer: self.peer_ids.get(&live.peer).copied(),
-                        link: live.peer,
+                        peer: peer.remote.node,
+                        link: network,
                         label: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                        project: live.room.project,
-                        publication: live.publication,
+                        project: source.room.project,
+                        publication: publisher.publication,
                     }),
                 }),
                 repair: None,
@@ -891,7 +891,7 @@ impl Links {
                     let live = receive.live.as_ref()?;
                     let regional = live.regional.as_ref()?;
                     let observed = regional.activity.observed();
-                    (!live.protected
+                    (!live.path.protected()
                         && receive.pending.is_none()
                         && now < receive.expires()
                         && live.canonical_ingress == canonical
@@ -902,12 +902,12 @@ impl Links {
                             .iter()
                             .map(|child| child.destination)
                             .eq(addresses.iter().copied())
-                        && regional.source.same_window(source)
-                        && regional.source.origin == source.origin
+                        && live.source.same_window(source)
+                        && live.source.origin == source.origin
                         && (!regional.warming || observed))
                         .then_some((
                             network,
-                            regional.peer == selected && observed,
+                            wan.remote == selected && observed,
                             regional.warming,
                         ))
                 })
@@ -924,10 +924,9 @@ impl Links {
                 receive
                     .live
                     .as_ref()
-                    .filter(|live| live.protected == protected)
-                    .and_then(|live| live.regional.as_ref())
-                    .is_some_and(|regional| {
-                        let offered = regional.source;
+                    .filter(|live| live.path.protected() == protected && live.regional.is_some())
+                    .is_some_and(|live| {
+                        let offered = live.source;
                         offered.room == source.room
                             && offered.publisher == source.publisher
                             && offered.origin == source.origin
@@ -943,13 +942,7 @@ impl Links {
         peer: NetworkId,
         now: Instant,
         expires: Instant,
-        mut keep: impl FnMut(
-            WanLiveRouteAck,
-            NetworkId,
-            &[LiveNetworkChild],
-            Option<WanSourceWindow>,
-            Option<Lineage>,
-        ) -> bool,
+        mut keep: impl FnMut(WanSourceWindow, bool, NetworkId, &[LiveNetworkChild]) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
             return;
@@ -958,18 +951,17 @@ impl Links {
             let Some(live) = &receive.live else {
                 return true;
             };
-            if live.routed {
+            if live.path.routed() {
                 return true;
             }
             if now < expires.min(receive.expires())
                 && receive.bindings.len() == live.children.len()
                 && receive.bindings.iter().all(|(_, tx)| tx.is_live())
                 && keep(
-                    live.ack,
+                    live.source,
+                    live.rtx.is_some(),
                     live.canonical_ingress,
                     &live.children,
-                    live.regional.as_ref().map(|regional| regional.source),
-                    live.lineage,
                 )
                 && if receive.pending.is_some() {
                     expires >= receive.expires()
@@ -1006,8 +998,8 @@ impl Links {
                     && now < receive.expires()
                     && receive.bindings.iter().all(|(_, tx)| tx.is_live())
                     && receive.live.as_ref().is_some_and(|live| {
-                        live.routed
-                            && live.ack.rtx.is_some() == ordered
+                        live.path.routed()
+                            && live.rtx.is_some() == ordered
                             && receive.bindings.len() == live.children.len()
                             && live
                                 .children
@@ -1017,8 +1009,8 @@ impl Links {
                             && addresses.iter().all(|&address| {
                                 self.allows_live_scope(
                                     live.canonical_ingress,
-                                    live.ack.room,
-                                    live.ack.publication,
+                                    live.source.room,
+                                    live.source.publisher.publication,
                                     address,
                                 )
                             })
@@ -1041,7 +1033,7 @@ impl Links {
     ) -> Option<WanLiveRouteAck> {
         let receive = self.wan.get(&peer)?.receives.get(&window.ssrc())?;
         let live = receive.live.as_ref()?;
-        (live.routed
+        (live.path.routed()
             && receive.window == window
             && now < receive.expires()
             && receive.pending.is_none()
@@ -1050,12 +1042,12 @@ impl Links {
             && live.children.iter().all(|child| {
                 self.allows_live_scope(
                     live.canonical_ingress,
-                    live.ack.room,
-                    live.ack.publication,
+                    live.source.room,
+                    live.source.publisher.publication,
                     child.destination,
                 )
             }))
-        .then_some(live.ack)
+        .then_some(live.source.ack(receive.window, live.rtx))
     }
 
     pub(in crate::control) fn protected_wan_source(
@@ -1070,7 +1062,7 @@ impl Links {
             .receives
             .get(&parent.window?.ssrc())?;
         let live = receive.live.as_ref()?;
-        live.protected.then_some(live.regional.as_ref()?.source)
+        live.path.protected().then_some(live.source)
     }
 
     pub(in crate::control) fn protected_wan_child(
@@ -1090,7 +1082,7 @@ impl Links {
             .get(&ack.window.ssrc())?
             .live
             .as_ref()?;
-        if !live.protected {
+        if !live.path.protected() {
             return None;
         }
         live.children
@@ -1107,7 +1099,7 @@ impl Links {
     ) -> Option<Instant> {
         self.routed_wan_ack(peer, window, now)?;
         let receive = self.wan.get(&peer)?.receives.get(&window.ssrc())?;
-        let live = receive.live.as_ref().filter(|live| live.protected)?;
+        let live = receive.live.as_ref().filter(|live| live.path.protected())?;
         live.regional.as_ref()?.activity.last_observed()
     }
 
@@ -1121,7 +1113,7 @@ impl Links {
         };
         let label = window.ssrc();
         if peer.receives.get(&label).is_some_and(|receive| {
-            receive.window == window && receive.live.as_ref().is_some_and(|live| live.routed)
+            receive.window == window && receive.live.as_ref().is_some_and(|live| live.path.routed())
         }) && let Some(receive) = peer.receives.remove(&label)
         {
             receive.record_removal();
@@ -1159,11 +1151,13 @@ impl Links {
             return None;
         }
         let live = receive.live.as_mut()?;
-        if live.ack.incarnation != incarnation || !live.projection.accepts_budget(generation) {
+        if live.source.publisher.incarnation != incarnation
+            || !live.projection.accepts_budget(generation)
+        {
             return None;
         }
         let cutoff = receive.bindings.first()?.1.cutoff()?;
-        Some((live.ack, cutoff, expires))
+        Some((live.source.ack(receive.window, live.rtx), cutoff, expires))
     }
 
     pub(in crate::control) fn poll_wan_target_samples(
@@ -1222,7 +1216,7 @@ impl Links {
             let Some(live) = &mut receive.live else {
                 continue;
             };
-            let ack = live.ack;
+            let ack = live.source.ack(receive.window, live.rtx);
             if !live.projection.selected {
                 if let Some(receipt) = &mut live.projection.selecting {
                     match receipt.try_recv() {
@@ -1260,18 +1254,18 @@ impl Links {
             .values()
             .filter_map(|receive| {
                 let live = receive.live.as_ref()?;
-                (!live.routed
+                (!live.path.routed()
                     && receive.pending.is_none()
                     && receive.bindings.len() == live.children.len()
                     && live.children.iter().all(|child| {
                         self.allows_live_scope(
                             live.canonical_ingress,
-                            live.ack.room,
-                            live.ack.publication,
+                            live.source.room,
+                            live.source.publisher.publication,
                             child.destination,
                         )
                     }))
-                .then_some(live.ack)
+                .then_some(live.source.ack(receive.window, live.rtx))
             })
             .collect::<Vec<_>>();
         offers.sort_unstable_by_key(|ack| ack.window.ssrc());
@@ -1295,7 +1289,7 @@ impl Links {
             && live.children.contains(&parent)
             && self.allows_live_scope(
                 live.canonical_ingress,
-                live.ack.room,
+                live.source.room,
                 parent.publication,
                 parent.destination,
             )

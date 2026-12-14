@@ -9,6 +9,7 @@ use pulsebeam_link::{
     wan::{self, LocalIdentity},
 };
 
+use crate::route::fabric::local::Emission;
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     route::{RouteId, fabric::NetworkPacket},
@@ -27,6 +28,13 @@ impl Links {
     }
 }
 
+fn member() -> Member {
+    Member {
+        node: NodeId::new(),
+        generation: NonZeroU64::MIN,
+    }
+}
+
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
@@ -36,6 +44,7 @@ async fn border_media_network_cannot_back_an_ownership_session() {
         .await
         .unwrap();
     let network = links.reserve_wan_peer().unwrap();
+    let boot = member();
     let remote = LocalIdentity::generate().unwrap();
     let peer = NetworkPeer {
         endpoint: "[::1]:9".parse().unwrap(),
@@ -48,11 +57,12 @@ async fn border_media_network_cannot_back_an_ownership_session() {
             provisioner
                 .open_media(peer, network, NonZeroU64::MIN)
                 .unwrap(),
+            boot,
             Carriage::Border,
         )
         .unwrap();
     assert!(links.is_wan_peer(network));
-    assert!(!links.accepts_ownership(network));
+    assert!(!links.accepts_ownership(network, boot));
     assert!(links.wan_offers(network).is_empty());
 }
 
@@ -94,6 +104,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         credential: right,
         role: wan::Role::Server,
     };
+    let (sender_boot, receiver_member) = (member(), member());
     let initiate = |links: &mut Links| {
         let left = links.reserve_wan_peer().unwrap();
         let right = links.reserve_wan_peer().unwrap();
@@ -104,14 +115,21 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             .open(inbound.clone(), right, NonZeroU64::MIN, origin)
             .unwrap();
         links
-            .attach_wan_host(sender_commands, Carriage::Ownership)
+            .attach_wan_host(sender_commands, receiver_member, Carriage::Ownership)
             .unwrap();
         links
-            .attach_wan_host(commands, Carriage::Ownership)
+            .attach_wan_host(commands, sender_boot, Carriage::Ownership)
             .unwrap();
         (left, sender_lane, right, receiver_lane)
     };
     let (sender_peer, sender_lane, peer, mut receiver_lane) = initiate(&mut links);
+    assert!(links.accepts_ownership(peer, sender_boot));
+    assert!(!links.accepts_ownership(peer, receiver_member));
+    let other_boot = Member {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..sender_boot
+    };
+    assert!(!links.accepts_ownership(peer, other_boot));
     let refused = links.reserve_wan_peer().unwrap();
     assert!(matches!(
         sender.open(outbound.clone(), refused, NonZeroU64::MIN, origin),
@@ -172,27 +190,30 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         receipt,
     );
     let start = (1 << 34) | 0x18000;
-    let spec = || WanLiveReceiveSpec {
-        live: LiveReceiveSpec {
-            peer,
-            room,
+    let source = WanSourceWindow {
+        room,
+        publisher: PublisherAnchor {
             publication,
+            connection: receiver,
             incarnation: NonZeroU64::MIN,
-            sequence_anchor: 0,
             emission: Emission::DATA,
-            addresses: vec![address],
         },
-        canonical_ingress: peer,
-        start,
-        forms: 0,
-        offer_cut: None,
+        sequence_anchor: 0,
+        window_start: start,
+        timing: None,
+        ladder: None,
+        origin: None,
         lineage: None,
-        regional: None,
-        routed: false,
-        protected: false,
+        offer_cut: None,
+    };
+    let spec = || WanLiveReceiveSpec {
+        peer,
+        source,
+        addresses: vec![address],
+        canonical_ingress: peer,
+        path: ReceivePath::Provisioned(None),
         ordered: true,
         expires: now + Duration::from_secs(2),
-        timing: None,
     };
     assert!(matches!(
         links.stage_wan_live_receive(now, spec(), |_, _| panic!("uncommitted route")),
@@ -201,7 +222,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     committed.send(()).unwrap();
     let mut unknown = spec();
     unknown
-        .live
         .addresses
         .push(NodeRouteAddress::new(RouteId::new(ShardId::new(0), 999), 1));
     assert!(matches!(
@@ -225,7 +245,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         },
     ] {
         let mut wrong_scope = spec();
-        wrong_scope.live.room = wrong_room;
+        wrong_scope.source.room = wrong_room;
         assert!(matches!(
             links.stage_wan_live_receive(now, wrong_scope, |_, _| panic!("wrong room scope")),
             Err(BindError::Closed)
@@ -270,22 +290,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(child.window, Some(live_window));
     assert_eq!(live_window.start(), start);
-    let source = WanSourceWindow {
-        room,
-        publisher: PublisherAnchor {
-            publication,
-            connection: receiver,
-            incarnation: child.incarnation,
-            emission: Emission::DATA,
-        },
-        sequence_anchor: 0,
-        window_start: start,
-        timing: None,
-        ladder: None,
-        origin: None,
-        lineage: None,
-        offer_cut: None,
-    };
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);
     let publish = PublisherSendSpec {
@@ -464,14 +468,17 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
-    links.retain_wan_live_receives(peer, now, renewed, |current, _, _, _, _| current == ack);
+    links.retain_wan_live_receives(peer, now, renewed, |current, repair, _, _| {
+        current == source && repair
+    });
     assert_eq!(
         links.wan[&peer].receives[&live_window.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
-    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children, _, _| {
-        assert_eq!(current, ack);
+    links.retain_wan_live_receives(peer, now, renewed, |current, repair, ingress, children| {
+        assert_eq!(current, source);
+        assert!(repair);
         assert_eq!(ingress, peer);
         assert_eq!(children, [child]);
         false
@@ -479,18 +486,21 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!live_cutoff.is_live());
     assert!(!relay_tx.is_live());
 
-    let member = || Member {
-        node: NodeId::new(),
-        generation: NonZeroU64::MIN,
-    };
-    let (origin, sender, receiver_member, other_relay) = (member(), member(), member(), member());
+    let (origin, sender, other_relay) = (member(), sender_boot, member());
     let routed_source = WanSourceWindow {
         origin: Some(origin),
         ..source
     };
     let mut routed = spec();
-    routed.routed = true;
-    routed.regional = Some((sender, routed_source));
+    routed.source = routed_source;
+    routed.path = ReceivePath::Routed(other_boot);
+    assert!(matches!(
+        links.stage_wan_live_receive(now, routed, |_, _| panic!("stale boot installed")),
+        Err(BindError::Closed)
+    ));
+    let mut routed = spec();
+    routed.source = routed_source;
+    routed.path = ReceivePath::Routed(sender);
     let now = Instant::now();
     let routed_expires = now + timeout;
     routed.expires = routed_expires;
@@ -594,20 +604,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     }
 
     let mut replacement = spec();
-    replacement.live.publication = receiver.fixture_publication(TrackKind::Data, "replacement");
-    replacement.live.incarnation = NonZeroU64::new(2).unwrap();
-    replacement.live.addresses = vec![NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1)];
-    let replacement_source = WanSourceWindow {
-        publisher: PublisherAnchor {
-            publication: replacement.live.publication,
-            incarnation: replacement.live.incarnation,
-            ..source.publisher
-        },
-        ..source
-    };
+    replacement.source.publisher.publication =
+        receiver.fixture_publication(TrackKind::Data, "replacement");
+    replacement.source.publisher.incarnation = NonZeroU64::new(2).unwrap();
+    replacement.addresses = vec![NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1)];
+    let replacement_source = replacement.source;
     let (committed, receipt) = oneshot::channel();
     links.install_after(
-        replacement.live.addresses[0],
+        replacement.addresses[0],
         replacement_source.publisher.publication,
         RouteScope {
             room,

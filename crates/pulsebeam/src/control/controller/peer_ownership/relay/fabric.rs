@@ -66,9 +66,12 @@ impl From<WanLiveRouteAck> for WireWanLiveRouteAck {
 impl WireWanLiveRouteAck {
     pub(in crate::control) fn decode(self) -> Option<WanLiveRouteAck> {
         let window = Window::from_tuple(self.window, self.extensions).ok()?;
-        if self
-            .rtx
-            .is_some_and(|alias| alias == window.ssrc() || window.profile() != Profile::Data)
+        if window.ssrc().get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
+            || self.rtx.is_some_and(|alias| {
+                alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
+                    || alias == window.ssrc()
+                    || window.profile() != Profile::Data
+            })
         {
             return None;
         }
@@ -126,7 +129,13 @@ mod tests {
             rtx: NonZeroU32::new(2),
         };
         assert_eq!(WireWanLiveRouteAck::from(ack).decode(), Some(ack));
-        for (label, alias) in [(2, None), (3, ack.rtx)] {
+        let reserved = pulsebeam_link::wan::MAX_MEDIA_SSRC + 1;
+        for (label, alias) in [
+            (2, None),
+            (3, ack.rtx),
+            (reserved, None),
+            (3, NonZeroU32::new(reserved)),
+        ] {
             let other = WanLiveRouteAck {
                 window: window(label),
                 rtx: alias,

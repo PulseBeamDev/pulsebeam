@@ -25,7 +25,10 @@ use crate::{
                 wan_transit,
             },
         },
-        link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+        link::{
+            Links as MediaLinks,
+            wan::{ReceivePath, WanLiveReceiveSpec},
+        },
     },
     entity::{ConnectionId, EndpointKey, PublicationId, PublicationKey, TrackKind},
     route::fabric::LiveNetworkChild,
@@ -675,7 +678,8 @@ fn receive(
         .and_then(|mut routes| routes.remove(&source.scope()))
         .unwrap_or_default();
     if let Some(window) = installed.window {
-        let same_source = installed.source.same_window(source);
+        let same_source =
+            installed.source.same_window(source) && installed.source.origin == source.origin;
         if same_source
             && !installed.base_only
             && installed.upstream == upstream
@@ -703,27 +707,13 @@ fn receive(
     installed.window = actor.stage_peer_wan_live_receive(
         now,
         WanLiveReceiveSpec {
-            live: LiveReceiveSpec {
-                peer: upstream.network,
-                room: source.room,
-                publication: source.publisher.publication,
-                incarnation: source.publisher.incarnation,
-                sequence_anchor: source.sequence_anchor,
-                emission: source.publisher.emission,
-                addresses,
-            },
+            peer: upstream.network,
+            source,
+            addresses,
             canonical_ingress: installed.canonical,
-            start: source.window_start,
-            forms: source.forms(),
-            offer_cut: None,
-            lineage: (source.origin == Some(upstream.link.member))
-                .then(|| Lineage::root(upstream.link.member.node)),
-            regional: Some((upstream.link.member, source)),
-            routed: true,
-            protected: false,
+            path: ReceivePath::Routed(upstream.link.member),
             ordered,
             expires,
-            timing: source.window_timing(),
         },
     );
     installed.window

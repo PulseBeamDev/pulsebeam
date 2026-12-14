@@ -115,7 +115,7 @@ impl Transport {
     fn open(
         &mut self,
         links: &mut crate::control::link::Links,
-        remote: NodeId,
+        remote: mesh::Member,
     ) -> Result<(NetworkId, PeerControl), pulsebeam_link::LinkError> {
         use pulsebeam_link::LinkError;
         match self {
@@ -130,9 +130,8 @@ impl Transport {
                     links.clock_origin(),
                 )?;
                 links
-                    .attach_wan_host(commands, Carriage::Ownership)
+                    .attach_wan_host(commands, remote, Carriage::Ownership)
                     .map_err(|_| LinkError::Capacity)?;
-                links.identify_peer(id, remote);
                 Ok((id, lane))
             }
             Self::Regional { port, media } => {
@@ -144,9 +143,8 @@ impl Transport {
                     media.generation,
                 )?;
                 links
-                    .attach_wan_host(commands, Carriage::Ownership)
+                    .attach_wan_host(commands, remote, Carriage::Ownership)
                     .map_err(|_| LinkError::Capacity)?;
-                links.identify_peer(id, remote);
                 Ok((id, lane))
             }
         }
@@ -400,7 +398,7 @@ impl Peer {
         } else if let Some(links) = &mut actor.links
             && let Some(stream) = self.last_stream.checked_add(1).and_then(NonZeroU64::new)
         {
-            if let Ok((network, lane)) = self.transport.open(links, self.remote.0) {
+            if let Ok((network, lane)) = self.transport.open(links, member) {
                 let mut association = Association::new(
                     network,
                     lane,

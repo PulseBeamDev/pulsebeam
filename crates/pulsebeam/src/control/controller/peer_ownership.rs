@@ -412,9 +412,15 @@ impl ControllerActor {
         network: Option<NetworkId>,
     ) -> Result<Session, Error> {
         if network.is_some_and(|network| {
-            self.links
-                .as_ref()
-                .is_none_or(|links| !links.accepts_ownership(network))
+            self.links.as_ref().is_none_or(|links| {
+                !links.accepts_ownership(
+                    network,
+                    crate::cluster::mesh::Member {
+                        node,
+                        generation: incarnation,
+                    },
+                )
+            })
         }) {
             return Err(Error::Closed);
         }
@@ -427,9 +433,6 @@ impl ControllerActor {
             )
             .collect();
         let session = self.peer_ownership.open(node, incarnation, network)?;
-        if let (Some(link), Some(links)) = (network, self.links.as_mut()) {
-            links.identify_peer(link, node);
-        }
         self.reconcile_peer_source_changes(affected, Instant::now());
         Ok(session)
     }

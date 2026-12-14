@@ -1,4 +1,4 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use pulsebeam_clock::domain::{Projection, Provenance, Quality};
 use pulsebeam_core::{
@@ -339,6 +339,36 @@ impl WanSourceWindow {
             "reported_bound" => bounded,
         )
         .increment(1);
+    }
+
+    pub(in crate::control) fn window(
+        &self,
+        ssrc: NonZeroU32,
+    ) -> Result<Window, pulsebeam_core::fabric::WireError> {
+        let emission = self.publisher.emission;
+        Window::new(
+            emission.profile(),
+            self.window_start,
+            self.forms(),
+            ssrc,
+            emission.wire_profile().1,
+        )
+    }
+
+    pub(in crate::control) fn ack(
+        &self,
+        window: Window,
+        rtx: Option<NonZeroU32>,
+    ) -> WanLiveRouteAck {
+        WanLiveRouteAck {
+            room: self.room,
+            publication: self.publisher.publication,
+            incarnation: self.publisher.incarnation,
+            sequence_anchor: self.sequence_anchor,
+            offer_cut: self.offer_cut,
+            window,
+            rtx,
+        }
     }
 
     pub(in crate::control) fn same_window(self, other: Self) -> bool {

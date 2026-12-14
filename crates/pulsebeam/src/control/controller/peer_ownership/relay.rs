@@ -116,18 +116,17 @@ pub(super) fn reconcile_wan_receives(
         peer,
         now,
         expires,
-        |ack, canonical, children, regional, lineage| {
+        |installed, repair, canonical, children| {
             if let Some(index) =
                 desired
                     .iter()
                     .position(|(source, selected, destinations, _, ordered)| {
                         *selected == canonical
-                            && source.matches_ack(ack)
-                            && ack.rtx.is_some() == *ordered
-                            && source.lineage == lineage
-                            && regional.is_none_or(|offered| {
-                                offered.origin == source.origin && offered.same_window(*source)
-                            })
+                            && source.same_window(installed)
+                            && source.offer_cut == installed.offer_cut
+                            && source.origin == installed.origin
+                            && source.lineage == installed.lineage
+                            && repair == *ordered
                             && children
                                 .iter()
                                 .map(|child| child.destination)
@@ -154,26 +153,13 @@ pub(super) fn reconcile_wan_receives(
         let _ = actor.stage_peer_wan_live_receive(
             now,
             crate::control::link::wan::WanLiveReceiveSpec {
-                live: crate::control::link::LiveReceiveSpec {
-                    peer,
-                    room: source.room,
-                    publication: source.publisher.publication,
-                    incarnation: source.publisher.incarnation,
-                    sequence_anchor: source.sequence_anchor,
-                    emission: source.publisher.emission,
-                    addresses,
-                },
+                peer,
+                source,
+                addresses,
                 canonical_ingress,
-                start: source.window_start,
-                forms: source.forms(),
-                offer_cut: source.offer_cut,
-                lineage: source.lineage,
-                regional: regional_peer.map(|member| (member, source)),
-                routed: false,
-                protected: false,
+                path: crate::control::link::wan::ReceivePath::Provisioned(regional_peer),
                 ordered,
                 expires,
-                timing: source.window_timing(),
             },
         );
     }
