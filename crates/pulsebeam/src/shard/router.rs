@@ -1925,7 +1925,7 @@ impl ShardRuntime {
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        identity: pulsebeam_core::fabric::media_source::MediaIdentity,
+        identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
         primary_ssrc: u32,
         reference: Option<(
             pulsebeam_runtime::time::Instant,
@@ -2017,7 +2017,7 @@ impl ShardRuntime {
             .any(|hop| now < hop.route.tx.expires() && hop.route.tx.is_live());
         let clock = &mut bound.publisher_clock;
         let mut assigned = None;
-        let Some((sequence, mut report)) =
+        let Some((packet, first, mut report)) =
             bound
                 .fanout
                 .offer_endpoint_media(now, input, peer_repair, |arrival, timestamp| {
@@ -2035,6 +2035,7 @@ impl ShardRuntime {
         else {
             return Ok(Offers::default());
         };
+        let sequence = packet.position;
         if let Some(sample) = assigned
             && bound.fanout.live_sequence_anchor(now) == Some(sequence)
         {
@@ -2042,10 +2043,7 @@ impl ShardRuntime {
                 .projection
                 .map(|(at, projection)| (sequence, at, projection));
         }
-        if report.admitted_endpoint.is_some()
-            && let Some(publisher) = &bound.direct_publisher
-            && let Some(packet) = bound.fanout.delivery_image(sequence)
-        {
+        if first && let Some(publisher) = &bound.direct_publisher {
             publisher.publish(packet);
         }
         Self::forward_publisher_branches(bound, now, sequence, &mut report);

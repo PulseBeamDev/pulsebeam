@@ -72,21 +72,21 @@ pub enum Rejected {
     Fenced,
 }
 
-/// Endpoint RTP identity metadata for one source. It never retains a media
-/// payload. Its owner supplies the original when validating a competing copy.
-pub struct MediaIdentity {
+/// A primary and any competing repair share one immutable image. Keep its
+/// handle beside the copy evidence so validation cannot consult a later route.
+pub struct MediaIdentity<T> {
     profile: Profile,
     limits: Limits,
     window: Window,
     last_progress: Option<Instant>,
     clock: Clock,
-    ledger: BTreeMap<u64, Entry>,
+    ledger: BTreeMap<u64, Entry<T>>,
     fenced: bool,
 }
 
-struct Entry {
+struct Entry<T> {
     admitted_at: Instant,
-    media: Option<CopyEvidence>,
+    media: Option<(CopyEvidence, T)>,
 }
 
 struct CopyEvidence {
@@ -95,12 +95,14 @@ struct CopyEvidence {
     additional_values: Vec<(ExtensionKind, Box<[u8]>)>,
 }
 
-pub enum IdentityAdmission {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission<T> {
     Padding,
     Media {
         sequence: u64,
         arrival: Instant,
-        original: Option<FabricPacket<Box<[u8]>>>,
+        first: bool,
+        packet: T,
     },
 }
 
@@ -111,7 +113,7 @@ enum Clock {
     Ambiguous,
 }
 
-impl MediaIdentity {
+impl<T: Clone> MediaIdentity<T> {
     pub const fn profile(&self) -> Profile {
         self.profile
     }
@@ -162,14 +164,17 @@ impl MediaIdentity {
         ) == Ok(count)
     }
 
-    pub fn admit<'a>(
+    /// Freeze once after validation. Only a first copy advances the source
+    /// clock; a retry checks the original but cannot change its arrival.
+    pub fn admit_with(
         &mut self,
         now: Instant,
         arrival: Instant,
         position: Position,
         input: Input<'_>,
-        original: impl FnOnce(u64) -> Option<&'a FabricPacket<Box<[u8]>>>,
-    ) -> Result<IdentityAdmission, Rejected> {
+        freeze: impl FnOnce(u64, FabricPacket<Box<[u8]>>) -> T,
+        image: impl FnOnce(&T) -> &FabricPacket<Box<[u8]>>,
+    ) -> Result<Admission<T>, Rejected> {
         if self.fenced {
             return Err(Rejected::Fenced);
         }
@@ -247,17 +252,15 @@ impl MediaIdentity {
                 return Err(Rejected::Stale);
             }
             let accepted = match (entry.media.as_mut(), packet.as_ref()) {
-                (None, None) => Some(IdentityAdmission::Padding),
-                (Some(evidence), Some(copy)) => {
-                    let retained = original(sequence).ok_or(Rejected::Stale)?;
-                    evidence
-                        .observe(retained, copy, primary)
-                        .then_some(IdentityAdmission::Media {
-                            sequence,
-                            arrival: entry.admitted_at,
-                            original: None,
-                        })
-                }
+                (None, None) => Some(Admission::Padding),
+                (Some((evidence, original)), Some(copy)) => evidence
+                    .observe(image(original), copy, primary)
+                    .then(|| Admission::Media {
+                        sequence,
+                        arrival: entry.admitted_at,
+                        first: false,
+                        packet: original.clone(),
+                    }),
                 _ => None,
             };
             return accepted.ok_or_else(|| {
@@ -294,24 +297,31 @@ impl MediaIdentity {
             };
         }
         self.last_progress.get_or_insert(arrival);
+        let media = packet.map(|packet| {
+            let evidence = CopyEvidence {
+                source_timestamp: packet.header().timestamp,
+                primary_presence: primary.then(|| presence(packet.extensions())),
+                additional_values: Vec::new(),
+            };
+            (evidence, freeze(sequence, packet.copy_payload()))
+        });
+        let admission = match &media {
+            Some((_, packet)) => Admission::Media {
+                sequence,
+                arrival,
+                first: true,
+                packet: packet.clone(),
+            },
+            None => Admission::Padding,
+        };
         self.ledger.insert(
             sequence,
             Entry {
                 admitted_at: arrival,
-                media: packet.as_ref().map(|packet| CopyEvidence {
-                    source_timestamp: packet.header().timestamp,
-                    primary_presence: primary.then(|| presence(packet.extensions())),
-                    additional_values: Vec::new(),
-                }),
+                media,
             },
         );
-        Ok(packet.map_or(IdentityAdmission::Padding, |packet| {
-            IdentityAdmission::Media {
-                sequence,
-                arrival,
-                original: Some(packet.copy_payload()),
-            }
-        }))
+        Ok(admission)
     }
 }
 

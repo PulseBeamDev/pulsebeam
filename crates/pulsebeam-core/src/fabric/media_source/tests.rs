@@ -1,76 +1,38 @@
 use super::*;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Admission<'a> {
-    Padding,
-    Media {
-        sequence: u64,
-        first: bool,
-        arrival: Instant,
-        packet: &'a FabricPacket<Box<[u8]>>,
-    },
-}
+type Image = FabricPacket<Box<[u8]>>;
 
-struct MediaSource {
-    identity: MediaIdentity,
-    originals: BTreeMap<u64, FabricPacket<Box<[u8]>>>,
-}
-
-impl MediaSource {
-    fn new(profile: Profile, anchors: Anchors, limits: Limits) -> Option<Self> {
-        Some(Self {
-            identity: MediaIdentity::new(profile, anchors, limits)?,
-            originals: BTreeMap::new(),
-        })
-    }
-
+impl MediaIdentity<Image> {
     fn admit(
         &mut self,
         now: Instant,
         arrival: Instant,
-        low_sequence: u16,
+        low: u16,
         input: Input<'_>,
-    ) -> Result<Admission<'_>, Rejected> {
-        let originals = &self.originals;
-        let accepted = self.identity.admit(
+    ) -> Result<Admission<Image>, Rejected> {
+        self.accept(now, arrival, Position::LowSequence(low), input)
+    }
+
+    fn accept(
+        &mut self,
+        now: Instant,
+        arrival: Instant,
+        position: Position,
+        input: Input<'_>,
+    ) -> Result<Admission<Image>, Rejected> {
+        self.admit_with(
             now,
             arrival,
-            Position::LowSequence(low_sequence),
+            position,
             input,
-            |sequence| originals.get(&sequence),
-        )?;
-        let oldest = self.identity.oldest();
-        while self
-            .originals
-            .first_key_value()
-            .is_some_and(|(&key, _)| key < oldest)
-        {
-            self.originals.pop_first();
-        }
-        Ok(match accepted {
-            IdentityAdmission::Padding => Admission::Padding,
-            IdentityAdmission::Media {
-                sequence,
-                arrival,
-                original,
-            } => {
-                let first = original.is_some();
-                if let Some(original) = original {
-                    self.originals.insert(sequence, original);
-                }
-                Admission::Media {
-                    sequence,
-                    arrival,
-                    first,
-                    packet: self.originals.get(&sequence).ok_or(Rejected::Stale)?,
-                }
-            }
-        })
+            |_, image| image,
+            |image| image,
+        )
     }
 }
 
-fn source(positions: u16, anchors: Anchors) -> MediaSource {
-    MediaSource::new(
+fn source(positions: u16, anchors: Anchors) -> MediaIdentity<Image> {
+    MediaIdentity::new(
         Profile::H264,
         anchors,
         Limits {
@@ -102,17 +64,17 @@ fn dd(value: &[u8]) -> Extension<'_> {
 
 #[test]
 fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
-    let mut identity = source(8, Anchors::default()).identity;
+    let mut identity = source(8, Anchors::default());
     let now = Instant::now();
     let idle = now + Duration::from_secs(3);
-    let mut admit = |at, position, input| identity.admit(at, at, position, input, |_| None);
+    let mut admit = |at, position, input| identity.accept(at, at, position, input);
     assert!(matches!(
         admit(
             now,
             Position::AuthenticatedPrimary(65535),
             media(false, 500, &[])
         ),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 65535,
             ..
         })
@@ -143,7 +105,7 @@ fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
             Position::AuthenticatedPrimary(65537),
             media(false, 502, &[])
         ),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 65537,
             ..
         })
@@ -157,20 +119,19 @@ fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
 
 #[test]
 fn canonical_sequence_retains_high_bits_across_wrap_and_rejects_window_jumps() {
-    let mut identity = source(8, Anchors::default()).identity;
+    let mut identity = source(8, Anchors::default());
     let now = Instant::now();
     let mut admit = |raw| {
-        identity.admit(
+        identity.accept(
             now,
             now,
             Position::CanonicalSequence(raw),
             media(false, 500, &[]),
-            |_| None,
         )
     };
     assert!(matches!(
         admit(u32::MAX - 1),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 0xffff_fffe,
             ..
         })
@@ -179,14 +140,14 @@ fn canonical_sequence_retains_high_bits_across_wrap_and_rejects_window_jumps() {
     assert!(matches!(admit(0x1_0000), Err(Rejected::Epoch)));
     assert!(matches!(
         admit(0),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 0x1_0000_0000,
             ..
         })
     ));
     assert!(matches!(
         admit(u32::MAX),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 0xffff_ffff,
             ..
         })
@@ -195,11 +156,11 @@ fn canonical_sequence_retains_high_bits_across_wrap_and_rejects_window_jumps() {
 
 #[test]
 fn canonical_primary_resumes_idle_without_reopening_old_positions() {
-    let mut identity = source(8, Anchors::default()).identity;
+    let mut identity = source(8, Anchors::default());
     let now = Instant::now();
     let idle = now + Duration::from_secs(3);
     let mut admit =
-        |at, raw, input| identity.admit(at, at, Position::CanonicalSequence(raw), input, |_| None);
+        |at, raw, input| identity.accept(at, at, Position::CanonicalSequence(raw), input);
     assert!(admit(now, u32::MAX - 1, media(false, 500, &[])).is_ok());
     for (raw, input) in [
         (0, Input::PrimaryPadding),
@@ -211,7 +172,7 @@ fn canonical_primary_resumes_idle_without_reopening_old_positions() {
     }
     assert!(matches!(
         admit(idle, 0, media(false, 502, &[])),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 0x1_0000_0000,
             ..
         })
@@ -239,7 +200,7 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
         panic!("first RTX should seed cycle zero: {first:?}");
     };
     assert_eq!(arrival, now);
-    let frozen = packet.clone();
+    let frozen = packet;
     let retry = now + Duration::from_millis(1);
     let with_dd = [dd(&[0x80, 0, 1])];
     for (repair, extensions) in [(false, with_dd.as_slice()), (true, &[]), (false, &with_dd)] {
@@ -249,7 +210,7 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
                 first: false,
                 sequence: 65535,
                 arrival: now,
-                packet: &frozen
+                packet: frozen.clone()
             })
         );
     }
@@ -273,110 +234,94 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
 }
 
 #[test]
-fn identity_retries_require_the_owners_exact_retained_original() {
+fn retries_compare_source_coordinates_before_clock_assignment() {
     let now = Instant::now();
-    let mut source = source(16, Anchors::default());
-    let identity = &mut source.identity;
-    let IdentityAdmission::Media {
-        sequence,
-        original: Some(original),
-        ..
-    } = identity
-        .admit(
-            now,
-            now,
-            Position::LowSequence(5),
-            media(true, 30, &[]),
-            |_| None,
-        )
-        .unwrap()
-    else {
-        panic!("first admission did not transfer an original");
-    };
-    assert_eq!(sequence, 5);
-    let original = original.with_admitted_media_timestamp(0x8675_3090);
-    assert_eq!(original.header().timestamp, 0x8675_3090);
+    let mut identity = source(16, Anchors::default());
+    let position = Position::LowSequence(5);
     let later = now + Duration::from_millis(1);
-    assert!(matches!(
-        identity.admit(
-            later,
-            later,
-            Position::LowSequence(5),
-            media(false, 30, &[]),
-            |_| None
-        ),
-        Err(Rejected::Stale)
-    ));
-    assert!(matches!(
-        identity.admit(later, later, Position::LowSequence(5), media(false, 30, &[]), |position| {
-            assert_eq!(position, sequence);
-            Some(&original)
-        }),
-        Ok(IdentityAdmission::Media { sequence: 5, arrival, original: None }) if arrival == now
-    ));
-    let changed = media(false, 0x8675_3090, &[]);
-    let result = identity.admit(later, later, Position::LowSequence(5), changed, |_| {
-        Some(&original)
-    });
-    assert!(matches!(result, Err(Rejected::Conflict)));
+    let mut calls = 0;
+    for (at, repair, timestamp) in [
+        (now, true, 30),
+        (later, false, 30),
+        (later, false, 0x8675_3090),
+    ] {
+        let admission = identity.admit_with(
+            at,
+            at,
+            position,
+            media(repair, timestamp, &[]),
+            |sequence, image| {
+                calls += 1;
+                assert_eq!(sequence, 5);
+                image.with_admitted_media_timestamp(0x8675_3090)
+            },
+            |image| image,
+        );
+        if timestamp != 30 {
+            assert!(matches!(admission, Err(Rejected::Conflict)));
+        } else {
+            let Admission::Media {
+                packet,
+                sequence,
+                arrival,
+                first,
+            } = admission.unwrap()
+            else {
+                panic!("expected media")
+            };
+            assert_eq!((sequence, arrival, first), (5, now, repair));
+            assert_eq!(packet.header().timestamp, 0x8675_3090);
+        }
+    }
+    assert_eq!(calls, 1);
 }
 
 #[test]
 fn compatible_copies_cannot_extend_first_arrival_or_reopen_evicted_positions() {
     let now = Instant::now();
-    let mut identity = source(4, Anchors::default()).identity;
+    let mut identity = source(4, Anchors::default());
     let position = Position::CanonicalSequence(30);
     let authored = || media(false, 500, &[]);
-    let IdentityAdmission::Media {
+    let Admission::Media {
         sequence: 30,
         arrival,
-        original: Some(original),
-    } = identity
-        .admit(now, now, position, authored(), |_| None)
-        .unwrap()
+        first: true,
+        packet,
+    } = identity.accept(now, now, position, authored()).unwrap()
     else {
-        panic!("expected first authored original at position 30");
+        panic!("expected first original")
     };
     assert_eq!(arrival, now);
-    assert_eq!(original.payload(), b"opaque");
-    assert_eq!(original.header().timestamp, 500);
+    assert_eq!(packet.payload(), b"opaque");
+    assert_eq!(packet.header().timestamp, 500);
     let boundary = now + Duration::from_millis(120);
-    assert!(matches!(
-        identity.admit(boundary, boundary, position, media(true, 500, &[]), |key| {
-            assert_eq!(key, 30);
-            Some(&original)
-        }),
-        Ok(IdentityAdmission::Media { sequence: 30, arrival, original: None }) if arrival == now
-    ));
+    assert!(
+        matches!(identity.accept(boundary, boundary, position, media(true, 500, &[])), Ok(Admission::Media { sequence: 30, arrival, first: false, .. }) if arrival == now)
+    );
     let expired = now + Duration::from_millis(121);
-    assert!(matches!(
-        identity.admit(expired, expired, position, authored(), |_| panic!(
-            "expired lookup"
-        )),
+    assert_eq!(
+        identity.accept(expired, expired, position, authored()),
         Err(Rejected::Stale)
-    ));
+    );
     assert!(matches!(
-        identity.admit(
+        identity.accept(
             expired,
             expired,
             Position::CanonicalSequence(34),
-            media(false, 504, &[]),
-            |_| None
+            media(false, 504, &[])
         ),
-        Ok(IdentityAdmission::Media {
+        Ok(Admission::Media {
             sequence: 34,
-            original: Some(_),
+            first: true,
             ..
         })
     ));
     assert_eq!(identity.oldest(), 31);
     assert!(!identity.ledger.contains_key(&30));
-    assert!(matches!(
-        identity.admit(expired, expired, position, authored(), |_| panic!(
-            "evicted lookup"
-        )),
+    assert_eq!(
+        identity.accept(expired, expired, position, authored()),
         Err(Rejected::Stale)
-    ));
+    );
 }
 
 #[test]
@@ -413,8 +358,7 @@ fn wrap_window_ambiguity_and_idle_do_not_reopen_positions() {
     for (seq, input) in [(2, Input::PrimaryPadding), (6, media(false, 503, &[]))] {
         source.admit(now, now, seq, input).unwrap();
     }
-    assert_eq!(source.identity.ledger.len(), 1);
-    assert_eq!(source.originals.len(), 1);
+    assert_eq!(source.ledger.len(), 1);
     assert_eq!(
         source.admit(now, now, 2, media(true, 503, &[])),
         Err(Rejected::Stale)
@@ -447,9 +391,8 @@ fn padding_identity_and_current_wire_validation_precede_mutation() {
         source.admit(now, now, u16::MAX, empty),
         Err(Rejected::Wire(WireError::PayloadLength))
     );
-    assert_eq!(source.identity.window.high, None);
-    assert!(source.identity.ledger.is_empty());
-    assert!(source.originals.is_empty());
+    assert_eq!(source.window.high, None);
+    assert!(source.ledger.is_empty());
     assert_eq!(
         source.admit(now, now, 0, Input::PrimaryPadding),
         Ok(Admission::Padding)
@@ -458,13 +401,13 @@ fn padding_identity_and_current_wire_validation_precede_mutation() {
         source.admit(now, now, 0, Input::PrimaryPadding),
         Ok(Admission::Padding)
     );
-    assert!(source.identity.covers_padding(0..1));
-    assert!(!source.identity.covers_padding(0..2));
+    assert!(source.covers_padding(0..1));
+    assert!(!source.covers_padding(0..2));
     assert_eq!(
         source.admit(now, now, 0, media(false, 500, &[])),
         Err(Rejected::Conflict)
     );
-    assert!(!source.identity.covers_padding(0..1));
+    assert!(!source.covers_padding(0..1));
 }
 
 #[test]
@@ -479,7 +422,7 @@ fn primary_first_across_wrap_preserves_padding_hole_and_frozen_repair() {
         let Admission::Media { packet, .. } = first else {
             panic!("primary media expected");
         };
-        let frozen = packet.clone();
+        let frozen = packet;
         for position in order {
             let input = match position {
                 0 => media(false, 502, &[]),
@@ -508,13 +451,13 @@ fn primary_first_across_wrap_preserves_padding_hole_and_frozen_repair() {
                 sequence: 65534,
                 first: false,
                 arrival: now,
-                packet: &frozen
+                packet: frozen.clone()
             })
         );
         assert_eq!(frozen.extensions().next(), descriptor.first().copied());
-        assert!(source.identity.covers_padding(65535..65536));
-        assert!(!source.identity.covers_padding(65534..65536));
-        assert!(!source.identity.covers_padding(65535..65537));
+        assert!(source.covers_padding(65535..65536));
+        assert!(!source.covers_padding(65534..65536));
+        assert!(!source.covers_padding(65535..65537));
         assert_eq!(
             source.admit(now, now, u16::MAX, media(true, 501, &[])),
             Err(Rejected::Conflict)
@@ -536,11 +479,11 @@ fn authenticated_anchors_and_clock_ambiguity_leave_raw_timestamp_intact() {
     assert!(
         matches!(first, Admission::Media { sequence: 0x1_0000_0001, packet, .. } if packet.header().sequence == 1)
     );
-    assert_eq!(source.identity.extended_timestamp(0), Some(0x1_0000_0000));
+    assert_eq!(source.extended_timestamp(0), Some(0x1_0000_0000));
     let half = 1 << 31;
     let tied = source.admit(now, now, 2, media(false, half, &[])).unwrap();
     assert!(matches!(tied, Admission::Media { packet, .. } if packet.header().timestamp == half));
-    assert_eq!(source.identity.extended_timestamp(0), None);
+    assert_eq!(source.extended_timestamp(0), None);
     assert!(source.admit(now, now, 3, media(false, 7, &[])).is_ok());
-    assert_eq!(source.identity.extended_timestamp(7), None);
+    assert_eq!(source.extended_timestamp(7), None);
 }

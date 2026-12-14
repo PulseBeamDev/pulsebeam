@@ -13,7 +13,7 @@ use pulsebeam_core::{
     fabric::{
         BorrowedPacket as PacketView, ExtensionKind, FabricPacket, MAJOR, Profile,
         REGISTRY_REVISION, WireError,
-        media_source::{IdentityAdmission, MediaIdentity, Rejected},
+        media_source::{Admission, MediaIdentity, Rejected},
         wan::OmissionRun,
     },
 };
@@ -205,7 +205,6 @@ pub struct Offers {
     pub awaiting_entry: usize,
     pub(crate) dd_structure: Option<crate::rtp::normalize::StreamFacts>,
     pub(crate) dd_sample: DecodeTargetSample,
-    pub(crate) admitted_endpoint: Option<(u64, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -314,7 +313,7 @@ pub struct SourceFanout {
     publisher_interests_through: u64,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
-    media_identity: Option<Box<MediaIdentity>>,
+    media_identity: Option<Box<MediaIdentity<SharedPacket>>>,
 }
 
 pub(crate) enum ViewerDemand<Branch> {
@@ -339,7 +338,7 @@ impl SourceEvidence {
         &mut self,
         sequence: u64,
         image: &OwnedPacket,
-        identity: Option<&MediaIdentity>,
+        identity: Option<&MediaIdentity<SharedPacket>>,
         omitted: Option<OmissionRun>,
     ) -> Result<Option<(pulsebeam_core::dd::evidence::Qualified, FrameStatus)>, Rejection> {
         self.context
@@ -965,7 +964,7 @@ impl SourceFanout {
         self.offer_from(
             now,
             sequence,
-            Some(Packet::local(packet, sequence, arrival)),
+            Packet::local(packet, sequence, arrival).into(),
             LiveIngress::Publisher,
             None,
         )
@@ -979,7 +978,7 @@ impl SourceFanout {
         self.offer_from(
             now,
             offer.sequence,
-            Some(Packet::local(offer.packet, offer.sequence, offer.arrival)),
+            Packet::local(offer.packet, offer.sequence, offer.arrival).into(),
             LiveIngress::Shard {
                 interests_through: offer.interests_through,
             },
@@ -987,7 +986,7 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity) -> bool {
+    pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity<SharedPacket>) -> bool {
         if self.fenced
             || self.high.is_some()
             || self.media_identity.is_some()
@@ -1005,19 +1004,28 @@ impl SourceFanout {
         input: &crate::rtp::fabric_ingress::MediaIngress,
         peer_repair: bool,
         assign_timestamp: impl FnOnce(Instant, u32) -> u32,
-    ) -> Result<Option<(u64, Offers)>, Rejection> {
+    ) -> Result<Option<(SharedPacket, bool, Offers)>, Rejection> {
         if self.fenced {
             return Err(Rejection::Fenced);
         }
         let identity = self.media_identity.as_mut().ok_or(Rejection::Binding)?;
-        let originals = &self.fates;
         let admitted = input.with_input(|media| {
-            identity.admit(
+            identity.admit_with(
                 now.into(),
                 input.arrival,
                 input.position,
                 media,
-                |sequence| originals.get(&sequence).map(|frozen| &frozen.packet.image),
+                |sequence, packet| {
+                    let arrival = Instant::from_std(input.arrival);
+                    let timestamp = assign_timestamp(arrival, packet.header().timestamp);
+                    let packet = packet.with_admitted_media_timestamp(timestamp);
+                    let packet = match input.protected_bytes {
+                        Some(bytes) => packet.with_source_protected_bytes(bytes),
+                        None => packet,
+                    };
+                    Packet::local(packet, sequence, arrival).into()
+                },
+                |packet| &packet.image,
             )
         });
         let admitted = match admitted {
@@ -1041,34 +1049,23 @@ impl SourceFanout {
         if !peer_repair {
             self.retire_before(identity_floor);
         }
-        let IdentityAdmission::Media {
+        let Admission::Media {
             sequence,
-            arrival,
-            original,
+            first,
+            packet,
+            ..
         } = admitted
         else {
             return Ok(None);
         };
-        let admitted_endpoint = original
-            .as_ref()
-            .map(|packet| (sequence, packet.payload().len()));
-        let original = original.map(|packet| {
-            let timestamp = assign_timestamp(Instant::from_std(arrival), packet.header().timestamp);
-            let packet = packet.with_admitted_media_timestamp(timestamp);
-            match input.protected_bytes {
-                Some(bytes) => packet.with_source_protected_bytes(bytes),
-                None => packet,
-            }
-        });
-        let mut report = self.offer_from(
+        let report = self.offer_from(
             now,
             sequence,
-            original.map(|packet| Packet::local(packet, sequence, Instant::from_std(arrival))),
+            packet.clone(),
             LiveIngress::Publisher,
             Some(input.ready_at),
         )?;
-        report.admitted_endpoint = admitted_endpoint;
-        Ok(Some((sequence, report)))
+        Ok(Some((packet, first, report)))
     }
 
     fn fence(&mut self) {
@@ -1091,7 +1088,7 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         sequence: u64,
-        packet: Option<Packet>,
+        packet: SharedPacket,
         origin: LiveIngress,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
@@ -1108,14 +1105,13 @@ impl SourceFanout {
             reason = "Fabric wire carries only the low 32 bits"
         )]
         let wire_sequence = sequence as u32;
-        if packet.as_ref().is_some_and(|packet| {
-            packet.position != sequence
-                || packet.image.header().sequence != wire_sequence
-                || !self.emission.accepts(&packet.image)
-        }) {
+        if packet.position != sequence
+            || packet.image.header().sequence != wire_sequence
+            || !self.emission.accepts(&packet.image)
+        {
             return Err(Rejection::Binding);
         }
-        if packet.as_ref().is_some_and(|packet| !packet.live(now)) {
+        if !packet.live(now) {
             return Err(Rejection::Stale);
         }
         let high = self.high.map_or(sequence, |high| high.max(sequence));
@@ -1128,18 +1124,12 @@ impl SourceFanout {
             if !original.packet.live(now) {
                 return Err(Rejection::Stale);
             }
-            if packet
-                .as_ref()
-                .is_some_and(|packet| !original.packet.image.same_content(&packet.image))
-            {
+            if !original.packet.image.same_content(&packet.image) {
                 self.fence();
                 return Err(Rejection::Conflict);
             }
         }
-        let accepted = original
-            .map(|frozen| frozen.packet.as_ref())
-            .or(packet.as_ref())
-            .ok_or(Rejection::Stale)?;
+        let accepted = original.map_or_else(|| packet.as_ref(), |frozen| frozen.packet.as_ref());
         let work = LiveWork::new(high, accepted).ok_or(Rejection::Stale)?;
         let image = &accepted.image;
         // Stock AV1 needs ordered DD even on whole-stream branches. A protected
@@ -1195,7 +1185,7 @@ impl SourceFanout {
             self.fates.insert(
                 sequence,
                 Frozen {
-                    packet: packet.ok_or(Rejection::Stale)?.into(),
+                    packet,
                     capture: None,
                     ready_at,
                     live_ingress: ingress,
@@ -1384,7 +1374,7 @@ impl SourceFanout {
         self.offer_from(
             now,
             sequence,
-            Some(packet),
+            packet.into(),
             LiveIngress::Network { ingress, omitted },
             None,
         )
@@ -1463,10 +1453,6 @@ impl SourceFanout {
                 .get(&high)
                 .is_some_and(|frozen| frozen.packet.live(now)))
         .then_some(high)
-    }
-
-    pub(crate) fn delivery_image(&self, sequence: u64) -> Option<SharedPacket> {
-        Some(self.fates.get(&sequence)?.packet.clone())
     }
 
     pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {

@@ -1,6 +1,6 @@
 use std::{num::NonZeroU16, time::Duration};
 
-use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError, media_source::IdentityAdmission};
+use pulsebeam_core::fabric::{MAX_GCM_RTP_BYTES, WireError, media_source::Admission};
 
 use super::*;
 
@@ -362,8 +362,8 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         .unwrap();
     let now = Instant::now();
     assert!(matches!(
-        ingress.take_identity().unwrap().admit(now, now, Position::LowSequence(sequence), media.as_input(), |_| None),
-        Ok(IdentityAdmission::Media { original: Some(packet), .. }) if packet.header().profile == Profile::Av1 && packet.payload() == b"opaque AV1"
+        ingress.take_identity().unwrap().admit_with(now, now, Position::LowSequence(sequence), media.as_input(), |position, image| crate::fabric::Packet::local(image, position, now.into()).into(), |packet| &packet.image),
+        Ok(Admission::Media { packet, first: true, .. }) if packet.image.header().profile == Profile::Av1 && packet.image.payload() == b"opaque AV1"
     ));
 }
 
@@ -430,25 +430,27 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
         ..wire(&oversized[..budget + 1], false)
     };
     let (sequence, media) = ingress.normalize_test(input, hints).unwrap().unwrap();
-    let IdentityAdmission::Media {
-        original: Some(packet),
+    let Admission::Media {
+        packet,
+        first: true,
         ..
     } = ingress
         .take_identity()
         .unwrap()
-        .admit(
+        .admit_with(
             now,
             now,
             Position::LowSequence(sequence),
             media.as_input(),
-            |_| None,
+            |position, image| crate::fabric::Packet::local(image, position, now.into()).into(),
+            |packet| &packet.image,
         )
         .unwrap()
     else {
         panic!("the logical packet must retain all authenticated media");
     };
-    assert_eq!(packet.rtp_plaintext_len(), MAX_GCM_RTP_BYTES + 1);
-    assert_eq!(packet.extensions().count(), hints.len());
+    assert_eq!(packet.image.rtp_plaintext_len(), MAX_GCM_RTP_BYTES + 1);
+    assert_eq!(packet.image.extensions().count(), hints.len());
 }
 
 #[test]
@@ -495,7 +497,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
                 extension_width: None,
             }),
         };
-    let (position, report) = fanout
+    let (packet, fresh, report) = fanout
         .offer_endpoint_media(
             now,
             &input(now, u16::MAX, Some(b"original"), 100),
@@ -507,11 +509,13 @@ fn prove_endpoint_identity(peer_repair: bool) {
         )
         .unwrap()
         .unwrap();
+    assert!(fresh);
+    let position = packet.position;
     assert_eq!(position, u64::from(u16::MAX));
     assert_eq!(report.enqueued, 1);
-    let first = fanout.transit(position).unwrap().packet.payload().as_ptr();
+    let first = packet.image.payload().as_ptr();
     let retry = now.checked_add(Duration::from_millis(1)).unwrap();
-    let (_, report) = fanout
+    let (duplicate, fresh, report) = fanout
         .offer_endpoint_media(
             retry,
             &input(retry, u16::MAX, Some(b"original"), 110),
@@ -520,6 +524,8 @@ fn prove_endpoint_identity(peer_repair: bool) {
         )
         .unwrap()
         .unwrap();
+    assert!(!fresh);
+    assert_eq!(duplicate.image.payload().as_ptr(), first);
     assert_eq!(report.duplicates, 1);
     let transit = fanout.transit(position).unwrap();
     assert_eq!(transit.work.arrival(), now);
@@ -551,7 +557,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
         assert!(fanout.transit(position).is_none());
         assert!(fanout.take(retry, branch, destination).is_none());
     }
-    assert_eq!(
+    assert!(matches!(
         fanout.offer_endpoint_media(
             retry,
             &input(retry, u16::MAX, Some(b"original"), 100),
@@ -559,8 +565,8 @@ fn prove_endpoint_identity(peer_repair: bool) {
             |_, _| panic!("stale packet must not advance publisher clock"),
         ),
         Err(Rejection::Stale)
-    );
-    let (position, _) = fanout
+    ));
+    let (packet, fresh, _) = fanout
         .offer_endpoint_media(
             retry,
             &input(retry, 4, Some(b"new"), 120),
@@ -572,8 +578,10 @@ fn prove_endpoint_identity(peer_repair: bool) {
         )
         .unwrap()
         .unwrap();
+    let position = packet.position;
+    assert!(fresh);
     assert_eq!(position, 65_540);
-    assert_eq!(
+    assert!(matches!(
         fanout.offer_endpoint_media(
             retry,
             &input(retry, 4, Some(b"changed"), 120),
@@ -581,7 +589,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
             |_, _| panic!("conflicting packet must not advance publisher clock")
         ),
         Err(Rejection::Conflict)
-    );
+    ));
     assert!(fanout.transit(position).is_none());
     assert!(fanout.take(retry, branch, destination).is_none());
 }

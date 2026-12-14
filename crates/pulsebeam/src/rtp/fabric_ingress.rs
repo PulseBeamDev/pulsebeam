@@ -80,7 +80,7 @@ pub struct RtpIngress {
     binding: EndpointBinding,
     selected: ArrayVec<(u8, ExtensionKind), 8>,
     profile: Profile,
-    identity: Option<MediaIdentity>,
+    identity: Option<MediaIdentity<crate::fabric::SharedPacket>>,
     requires_descriptor: bool,
 }
 
@@ -324,7 +324,7 @@ impl RtpIngress {
         self.binding.primary_ssrc
     }
 
-    pub(crate) fn take_identity(&mut self) -> Option<MediaIdentity> {
+    pub(crate) fn take_identity(&mut self) -> Option<MediaIdentity<crate::fabric::SharedPacket>> {
         self.identity.take()
     }
 
