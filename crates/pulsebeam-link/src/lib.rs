@@ -6,17 +6,28 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 mod control;
-mod fabric_keys;
-pub mod io;
 mod network;
 pub mod wan;
-mod wire;
 pub use control::{CONTROL_FRAME_BYTES, PeerControl, StreamControl, StreamInbound, StreamOutbound};
-pub use network::{
-    CodecError, FabricCodec, FabricPath, FabricPeer, LinkError, NetworkClass, NetworkId,
-    NetworkPeer, NodeRouteKey, PeerFingerprint, PeerRole, SecretCredential, WireCodec,
-};
-pub use pulsebeam_transport::{PeerConfig, ReceiveTime, Time as LinkTime};
+pub use network::{CodecError, LinkError, NetworkId, NetworkPeer, NodeRouteKey};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkTime(pub u64);
+
+impl LinkTime {
+    pub const fn from_nanos(ticks: u64) -> Self {
+        Self(ticks)
+    }
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveTime {
+    pub monotonic: LinkTime,
+    pub wall: Option<std::time::SystemTime>,
+}
 
 // Only provisioning writes these independent lifecycle words. Packet paths read
 // them without locks or RMWs; queued packets carry indices, not shared refcounts.
@@ -66,15 +77,9 @@ pub struct BindingId {
     generation: u64,
 }
 
-pub enum Destination {
-    Local {
-        port: PortId,
-        tag: DeliveryTag,
-    },
-    Network {
-        peer: NetworkId,
-        address: NodeRouteKey,
-    },
+pub struct Destination {
+    pub port: PortId,
+    pub tag: DeliveryTag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +96,6 @@ pub enum SendErrorKind {
     Stale,
     NotReady,
     TooLarge,
-    Unsupported,
 }
 
 #[derive(Debug)]
@@ -118,12 +122,10 @@ pub struct Received<P> {
     pub tag: DeliveryTag,
     pub packet: P,
     pub received_at: ReceiveTime,
-    pub fabric: Option<FabricIngress>,
 }
 
 struct Pending<P> {
     binding: BindingId,
-    parent: Option<BindingId>,
     expires_at: LinkTime,
     received: Received<P>,
 }
@@ -218,7 +220,6 @@ pub struct LinkControl<P> {
     clock: Shared<dyn Fn() -> LinkTime + Send + Sync>,
     ports: HashMap<usize, pulsebeam_queue::Sender<Pending<P>>>,
     bindings: HashMap<BindingId, BindingTarget>,
-    networks: HashMap<NetworkId, network::Entry<P>>,
     next_network: u64,
 }
 
@@ -241,7 +242,6 @@ impl<P> LinkControl<P> {
             clock: Shared::new(clock),
             ports: HashMap::new(),
             bindings: HashMap::new(),
-            networks: HashMap::new(),
             next_network: 0,
         })
     }
@@ -268,103 +268,58 @@ impl<P> LinkControl<P> {
     }
 
     pub fn bind_send(&mut self, to: Destination) -> Result<(BindingId, LinkTx<P>), BindError> {
-        let (destination, target) = match to {
-            Destination::Local { port, tag } => {
-                if port.owner != self.owner || !self.table.port_live(port) {
-                    return Err(BindError::Closed);
-                }
-                let sender = self.ports.get(&port.slot).ok_or(BindError::Closed)?.clone();
-                (
-                    TxDestination::Local { port, tag, sender },
-                    BindingTarget::Local(port),
-                )
-            }
-            Destination::Network { peer, address } => {
-                if address.to_bytes() == control::CONTEXT {
-                    return Err(BindError::Closed);
-                }
-                let entry = self.networks.get(&peer).ok_or(BindError::Closed)?;
-                if entry.state.load(Ordering::Acquire) == network::CLOSED {
-                    return Err(BindError::Closed);
-                }
-                (
-                    TxDestination::Network(entry.tx(address)),
-                    BindingTarget::NetworkSend(peer),
-                )
-            }
-        };
-        let binding = self.allocate_binding()?;
-        self.bindings.insert(binding, target);
+        let Destination { port, tag } = to;
+        if port.owner != self.owner || !self.table.port_live(port) {
+            return Err(BindError::Closed);
+        }
+        let sender = self.ports.get(&port.slot).ok_or(BindError::Closed)?.clone();
+        let binding = self.allocate_binding(BindingTarget::Local(port))?;
         Ok((
             binding,
             LinkTx {
                 binding,
-                parent: None,
-                destination,
+                port,
+                tag,
+                sender,
                 table: self.table.clone(),
                 clock: self.clock.clone(),
             },
         ))
     }
 
-    fn allocate_binding(&self) -> Result<BindingId, BindError> {
+    fn allocate_binding(&mut self, target: BindingTarget) -> Result<BindingId, BindError> {
         let (slot, generation) =
             Table::allocate(&self.table.bindings).ok_or(BindError::Capacity)?;
-        Ok(BindingId {
+        let binding = BindingId {
             owner: self.owner,
             slot,
             generation,
-        })
+        };
+        self.bindings.insert(binding, target);
+        Ok(binding)
     }
 
     pub fn unbind(&mut self, binding: BindingId) {
-        if let Some(target) = self.bindings.remove(&binding) {
-            target.retire(&self.table, binding);
-            if let BindingTarget::NetworkReceive {
-                peer,
-                fabric: Some(route),
-                ..
-            } = target
-                && let Some(entry) = self.networks.get_mut(&peer)
-            {
-                entry.retire_fabric_key((self.clock)(), route.key);
-            }
+        if self.bindings.remove(&binding).is_some() {
+            Table::retire(&self.table.bindings, binding.slot, binding.generation);
         }
+    }
+
+    fn retire(&mut self, target: BindingTarget) {
+        self.bindings.retain(|binding, held| {
+            if *held == target {
+                Table::retire(&self.table.bindings, binding.slot, binding.generation);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn close_port(&mut self, port: PortId) {
         if port.owner == self.owner && self.table.port_live(port) {
             Table::retire(&self.table.ports, port.slot, port.generation);
-            let networks = &mut self.networks;
-            let now = (self.clock)();
-            self.bindings.retain(|binding, target| {
-                let keep = match target {
-                    BindingTarget::Local(target) => *target != port,
-                    BindingTarget::NetworkReceive {
-                        destinations,
-                        fabric: Some(_),
-                        ..
-                    } => !destinations.iter().any(|&(target, _)| target == port),
-                    BindingTarget::NetworkReceive { destinations, .. } => {
-                        retire_receive_port(&self.table, destinations, port);
-                        !destinations.is_empty()
-                    }
-                    BindingTarget::NetworkSend(_) => true,
-                };
-                if !keep {
-                    target.retire(&self.table, *binding);
-                    if let BindingTarget::NetworkReceive {
-                        peer,
-                        fabric: Some(route),
-                        ..
-                    } = target
-                        && let Some(entry) = networks.get_mut(peer)
-                    {
-                        entry.retire_fabric_key(now, route.key);
-                    }
-                }
-                keep
-            });
+            self.retire(BindingTarget::Local(port));
             if let Some(sender) = self.ports.remove(&port.slot) {
                 sender.close();
             }
@@ -383,55 +338,22 @@ impl<P> Drop for LinkControl<P> {
         for sender in self.ports.values() {
             sender.close();
         }
-        for entry in self.networks.values() {
-            entry.close();
-        }
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum BindingTarget {
     Local(PortId),
-    NetworkSend(NetworkId),
-    NetworkReceive {
-        peer: NetworkId,
-        destinations: Vec<(PortId, BindingId)>,
-        fabric: Option<network::StagedFabricRoute>,
-    },
-}
-
-fn retire_receive_port(table: &Table, destinations: &mut Vec<(PortId, BindingId)>, port: PortId) {
-    if let Some(index) = destinations.iter().position(|&(target, _)| target == port) {
-        let (_, child) = destinations.swap_remove(index);
-        Table::retire(&table.bindings, child.slot, child.generation);
-    }
-}
-
-impl BindingTarget {
-    fn retire(&self, table: &Table, binding: BindingId) {
-        Table::retire(&table.bindings, binding.slot, binding.generation);
-        if let Self::NetworkReceive { destinations, .. } = self {
-            for (_, destination) in destinations {
-                Table::retire(&table.bindings, destination.slot, destination.generation);
-            }
-        }
-    }
-}
-
-enum TxDestination<P> {
-    Local {
-        port: PortId,
-        tag: DeliveryTag,
-        sender: pulsebeam_queue::Sender<Pending<P>>,
-    },
-    Network(network::NetworkTx<P>),
+    Peer(NetworkId),
 }
 
 pub struct LinkTx<P> {
     binding: BindingId,
-    parent: Option<BindingId>,
     table: Shared<Table>,
     clock: Shared<dyn Fn() -> LinkTime + Send + Sync>,
-    destination: TxDestination<P>,
+    port: PortId,
+    tag: DeliveryTag,
+    sender: pulsebeam_queue::Sender<Pending<P>>,
 }
 
 impl<P> std::fmt::Debug for LinkTx<P> {
@@ -453,17 +375,11 @@ impl<P> Clone for LinkTx<P> {
     fn clone(&self) -> Self {
         Self {
             binding: self.binding,
-            parent: self.parent,
             table: self.table.clone(),
             clock: self.clock.clone(),
-            destination: match &self.destination {
-                TxDestination::Local { port, tag, sender } => TxDestination::Local {
-                    port: *port,
-                    tag: *tag,
-                    sender: sender.clone(),
-                },
-                TxDestination::Network(tx) => TxDestination::Network(tx.clone()),
-            },
+            port: self.port,
+            tag: self.tag,
+            sender: self.sender.clone(),
         }
     }
 }
@@ -471,26 +387,17 @@ impl<P> Clone for LinkTx<P> {
 impl<P> LinkTx<P> {
     pub fn is_live(&self) -> bool {
         self.table.binding_live(self.binding)
-            && self
-                .parent
-                .is_none_or(|parent| self.table.binding_live(parent))
     }
 
-    pub fn local_cutoff(&self) -> Option<BindingCutoff> {
-        if self.local_delivery_tag().is_none() || !self.is_live() {
-            return None;
-        }
-        Some(BindingCutoff {
+    pub fn cutoff(&self) -> Option<BindingCutoff> {
+        self.is_live().then(|| BindingCutoff {
             table: self.table.clone(),
             binding: self.binding,
         })
     }
 
-    pub fn local_delivery_tag(&self) -> Option<DeliveryTag> {
-        match &self.destination {
-            TxDestination::Local { tag, .. } => Some(*tag),
-            TxDestination::Network(_) => None,
-        }
+    pub fn delivery_tag(&self) -> DeliveryTag {
+        self.tag
     }
 
     pub fn try_send(&self, packet: P, expires_at: LinkTime) -> Result<(), SendError<P>> {
@@ -504,45 +411,6 @@ impl<P> LinkTx<P> {
         )
     }
 
-    /// Preserve the full logical position to the Fabric network codec. The
-    /// historical wire still carries only its existing sequence fields.
-    pub fn try_send_fabric(
-        &self,
-        packet: P,
-        source_position: u64,
-        expires_at: LinkTime,
-    ) -> Result<(), SendError<P>> {
-        let TxDestination::Network(tx) = &self.destination else {
-            return Err(SendError {
-                kind: SendErrorKind::Unsupported,
-                packet,
-            });
-        };
-        self.try_send_network(tx, packet, Some(source_position), expires_at)
-    }
-
-    fn try_send_network(
-        &self,
-        tx: &network::NetworkTx<P>,
-        packet: P,
-        source_position: Option<u64>,
-        expires_at: LinkTime,
-    ) -> Result<(), SendError<P>> {
-        if !self.is_live() {
-            return Err(SendError {
-                kind: SendErrorKind::Stale,
-                packet,
-            });
-        }
-        tx.try_send(
-            self.binding,
-            self.parent,
-            packet,
-            source_position,
-            expires_at,
-        )
-    }
-
     /// Retain the original host observation through a local ownership handoff.
     pub fn try_send_received(
         &self,
@@ -550,13 +418,7 @@ impl<P> LinkTx<P> {
         received_at: ReceiveTime,
         expires_at: LinkTime,
     ) -> Result<(), SendError<P>> {
-        let (port, tag, sender) = match &self.destination {
-            TxDestination::Network(tx) => {
-                return self.try_send_network(tx, packet, None, expires_at);
-            }
-            TxDestination::Local { port, tag, sender } => (*port, *tag, sender),
-        };
-        if !self.table.port_live(port) {
+        if !self.table.port_live(self.port) {
             return Err(SendError {
                 kind: SendErrorKind::Closed,
                 packet,
@@ -568,16 +430,14 @@ impl<P> LinkTx<P> {
                 packet,
             });
         }
-        sender
+        self.sender
             .try_send(Pending {
                 binding: self.binding,
-                parent: None,
                 expires_at,
                 received: Received {
-                    tag,
+                    tag: self.tag,
                     packet,
                     received_at,
-                    fabric: None,
                 },
             })
             .map_err(|error| {
@@ -620,11 +480,7 @@ impl<P> LinkRx<P> {
             };
             if !self.table.port_live(self.port) {
                 self.drops.closed = self.drops.closed.saturating_add(1);
-            } else if !self.table.binding_live(pending.binding)
-                || pending
-                    .parent
-                    .is_some_and(|parent| !self.table.binding_live(parent))
-            {
+            } else if !self.table.binding_live(pending.binding) {
                 self.drops.stale = self.drops.stale.saturating_add(1);
             } else if pending.expires_at <= now {
                 self.drops.expired = self.drops.expired.saturating_add(1);
@@ -647,7 +503,5 @@ impl<P> LinkRx<P> {
     }
 }
 
-#[cfg(test)]
-mod network_tests;
 #[cfg(test)]
 mod tests;

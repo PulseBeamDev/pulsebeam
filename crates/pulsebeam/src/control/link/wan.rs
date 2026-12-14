@@ -451,7 +451,7 @@ impl Links {
                     && receive
                         .bindings
                         .iter()
-                        .any(|(_, tx)| tx.is_live() && tx.local_delivery_tag() == Some(tag)))
+                        .any(|(_, tx)| tx.is_live() && tx.delivery_tag() == tag))
                 .then_some((*child, receive.expires(), live.lineage))
             })
         };
@@ -506,8 +506,8 @@ impl Links {
             .bindings
             .iter()
             .find_map(|(_, tx)| {
-                (tx.is_live() && tx.local_delivery_tag() == Some(tag))
-                    .then(|| tx.local_cutoff())
+                (tx.is_live() && tx.delivery_tag() == tag)
+                    .then(|| tx.cutoff())
                     .flatten()
             })
             .ok_or(BindError::Closed)?;
@@ -668,7 +668,7 @@ impl Links {
             .collect::<Result<Vec<_>, _>>()?;
         let mut bindings = Vec::with_capacity(ports.len());
         for (&address, port) in addresses.iter().zip(ports) {
-            match self.control.bind_send(Destination::Local {
+            match self.control.bind_send(Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             }) {
@@ -766,7 +766,7 @@ impl Links {
                     emission: live.emission,
                     window: Some(window),
                 };
-                let cutoff = tx.local_cutoff().ok_or(BindError::Closed)?;
+                let cutoff = tx.cutoff().ok_or(BindError::Closed)?;
                 Ok(ChildInstall {
                     child,
                     tx: tx.clone(),
@@ -1162,7 +1162,7 @@ impl Links {
         if live.ack.incarnation != incarnation || !live.projection.accepts_budget(generation) {
             return None;
         }
-        let cutoff = receive.bindings.first()?.1.local_cutoff()?;
+        let cutoff = receive.bindings.first()?.1.cutoff()?;
         Some((live.ack, cutoff, expires))
     }
 
@@ -1300,9 +1300,7 @@ impl Links {
                 parent.destination,
             )
             && receive.bindings.iter().any(|(_, tx)| {
-                tx.is_live()
-                    && tx.local_delivery_tag()
-                        == Some(crate::link::delivery_tag(parent.destination))
+                tx.is_live() && tx.delivery_tag() == crate::link::delivery_tag(parent.destination)
             }))
         .then_some(receive.expires())
     }
@@ -1360,7 +1358,7 @@ impl Links {
         let bindings = self.bind_wan_locals(&[parent.destination])?;
         let Some((tx, cutoff)) = bindings
             .first()
-            .and_then(|(_, tx)| Some((tx, tx.local_cutoff()?)))
+            .and_then(|(_, tx)| Some((tx, tx.cutoff()?)))
         else {
             unbind(&mut self.control, bindings);
             return Err(BindError::Closed);

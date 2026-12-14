@@ -6,10 +6,12 @@ use std::{
     task::{Context, Poll},
 };
 
-use super::{Fence, LinkTime, Ordering, SendErrorKind, Shared, network};
+use super::{Fence, LinkTime, Ordering, SendErrorKind, Shared};
 
-pub(super) use pulsebeam_transport::CONTROL_CONTEXT as CONTEXT;
-pub use pulsebeam_transport::CONTROL_FRAME_BYTES;
+pub const CONTROL_FRAME_BYTES: usize = 1024;
+pub(super) const NOT_READY: u64 = 0;
+pub(super) const READY: u64 = 1;
+pub(super) const CLOSED: u64 = 2;
 const CAPACITY: std::num::NonZeroUsize = const { std::num::NonZeroUsize::new(16).unwrap() };
 
 pub struct PeerControl {
@@ -23,11 +25,11 @@ pub struct PeerControl {
 
 impl PeerControl {
     pub fn is_ready(&self) -> bool {
-        self.state.load(Ordering::Acquire) == network::READY
+        self.state.load(Ordering::Acquire) == READY
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == network::CLOSED
+        self.state.load(Ordering::Acquire) == CLOSED
     }
 
     pub fn try_send(&self, bytes: Box<[u8]>, expires_at: LinkTime) -> Result<(), SendErrorKind> {
@@ -99,7 +101,7 @@ pub struct StreamControl {
 
 impl StreamControl {
     pub fn new_authenticated(frame_bytes: std::num::NonZeroUsize) -> (PeerControl, Self) {
-        let state = Shared::new(Fence::new(network::READY));
+        let state = Shared::new(Fence::new(READY));
         let frame_bytes = frame_bytes.get();
         let (mut peer, host) = pair_with_limit(state.clone(), frame_bytes);
         let (stream_lifetime, peer_closed) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
@@ -141,7 +143,7 @@ impl StreamControl {
 
 impl Drop for StreamControl {
     fn drop(&mut self) {
-        self.state.store(network::CLOSED, Ordering::Release);
+        self.state.store(CLOSED, Ordering::Release);
     }
 }
 

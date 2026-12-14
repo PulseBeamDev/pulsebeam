@@ -69,7 +69,7 @@ pub enum IceTcpConfig {
 #[derive(Clone, Copy)]
 pub struct SimRegionalBoot {
     pub generation: std::num::NonZeroU64,
-    pub media_leaf: pulsebeam_link::PeerFingerprint,
+    pub media_leaf: pulsebeam_link::wan::Fingerprint,
 }
 
 #[cfg(feature = "sim")]
@@ -831,7 +831,7 @@ impl NodeBuilder {
         let mut frame_ports = Vec::with_capacity(shard_count);
         for shard in 0..shard_count {
             let (port, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
-            let (_, tx) = links.bind_send(pulsebeam_link::Destination::Local {
+            let (_, tx) = links.bind_send(pulsebeam_link::Destination {
                 port,
                 tag: pulsebeam_link::DeliveryTag::from_raw(u64::try_from(shard).unwrap_or(u64::MAX)),
             }).map_err(|error| anyhow::anyhow!("binding Link port: {error:?}"))?;

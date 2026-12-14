@@ -23,7 +23,7 @@ fn fixture<P>() -> (LinkControl<P>, Arc<AtomicU64>) {
 
 fn bind<P>(links: &mut LinkControl<P>, port: PortId, tag: u64) -> (BindingId, LinkTx<P>) {
     links
-        .bind_send(Destination::Local {
+        .bind_send(Destination {
             port,
             tag: DeliveryTag::from_raw(tag),
         })
@@ -180,12 +180,23 @@ fn foreign_control_handles_are_rejected() {
     let (mut second, _) = fixture::<u8>();
     let (port, _) = first.create_port().unwrap();
     assert!(matches!(
-        second.bind_send(Destination::Local {
+        second.bind_send(Destination {
             port,
             tag: DeliveryTag::from_raw(0)
         }),
         Err(BindError::Closed)
     ));
+    let foreign = first.reserve_network_id().unwrap();
+    assert!(matches!(
+        second.reserve_wan_send(foreign),
+        Err(BindError::Closed)
+    ));
+    let peer = second.reserve_network_id().unwrap();
+    let send = second.reserve_wan_send(peer).unwrap();
+    second.close_network(foreign);
+    assert!(send.is_live());
+    second.close_network(peer);
+    assert!(!send.is_live());
     let (other, mut rx) = second.create_port().unwrap();
     let (_, tx) = bind(&mut second, other, 1);
     second.close_port(port);

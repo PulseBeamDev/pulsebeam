@@ -49,28 +49,38 @@ type Wire = VecDeque<(SocketAddr, Vec<u8>)>;
 fn link_pair(now: Instant, limits: Limits) -> ((Link, PeerControl), (Link, PeerControl)) {
     let client = LocalIdentity::generate().unwrap();
     let server = LocalIdentity::generate().unwrap();
-    let build = |role, local: &LocalIdentity, peer: &LocalIdentity, port| {
-        Link::with_control(
-            Config {
-                binding: Binding {
-                    epoch: NonZeroU64::MIN,
-                    generation: NonZeroU64::MIN,
-                    peer: SocketAddr::from(([127, 0, 0, 1], port)),
-                },
+    let pin = client.fingerprint();
+    pinned_pair(now, limits, client, server, pin)
+}
+
+fn pinned_pair(
+    now: Instant,
+    limits: Limits,
+    client: LocalIdentity,
+    server: LocalIdentity,
+    client_pin: Fingerprint,
+) -> ((Link, PeerControl), (Link, PeerControl)) {
+    let mut links = crate::LinkControl::<()>::new(|| LinkTime(0)).unwrap();
+    let mut build = |role, credential, expected_peer, port| {
+        Link::with_pinned_peer(
+            crate::NetworkPeer {
+                endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
                 role,
-                local,
-                peer: peer.fingerprint(),
-                bootstrap_mtu: 1200,
-                limits,
+                credential,
+                expected_peer,
             },
+            links.reserve_network_id().unwrap(),
+            NonZeroU64::MIN,
+            limits,
             TestCodec,
+            now,
             now,
         )
         .unwrap()
     };
     (
-        build(Role::Client, &client, &server, 10001),
-        build(Role::Server, &server, &client, 10002),
+        build(Role::Client, client, server.fingerprint(), 10001),
+        build(Role::Server, server, client_pin, 10002),
     )
 }
 
@@ -81,7 +91,13 @@ fn capture(wire: &mut Wire) -> impl FnMut(SocketAddr, &[u8]) -> SocketOutcome + 
     }
 }
 
-fn deliver(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire, limit: usize) {
+fn deliver(
+    tx: &mut Link,
+    rx: &mut Link,
+    now: Instant,
+    wire: &mut Wire,
+    limit: usize,
+) -> Result<(), Error> {
     for _ in 0..64 {
         let Some((destination, packet)) = wire.pop_front() else {
             break;
@@ -96,20 +112,49 @@ fn deliver(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire, limit: u
         };
         assert!(
             target
-                .receive(now, target.binding(), &packet, &mut capture(wire))
-                .unwrap()
+                .receive(now, target.binding(), &packet, &mut capture(wire))?
                 .is_none()
         );
     }
     assert!(wire.is_empty());
+    Ok(())
 }
 
 fn open_pair(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire) {
     tx.tick(now, &mut capture(wire)).unwrap();
     rx.tick(now, &mut capture(wire)).unwrap();
-    deliver(tx, rx, now, wire, MAX_DATAGRAM_BYTES);
+    deliver(tx, rx, now, wire, MAX_DATAGRAM_BYTES).unwrap();
     assert!(tx.lease(now).is_some());
     assert!(rx.lease(now).is_some());
+}
+
+#[test]
+fn replacement_pin_rejects_retired_credential_before_control_or_media() {
+    let now = Instant::now();
+    let limits = Limits {
+        active_windows: 1,
+        epoch_windows: 2,
+    };
+    let client = LocalIdentity::generate().unwrap();
+    let replacement = LocalIdentity::generate().unwrap();
+    let server = LocalIdentity::generate().unwrap();
+    let pin = replacement.fingerprint();
+    let ((mut tx, _tx_lane), (mut rx, lane)) =
+        pinned_pair(now, limits, client, server.clone(), pin);
+    let mut wire = Wire::new();
+    tx.tick(now, &mut capture(&mut wire)).unwrap();
+    rx.tick(now, &mut capture(&mut wire)).unwrap();
+    assert!(matches!(
+        deliver(&mut tx, &mut rx, now, &mut wire, MAX_DATAGRAM_BYTES),
+        Err(Error::Transport(
+            pulsebeam_transport::dtls_srtp::wan::session::Error::Dtls(_)
+        ))
+    ));
+    assert!(rx.is_closed() && lane.is_closed() && rx.lease(now).is_none());
+    let ((mut tx, _tx_lane), (mut rx, current)) =
+        pinned_pair(now, limits, replacement, server, pin);
+    open_pair(&mut tx, &mut rx, now, &mut Wire::new());
+    assert!(current.is_ready() && lane.is_closed());
 }
 
 #[test]
@@ -145,7 +190,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(tx.stage(now, tx.binding(), spec, window).is_err());
     tx.tick(now, &mut capture(&mut wire)).unwrap();
     rx.tick(now, &mut capture(&mut wire)).unwrap();
-    deliver(&mut tx, &mut rx, now, &mut wire, 1200);
+    deliver(&mut tx, &mut rx, now, &mut wire, 1200).unwrap();
     assert!(tx_control.is_ready() && rx_control.is_ready());
     assert!(tx.lease(now).is_none() && rx.lease(now).is_none());
     assert!(tx.stage(now, tx.binding(), spec, window).is_err());

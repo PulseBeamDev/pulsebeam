@@ -309,7 +309,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
     let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
     let (port, _rx) = link.create_port().unwrap();
-    let destination = || Destination::Local {
+    let destination = || Destination {
         port,
         tag: DeliveryTag::from_raw(1),
     };
@@ -334,12 +334,12 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         .into()
     };
     let (binding, first) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(head + 1, first.local_cutoff().unwrap(), MAX_AGE));
+    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     link.unbind(binding);
     let (_, next) = link.bind_send(destination()).unwrap();
-    let parent = next.local_cutoff().unwrap();
+    let parent = next.cutoff().unwrap();
     publisher.publish(imported(head, parent.clone(), MAX_AGE));
     turn(&mut service);
     assert_eq!(

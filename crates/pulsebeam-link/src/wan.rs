@@ -1,6 +1,5 @@
-//! Explicit WAN Link adapter. It does not sniff a route into existence or fall
-//! back to the historical datagram transport. The controller owns authority and
-//! the shard's installation receipt; the host owns the nonfragmenting socket.
+//! The controller owns publication authority and installation receipts.
+//! The host owns the nonfragmenting socket and reports actual submissions.
 
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32, time::Instant};
 
@@ -19,7 +18,7 @@ pub use pulsebeam_transport::dtls_srtp::wan::{
     },
 };
 
-use crate::{CodecError, Fence, LinkTime, Ordering, PeerControl, Shared, control, network};
+use crate::{CodecError, Fence, LinkTime, Ordering, PeerControl, Shared, control};
 
 type Send<'a> = dyn FnMut(SocketAddr, &[u8]) -> SocketOutcome + 'a;
 
@@ -179,9 +178,18 @@ where
         now: Instant,
     ) -> Result<Self, Error> {
         let epoch = std::num::NonZeroU64::new(id.epoch()).ok_or(Error::Scope)?;
-        let peer = peer.into_transport();
         Self::new(
-            peer.fabric_wan_config(epoch, generation, limits),
+            Config {
+                binding: Binding {
+                    epoch,
+                    generation,
+                    peer: peer.endpoint,
+                },
+                role: peer.role,
+                local: &peer.credential,
+                peer: peer.expected_peer,
+                limits,
+            },
             codec,
             now,
         )
@@ -191,7 +199,7 @@ where
         if self.control.is_some() || self.session.is_closed() {
             return Err(Error::Scope);
         }
-        let state = Shared::new(Fence::new(network::NOT_READY));
+        let state = Shared::new(Fence::new(control::NOT_READY));
         let (peer, host) = control::pair(state.clone());
         self.control = Some(ControlLane { state, host });
         Ok(peer)
@@ -286,7 +294,7 @@ where
         } else if self.session.control_ready()
             && let Some(control) = &mut self.control
         {
-            control.state.store(network::READY, Ordering::Release);
+            control.state.store(control::READY, Ordering::Release);
             if let Some(frame) = frame {
                 let _ = control.host.incoming.try_send(frame);
             }
@@ -295,7 +303,7 @@ where
 
     fn close_control(&mut self) {
         if let Some(control) = self.control.take() {
-            control.state.store(network::CLOSED, Ordering::Release);
+            control.state.store(control::CLOSED, Ordering::Release);
         }
     }
 
@@ -627,7 +635,7 @@ where
 impl<C, W> Drop for Driver<C, W> {
     fn drop(&mut self) {
         if let Some(control) = &self.control {
-            control.state.store(network::CLOSED, Ordering::Release);
+            control.state.store(control::CLOSED, Ordering::Release);
         }
     }
 }

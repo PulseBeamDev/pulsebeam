@@ -3,8 +3,11 @@ use anyhow::{Context, Result};
 use std::net::SocketAddr;
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
-use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole};
-use pulsebeam_link::{PeerControl, PeerFingerprint, SecretCredential};
+use pulsebeam_link::{NetworkPeer, wan};
+use pulsebeam_link::{
+    PeerControl,
+    wan::{Fingerprint, LocalIdentity},
+};
 use pulsebeam_membership::NodeId;
 use pulsebeam_runtime::{
     sync::{CancellationToken, mpsc},
@@ -15,7 +18,7 @@ use super::{boot_announcement::VerifiedBoot, generation_floor::Store, mesh::Memb
 
 pub(crate) struct LocalBoot {
     pub(crate) member: Member,
-    pub(crate) media: SecretCredential,
+    pub(crate) media: LocalIdentity,
     store: Store,
 }
 
@@ -23,15 +26,15 @@ pub(crate) struct LocalBoot {
 #[derive(Clone)]
 pub(crate) struct MediaCredentials {
     endpoint: SocketAddr,
-    local: SecretCredential,
-    role: PeerRole,
+    local: LocalIdentity,
+    role: wan::Role,
 }
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
 impl MediaCredentials {
     pub(crate) fn new(
         endpoint: SocketAddr,
-        credential: SecretCredential,
+        credential: LocalIdentity,
         local: NodeId,
         remote: NodeId,
     ) -> Self {
@@ -39,27 +42,26 @@ impl MediaCredentials {
             endpoint,
             local: credential,
             role: if local < remote {
-                PeerRole::Initiator
+                wan::Role::Client
             } else {
-                PeerRole::Responder
+                wan::Role::Server
             },
         }
     }
 
-    pub(crate) fn pin(&self, expected_peer: PeerFingerprint) -> NetworkPeer {
+    pub(crate) fn pin(&self, expected_peer: Fingerprint) -> NetworkPeer {
         NetworkPeer {
             endpoint: self.endpoint,
             credential: self.local.clone(),
             expected_peer,
             role: self.role,
-            class: NetworkClass::Wan,
         }
     }
 }
 
 impl LocalBoot {
     pub(super) fn new(member: Member, store: Store) -> Result<Self> {
-        let media = SecretCredential::generate().map_err(|error| {
+        let media = LocalIdentity::generate().map_err(|error| {
             anyhow::anyhow!("generating ephemeral regional DTLS credential: {error:?}")
         })?;
         Ok(Self {
@@ -82,7 +84,7 @@ impl LocalBoot {
 
 pub(crate) struct BootSession {
     pub(crate) peer: Member,
-    pub(crate) media_leaf: PeerFingerprint,
+    pub(crate) media_leaf: Fingerprint,
     #[cfg(all(test, not(feature = "sim")))]
     pub(crate) session: [u8; 32],
     pub(crate) control: PeerControl,
@@ -328,7 +330,7 @@ mod tests {
                     node,
                     generation: NonZeroU64::new(generation).unwrap(),
                 },
-                media_leaf: PeerFingerprint::from_bytes([pin; 32]),
+                media_leaf: Fingerprint::from_bytes([pin; 32]),
                 #[cfg(not(feature = "sim"))]
                 session: [pin; 32],
                 control,

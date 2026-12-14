@@ -310,7 +310,7 @@ impl Adjacency {
         local: super::mesh::Member,
         peer: NodeId,
         epoch: [u8; 16],
-        media_leaf: pulsebeam_link::PeerFingerprint,
+        media_leaf: pulsebeam_link::wan::Fingerprint,
         tree: &RegionTree,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -1157,13 +1157,13 @@ mod tests {
             };
             let dial_boot = boot::Boot {
                 generation: NonZeroU64::new(5).unwrap(),
-                media_leaf: pulsebeam_link::SecretCredential::generate()
+                media_leaf: pulsebeam_link::wan::LocalIdentity::generate()
                     .unwrap()
                     .fingerprint(),
             };
             let listen_boot = boot::Boot {
                 generation: NonZeroU64::new(7).unwrap(),
-                media_leaf: pulsebeam_link::SecretCredential::generate()
+                media_leaf: pulsebeam_link::wan::LocalIdentity::generate()
                     .unwrap()
                     .fingerprint(),
             };

@@ -37,13 +37,13 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let association = link.reserve_network_id().unwrap();
     let (port, _receiver) = link.create_port().unwrap();
     let mut bind = || {
-        link.bind_send(Destination::Local {
+        link.bind_send(Destination {
             port,
             tag: crate::link::delivery_tag(destination),
         })
         .unwrap()
         .1
-        .local_cutoff()
+        .cutoff()
         .unwrap()
     };
     let binding = bind();
@@ -921,7 +921,7 @@ impl FabricRtpFixture {
         let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
         let (port, mailbox) = links.create_port().unwrap();
         let (_, tx) = links
-            .bind_send(Destination::Local {
+            .bind_send(Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             })
@@ -1135,7 +1135,7 @@ impl FabricRtpFixture {
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let (port, rx) = links.create_port().unwrap();
         let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
+            .bind_send(pulsebeam_link::Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             })
@@ -1656,7 +1656,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
     let (port, mut rx) = links.create_port().unwrap();
     let (_, tx) = links
-        .bind_send(Destination::Local {
+        .bind_send(Destination {
             port,
             tag: crate::link::delivery_tag(address),
         })
@@ -1951,7 +1951,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
 
     let address = new_binding.destination;
     let (_, tx) = links
-        .bind_send(Destination::Local {
+        .bind_send(Destination {
             port,
             tag: crate::link::delivery_tag(address),
         })

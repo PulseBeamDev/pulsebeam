@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::auth::{ApiPublicKey, ApiSigningKey};
-use pulsebeam_link::{NetworkClass, NetworkPeer, PeerFingerprint, PeerRole, SecretCredential};
+use pulsebeam_link::{
+    NetworkPeer,
+    wan::{self, Fingerprint, LocalIdentity},
+};
 use pulsebeam_membership::NodeId;
 use serde::Deserialize;
 
@@ -304,7 +307,7 @@ impl PeerConfig {
             .peer_sha256
             .as_deref()
             .and_then(parse_hex)
-            .map(PeerFingerprint::from_bytes)
+            .map(Fingerprint::from_bytes)
             .context("cluster.adjacency.peer_sha256 must be 64 hexadecimal digits")?;
         let certificate = read_identity_file(
             self.certificate_der
@@ -318,18 +321,17 @@ impl PeerConfig {
                 .context("missing Link private key path")?,
         )
         .context("reading Link private key")?;
-        let credential = SecretCredential::from_der(certificate, key)
+        let credential = LocalIdentity::from_der(certificate, key)
             .map_err(|_| anyhow::anyhow!("invalid Link certificate or PKCS#8 key"))?;
         let transport = NetworkPeer {
             endpoint: self.peer_endpoint,
             credential,
             expected_peer,
             role: if self.local_node < self.peer_node {
-                PeerRole::Initiator
+                wan::Role::Client
             } else {
-                PeerRole::Responder
+                wan::Role::Server
             },
-            class: NetworkClass::Wan,
         };
         self.with_transport(transport)
     }

@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pulsebeam_link::PeerFingerprint;
+use pulsebeam_link::wan::Fingerprint;
 use pulsebeam_membership::NodeId;
 use serde::{Deserialize, Serialize};
 
@@ -212,7 +212,7 @@ impl Store {
         &mut self,
         peer: NodeId,
         generation: NonZeroU64,
-        media_leaf: PeerFingerprint,
+        media_leaf: Fingerprint,
     ) -> Result<bool> {
         self.admit_with_sync(peer, generation, media_leaf, File::sync_all)
     }
@@ -221,7 +221,7 @@ impl Store {
         &mut self,
         peer: NodeId,
         generation: NonZeroU64,
-        media_leaf: PeerFingerprint,
+        media_leaf: Fingerprint,
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<bool> {
         self.advance(
@@ -306,8 +306,8 @@ mod tests {
         NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN)
     }
 
-    fn pin(byte: u8) -> PeerFingerprint {
-        PeerFingerprint::from_bytes([byte; 32])
+    fn pin(byte: u8) -> Fingerprint {
+        Fingerprint::from_bytes([byte; 32])
     }
 
     #[test]

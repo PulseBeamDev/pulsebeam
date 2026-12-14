@@ -3877,7 +3877,7 @@ mod wrong_owner_tests {
         let (port, _rx) = control.create_port().unwrap();
         let address = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 1), 1);
         let (_, tx) = control
-            .bind_send(Destination::Local {
+            .bind_send(Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             })

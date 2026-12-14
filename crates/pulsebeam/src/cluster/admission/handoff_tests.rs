@@ -101,7 +101,7 @@ async fn regional_boot_delayed_delivery_survives_reopen() {
             StreamControl::new_authenticated(NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap());
         let boot = BootSession {
             peer: member,
-            media_leaf: PeerFingerprint::from_bytes([pin; 32]),
+            media_leaf: Fingerprint::from_bytes([pin; 32]),
             session: [pin; 32],
             control,
         };

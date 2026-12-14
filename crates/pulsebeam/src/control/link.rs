@@ -169,7 +169,7 @@ impl Links {
         };
         let (binding, tx) = self
             .control
-            .bind_send(Destination::Local {
+            .bind_send(Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             })

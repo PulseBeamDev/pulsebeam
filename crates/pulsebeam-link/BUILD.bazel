@@ -21,7 +21,7 @@ rust_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
         "//crates/pulsebeam-queue:pulsebeam-queue",
-        "//crates/pulsebeam-transport:pulsebeam-transport",
+        "//crates/pulsebeam-transport:dtls_srtp",
     ],
 )
 
@@ -36,7 +36,7 @@ rust_test(
     aliases = aliases(normal = True, normal_dev = True),
     deps = all_crate_deps(normal = True, normal_dev = True) + [
         "//crates/pulsebeam-queue:pulsebeam-queue",
-        "//crates/pulsebeam-transport:test_utils",
+        "//crates/pulsebeam-transport:dtls_srtp",
     ],
 )
 

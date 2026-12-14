@@ -40,7 +40,7 @@ impl CompiledRoute {
     }
 
     pub(crate) fn targets_local_route(&self) -> bool {
-        self.tx.local_delivery_tag() == Some(crate::link::delivery_tag(self.address))
+        self.tx.delivery_tag() == crate::link::delivery_tag(self.address)
     }
 
     pub(crate) fn offer_fabric(&self, offer: crate::route::fabric::ShardOffer) -> bool {

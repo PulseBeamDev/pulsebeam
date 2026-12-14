@@ -2898,7 +2898,7 @@ mod tests {
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let (port, _rx) = links.create_port().unwrap();
         let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
+            .bind_send(pulsebeam_link::Destination {
                 port,
                 tag: crate::link::delivery_tag(address),
             })

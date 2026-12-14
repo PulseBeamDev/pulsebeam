@@ -17,7 +17,10 @@ use pulsebeam::{
 };
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
-use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole, SecretCredential};
+use pulsebeam_link::{
+    NetworkPeer,
+    wan::{self, LocalIdentity},
+};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -1472,7 +1475,7 @@ fn install_nodes(
             let host = u8::try_from(index + 1)?;
             let data_dir = root.join(host.to_string());
             let identity = prepare_provisioned_fixture(&data_dir)?;
-            let transport = SecretCredential::generate().map_err(relay_error)?;
+            let transport = LocalIdentity::generate().map_err(relay_error)?;
             let receipts = ApiSigningKey::from_seed([60 + host; 32]);
             anyhow::Ok((ip, data_dir, identity, transport, receipts))
         })
@@ -1507,9 +1510,9 @@ fn install_nodes(
             .enumerate()
             .filter_map(|(edge, &(from, to))| {
                 let (other, role) = if from == index {
-                    (to, PeerRole::Initiator)
+                    (to, wan::Role::Client)
                 } else if to == index {
-                    (from, PeerRole::Responder)
+                    (from, wan::Role::Server)
                 } else {
                     return None;
                 };
@@ -1524,7 +1527,6 @@ fn install_nodes(
                         credential: credential.clone(),
                         expected_peer: remote_credential.fingerprint(),
                         role,
-                        class: NetworkClass::Wan,
                     },
                     regional_control: None,
                     relay_from: (relay_images

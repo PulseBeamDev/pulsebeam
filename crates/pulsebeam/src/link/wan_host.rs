@@ -318,7 +318,7 @@ impl WanHost {
                     || child.major != first.major
                     || child.revision != first.revision
                     || child.sequence_anchor != first.sequence_anchor
-                    || destination.tx.local_delivery_tag() != Some(delivery_tag(child.destination))
+                    || destination.tx.delivery_tag() != delivery_tag(child.destination)
                     || !destination.tx.is_live()
                     || self.receive_tx_in_use(&destination.tx)
                     || destinations
@@ -394,7 +394,7 @@ impl WanHost {
             expires,
         } = route;
         if !tx.is_live()
-            || tx.local_delivery_tag() != Some(delivery_tag(parent.destination))
+            || tx.delivery_tag() != delivery_tag(parent.destination)
             || !Self::has_live_parent(&self.receives, parent, &tx)
             || self.receive_tx_in_use(&tx)
             || parent
@@ -667,7 +667,7 @@ impl WanHost {
                         && destination.tx.is_live()
                         && destination
                             .tx
-                            .local_cutoff()
+                            .cutoff()
                             .is_some_and(|cutoff| cutoff.id() == binding)
                 })
         })
@@ -1172,7 +1172,7 @@ fn fence_receive(route: &LiveReceive) {
 }
 
 fn fence_destination(tx: &LinkTx<ShardFrame>) {
-    if let Some(fence) = tx.local_cutoff() {
+    if let Some(fence) = tx.cutoff() {
         fence.fence();
     }
 }

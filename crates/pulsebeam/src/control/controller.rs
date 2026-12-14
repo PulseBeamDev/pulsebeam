@@ -9924,7 +9924,6 @@ mod replacement_tests {
                     role,
                     local,
                     peer: remote.fingerprint(),
-                    bootstrap_mtu: 1200,
                     limits: wan::Limits {
                         active_windows: 1,
                         epoch_windows: 1,

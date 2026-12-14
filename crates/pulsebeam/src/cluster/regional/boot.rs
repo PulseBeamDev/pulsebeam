@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 use pulsebeam_core::identity::NodeId;
-use pulsebeam_link::PeerFingerprint;
+use pulsebeam_link::wan::Fingerprint;
 use sha3::{Digest, Sha3_256};
 
 use crate::cluster::mesh::Member;
@@ -40,13 +40,13 @@ impl Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Boot {
     pub(super) generation: NonZeroU64,
-    pub(super) media_leaf: PeerFingerprint,
+    pub(super) media_leaf: Fingerprint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Binding {
     pub(super) peer: Member,
-    pub(super) media_leaf: PeerFingerprint,
+    pub(super) media_leaf: Fingerprint,
     pub(super) session: DigestBytes,
 }
 
@@ -149,7 +149,7 @@ fn decode(tag: &[u8], frame: &[u8]) -> Option<(DigestBytes, Boot)> {
         *echo,
         Boot {
             generation: NonZeroU64::new(u64::from_be_bytes(*generation))?,
-            media_leaf: PeerFingerprint::from_bytes(*pin),
+            media_leaf: Fingerprint::from_bytes(*pin),
         },
     ))
 }
@@ -169,7 +169,7 @@ mod tests {
     fn boot(generation: u64, pin: u8) -> Boot {
         Boot {
             generation: NonZeroU64::new(generation).unwrap(),
-            media_leaf: PeerFingerprint::from_bytes([pin; 32]),
+            media_leaf: Fingerprint::from_bytes([pin; 32]),
         }
     }
 

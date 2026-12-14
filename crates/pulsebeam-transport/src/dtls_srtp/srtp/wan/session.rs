@@ -85,7 +85,6 @@ pub struct Config<'a> {
     pub role: Role,
     pub local: &'a LocalIdentity,
     pub peer: Fingerprint,
-    pub bootstrap_mtu: usize,
     pub limits: Limits,
 }
 
@@ -98,7 +97,7 @@ impl Session {
                 config.role,
                 config.local,
                 config.peer,
-                config.bootstrap_mtu,
+                pulsebeam_dtls::FABRIC_WAN_BOOTSTRAP_BYTES,
                 now,
             )?,
             limits: config.limits,

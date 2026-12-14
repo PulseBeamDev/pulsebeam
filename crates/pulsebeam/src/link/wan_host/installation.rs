@@ -241,7 +241,7 @@ impl ReceiveCommand {
             if host.receive_tx_in_use(tx) {
                 None
             } else {
-                tx.local_cutoff()
+                tx.cutoff()
             }
         };
         match self {

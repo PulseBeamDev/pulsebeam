@@ -4,7 +4,10 @@ use pulsebeam_core::{
     fabric::{Header, OwnedPacket, Profile},
     identity::NodeId,
 };
-use pulsebeam_link::{LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
+use pulsebeam_link::{
+    LinkTime, NetworkPeer,
+    wan::{self, LocalIdentity},
+};
 
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
@@ -33,13 +36,12 @@ async fn border_media_network_cannot_back_an_ownership_session() {
         .await
         .unwrap();
     let network = links.reserve_wan_peer().unwrap();
-    let remote = SecretCredential::generate().unwrap();
+    let remote = LocalIdentity::generate().unwrap();
     let peer = NetworkPeer {
         endpoint: "[::1]:9".parse().unwrap(),
         expected_peer: remote.fingerprint(),
-        credential: SecretCredential::generate().unwrap(),
-        role: PeerRole::Initiator,
-        class: NetworkClass::Wan,
+        credential: LocalIdentity::generate().unwrap(),
+        role: wan::Role::Client,
     };
     links
         .attach_wan_host(
@@ -64,7 +66,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (port, mut mailbox) = control.create_port().unwrap();
     let (writer_port, mut writer_mailbox) = control.create_port().unwrap();
     let (_, writer) = control
-        .bind_send(Destination::Local {
+        .bind_send(Destination {
             port: writer_port,
             tag: pulsebeam_link::DeliveryTag::from_raw(0),
         })
@@ -78,21 +80,19 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (receiver_host, provisioner) = wan_host::Service::bind(address, origin, None)
         .await
         .unwrap();
-    let left = SecretCredential::generate().unwrap();
-    let right = SecretCredential::generate().unwrap();
+    let left = LocalIdentity::generate().unwrap();
+    let right = LocalIdentity::generate().unwrap();
     let outbound = NetworkPeer {
         endpoint: receiver_host.local_addr(),
         expected_peer: right.fingerprint(),
         credential: left.clone(),
-        role: PeerRole::Initiator,
-        class: NetworkClass::Wan,
+        role: wan::Role::Client,
     };
     let inbound = NetworkPeer {
         endpoint: sender_host.local_addr(),
         expected_peer: left.fingerprint(),
         credential: right,
-        role: PeerRole::Responder,
-        class: NetworkClass::Wan,
+        role: wan::Role::Server,
     };
     let initiate = |links: &mut Links| {
         let left = links.reserve_wan_peer().unwrap();

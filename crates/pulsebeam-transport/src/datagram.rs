@@ -101,27 +101,6 @@ impl Peer {
             PeerRole::Responder => pulsebeam_dtls::Role::Server,
         }
     }
-
-    pub fn fabric_wan_config(
-        &self,
-        epoch: std::num::NonZeroU64,
-        generation: std::num::NonZeroU64,
-        limits: crate::dtls_srtp::wan::Limits,
-    ) -> crate::dtls_srtp::wan::session::Config<'_> {
-        use crate::dtls_srtp::wan::{path::Binding, session::Config};
-        Config {
-            binding: Binding {
-                epoch,
-                generation,
-                peer: self.endpoint,
-            },
-            role: self.dtls_role(),
-            local: &self.credential.0,
-            peer: pulsebeam_dtls::Fingerprint::from_bytes(self.expected_peer.0),
-            bootstrap_mtu: UDP_BUDGET,
-            limits,
-        }
-    }
 }
 
 /// Effective protected UDP path and any additional framing outside this carrier.

@@ -31,7 +31,6 @@ fn session(role: Role, local: &LocalIdentity, peer: &LocalIdentity, now: Instant
             role,
             local,
             peer: peer.fingerprint(),
-            bootstrap_mtu: 1200,
             limits: LIMITS,
         },
         now,

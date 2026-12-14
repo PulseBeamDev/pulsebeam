@@ -59,7 +59,6 @@ async fn ready_pair_with_windows(
             role,
             local,
             peer,
-            bootstrap_mtu: 1200,
             limits: wan::Limits {
                 active_windows,
                 epoch_windows: 4,
@@ -559,12 +558,12 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let (port, mut rx) = control.create_port().unwrap();
     let (_, tx) = control
-        .bind_send(LinkDestination::Local {
+        .bind_send(LinkDestination {
             port,
             tag: delivery_tag(address),
         })
         .unwrap();
-    let cutoff = tx.local_cutoff().unwrap();
+    let cutoff = tx.cutoff().unwrap();
     let child = LiveNetworkChild {
         ingress: pulsebeam_link::FabricIngress {
             association: right.id,
@@ -590,7 +589,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     };
     let (other_port, mut other) = control.create_port().unwrap();
     let (_, other_tx) = control
-        .bind_send(LinkDestination::Local {
+        .bind_send(LinkDestination {
             port: other_port,
             tag: delivery_tag(sibling.destination),
         })
@@ -717,7 +716,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
                 .unwrap();
             assert_eq!(full.kind, pulsebeam_link::SendErrorKind::Full);
         } else {
-            other_tx.local_cutoff().unwrap().fence();
+            other_tx.cutoff().unwrap().fence();
             assert_eq!(other.try_recv_batch(&mut frames, 2), 0);
             assert!(other.drop_counts().stale > 0);
         }
@@ -754,12 +753,12 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         expires,
     };
     let (_, tx) = control
-        .bind_send(LinkDestination::Local {
+        .bind_send(LinkDestination {
             port,
             tag: delivery_tag(address),
         })
         .unwrap();
-    let repair_cutoff = tx.local_cutoff().unwrap();
+    let repair_cutoff = tx.cutoff().unwrap();
     let (installed, receipt) = oneshot::channel();
     let (report, mut active) = oneshot::channel();
     right.install(
@@ -832,12 +831,12 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         ..child
     };
     let (_, tx) = control
-        .bind_send(LinkDestination::Local {
+        .bind_send(LinkDestination {
             port,
             tag: delivery_tag(address),
         })
         .unwrap();
-    let next_cutoff = tx.local_cutoff().unwrap();
+    let next_cutoff = tx.cutoff().unwrap();
     let (installed, receipt) = oneshot::channel();
     let (report, mut active) = oneshot::channel();
     right.install(
@@ -931,7 +930,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let (port, mut rx) = control.create_port().unwrap();
     let (_, tx) = control
-        .bind_send(LinkDestination::Local {
+        .bind_send(LinkDestination {
             port,
             tag: delivery_tag(address),
         })
