@@ -27,7 +27,7 @@ pub(in crate::control) struct WanLiveRouteAck {
     pub sequence_anchor: u64,
     pub offer_cut: Option<NonZeroU64>,
     pub window: Window,
-    pub rtx: Option<NonZeroU32>,
+    pub rtx: NonZeroU32,
 }
 
 /// Wire form shared by WAN ownership exchanges and routed branch leases.
@@ -43,8 +43,7 @@ pub(in crate::control) struct WireWanLiveRouteAck {
     offer_cut: Option<NonZeroU64>,
     extensions: u16,
     window: [u8; WINDOW_TUPLE_BYTES],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rtx: Option<NonZeroU32>,
+    rtx: NonZeroU32,
 }
 
 impl From<WanLiveRouteAck> for WireWanLiveRouteAck {
@@ -67,11 +66,8 @@ impl WireWanLiveRouteAck {
     pub(in crate::control) fn decode(self) -> Option<WanLiveRouteAck> {
         let window = Window::from_tuple(self.window, self.extensions).ok()?;
         if window.ssrc().get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
-            || self.rtx.is_some()
-                == crate::route::fabric::network_repair::uses_private_repair(window.profile())
-            || self.rtx.is_some_and(|alias| {
-                alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC || alias == window.ssrc()
-            })
+            || self.rtx.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
+            || self.rtx == window.ssrc()
         {
             return None;
         }
@@ -101,8 +97,7 @@ pub(in crate::control) fn decode_wan(
         .into_iter()
         .map(|wire| {
             let ack = wire.decode()?;
-            (keys.insert(ack.window.ssrc()) && ack.rtx.is_none_or(|alias| keys.insert(alias)))
-                .then_some(ack)
+            (keys.insert(ack.window.ssrc()) && keys.insert(ack.rtx)).then_some(ack)
         })
         .collect()
 }
@@ -126,27 +121,21 @@ mod tests {
             sequence_anchor: 0,
             offer_cut: None,
             window: window(1),
-            rtx: NonZeroU32::new(2),
+            rtx: NonZeroU32::new(2).unwrap(),
         };
         assert_eq!(WireWanLiveRouteAck::from(ack).decode(), Some(ack));
         let reserved = pulsebeam_link::wan::MAX_MEDIA_SSRC + 1;
-        for (label, alias) in [
-            (2, NonZeroU32::new(3)),
-            (3, ack.rtx),
-            (reserved, NonZeroU32::new(4)),
-            (3, None),
-            (3, NonZeroU32::new(reserved)),
-        ] {
+        for (label, alias) in [(2, 3), (3, ack.rtx.get()), (reserved, 4), (3, reserved)] {
             let other = WanLiveRouteAck {
                 window: window(label),
-                rtx: alias,
+                rtx: NonZeroU32::new(alias).unwrap(),
                 ..ack
             };
             assert!(decode_wan(Box::new([ack.into(), other.into()])).is_none());
         }
         assert!(
             WireWanLiveRouteAck::from(WanLiveRouteAck {
-                rtx: Some(ack.window.ssrc()),
+                rtx: ack.window.ssrc(),
                 ..ack
             })
             .decode()
@@ -169,7 +158,7 @@ mod tests {
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0x17fff,
             offer_cut: None,
-            rtx: None,
+            rtx: NonZeroU32::new(2).unwrap(),
             window: Window::new(
                 Profile::H264,
                 0x18000,
@@ -194,9 +183,9 @@ mod tests {
             Some(&[ack][..])
         );
         assert!(decode_wan(Box::new([ack.into(), ack.into()])).is_none());
-        let mut invalid = WireWanLiveRouteAck::from(ack);
-        invalid.rtx = NonZeroU32::new(1);
-        assert!(invalid.decode().is_none());
+        let mut missing = serde_json::to_value(WireWanLiveRouteAck::from(ack)).unwrap();
+        missing.as_object_mut().unwrap().remove("rtx");
+        assert!(serde_json::from_value::<WireWanLiveRouteAck>(missing).is_err());
         for revision in [0, 2] {
             let mut invalid = WireWanLiveRouteAck::from(ack);
             invalid.window[2] = revision;

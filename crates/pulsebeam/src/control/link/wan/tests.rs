@@ -308,7 +308,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    let alias = offers[0].rtx.expect("opaque repair alias");
+    let alias = offers[0].rtx;
     assert_ne!(alias, live_window.ssrc());
     assert_eq!(
         offers.as_ref(),
@@ -318,7 +318,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             incarnation: child.input.incarnation,
             sequence_anchor: 0,
             offer_cut: None,
-            rtx: Some(alias),
+            rtx: alias,
             window: live_window
         }]
     );
@@ -426,7 +426,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .unwrap();
     let relay_ack = WanLiveRouteAck {
         window: relay_window,
-        rtx: NonZeroU32::new(91),
+        rtx: NonZeroU32::new(91).unwrap(),
         ..ack
     };
     let now = Instant::now();
@@ -549,14 +549,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    let routed_alias = routed_ack.rtx.expect("routed repair alias");
+    let routed_alias = routed_ack.rtx;
     assert_ne!(routed_alias, routed_window.ssrc());
     assert_ne!(routed_alias, alias);
     assert_eq!(
         routed_ack,
         WanLiveRouteAck {
             window: routed_window,
-            rtx: Some(routed_alias),
+            rtx: routed_alias,
             ..ack
         }
     );
@@ -690,7 +690,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     assert_eq!(replacement_ack.window, replacement_window);
-    assert!(replacement_ack.rtx.is_some());
+    assert_ne!(replacement_ack.rtx, alias);
     assert!(!links.accept_wan_retirements(peer, &retired_label));
     let (_, mut flight) = links
         .stage_wan_publisher_transport(

@@ -211,31 +211,8 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         timing.capture_for(position, &packet().with_position(0x7fff, 1)),
         None
     );
-    let refused = Err(crate::route::fabric::local::Rejection::Binding);
-    for wrong in [
-        received(packet(), window, 1, binding.clone()),
-        received(packet(), window, position, adjacent.clone()),
-    ] {
-        assert_eq!(
-            execution
-                .runtime
-                .observe_network_media(destination, child.input.ingress, now, &wrong),
-            refused
-        );
-    }
     let first = image();
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, child.input.ingress, now, &first),
-        Ok(None)
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, repair_ingress, now, &first),
-        refused
-    );
+    assert!(!received(packet(), window, 1, binding.clone()).live(now));
     publisher.publish(first.clone());
     publisher.publish(first);
     crate::fabric::turn(&mut actor);
@@ -277,38 +254,17 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     };
     let mut receipt = writer.stage_live_network_child(3, next, live(adjacent.clone()));
     let incoming = next_image(next_start, 0x8000);
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, next.input.ingress, now, &incoming),
-        refused
-    );
+    assert!(receipt.try_recv().is_err());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(receipt.try_recv(), Ok(Some(next)));
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, next.input.ingress, now, &incoming),
-        Ok(None)
-    );
     publisher.publish(incoming);
     crate::fabric::turn(&mut actor);
     assert_eq!(inbox.try_receive().unwrap().packet.position, next_start);
     lifetime().cutoff.fence();
     let following = next_image(next_start + 1, 0x8001);
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, next.input.ingress, now, &following),
-        Ok(None)
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .observe_network_media(destination, child.input.ingress, now, &image()),
-        refused
-    );
+    assert!(!image().live(now));
+    assert!(following.live(now));
     publisher.publish(image());
     publisher.publish(following);
     crate::fabric::turn(&mut actor);

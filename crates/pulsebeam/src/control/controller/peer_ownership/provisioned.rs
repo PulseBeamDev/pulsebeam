@@ -17,7 +17,7 @@ use pulsebeam_runtime::{
 
 use super::super::publisher_handoffs::Frame as HandoffFrame;
 use super::{
-    ControllerActor, Session, media_repair,
+    ControllerActor, Session,
     ownership::{
         receipt::{
             Authority, Issuer, PeerTrust, epoch::Trust, standby::wire::Frame as StandbyFrame,
@@ -184,9 +184,6 @@ struct Association {
     local_wan_sources: Box<[WanSourceWindow]>,
     offer_cut: u64,
     wan_sends: super::relay::wan_send::Sends,
-    wan_repairs: super::relay::wan_repair::RepairSends,
-    media_repairs: media_repair::RepairRequests,
-    media_receives: media_repair::RepairReceives,
     transit_advertisements: Vec<wan_transit::Advertisement>,
     exports: Vec<wan_transit::Export>,
     remote_wan: Option<(Instant, wire::WanOwnership)>,
@@ -279,32 +276,9 @@ impl Peer {
         })
     }
 
-    pub(in crate::control) fn matches_network(&self, peer: NetworkId) -> bool {
-        self.association
-            .as_ref()
-            .is_some_and(|assoc| assoc.network == peer)
-    }
-
     pub(in crate::control::controller) fn ownership_changed(&mut self) {
         if let Some(association) = &mut self.association {
             association.wan_refresh.announce = true;
-        }
-    }
-
-    pub(in crate::control) fn request_media_repair(
-        &mut self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-    ) -> bool {
-        if let Some(assoc) = &mut self.association
-            && assoc.network == interest.parent.input.ingress.association
-            && assoc.lane.is_ready()
-            && assoc.media_receives.enqueue(interest, now)
-        {
-            self.next_step = self.next_step.min(now);
-            true
-        } else {
-            false
         }
     }
 
@@ -443,9 +417,6 @@ impl Association {
             local_wan_sources: Box::default(),
             offer_cut: 0,
             wan_sends: super::relay::wan_send::Sends::default(),
-            wan_repairs: super::relay::wan_repair::RepairSends::default(),
-            media_repairs: media_repair::RepairRequests::default(),
-            media_receives: media_repair::RepairReceives::default(),
             transit_advertisements: Vec::new(),
             exports: Vec::new(),
             remote_wan: None,
@@ -791,26 +762,6 @@ impl Association {
         );
     }
 
-    fn receive_media_repair_demand(
-        &mut self,
-        actor: &mut ControllerActor,
-        demand: media_repair::Demand,
-        now: Instant,
-    ) {
-        let direct = self
-            .wan_sends
-            .live_output(actor, self.network, demand.live, demand.source, now)
-            .and_then(|tx| demand.grant(tx));
-        let regional = actor
-            .regional_routing
-            .as_ref()
-            .and_then(|routing| routing.media_repair_grant(actor, self.network, demand, now));
-        let Some(grant) = direct.xor(regional) else {
-            return;
-        };
-        self.media_repairs.demand(demand, grant, now);
-    }
-
     fn send_direct_interests(
         &mut self,
         actor: &mut ControllerActor,
@@ -987,14 +938,6 @@ impl Association {
                     self.receive_target_demand(actor, demand, now);
                     continue;
                 }
-                if let Some(demand) = media_repair::Demand::decode(&bytes) {
-                    self.receive_media_repair_demand(actor, demand, now);
-                    continue;
-                }
-                if let Some(demand) = media_repair::Ready::read_demand(&bytes) {
-                    self.media_repairs.ready(&bytes, demand, now);
-                    continue;
-                }
             }
             match Frame::decode(&bytes) {
                 Some(Frame::WanImageChanged) => self.wan_refresh.pull = true,
@@ -1158,20 +1101,7 @@ impl Association {
             );
             if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
                 actor.drive_wan_target_demands(self.network, &self.lane, self.epoch, now);
-                self.media_receives
-                    .flush(actor, &self.lane, self.epoch, now, expires_at);
-                self.media_repairs.flush(now, |parent, ready, expires| {
-                    self.wan_repairs.start(
-                        actor,
-                        self.network,
-                        parent,
-                        ready.send_permit(),
-                        expires,
-                        now,
-                    );
-                });
             }
-            self.wan_repairs.step(actor, now);
             let offers = actor
                 .links
                 .as_mut()

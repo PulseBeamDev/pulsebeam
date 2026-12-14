@@ -110,22 +110,9 @@ struct EndpointMedia {
     timing: Option<(Instant, pulsebeam_clock::domain::Projection)>,
 }
 
-struct NetworkMediaRepair {
-    child: crate::route::fabric::network_repair::MediaRepairChild,
-    lifetime: pulsebeam_link::BindingCutoff,
-}
-
-impl Drop for NetworkMediaRepair {
-    fn drop(&mut self) {
-        self.lifetime.fence();
-    }
-}
-
 struct NetworkChild {
-    ingress: NonZeroU64,
     spec: LiveNetworkChild,
     binding: crate::link::wan_host::LiveBinding,
-    media_gaps: Option<crate::route::fabric::network_repair::MediaGaps>,
 }
 
 impl Drop for NetworkChild {
@@ -151,8 +138,6 @@ enum FabricIngress {
         incarnation: NonZeroU64,
         emission: Emission,
         children: Vec<NetworkChild>,
-        media_repairs: Vec<NetworkMediaRepair>,
-        last_ingress: NonZeroU64,
         wan_transit: bool,
     },
 }
@@ -790,16 +775,12 @@ impl ShardRuntime {
         {
             return None;
         }
-        let media_gaps =
-            crate::route::fabric::network_repair::uses_private_repair(child.input.window.profile())
-                .then(Default::default);
         if let Some(source) = track.media.fabric() {
             let source = self.fabric_sources.get_mut(&source)?;
             let FabricIngress::Network {
                 incarnation,
                 emission,
                 children,
-                last_ingress,
                 ..
             } = &mut source.ingress
             else {
@@ -821,14 +802,10 @@ impl ShardRuntime {
             if children.len() >= MAX_BRANCHES {
                 return None;
             }
-            let ingress = last_ingress.checked_add(1)?;
             children.push(NetworkChild {
-                ingress,
                 spec: child,
                 binding,
-                media_gaps,
             });
-            *last_ingress = ingress;
         } else {
             if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
                 return None;
@@ -844,13 +821,9 @@ impl ShardRuntime {
                         incarnation: child.input.incarnation,
                         emission: child.input.emission,
                         children: vec![NetworkChild {
-                            ingress: NonZeroU64::MIN,
                             spec: child,
                             binding,
-                            media_gaps,
                         }],
-                        media_repairs: Vec::new(),
-                        last_ingress: NonZeroU64::MIN,
                         wan_transit: plan.wan_transit,
                     },
                     fanout,
@@ -861,16 +834,6 @@ impl ShardRuntime {
             track.media.insert_fabric(source);
         }
         Some(child)
-    }
-
-    pub(super) fn network_fabric_source(
-        &self,
-        address: NodeRouteAddress,
-    ) -> Option<FabricSourceHandle> {
-        let target = self.routes.resolve(address)?;
-        let source = self.tracks.get(target)?.media.fabric()?;
-        let bound = self.fabric_sources.get(&source)?;
-        matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
     }
 
     pub(super) fn is_shard_fabric_source(&self, source: FabricSourceHandle) -> bool {
@@ -894,130 +857,6 @@ impl ShardRuntime {
         Some(handle)
     }
 
-    pub(super) fn install_media_repair_child(
-        &mut self,
-        child: crate::route::fabric::network_repair::MediaRepairChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        let Some(source) = self
-            .network_fabric_source(child.parent.destination)
-            .and_then(|source| self.fabric_sources.get_mut(&source))
-        else {
-            return false;
-        };
-        let FabricIngress::Network {
-            children,
-            media_repairs,
-            ..
-        } = &mut source.ingress
-        else {
-            return false;
-        };
-        if !child.valid()
-            || !lifetime.is_live()
-            || now >= child.expires
-            || !children
-                .iter()
-                .any(|parent| parent.spec == child.parent && parent.binding.cutoff.is_live())
-        {
-            return false;
-        }
-        media_repairs.retain(|repair| {
-            now < repair.child.expires
-                && repair.lifetime.is_live()
-                && children.iter().any(|parent| {
-                    parent.spec == repair.child.parent && parent.binding.cutoff.is_live()
-                })
-        });
-        if media_repairs.len() >= 32
-            || media_repairs
-                .iter()
-                .any(|repair| repair.child.ingress() == child.ingress())
-        {
-            return false;
-        }
-        media_repairs.push(NetworkMediaRepair { child, lifetime });
-        true
-    }
-
-    pub(super) fn take_media_repair(
-        &mut self,
-        address: NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        image: &crate::fabric::Packet,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<pulsebeam_link::FabricIngress> {
-        let original = image.parent()?;
-        let source = self.network_fabric_source(address)?;
-        let FabricIngress::Network {
-            children,
-            media_repairs,
-            ..
-        } = &mut self.fabric_sources.get_mut(&source)?.ingress
-        else {
-            return None;
-        };
-        let index = media_repairs.iter().position(|repair| {
-            repair.child.ingress() == ingress
-                && repair.child.parent.destination == address
-                && repair.child.parent.input.window == original.window
-                && repair.child.position == image.position
-                && original.expires <= repair.child.expires
-                && image.live(now)
-                && repair.lifetime.is_live()
-                && children.iter().any(|parent| {
-                    parent.spec == repair.child.parent
-                        && parent.binding.cutoff.id() == original.cutoff.id()
-                })
-        })?;
-        Some(media_repairs.swap_remove(index).child.parent.input.ingress)
-    }
-
-    pub(super) fn observe_network_media(
-        &mut self,
-        address: NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        now: pulsebeam_runtime::time::Instant,
-        image: &crate::fabric::Packet,
-    ) -> Result<Option<crate::route::fabric::network_repair::MediaInterest>, Rejection> {
-        let source = self
-            .network_fabric_source(address)
-            .ok_or(Rejection::Binding)?;
-        let bound = self
-            .fabric_sources
-            .get_mut(&source)
-            .ok_or(Rejection::Binding)?;
-        let FabricIngress::Network { children, .. } = &mut bound.ingress else {
-            return Err(Rejection::Binding);
-        };
-        let parent = image.parent().ok_or(Rejection::Binding)?;
-        let child = children
-            .iter_mut()
-            .find(|child| {
-                child.spec.destination == address
-                    && child.spec.input.ingress == ingress
-                    && child.spec.input.window == parent.window
-                    && child.binding.cutoff.id() == parent.cutoff.id()
-            })
-            .ok_or(Rejection::Binding)?;
-        if !image.live(now) {
-            return Err(Rejection::Binding);
-        }
-        Ok(child
-            .media_gaps
-            .as_mut()
-            .and_then(|gaps| gaps.observe(image.position, now))
-            .map(
-                |(position, expires)| crate::route::fabric::network_repair::MediaInterest {
-                    parent: child.spec,
-                    branch: child.ingress,
-                    position,
-                    expires,
-                },
-            ))
-    }
-
     pub(super) fn retire_fabric_route(&mut self, address: NodeRouteAddress) {
         self.fabric_sources.retain(|&source, bound| {
             match &mut bound.ingress {
@@ -1029,13 +868,8 @@ impl ShardRuntime {
                     }
                     return false;
                 }
-                FabricIngress::Network {
-                    children,
-                    media_repairs,
-                    ..
-                } => {
+                FabricIngress::Network { children, .. } => {
                     children.retain(|child| child.spec.destination != address);
-                    media_repairs.retain(|repair| repair.child.parent.destination != address);
                 }
                 _ => {}
             }

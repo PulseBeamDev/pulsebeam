@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
-use pulsebeam_link::{Destination as LinkDestination, LinkControl, NodeRouteKey};
+use pulsebeam_link::{LinkControl, NodeRouteKey};
 use pulsebeam_runtime::{sync::oneshot, time::Duration};
 
 use super::*;
@@ -346,7 +346,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             let activity = ReceiveActivity::new(true);
             let (report, receipt) = oneshot::channel();
             commands
-                .try_send(ReceiveCommand::Live {
+                .try_send(ReceiveCommand {
                     publication: commands.import(owner.clone()),
                     deadline: deadline.clone(),
                     timing: None,
@@ -669,14 +669,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let start = (1 << 32) | 0x18000;
     let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
-    let (port, _rx) = control.create_port().unwrap();
-    let (_, tx) = control
-        .bind_send(LinkDestination {
-            port,
-            tag: delivery_tag(address),
-        })
-        .unwrap();
-    let cutoff = tx.cutoff().unwrap();
+    let cutoff = control.reserve_wan_binding(right.id).unwrap();
     let child = LiveNetworkChild {
         destination: address,
         input: crate::route::fabric::LiveInput {
@@ -701,13 +694,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
         ..child
     };
-    let (other_port, mut other) = control.create_port().unwrap();
-    let (_, other_tx) = control
-        .bind_send(LinkDestination {
-            port: other_port,
-            tag: delivery_tag(sibling.destination),
-        })
-        .unwrap();
+    let sibling_cutoff = control.reserve_wan_binding(right.id).unwrap();
     let (ready, other_receipt) = oneshot::channel();
     ready.send(Some(sibling)).unwrap();
     let activity = ReceiveActivity::default();
@@ -741,7 +728,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let viewer = subscribe();
     right.install(
         now,
-        ReceiveCommand::Live {
+        ReceiveCommand {
             publication: commands.import(owner.clone()),
             deadline: wan::LiveDeadline::new(expires.into_std()),
             timing: None,
@@ -750,12 +737,12 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             target: LiveTarget::Local(vec![
                 ChildInstall {
                     child,
-                    tx: tx.clone(),
+                    cutoff: cutoff.clone(),
                     receipt,
                 },
                 ChildInstall {
                     child: sibling,
-                    tx: other_tx.clone(),
+                    cutoff: sibling_cutoff.clone(),
                     receipt: other_receipt,
                 },
             ]),
@@ -845,31 +832,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         let image = actor.try_import().unwrap();
         assert!(actor.try_import().is_none());
         if delta == 1 {
-            let mut copies = Vec::new();
-            assert_eq!(other.try_recv_batch(&mut copies, 2), 1);
-            let copy = copies.pop().unwrap();
-            assert_eq!(copy.tag, delivery_tag(sibling.destination));
-            assert!(copy.received_at.wall.is_some());
-            let ShardFrame::FabricWanImage(second) = &copy.packet else {
-                panic!("expected a sibling observation")
-            };
-            assert!(std::ptr::eq(image.image.payload(), second.image.payload()));
-            assert_ne!(
-                image.parent().unwrap().cutoff.id(),
-                second.parent().unwrap().cutoff.id()
-            );
-            let full = (0..4096)
-                .find_map(|_| {
-                    other_tx
-                        .try_send(copy.packet.clone(), LinkTime::from_nanos(u64::MAX))
-                        .err()
-                })
-                .unwrap();
-            assert_eq!(full.kind, pulsebeam_link::SendErrorKind::Full);
-        } else {
-            other_tx.cutoff().unwrap().fence();
-            assert_eq!(other.try_recv_batch(&mut Vec::new(), 2), 0);
-            assert!(other.drop_counts().stale > 0);
+            assert_ne!(cutoff.id(), sibling_cutoff.id());
+            sibling_cutoff.fence();
+            assert!(cutoff.is_live());
         }
         let expected = u64::try_from(sealed_len).unwrap();
         assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
@@ -901,94 +866,6 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
     );
     assert_eq!(wan::MAX_DATAGRAM_BYTES + 40 + 8, 1280);
-    let position = start + 2;
-    let repair_ssrc = NonZeroU32::new(0x0506_0710).unwrap();
-    let repair_window = window.repair_window(position, repair_ssrc).unwrap();
-    let repair = MediaRepairChild {
-        parent: child,
-        window: repair_window,
-        position,
-        expires,
-    };
-    let (_, tx) = control
-        .bind_send(LinkDestination {
-            port,
-            tag: delivery_tag(address),
-        })
-        .unwrap();
-    let repair_cutoff = tx.cutoff().unwrap();
-    let (installed, receipt) = oneshot::channel();
-    let (report, mut active) = oneshot::channel();
-    right.install(
-        now,
-        ReceiveCommand::MediaRepair {
-            install: Box::new(ChildInstall {
-                child: repair,
-                tx,
-                receipt,
-            }),
-            report,
-        },
-    );
-    right.poll(now).unwrap();
-    assert!(matches!(
-        active.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    let repair_spec = WindowSpec {
-        start: repair_window.start(),
-        ssrc: repair_ssrc,
-        purpose: Purpose::Repair { position },
-        ..spec
-    };
-    let repair_send = left
-        .driver
-        .stage(now.into_std(), left.binding(), repair_spec, repair_window)
-        .unwrap();
-    let original = packet(0x18002, 1188).unwrap();
-    assert!(left.prepare(now, repair_send, position, &original).is_err());
-    installed.send(Some(repair)).unwrap();
-    right.poll(now).unwrap();
-    assert_eq!(active.try_recv().unwrap().unwrap(), repair_window);
-    left.driver
-        .activate(
-            now.into_std(),
-            repair_send,
-            repair_window,
-            repair_spec,
-            None,
-        )
-        .unwrap();
-    assert!(
-        left.prepare(
-            now,
-            repair_send,
-            position - 1,
-            &packet(0x18001, 1188).unwrap()
-        )
-        .is_err()
-    );
-    let prepared = left.prepare(now, repair_send, position, &original).unwrap();
-    assert!(matches!(
-        submit_paced(&mut left, &mut now, prepared).await,
-        Submission::Accepted { bytes: 1216 }
-    ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
-        .await
-        .unwrap()
-        .unwrap();
-    right.poll(now).unwrap();
-    let image = actor.try_import().unwrap();
-    assert_eq!(image.position, position);
-    assert!(image.parent().is_some_and(|p| p.ingress == repair.ingress()
-        && p.window == window
-        && p.cutoff.id() == cutoff.id()
-        && p.expires == repair.expires));
-    assert!(image.image.same_content(&original));
-    left.driver.retire(repair_send);
-    repair_cutoff.fence();
-    right.poll(now).unwrap();
-
     let next_start = start + pulsebeam_core::fabric::wan::WINDOW_SPAN;
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
     let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
@@ -1003,18 +880,12 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             ..child.input
         },
     };
-    let (_, tx) = control
-        .bind_send(LinkDestination {
-            port,
-            tag: delivery_tag(address),
-        })
-        .unwrap();
-    let next_cutoff = tx.cutoff().unwrap();
+    let next_cutoff = control.reserve_wan_binding(right.id).unwrap();
     let (installed, receipt) = oneshot::channel();
     let (report, mut active) = oneshot::channel();
     right.install(
         now,
-        ReceiveCommand::Live {
+        ReceiveCommand {
             publication: commands.import(owner.clone()),
             deadline: wan::LiveDeadline::new(expires.into_std()),
             timing: None,
@@ -1022,7 +893,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             rtx: None,
             target: LiveTarget::Local(vec![ChildInstall {
                 child: next_child,
-                tx,
+                cutoff: next_cutoff.clone(),
                 receipt,
             }]),
             report,
@@ -1112,7 +983,6 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
-    let (port, _rx) = control.create_port().unwrap();
     let mut fabric = crate::fabric::Control::new();
     let mut spawned = fabric.capture_publication_actor();
     let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "wan");
@@ -1136,13 +1006,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     for generation in [1, 2] {
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
         let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
-        let (_, tx) = control
-            .bind_send(LinkDestination {
-                port,
-                tag: delivery_tag(address),
-            })
-            .unwrap();
-        let parent = tx.cutoff().unwrap();
+        let parent = control.reserve_wan_binding(right.id).unwrap();
         let child = LiveNetworkChild {
             destination: address,
             input: crate::route::fabric::LiveInput {
@@ -1162,13 +1026,17 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let (report, mut active) = oneshot::channel();
         right.install(
             now,
-            ReceiveCommand::Live {
+            ReceiveCommand {
                 publication: inbound.import(owner.clone()),
                 deadline: wan::LiveDeadline::new(expires.into_std()),
                 timing: None,
                 activity: None,
                 rtx: None,
-                target: LiveTarget::Local(vec![ChildInstall { child, tx, receipt }]),
+                target: LiveTarget::Local(vec![ChildInstall {
+                    child,
+                    cutoff: parent.clone(),
+                    receipt,
+                }]),
                 report,
             },
         );

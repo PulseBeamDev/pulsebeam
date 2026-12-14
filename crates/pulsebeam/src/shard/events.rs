@@ -146,15 +146,6 @@ impl EventPipeline {
         true
     }
 
-    pub(super) fn push_network_media_repair(
-        &mut self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-    ) {
-        if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::NetworkMediaRepair(Box::new(interest)));
-        }
-    }
-
     pub(super) fn request_fabric_refresh(
         &mut self,
         destination: ParticipantHandle,

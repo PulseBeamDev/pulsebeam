@@ -341,7 +341,7 @@ impl History {
 
     pub(super) fn observe(
         &mut self,
-        packet: &Packet,
+        packet: &mut super::SharedPacket,
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
@@ -409,7 +409,7 @@ impl Input {
     /// Err means no forwarding, including evidence-only late observations.
     fn observe(
         &mut self,
-        packet: &Packet,
+        packet: &mut super::SharedPacket,
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
@@ -434,12 +434,10 @@ impl Input {
         if late {
             let range = self.repairs.iter().find(|range| {
                 range.missing.contains(&position)
+                    && packet.arrival < range.expires
                     && match packet.parent() {
-                        Some(parent) => {
-                            range.parents.contains(&parent.cutoff.id())
-                                && parent.expires <= range.expires
-                        }
-                        None => range.parents.is_empty() && packet.arrival < range.expires,
+                        Some(parent) => range.parents.contains(&parent.cutoff.id()),
+                        None => range.parents.is_empty(),
                     }
             });
             if packet.parent().is_some() && range.is_none() {
@@ -457,6 +455,14 @@ impl Input {
                 return Err(());
             }
             let range = range.ok_or(())?;
+            // A renewal can cover the RTX without extending the original hole.
+            if packet
+                .parent()
+                .is_some_and(|parent| parent.expires > range.expires)
+            {
+                let image = super::SharedPacket::make_mut(packet);
+                image.parent.as_mut().ok_or(())?.expires = range.expires;
+            }
             *frontier = (*frontier).min(range.frontier);
             return Ok((None, true));
         }

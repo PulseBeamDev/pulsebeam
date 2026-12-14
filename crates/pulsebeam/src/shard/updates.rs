@@ -139,12 +139,6 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.install_live_network_child(install.child, install.lifetime));
             }
-            for install in delta.media_repair_children.drain(..) {
-                let _ = install
-                    .result
-                    .send(execution.install_media_repair_child(install.child, install.lifetime));
-            }
-
             for update in delta.publisher_sends.drain(..) {
                 execution.update_publisher_send(update);
             }

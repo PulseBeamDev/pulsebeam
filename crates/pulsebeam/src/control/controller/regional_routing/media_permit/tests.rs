@@ -319,10 +319,7 @@ fn check_branch(
         incarnation: source.publisher.incarnation,
         sequence_anchor: source.sequence_anchor,
         offer_cut: None,
-        rtx: (!crate::route::fabric::network_repair::uses_private_repair(
-            source.publisher.emission.profile(),
-        ))
-        .then(|| NonZeroU32::new(3).unwrap()),
+        rtx: NonZeroU32::new(3).unwrap(),
         window: Window::new(
             source.publisher.emission.profile(),
             source.window_start,
@@ -461,7 +458,7 @@ fn check_branch(
     let protection = ProtectionPath::new(vec![downstream, local], NonZeroU64::MIN);
     assert_eq!(deliver(ack, vec![downstream], protection.clone()), (1, 0));
     let distinct = WanLiveRouteAck {
-        rtx: ack.rtx.map(|_| NonZeroU32::new(4).unwrap()),
+        rtx: NonZeroU32::new(4).unwrap(),
         window: Window::new(
             source.publisher.emission.profile(),
             source.window_start,

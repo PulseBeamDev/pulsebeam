@@ -304,43 +304,6 @@ impl Routing {
         true
     }
 
-    pub(super) fn independent_media_repair(
-        &self,
-        actor: &ControllerActor,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
-        let links = actor.links.as_ref()?;
-        let source = links.protected_wan_source(interest.parent, now)?;
-        let plan = self.protection_plan(actor, source.room, source.publisher.publication, now)?;
-        if !plan.demand.source.same_window(source) || plan.demand.source.origin != source.origin {
-            return None;
-        }
-        let parent = self
-            .protected_receivers
-            .alternate_repair_parent(links, &plan, interest, now)?;
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::wan_repair::selected_independent_repair(
-            interest.parent.input.ingress.association,
-            parent.input.ingress.association,
-            interest.position,
-        );
-        Some(crate::route::fabric::network_repair::MediaInterest { parent, ..interest })
-    }
-
-    pub(super) fn media_repair_grant(
-        &self,
-        actor: &ControllerActor,
-        peer: NetworkId,
-        demand: super::peer_ownership::media_repair::Demand,
-        now: Instant,
-    ) -> Option<super::peer_ownership::media_repair::Grant> {
-        demand.grant(
-            self.media_sends
-                .live_output(actor, peer, demand.live, demand.source, now)?,
-        )
-    }
-
     pub(super) fn target_output(
         &self,
         actor: &ControllerActor,

@@ -480,7 +480,7 @@ mod tests {
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 37,
             offer_cut: Some(NonZeroU64::MIN),
-            rtx: None,
+            rtx: NonZeroU32::new(2).unwrap(),
             window: Window::new(Profile::H264, 1 << 33, 0, NonZeroU32::MIN, 0).unwrap(),
         };
         let encode_image =
@@ -839,7 +839,7 @@ mod tests {
             incarnation: publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
-            rtx: std::num::NonZeroU32::new(2),
+            rtx: std::num::NonZeroU32::new(2).unwrap(),
             window: pulsebeam_core::fabric::wan::Window::new(
                 Profile::Opus,
                 source.window_start,

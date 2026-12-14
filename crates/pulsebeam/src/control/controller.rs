@@ -2268,26 +2268,6 @@ impl ControllerActor {
 
     fn handle_shard_event(&mut self, (shard, event): ShardEventMessage) {
         match event {
-            ShardEvent::NetworkMediaRepair(interest) => {
-                if interest.parent.destination.shard() != shard {
-                    return;
-                }
-                let now = Instant::now();
-                let alternate = self
-                    .regional_routing
-                    .as_ref()
-                    .and_then(|routing| routing.independent_media_repair(self, *interest, now));
-                for request in alternate.into_iter().chain([*interest]) {
-                    if let Some(peer) = self
-                        .provisioned_peers
-                        .iter_mut()
-                        .find(|peer| peer.matches_network(request.parent.input.ingress.association))
-                        && peer.request_media_repair(request, now)
-                    {
-                        break;
-                    }
-                }
-            }
             ShardEvent::DirectRtpMatchSettled(report) => {
                 let grant = report.authority.grant();
                 if self.lifecycle.is_current_fabric_grant(grant)
@@ -3264,32 +3244,6 @@ impl ControllerActor {
         }
         self.publish_staged();
         receipts
-    }
-
-    fn stage_wan_media_repair_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        parent: crate::route::fabric::LiveNetworkChild,
-        position: u64,
-        expires: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaRepairChild> {
-        let shard = parent.destination.shard();
-        let links = self.links.as_mut()?;
-        let writer = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let receipt = links.stage_wan_media_repair_receive(
-            now,
-            parent,
-            position,
-            expires,
-            |child, lifetime| writer.stage_media_repair_child(generation, child, lifetime),
-        );
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        receipt.ok()
     }
 
     fn stage_publisher_send(

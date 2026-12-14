@@ -204,7 +204,6 @@ pub(crate) enum ShardFrame {
     },
     Fabric(crate::route::fabric::ShardOffer),
     FabricRefresh(crate::route::fabric::ShardBinding),
-    FabricWanImage(crate::fabric::SharedPacket),
 }
 
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
@@ -220,7 +219,6 @@ pub(crate) enum ShardEvent {
         direct: Option<crate::fabric::Source>,
     },
     DirectRtpMatchSettled(crate::fabric::InstallReport),
-    NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),
     TransportAuthenticated {
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
@@ -308,7 +306,6 @@ pub(crate) fn send_link_frame(
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
-        ShardFrame::FabricWanImage(_) => return false,
         ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
@@ -339,7 +336,6 @@ pub(super) fn bind_received_frame(
                 && binding.destination.shard() != shard
                 && received.tag == shard_tag(shard)
         }
-        ShardFrame::FabricWanImage(_) => false,
         ShardFrame::Ingress { .. } => true,
     }
 }
@@ -635,17 +631,6 @@ impl ShardWorker {
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
         for mut received in self.frame_batch.drain(..) {
-            match received.packet {
-                ShardFrame::FabricWanImage(image) => {
-                    if let Some(address) = crate::link::delivery_address(received.tag)
-                        .filter(|address| address.shard() == self.router.shard_id)
-                    {
-                        self.core.on_network_fabric(address, now, image);
-                    }
-                    continue;
-                }
-                packet => received.packet = packet,
-            }
             if !bind_received_frame(self.router.shard_id, &mut received) {
                 continue;
             }

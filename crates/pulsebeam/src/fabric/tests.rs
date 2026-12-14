@@ -623,6 +623,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         packet(head + 3, Some(&[0xc0, 0, 31, 0x80, 0, 0x3b, 0x40, 0]))
             .image
             .clone();
+    let hole_expires = high.parent().unwrap().expires;
     publisher.publish(high);
     turn(&mut service);
     let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
@@ -671,18 +672,19 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         short,
         RepairOnly,
     ));
-    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE, RepairOnly));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
-    // Live RTX normalizes to the primary window. A second repair path
-    // cannot deliver that position again.
-    publisher.publish(imported(head + 2, parent.clone(), short, Live));
+    // A lease renewed during the gap cannot extend its lifetime.
+    let renewed = imported(head + 2, parent.clone(), MAX_AGE, Live);
+    assert!(renewed.parent().unwrap().expires > hole_expires);
+    publisher.publish(renewed);
     turn(&mut service);
     let repair = stable.try_receive().unwrap();
     publisher.publish(imported(head + 2, parent, short, RepairOnly));
     turn(&mut service);
     assert!(repair.fills_hole);
     assert_eq!(repair.packet.position, u64::from(head + 2));
+    assert_eq!(repair.packet.parent().unwrap().expires, hole_expires);
     assert_eq!(repair.projected, repair.packet.position);
     assert!(stable.try_receive().is_none());
     assert!(late.try_receive().is_none());

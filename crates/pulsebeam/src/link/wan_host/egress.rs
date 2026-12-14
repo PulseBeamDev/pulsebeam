@@ -214,12 +214,13 @@ enum Wait {
     Congestion(Option<std::time::Instant>),
 }
 
-#[derive(Clone)]
+#[cfg(test)]
 pub(crate) struct ParentSend {
     pub cutoff: BindingCutoff,
     pub window: Window,
 }
 
+#[cfg(test)]
 impl ParentSend {
     pub(crate) fn refresh(&self, position: u64, deadline: Instant) -> Option<RefreshRequest> {
         (self.window.contains(position) && self.cutoff.is_live()).then(|| RefreshRequest {
@@ -240,7 +241,7 @@ impl ParentSend {
     clippy::disallowed_types,
     reason = "single assignment per staged publisher window"
 )]
-pub(crate) struct PublisherGate(std::sync::Arc<Export>);
+pub(crate) struct SendParent(std::sync::Arc<Export>);
 
 #[derive(Default)]
 struct Export {
@@ -248,25 +249,12 @@ struct Export {
     upstream: Option<super::installation::Upstream>,
 }
 
-#[derive(Clone)]
-pub(crate) enum SendParent {
-    Publisher(PublisherGate),
-    Repair(ParentSend),
-}
-
 impl SendParent {
     fn upstream(&self) -> Option<&super::installation::Upstream> {
-        let Self::Publisher(gate) = self else {
-            return None;
-        };
-        gate.0.upstream.as_ref()
+        self.0.upstream.as_ref()
     }
-
     fn source(&self) -> Option<&crate::fabric::Source> {
-        let Self::Publisher(gate) = self else {
-            return None;
-        };
-        gate.0.installed.get().map(|(source, _)| source)
+        self.0.installed.get().map(|(source, _)| source)
     }
 
     fn request_refresh(&self, request: RefreshRequest) -> bool {
@@ -275,32 +263,16 @@ impl SendParent {
     }
 
     fn bound(&self) -> bool {
-        !matches!(self, Self::Publisher(gate) if gate.0.installed.get().is_none())
+        self.0.installed.get().is_some()
     }
-
     fn release_publisher(&self) {
-        if let Self::Publisher(gate) = self
-            && let Some((source, _)) = gate.0.installed.get()
-        {
+        if let Some(source) = self.source() {
             source.request_sweep();
         }
     }
-
     fn is_live(&self) -> bool {
-        match self {
-            Self::Publisher(gate) => {
-                gate.0
-                    .upstream
-                    .as_ref()
-                    .is_none_or(|parent| parent.cutoff.is_live())
-                    && gate
-                        .0
-                        .installed
-                        .get()
-                        .is_none_or(|(source, _)| source.authorized())
-            }
-            Self::Repair(parent) => parent.cutoff.is_live(),
-        }
+        self.upstream().is_none_or(|parent| parent.cutoff.is_live())
+            && self.source().is_none_or(crate::fabric::Source::authorized)
     }
 
     fn limit(&self, expires: std::time::Instant) -> std::time::Instant {
@@ -309,13 +281,13 @@ impl SendParent {
     }
 
     pub(crate) fn transit(upstream: super::installation::Upstream) -> Self {
-        Self::Publisher(PublisherGate(
+        Self(
             Export {
                 upstream: Some(upstream),
                 ..Default::default()
             }
             .into(),
-        ))
+        )
     }
 }
 
@@ -434,7 +406,7 @@ impl SendFixture {
 
     pub(crate) fn publisher(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
         WanTx {
-            parent: Some(SendParent::Publisher(PublisherGate::default())),
+            parent: Some(SendParent::default()),
             cutoff: self.links.reserve_wan_binding(peer).unwrap(),
             ..previous.clone()
         }
@@ -496,18 +468,11 @@ impl WanTx {
         Some(self.parent.as_ref()?.upstream()?.cutoff.id())
     }
 
-    pub(crate) fn parent_send(&self) -> ParentSend {
-        ParentSend {
-            cutoff: self.cutoff(),
-            window: self.window,
-        }
-    }
-
     pub(crate) fn update_demand(
         &self,
         update: crate::route::fabric::target_demand::VersionedUpdate,
     ) -> bool {
-        let Some(SendParent::Publisher(gate)) = &self.parent else {
+        let Some(gate) = &self.parent else {
             return false;
         };
         self.is_live()
@@ -518,7 +483,7 @@ impl WanTx {
     }
 
     pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source, ordinal: u64) -> bool {
-        let Some(SendParent::Publisher(gate)) = &self.parent else {
+        let Some(gate) = &self.parent else {
             return false;
         };
         self.purpose == Purpose::Live
@@ -597,18 +562,14 @@ impl WanTx {
             && packet.live(now)
             && match (&self.parent, packet.parent()) {
                 (None, None) => true,
-                (Some(SendParent::Publisher(gate)), input) => {
+                (Some(gate), input) => {
                     gate.0.installed.get().is_some()
                         && match (&gate.0.upstream, input) {
                             (None, None) => true,
                             (Some(upstream), Some(parent)) => {
                                 upstream.cutoff.id() == parent.cutoff.id()
                                     && upstream.input.window == parent.window
-                                    && upstream.input.ingress.association == parent.ingress.association
-                                    // A single-position repair has its own SSRC but borrows
-                                    // the exact primary receive cutoff at installation.
-                                    && (upstream.input.ingress == parent.ingress
-                                        || parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly)
+                                    && upstream.input.ingress == parent.ingress
                             }
                             _ => false,
                         }
@@ -990,16 +951,6 @@ impl Egress {
 
     fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
         let active = self.scoped_route(scope)?;
-        if let Some(SendParent::Repair(parent)) = &active.parent {
-            let primary = self.scoped_route(Scope {
-                binding: parent.cutoff.id(),
-                window: parent.window,
-                deadline: scope.deadline,
-            })?;
-            if now.into_std() >= primary.expires() {
-                return None;
-            }
-        }
         (now < scope.deadline && now.into_std() < active.expires()).then_some(active)
     }
 
@@ -1051,6 +1002,7 @@ impl Egress {
         }
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(super) fn emitted(
         &self,
         now: Instant,
@@ -1219,46 +1171,28 @@ impl WanHost {
         }
         let allowed_parent = match (spec.purpose, &parent) {
             (Purpose::Live, None) => true,
-            (Purpose::Live, Some(SendParent::Publisher(gate))) => {
-                gate.0.upstream.as_ref().is_none_or(|upstream| {
-                    let input = upstream.input.window;
-                    upstream.cutoff.is_live()
-                        && now.into_std() < upstream.deadline.expires()
-                        && spec.expires <= upstream.deadline.expires()
-                        && upstream.input.incarnation == spec.authority
-                        && upstream.input.emission.service == acknowledged.service
-                        && Window::new(
-                            input.profile(),
-                            input.start(),
-                            input.forms(),
-                            window.ssrc(),
-                            input.emission(),
-                        )
-                        .ok()
-                            == Some(window)
-                })
-            }
-            (Purpose::Repair { position }, Some(SendParent::Repair(parent))) => {
-                let scope = Scope {
-                    binding: parent.cutoff.id(),
-                    window: parent.window,
-                    deadline: Instant::from_std(spec.expires),
-                };
-                self.egress.route(now, scope).is_some_and(|route| {
-                    let live = route.route.spec();
-                    live.purpose == Purpose::Live
-                        && route.rtx.is_none()
-                        && live.authority == spec.authority
-                        && spec.expires <= route.expires()
-                        && parent.window.repair_window(position, window.ssrc()).ok() == Some(window)
-                })
-            }
+            (Purpose::Live, Some(gate)) => gate.0.upstream.as_ref().is_none_or(|upstream| {
+                let input = upstream.input.window;
+                upstream.cutoff.is_live()
+                    && now.into_std() < upstream.deadline.expires()
+                    && spec.expires <= upstream.deadline.expires()
+                    && upstream.input.incarnation == spec.authority
+                    && upstream.input.emission.service == acknowledged.service
+                    && Window::new(
+                        input.profile(),
+                        input.start(),
+                        input.forms(),
+                        window.ssrc(),
+                        input.emission(),
+                    )
+                    .ok()
+                        == Some(window)
+            }),
             _ => false,
         };
         if spec.direction != Direction::Send
             || window != acknowledged.window
             || !allowed_parent
-            || (spec.purpose != Purpose::Live && acknowledged.rtx.is_some())
             || !cutoff.is_live()
             || report.is_closed()
             || self.egress.routes.contains_key(&window.ssrc())
@@ -1267,41 +1201,6 @@ impl WanHost {
             let _ = report.send(Err(Error::Binding));
             return;
         }
-        let replay = if let (Purpose::Repair { position }, Some(SendParent::Repair(primary))) =
-            (spec.purpose, &parent)
-        {
-            let Some((image, until)) = self
-                .egress
-                .emitted(now, primary, position)
-                .and_then(|sent| Some((sent.packet.as_ref()?, sent.origin.expires)))
-            else {
-                if let Some(request) = primary.refresh(position, Instant::from_std(spec.expires))
-                    && let Some(parent) = self
-                        .egress
-                        .route(now, request.scope)
-                        .and_then(|active| active.parent.as_ref())
-                {
-                    parent.request_refresh(request);
-                }
-                cutoff.fence();
-                let _ = report.send(Err(Error::Binding));
-                return;
-            };
-            Some(Media {
-                scope: Scope {
-                    binding: cutoff.id(),
-                    window,
-                    deadline: until.min(Instant::from_std(spec.expires)),
-                },
-                queued_at: now,
-                position,
-                packet: image.clone(),
-                mode: MediaMode::Live,
-                origin: None,
-            })
-        } else {
-            None
-        };
         let protection = if let Some(wire_bps) = protected_wire_bps {
             if spec.purpose != Purpose::Live || !window.profile().is_video() {
                 cutoff.fence();
@@ -1372,14 +1271,11 @@ impl WanHost {
                 deadline,
                 cutoff,
                 parent,
-                history: (rtx.is_some()
-                    || crate::route::fabric::network_repair::uses_private_repair(window.profile()))
-                .then(BTreeMap::new),
+                history: rtx.is_some().then(BTreeMap::new),
                 rtx,
             },
         );
-        let accepted = replay.is_none_or(|media| self.egress.enqueue(Class::Repair, media));
-        if !accepted || report.send(Ok(())).is_err() {
+        if report.send(Ok(())).is_err() {
             self.egress.routes.remove(&window.ssrc());
             self.driver.retire(route);
         }

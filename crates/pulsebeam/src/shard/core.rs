@@ -202,38 +202,6 @@ impl ShardCore {
         self.execution.on_shard_frames(frames, now, router);
     }
 
-    pub(super) fn on_network_fabric(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        now: Instant,
-        packet: crate::fabric::SharedPacket,
-    ) {
-        let Some(parent) = packet.parent() else {
-            return;
-        };
-        let ingress = parent.ingress;
-        let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
-        let ingress = if repair {
-            let Some(live) = self
-                .execution
-                .runtime
-                .take_media_repair(address, ingress, &packet, now)
-            else {
-                return;
-            };
-            live
-        } else {
-            ingress
-        };
-        if let Ok(Some(interest)) = self
-            .execution
-            .runtime
-            .observe_network_media(address, ingress, now, &packet)
-        {
-            self.execution.pipeline.push_network_media_repair(interest);
-        }
-    }
-
     pub(crate) fn on_udp_batch_routed(
         &mut self,
         batch: net::RecvPacketBatch,
@@ -885,16 +853,6 @@ impl ShardExecution {
         let (participant, source) = self.rtp_publisher_source(publisher)?;
         self.fabric_publisher_authorized(participant, source)
             .then_some((participant, source))
-    }
-
-    pub(super) fn install_media_repair_child(
-        &mut self,
-        child: crate::route::fabric::network_repair::MediaRepairChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-    ) -> Option<crate::route::fabric::network_repair::MediaRepairChild> {
-        self.runtime
-            .install_media_repair_child(child, lifetime, Instant::now())
-            .then_some(child)
     }
 
     #[cfg(test)]
@@ -2711,7 +2669,6 @@ impl ShardExecution {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
-            ShardFrame::FabricWanImage(_) => {}
         }
     }
 

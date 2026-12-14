@@ -1,4 +1,3 @@
-pub(super) mod media_repair;
 pub(crate) mod provisioned;
 pub(in crate::control) mod relay;
 pub(super) mod target_demand;

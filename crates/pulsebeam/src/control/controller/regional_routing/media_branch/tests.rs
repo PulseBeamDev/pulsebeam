@@ -110,7 +110,7 @@ impl Fixture {
             incarnation: publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
-            rtx: None,
+            rtx: NonZeroU32::new(3).unwrap(),
             window,
         };
         let branch = Lease {
@@ -373,11 +373,7 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
         }),
         ("changed route window", |f: &mut Fixture| {
             let branch = f.branch();
-            branch.ack.window = branch
-                .ack
-                .window
-                .repair_window(branch.source.sequence_anchor, NonZeroU32::new(2).unwrap())
-                .unwrap();
+            branch.ack.window = branch.source.window(NonZeroU32::new(2).unwrap()).unwrap();
             (f.now, f.wall)
         }),
         ("downstream boot", |f: &mut Fixture| {

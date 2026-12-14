@@ -8,16 +8,12 @@ use pulsebeam_core::{
     fabric::{ExtensionKind, Profile, wan::Window},
     identity::NodeId,
 };
-use pulsebeam_link::{FabricIngress, FabricPurpose, LinkControl, LinkTime, NodeRouteKey};
+use pulsebeam_link::{LinkControl, LinkTime};
 
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
-    id::ShardId,
-    route::{
-        RouteId,
-        fabric::{LiveNetworkChild, local::Emission, network_repair::MediaInterest},
-    },
+    route::fabric::local::Emission,
     shard::worker::ShardFrame,
     shard_update::PublisherAnchor,
 };
@@ -193,7 +189,7 @@ impl Fixture {
             incarnation: source.publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: source.offer_cut,
-            rtx: None,
+            rtx: NonZeroU32::new(label + 8).unwrap(),
             window: Window::new(
                 Profile::H264,
                 source.window_start,
@@ -240,29 +236,6 @@ impl Fixture {
                     self.fresh(state, leg)
                 })
         })
-    }
-
-    fn interest(&self, leg: &Input) -> MediaInterest {
-        MediaInterest {
-            parent: LiveNetworkChild {
-                destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
-                input: crate::route::fabric::LiveInput {
-                    ingress: FabricIngress {
-                        association: leg.hop.upstream.network,
-                        key: NodeRouteKey::from_bytes(leg.ack.window.ssrc().get().to_be_bytes()),
-                        purpose: FabricPurpose::Live,
-                    },
-                    publication: leg.ack.publication,
-                    incarnation: leg.ack.incarnation,
-                    sequence_anchor: leg.ack.sequence_anchor,
-                    emission: leg.source.publisher.emission,
-                    window: leg.ack.window,
-                },
-            },
-            branch: NonZeroU64::MIN,
-            position: leg.ack.sequence_anchor,
-            expires: self.now + Duration::from_millis(1),
-        }
     }
 }
 
@@ -483,22 +456,9 @@ fn finite_receiver_transitions() {
                 assert_eq!(correlated.fresh_count(&plan, fixture.now, |_| true), 1);
                 rejected[3] |= correlated.fresh_count(&bypass, fixture.now, |_| true) == 2;
             }
-            for leg in &legs.legs {
-                let mut interest = fixture.interest(leg);
-                let other = legs.alternate_repair_leg(&plan, interest, fixture.now, |leg| {
-                    fixture.fresh(state, leg)
-                });
-                assert_eq!(other.is_some(), expected == 2, "{state:?}");
-                if let Some(other) = other {
-                    assert_ne!(leg.hop.upstream.network, other.hop.upstream.network);
-                    interest.expires = fixture.now;
-                    let expired = legs.alternate_repair_leg(&plan, interest, fixture.now, |leg| {
-                        fixture.fresh(state, leg)
-                    });
-                    assert!(expired.is_none());
-                    // Keeping the otherwise identical request live admits the counterfactual late attempt.
-                    rejected[4] = true;
-                }
+            if expected == 2 {
+                assert_eq!(legs.fresh_count(&plan, plan.permit.expires, |_| true), 0);
+                rejected[4] |= legs.fresh_count(&plan, fixture.now, |_| true) == 2;
             }
         }
         for event in Event::ALL {

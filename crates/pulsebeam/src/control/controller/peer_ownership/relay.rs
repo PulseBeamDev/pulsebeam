@@ -10,7 +10,6 @@ use crate::entity::{ProjectRoomKey, PublicationId, PublicationKey, TrackKind};
 
 pub(in crate::control) mod fabric;
 pub(super) mod interest;
-pub(super) mod wan_repair;
 pub(in crate::control::controller) mod wan_send;
 pub(in crate::control) mod wan_source;
 pub(in crate::control::controller) mod wan_transit;

@@ -16,7 +16,9 @@ struct ProtectedProbe {
     edges: [Edge; 2],
     target: Option<ProtectedReport>,
     networks: [Option<NetworkId>; 2],
-    selected: Option<(NetworkId, NetworkId)>,
+    blocked: [Option<NonZeroU32>; 2],
+    standby: Option<NonZeroU32>,
+    repaired: Option<OwnedPacket>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +39,9 @@ pub fn arm_protected_h264(primary: Edge, standby: Edge) {
             edges: [primary, standby],
             target: None,
             networks: [None; 2],
-            selected: None,
+            blocked: [None; 2],
+            standby: None,
+            repaired: None,
         });
     });
 }
@@ -77,7 +81,7 @@ pub(crate) fn protected_loss(
     domain: crate::fabric::InputDomain,
     position: u64,
     timestamp: u32,
-    repair: bool,
+    pair: (NonZeroU32, NonZeroU32),
 ) -> bool {
     use crate::fabric::InputDomain;
     PROTECTED.with_borrow_mut(|probe| {
@@ -98,55 +102,62 @@ pub(crate) fn protected_loss(
             return false;
         };
         if domain == InputDomain::Full {
-            if !repair {
-                target.dropped_full += 1;
-            }
+            target.dropped_full += 1;
+            probe.blocked[0] = Some(pair.1);
             return true;
         }
         probe.networks[index] = Some(network);
-        if repair {
-            // In addition to losing the exact live position, the primary is
-            // unavailable for this repair. The independent cache is intact.
-            return index == 0;
+        if index == 0 {
+            probe.blocked[1] = Some(pair.1);
+        } else {
+            probe.standby = Some(pair.0);
         }
         target.dropped_protected[index] += 1;
         true
     })
 }
 
-pub(crate) fn selected_independent_repair(original: NetworkId, other: NetworkId, position: u64) {
+pub(crate) fn block_protected_rtx(edge: Edge, alias: NonZeroU32, timestamp: u32) -> bool {
+    PROTECTED.with_borrow(|probe| {
+        probe.as_ref().is_some_and(|probe| {
+            edge == probe.edges[0]
+                && probe.blocked.contains(&Some(alias))
+                && probe
+                    .target
+                    .is_some_and(|target| target.timestamp == timestamp)
+        })
+    })
+}
+
+pub(crate) fn protected_nack(edge: Edge, primary: NonZeroU32, position: u64) {
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe
-            && probe.networks == [Some(original), Some(other)]
-            && let Some(target) = probe
-                .target
-                .as_mut()
-                .filter(|target| target.position == position)
+            && edge == probe.edges[1]
+            && probe.standby == Some(primary)
+            && let Some(target) = &mut probe.target
+            && target.position == position
         {
-            probe.selected = Some((original, other));
             target.independent_requested = true;
         }
     });
 }
 
-pub(crate) fn admitted_protected_repair(
-    peer: NetworkId,
+pub(crate) fn protected_rtx(
+    network: NetworkId,
+    primary: NonZeroU32,
     position: u64,
-    timestamp: u32,
-    enqueued: usize,
+    packet: &OwnedPacket,
 ) {
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe
-            && probe
-                .selected
-                .is_some_and(|(old, other)| old != other && other == peer)
-            && let Some(target) = probe
-                .target
-                .as_mut()
-                .filter(|target| target.position == position)
+            && probe.networks[1] == Some(network)
+            && probe.standby == Some(primary)
+            && let Some(target) = &mut probe.target
+            && target.position == position
+            && target.independent_requested
         {
-            target.independent_offers += enqueued;
-            target.repaired_timestamp = Some(timestamp);
+            target.repaired_timestamp = Some(packet.header().timestamp);
+            probe.repaired = Some(packet.clone());
         }
     });
 }
@@ -415,15 +426,21 @@ pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
     };
     let ingress = parent.ingress;
     let profile = packet.image.header().profile;
-    if parent.domain == crate::fabric::InputDomain::Protected
-        && ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly
-    {
-        admitted_protected_repair(
-            ingress.association,
-            packet.position,
-            packet.image.header().timestamp,
-            enqueued,
-        );
+    if parent.domain == crate::fabric::InputDomain::Protected {
+        PROTECTED.with_borrow_mut(|probe| {
+            if let Some(probe) = probe
+                && probe.networks[1] == Some(ingress.association)
+                && probe.networks[0] != probe.networks[1]
+                && probe
+                    .repaired
+                    .as_ref()
+                    .is_some_and(|image| std::ptr::eq(image.payload(), packet.image.payload()))
+                && let Some(target) = &mut probe.target
+                && target.position == packet.position
+            {
+                target.independent_offers += enqueued;
+            }
+        });
     }
     if profile == Profile::Vp9 && enqueued != 0 {
         super::record_routing_counter("fabric_network_vp9_branch_offer");

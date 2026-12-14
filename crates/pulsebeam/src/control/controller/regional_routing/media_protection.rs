@@ -567,35 +567,6 @@ impl ReceiveLegs {
             .then_some(primary.upstream)
     }
 
-    fn alternate_repair_leg(
-        &self,
-        plan: &RoutePlan<'_>,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-        fresh: impl Fn(&Input) -> bool,
-    ) -> Option<&Input> {
-        if now >= interest.expires || self.fresh_count(plan, now, fresh) != 2 {
-            return None;
-        }
-        let [left, right] = self.legs.as_slice() else {
-            return None;
-        };
-        let matches = |leg: &Input| {
-            leg.hop.upstream.network == interest.parent.input.ingress.association
-                && leg.ack.window == interest.parent.input.window
-        };
-        let other = match (matches(left), matches(right)) {
-            (true, false) => right,
-            (false, true) => left,
-            _ => return None,
-        };
-        other
-            .ack
-            .window
-            .contains(interest.position)
-            .then_some(other)
-    }
-
     fn retire(self, retire: impl FnMut(Input)) {
         self.legs.into_iter().for_each(retire);
     }
@@ -637,25 +608,6 @@ impl Receivers {
             state.retire_relay(relay, |leg| leg.retire_routed(links, now, &mut updates));
         }
         updates
-    }
-
-    pub(super) fn alternate_repair_parent(
-        &self,
-        links: &MediaLinks,
-        plan: &ReceiverPlan<'_>,
-        interest: crate::route::fabric::network_repair::MediaInterest,
-        now: Instant,
-    ) -> Option<crate::route::fabric::LiveNetworkChild> {
-        let state = self.routes.get(&plan.route.permit.source.scope())?;
-        let other = state.alternate_repair_leg(&plan.route, interest, now, |leg| {
-            leg.fresh_media(links, now)
-        })?;
-        links.protected_wan_child(
-            other.hop.upstream.network,
-            other.ack,
-            interest.parent.destination,
-            now,
-        )
     }
 
     pub(super) fn fresh_on(

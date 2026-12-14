@@ -222,10 +222,10 @@ pub(crate) struct UpstreamMiss {
     pub expires: Instant,
 }
 
-pub(crate) struct ChildInstall<T> {
-    pub child: T,
-    pub tx: LinkTx<ShardFrame>,
-    pub receipt: oneshot::Receiver<Option<T>>,
+pub(crate) struct ChildInstall {
+    pub child: LiveNetworkChild,
+    pub cutoff: pulsebeam_link::BindingCutoff,
+    pub receipt: oneshot::Receiver<Option<LiveNetworkChild>>,
 }
 
 pub(crate) enum Command {
@@ -244,164 +244,65 @@ impl From<ReceiveCommand> for Command {
 }
 
 pub(crate) enum LiveTarget {
-    Local(Vec<ChildInstall<LiveNetworkChild>>),
+    Local(Vec<ChildInstall>),
     Transit(Box<LiveInput>, pulsebeam_link::BindingCutoff),
 }
 
 impl LiveTarget {
-    fn prepare(self) -> Result<(Vec<Destination>, Receipts<LiveNetworkChild>), Error> {
+    fn prepare(self) -> (Vec<Destination>, Receipts) {
         match self {
-            Self::Transit(input, cutoff) => Ok((
+            Self::Transit(input, cutoff) => (
                 vec![Destination {
                     input: *input,
                     cutoff,
-                    observer: None,
+                    address: None,
                 }],
                 Vec::new(),
-            )),
+            ),
             Self::Local(children) => children
                 .into_iter()
-                .map(|ChildInstall { child, tx, receipt }| {
-                    if tx.delivery_tag() != delivery_tag(child.destination) {
-                        return Err(Error::Binding);
-                    }
-                    let cutoff = tx.cutoff().ok_or(Error::Binding)?;
-                    Ok((
-                        Destination {
-                            input: child.input,
-                            cutoff,
-                            observer: Some(tx),
-                        },
-                        (child, receipt),
-                    ))
-                })
-                .collect(),
+                .map(
+                    |ChildInstall {
+                         child,
+                         cutoff,
+                         receipt,
+                     }| {
+                        (
+                            Destination {
+                                input: child.input,
+                                cutoff,
+                                address: Some(child.destination),
+                            },
+                            (child, receipt),
+                        )
+                    },
+                )
+                .unzip(),
         }
     }
 }
 
-pub(crate) enum ReceiveCommand {
-    Live {
-        publication: BoundImport,
-        deadline: wan::LiveDeadline,
-        timing: Option<crate::route::fabric::WindowTiming>,
-        activity: Option<ReceiveActivity>,
-        rtx: Option<NonZeroU32>,
-        target: LiveTarget,
-        report: Report,
-    },
-    MediaRepair {
-        install: Box<ChildInstall<MediaRepairChild>>,
-        report: Report,
-    },
+pub(crate) struct ReceiveCommand {
+    pub publication: BoundImport,
+    pub deadline: wan::LiveDeadline,
+    pub timing: Option<crate::route::fabric::WindowTiming>,
+    pub activity: Option<ReceiveActivity>,
+    pub rtx: Option<NonZeroU32>,
+    pub target: LiveTarget,
+    pub report: Report,
 }
 
-impl ReceiveCommand {
-    fn cutoffs(&self, host: &WanHost) -> Vec<pulsebeam_link::BindingCutoff> {
-        let cutoff = |tx: &LinkTx<ShardFrame>| {
-            if host.receive_tx_in_use(tx) {
-                None
-            } else {
-                tx.cutoff()
-            }
-        };
-        match self {
-            Self::Live {
-                target: LiveTarget::Transit(_, cutoff),
-                ..
-            } => vec![cutoff.clone()],
-            Self::Live {
-                target: LiveTarget::Local(children),
-                ..
-            } => children
-                .iter()
-                .filter_map(|child| cutoff(&child.tx))
-                .collect(),
-            Self::MediaRepair { install, .. } => cutoff(&install.tx).into_iter().collect(),
-        }
-    }
-
-    fn report(self) -> Report {
-        match self {
-            Self::Live { report, .. } | Self::MediaRepair { report, .. } => report,
-        }
-    }
-
-    fn window(&self) -> Option<Window> {
-        match self {
-            Self::Live {
-                target: LiveTarget::Transit(input, _),
-                ..
-            } => Some(input.window),
-            Self::Live {
-                target: LiveTarget::Local(children),
-                ..
-            } => Some(children.first()?.child.input.window),
-            Self::MediaRepair { install, .. } => Some(install.child.window),
-        }
-    }
-}
-
-type Receipts<T> = Vec<(T, oneshot::Receiver<Option<T>>)>;
+type Receipts = Vec<(
+    LiveNetworkChild,
+    oneshot::Receiver<Option<LiveNetworkChild>>,
+)>;
 
 pub(super) struct Pending {
     path: Lease,
     report: Report,
-    route: Route,
+    route: LiveReceive,
+    receipts: Receipts,
     outcome: Poll<bool>,
-}
-
-enum Route {
-    Live(Box<LiveReceive>, Receipts<LiveNetworkChild>),
-    Repair(Box<PendingRepair>),
-}
-
-struct PendingRepair {
-    route: RepairReceive,
-    child: MediaRepairChild,
-    receipt: oneshot::Receiver<Option<MediaRepairChild>>,
-}
-
-impl Route {
-    fn ticket(&self) -> Staged<Window> {
-        match self {
-            Self::Live(route, _) => route.window,
-            Self::Repair(repair) => repair.route.window,
-        }
-    }
-
-    fn uses(&self, tx: &LinkTx<ShardFrame>) -> bool {
-        match self {
-            Self::Live(route, _) => route
-                .destinations
-                .iter()
-                .any(|destination| destination.observer.as_ref() == Some(tx)),
-            Self::Repair(repair) => repair.route.tx == *tx,
-        }
-    }
-
-    fn poll(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<bool> {
-        match self {
-            Self::Live(_, receipts) => {
-                let mut accepted = true;
-                receipts.retain_mut(|(expected, receipt)| {
-                    match poll_receipt(*expected, receipt, cx.as_deref_mut()) {
-                        Poll::Pending => true,
-                        Poll::Ready(acknowledged) => {
-                            accepted &= acknowledged;
-                            false
-                        }
-                    }
-                });
-                if !accepted || receipts.is_empty() {
-                    Poll::Ready(accepted)
-                } else {
-                    Poll::Pending
-                }
-            }
-            Self::Repair(repair) => poll_receipt(repair.child, &mut repair.receipt, cx),
-        }
-    }
 }
 
 fn poll_receipt<T: Copy + Eq>(
@@ -423,12 +324,25 @@ fn poll_receipt<T: Copy + Eq>(
 
 impl Pending {
     pub(super) fn expires(&self) -> std::time::Instant {
-        self.route.ticket().spec().expires
+        self.route.window.spec().expires
     }
 
     fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
         if self.outcome.is_pending() {
-            self.outcome = self.route.poll(cx);
+            let mut cx = cx;
+            let mut accepted = true;
+            self.receipts.retain_mut(|(expected, receipt)| {
+                match poll_receipt(*expected, receipt, cx.as_deref_mut()) {
+                    Poll::Pending => true,
+                    Poll::Ready(acknowledged) => {
+                        accepted &= acknowledged;
+                        false
+                    }
+                }
+            });
+            if !accepted || self.receipts.is_empty() {
+                self.outcome = Poll::Ready(accepted);
+            }
         }
         self.outcome
     }
@@ -446,97 +360,84 @@ impl WanHost {
     /// transport route becomes usable until all exact child installs commit.
     pub(crate) fn install(&mut self, now: Instant, command: ReceiveCommand) {
         self.fence_stale(now);
-        let cutoffs = command.cutoffs(self);
-        let reject = |report: Report, error| {
-            for cutoff in &cutoffs {
-                cutoff.fence();
+        let ReceiveCommand {
+            publication,
+            deadline,
+            timing,
+            activity,
+            rtx,
+            target,
+            report,
+        } = command;
+        let (mut destinations, receipts) = target.prepare();
+        let reject = |error| {
+            for destination in &destinations {
+                if !self.owns_cutoff(destination.cutoff.id()) {
+                    destination.cutoff.fence();
+                }
             }
-            let _ = report.send(Err(error));
+            error
         };
         let Some(path) = self.driver.lease(now.into_std()) else {
-            reject(command.report(), Error::Binding);
+            let _ = report.send(Err(reject(Error::Binding)));
             return;
         };
-        let Some(window) = command.window() else {
-            reject(command.report(), Error::Binding);
+        if self.pending.len() == self.pending_capacity {
+            let _ = report.send(Err(reject(Error::Capacity)));
+            return;
+        }
+        let Some(first) = destinations.first() else {
+            let _ = report.send(Err(Error::Binding));
             return;
         };
-        let ssrc = window.ssrc();
+        let ssrc = first.input.window.ssrc();
         if self.pending.contains_key(&ssrc)
             || self.receives.contains_key(&ssrc)
-            || self.repairs.contains_key(&ssrc)
+            || destinations.iter().any(|d| self.owns_cutoff(d.cutoff.id()))
         {
-            reject(command.report(), Error::Binding);
+            let _ = report.send(Err(reject(Error::Binding)));
             return;
         }
-        if self.pending.len() == self.pending_capacity {
-            reject(command.report(), Error::Capacity);
-            return;
-        }
-        let (result, report) = match command {
-            ReceiveCommand::Live {
-                publication,
-                deadline,
-                timing,
-                activity,
-                rtx,
-                target,
-                report,
-            } => {
-                let result = target.prepare().and_then(|(destinations, receipts)| {
-                    let mut route = self.stage_live_receive(
-                        now,
-                        deadline,
-                        timing,
-                        destinations,
-                        publication,
-                        activity,
-                    )?;
-                    route.repair = rtx.map(super::ReceiveRepair::new);
-                    Ok(Route::Live(Box::new(route), receipts))
-                });
-                (result, report)
-            }
-            ReceiveCommand::MediaRepair { install, report } => {
-                let ChildInstall { child, tx, receipt } = *install;
-                let result = self
-                    .stage_media_repair_receive(now, child, tx)
-                    .map(|route| {
-                        Route::Repair(Box::new(PendingRepair {
-                            route,
-                            child,
-                            receipt,
-                        }))
-                    });
-                (result, report)
-            }
-        };
-        match result {
-            Ok(route) => {
+        match self.stage_live_receive(
+            now,
+            deadline,
+            timing,
+            &mut destinations,
+            publication,
+            activity,
+        ) {
+            Ok(mut route) => {
+                route.repair = rtx.map(super::ReceiveRepair::new);
                 self.pending.insert(
                     ssrc,
                     Pending {
                         path,
                         report,
                         route,
+                        receipts,
                         outcome: Poll::Pending,
                     },
                 );
             }
             Err(error) => {
-                reject(report, error);
+                for destination in destinations {
+                    destination.cutoff.fence();
+                }
+                let _ = report.send(Err(error));
             }
         }
     }
 
-    pub(super) fn receive_tx_in_use(&self, tx: &LinkTx<ShardFrame>) -> bool {
-        self.receives.values().any(|route| {
-            route
-                .destinations
-                .iter()
-                .any(|destination| destination.observer.as_ref() == Some(tx))
-        }) || self.repairs.values().any(|route| route.tx == *tx)
-            || self.pending.values().any(|pending| pending.route.uses(tx))
+    fn owns_cutoff(&self, binding: pulsebeam_link::BindingId) -> bool {
+        self.receives
+            .values()
+            .chain(self.pending.values().map(|pending| &pending.route))
+            .any(|route| {
+                route
+                    .destinations
+                    .iter()
+                    .any(|destination| destination.cutoff.id() == binding)
+            })
     }
 
     pub(super) fn advance_installations(&mut self, now: Instant) {
@@ -565,24 +466,15 @@ impl WanHost {
 
     fn finish_install(&mut self, now: Instant, pending: Pending, acknowledged: bool) {
         let Pending { route, report, .. } = pending;
-        let ticket = route.ticket();
-        let live = match &route {
-            Route::Live(route, _) => route
-                .destinations
-                .iter()
-                .all(|destination| destination.cutoff.is_live()),
-            Route::Repair(repair) => {
-                let route = &repair.route;
-                route.tx.is_live() && route.parent.is_live()
-            }
-        };
-        let rtx = match &route {
-            Route::Live(route, _) => route
-                .repair
-                .as_ref()
-                .map(|repair| (repair.alias, ticket.descriptor().payload_types())),
-            Route::Repair(_) => None,
-        };
+        let ticket = route.window;
+        let live = route
+            .destinations
+            .iter()
+            .all(|destination| destination.cutoff.is_live());
+        let rtx = route
+            .repair
+            .as_ref()
+            .map(|repair| (repair.alias, ticket.descriptor().payload_types()));
         let window = ticket.descriptor();
         let activation = if acknowledged && live {
             self.driver
@@ -598,17 +490,9 @@ impl WanHost {
             return;
         }
         let ssrc = ticket.spec().ssrc;
-        match route {
-            Route::Live(route, _) => {
-                self.receives.insert(ssrc, *route);
-            }
-            Route::Repair(repair) => {
-                self.repairs.insert(ssrc, repair.route);
-            }
-        }
+        self.receives.insert(ssrc, route);
         if report.send(Ok(window)).is_err() {
             self.receives.remove(&ssrc);
-            self.repairs.remove(&ssrc);
             self.driver.retire(ticket);
         } else if let Some(route) = self.receives.get(&ssrc)
             && let Some(destination) = route.destinations.first()

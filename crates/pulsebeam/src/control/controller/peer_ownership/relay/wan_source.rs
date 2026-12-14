@@ -368,11 +368,7 @@ impl WanSourceWindow {
         )
     }
 
-    pub(in crate::control) fn ack(
-        &self,
-        window: Window,
-        rtx: Option<NonZeroU32>,
-    ) -> WanLiveRouteAck {
+    pub(in crate::control) fn ack(&self, window: Window, rtx: NonZeroU32) -> WanLiveRouteAck {
         WanLiveRouteAck {
             room: self.room,
             publication: self.publisher.publication,

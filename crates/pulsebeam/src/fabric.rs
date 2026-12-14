@@ -754,7 +754,7 @@ impl RefreshInbox {
 )]
 pub(crate) type SharedPacket = Arc<Packet>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Packet {
     pub image: OwnedPacket,
     pub position: u64,
@@ -768,7 +768,7 @@ pub(crate) enum InputDomain {
     Protected,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Parent {
     pub domain: InputDomain,
     pub ingress: pulsebeam_link::FabricIngress,
@@ -1685,7 +1685,7 @@ impl Driver {
         // Only a timed release, not queue pressure, warrants refresh.
         let gap = released && publication.has_gap_before(&packet);
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
-            &packet,
+            &mut packet,
             &mut frontier,
             !publication.matches.is_empty(),
             &publication.source.0,
