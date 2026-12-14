@@ -83,12 +83,12 @@ pub struct OutputLeg {
     pub max_wire_bytes: usize,
 }
 
-struct WriteLayout<'a> {
-    output: timeline::Projected,
+pub(crate) struct WriteLayout<'a> {
+    pub(crate) output: timeline::Projected,
     scope: MediaScope,
     replace_queued: bool,
-    dd: Option<&'a [u8]>,
-    marker: bool,
+    pub(crate) dd: Option<&'a [u8]>,
+    pub(crate) marker: bool,
 }
 
 /// RTP projection for one negotiated sender. The scope labels projection history;
@@ -334,7 +334,7 @@ impl SenderLeg {
         self.projection.admit(
             at,
             scope,
-            timeline::Transmitted {
+            timeline::Progress::Srtp {
                 primary,
                 sender_report,
             },
@@ -379,11 +379,11 @@ impl Projection {
             .is_some_and(|previous| previous != scope)
     }
 
-    fn admit(
+    pub(crate) fn admit(
         &mut self,
         at: std::time::Instant,
         scope: MediaScope,
-        transmitted: timeline::Transmitted,
+        progress: timeline::Progress,
         timestamp: u32,
         evidence: OutputEvidence,
         mut write: impl FnMut(WriteLayout<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
@@ -398,7 +398,7 @@ impl Projection {
                     timestamp,
                 },
                 at,
-                transmitted,
+                progress,
                 replace_queued,
             )
             .map_err(AdmissionError::Timeline)?;

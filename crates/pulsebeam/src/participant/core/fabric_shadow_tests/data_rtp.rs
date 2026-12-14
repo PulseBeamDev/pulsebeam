@@ -158,6 +158,9 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let output = wire(output_scope);
     let mut tx = Endpoint::new(Direction::SendOnly, input);
     let mut rx = Endpoint::new(Direction::RecvOnly, output);
+    use crate::participant::direct_rtp::{admit_channel, whole};
+    use crate::rtp::fabric_egress::{Projection, timeline::Timeline};
+    let mut projection = Projection::new(Timeline::new(u16::MAX, 1_500, 90_000, 64).unwrap());
     let incoming = tx.connect(input);
     let outgoing = rx.connect(output);
     let publication = PublicationKey::Data(PublicationId::mint());
@@ -237,7 +240,11 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     // Short bytes are not byte-record headers. Fabric and both carrier edges
     // must forward the payload without using the application record format.
     let ceiling = vec![0xc0; input.payload_budget()];
-    for (sequence, bytes) in [(40, b"xyz".as_slice()), (41, ceiling.as_slice())] {
+    for (sequence, bytes) in [
+        (39, b"blocked".as_slice()),
+        (40, b"xyz".as_slice()),
+        (41, ceiling.as_slice()),
+    ] {
         tx.inject(input, sequence, bytes);
         let delivery = (0..128)
             .find_map(|_| {
@@ -251,16 +258,32 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         let image = &delivery.packet.image;
         assert_eq!(image.payload(), bytes);
         let at = rx.at();
-        rx.rtc
-            .send_rtp_data(
-                at,
-                outgoing,
-                sequence,
-                image.header().timestamp,
-                image.header().marker,
-                image.payload(),
-            )
-            .unwrap();
+        if sequence == 39 {
+            // Refuse before SCTP submission. The next accepted image still owns
+            // the initial output position, not the one after it.
+            let blocked = admit_channel(
+                &mut projection,
+                &delivery,
+                whole(&delivery, false).unwrap(),
+                delivery.packet.arrival,
+                0,
+                |_, _, _, _| Err(WriteError::WouldBlock),
+            );
+            assert_eq!(blocked, Err(AdmissionError::Rtc(WriteError::WouldBlock)));
+            continue;
+        }
+        admit_channel(
+            &mut projection,
+            &delivery,
+            whole(&delivery, false).unwrap(),
+            delivery.packet.arrival,
+            0,
+            |sequence, timestamp, marker, payload| {
+                rx.rtc
+                    .send_rtp_data(at, outgoing, sequence, timestamp, marker, payload)
+            },
+        )
+        .unwrap();
         for _ in 0..128 {
             rx.step(|_, _| {});
             if !rx.pair.data_received.is_empty() {
@@ -274,7 +297,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         let decoded = output.parse(&message.data).unwrap();
         assert_eq!(
             (decoded.sequence(), decoded.timestamp(), decoded.marker()),
-            (sequence, 7, true)
+            (if sequence == 40 { u16::MAX } else { 0 }, 1_500, true)
         );
         assert_eq!(decoded.payload(), bytes);
         rx.pair.data_received.clear();
@@ -290,6 +313,17 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         .unwrap();
     authority.revoke();
     assert!(!held.authority.is_live());
+    assert_eq!(
+        admit_channel(
+            &mut projection,
+            &held,
+            whole(&held, false).unwrap(),
+            held.packet.arrival,
+            0,
+            |_, _, _, _| panic!("revoked delivery reached the channel")
+        ),
+        Err(AdmissionError::Rtc(WriteError::InvalidState))
+    );
     let at = rx.at();
     rx.rtc
         .cancel_data_channel_installation(at, outgoing.installation())

@@ -12,7 +12,7 @@ use crate::{
     entity::PublicationKey,
     fabric::{Delivery, InstallReport, InstallState, Match, Sink, Subscriber},
     media::Mid,
-    rtp::fabric_egress::{AdmissionError, OutputEvidence},
+    rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection, timeline},
 };
 
 mod selected;
@@ -35,13 +35,88 @@ pub(super) struct Binding {
     pub(super) selected: Option<Selector>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Output {
     Media {
         mid: Mid,
         sender: pulsebeam_rtc::SenderId,
     },
-    Data(pulsebeam_rtc::RtpDataChannel),
+    Sctp {
+        writer: pulsebeam_rtc::RtpDataChannel,
+        projection: Box<Projection>,
+    },
+}
+
+impl Output {
+    pub(super) fn same_installation(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Media { sender: a, .. }, Self::Media { sender: b, .. }) => a == b,
+            (Self::Sctp { writer: a, .. }, Self::Sctp { writer: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn whole(delivery: &Delivery, dependency_descriptors: bool) -> Option<OutputEvidence> {
+    let dd = if dependency_descriptors {
+        if delivery
+            .dd
+            .as_ref()
+            .is_some_and(|dd| dd.proof.is_contradicted())
+        {
+            return None;
+        }
+        delivery
+            .dd
+            .as_ref()
+            .map(|dd| (dd.frame, dd.qualified.clone()))
+    } else {
+        None
+    };
+    let image = delivery.packet.image.as_view();
+    let position = delivery.packet.position;
+    Some(OutputEvidence {
+        mode: Mode::Whole,
+        entry: false,
+        reset_after: None,
+        dd,
+        output_position: position,
+        marker: image.header().marker,
+        ingress: None,
+        capture: None,
+    })
+}
+
+pub(super) fn admit_channel(
+    projection: &mut Projection,
+    delivery: &Delivery,
+    evidence: OutputEvidence,
+    now: Instant,
+    unix_now: u64,
+    mut submit: impl FnMut(u16, u32, bool, &[u8]) -> Result<(), pulsebeam_rtc::WriteError>,
+) -> Result<(), AdmissionError> {
+    let image = &delivery.packet.image;
+    projection.admit(
+        now.into(),
+        scope(delivery.authority.id()),
+        timeline::Progress::Sctp,
+        image.header().timestamp,
+        evidence,
+        |layout| {
+            if !delivery.authority.is_live_at(unix_now)
+                || !delivery.packet.live(now)
+                || layout.dd.is_some()
+            {
+                return Err(pulsebeam_rtc::WriteError::InvalidState);
+            }
+            let [lo, hi, ..] = layout.output.sequence.to_le_bytes();
+            submit(
+                u16::from_le_bytes([lo, hi]),
+                layout.output.timestamp,
+                layout.marker,
+                image.payload(),
+            )
+        },
+    )
 }
 
 impl Inbox {
@@ -152,19 +227,13 @@ impl Inbox {
                         .map_or(arrival, |due| arrival.min(due)),
                 );
             }
-            let (leg, sender) = match binding.output {
-                Output::Media { mid, sender } => {
-                    let Some(leg) = owner.direct_sender(mid, sender) else {
-                        continue;
-                    };
-                    (leg, sender)
-                }
-                Output::Data(writer) => {
-                    owner.write_direct_rtp_data(writer, &delivery.packet.image);
-                    continue;
-                }
-            };
             if let Some(selector) = &mut binding.selected {
+                let Output::Media { mid, sender } = binding.output else {
+                    continue;
+                };
+                let Some(leg) = owner.direct_sender(mid, sender) else {
+                    continue;
+                };
                 selected::deliver(
                     owner,
                     (leg, sender, &binding.authority),
@@ -176,41 +245,38 @@ impl Inbox {
                 );
                 continue;
             }
-            let dd = if binding.dependency_descriptors {
-                if delivery
-                    .dd
-                    .as_ref()
-                    .is_some_and(|dd| dd.proof.is_contradicted())
-                {
-                    continue;
-                }
-                delivery
-                    .dd
-                    .as_ref()
-                    .map(|dd| (dd.frame, dd.qualified.clone()))
-            } else {
-                None
+            let Some(output) = whole(&delivery, binding.dependency_descriptors) else {
+                continue;
             };
-            let image = delivery.packet.image.as_view();
             let position = delivery.packet.position;
-            let output = OutputEvidence {
-                mode: Mode::Whole,
-                entry: false,
-                reset_after: None,
-                dd,
-                output_position: position,
-                marker: image.header().marker,
-                ingress: None,
-                capture: None,
+            let result = match &mut binding.output {
+                Output::Media { mid, sender } => {
+                    if owner.direct_sender(*mid, *sender).is_none() {
+                        continue;
+                    }
+                    owner.queue_bound_fabric_rtp(
+                        *mid,
+                        scope(delivery.authority.id()),
+                        (position, &delivery.packet.image.as_view(), output),
+                        None,
+                        now,
+                    )
+                }
+                Output::Sctp { writer, projection } => admit_channel(
+                    projection,
+                    &delivery,
+                    output,
+                    now,
+                    unix_now,
+                    |sequence, timestamp, marker, payload| {
+                        owner.submit_direct_channel(
+                            *writer, sequence, timestamp, marker, payload, now,
+                        )
+                    },
+                ),
             };
             if matches!(
-                owner.queue_bound_fabric_rtp(
-                    leg.mid,
-                    scope(delivery.authority.id()),
-                    (position, &image, output),
-                    None,
-                    now,
-                ),
+                result,
                 Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))
             ) {
                 self.held = Some(delivery);

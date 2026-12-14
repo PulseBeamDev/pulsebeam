@@ -689,16 +689,17 @@ impl RtcDriver {
     pub(super) fn write_rtp_data(
         &mut self,
         binding: pulsebeam_rtc::RtpDataChannel,
-        header: pulsebeam_core::fabric::Header,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
         payload: &[u8],
     ) -> Result<(), pulsebeam_rtc::WriteError> {
-        let [lo, hi, ..] = header.sequence.to_le_bytes();
         self.rtc.send_rtp_data(
             self.rtc_clock.into(),
             binding,
-            u16::from_le_bytes([lo, hi]),
-            header.timestamp,
-            header.marker,
+            sequence,
+            timestamp,
+            marker,
             payload,
         )?;
         self.rtc_needs_drain = true;

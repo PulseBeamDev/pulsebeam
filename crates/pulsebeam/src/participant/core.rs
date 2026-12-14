@@ -1112,6 +1112,19 @@ impl Connection {
         self.bind_rtp_output(mid, primary, emission, requires_dd, false)
     }
 
+    fn output_timeline(
+        &self,
+        profile: pulsebeam_core::fabric::Profile,
+    ) -> Option<crate::rtp::fabric_egress::timeline::Timeline<pulsebeam_rtc::MediaScope>> {
+        let [.., a, b, c, d, e, f] = *self.connection_id.as_bytes();
+        crate::rtp::fabric_egress::timeline::Timeline::new(
+            u16::from_be_bytes([a, b]),
+            u32::from_be_bytes([c, d, e, f]),
+            profile.clock_rate(),
+            64,
+        )
+    }
+
     fn bind_rtp_output(
         &mut self,
         mid: Mid,
@@ -1120,9 +1133,7 @@ impl Connection {
         requires_dd: bool,
         direct: bool,
     ) -> bool {
-        use crate::rtp::fabric_egress::{
-            CaptureClock, EndpointHints, Mapping, OutputLeg, Vad, timeline,
-        };
+        use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, Mapping, OutputLeg, Vad};
         use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
         use pulsebeam_core::fabric::ExtensionKind;
         let profile = emission.profile();
@@ -1161,15 +1172,10 @@ impl Connection {
         let Ok(hints) = EndpointHints::new(profile, form, &mappings) else {
             return false;
         };
-        let [.., a, b, c, d, e, f] = *self.connection_id.as_bytes();
-        let Some(timeline) = timeline::Timeline::new(
-            u16::from_be_bytes([a, b]),
-            u32::from_be_bytes([c, d, e, f]),
-            profile.clock_rate(),
-            64,
-        ) else {
+        let Some(timeline) = self.output_timeline(profile) else {
             return false;
         };
+        let [a, b, ..] = *self.connection_id.as_bytes();
         let mut leg = SenderLeg::new(
             OutputLeg {
                 mid,
@@ -1235,7 +1241,16 @@ impl Connection {
             if selected_encoding.is_some() {
                 return false;
             }
-            (Output::Data(writer), false)
+            let Some(timeline) = self.output_timeline(emission.profile()) else {
+                return false;
+            };
+            (
+                Output::Sctp {
+                    writer,
+                    projection: Box::new(crate::rtp::fabric_egress::Projection::new(timeline)),
+                },
+                false,
+            )
         } else {
             let endpoint = if receiver.is_some() {
                 self.direct_native_rtp_output(&grant, emission.profile())
@@ -1266,7 +1281,7 @@ impl Connection {
         {
             use crate::fabric::InstallState;
             let authority = binding.authority.clone();
-            if binding.output == output
+            if binding.output.same_installation(&output)
                 && authority.covers(source, &grant)
                 && matches!(
                     authority.install_state(),
@@ -1276,7 +1291,7 @@ impl Connection {
                 return true;
             }
             self.revoke_direct_rtp(&authority);
-            if matches!(output, Output::Data(_)) {
+            if matches!(output, Output::Sctp { .. }) {
                 return false;
             }
         }
@@ -1338,7 +1353,7 @@ impl Connection {
                     let active = self.direct_selected_active(mid, scope).then_some(mid);
                     self.retire_fabric_rtp_scope(scope, active);
                 }
-                super::direct_rtp::Output::Data(writer) => {
+                super::direct_rtp::Output::Sctp { writer, .. } => {
                     self.fence_direct_data_writer(authority, writer);
                 }
             }
@@ -1346,14 +1361,21 @@ impl Connection {
         }
     }
 
-    pub(super) fn write_direct_rtp_data(
+    pub(super) fn submit_direct_channel(
         &mut self,
         writer: pulsebeam_rtc::RtpDataChannel,
-        image: &crate::route::fabric::local::OwnedPacket,
-    ) {
-        let _ = self
-            .transport
-            .write_rtp_data(writer, image.header(), image.payload());
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<(), pulsebeam_rtc::WriteError> {
+        self.advance_rtc_clock(now, now);
+        if !self.fabric_io_authorized() {
+            return Err(pulsebeam_rtc::WriteError::InvalidState);
+        }
+        self.transport
+            .write_rtp_data(writer, sequence, timestamp, marker, payload)
     }
 
     pub(crate) fn direct_rtp_authorizes(&self, scope: pulsebeam_rtc::MediaScope) -> bool {
@@ -1535,8 +1557,16 @@ impl Connection {
             return false;
         }
         self.peer_rtp_writer(installation).is_some_and(|writer| {
+            let header = packet.header();
+            let [lo, hi, ..] = header.sequence.to_le_bytes();
             self.transport
-                .write_rtp_data(writer, packet.header(), packet.payload())
+                .write_rtp_data(
+                    writer,
+                    u16::from_le_bytes([lo, hi]),
+                    header.timestamp,
+                    header.marker,
+                    packet.payload(),
+                )
                 .is_ok()
         })
     }

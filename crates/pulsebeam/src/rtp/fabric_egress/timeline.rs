@@ -7,13 +7,15 @@ use std::time::Instant;
 const HALF_SEQUENCE_RANGE: u64 = 1 << 15;
 const MAX_SRTP_INDEX: u64 = (1 << 48) - 1;
 
-/// The last accepted handoff, not merely a queued RTP write. The caller must
-/// also supply the highest transmitted SR RTP time in this SSRC's extended
-/// output clock, if a report has crossed that boundary.
-#[derive(Clone, Copy, Default)]
-pub struct Transmitted {
-    pub primary: Option<u64>,
-    pub sender_report: Option<u64>,
+#[derive(Clone, Copy)]
+pub enum Progress {
+    /// Only actual handoffs advance the SRTP replay window and report floor.
+    Srtp {
+        primary: Option<u64>,
+        sender_report: Option<u64>,
+    },
+    /// SCTP has no SRTP replay window. Keep projection local to the installation.
+    Sctp,
 }
 
 #[derive(Clone, Copy)]
@@ -97,9 +99,16 @@ impl<B: Copy + Eq> Timeline<B> {
         source: B,
         input: Input,
         now: Instant,
-        transmitted: Transmitted,
+        progress: Progress,
         cut: bool,
     ) -> Result<(Projected, Self), Rejected> {
+        let (reference, report) = match progress {
+            Progress::Srtp {
+                primary,
+                sender_report,
+            } => (primary.unwrap_or(self.initial_sequence), sender_report),
+            Progress::Sctp => (self.sequence_high, None),
+        };
         let mut next = *self;
         let epoch = match self.epoch {
             Some(epoch) if epoch.source == source && !cut => epoch,
@@ -115,9 +124,7 @@ impl<B: Copy + Eq> Timeline<B> {
                     .timestamp_high
                     .checked_add(self.sample_interval)
                     .ok_or(Rejected::Clock)?;
-                let floor = transmitted
-                    .sender_report
-                    .map_or(media_floor, |sr| sr.max(media_floor));
+                let floor = report.map_or(media_floor, |sr| sr.max(media_floor));
                 // The input is already in the global sample coordinate. If
                 // the old offset puts it behind a committed floor, splice at
                 // that floor instead of restarting an arrival-based mapper.
@@ -147,7 +154,6 @@ impl<B: Copy + Eq> Timeline<B> {
             .checked_add(position)
             .filter(|index| *index <= MAX_SRTP_INDEX)
             .ok_or(Rejected::IndexExhausted)?;
-        let reference = transmitted.primary.unwrap_or(self.initial_sequence);
         if sequence.saturating_sub(reference) >= HALF_SEQUENCE_RANGE {
             return Err(Rejected::AmbiguousEpoch);
         }

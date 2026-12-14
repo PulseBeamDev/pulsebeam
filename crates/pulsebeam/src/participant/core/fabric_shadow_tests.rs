@@ -864,7 +864,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
             }
         },
     );
-    assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(65_536));
+    assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(65_537));
 }
 
 fn exercise_direct_data_match(
@@ -955,43 +955,48 @@ fn exercise_direct_data_match(
     }
     assert!(!owner.native_receivers.contains_source(id));
     let payload: &[u8] = b"opaque";
-    send(shard, u16::MAX, payload);
-    turn();
-    shard.receiver().drain_direct_rtp(Instant::now());
-    subscriber.data_received.clear();
-    for _ in 0..16 {
-        subscriber.step(shard.receiver(), None);
-    }
-    let mut received = subscriber
-        .data_received
-        .iter()
-        .filter(|message| message.id == subscriber_channel);
-    let message = received.next().unwrap();
-    assert!(
-        received.next().is_none(),
-        "one authorized copy per subscription"
-    );
     let wire = pulsebeam_rtc::BareRtp::new(
         2,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
     )
     .unwrap();
-    let received = wire.parse(&message.data).unwrap();
-    assert_eq!(
-        (
-            received.sequence(),
-            received.timestamp(),
-            received.marker(),
-            received.payload()
-        ),
-        (u16::MAX, 10, true, payload)
-    );
+    let mut first = None;
+    for position in [u16::MAX, 0] {
+        send(shard, position, payload);
+        turn();
+        subscriber.clock.monotonic = subscriber.clock.monotonic.max(Instant::now());
+        shard
+            .receiver()
+            .drain_direct_rtp(subscriber.clock.monotonic);
+        subscriber.data_received.clear();
+        for _ in 0..16 {
+            subscriber.step(shard.receiver(), None);
+        }
+        let mut messages = subscriber
+            .data_received
+            .iter()
+            .filter(|message| message.id == subscriber_channel);
+        let message = messages.next().unwrap();
+        assert!(
+            messages.next().is_none(),
+            "one authorized copy per subscription"
+        );
+        let received = wire.parse(&message.data).unwrap();
+        assert!(received.marker());
+        assert_eq!(received.payload(), payload);
+        let coordinates = (received.sequence(), received.timestamp());
+        if let Some((sequence, timestamp)) = first.replace(coordinates) {
+            assert_eq!(coordinates, (sequence.wrapping_add(1), timestamp));
+        }
+    }
     subscriber.data_received.clear();
-    send(shard, 0, payload);
+    send(shard, 1, payload);
     turn();
     assert_eq!(interests.replace(id, &Default::default()).closed.len(), 1);
-    shard.receiver().drain_direct_rtp(Instant::now());
+    shard
+        .receiver()
+        .drain_direct_rtp(subscriber.clock.monotonic);
     assert!(!report.authority.is_live());
     let retire = subscriber_control.retirement_command(reference).unwrap();
     shard.receiver().retire_closed_direct_rtp(&grant);
