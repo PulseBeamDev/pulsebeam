@@ -771,7 +771,7 @@ impl Links {
                         child,
                         wan_host::LiveBinding {
                             cutoff,
-                            source: Some(publication.publisher().source()),
+                            source: publication.publisher().source(),
                         },
                     ),
                 })

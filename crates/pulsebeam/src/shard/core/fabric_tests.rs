@@ -48,7 +48,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     };
     let binding = bind();
     let adjacent = bind();
-    let lifetime = || crate::link::wan_host::LiveBinding::fixture(binding.clone());
     let window = pulsebeam_core::fabric::wan::Window::new(
         Profile::Opus,
         1 << 32,
@@ -70,6 +69,32 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         emission: Emission::new(Profile::Opus, &[]).unwrap(),
         window,
     };
+    let mut control = crate::fabric::Control::new();
+    let mut launched = control.capture_publication_actor();
+    let import = crate::fabric::Import::new(
+        &control,
+        publication,
+        child.emission,
+        child.incarnation,
+        None,
+    )
+    .unwrap();
+    let publisher = import.publisher();
+    let mut actor =
+        pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+    let (sink, mut inbox) = control.subscriber(receiver, None).unwrap();
+    let _authority = control
+        .try_install(
+            &publisher.source(),
+            &sink,
+            crate::route::fabric::subscriber::Subscriber::new(receiver, publication),
+        )
+        .unwrap();
+    let live = |cutoff| crate::link::wan_host::LiveBinding {
+        cutoff,
+        source: publisher.source(),
+    };
+    let lifetime = || live(binding.clone());
     let (mut writer, rx) = new_shard_update(shard);
     let mut updates = ShardUpdateApplication::new(shard, rx);
     writer.stage(
@@ -122,10 +147,9 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
     assert_eq!(
-        execution.runtime.install_live_network_child(
-            child,
-            crate::link::wan_host::LiveBinding::fixture(adjacent.clone()),
-        ),
+        execution
+            .runtime
+            .install_live_network_child(child, live(adjacent.clone()),),
         None
     );
     let packet = || {
@@ -142,13 +166,20 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         .unwrap()
     };
     let position = (1 << 32) | 0x7fff;
-    let received = |packet, window, position, cutoff| -> crate::fabric::SharedPacket {
+    let received = |packet,
+                    window: pulsebeam_core::fabric::wan::Window,
+                    position,
+                    cutoff|
+     -> crate::fabric::SharedPacket {
         crate::fabric::Packet::imported(
             packet,
             position,
             now,
             crate::fabric::Parent {
-                ingress: child.ingress,
+                ingress: FabricIngress {
+                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                    ..child.ingress
+                },
                 expires: now + std::time::Duration::from_millis(50),
                 window,
                 cutoff,
@@ -173,44 +204,38 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         timing.capture_for(position, &packet().with_position(0x7fff, 1)),
         None
     );
-    let wrong = received(packet(), window, 1, binding.clone());
-    let unrelated = received(packet(), window, position, adjacent.clone());
+    let refused = Err(crate::route::fabric::local::Rejection::Binding);
+    for wrong in [
+        received(packet(), window, 1, binding.clone()),
+        received(packet(), window, position, adjacent.clone()),
+    ] {
+        assert_eq!(
+            execution
+                .runtime
+                .observe_network_media(destination, child.ingress, now, &wrong),
+            refused
+        );
+    }
+    let first = image();
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, child.ingress, now, unrelated),
-        Err(crate::route::fabric::local::Rejection::Binding)
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .offer_live_network(destination, child.ingress, now, wrong),
-        Err(crate::route::fabric::local::Rejection::Binding)
-    );
-    assert!(
-        execution
-            .runtime
-            .offer_live_network(destination, child.ingress, now, image())
-            .is_ok()
-    );
-    let source = execution
-        .runtime
-        .network_fabric_source(destination)
-        .unwrap();
-    assert_eq!(
-        execution.runtime.fabric_sequence_anchor(source, now),
-        Some(crate::shard_update::PublisherPosition {
-            sequence: position,
-            timing: None,
-            ladder: None,
-        })
+            .observe_network_media(destination, child.ingress, now, &first),
+        Ok(None)
     );
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, repair_ingress, now, image()),
-        Err(crate::route::fabric::local::Rejection::Binding)
+            .observe_network_media(destination, repair_ingress, now, &first),
+        refused
     );
+    publisher.publish(first.clone());
+    publisher.publish(first);
+    crate::fabric::turn(&mut actor);
+    let delivered = inbox.try_receive().unwrap();
+    assert_eq!(delivered.packet.position, position);
+    assert_eq!(delivered.packet.parent().unwrap().cutoff.id(), binding.id());
+    assert!(inbox.try_receive().is_none());
     let next_ssrc = std::num::NonZeroU32::new(0x0200_0000).unwrap();
     let next_start = window.start() + pulsebeam_core::fabric::wan::WINDOW_SPAN;
     let next_window =
@@ -240,60 +265,50 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             adjacent.clone(),
         )
     };
-    let mut receipt = writer.stage_live_network_child(
-        3,
-        next,
-        crate::link::wan_host::LiveBinding::fixture(adjacent.clone()),
-    );
+    let mut receipt = writer.stage_live_network_child(3, next, live(adjacent.clone()));
+    let incoming = next_image(next_start, 0x8000);
     assert_eq!(
-        execution.runtime.offer_live_network(
-            destination,
-            next.ingress,
-            now,
-            next_image(next_start, 0x8000)
-        ),
-        Err(crate::route::fabric::local::Rejection::Binding)
+        execution
+            .runtime
+            .observe_network_media(destination, next.ingress, now, &incoming),
+        refused
     );
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(receipt.try_recv(), Ok(Some(next)));
-    assert!(
+    assert_eq!(
         execution
             .runtime
-            .offer_live_network(
-                destination,
-                next.ingress,
-                now,
-                next_image(next_start, 0x8000)
-            )
-            .is_ok()
+            .observe_network_media(destination, next.ingress, now, &incoming),
+        Ok(None)
     );
-    assert_eq!(
-        execution.runtime.fabric_sequence_anchor(source, now),
-        Some(crate::shard_update::PublisherPosition {
-            sequence: next_start,
-            timing: None,
-            ladder: None,
-        })
-    );
+    publisher.publish(incoming);
+    crate::fabric::turn(&mut actor);
+    assert_eq!(inbox.try_receive().unwrap().packet.position, next_start);
     lifetime().cutoff.fence();
-    assert!(
+    let following = next_image(next_start + 1, 0x8001);
+    assert_eq!(
         execution
             .runtime
-            .offer_live_network(
-                destination,
-                next.ingress,
-                now,
-                next_image(next_start + 1, 0x8001)
-            )
-            .is_ok()
+            .observe_network_media(destination, next.ingress, now, &following),
+        Ok(None)
     );
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, child.ingress, now, image()),
-        Err(crate::route::fabric::local::Rejection::Binding)
+            .observe_network_media(destination, child.ingress, now, &image()),
+        refused
     );
+    publisher.publish(image());
+    publisher.publish(following);
+    crate::fabric::turn(&mut actor);
+    let delivered = inbox.try_receive().unwrap();
+    assert_eq!(delivered.packet.position, next_start + 1);
+    assert_eq!(
+        delivered.packet.parent().unwrap().cutoff.id(),
+        adjacent.id()
+    );
+    assert!(inbox.try_receive().is_none());
 
     writer.stage(
         4,

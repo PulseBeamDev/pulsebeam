@@ -637,7 +637,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut imported = None;
     let replacement_window = links
         .stage_wan_live_receive(now, replacement, |child, binding| {
-            imported = binding.source;
+            imported = Some(binding.source);
             let (installed, receipt) = oneshot::channel();
             installed.send(Some(child)).unwrap();
             receipt

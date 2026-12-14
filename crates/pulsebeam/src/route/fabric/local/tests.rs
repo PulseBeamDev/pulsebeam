@@ -5,6 +5,7 @@ use pulsebeam_core::{
 use slotmap::SlotMap;
 
 use super::*;
+use pulsebeam_core::fabric::wan::OmissionRun;
 
 fn emission() -> Emission {
     Emission::new(Profile::H264, &[]).unwrap()
@@ -22,93 +23,6 @@ fn packet(sequence: u32, bytes: &[u8]) -> OwnedPacket {
         bytes.into(),
     )
     .unwrap()
-}
-
-#[test]
-fn fresh_data_receive_anchor_advances_without_reopening_the_old_window() {
-    let mut fanout = SourceFanout::new(Emission::new(Profile::Data, &[]).unwrap());
-    let now = Instant::now();
-    let prior = NonZeroU64::MIN;
-    let replacement = NonZeroU64::new(2).unwrap();
-    let packet = |sequence| {
-        FabricPacket::new(
-            Header {
-                profile: Profile::Data,
-                sequence,
-                marker: true,
-                timestamp: 3,
-            },
-            &[],
-            std::sync::Arc::<[u8]>::from(&b"opaque"[..]),
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        fanout
-            .offer_network(now, now, 0, prior, packet(1))
-            .unwrap()
-            .0,
-        1
-    );
-    let low = u32::try_from(POSITIONS * 4).unwrap();
-    let anchor = (1u64 << 32) + u64::from(low);
-    assert_eq!(
-        fanout
-            .offer_network(now, now, anchor, replacement, packet(low))
-            .unwrap()
-            .0,
-        anchor
-    );
-    assert!(matches!(
-        fanout.offer_network(now, now, 0, prior, packet(1)),
-        Err(Rejection::Stale)
-    ));
-    assert_eq!(
-        fanout
-            .offer_network(now, now, 0, prior, packet(low + 1))
-            .unwrap()
-            .0,
-        anchor + 1
-    );
-}
-
-#[test]
-fn conflicting_network_image_fences_the_original_position() {
-    let now = Instant::now();
-    let mut fanout = SourceFanout::new(emission());
-    let position = (1u64 << 32) | 0x1ffff;
-    let original = packet(0x1ffff, &[0x65; 1188]);
-    let parent = NonZeroU64::MIN;
-    fanout
-        .offer_bound_network(now, now, position, parent, original.clone(), None)
-        .unwrap();
-    assert!(
-        fanout
-            .transit(position)
-            .unwrap()
-            .packet
-            .image
-            .same_content(&original)
-    );
-    assert!(fanout.transit(0x1ffff).is_none());
-    let duplicate = now + Duration::from_millis(60);
-    fanout
-        .offer_bound_network(duplicate, duplicate, position, parent, original, None)
-        .unwrap();
-    assert_eq!(fanout.transit(position).unwrap().packet.arrival, now);
-
-    assert_eq!(
-        fanout.offer_bound_network(
-            duplicate,
-            duplicate,
-            position,
-            parent,
-            packet(0x1ffff, &[0x66]),
-            None,
-        ),
-        Err(Rejection::Conflict)
-    );
-    assert!(fanout.transit(position).is_none());
 }
 
 #[test]
@@ -139,73 +53,7 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
 }
 
 #[test]
-fn network_wrap_and_duplicate_parents_preserve_exact_ingress() {
-    let mut fanout = SourceFanout::new(emission());
-    let destination = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
-    let branch = fanout.install_branch(destination, emission()).unwrap();
-    let now = Instant::now();
-    let anchor = u64::from(u32::MAX);
-    let first = packet(u32::MAX, b"first");
-    let original = NonZeroU64::MIN;
-    let alternate = NonZeroU64::new(2).unwrap();
-    assert_eq!(
-        fanout
-            .offer_network(now, now, anchor, original, first.clone())
-            .unwrap()
-            .1
-            .enqueued,
-        1
-    );
-    assert_eq!(
-        fanout
-            .offer_network(now, now, anchor, alternate, first)
-            .unwrap()
-            .1
-            .duplicates,
-        1
-    );
-    assert_eq!(fanout.fates[&anchor].live_ingress, Some(original));
-    assert_eq!(
-        fanout
-            .offer_network(now, now, anchor, alternate, packet(0, b"next"))
-            .unwrap()
-            .1
-            .enqueued,
-        1
-    );
-    assert_eq!(
-        fanout.offer_network(now, now, anchor, alternate, packet(1 << 31, b"ambiguous")),
-        Err(Rejection::Stale)
-    );
-    let next = anchor.saturating_add(1);
-    assert_eq!(fanout.fates[&next].live_ingress, Some(alternate));
-    let delivered = fanout.admit_with_evidence(
-        now,
-        branch,
-        destination,
-        |ingress| ingress == Some(alternate),
-        |sequence, packet, evidence| {
-            assert_eq!(sequence, anchor.saturating_add(1));
-            assert_eq!(
-                evidence.ingress,
-                Some((alternate, (now + MAX_AGE).into_std()))
-            );
-            assert_eq!(packet.payload(), b"next");
-            Ok::<_, std::convert::Infallible>(())
-        },
-    );
-    assert_eq!(delivered, Ok(Some(())));
-    assert!(fanout.take(now, branch, destination).is_none());
-}
-
-#[test]
 fn slow_branch_does_not_consume_retry_or_copy_the_shared_image() {
-    for ingress in [None, NonZeroU64::new(1)] {
-        prove_branch_isolation(ingress);
-    }
-}
-
-fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     let mut fanout = SourceFanout::new(emission());
     let mut destinations = SlotMap::with_key();
     let slow = destinations.insert(());
@@ -216,13 +64,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     let count = u32::try_from(QUEUE_PACKETS).unwrap();
     let offer = |fanout: &mut SourceFanout, at, sequence, payload: &[u8]| {
         let packet = packet(sequence, payload);
-        if let Some(ingress) = ingress {
-            fanout
-                .offer_bound_network(at, at, u64::from(sequence), ingress, packet, None)
-                .map(|(_, report)| report)
-        } else {
-            fanout.offer(at, at, u64::from(sequence), packet)
-        }
+        fanout.offer(at, at, u64::from(sequence), packet)
     };
     for sequence in 0..count {
         let report = offer(&mut fanout, now, sequence, b"opaque").unwrap();
@@ -465,7 +307,6 @@ fn filtered_gap_suspends_without_holding_opaque_whole_source() {
             now,
             target_branch,
             filtered,
-            |_| true,
             |sequence, packet, evidence| {
                 assert_eq!(sequence, 112);
                 assert!(packet.header().marker);
@@ -519,17 +360,11 @@ fn stale_filtered_head_fences_live_continuation_until_fresh_entry() {
     };
     assert_eq!(offer(&mut fanout, now, 100, true).enqueued, 1);
     assert_eq!(
-        fanout.admit_with_evidence(
-            now,
-            branch,
-            destination,
-            |_| true,
-            |sequence, _, evidence| {
-                assert_eq!(sequence, 100);
-                assert!(evidence.entry);
-                Err::<(), _>("partial carrier admission")
-            }
-        ),
+        fanout.admit_with_evidence(now, branch, destination, |sequence, _, evidence| {
+            assert_eq!(sequence, 100);
+            assert!(evidence.entry);
+            Err::<(), _>("partial carrier admission")
+        }),
         Err("partial carrier admission")
     );
     assert_eq!(offer(&mut fanout, next, 101, false).enqueued, 1);
@@ -538,18 +373,12 @@ fn stale_filtered_head_fences_live_continuation_until_fresh_entry() {
     assert!(fanout.take(expired, branch, destination).is_none());
     assert_eq!(offer(&mut fanout, expired, 103, true).enqueued, 1);
     assert_eq!(
-        fanout.admit_with_evidence(
-            expired,
-            branch,
-            destination,
-            |_| true,
-            |sequence, _, evidence| {
-                assert!(evidence.entry);
-                assert_eq!(evidence.reset_after, Some(101));
-                assert!(evidence.dd.is_some());
-                Ok::<_, ()>(sequence)
-            }
-        ),
+        fanout.admit_with_evidence(expired, branch, destination, |sequence, _, evidence| {
+            assert!(evidence.entry);
+            assert_eq!(evidence.reset_after, Some(101));
+            assert!(evidence.dd.is_some());
+            Ok::<_, ()>(sequence)
+        }),
         Ok(Some(103))
     );
 }
@@ -889,94 +718,6 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
 }
 
 #[test]
-fn protected_h264_whole_branch_compacts_only_uncommitted_proven_positions() {
-    let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
-    let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
-    let branch = fanout.install_branch(destination, emission).unwrap();
-    let mut writer = DependencyDescriptorWriter::new();
-    let now = Instant::now();
-    let primary = NonZeroU64::MIN;
-    let standby = primary.saturating_add(1);
-    let take = |fanout: &mut SourceFanout, at| {
-        fanout
-            .admit_with_evidence(
-                at,
-                branch,
-                destination,
-                |_| true,
-                |source, _, output| Ok::<_, ()>((source, output.output_position)),
-            )
-            .unwrap()
-    };
-    let first = dd_switch_packet(&mut writer, 100, 10, true);
-    fanout
-        .offer_bound_network(now, now, 100, primary, first, None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), Some((100, 100)));
-    let enhancement = dd_test_packet(&mut writer, 101, 11, false, true);
-    fanout
-        .offer_bound_network(now, now, 101, primary, enhancement, None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), Some((101, 101)));
-
-    let carrier = dd_switch_packet(&mut writer, 103, 13, false);
-    fanout
-        .offer_bound_network(now, now, 103, standby, carrier.clone(), OmissionRun::new(2))
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), Some((103, 102)));
-    fanout
-        .offer_bound_network(now, now, 103, primary, carrier, None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), None);
-
-    // Keep the real loss at position 104, even though 105 was omitted.
-    let partial = dd_switch_packet(&mut writer, 106, 16, true);
-    fanout
-        .offer_bound_network(now, now, 106, primary, partial.clone(), None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), None);
-    fanout
-        .offer_bound_network(now, now, 106, standby, partial.clone(), OmissionRun::new(1))
-        .unwrap();
-    assert_eq!(take(&mut fanout, now), None);
-    let after_wait = now + crate::fabric::REORDER_WAIT;
-    fanout
-        .offer_bound_network(after_wait, after_wait, 106, primary, partial, None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, after_wait), Some((106, 104)));
-    let next = dd_switch_packet(&mut writer, 108, 18, false);
-    fanout
-        .offer_bound_network(
-            after_wait,
-            after_wait,
-            108,
-            standby,
-            next,
-            OmissionRun::new(1),
-        )
-        .unwrap();
-    assert_eq!(take(&mut fanout, after_wait), Some((108, 105)));
-
-    // A late independent repair fills the reserved RTP slot without applying
-    // a later compaction to it or reopening an authenticated omission.
-    let repair = dd_switch_packet(&mut writer, 104, 14, false);
-    fanout
-        .offer_bound_network(after_wait, after_wait, 104, standby, repair.clone(), None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, after_wait), Some((104, 103)));
-    fanout
-        .offer_bound_network(after_wait, after_wait, 104, primary, repair, None)
-        .unwrap();
-    let omitted = dd_test_packet(&mut writer, 105, 15, false, true);
-    fanout
-        .offer_bound_network(after_wait, after_wait, 105, primary, omitted, None)
-        .unwrap();
-    assert_eq!(take(&mut fanout, after_wait), None);
-}
-
-#[test]
 fn ordered_filter_compacts_only_qualified_omissions() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
@@ -995,15 +736,9 @@ fn ordered_filter_compacts_only_qualified_omissions() {
     let take = |fanout: &mut SourceFanout, at, expected| {
         assert_eq!(
             fanout
-                .admit_with_evidence(
-                    at,
-                    branch,
-                    destination,
-                    |_| true,
-                    |position, _, evidence| {
-                        Ok::<_, std::convert::Infallible>((position, evidence.output_position))
-                    }
-                )
+                .admit_with_evidence(at, branch, destination, |position, _, evidence| {
+                    Ok::<_, std::convert::Infallible>((position, evidence.output_position))
+                })
                 .unwrap(),
             Some(expected)
         );
@@ -1144,7 +879,6 @@ fn prove_independent_decode_targets(profile: Profile) {
                     now,
                     branch,
                     destination,
-                    |_| true,
                     |sequence, packet, evidence| {
                         assert_eq!(
                             packet.header().timestamp,

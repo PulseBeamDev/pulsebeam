@@ -183,7 +183,7 @@ impl RefreshPort {
 }
 
 pub(crate) struct LiveBinding {
-    pub source: Option<crate::fabric::Source>,
+    pub source: crate::fabric::Source,
     pub cutoff: pulsebeam_link::BindingCutoff,
 }
 
@@ -192,16 +192,6 @@ impl std::fmt::Debug for LiveBinding {
         f.debug_struct("LiveBinding")
             .field("cutoff", &self.cutoff)
             .finish()
-    }
-}
-
-impl LiveBinding {
-    #[cfg(test)]
-    pub(crate) fn fixture(cutoff: pulsebeam_link::BindingCutoff) -> Self {
-        Self {
-            source: None,
-            cutoff,
-        }
     }
 }
 

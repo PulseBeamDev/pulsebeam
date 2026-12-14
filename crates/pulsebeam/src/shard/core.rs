@@ -225,40 +225,12 @@ impl ShardCore {
         } else {
             ingress
         };
-        let arrival = packet.arrival;
-        let profile = packet.image.header().profile;
-        let data = profile == pulsebeam_core::fabric::Profile::Data;
-        let position = packet.position;
-        let omitted = parent.omitted;
-        let capture = parent.capture;
-        let result = self
+        if let Ok(Some(interest)) = self
             .execution
             .runtime
-            .offer_live_network(address, ingress, now, packet);
-        if let Ok(report) = result
-            && let Some(source) = self.execution.runtime.network_fabric_source(address)
+            .observe_network_media(address, ingress, now, &packet)
         {
-            if !data {
-                if let Some(capture) = capture
-                    && report.enqueued != 0
-                {
-                    Self::record_wan_capture_age(
-                        self.execution.global_clock.as_ref(),
-                        capture,
-                        arrival,
-                        "ingress",
-                    );
-                }
-                if let Some(interest) = self
-                    .execution
-                    .runtime
-                    .observe_network_media_position(address, ingress, position, omitted, now)
-                {
-                    self.execution.pipeline.push_network_media_repair(interest);
-                }
-            } else if report.enqueued != 0 {
-                self.execution.drain_fabric_data(source, now);
-            }
+            self.execution.pipeline.push_network_media_repair(interest);
         }
     }
 
@@ -268,35 +240,6 @@ impl ShardCore {
         router: &impl IngressTransport,
     ) {
         self.execution.on_udp_batch_routed(batch, router);
-    }
-
-    fn record_wan_capture_age(
-        clock: Option<&crate::clock::reference::ShardClock>,
-        capture: pulsebeam_clock::deadline::Timing,
-        observed_at: Instant,
-        stage: &'static str,
-    ) {
-        use pulsebeam_clock::{deadline, domain::Quality};
-        let age = clock.and_then(|clock| {
-            let reference = clock.estimate_at(observed_at)?;
-            let uncertainty_ns = reference.uncertainty_ns?;
-            let now = deadline::Timing {
-                instant: reference.global,
-                absolute_uncertainty_ns: Some(uncertainty_ns),
-                quality: Quality::Synchronized,
-            };
-            deadline::capture_age(capture, now).ok().flatten()
-        });
-        let limit = crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
-        if let Some(age) = age
-            && let Ok(latest) = u64::try_from(age.latest.as_nanos())
-            && std::time::Duration::from_nanos(latest) < limit
-        {
-            metrics::histogram!("wan_capture_age_upper_seconds", "stage" => stage)
-                .record(std::time::Duration::from_nanos(latest).as_secs_f64());
-        } else {
-            metrics::counter!("wan_capture_age_inconclusive", "stage" => stage).increment(1);
-        }
     }
 
     pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
@@ -665,11 +608,11 @@ impl ShardExecution {
             Some(FabricOwner::Local(publisher)) => registry
                 .resolve_mut(publisher)
                 .is_some_and(|owner| owner.fabric_source_authorized(branch.source())),
-            Some(FabricOwner::Shard(_) | FabricOwner::Network) => true,
-            None => false,
+            Some(FabricOwner::Shard(_)) => true,
+            Some(FabricOwner::Network) | None => false,
         };
         allowed
-            && runtime.fabric_ingress_live(branch, handoff.scope.provenance())
+            && handoff.scope.provenance().is_none()
             && registry
                 .resolve_mut(handoff.participant)
                 .is_some_and(|receiver| {
@@ -2293,15 +2236,9 @@ impl ShardExecution {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return Ok(None);
         };
-        let clock = self.global_clock.as_ref();
         self.runtime
             .admit_fabric(handle, destination, now, |sequence, packet, evidence| {
-                let capture = evidence.capture;
-                let result = write(receiver, sequence, packet, evidence)?;
-                if let Some(capture) = capture {
-                    ShardCore::record_wan_capture_age(clock, capture, now, "handoff");
-                }
-                Ok(result)
+                write(receiver, sequence, packet, evidence)
             })
     }
 

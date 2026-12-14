@@ -1,7 +1,7 @@
 //! Shard-owned Fabric fanout for endpoint, shard and authenticated relay input.
 //! Local branch queues carry positions into one immutable packet store.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use indexmap::IndexMap;
@@ -12,7 +12,7 @@ use pulsebeam_core::{
     },
     fabric::{
         BorrowedPacket as PacketView, ExtensionKind, MAJOR, Profile, REGISTRY_REVISION,
-        media_source::MediaIdentity, wan::OmissionRun,
+        media_source::MediaIdentity,
     },
 };
 use pulsebeam_runtime::{
@@ -276,7 +276,6 @@ struct SourceEvidence {
     context: SourceContext,
     frames: Frames,
     ordered_through: Option<u64>,
-    protected_omissions: bool,
 }
 
 impl SourceEvidence {
@@ -285,12 +284,10 @@ impl SourceEvidence {
         sequence: u64,
         image: &OwnedPacket,
         identity: Option<&MediaIdentity<SharedPacket>>,
-        omitted: Option<OmissionRun>,
     ) -> Result<Option<(Qualified, FrameStatus)>, Rejection> {
         self.context
             .bridge_context_neutral_before(sequence, |positions| {
-                covers_omission(omitted, positions.clone())
-                    || identity.is_some_and(|identity| identity.covers_padding(positions))
+                identity.is_some_and(|identity| identity.covers_padding(positions))
             });
         let raw = image
             .extensions()
@@ -301,29 +298,16 @@ impl SourceEvidence {
     }
 }
 
-fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) -> bool {
-    run.and_then(|run| run.positions(positions.end))
-        .is_some_and(|proof| proof.start <= positions.start)
-}
-
 #[derive(Clone, Copy)]
 enum LiveIngress<'a> {
     Publisher(Option<&'a MediaIdentity<SharedPacket>>),
-    Shard {
-        interests_through: u64,
-    },
-    Network {
-        ingress: NonZeroU64,
-        omitted: Option<OmissionRun>,
-    },
+    Shard { interests_through: u64 },
 }
 
 struct Frozen {
     packet: SharedPacket,
     ready_at: Option<std::time::Instant>,
-    live_ingress: Option<NonZeroU64>,
-    interests_through: Option<u64>,
-    omitted: Option<OmissionRun>,
+    interests_through: u64,
 }
 
 /// A live position validated by the installed source owner. Every branch
@@ -368,7 +352,7 @@ impl LiveWork {
 }
 
 pub(crate) struct Transit<'a> {
-    pub(crate) interests_through: Option<u64>,
+    pub(crate) interests_through: u64,
     pub work: LiveWork,
     pub packet: &'a SharedPacket,
     pub ready_at: Option<std::time::Instant>,
@@ -386,20 +370,12 @@ struct Branch {
     dd_structure: Option<(u64, u64)>,
     omitted: u64,
     last_omitted: Option<u64>,
-    missing: VecDeque<MissingPosition>,
-}
-
-struct MissingPosition {
-    source: u64,
-    output: u64,
-    expires: Instant,
 }
 
 struct Queued {
     sequence: u64,
     output_position: u64,
     queued_at: Instant,
-    ingress: Option<NonZeroU64>,
     selection: pulsebeam_core::dd::output::Mode,
     entry: bool,
     frame: Option<FrameReservation>,
@@ -511,7 +487,6 @@ impl SourceFanout {
                 dd_structure: None,
                 omitted: 0,
                 last_omitted: None,
-                missing: VecDeque::new(),
             },
         );
         Some(handle)
@@ -543,18 +518,6 @@ impl SourceFanout {
         self.branches
             .iter()
             .map(|(&handle, branch)| (handle, branch.destination))
-    }
-
-    pub(crate) fn has_media_position(&self, sequence: u64) -> bool {
-        !self.fenced
-            && self.emission.profile() != Profile::Data
-            && self.fates.contains_key(&sequence)
-    }
-
-    pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
-        self.branches
-            .iter()
-            .find_map(|(&handle, branch)| (branch.destination == destination).then_some(handle))
     }
 
     pub(crate) fn branch_for_target(
@@ -715,12 +678,9 @@ impl SourceFanout {
         origin: LiveIngress<'_>,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
-        let (ingress, omitted, interests_through, identity) = match origin {
-            LiveIngress::Publisher(identity) => {
-                (None, None, Some(self.publisher_interests_through), identity)
-            }
-            LiveIngress::Shard { interests_through } => (None, None, Some(interests_through), None),
-            LiveIngress::Network { ingress, omitted } => (Some(ingress), omitted, None, None),
+        let (interests_through, identity) = match origin {
+            LiveIngress::Publisher(identity) => (self.publisher_interests_through, identity),
+            LiveIngress::Shard { interests_through } => (interests_through, None),
         };
         if self.fenced {
             return Err(Rejection::Fenced);
@@ -757,100 +717,50 @@ impl SourceFanout {
         let accepted = original.map_or_else(|| packet.as_ref(), |frozen| frozen.packet.as_ref());
         let work = LiveWork::new(high, accepted).ok_or(Rejection::Stale)?;
         let image = &accepted.image;
-        // Stock AV1 needs ordered DD even on whole-stream branches. A protected
-        // H264 branch also needs ordered output to compact authenticated gaps
-        // without changing any RTP positions it has already committed.
+        // Stock AV1 needs ordered DD even on whole-stream branches.
         if self.emission.selects_dd_encoding() {
             self.evidence.get_or_insert_with(Box::default);
         }
-        let protected_omissions = self.emission.profile() == Profile::H264 && omitted.is_some();
-        if protected_omissions && let Some(evidence) = &mut self.evidence {
-            evidence.protected_omissions = true;
-        }
-        let ordered = self.evidence.as_ref().is_some_and(|evidence| {
-            evidence.protected_omissions
-                || self.emission.profile() == Profile::Av1
+        let ordered = self.evidence.is_some()
+            && (self.emission.profile() == Profile::Av1
                 || (self.emission.selects_dd_encoding() || !self.branches.is_empty())
-                    && self.branches.values().all(Branch::requires_dd)
-        });
+                    && self.branches.values().all(Branch::requires_dd));
         let qualified = if ordered {
             None
         } else if let Some(evidence) = &mut self.evidence {
-            evidence.qualify_position(sequence, image, identity, omitted)?
+            evidence.qualify_position(sequence, image, identity)?
         } else {
             None
         };
 
-        let new_live = original.is_none();
-        let interests_through = if new_live {
-            interests_through
+        let interests_through = if let Some(original) = original {
+            original.interests_through
         } else {
-            original.and_then(|frozen| frozen.interests_through)
-        };
-        if new_live {
             self.retire_before(oldest);
             self.fates.insert(
                 sequence,
                 Frozen {
                     packet,
                     ready_at,
-                    live_ingress: ingress,
                     interests_through,
-                    omitted,
                 },
             );
-        } else if protected_omissions
-            && self.evidence.as_ref().is_some_and(|evidence| {
-                evidence
-                    .ordered_through
-                    .is_none_or(|through| through < sequence)
-            })
-            && let Some(frozen) = self.fates.get_mut(&sequence)
-        {
-            // The full path may have queued this same carrier first. Only
-            // enrich an uncommitted match, after checking its immutable body.
-            let start = |run: Option<OmissionRun>| {
-                run.and_then(|run| run.positions(sequence))
-                    .map_or(sequence, |range| range.start)
-            };
-            if start(omitted) < start(frozen.omitted) {
-                frozen.omitted = omitted;
-            }
-        }
+            interests_through
+        };
         self.high = Some(high);
         if ordered {
-            let late_h264 = new_live
-                && ingress.is_some()
-                && self.evidence.as_ref().is_some_and(|dd| {
-                    dd.protected_omissions
-                        && dd.ordered_through.is_some_and(|through| sequence < through)
-                });
-            let mut report = self.offer_ordered_dd(now, high, identity);
-            if late_h264 {
-                for branch in self.branches.values_mut() {
-                    branch.discard_stale(now, &self.fates, |_| true);
-                    branch.offer_missing(now, work, ingress, &mut report);
-                }
-            }
-            return Ok(report);
+            return Ok(self.offer_ordered_dd(now, high, identity));
         }
         if let Some(evidence) = &mut self.evidence {
             evidence.ordered_through = Some(high);
         }
         let mut report = Offers::default();
         for branch in self.branches.values_mut() {
-            branch.discard_stale(now, &self.fates, |_| true);
-            if interests_through.is_some_and(|through| branch.interest_start > through) {
+            branch.discard_stale(now, &self.fates);
+            if branch.interest_start > interests_through {
                 continue;
             }
-            branch.offer(
-                now,
-                work,
-                ingress,
-                qualified.as_ref(),
-                sequence == high,
-                &mut report,
-            );
+            branch.offer(now, work, qualified.as_ref(), sequence == high, &mut report);
         }
         Ok(report)
     }
@@ -877,15 +787,9 @@ impl SourceFanout {
                 break;
             };
             let arrival = frozen.packet.arrival;
-            let skipped = frozen
-                .omitted
-                .and_then(|run| run.positions(position))
-                .map_or(0, |proof| position.saturating_sub(proof.start.max(next)));
-            let omitted = position > next && skipped == position.saturating_sub(next);
             let padding_only = position > next
                 && identity.is_some_and(|identity| identity.covers_padding(next..position));
             if position != next
-                && !omitted
                 && !padding_only
                 && high.saturating_sub(next) < DD_REORDER_POSITIONS
                 && now.saturating_duration_since(arrival) < crate::fabric::REORDER_WAIT
@@ -899,7 +803,7 @@ impl SourceFanout {
                 continue;
             }
             let qualified = evidence
-                .qualify_position(position, &frozen.packet.image, identity, frozen.omitted)
+                .qualify_position(position, &frozen.packet.image, identity)
                 .ok()
                 .flatten();
 
@@ -907,99 +811,14 @@ impl SourceFanout {
                 continue;
             };
             for branch in self.branches.values_mut() {
-                if frozen
-                    .interests_through
-                    .is_some_and(|through| branch.interest_start > through)
-                {
+                if branch.interest_start > frozen.interests_through {
                     continue;
                 }
-                branch.discard_stale(now, &self.fates, |_| true);
-                if evidence.protected_omissions && !padding_only {
-                    branch.reserve_missing(now, next..position.saturating_sub(skipped));
-                }
-                if skipped != 0 && (omitted || evidence.protected_omissions) {
-                    branch.omitted = branch.omitted.saturating_add(skipped);
-                    branch.last_omitted = position.checked_sub(1);
-                }
-                branch.offer(
-                    now,
-                    work,
-                    frozen.live_ingress,
-                    qualified.as_ref(),
-                    true,
-                    &mut report,
-                );
+                branch.discard_stale(now, &self.fates);
+                branch.offer(now, work, qualified.as_ref(), true, &mut report);
             }
         }
         report
-    }
-
-    pub(crate) fn offer_import(
-        &mut self,
-        now: Instant,
-        ingress: NonZeroU64,
-        packet: SharedPacket,
-    ) -> Result<(u64, Offers), Rejection> {
-        let sequence = packet.position;
-        let omitted = packet.parent().and_then(|parent| parent.omitted);
-        self.offer_from(
-            now,
-            sequence,
-            packet,
-            LiveIngress::Network { ingress, omitted },
-            None,
-        )
-        .map(|offers| (sequence, offers))
-    }
-
-    #[cfg(test)]
-    fn offer_bound_network(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        sequence: u64,
-        ingress: NonZeroU64,
-        packet: OwnedPacket,
-        omitted: Option<OmissionRun>,
-    ) -> Result<(u64, Offers), Rejection> {
-        self.offer_from(
-            now,
-            sequence,
-            Packet::local(packet, sequence, arrival).into(),
-            LiveIngress::Network { ingress, omitted },
-            None,
-        )
-        .map(|offers| (sequence, offers))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn offer_network(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        anchor: u64,
-        ingress: NonZeroU64,
-        packet: OwnedPacket,
-    ) -> Result<(u64, Offers), Rejection> {
-        const CYCLE: u64 = 1 << 32;
-        const MASK: u64 = CYCLE - 1;
-        let high = if self.emission.profile() == Profile::Data {
-            self.high.map_or(anchor, |high| high.max(anchor))
-        } else {
-            self.high.unwrap_or(anchor)
-        };
-        let ahead = u64::from(packet.header().sequence).wrapping_sub(high & MASK) & MASK;
-        let sequence = if ahead < POSITIONS {
-            high.checked_add(ahead)
-        } else {
-            let behind = CYCLE.saturating_sub(ahead);
-            if behind >= POSITIONS {
-                return Err(Rejection::Stale);
-            }
-            high.checked_sub(behind)
-        }
-        .ok_or(Rejection::Stale)?;
-        self.offer_bound_network(now, arrival, sequence, ingress, packet, None)
     }
 
     pub(crate) fn live_sequence_anchor(&self, now: Instant) -> Option<u64> {
@@ -1032,13 +851,9 @@ impl SourceFanout {
         destination: ParticipantHandle,
         write: impl FnOnce(u64, PacketView<'a>) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        self.admit_with_evidence(
-            now,
-            branch,
-            destination,
-            |_| true,
-            |sequence, packet, _| write(sequence, packet),
-        )
+        self.admit_with_evidence(now, branch, destination, |sequence, packet, _| {
+            write(sequence, packet)
+        })
     }
 
     pub fn admit_with_evidence<'a, T, E>(
@@ -1046,7 +861,6 @@ impl SourceFanout {
         now: Instant,
         branch: FabricBranchHandle,
         destination: ParticipantHandle,
-        permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'a>, OutputEvidence) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         let Some(branch) = self.branches.get_mut(&branch) else {
@@ -1055,7 +869,7 @@ impl SourceFanout {
         if branch.destination != destination || !branch.is_live() {
             return Ok(None);
         }
-        branch.discard_stale(now, &self.fates, &permits);
+        branch.discard_stale(now, &self.fates);
         let Some(queued) = branch.inbox.front() else {
             return Ok(None);
         };
@@ -1100,11 +914,6 @@ impl SourceFanout {
         {
             marker = selected_marker;
         }
-        let capture = frozen
-            .packet
-            .parent()
-            .and_then(|parent| parent.capture)
-            .filter(|_| frozen.live_ingress == queued.ingress);
         let projected = OutputEvidence {
             mode: queued.selection,
             marker,
@@ -1112,26 +921,10 @@ impl SourceFanout {
             reset_after: branch.dd_reset,
             dd,
             output_position: queued.output_position,
-            ingress: if let Some(id) = queued.ingress {
-                let Some(deadline) = frozen.packet.live_deadline() else {
-                    return Ok(None);
-                };
-                Some((id, deadline.into_std()))
-            } else {
-                None
-            },
-            capture,
+            ingress: None,
+            capture: None,
         };
         let result = write(queued.sequence, packet, projected)?;
-        if capture.is_some() {
-            let arrival = frozen.packet.arrival;
-            let residence = now.saturating_duration_since(queued.queued_at);
-            let remaining = MAX_AGE.saturating_sub(now.saturating_duration_since(arrival));
-            metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
-                .record(residence.as_secs_f64());
-            metrics::histogram!("fabric_rtp_branch_handoff_remaining_seconds")
-                .record(remaining.as_secs_f64());
-        }
         if let Some(ready_at) = frozen.ready_at {
             let enqueued = Instant::now();
             metrics::histogram!("fabric_rtp_local_enqueue_delay_us").record(
@@ -1173,58 +966,10 @@ impl Branch {
             .is_none_or(super::subscriber::Subscriber::is_live)
     }
 
-    fn reserve_missing(&mut self, now: Instant, range: std::ops::Range<u64>) {
-        if self.requires_dd()
-            || range.is_empty()
-            || range.end.saturating_sub(range.start) > DD_REORDER_POSITIONS
-        {
-            return;
-        }
-        let Some(expires) = now.checked_add(super::network_repair::MAX_REPAIR_LIFETIME) else {
-            return;
-        };
-        self.missing.retain(|gap| now < gap.expires);
-        for source in range {
-            if let Some(output) = source.checked_sub(self.omitted) {
-                if u64::try_from(self.missing.len()).unwrap_or(u64::MAX) >= DD_REORDER_POSITIONS {
-                    self.missing.pop_front();
-                }
-                self.missing.push_back(MissingPosition {
-                    source,
-                    output,
-                    expires,
-                });
-            }
-        }
-    }
-
-    fn offer_missing(
-        &mut self,
-        now: Instant,
-        work: LiveWork,
-        ingress: Option<NonZeroU64>,
-        report: &mut Offers,
-    ) {
-        if self.requires_dd() {
-            return;
-        }
-        let Some(index) = self
-            .missing
-            .iter()
-            .position(|gap| gap.source == work.sequence && now < gap.expires)
-        else {
-            return;
-        };
-        if let Some(gap) = self.missing.remove(index) {
-            self.offer_at(now, work, ingress, None, false, gap.output, report);
-        }
-    }
-
     fn offer(
         &mut self,
         now: Instant,
         work: LiveWork,
-        ingress: Option<NonZeroU64>,
         evidence: Option<&(Qualified, FrameStatus)>,
         in_order: bool,
         report: &mut Offers,
@@ -1238,35 +983,9 @@ impl Branch {
         let Some(output_position) = sequence.checked_sub(self.omitted) else {
             return;
         };
-        self.offer_at(
-            now,
-            work,
-            ingress,
-            evidence,
-            in_order,
-            output_position,
-            report,
-        );
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Offer at an immutable projected sequence"
-    )]
-    fn offer_at(
-        &mut self,
-        now: Instant,
-        work: LiveWork,
-        ingress: Option<NonZeroU64>,
-        evidence: Option<&(Qualified, FrameStatus)>,
-        in_order: bool,
-        output_position: u64,
-        report: &mut Offers,
-    ) {
         if !self.is_live() {
             return;
         }
-        let sequence = work.sequence();
         let inbox = &mut self.inbox;
         let mut filtered = None;
         let frame = evidence.and_then(|(q, status)| match status {
@@ -1285,7 +1004,6 @@ impl Branch {
                     sequence,
                     output_position,
                     queued_at: Instant::now(),
-                    ingress,
                     selection: pulsebeam_core::dd::output::Mode::Whole,
                     entry: kind == Enqueue::Enter,
                     frame,
@@ -1414,17 +1132,11 @@ impl Branch {
         true
     }
 
-    fn discard_stale(
-        &mut self,
-        now: Instant,
-        fates: &BTreeMap<u64, Frozen>,
-        permits: impl Fn(Option<NonZeroU64>) -> bool,
-    ) {
+    fn discard_stale(&mut self, now: Instant, fates: &BTreeMap<u64, Frozen>) {
         while self.inbox.front().is_some_and(|queued| {
-            !permits(queued.ingress)
-                || fates
-                    .get(&queued.sequence)
-                    .is_none_or(|frozen| !frozen.packet.live(now))
+            fates
+                .get(&queued.sequence)
+                .is_none_or(|frozen| !frozen.packet.live(now))
         }) {
             metrics::counter!("fabric_branch_dropped_packets", "reason" => "stale_or_revoked")
                 .increment(1);

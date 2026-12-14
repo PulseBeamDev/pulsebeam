@@ -160,17 +160,6 @@ enum FabricIngress {
 }
 
 impl FabricIngress {
-    fn authorizes(&self, ingress: Option<NonZeroU64>) -> bool {
-        match self {
-            Self::Network { children, .. } => ingress.is_some_and(|ingress| {
-                children
-                    .iter()
-                    .any(|child| child.ingress == ingress && child.binding.cutoff.is_live())
-            }),
-            _ => ingress.is_none(),
-        }
-    }
-
     fn fence_unused_import(&self, empty: bool) {
         if empty
             && let Self::Network {
@@ -429,10 +418,8 @@ impl ShardRuntime {
         };
         children
             .iter()
-            .find(|child| child.binding.cutoff.is_live())?
-            .binding
-            .source
-            .as_ref()
+            .find(|child| child.binding.cutoff.is_live())
+            .map(|child| &child.binding.source)
     }
 
     pub(super) fn fabric_grants(
@@ -792,6 +779,9 @@ impl ShardRuntime {
         let plan = track.plan.as_ref()?;
         let subscribers = &track.subscriptions;
         if !binding.cutoff.is_live()
+            || !binding.source.is_live()
+            || binding.source.publication() != child.publication
+            || binding.source.emission() != child.emission
             || !child.valid_window()
             || self.publication_id(target) != Some(child.publication)
             || (!plan.wan_transit && !subscribers.iter().any(|entry| entry.subscriber.is_live()))
@@ -807,11 +797,6 @@ impl ShardRuntime {
         }
         let track = self.tracks.get_mut(target)?;
         let plan = track.plan.as_ref()?;
-        let subscribers = track
-            .subscriptions
-            .iter()
-            .filter(|entry| entry.subscriber.is_live());
-        let destinations = || subscribers.clone().map(|entry| entry.destination);
         if track.origin.is_some()
             || track.publisher.is_some()
             || !fabric_profile_fits(track.id.kind(), child.emission)
@@ -838,13 +823,7 @@ impl ShardRuntime {
                 || children
                     .iter()
                     .filter(|entry| entry.binding.cutoff.is_live())
-                    .any(|entry| match (&entry.binding.source, &binding.source) {
-                        (None, None) => false,
-                        (Some(a), Some(b)) => !a.same_installation(b),
-                        _ => true,
-                    })
-                || binding.source.is_none()
-                    && !destinations().all(|member| source.fanout.branch_for(member).is_some())
+                    .any(|entry| !entry.binding.source.same_installation(&binding.source))
             {
                 return None;
             }
@@ -867,15 +846,7 @@ impl ShardRuntime {
             if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
                 return None;
             }
-            let mut fanout = SourceFanout::new(child.emission);
-            for interest in subscribers.clone().filter(|_| binding.source.is_none()) {
-                fanout.install_subscriber(
-                    interest.destination,
-                    child.emission,
-                    None,
-                    interest.subscriber.clone(),
-                )?;
-            }
+            let fanout = SourceFanout::new(child.emission);
             let source = FabricSourceHandle::allocate()?;
             self.fabric_sources.insert(
                 source,
@@ -957,7 +928,6 @@ impl ShardRuntime {
             return false;
         };
         if !child.valid()
-            || source.fanout.has_media_position(child.position)
             || !lifetime.is_live()
             || now >= child.expires
             || !children
@@ -1017,45 +987,13 @@ impl ShardRuntime {
         Some(media_repairs.swap_remove(index).child.parent.ingress)
     }
 
-    pub(super) fn observe_network_media_position(
-        &mut self,
-        address: NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        position: u64,
-        omitted: Option<pulsebeam_core::fabric::wan::OmissionRun>,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
-        let source = self.network_fabric_source(address)?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let FabricIngress::Network { children, .. } = &mut bound.ingress else {
-            return None;
-        };
-        let path = children.iter_mut().find(|child| {
-            child.spec.destination == address
-                && child.spec.ingress == ingress
-                && child.binding.cutoff.is_live()
-        })?;
-        let (position, expires) =
-            path.media_gaps
-                .as_mut()?
-                .observe(position, omitted, now, |candidate| {
-                    bound.fanout.has_media_position(candidate)
-                })?;
-        Some(crate::route::fabric::network_repair::MediaInterest {
-            parent: path.spec,
-            branch: path.ingress,
-            position,
-            expires,
-        })
-    }
-
-    pub(super) fn offer_live_network(
+    pub(super) fn observe_network_media(
         &mut self,
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
         now: pulsebeam_runtime::time::Instant,
-        image: crate::fabric::SharedPacket,
-    ) -> Result<Offers, Rejection> {
+        image: &crate::fabric::Packet,
+    ) -> Result<Option<crate::route::fabric::network_repair::MediaInterest>, Rejection> {
         let source = self
             .network_fabric_source(address)
             .ok_or(Rejection::Binding)?;
@@ -1063,52 +1001,34 @@ impl ShardRuntime {
             .fabric_sources
             .get_mut(&source)
             .ok_or(Rejection::Binding)?;
-        let FabricIngress::Network {
-            children,
-            media_repairs,
-            ..
-        } = &mut bound.ingress
-        else {
+        let FabricIngress::Network { children, .. } = &mut bound.ingress else {
             return Err(Rejection::Binding);
         };
+        let parent = image.parent().ok_or(Rejection::Binding)?;
         let child = children
-            .iter()
+            .iter_mut()
             .find(|child| {
                 child.spec.destination == address
                     && child.spec.ingress == ingress
-                    && child.binding.cutoff.is_live()
+                    && child.spec.window == parent.window
+                    && child.binding.cutoff.id() == parent.cutoff.id()
             })
             .ok_or(Rejection::Binding)?;
-        let input = child.spec;
-        let parent = image.parent().ok_or(Rejection::Binding)?;
-        if input.window != parent.window
-            || child.binding.cutoff.id() != parent.cutoff.id()
-            || !image.live(now)
-        {
+        if !image.live(now) {
             return Err(Rejection::Binding);
         }
-        if child.binding.source.is_some() {
-            return Ok(Offers::default());
-        }
-        let admission = bound.fanout.offer_import(now, child.ingress, image);
-        let (sequence, report) = match admission {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                if error == Rejection::Conflict {
-                    for child in children {
-                        child.binding.cutoff.fence();
-                    }
-                    media_repairs.clear();
-                }
-                return Err(error);
-            }
-        };
-        media_repairs.retain(|repair| {
-            repair.child.position != sequence
-                && now < repair.child.expires
-                && repair.lifetime.is_live()
-        });
-        Ok(report)
+        Ok(child
+            .media_gaps
+            .as_mut()
+            .and_then(|gaps| gaps.observe(image.position, parent.omitted, now))
+            .map(
+                |(position, expires)| crate::route::fabric::network_repair::MediaInterest {
+                    parent: child.spec,
+                    branch: child.ingress,
+                    position,
+                    expires,
+                },
+            ))
     }
 
     pub(super) fn retire_fabric_route(&mut self, address: NodeRouteAddress) {
@@ -1287,27 +1207,7 @@ impl ShardRuntime {
             let Some(source) = self.fabric_sources.get_mut(&key) else {
                 continue;
             };
-            if let FabricIngress::Network {
-                wan_transit,
-                children,
-                emission,
-                ..
-            } = &mut source.ingress
-            {
-                if plan.is_some() && children.iter().all(|child| child.binding.source.is_none()) {
-                    for interest in &track.subscriptions {
-                        if interest.subscriber.is_live()
-                            && source.fanout.branch_for(interest.destination).is_none()
-                        {
-                            let _ = source.fanout.install_subscriber(
-                                interest.destination,
-                                *emission,
-                                None,
-                                interest.subscriber.clone(),
-                            );
-                        }
-                    }
-                }
+            if let FabricIngress::Network { wan_transit, .. } = &mut source.ingress {
                 *wan_transit = plan.is_some_and(|plan| plan.wan_transit);
                 source
                     .ingress
@@ -1409,7 +1309,7 @@ impl ShardRuntime {
         if *wan_transit {
             return Some(Projection::Whole);
         }
-        let publisher = path.binding.source.as_ref()?;
+        let publisher = &path.binding.source;
         self.tracks
             .get(source.track)?
             .subscriptions
@@ -1640,9 +1540,7 @@ impl ShardRuntime {
                     subscriptions_through,
                     ..
                 } => since > *subscriptions_through,
-                FabricIngress::Network { children, .. } => {
-                    children.iter().any(|child| child.binding.source.is_some())
-                }
+                FabricIngress::Network { .. } => true,
                 FabricIngress::Publisher { .. } => false,
             }
         {
@@ -1936,7 +1834,7 @@ impl ShardRuntime {
                         binding: destination.binding,
                         interests_through: destination
                             .interests_through
-                            .min(frozen.interests_through.unwrap_or_default()),
+                            .min(frozen.interests_through),
                         arrival: frozen.work.arrival(),
                         ready_at: frozen.ready_at,
                         sequence: frozen.work.sequence(),
@@ -1958,10 +1856,7 @@ impl ShardRuntime {
         let bound = match owner {
             FabricOwner::Local(_) => true,
             FabricOwner::Shard(binding) => self.shard_fabric_track(binding) == Some(source.track),
-            FabricOwner::Network => {
-                matches!(&source.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|child| child.binding.cutoff.is_live()))
-            }
+            FabricOwner::Network => false,
         };
         (bound && source.fanout.authorizes(handle.branch, destination)).then_some(owner)
     }
@@ -2129,16 +2024,6 @@ impl ShardRuntime {
         refresh.request(now, |ssrc| request(source, *participant, ssrc))
     }
 
-    pub(super) fn fabric_ingress_live(
-        &self,
-        handle: FabricLocalBranch,
-        ingress: Option<NonZeroU64>,
-    ) -> bool {
-        self.fabric_sources
-            .get(&handle.source)
-            .is_some_and(|source| source.ingress.authorizes(ingress))
-    }
-
     pub(super) fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,
@@ -2153,13 +2038,9 @@ impl ShardRuntime {
         let Some(source) = self.fabric_sources.get_mut(&handle.source) else {
             return Ok(None);
         };
-        source.fanout.admit_with_evidence(
-            now,
-            handle.branch,
-            destination,
-            |ingress| source.ingress.authorizes(ingress),
-            write,
-        )
+        source
+            .fanout
+            .admit_with_evidence(now, handle.branch, destination, write)
     }
 
     pub(crate) fn install_track(
