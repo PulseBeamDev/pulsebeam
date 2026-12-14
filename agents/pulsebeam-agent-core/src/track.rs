@@ -594,6 +594,19 @@ impl MediaPublishOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceCommand {
+    OpenPackets {
+        intent: crate::PacketIntent,
+    },
+    SubmitPacket {
+        owner: u64,
+        packet: crate::PacketPayload,
+    },
+    ReadPacket {
+        owner: u64,
+    },
+    RequestRefresh {
+        owner: u64,
+    },
     ClaimPublication {
         spec: TrackSpec,
         options: MediaPublishOptions,
@@ -712,6 +725,11 @@ impl ResourceCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceResult {
+    Packet(Option<crate::PacketEvent>),
+    PacketRejected {
+        packet: crate::PacketPayload,
+        reason: crate::ffi::ErrorCode,
+    },
     Publication {
         owner: u64,
         slot: String,
@@ -740,6 +758,7 @@ pub struct TrackResources {
     next_owner: u64,
     publications: BTreeMap<TrackSpec, PublicationOwner>,
     data_publications: BTreeMap<String, OwnedDataPublication>,
+    pub(crate) packets: BTreeMap<TrackOwner, crate::agent::PacketHandle>,
     audio: Option<TrackOwner>,
     audio_views: BTreeMap<TrackOwner, AudioView>,
     video: BTreeMap<TrackOwner, VideoView>,
@@ -968,6 +987,14 @@ impl TrackResources {
         self.publications
             .len()
             .checked_add(self.data_publications.len())
+            .and_then(|n| {
+                n.checked_add(
+                    self.packets
+                        .values()
+                        .filter(|h| matches!(h.intent, crate::PacketIntent::Publish(_)))
+                        .count(),
+                )
+            })
             .is_none_or(|count| count >= 64)
     }
 
@@ -979,7 +1006,7 @@ impl TrackResources {
         let TrackSpec::Data { track_id, .. } = spec else {
             return Err(TrackResourceError::WrongKind);
         };
-        if self.data_publications.contains_key(track_id) {
+        if self.data_publications.contains_key(track_id) || self.publishes_packets(track_id) {
             return Err(TrackResourceError::AlreadyOwned);
         }
         if self.owned_publication_capacity_exceeded() {
@@ -1444,6 +1471,7 @@ impl TrackResources {
     pub(crate) fn is_empty(&self) -> bool {
         self.publications.is_empty()
             && self.data_publications.is_empty()
+            && self.packets.is_empty()
             && self.audio_views.is_empty()
             && self.audio.is_none()
             && self.video.is_empty()
@@ -1462,6 +1490,7 @@ impl TrackResources {
     pub(crate) fn release(&mut self, owner: TrackOwner) {
         self.publications.retain(|_, entry| entry.owner != owner);
         self.intent_revisions.remove(&owner);
+        self.packets.remove(&owner);
         self.data_publications
             .retain(|_, current| current.owner != owner);
         self.release_audio(owner);
@@ -1727,8 +1756,15 @@ impl TrackResources {
         Ok(projection)
     }
 
+    fn publishes_packets(&self, label: &str) -> bool {
+        self.packets.values().any(|handle|matches!(&handle.intent, crate::PacketIntent::Publish(publication) if publication.label == label))
+    }
+
     pub fn retain_producer(&mut self, spec: &TrackSpec) -> Result<(), TrackResourceError> {
         let publisher = spec.publisher()?;
+        if self.publishes_packets(spec.track_id()) {
+            return Err(TrackResourceError::AlreadyOwned);
+        }
         if let Some(publication) = self.data_publications.get(spec.track_id()) {
             if publication.delivery != publisher.mode {
                 return Err(TrackResourceError::AlreadyOwned);

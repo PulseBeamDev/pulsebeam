@@ -3,14 +3,14 @@ use crate::{
     PreparedDataChannel,
     message::{self, SendRefused, Step},
 };
-use pulsebeam_core::rtp_wire::channel::{ChannelMessage, ChannelWire, RtpDirection};
+use pulsebeam_core::rtp_wire::channel::ChannelWire;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::agent) struct Channel {
-    id: ChannelId,
+    pub(super) id: ChannelId,
     generation: Generation,
     binding: state::SctpRtpParameters,
-    wire: ChannelWire,
+    pub(super) wire: ChannelWire,
 }
 
 impl Channel {
@@ -55,11 +55,11 @@ impl Channel {
         self.generation == generation && self.binding == binding
     }
 
-    fn matches(self, generation: Generation, id: ChannelId) -> bool {
+    pub(super) fn matches(self, generation: Generation, id: ChannelId) -> bool {
         self.generation == generation && self.id == id
     }
 
-    fn send(self, operation: OperationId, payload: Vec<u8>) -> DataChannelEffect {
+    pub(super) fn send(self, operation: OperationId, payload: Vec<u8>) -> DataChannelEffect {
         DataChannelEffect::Send {
             operation,
             generation: self.generation,
@@ -79,7 +79,6 @@ const BURST_INTERVAL: Duration = Duration::from_millis(1);
 pub(in crate::agent) struct Sender {
     pub(super) channel: Channel,
     sender: message::Sender,
-    sequence: u16,
     pending: Option<OperationId>,
     remaining: u8,
     refill: Duration,
@@ -90,7 +89,6 @@ impl Sender {
         Self {
             channel,
             sender: message::Sender::default(),
-            sequence: 0,
             pending: None,
             remaining: 0,
             refill: Duration::ZERO,
@@ -125,6 +123,7 @@ impl Sender {
     pub(in crate::agent) fn next_effect(
         &mut self,
         ids: &mut IdGenerator,
+        sequence: &mut u16,
         now: Duration,
     ) -> Option<DataChannelEffect> {
         if self.pending.is_some() || self.paced(now) {
@@ -133,7 +132,7 @@ impl Sender {
         let bytes = self.sender.next_packet(
             now,
             message::ByteStream::from_rtp(self.channel.wire.primary())?,
-            &mut self.sequence,
+            sequence,
         )?;
         if now >= self.refill {
             self.remaining = BURST_PACKETS;
@@ -176,20 +175,11 @@ impl Sender {
 }
 
 pub(in crate::agent) struct Receiver {
-    wire: ChannelWire,
+    pub(super) wire: ChannelWire,
     pub(in crate::agent) messages: Option<Box<message::Receiver>>,
 }
 
 impl Receiver {
-    pub(super) fn receive(&mut self, now: Duration, bytes: &[u8]) -> bool {
-        let Ok(ChannelMessage::Primary(packet)) = self.wire.parse(RtpDirection::Send, bytes) else {
-            return false;
-        };
-        self.messages
-            .as_mut()
-            .is_some_and(|messages| messages.push_packet(now, now, packet).is_ok())
-    }
-
     pub(super) fn set_topic(&mut self, subscriber: Option<&crate::TopicSubscriber>) -> Option<()> {
         let Some(subscriber) = subscriber else {
             self.messages = None;

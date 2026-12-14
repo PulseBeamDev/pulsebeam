@@ -55,6 +55,8 @@ mod lite_lifecycle;
 pub use lite::LiteResource;
 pub(crate) use lite::LiteTarget;
 mod native;
+pub(crate) use native::packets::PacketHandle;
+pub use native::packets::{PacketEvent, PacketIntent, PacketPayload};
 mod publication;
 mod selectors;
 mod subscription;
@@ -764,6 +766,14 @@ impl Agent {
                     after_generation,
                 }
             }
+            ResourceCommand::OpenPackets { intent } => ResourceResult::Owned {
+                owner: self.open_packets(intent)?.id(),
+            },
+            ResourceCommand::ReadPacket { owner } => return self.read_packet(owner),
+            ResourceCommand::SubmitPacket { owner, packet } => {
+                return Ok(self.submit_packet(owner, packet));
+            }
+            ResourceCommand::RequestRefresh { owner } => return self.request_packet_refresh(owner),
             ResourceCommand::DeclareDataPublication { spec } => {
                 self.resources.validate_data_publication_claim(&spec)?;
                 let mut owned = self.resources.registrations();
@@ -1053,7 +1063,10 @@ impl Agent {
     }
 
     pub fn next_effect(&mut self) -> Option<Effect> {
-        self.effects.pop_front().or_else(|| self.next_data_effect())
+        self.effects
+            .pop_front()
+            .or_else(|| self.next_packet_effect())
+            .or_else(|| self.next_data_effect())
     }
 
     fn data_sender(
@@ -1186,7 +1199,8 @@ impl Agent {
                 continue;
             }
             if let Some(sender) = &mut physical.sender
-                && let Some(effect) = sender.next_effect(&mut self.ids, self.data_now)
+                && let Some(effect) =
+                    sender.next_effect(&mut self.ids, &mut physical.sequence, self.data_now)
             {
                 self.schedule_data_expiry();
                 return Some(Effect::DataChannel(effect));
@@ -1351,6 +1365,7 @@ impl Agent {
     fn flush_notifications(&mut self) -> Result<(), AgentError> {
         if self.transport != Transport::Lite {
             self.project_topic_bindings();
+            self.project_packet_ports();
         }
         self.progress_pending_data_sends();
         let failed_sets: Vec<_> = self.resources.failed_data_set_owners().collect();
@@ -1535,6 +1550,9 @@ impl Agent {
     fn effective_desired(&mut self, declared: &DesiredState) -> Result<DesiredState, AgentError> {
         let mut desired = declared.clone();
         desired.publications.extend(self.resources.publications());
+        for handle in self.resources.packets.values() {
+            handle.intent.apply(&mut desired);
+        }
         let owned = self.resources.registrations();
         desired.topics.publishers.extend(owned.publishers);
         desired.topics.subscribers.extend(owned.subscribers);
@@ -2623,6 +2641,7 @@ impl Agent {
             if let Some(sender) = &mut physical.sender {
                 sender.settle(&event, self.data_now);
             }
+            self.packet_completion(&event);
             return Ok(());
         }
         match event {

@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) mod packets;
 pub(super) mod rtp;
 mod source_failure;
 #[cfg(test)]
@@ -39,6 +40,7 @@ impl PayloadPlan {
 pub(super) struct PayloadChannel {
     pub resource: Resource,
     plan: PayloadPlan,
+    pub(super) sequence: u16,
     pub stream: u16,
     pub state: PayloadState,
     pub restart: bool,
@@ -727,6 +729,7 @@ fn payload(
             PayloadChannel {
                 resource: resource.clone(),
                 plan,
+                sequence: 0,
                 stream,
                 state: PayloadState::Active,
                 restart: false,
@@ -1976,34 +1979,84 @@ impl Agent {
         let Some(physical) = active.payloads.get_mut(&channel) else {
             return;
         };
+        use pulsebeam_core::rtp_wire::channel::{ChannelMessage, RtpDirection};
+        let (wire, direction) = match &physical.plan {
+            PayloadPlan::Publish { .. } => {
+                let Some(live) = active.state.eligible(&physical.resource) else {
+                    return;
+                };
+                let Some(binding) = physical.prepared_publisher(
+                    active.scope.generation,
+                    channel,
+                    live,
+                    active
+                        .data_preparations
+                        .get(&channel)
+                        .and_then(|p| p.as_ref().ok()),
+                ) else {
+                    return;
+                };
+                (binding.wire, RtpDirection::Receive)
+            }
+            PayloadPlan::Receive { .. } => {
+                if installed_data_source(&active.state, physical).is_none() {
+                    physical.clear_receiver();
+                    return;
+                }
+                let Some(receiver) = &physical.rtp_receiver else {
+                    return;
+                };
+                (receiver.wire, RtpDirection::Send)
+            }
+        };
+        let primary = if let Some(bytes) = packet {
+            let Ok(message) = wire.parse(direction, bytes) else {
+                return;
+            };
+            if let Some(owner) =
+                packets::receive(&mut self.resources, channel, self.data_now, message)
+            {
+                self.notifications.push_back(Notification::DataReady {
+                    owners: vec![owner],
+                });
+            }
+            let ChannelMessage::Primary(packet) = message else {
+                return;
+            };
+            Some(packet)
+        } else {
+            None
+        };
         let Some(source) = installed_data_source(&active.state, physical) else {
-            physical.rtp_receiver = None;
             return;
         };
-        let (
-            Some(receiver),
-            PayloadPlan::Receive {
-                topic: Some(subscriber),
-                ..
-            },
-        ) = (&mut physical.rtp_receiver, &physical.plan)
+        let PayloadPlan::Receive {
+            topic: Some(subscriber),
+            ..
+        } = &physical.plan
         else {
             return;
         };
+        let Some(messages) = physical
+            .rtp_receiver
+            .as_mut()
+            .and_then(|receiver| receiver.messages.as_mut())
+        else {
+            return;
+        };
+        if let Some(packet) = primary
+            && messages
+                .push_packet(self.data_now, self.data_now, packet)
+                .is_err()
+        {
+            return;
+        }
         let Some(state::track::Kind::Data(facts)) = &source.kind else {
             return;
         };
         let hint = facts
             .topic_delivery
             .and_then(crate::DataDelivery::from_delivery);
-        if let Some(packet) = packet
-            && !receiver.receive(self.data_now, packet)
-        {
-            return;
-        }
-        let Some(messages) = receiver.messages.as_mut() else {
-            return;
-        };
         rtp::drain(
             messages,
             subscriber,

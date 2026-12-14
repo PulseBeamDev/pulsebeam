@@ -722,26 +722,45 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
     use pulsebeam_proto::native_lite::OpaqueClock;
     use state::control_intent::Action;
     let (mut agent, control) = control::connected();
-    let mut desired = crate::DesiredState {
-        revision: 2,
-        connected: true,
-        opaque_publications: vec![crate::OpaquePublication {
+    use crate::{
+        PacketEvent, PacketIntent, PacketPayload, ResourceCommand as Command,
+        ResourceResult as Result,
+    };
+    let open = |agent: &mut Agent, intent| {
+        let Result::Owned { owner } = agent.resource(Command::OpenPackets { intent }).unwrap()
+        else {
+            panic!("packet handle")
+        };
+        owner
+    };
+    let read = |agent: &mut Agent, owner| {
+        let Result::Packet(event) = agent.resource(Command::ReadPacket { owner }).unwrap() else {
+            panic!("packet event")
+        };
+        event
+    };
+    let tx = open(
+        &mut agent,
+        PacketIntent::Publish(crate::OpaquePublication {
             label: "Radar".into(),
             clock: OpaqueClock::Khz48,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    agent
-        .command(AgentCommand::ReplaceDesired(desired.clone()))
-        .unwrap();
+            requirements: pulsebeam_proto::native_lite::OpaqueRequirements {
+                refreshable: true,
+                capture_time: true,
+                ..Default::default()
+            },
+        }),
+    );
     let request = control.prepare_data(&mut agent);
     let Some(Action::Publication(spec)) = &request.intent.as_ref().unwrap().action else {
         panic!("publication")
     };
     assert_eq!(spec.name, "Radar");
     assert_eq!(spec.profile_id, 3);
-    assert_eq!(spec.opaque, Some(state::OpaqueOptions::default()));
+    let options = spec.opaque.unwrap();
+    assert!(
+        options.refreshable && options.require_capture_time && options.topic_delivery.is_none()
+    );
     let mut track = state::Track {
         room_id: "room".into(),
         participant_id: "p1".into(),
@@ -750,6 +769,10 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
         kind: Some(state::track::Kind::Data(state::DataTrack {
             clock_rate: 48_000,
             portable_bytes: Some(1058),
+            capture_time: true,
+            require_capture_time: true,
+            refreshable: true,
+            dependency_descriptor: true,
             ..Default::default()
         })),
     };
@@ -760,36 +783,146 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
         participant_id: "other".into(),
         track_id: "radar".into(),
     };
-    desired.revision += 1;
-    desired
-        .opaque_subscriptions
-        .push(crate::OpaqueSubscription {
+    assert!(matches!(
+        read(&mut agent, tx),
+        Some(PacketEvent::Ready {
+            clock_rate: 48_000,
+            ..
+        })
+    ));
+    let (mut other, remote) = control::connected();
+    let rx = open(
+        &mut other,
+        PacketIntent::Subscribe(crate::OpaqueSubscription {
             source: source.clone(),
             decode_target: None,
-        });
-    agent
-        .command(AgentCommand::ReplaceDesired(desired))
-        .unwrap();
-    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        }),
+    );
+    let Request::SourceLookup(query) = remote.next(&mut other) else {
         panic!("lookup")
     };
     assert_eq!(query.source.as_ref().unwrap().track_id, "radar");
     track.track_id = source.track_id.clone();
     track.participant_id = source.participant_id.clone();
     track.publication_id = "remote".into();
-    control.lookup(&mut agent, query, Outcome::Track(track.clone()));
-    let request = control.prepare_data(&mut agent);
+    remote.lookup(&mut other, query, Outcome::Track(track.clone()));
+    let request = remote.prepare_data(&mut other);
     let Some(Action::Subscription(spec)) = &request.intent.as_ref().unwrap().action else {
         panic!("subscription")
     };
     assert_eq!(spec.profile_id, 4);
-    control.install(&mut agent, &request, 1, track);
-    assert_only_data_timers(&mut agent);
-    let active = agent.active.webrtc_fixture_mut();
+    remote.install(&mut other, &request, 1, track);
+    assert_only_data_timers(&mut other);
+    let active = other.active.webrtc_fixture_mut();
     let channel = logical_payload(active, &Resource::LogicalData(source)).unwrap();
     assert!(payload_ready(active, channel));
     assert!(channel.rtp_receiver.as_ref().unwrap().messages.is_none());
-    assert_eq!(active.payloads.len(), 2);
+    assert_eq!(active.payloads.len(), 1);
+    assert!(matches!(
+        read(&mut other, rx),
+        Some(PacketEvent::Ready {
+            refreshable: true,
+            ..
+        })
+    ));
+    let packet = PacketPayload {
+        timestamp: 1234,
+        marker: true,
+        descriptor: None,
+        capture_time: Some(vec![3; 8]),
+        payload: vec![0xa5; 1030],
+    };
+    let send = |agent: &mut Agent, packet| {
+        agent
+            .resource(Command::SubmitPacket { owner: tx, packet })
+            .unwrap()
+    };
+    let mut over = packet.clone();
+    over.payload.push(42);
+    assert_eq!(
+        send(&mut agent, over.clone()),
+        Result::PacketRejected {
+            packet: over,
+            reason: crate::ffi::ErrorCode::InvalidArgument
+        }
+    );
+    assert_eq!(send(&mut agent, packet.clone()), Result::Updated);
+    assert_eq!(
+        send(&mut agent, packet.clone()),
+        Result::PacketRejected {
+            packet: packet.clone(),
+            reason: crate::ffi::ErrorCode::CapacityExceeded
+        }
+    );
+    use pulsebeam_core::rtp_wire::channel::{ChannelMessage, RtpDirection};
+    let transfer = |from: &mut Agent, to: &mut Agent, direction: RtpDirection| {
+        let Effect::DataChannel(DataChannelEffect::Send {
+            operation,
+            generation,
+            channel,
+            binary,
+            payload,
+        }) = next_without_data_timer(from)
+        else {
+            panic!("packet write")
+        };
+        assert!(binary);
+        from.handle(HostEvent::DataChannel(DataChannelEvent::Sent {
+            generation,
+            channel,
+            operation,
+        }))
+        .unwrap();
+        let installed = |agent: &Agent| {
+            let active = agent.active.webrtc_fixture();
+            let (&id, physical) = active.payloads.first_key_value().unwrap();
+            let scope = rtp::Channel::prepare(
+                id,
+                active.generation,
+                physical.parameters,
+                active.data_preparations[&id].as_ref().unwrap(),
+            )
+            .unwrap();
+            (active.generation, id, scope.wire)
+        };
+        let (from_generation, from_channel, wire) = installed(from);
+        assert_eq!((from_generation, from_channel), (generation, channel));
+        let (generation, channel, target) = installed(to);
+        let payload = match wire.parse(direction, &payload).unwrap() {
+            ChannelMessage::Primary(packet) => {
+                let mut output = Vec::with_capacity(1058);
+                assert!(target.primary().write(packet, &mut output));
+                output
+            }
+            ChannelMessage::Control(report) => {
+                assert!(report.refresh);
+                target.receiver_report("edge", None, true).unwrap()
+            }
+        };
+        to.handle(HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary,
+            payload,
+        }))
+        .unwrap();
+    };
+    transfer(&mut agent, &mut other, RtpDirection::Send);
+    assert_eq!(
+        read(&mut agent, tx),
+        Some(PacketEvent::Write { accepted: true })
+    );
+    assert!(
+        matches!(read(&mut other, rx), Some(PacketEvent::Primary {position: 0, packet: received, ..}) if received == packet)
+    );
+    other
+        .resource(Command::RequestRefresh { owner: rx })
+        .unwrap();
+    transfer(&mut other, &mut agent, RtpDirection::Receive);
+    assert_eq!(read(&mut agent, tx), Some(PacketEvent::Refresh));
+    assert_eq!(send(&mut agent, packet), Result::Updated);
+    agent.resource(Command::Release { owner: tx }).unwrap();
+    assert!(agent.next_packet_effect().is_none());
 }
 
 #[test]

@@ -579,6 +579,14 @@ impl DesiredState {
                 });
             }
         }
+        if labels.len() > crate::MAX_TOPIC_CHANNELS
+            || self.opaque_subscriptions.len() > crate::MAX_TOPIC_CHANNELS
+        {
+            return Err(ValidationError::TopicChannelLimit {
+                actual: labels.len().max(self.opaque_subscriptions.len()),
+                maximum: crate::MAX_TOPIC_CHANNELS,
+            });
+        }
         let mut receivers = BTreeSet::new();
         for sub in &self.opaque_subscriptions {
             sub.source.validate()?;
