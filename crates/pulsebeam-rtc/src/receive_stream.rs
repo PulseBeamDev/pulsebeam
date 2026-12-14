@@ -11,7 +11,7 @@ use pulsebeam_core::{
     rtp_window::Receipts,
 };
 
-const _: () = assert!(Receipts::SPAN == NackSchedule::WINDOW);
+const _: () = assert!(Receipts::<4>::SPAN == NackSchedule::WINDOW);
 const NACK_TIMING: Timing = Timing {
     reorder: Duration::from_millis(10),
     retry: Duration::from_millis(50),
@@ -63,7 +63,7 @@ struct ReceiverReport {
 /// Primary RTP receive state, shared by originals and normalized RTX.
 pub(crate) struct ReceiveStream {
     base: Option<u64>,
-    receipts: Receipts,
+    receipts: Receipts<4>,
     received: u64,
     missing: Option<NackSchedule>,
     clock_rate: u32,

@@ -149,6 +149,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     };
     let position = (1 << 32) | 0x7fff;
     let image = || NetworkPacket {
+        expires: now + std::time::Duration::from_millis(50),
         window,
         position,
         omitted: None,
@@ -180,6 +181,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     };
     assert_eq!(inconsistent.capture_for(&image()), None);
     let wrong = NetworkPacket {
+        expires: now + std::time::Duration::from_millis(50),
         window,
         position: 1,
         omitted: None,
@@ -230,6 +232,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         ..child
     };
     let next_image = |position, sequence| NetworkPacket {
+        expires: now + std::time::Duration::from_millis(50),
         window: next_window,
         position,
         omitted: None,

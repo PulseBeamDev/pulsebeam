@@ -1,9 +1,8 @@
 use pulsebeam_core::{
     dd::evidence::{FrameStatus, Frames, SourceContext},
     fabric::ExtensionKind,
+    rtp_window::Receipts,
 };
-
-use crate::route::fabric::{LiveAdmissions, LiveOffer};
 
 use super::{Dd, Packet};
 
@@ -11,15 +10,15 @@ use super::{Dd, Packet};
 /// new late observations from same-position replays without retaining images.
 #[derive(Default)]
 pub(super) struct History {
-    high: Option<u64>,
-    seen: LiveAdmissions,
+    seen: Receipts<64>,
     context: SourceContext,
     frames: Frames,
 }
 
 impl History {
     pub(super) fn has_gap_before(&self, position: u64) -> bool {
-        self.high
+        self.seen
+            .highest()
             .is_some_and(|high| position.saturating_sub(high) > 1)
     }
 
@@ -30,10 +29,8 @@ impl History {
         export_proof: bool,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
-        let high = self.high.map_or(position, |high| high.max(position));
-        let late = self.high.is_some_and(|high| position <= high);
-        // Consume the first observation, never a sink's successful handoff.
-        if self.seen.offer(high, position, || true) != LiveOffer::Enqueued {
+        let late = self.seen.highest().is_some_and(|high| position <= high);
+        if !self.seen.record(position) {
             return Err(());
         }
         let raw = packet
@@ -47,7 +44,6 @@ impl History {
             }
             return Err(());
         }
-        self.high = Some(high);
         let Ok(qualified) = self.context.observe(position, raw) else {
             // Malformed metadata cannot establish or preserve context.
             let _ = self.context.observe(position, None);

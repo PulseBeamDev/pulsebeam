@@ -12,7 +12,6 @@ use crate::{
     entity::PublicationKey,
     fabric::{Delivery, InstallReport, InstallState, Match, Sink, Subscriber},
     media::Mid,
-    route::fabric::local::MAX_AGE,
     rtp::fabric_egress::{AdmissionError, OutputEvidence},
 };
 
@@ -141,10 +140,11 @@ impl Inbox {
             let Some(binding) = self.bindings.get_mut(&delivery.authority.id()) else {
                 continue;
             };
-            let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
+            let Some(expires) = delivery.packet.live_deadline() else {
                 continue;
             };
-            if now >= expires
+            if now < delivery.packet.arrival
+                || now >= expires
                 || !delivery.authority.is_live_at(unix_now)
                 || !owner.direct_native_rtp_active(&delivery.authority)
             {

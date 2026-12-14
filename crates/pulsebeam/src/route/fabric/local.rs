@@ -23,7 +23,11 @@ use pulsebeam_runtime::{
 };
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
-use crate::{keys::ParticipantHandle, rtp::fabric_egress::OutputEvidence};
+use crate::{
+    fabric::{Packet, SharedPacket},
+    keys::ParticipantHandle,
+    rtp::fabric_egress::OutputEvidence,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FabricBranchHandle(NonZeroU64);
@@ -40,11 +44,6 @@ impl FabricBranchHandle {
 
 pub type OwnedPacket = FabricPacket<Box<[u8]>>;
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "immutable RTP images are shared by Fabric turns without copying the packet body"
-)]
-pub(crate) type SharedImage = std::sync::Arc<OwnedPacket>;
 #[derive(Clone, Copy)]
 struct FrameReservation {
     number: u64,
@@ -526,21 +525,14 @@ enum LiveIngress {
 }
 
 struct Frozen {
-    packet: SharedImage,
+    packet: SharedPacket,
     capture: Option<pulsebeam_clock::deadline::Timing>,
-    live_arrival: Instant,
     ready_at: Option<std::time::Instant>,
     live_ingress: Option<NonZeroU64>,
     interests_through: Option<u64>,
     omitted: Option<OmissionRun>,
     projection: Option<ProjectionEvidence>,
     h264_base: BasePacket,
-}
-
-impl Frozen {
-    fn live(&self, now: Instant) -> bool {
-        now >= self.live_arrival && now.saturating_duration_since(self.live_arrival) < MAX_AGE
-    }
 }
 
 /// A live position validated by the installed source owner. Every branch
@@ -554,12 +546,12 @@ pub(crate) struct LiveWork {
 }
 
 impl LiveWork {
-    fn new(high: u64, sequence: u64, arrival: Instant) -> Option<Self> {
+    fn new(high: u64, packet: &Packet) -> Option<Self> {
         Some(Self {
             high,
-            sequence,
-            arrival,
-            expires_at: arrival.checked_add(MAX_AGE)?,
+            sequence: packet.position,
+            arrival: packet.arrival,
+            expires_at: packet.live_deadline()?,
         })
     }
 
@@ -865,10 +857,11 @@ impl SourceFanout {
             return None;
         }
         let frozen = self.fates.get(&sequence)?;
-        let arrival = frozen.live_arrival;
-        let expires = arrival.checked_add(super::network_repair::MAX_REPAIR_LIFETIME)?;
-        (now >= arrival && now < expires && frozen.live_ingress == ingress)
-            .then_some((frozen.packet.as_ref(), expires))
+        let expires = frozen
+            .packet
+            .deadline(super::network_repair::MAX_REPAIR_LIFETIME)?;
+        (now >= frozen.packet.arrival && now < expires && frozen.live_ingress == ingress)
+            .then_some((&frozen.packet.image, expires))
     }
 
     pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
@@ -971,9 +964,8 @@ impl SourceFanout {
     ) -> Result<Offers, Rejection> {
         self.offer_from(
             now,
-            arrival,
             sequence,
-            Some(packet),
+            Some(Packet::local(packet, sequence, arrival)),
             LiveIngress::Publisher,
             None,
         )
@@ -986,9 +978,8 @@ impl SourceFanout {
     ) -> Result<Offers, Rejection> {
         self.offer_from(
             now,
-            offer.arrival,
             offer.sequence,
-            Some(offer.packet),
+            Some(Packet::local(offer.packet, offer.sequence, offer.arrival)),
             LiveIngress::Shard {
                 interests_through: offer.interests_through,
             },
@@ -1026,11 +1017,7 @@ impl SourceFanout {
                 input.arrival,
                 input.position,
                 media,
-                |sequence| {
-                    originals
-                        .get(&sequence)
-                        .map(|frozen| frozen.packet.as_ref())
-                },
+                |sequence| originals.get(&sequence).map(|frozen| &frozen.packet.image),
             )
         });
         let admitted = match admitted {
@@ -1075,9 +1062,8 @@ impl SourceFanout {
         });
         let mut report = self.offer_from(
             now,
-            Instant::from_std(arrival),
             sequence,
-            original,
+            original.map(|packet| Packet::local(packet, sequence, Instant::from_std(arrival))),
             LiveIngress::Publisher,
             Some(input.ready_at),
         )?;
@@ -1104,9 +1090,8 @@ impl SourceFanout {
     fn offer_from(
         &mut self,
         now: Instant,
-        arrival: Instant,
         sequence: u64,
-        packet: Option<OwnedPacket>,
+        packet: Option<Packet>,
         origin: LiveIngress,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
@@ -1124,11 +1109,13 @@ impl SourceFanout {
         )]
         let wire_sequence = sequence as u32;
         if packet.as_ref().is_some_and(|packet| {
-            packet.header().sequence != wire_sequence || !self.emission.accepts(packet)
+            packet.position != sequence
+                || packet.image.header().sequence != wire_sequence
+                || !self.emission.accepts(&packet.image)
         }) {
             return Err(Rejection::Binding);
         }
-        if now < arrival || now.saturating_duration_since(arrival) >= MAX_AGE {
+        if packet.as_ref().is_some_and(|packet| !packet.live(now)) {
             return Err(Rejection::Stale);
         }
         let high = self.high.map_or(sequence, |high| high.max(sequence));
@@ -1138,23 +1125,23 @@ impl SourceFanout {
         }
         let original = self.fates.get(&sequence);
         if let Some(original) = original {
-            if !original.live(now) {
+            if !original.packet.live(now) {
                 return Err(Rejection::Stale);
             }
             if packet
                 .as_ref()
-                .is_some_and(|packet| !original.packet.same_content(packet))
+                .is_some_and(|packet| !original.packet.image.same_content(&packet.image))
             {
                 self.fence();
                 return Err(Rejection::Conflict);
             }
         }
-        let image = packet
-            .as_ref()
-            .or_else(|| original.map(|frozen| frozen.packet.as_ref()))
+        let accepted = original
+            .map(|frozen| frozen.packet.as_ref())
+            .or(packet.as_ref())
             .ok_or(Rejection::Stale)?;
-        let arrival = original.map_or(arrival, |frozen| frozen.live_arrival);
-        let work = LiveWork::new(high, sequence, arrival).ok_or(Rejection::Stale)?;
+        let work = LiveWork::new(high, accepted).ok_or(Rejection::Stale)?;
+        let image = &accepted.image;
         // Stock AV1 needs ordered DD even on whole-stream branches. A protected
         // H264 branch also needs ordered output to compact authenticated gaps
         // without changing any RTP positions it has already committed.
@@ -1210,7 +1197,6 @@ impl SourceFanout {
                 Frozen {
                     packet: packet.ok_or(Rejection::Stale)?.into(),
                     capture: None,
-                    live_arrival: arrival,
                     ready_at,
                     live_ingress: ingress,
                     interests_through,
@@ -1302,7 +1288,7 @@ impl SourceFanout {
             let Some((&position, frozen)) = self.fates.range(next..).next() else {
                 break;
             };
-            let arrival = frozen.live_arrival;
+            let arrival = frozen.packet.arrival;
             let skipped = frozen
                 .omitted
                 .and_then(|run| run.positions(position))
@@ -1323,14 +1309,14 @@ impl SourceFanout {
             }
 
             evidence.ordered_through = Some(position);
-            if !frozen.live(now) {
+            if !frozen.packet.live(now) {
                 let _ = evidence.context.observe(position, None);
                 continue;
             }
             let qualified = evidence
                 .qualify_position(
                     position,
-                    &frozen.packet,
+                    &frozen.packet.image,
                     self.media_identity.as_deref(),
                     frozen.omitted,
                 )
@@ -1342,7 +1328,7 @@ impl SourceFanout {
                     qualified.as_ref(),
                     Some(evidence),
                     self.emission,
-                    frozen.packet.payload().len(),
+                    frozen.packet.image.payload().len(),
                 );
             }
             if let Some(facts) = qualified
@@ -1351,7 +1337,7 @@ impl SourceFanout {
             {
                 report.dd_structure = Some(facts);
             }
-            let Some(work) = LiveWork::new(high, position, arrival) else {
+            let Some(work) = LiveWork::new(high, &frozen.packet) else {
                 continue;
             };
             for branch in self.branches.values_mut() {
@@ -1387,7 +1373,26 @@ impl SourceFanout {
         report
     }
 
-    pub(crate) fn offer_bound_network(
+    pub(crate) fn offer_import(
+        &mut self,
+        now: Instant,
+        ingress: NonZeroU64,
+        packet: Packet,
+        omitted: Option<OmissionRun>,
+    ) -> Result<(u64, Offers), Rejection> {
+        let sequence = packet.position;
+        self.offer_from(
+            now,
+            sequence,
+            Some(packet),
+            LiveIngress::Network { ingress, omitted },
+            None,
+        )
+        .map(|offers| (sequence, offers))
+    }
+
+    #[cfg(test)]
+    fn offer_bound_network(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -1396,15 +1401,12 @@ impl SourceFanout {
         packet: OwnedPacket,
         omitted: Option<OmissionRun>,
     ) -> Result<(u64, Offers), Rejection> {
-        self.offer_from(
+        self.offer_import(
             now,
-            arrival,
-            sequence,
-            Some(packet),
-            LiveIngress::Network { ingress, omitted },
-            None,
+            ingress,
+            Packet::local(packet, sequence, arrival),
+            omitted,
         )
-        .map(|offers| (sequence, offers))
     }
 
     pub(crate) fn attach_network_capture(
@@ -1416,7 +1418,7 @@ impl SourceFanout {
     ) {
         if let Some(frozen) = self.fates.get_mut(&sequence)
             && frozen.live_ingress == Some(ingress)
-            && frozen.live_arrival == arrival
+            && frozen.packet.arrival == arrival
             && frozen.capture.is_none()
         {
             frozen.capture = Some(capture);
@@ -1455,17 +1457,20 @@ impl SourceFanout {
 
     pub(crate) fn live_sequence_anchor(&self, now: Instant) -> Option<u64> {
         let high = self.high?;
-        (!self.fenced && self.fates.get(&high).is_some_and(|frozen| frozen.live(now)))
-            .then_some(high)
+        (!self.fenced
+            && self
+                .fates
+                .get(&high)
+                .is_some_and(|frozen| frozen.packet.live(now)))
+        .then_some(high)
     }
 
-    pub(crate) fn delivery_image(&self, sequence: u64) -> Option<(SharedImage, Instant)> {
-        let image = self.fates.get(&sequence)?;
-        Some((image.packet.clone(), image.live_arrival))
+    pub(crate) fn delivery_image(&self, sequence: u64) -> Option<SharedPacket> {
+        Some(self.fates.get(&sequence)?.packet.clone())
     }
 
     pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {
-        self.transit_image(sequence, self.fates.get(&sequence)?)
+        self.transit_image(self.fates.get(&sequence)?)
     }
 
     pub(crate) fn network_transit(
@@ -1477,14 +1482,14 @@ impl SourceFanout {
         if frozen.live_ingress != Some(ingress) {
             return None;
         }
-        self.transit_image(sequence, frozen)
+        self.transit_image(frozen)
     }
 
-    fn transit_image<'a>(&self, sequence: u64, frozen: &'a Frozen) -> Option<Transit<'a>> {
+    fn transit_image<'a>(&self, frozen: &'a Frozen) -> Option<Transit<'a>> {
         Some(Transit {
             interests_through: frozen.interests_through,
-            work: LiveWork::new(self.high?, sequence, frozen.live_arrival)?,
-            packet: frozen.packet.as_view(),
+            work: LiveWork::new(self.high?, &frozen.packet)?,
+            packet: frozen.packet.image.as_view(),
             projection: frozen.projection,
             h264_base: frozen.h264_base,
             ready_at: frozen.ready_at,
@@ -1531,7 +1536,7 @@ impl SourceFanout {
         let Some(frozen) = self.fates.get(&queued.sequence) else {
             return Ok(None);
         };
-        let packet = frozen.packet.as_view();
+        let packet = frozen.packet.image.as_view();
         let qualify = |queued: &Queued, packet: &PacketView<'_>| {
             let frame = queued.frame?;
             let evidence = self.evidence.as_ref()?;
@@ -1575,9 +1580,9 @@ impl SourceFanout {
                 for next in branch.inbox.iter().skip(1) {
                     let bound_marker = (|| {
                         let frozen = self.fates.get(&next.sequence)?;
-                        let packet = frozen.packet.as_view();
+                        let packet = frozen.packet.image.as_view();
                         if !permits(next.ingress)
-                            || !frozen.live(now)
+                            || !frozen.packet.live(now)
                             || next.selection != queued.selection
                             || packet.header().timestamp != header.timestamp
                         {
@@ -1623,7 +1628,7 @@ impl SourceFanout {
         };
         let result = write(queued.sequence, packet, projected)?;
         if capture.is_some() {
-            let arrival = frozen.live_arrival;
+            let arrival = frozen.packet.arrival;
             let residence = now.saturating_duration_since(queued.queued_at);
             let remaining = MAX_AGE.saturating_sub(now.saturating_duration_since(arrival));
             metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
@@ -1923,7 +1928,7 @@ impl Branch {
             !permits(queued.ingress)
                 || fates
                     .get(&queued.sequence)
-                    .is_none_or(|frozen| !frozen.live(now))
+                    .is_none_or(|frozen| !frozen.packet.live(now))
         }) {
             metrics::counter!("fabric_branch_dropped_packets", "reason" => "stale_or_revoked")
                 .increment(1);

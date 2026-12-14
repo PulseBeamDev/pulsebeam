@@ -4,67 +4,100 @@
 use crate::rtp_serial::extend_u16;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One bit per position, bit zero for the newest. A large forward jump
-/// clears both words in constant time, including across a wire wrap.
-#[derive(Default)]
-pub struct Receipts {
+/// Circular receipt bits for extended primary positions. A new high retires
+/// old positions even when the consumer cannot retain the current packet.
+pub struct Receipts<const WORDS: usize> {
     highest: Option<u64>,
-    recent: u128,
-    older: u128,
+    bits: [u64; WORDS],
 }
 
-impl Receipts {
-    pub const SPAN: usize = 256;
+impl<const WORDS: usize> Default for Receipts<WORDS> {
+    fn default() -> Self {
+        const { assert!(WORDS.is_power_of_two()) };
+        Self {
+            highest: None,
+            bits: [0; WORDS],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeated {
+    Duplicate,
+    Stale,
+}
+
+impl<const WORDS: usize> Receipts<WORDS> {
+    pub const SPAN: usize = WORDS * 64;
+    const WORD_MASK: u64 = (WORDS - 1) as u64;
 
     pub fn highest(&self) -> Option<u64> {
         self.highest
     }
 
-    /// Check without advancing the receipt window. Commit only after storage
-    /// and admission succeed.
-    pub fn position(&self, sequence: u16) -> Option<u64> {
-        let Some(high) = self.highest else {
-            return Some(u64::from(sequence));
-        };
-        let position = extend_u16(sequence, high).ok()?;
-        if position > high {
-            return Some(position);
-        }
-        let distance = high.saturating_sub(position);
-        let word = match distance {
-            0..=127 => self.recent,
-            128..=255 => self.older,
-            _ => return None,
-        };
-        (word & (1u128 << (distance % 128)) == 0).then_some(position)
+    fn word(position: u64) -> usize {
+        usize::try_from((position >> 6) & Self::WORD_MASK).unwrap_or_default()
     }
 
-    pub fn record(&mut self, position: u64) {
-        let high = self.highest.unwrap_or(position);
-        let advance = position.saturating_sub(high);
-        match advance {
-            0 => (),
-            1..=127 => {
-                self.older =
-                    (self.older << advance) | (self.recent >> 128u64.saturating_sub(advance));
-                self.recent <<= advance;
+    /// Check without consuming the position. Extension against this window
+    /// is only needed when the transport has not supplied a full position.
+    pub fn position(&self, sequence: u16) -> Option<u64> {
+        let position = match self.highest {
+            Some(high) => extend_u16(sequence, high).ok()?,
+            None => u64::from(sequence),
+        };
+        self.check(position).ok().map(|()| position)
+    }
+
+    pub fn check(&self, position: u64) -> Result<(), Repeated> {
+        let Some(high) = self.highest.filter(|high| position <= *high) else {
+            return Ok(());
+        };
+        if high.saturating_sub(position) >= Self::SPAN as u64 {
+            return Err(Repeated::Stale);
+        }
+        let word = self.bits.get(Self::word(position)).ok_or(Repeated::Stale)?;
+        if word & (1 << (position & 63)) != 0 {
+            return Err(Repeated::Duplicate);
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, position: u64) -> bool {
+        if self.check(position).is_err() {
+            return false;
+        }
+        self.advance(position);
+        let Some(word) = self.bits.get_mut(Self::word(position)) else {
+            return false;
+        };
+        *word |= 1 << (position & 63);
+        true
+    }
+
+    pub fn advance(&mut self, position: u64) {
+        if let Some(high) = self.highest {
+            if position <= high {
+                return;
             }
-            128..=255 => {
-                self.older = self.recent << (advance % 128);
-                self.recent = 0;
-            }
-            _ => {
-                self.older = 0;
-                self.recent = 0;
+            let mut count = position.saturating_sub(high);
+            if count >= Self::SPAN as u64 {
+                self.bits.fill(0);
+            } else {
+                let mut next = high.saturating_add(1);
+                while count != 0 {
+                    let offset = next & 63;
+                    let width = count.min(64_u64.saturating_sub(offset));
+                    let mask = (u64::MAX >> 64_u64.saturating_sub(width)) << offset;
+                    if let Some(bits) = self.bits.get_mut(Self::word(next)) {
+                        *bits &= !mask;
+                    }
+                    count = count.saturating_sub(width);
+                    next = next.saturating_add(width);
+                }
             }
         }
-        self.highest = Some(high.max(position));
-        let distance = high.saturating_sub(position);
-        match distance {
-            0..=127 => self.recent |= 1u128 << distance,
-            128..=255 => self.older |= 1u128 << (distance % 128),
-            _ => (),
-        }
+        self.highest = Some(position);
     }
 }
 
@@ -211,7 +244,7 @@ impl<T: Copy + Ord, P> Pending<T, P> {
 
 #[test]
 fn receipt_word_boundaries_share_the_primary_and_repair_window() {
-    let mut receipts = Receipts::default();
+    let mut receipts = Receipts::<4>::default();
     let mut accepted = BTreeSet::new();
     for step in [0, 1, 127, 128, 129, 255, 256, 257] {
         let high = receipts.highest().unwrap_or(65_534) + step;

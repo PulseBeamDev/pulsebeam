@@ -32,7 +32,7 @@ use pulsebeam_runtime::{
 use crate::{
     entity::{ConnectionId, PublicationKey},
     route::fabric::{
-        local::{DD_REORDER_WAIT, MAX_AGE, MAX_BRANCHES, SharedImage},
+        local::{DD_REORDER_WAIT, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         subscriber::Subscriber as Grant,
     },
 };
@@ -410,7 +410,7 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    pub(crate) fn publish(&self, packet: Packet) {
+    pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_live()
             && packet.image.rtp_plaintext_len() <= self.packet_budget
             && let Some(slot) = IngressSlot::acquire(&self.source)
@@ -482,11 +482,73 @@ impl RefreshInbox {
     }
 }
 
-#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "one immutable primary shared across all outputs"
+)]
+pub(crate) type SharedPacket = Arc<Packet>;
+
 pub(crate) struct Packet {
-    pub image: SharedImage,
+    pub image: OwnedPacket,
     pub position: u64,
     pub arrival: Instant,
+    parent: Option<Parent>,
+}
+
+struct Parent {
+    window: pulsebeam_core::fabric::wan::Window,
+    cutoff: pulsebeam_link::BindingCutoff,
+    expires: Instant,
+}
+
+impl Packet {
+    pub(crate) fn local(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
+        Self {
+            image,
+            position,
+            arrival,
+            parent: None,
+        }
+    }
+
+    pub(crate) fn imported(
+        image: OwnedPacket,
+        position: u64,
+        arrival: Instant,
+        window: pulsebeam_core::fabric::wan::Window,
+        cutoff: pulsebeam_link::BindingCutoff,
+        expires: Instant,
+    ) -> Self {
+        Self {
+            image,
+            position,
+            arrival,
+            parent: Some(Parent {
+                window,
+                cutoff,
+                expires,
+            }),
+        }
+    }
+
+    pub(crate) fn deadline(&self, age: std::time::Duration) -> Option<Instant> {
+        let expires = self.arrival.checked_add(age)?;
+        let Some(parent) = &self.parent else {
+            return Some(expires);
+        };
+        (parent.cutoff.is_live()
+            && parent.window.contains(self.position)
+            && parent.window.profile() == self.image.header().profile)
+            .then(|| expires.min(parent.expires))
+    }
+
+    pub(crate) fn live_deadline(&self) -> Option<Instant> {
+        self.deadline(MAX_AGE)
+    }
+
+    pub(crate) fn live(&self, now: Instant) -> bool {
+        now >= self.arrival && self.live_deadline().is_some_and(|expires| now < expires)
+    }
 }
 
 #[derive(Clone)]
@@ -690,7 +752,7 @@ impl Match {
 )]
 pub(crate) struct Delivery {
     pub authority: Match,
-    pub packet: Arc<Packet>,
+    pub packet: SharedPacket,
     pub dd: Option<Arc<Dd>>,
 }
 
@@ -739,7 +801,7 @@ impl Drop for IngressSlot {
 
 struct Ingress {
     slot: IngressSlot,
-    packet: Packet,
+    packet: SharedPacket,
 }
 
 struct LifecycleSender {
@@ -790,7 +852,7 @@ struct Installed {
 )]
 struct Fanout {
     source: SourceKey,
-    packet: Arc<Packet>,
+    packet: SharedPacket,
     dd: Option<Arc<Dd>>,
     frontier: u64,
     through: u64,
@@ -1047,9 +1109,7 @@ impl Driver {
         if !source.is_live()
             || header.profile != source.profile()
             || header.sequence != sequence
-            || now
-                .checked_duration_since(packet.arrival)
-                .is_none_or(|age| age >= MAX_AGE)
+            || !packet.live(now)
         {
             return;
         }
@@ -1072,7 +1132,7 @@ impl Driver {
             // Advancing history makes earlier positions evidence-only. Give
             // reordered primaries the same chance with or without descriptors.
             if publication.history.has_gap_before(packet.position) {
-                let Some(deadline) = packet.arrival.checked_add(DD_REORDER_WAIT) else {
+                let Some(deadline) = packet.deadline(DD_REORDER_WAIT) else {
                     return;
                 };
                 // A full window can still accept its missing head. Only
@@ -1099,6 +1159,9 @@ impl Driver {
                         return;
                     };
                     packet = first.ingress.packet;
+                    if !packet.live(now) {
+                        return;
+                    }
                     first.frontier
                 } else {
                     frontier
@@ -1121,7 +1184,7 @@ impl Driver {
         }
         self.fanout = Some(Fanout {
             source: publication.source.0.key,
-            packet: Arc::new(packet),
+            packet,
             dd: dd.map(Arc::new),
             frontier,
             through: 0,
@@ -1134,7 +1197,9 @@ impl Driver {
             return true;
         };
         if self.sources.get(&fanout.source).is_some_and(|publication| {
-            publication.source.is_live() && !fanout.advance(publication, budget)
+            publication.source.is_live()
+                && fanout.packet.live(Instant::now())
+                && !fanout.advance(publication, budget)
         }) {
             return false;
         }

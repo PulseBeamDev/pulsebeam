@@ -92,7 +92,7 @@ pub(super) enum QueuedPublication {
     DirectDataRelay {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
-        packet: crate::fabric::Packet,
+        packet: crate::fabric::SharedPacket,
     },
     FabricMedia {
         publisher: ParticipantHandle,
@@ -369,7 +369,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     fn relay_direct_data(
         &mut self,
         source: super::router::FabricSourceHandle,
-        packet: &crate::fabric::Packet,
+        packet: &crate::fabric::SharedPacket,
     ) {
         if self
             .runtime

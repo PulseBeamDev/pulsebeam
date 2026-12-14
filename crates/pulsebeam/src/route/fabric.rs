@@ -1,4 +1,5 @@
-use std::{cmp::Ordering, num::NonZeroU64};
+use pulsebeam_core::rtp_window::{Receipts, Repeated};
+use std::num::NonZeroU64;
 
 use pulsebeam_runtime::time::Instant;
 
@@ -77,6 +78,7 @@ impl WindowTiming {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NetworkPacket {
+    pub(crate) expires: Instant,
     pub(crate) window: pulsebeam_core::fabric::wan::Window,
     pub(crate) position: u64,
     pub(crate) packet: local::OwnedPacket,
@@ -94,6 +96,7 @@ impl From<pulsebeam_link::wan::Received<local::OwnedPacket, pulsebeam_core::fabr
         >,
     ) -> Self {
         Self {
+            expires: Instant::from_std(input.expires),
             window: input.route.descriptor(),
             position: input.position,
             packet: input.packet,
@@ -176,18 +179,10 @@ pub(crate) struct ShardOffer {
     pub packet: local::OwnedPacket,
 }
 
-const POSITIONS: u64 = 4096;
-const WORD_BITS: u64 = 64;
-const WORDS: usize = 64;
-const _: () = assert!(WORDS as u64 * WORD_BITS == POSITIONS);
+const POSITIONS: u64 = Receipts::<64>::SPAN as u64;
 
-/// Live admission ledger for exactly one installed source and branch incarnation.
-/// The shard owns it alongside the branch's output queue. A replacement branch
-/// must start with a new ledger and fence the old queue before accepting work.
-pub struct LiveAdmissions {
-    high: Option<u64>,
-    bits: [u64; WORDS],
-}
+#[derive(Default)]
+pub struct LiveAdmissions(Receipts<64>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveOffer {
@@ -196,15 +191,6 @@ pub enum LiveOffer {
     Duplicate,
     Stale,
     AheadOfSource,
-}
-
-impl Default for LiveAdmissions {
-    fn default() -> Self {
-        Self {
-            high: None,
-            bits: [0; WORDS],
-        }
-    }
 }
 
 impl LiveAdmissions {
@@ -221,62 +207,17 @@ impl LiveAdmissions {
         if sequence > source_high {
             return LiveOffer::AheadOfSource;
         }
-        self.advance(source_high);
-        if self
-            .high
-            .is_some_and(|high| high.saturating_sub(sequence) >= POSITIONS)
-        {
-            return LiveOffer::Stale;
-        }
-        let (word, bit) = slot(sequence);
-        let Some(admitted) = self.bits.get_mut(word) else {
-            return LiveOffer::Stale;
-        };
-        if *admitted & bit != 0 {
-            return LiveOffer::Duplicate;
-        }
-        if !enqueue() {
-            return LiveOffer::Refused;
-        }
-        *admitted |= bit;
-        LiveOffer::Enqueued
-    }
-
-    fn advance(&mut self, source_high: u64) {
-        if let Some(high) = self.high {
-            match source_high.saturating_sub(high).cmp(&POSITIONS) {
-                Ordering::Less if source_high <= high => return,
-                Ordering::Less => self.clear_entering_slots(high, source_high),
-                Ordering::Equal | Ordering::Greater => self.bits.fill(0),
+        self.0.advance(source_high);
+        match self.0.check(sequence) {
+            Err(Repeated::Stale) => LiveOffer::Stale,
+            Err(Repeated::Duplicate) => LiveOffer::Duplicate,
+            Ok(()) if !enqueue() => LiveOffer::Refused,
+            Ok(()) => {
+                self.0.record(sequence);
+                LiveOffer::Enqueued
             }
         }
-        self.high = Some(source_high);
     }
-
-    fn clear_entering_slots(&mut self, high: u64, source_high: u64) {
-        let mut next = high.saturating_add(1);
-        let mut remaining = source_high.saturating_sub(high);
-        while remaining != 0 {
-            let word = word_index(next);
-            let offset = next & (WORD_BITS - 1);
-            let count = remaining.min(WORD_BITS.saturating_sub(offset));
-            let mask = (u64::MAX >> WORD_BITS.saturating_sub(count)) << offset;
-            if let Some(bits) = self.bits.get_mut(word) {
-                *bits &= !mask;
-            }
-            remaining = remaining.saturating_sub(count);
-            next = next.saturating_add(count);
-        }
-    }
-}
-
-fn word_index(sequence: u64) -> usize {
-    let position = sequence & (POSITIONS - 1);
-    usize::try_from(position / WORD_BITS).unwrap_or_default()
-}
-
-fn slot(sequence: u64) -> (usize, u64) {
-    (word_index(sequence), 1 << (sequence & (WORD_BITS - 1)))
 }
 
 #[cfg(test)]

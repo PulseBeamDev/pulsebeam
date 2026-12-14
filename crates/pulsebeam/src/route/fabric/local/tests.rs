@@ -248,6 +248,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
                 .get(&u64::from(sequence))
                 .unwrap()
                 .packet
+                .image
                 .payload()
                 .as_ptr()
         );
@@ -803,11 +804,12 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             vec![1; length].into_boxed_slice(),
         )
         .unwrap();
-        let work = LiveWork::new(position, position, now).unwrap();
+        let packet = Packet::local(packet, position, now);
+        let work = LiveWork::new(position, &packet).unwrap();
         let transit = Transit {
             interests_through: None,
             work,
-            packet: packet.as_view(),
+            packet: packet.image.as_view(),
             projection: excluded.then_some(proof),
             h264_base: BasePacket::Unknown,
             ready_at: None,

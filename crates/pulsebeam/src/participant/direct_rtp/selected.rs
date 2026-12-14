@@ -10,7 +10,7 @@ use pulsebeam_runtime::time::Instant;
 use crate::{
     fabric::{Dd, Delivery},
     participant::Connection,
-    route::fabric::{RtpSourceEncoding, local::MAX_AGE},
+    route::fabric::RtpSourceEncoding,
     rtp::fabric_egress::OutputEvidence,
 };
 
@@ -79,7 +79,7 @@ impl Picture {
         {
             return false;
         }
-        let Some(expires) = packet.packet.arrival.checked_add(MAX_AGE) else {
+        let Some(expires) = packet.packet.live_deadline() else {
             return false;
         };
         self.expires = self.expires.min(expires);
@@ -183,7 +183,7 @@ pub(super) fn deliver(
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
     if wants_entry && starts && (picture.is_none() || belongs) {
-        let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
+        let Some(expires) = delivery.packet.live_deadline() else {
             return;
         };
         pictures.insert(mid, Picture::start(delivery, expires));
@@ -270,7 +270,13 @@ pub(super) fn deliver(
         let target = desired?;
         let (next, projected) = entry.project(target, omitted)?;
         let target = target.index();
-        if now >= entry.expires || !authority.is_live_at(unix_now) {
+        if now >= entry.expires
+            || !authority.is_live_at(unix_now)
+            || entry
+                .packets
+                .iter()
+                .any(|delivery| !delivery.packet.live(now))
+        {
             return None;
         }
         let last = projected.last()?.0;

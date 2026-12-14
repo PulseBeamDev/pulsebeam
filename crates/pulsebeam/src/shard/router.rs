@@ -1067,6 +1067,7 @@ impl ShardRuntime {
             window,
             position,
             packet,
+            expires,
             ..
         } = image;
         let source = self.network_fabric_source(address)?;
@@ -1095,6 +1096,7 @@ impl ShardRuntime {
             parent.ingress,
             NetworkPacket {
                 window: parent.window?,
+                expires: expires.min(repair.child.expires),
                 position,
                 packet,
                 capture: None,
@@ -1176,20 +1178,24 @@ impl ShardRuntime {
             window,
             position,
             packet,
+            expires,
             capture,
             omitted,
         } = image;
         if input.window != Some(window) || !window.contains(position) {
             return Err(Rejection::Binding);
         }
-        let admission = bound.fanout.offer_bound_network(
-            now,
-            arrival,
-            position,
-            child.ingress,
+        let packet = crate::fabric::Packet::imported(
             packet,
-            omitted,
+            position,
+            arrival,
+            window,
+            child.lifetime.clone(),
+            expires,
         );
+        let admission = bound
+            .fanout
+            .offer_import(now, child.ingress, packet, omitted);
         let (sequence, mut report) = match admission {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -2038,13 +2044,9 @@ impl ShardRuntime {
         }
         if report.admitted_endpoint.is_some()
             && let Some(publisher) = &bound.direct_publisher
-            && let Some((image, arrival)) = bound.fanout.delivery_image(sequence)
+            && let Some(packet) = bound.fanout.delivery_image(sequence)
         {
-            publisher.publish(crate::fabric::Packet {
-                image,
-                position: sequence,
-                arrival,
-            });
+            publisher.publish(packet);
         }
         Self::forward_publisher_branches(bound, now, sequence, &mut report);
         Ok(report)

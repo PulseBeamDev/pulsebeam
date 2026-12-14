@@ -397,18 +397,20 @@ impl RtpIngressShadow {
             .flatten()
             .and_then(|bytes| u16::try_from(bytes).ok())
             .and_then(NonZeroU16::new);
-        Ok(self.normalize_packet(packet)?.map(|(sequence, input)| {
-            MediaIngress::from_normalized(
-                arrival,
-                ready_at,
-                primary_index.map_or(
-                    Position::LowSequence(sequence),
-                    Position::AuthenticatedPrimary,
-                ),
-                protected_bytes,
-                input,
-            )
-        }))
+        self.normalize_packet(packet)?
+            .map(|(sequence, input)| {
+                MediaIngress::from_normalized(
+                    arrival,
+                    ready_at,
+                    primary_index.map_or(
+                        Position::LowSequence(sequence),
+                        Position::AuthenticatedPrimary,
+                    ),
+                    protected_bytes,
+                    input,
+                )
+            })
+            .transpose()
     }
 
     fn normalize_packet<'a>(
@@ -492,7 +494,7 @@ struct OwnedCopy {
     is_repair: bool,
     marker: bool,
     timestamp: u32,
-    extensions: ArrayVec<(ExtensionKind, usize), 8>,
+    extensions: ArrayVec<(ExtensionKind, u8), 8>,
     extension_width: Option<ExtensionWidth>,
 }
 impl MediaIngress {
@@ -502,39 +504,40 @@ impl MediaIngress {
         position: Position,
         protected_bytes: Option<NonZeroU16>,
         input: Normalized<'_>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, DropReason> {
+        let media = if input.payload.is_empty() {
+            None
+        } else {
+            let size = input
+                .extensions
+                .iter()
+                .fold(input.payload.len(), |size, e| {
+                    size.saturating_add(e.value.len())
+                });
+            let mut bytes = Vec::with_capacity(size);
+            let mut extensions = ArrayVec::new();
+            for e in input.extensions {
+                let len = u8::try_from(e.value.len()).map_err(|_| DropReason::ExtensionForm)?;
+                extensions.push((e.kind, len));
+                bytes.extend_from_slice(e.value);
+            }
+            bytes.extend_from_slice(input.payload);
+            Some(OwnedCopy {
+                bytes: bytes.into_boxed_slice(),
+                is_repair: input.is_repair,
+                marker: input.marker,
+                timestamp: input.timestamp,
+                extensions,
+                extension_width: input.extension_width,
+            })
+        };
+        Ok(Self {
             arrival,
             ready_at,
             position,
             protected_bytes,
-            media: (!input.payload.is_empty()).then(|| {
-                let size = input
-                    .extensions
-                    .iter()
-                    .fold(input.payload.len(), |size, e| {
-                        size.saturating_add(e.value.len())
-                    });
-                let mut bytes = Vec::with_capacity(size);
-                let extensions = input
-                    .extensions
-                    .into_iter()
-                    .map(|e| {
-                        bytes.extend_from_slice(e.value);
-                        (e.kind, e.value.len())
-                    })
-                    .collect();
-                bytes.extend_from_slice(input.payload);
-                OwnedCopy {
-                    bytes: bytes.into_boxed_slice(),
-                    is_repair: input.is_repair,
-                    marker: input.marker,
-                    timestamp: input.timestamp,
-                    extensions,
-                    extension_width: input.extension_width,
-                }
-            }),
-        }
+            media,
+        })
     }
 
     pub(crate) fn with_input<T>(&self, admit: impl FnOnce(Input<'_>) -> T) -> T {
@@ -546,7 +549,7 @@ impl MediaIngress {
             .extensions
             .iter()
             .map(|&(kind, len)| {
-                let (value, rest) = payload.split_at(len);
+                let (value, rest) = payload.split_at(usize::from(len));
                 payload = rest;
                 Extension { kind, value }
             })

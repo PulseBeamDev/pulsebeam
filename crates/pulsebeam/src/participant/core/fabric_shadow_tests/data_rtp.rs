@@ -203,22 +203,24 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         let Some(rtp) = rtc.read_rtp_data(incoming, installation, &message) else {
             return;
         };
-        publisher.publish(fabric::Packet {
-            image: FabricPacket::new(
-                Header {
-                    profile: Profile::ByteRecord,
-                    sequence: rtp.sequence().into(),
-                    marker: rtp.marker(),
-                    timestamp: rtp.timestamp(),
-                },
-                &[],
-                Box::<[u8]>::from(rtp.payload()),
+        publisher.publish(
+            fabric::Packet::local(
+                FabricPacket::new(
+                    Header {
+                        profile: Profile::ByteRecord,
+                        sequence: rtp.sequence().into(),
+                        marker: rtp.marker(),
+                        timestamp: rtp.timestamp(),
+                    },
+                    &[],
+                    Box::<[u8]>::from(rtp.payload()),
+                )
+                .unwrap(),
+                rtp.sequence().into(),
+                Instant::now(),
             )
-            .unwrap()
             .into(),
-            position: rtp.sequence().into(),
-            arrival: Instant::now(),
-        });
+        );
     };
     let wrong_pt = wire(pulsebeam_proto::data_endpoint::SctpRtpScope {
         payload_type: 102,

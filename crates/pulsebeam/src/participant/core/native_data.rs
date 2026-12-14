@@ -123,11 +123,7 @@ impl DirectDataSource {
             return;
         };
         self.high = Some(self.high.map_or(position, |high| high.max(position)));
-        let packet = crate::fabric::Packet {
-            image: image.into(),
-            position,
-            arrival: at,
-        };
+        let packet = crate::fabric::Packet::local(image, position, at).into();
         events.relay_direct_data(self.relay, &packet);
         self.publisher.publish(packet);
     }

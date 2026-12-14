@@ -16,13 +16,13 @@ fn grant(source: &Source, sink: &Sink) -> Grant {
     Grant::new(sink.connection, source.0.publication)
 }
 
-fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
+fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
     let dd = raw.map(|value| Extension {
         kind: ExtensionKind::DependencyDescriptor,
         value,
     });
-    Packet {
-        image: pulsebeam_core::fabric::FabricPacket::new(
+    Packet::local(
+        pulsebeam_core::fabric::FabricPacket::new(
             Header {
                 profile: Profile::H264,
                 marker: true,
@@ -32,11 +32,11 @@ fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
             dd.as_slice(),
             Box::from([0xff, 0x00, 0x17]),
         )
-        .unwrap()
-        .into(),
-        position: u64::from(position),
-        arrival: Instant::now(),
-    }
+        .unwrap(),
+        u64::from(position),
+        Instant::now(),
+    )
+    .into()
 }
 
 fn turn(service: &mut ManagedService<Driver>) {
@@ -299,6 +299,62 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         assert!(!refresh.take(0, || false));
         head = first + burst + 1;
     }
+
+    // An identical window on a replacement binding cannot renew a held image.
+    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
+    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let (port, _rx) = link.create_port().unwrap();
+    let destination = || Destination::Local {
+        port,
+        tag: DeliveryTag::from_raw(1),
+    };
+    let window = Window::new(
+        Profile::H264,
+        Window::start_for(u64::from(head)),
+        0,
+        std::num::NonZeroU32::MIN,
+        0,
+    )
+    .unwrap();
+    let imported = |position, cutoff, age: std::time::Duration| {
+        let local = packet(position, None);
+        Packet::imported(
+            local.image.clone(),
+            local.position,
+            local.arrival,
+            window,
+            cutoff,
+            local.arrival + age,
+        )
+        .into()
+    };
+    let (binding, first) = link.bind_send(destination()).unwrap();
+    publisher.publish(imported(head + 1, first.local_cutoff().unwrap(), MAX_AGE));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    link.unbind(binding);
+    let (_, next) = link.bind_send(destination()).unwrap();
+    let parent = next.local_cutoff().unwrap();
+    publisher.publish(imported(head, parent.clone(), MAX_AGE));
+    turn(&mut service);
+    assert_eq!(
+        stable.try_receive().unwrap().packet.position,
+        u64::from(head)
+    );
+    assert!(stable.try_receive().is_none());
+
+    let short = std::time::Duration::from_millis(1);
+    publisher.publish(imported(head + 2, parent.clone(), short));
+    turn(&mut service);
+    pulsebeam_runtime::time::sleep(short).await;
+    publisher.publish(imported(head + 1, parent, MAX_AGE));
+    turn(&mut service);
+    assert_eq!(
+        stable.try_receive().unwrap().packet.position,
+        u64::from(head + 1)
+    );
+    assert!(stable.try_receive().is_none());
 }
 
 #[test]
@@ -402,21 +458,23 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let mut service = ManagedService::without_socket(driver);
     let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);
     let publisher = actor.data_publisher(NonZeroU64::MIN, limit, None).unwrap();
-    let record = |sequence, bytes: usize| Packet {
-        image: pulsebeam_core::fabric::FabricPacket::new(
-            Header {
-                profile: Profile::ByteRecord,
-                marker: true,
-                sequence,
-                timestamp: 1_000,
-            },
-            &[],
-            vec![7; bytes - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES].into_boxed_slice(),
+    let record = |sequence, bytes: usize| {
+        Packet::local(
+            pulsebeam_core::fabric::FabricPacket::new(
+                Header {
+                    profile: Profile::ByteRecord,
+                    marker: true,
+                    sequence,
+                    timestamp: 1_000,
+                },
+                &[],
+                vec![7; bytes - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES].into_boxed_slice(),
+            )
+            .unwrap(),
+            u64::from(sequence),
+            Instant::now(),
         )
-        .unwrap()
-        .into(),
-        position: u64::from(sequence),
-        arrival: Instant::now(),
+        .into()
     };
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
