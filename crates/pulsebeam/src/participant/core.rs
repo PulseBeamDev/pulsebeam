@@ -1702,10 +1702,15 @@ impl Connection {
         } else {
             self.upstream.track_fanout(binding.publication) == Some(binding.fanout)
         };
-        authorized
+        let sent = authorized
             && binding.publisher_source == source
             && self.fabric_source_authorized(source)
-            && self.transport.request_fabric_refresh(ssrc)
+            && self.transport.request_fabric_refresh(ssrc);
+        #[cfg(feature = "sim")]
+        if sent && binding.ingress.emission().profile() == pulsebeam_core::fabric::Profile::H264 {
+            crate::sim_metrics::record_routing_counter("fabric_publisher_h264_refresh");
+        }
+        sent
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {

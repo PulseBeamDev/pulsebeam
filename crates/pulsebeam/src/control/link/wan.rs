@@ -60,7 +60,6 @@ pub(in crate::control) struct WanLiveReceiveSpec {
 
 #[derive(Clone, Copy)]
 pub(in crate::control) struct PublisherSendSpec {
-    pub shard: ShardId,
     pub source: WanSourceWindow,
     pub ack: WanLiveRouteAck,
     pub expires: Instant,
@@ -333,7 +332,6 @@ impl Links {
         now: Instant,
     ) -> Result<(BindingCutoff, wan_host::PendingTx), BindError> {
         let PublisherSendSpec {
-            shard,
             source,
             ack,
             expires,
@@ -357,7 +355,11 @@ impl Links {
         let policy = protected_wire_bps.map_or(wan_host::SendPolicy::Renewable, |wire_bps| {
             wan_host::SendPolicy::Protected { wire_bps }
         });
-        let acknowledged = self.scoped_send_ack(ack, shard, source.publisher)?;
+        let acknowledged = wan_host::SendAck {
+            window: ack.window,
+            service: source.publisher.emission.service,
+            rtx: ack.rtx,
+        };
         let parent = Some(wan_host::SendParent::Publisher(Default::default()));
         self.stage_wan_send(peer, expected, acknowledged, spec, policy, parent)
     }
@@ -525,7 +527,6 @@ impl Links {
             window: ack.window,
             service: input.emission.service,
             rtx: ack.rtx,
-            feedback: None,
         };
         let (cutoff, pending) = self.stage_wan_send(
             peer,
@@ -582,36 +583,6 @@ impl Links {
             wan_host::SendPolicy::Fixed,
             Some(wan_host::SendParent::Repair(parent)),
         )
-    }
-
-    fn scoped_send_ack(
-        &self,
-        ack: WanLiveRouteAck,
-        shard: ShardId,
-        owner: crate::shard_update::PublisherAnchor,
-    ) -> Result<wan_host::SendAck, BindError> {
-        let pli =
-            crate::route::fabric::network_repair::supports_media_refresh(ack.window.profile());
-        let feedback = if pli {
-            let tx = self
-                .wan_writers
-                .get(shard.index())
-                .filter(|tx| tx.is_live())
-                .ok_or(BindError::Closed)?;
-            Some(wan_host::FeedbackTarget {
-                shard,
-                owner,
-                tx: tx.clone(),
-            })
-        } else {
-            None
-        };
-        Ok(wan_host::SendAck {
-            window: ack.window,
-            service: owner.emission.service,
-            rtx: ack.rtx,
-            feedback,
-        })
     }
 
     fn stage_wan_send(

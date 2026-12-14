@@ -39,8 +39,7 @@ mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
 pub(crate) use egress::{
-    FeedbackRequest, FeedbackTarget, ParentSend, PendingTx, RefreshRequest, SendAck, SendParent,
-    SendPolicy, WanTx,
+    ParentSend, PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx,
 };
 pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand, RefreshPort};
 use installation::{Command, Pending};
@@ -738,7 +737,7 @@ impl WanHost {
                         );
                     }
                 }
-                self.dispatch_feedback(now, observed, requests);
+                self.dispatch_feedback(now, requests);
             }
             Err(error) if self.driver.is_closed() => return Err(error.into()),
             _ => {}

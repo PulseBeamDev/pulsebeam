@@ -104,10 +104,10 @@ async fn prove_regional_lanes() {
     };
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], vec![], vec![], origin);
+    edge.set_links(link_control(origin), vec![], vec![], origin);
     let mut fabric = crate::fabric::Control::new();
     let mut imports = fabric.capture_publication_actor();
-    router.set_links(router_links, vec![port], vec![], vec![fabric], origin);
+    router.set_links(router_links, vec![port], vec![fabric], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -442,7 +442,6 @@ async fn open_data(
                 .stage_wan_publisher_transport(
                     sender_peer,
                     crate::control::link::wan::PublisherSendSpec {
-                        shard: ShardId::new(0),
                         source,
                         ack,
                         expires: deadline,

@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::*;
+use crate::id::ShardId;
 use pulsebeam_runtime::rt::ManagedService;
 
 impl WanSourceWindow {
@@ -326,7 +327,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);
     let publish = PublisherSendSpec {
-        shard: ShardId::new(0),
         source,
         ack,
         expires: deadline,

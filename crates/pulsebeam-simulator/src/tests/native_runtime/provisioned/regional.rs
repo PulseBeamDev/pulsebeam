@@ -734,7 +734,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             .await?;
             expect_height(viewer.playback(sink), "H264 primary", 720, Duration::from_secs(4), true).await?;
             if matches!(scenario, ProtectionCase::LateViewer) {
-                let refreshes = || pulsebeam::sim_metrics::routing_counter("fabric_wan_h264_refresh");
+                let refreshes = || pulsebeam::sim_metrics::routing_counter("fabric_publisher_h264_refresh");
                 let before = refreshes();
                 let (late, late_sink) = open_logical_h264(
                     (ips[3], 7070).into(),

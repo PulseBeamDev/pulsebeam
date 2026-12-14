@@ -202,15 +202,6 @@ impl ShardCore {
         self.execution.on_shard_frames(frames, now, router);
     }
 
-    pub(super) fn on_wan_feedback(
-        &mut self,
-        now: Instant,
-        request: crate::link::wan_host::FeedbackRequest,
-    ) {
-        self.execution
-            .forward_peer_media_refresh(request.owner, request.refresh, now);
-    }
-
     pub(super) fn on_network_fabric(
         &mut self,
         address: crate::route::NodeRouteAddress,
@@ -967,27 +958,6 @@ impl ShardExecution {
         let (participant, source) = self.rtp_publisher_source(publisher)?;
         self.fabric_publisher_authorized(participant, source)
             .then_some((participant, source))
-    }
-
-    fn forward_peer_media_refresh(
-        &mut self,
-        anchor: crate::shard_update::PublisherAnchor,
-        request: crate::link::wan_host::RefreshRequest,
-        now: Instant,
-    ) {
-        let Some((publisher, source)) = self.authorized_rtp_publisher_source(anchor) else {
-            return;
-        };
-        let requested = self
-            .runtime
-            .request_publisher_pli(source, anchor, &request, now, |ssrc| {
-                Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
-            });
-        tracing::debug!(?anchor, requested, "Resolved publisher WAN PLI");
-        #[cfg(feature = "sim")]
-        if requested && anchor.emission.profile() == pulsebeam_core::fabric::Profile::H264 {
-            crate::sim_metrics::record_routing_counter("fabric_wan_h264_refresh");
-        }
     }
 
     pub(super) fn install_media_repair_child(
@@ -2820,7 +2790,7 @@ impl ShardExecution {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
-            ShardFrame::FabricWanImage(_) | ShardFrame::WanFeedback(_) => {}
+            ShardFrame::FabricWanImage(_) => {}
         }
     }
 

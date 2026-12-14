@@ -239,7 +239,6 @@ impl PublisherSends {
             if let Ok((cutoff, pending)) = links.stage_wan_publisher_transport(
                 peer,
                 crate::control::link::wan::PublisherSendSpec {
-                    shard: permit.shard,
                     source,
                     ack,
                     expires,

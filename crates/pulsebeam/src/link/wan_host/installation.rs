@@ -7,6 +7,7 @@ use std::{
 use pulsebeam_runtime::sync::oneshot;
 
 use super::*;
+use crate::fabric::RefreshDemand;
 
 type Report = oneshot::Sender<Result<Window, Error>>;
 
@@ -192,20 +193,6 @@ impl RefreshPort {
             return false;
         };
         viewer.is_live() && target.refresh(expires, RefreshDemand::Viewer(viewer.clone()))
-    }
-}
-
-pub(crate) enum RefreshDemand {
-    Peer(RefreshRequest),
-    Viewer(crate::fabric::Match),
-}
-
-impl RefreshDemand {
-    pub(super) fn live_at(&self, now: Instant) -> bool {
-        match self {
-            Self::Peer(request) => request.live_at(now),
-            Self::Viewer(viewer) => viewer.is_live(),
-        }
     }
 }
 

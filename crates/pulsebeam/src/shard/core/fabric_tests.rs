@@ -2191,42 +2191,43 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     );
     let request = parent.refresh(position, expires_at).unwrap();
     let runtime = &mut execution.runtime;
-    let never = |_| panic!("unauthorized or throttled refresh reached publisher");
-    assert!(!runtime.request_publisher_pli(source, route.publisher, &request, now, never));
+    assert!(!route.tx.request_refresh(request.clone(), now));
     let mut control = crate::fabric::Control::new();
     let mut launched = control.capture_publication_actor();
     runtime.fabric = Some(control);
-    runtime.attach_direct_publisher(source, None, None).unwrap();
+    let (signal, mut inbox) =
+        crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false);
+    runtime
+        .attach_direct_publisher(source, None, Some(signal))
+        .unwrap();
     let mut driver =
         pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
     let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
     runtime.install_media_export(source, route.clone(), now, reply);
     assert!(receipt.try_recv().is_err());
-    assert!(!runtime.request_publisher_pli(source, route.publisher, &request, now, never));
+    assert!(!route.tx.request_refresh(request.clone(), now));
     crate::fabric::turn(&mut driver);
     assert!(receipt.try_recv().unwrap());
-    let refresh = |ssrc| {
+    let refresh = |_, ssrc| {
         assert_eq!(ssrc, 123);
         true
     };
-    assert!(runtime.request_publisher_pli(source, route.publisher, &request, now, refresh));
+    assert!(route.tx.request_refresh(request.clone(), now));
+    assert!(inbox.take(0, || false));
+    assert!(runtime.request_publisher_refresh(source, now, refresh));
     let retry = now + crate::track::KEYFRAME_DEBOUNCE;
-    assert!(!runtime.request_publisher_pli(
-        source,
-        route.publisher,
-        &request,
-        retry - Duration::from_millis(1),
-        never
-    ));
-    assert!(runtime.request_publisher_pli(source, route.publisher, &request, retry, refresh));
+    assert!(route.tx.request_refresh(request.clone(), now));
+    assert!(!inbox.take(0, || {
+        runtime.publisher_refresh_deadline(source, retry - Duration::from_millis(1)) == Some(retry)
+    }));
+    assert!(inbox.take(0, || {
+        runtime.publisher_refresh_deadline(source, retry).is_some()
+    }));
+    assert!(runtime.request_publisher_refresh(source, retry, refresh));
+    assert!(route.tx.request_refresh(request.clone(), retry));
     lifetime.fence();
-    assert!(!runtime.request_publisher_pli(
-        source,
-        route.publisher,
-        &request,
-        retry + crate::track::KEYFRAME_DEBOUNCE,
-        never
-    ));
+    assert!(!inbox.take(0, || false));
+    assert!(!route.tx.request_refresh(request, retry));
 }
 
 #[test]

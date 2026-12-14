@@ -319,6 +319,19 @@ impl Source {
         self.0.scope.available.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn publication(&self) -> PublicationKey {
+        self.0.publication
+    }
+
+    pub(crate) fn peer_refresh(&self, request: crate::link::wan_host::RefreshRequest) -> bool {
+        let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
+            return false;
+        };
+        self.authorized()
+            && crate::route::fabric::network_repair::supports_media_refresh(self.profile())
+            && signal.request(RefreshDemand::Peer(request))
+    }
+
     pub(crate) fn profile(&self) -> Profile {
         self.0.emission.profile()
     }
@@ -544,6 +557,20 @@ impl Drop for Publisher {
     }
 }
 
+pub(crate) enum RefreshDemand {
+    Peer(crate::link::wan_host::RefreshRequest),
+    Viewer(Match),
+}
+
+impl RefreshDemand {
+    pub(crate) fn live_at(&self, now: Instant) -> bool {
+        match self {
+            Self::Peer(request) => request.live_at(now),
+            Self::Viewer(viewer) => viewer.is_live(),
+        }
+    }
+}
+
 pub(crate) enum RefreshSignal {
     Endpoint(EndpointSignal),
     Link(crate::link::wan_host::RefreshPort),
@@ -554,7 +581,7 @@ pub(crate) enum RefreshSignal {
     reason = "the signal must not own its inbox through the pending match"
 )]
 pub(crate) struct EndpointSignal {
-    pending: Option<Weak<ArcSwapOption<Authority>>>,
+    pending: Option<Weak<ArcSwapOption<RefreshDemand>>>,
     measurements: Option<Sender<Measurement>>,
     wake: Waker,
 }
@@ -564,7 +591,7 @@ pub(crate) struct EndpointSignal {
     reason = "one replaceable authority slot per refreshable encoding"
 )]
 pub(crate) struct RefreshInbox {
-    inbox: Option<Arc<ArcSwapOption<Authority>>>,
+    inbox: Option<Arc<ArcSwapOption<RefreshDemand>>>,
     measurements: Option<Receiver<Measurement>>,
 }
 
@@ -592,6 +619,40 @@ impl FabricRefresh {
             return false;
         }
         self.last_requested = Some(now);
+        true
+    }
+}
+
+impl EndpointSignal {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one coalesced request per encoding"
+    )]
+    fn request(&self, demand: RefreshDemand) -> bool {
+        let Some(slot) = self.pending.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let now = Instant::now();
+        if !demand.live_at(now) {
+            return false;
+        }
+        if slot
+            .load()
+            .as_ref()
+            .is_none_or(|queued| !queued.live_at(now))
+        {
+            let request = Arc::new(demand);
+            slot.rcu(|current| {
+                if !request.live_at(now)
+                    || current.as_ref().is_some_and(|queued| queued.live_at(now))
+                {
+                    current.clone()
+                } else {
+                    Some(request.clone())
+                }
+            });
+            self.wake.wake_by_ref();
+        }
         true
     }
 }
@@ -633,7 +694,10 @@ impl RefreshInbox {
         let Some(request) = current.as_ref() else {
             return false;
         };
-        let live = Match(request.clone()).is_live_at(unix_now);
+        let live = match request.as_ref() {
+            RefreshDemand::Peer(peer) => peer.live_at(Instant::now()),
+            RefreshDemand::Viewer(viewer) => viewer.is_live_at(unix_now),
+        };
         if live && defer() {
             return false;
         }
@@ -837,28 +901,7 @@ impl Match {
             Some(RefreshSignal::Link(port)) => return port.request(self),
             None => return false,
         };
-        let Some(slot) = refresh.pending.as_ref().and_then(Weak::upgrade) else {
-            return false;
-        };
-        if !self.is_live() {
-            return false;
-        }
-        if slot
-            .load()
-            .as_ref()
-            .is_none_or(|queued| !Match(queued.clone()).is_live())
-        {
-            // Recheck the cutoff if a concurrent reader or successor changed the slot.
-            slot.rcu(|current| {
-                if self.is_live() {
-                    Some(self.0.clone())
-                } else {
-                    current.clone()
-                }
-            });
-            refresh.wake.wake_by_ref();
-        }
-        true
+        refresh.request(RefreshDemand::Viewer(self.clone()))
     }
 
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {

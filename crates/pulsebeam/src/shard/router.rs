@@ -1999,31 +1999,6 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn request_publisher_pli(
-        &mut self,
-        source: FabricSourceHandle,
-        anchor: crate::shard_update::PublisherAnchor,
-        pli: &crate::link::wan_host::RefreshRequest,
-        now: Instant,
-        request: impl FnOnce(u32) -> bool,
-    ) -> bool {
-        let Some(FabricIngress::Publisher {
-            publisher_sends,
-            refresh: Some(refresh),
-            ..
-        }) = self
-            .fabric_sources
-            .get_mut(&source)
-            .map(|bound| &mut bound.ingress)
-        else {
-            return false;
-        };
-        publisher_sends
-            .iter()
-            .any(|hop| hop.route.publisher == anchor && hop.route.tx.matches_refresh(pli, now))
-            && refresh.request(now, request)
-    }
-
     pub(super) fn request_fabric_refresh(
         &mut self,
         handle: FabricLocalBranch,

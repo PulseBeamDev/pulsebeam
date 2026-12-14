@@ -14,7 +14,6 @@ pub(super) mod wan;
 
 use crate::{
     entity::{ProjectRoomKey, PublicationKey},
-    id::ShardId,
     log::{RelayEvidence, RelayNode},
 };
 
@@ -35,7 +34,6 @@ pub(super) struct Links {
     wan: HashMap<NetworkId, wan::WanPeer>,
     node: Option<RelayNode>,
     ports: Vec<PortId>,
-    wan_writers: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
     pub(super) publications: Vec<crate::fabric::Control>,
     clock_origin: Instant,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
@@ -55,7 +53,6 @@ impl Links {
             wan: HashMap::new(),
             node: None,
             ports,
-            wan_writers: Vec::new(),
             publications: Vec::new(),
             clock_origin,
             routes: HashMap::new(),
@@ -63,10 +60,6 @@ impl Links {
             installations: HashMap::new(),
             retirements: Vec::new(),
         }
-    }
-
-    pub(super) fn set_wan_writers(&mut self, writers: Vec<pulsebeam_link::LinkTx<ShardFrame>>) {
-        self.wan_writers = writers;
     }
 
     pub(super) fn set_node(&mut self, node: RelayNode) {
@@ -246,6 +239,7 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::ShardId;
     use pulsebeam_link::{LinkTime, SendErrorKind};
 
     #[test]
