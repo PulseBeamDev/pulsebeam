@@ -4207,6 +4207,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
             })
             .unwrap();
         assert!(handoff.scope.provenance().is_some());
+        assert_eq!(handoff.scope.source_position(), Some(sequence.into()));
         assert_eq!(handoff.scope.expires(), Some(expires.into_std()));
         if sequence == 3 {
             submit_direct_video(&mut rx, &mut path, handoff);

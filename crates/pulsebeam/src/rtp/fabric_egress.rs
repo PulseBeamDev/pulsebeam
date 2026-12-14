@@ -100,7 +100,6 @@ pub struct OutputLeg {
 
 pub(crate) struct WriteLayout<'a> {
     pub(crate) output: timeline::Projected,
-    scope: MediaScope,
     replace_queued: bool,
     pub(crate) dd: Option<&'a [u8]>,
     pub(crate) marker: bool,
@@ -315,7 +314,7 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
-        (_, packet, evidence): CandidatePacket<'_, '_>,
+        (position, packet, evidence): CandidatePacket<'_, '_>,
         mut offer_write: impl FnMut(
             &mut pulsebeam_rtc::RtcConnection,
             pulsebeam_rtc::RtpWrite,
@@ -350,6 +349,7 @@ impl SenderLeg {
                 output::Rejected::Bootstrap,
             ));
         }
+        let ingress = evidence.ingress;
         self.projection.admit(
             at,
             scope,
@@ -360,9 +360,14 @@ impl SenderLeg {
             packet.header().timestamp,
             evidence,
             |layout| {
-                let (write, policy) = self
-                    .hints
-                    .materialize_rtp(rtc, layout, source, leg, packet)?;
+                let (write, policy) = self.hints.materialize_rtp(
+                    rtc,
+                    layout,
+                    scope.with_source(position, ingress),
+                    source,
+                    leg,
+                    packet,
+                )?;
                 offer_write(rtc, write, policy)
             },
         )
@@ -438,9 +443,6 @@ impl Projection {
         let mut enqueue = |dd: Option<&[u8]>| {
             write(WriteLayout {
                 output,
-                scope: evidence
-                    .ingress
-                    .map_or(scope, |(id, expires)| scope.with_provenance(id, expires)),
                 replace_queued,
                 dd,
                 marker: evidence.marker,
@@ -634,11 +636,11 @@ impl EndpointHints {
         rtc: &pulsebeam_rtc::RtcConnection,
         WriteLayout {
             output,
-            scope,
             replace_queued,
             dd,
             marker,
         }: WriteLayout<'_>,
+        scope: MediaScope,
         source: SourceMetadata,
         leg: OutputLeg,
         packet: &FabricPacket<P, E>,

@@ -101,6 +101,7 @@ pub struct RtpEgressProgress {
 pub struct MediaScope {
     owner: std::num::NonZeroU128,
     provenance: Option<std::num::NonZeroU64>,
+    source_position: Option<u64>,
     expires: Option<Instant>,
 }
 
@@ -109,6 +110,7 @@ impl MediaScope {
         Self {
             owner,
             provenance: None,
+            source_position: None,
             expires: None,
         }
     }
@@ -117,14 +119,21 @@ impl MediaScope {
         self.owner
     }
 
-    pub const fn with_provenance(
+    /// Attach the original primary position before output projection. A remote
+    /// input also names its exact receive installation and earlier cutoff.
+    pub fn with_source(
         mut self,
-        provenance: std::num::NonZeroU64,
-        expires: Instant,
+        position: u64,
+        ingress: Option<(std::num::NonZeroU64, Instant)>,
     ) -> Self {
-        self.provenance = Some(provenance);
-        self.expires = Some(expires);
+        self.source_position = Some(position);
+        self.provenance = ingress.map(|(tag, _)| tag);
+        self.expires = ingress.map(|(_, expires)| expires);
         self
+    }
+
+    pub const fn source_position(self) -> Option<u64> {
+        self.source_position
     }
 
     pub const fn expires(self) -> Option<Instant> {
@@ -135,6 +144,7 @@ impl MediaScope {
     // the last primary's packet lifetime.
     pub(crate) const fn installation(mut self) -> Self {
         self.expires = None;
+        self.source_position = None;
         self
     }
 

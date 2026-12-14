@@ -4004,9 +4004,12 @@ mod tests {
         let original = packet(ssrc, 7, 64);
         let pointer = original.as_ptr();
         egress.max_runtime_bytes = exact;
-        let original_scope = crate::MediaScope::new(std::num::NonZeroU128::MIN).with_provenance(
-            std::num::NonZeroU64::MIN,
-            start + Duration::from_millis(100),
+        let original_scope = crate::MediaScope::new(std::num::NonZeroU128::MIN).with_source(
+            0x1_0001,
+            Some((
+                std::num::NonZeroU64::MIN,
+                start + Duration::from_millis(100),
+            )),
         );
         egress.senders.get_mut(&1).unwrap().media_scope = Some(original_scope);
         egress.retain_original(1, 7, 0, original, start, 64);

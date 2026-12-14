@@ -40,7 +40,13 @@ pub(super) struct Binding {
 #[derive(Default)]
 pub(super) struct Parents {
     last: u64,
-    live: Vec<(NonZeroU64, pulsebeam_link::BindingCutoff)>,
+    live: Vec<Receive>,
+}
+
+struct Receive {
+    tag: NonZeroU64,
+    cutoff: pulsebeam_link::BindingCutoff,
+    window: pulsebeam_core::fabric::wan::Window,
 }
 
 impl Parents {
@@ -53,20 +59,24 @@ impl Parents {
             return Some(());
         };
         let expires = packet.live_deadline()?;
-        let tag = if let Some((tag, _)) = self
+        let tag = if let Some(receive) = self
             .live
             .iter()
-            .find(|(_, old)| old.id() == parent.cutoff.id())
+            .find(|old| old.cutoff.id() == parent.cutoff.id())
         {
-            *tag
+            (receive.window == parent.window).then_some(receive.tag)?
         } else {
-            self.live.retain(|(_, cutoff)| cutoff.is_live());
+            self.live.retain(|receive| receive.cutoff.is_live());
             if self.live.len() >= crate::route::fabric::local::MAX_BRANCHES {
                 return None;
             }
             let tag = NonZeroU64::new(self.last.checked_add(1)?)?;
             self.last = tag.get();
-            self.live.push((tag, parent.cutoff.clone()));
+            self.live.push(Receive {
+                tag,
+                cutoff: parent.cutoff.clone(),
+                window: parent.window,
+            });
             tag
         };
         evidence.ingress = Some((tag, expires.into_std()));
@@ -74,11 +84,15 @@ impl Parents {
         Some(())
     }
 
-    fn get(&self, tag: NonZeroU64) -> Option<&pulsebeam_link::BindingCutoff> {
-        self.live
-            .iter()
-            .find(|(id, _)| *id == tag)
-            .map(|(_, cutoff)| cutoff)
+    fn get(
+        &self,
+        tag: NonZeroU64,
+        position: Option<u64>,
+    ) -> Option<&pulsebeam_link::BindingCutoff> {
+        let receive = self.live.iter().find(|receive| receive.tag == tag)?;
+        position
+            .is_none_or(|position| receive.window.contains(position))
+            .then_some(&receive.cutoff)
     }
 }
 
@@ -335,7 +349,7 @@ impl Inbox {
             let Output::Media { parents, .. } = &binding.output else {
                 return None;
             };
-            Some(parents.get(tag)?)
+            Some(parents.get(tag, scope.source_position())?)
         } else {
             None
         };

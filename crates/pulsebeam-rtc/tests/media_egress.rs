@@ -192,7 +192,10 @@ fn deferred_rejection_leaves_a_media_hole_without_breaking_transport_feedback() 
     assert_eq!(fixture.connection.stats().connection.rtp_bytes_in_flight, 0);
     let now = fixture.at();
     let owner = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::new(42).unwrap());
-    let scope = owner.with_provenance(std::num::NonZeroU64::MIN, now + Duration::from_millis(120));
+    let scope = owner.with_source(
+        0x1_0001,
+        Some((std::num::NonZeroU64::MIN, now + Duration::from_millis(120))),
+    );
     fixture
         .connection
         .write_rtp_bounded(
