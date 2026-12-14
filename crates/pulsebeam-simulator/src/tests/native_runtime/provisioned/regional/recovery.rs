@@ -169,7 +169,7 @@ fn routed_media_recovery() -> anyhow::Result<()> {
     sim.start(client, async move {
         observe_recovery([origin, direct, recipient, client], reports, restart)
             .await
-            .map_err(Into::into)
+            .map_err(|error| format!("{error:#}").into())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("regional routed media recovery: {error:#}"))

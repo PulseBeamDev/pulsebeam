@@ -653,6 +653,31 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
         control.catalog(ROOM).unwrap().completed.unwrap().records,
         [presence("fresh")]
     );
+
+    let request = catalog_request(&offer(&mut control, 18_006));
+    let prefix = page(
+        &request,
+        3,
+        vec![presence("prefix")],
+        Progress::NextCursor(vec![1]),
+    );
+    control.receive(2, &prefix, at(18_007)).unwrap();
+    let next = catalog_request(&offer(&mut control, 18_007));
+    let withdrawn = page(
+        &next,
+        3,
+        Vec::new(),
+        Progress::CoverageUnavailable(Default::default()),
+    );
+    control.receive(2, &withdrawn, at(18_008)).unwrap();
+    let view = control.catalog(ROOM).unwrap();
+    assert!(view.completed.is_none());
+    assert!(view.collecting.unwrap().records.is_empty());
+    let late = page(&next, 3, Vec::new(), Progress::Complete(Complete {}));
+    assert!(control.receive(2, &late, at(18_009)).is_none());
+    let restart = catalog_request(&offer(&mut control, 19_008));
+    assert_ne!(restart.query, next.query);
+    assert!(restart.cursor.is_empty());
 }
 
 #[test]

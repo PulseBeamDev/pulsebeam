@@ -84,6 +84,17 @@ impl NativeState {
                 );
             }
         };
+        self.update_web_source(reference, source)
+    }
+
+    pub(super) fn update_web_source(
+        &mut self,
+        reference: u64,
+        source: Option<wire::Track>,
+    ) -> Result<Option<Change>, SignalingError> {
+        let Some(owned) = self.owned.get(&reference).filter(|owned| !owned.retiring) else {
+            return Ok(None);
+        };
         let source_revision = match owned.confirmed.as_ref().and_then(logical_state) {
             Some(old) if old.source == source => old.source_revision,
             Some(old) => old

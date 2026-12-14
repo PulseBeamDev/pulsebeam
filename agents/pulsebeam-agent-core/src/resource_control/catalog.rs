@@ -229,6 +229,13 @@ impl Query {
         }
         self.pages = self.pages.saturating_add(1);
         match page.progress {
+            Some(Progress::CoverageUnavailable(_)) => {
+                self.reset(now.checked_add(RESTART), true);
+                self.collecting = Some(CatalogView {
+                    view_revision: page.view_revision,
+                    records: Vec::new(),
+                });
+            }
             Some(Progress::Complete(_)) => {
                 let mut view = self.collecting.take().unwrap_or_else(|| CatalogView {
                     view_revision: page.view_revision,

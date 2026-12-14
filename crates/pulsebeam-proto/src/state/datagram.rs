@@ -499,6 +499,7 @@ fn valid_catalog_result(result: &ControlCatalogResult) -> bool {
                     && is_application_name(&page.room)
                     && match &page.progress {
                         Some(Progress::Complete(_)) => true,
+                        Some(Progress::CoverageUnavailable(_)) => page.records.is_empty(),
                         Some(Progress::NextCursor(cursor)) => {
                             (1..=MAX_CATALOG_CURSOR_BYTES).contains(&cursor.len())
                         }
@@ -1298,6 +1299,7 @@ mod tests {
             |p| p.room = "outside".into(),
             |p| p.view_revision = 0,
             |p| p.progress = None,
+            |p| p.progress = Some(Progress::CoverageUnavailable(Default::default())),
             |p| p.progress = Some(Progress::NextCursor(vec![])),
             |p| p.progress = Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES + 1])),
             |p| p.records.resize(MAX_CATALOG_ROWS + 1, p.records[0].clone()),

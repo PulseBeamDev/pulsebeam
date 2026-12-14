@@ -57,12 +57,14 @@ the HTTP owner's body limits and whole-document duplicate-key enforcement.
 ## Catalog reads
 
 Catalog queries and resource intents use distinct datagrams. A result echoes
-the exact query and request and carries whole records
-from one view revision, an opaque continuation or explicit completion, or a
-failure. The server rechecks current Discover authority and owner coverage for
-each page. Only explicit completion establishes absence. A lost response or
-invalid continuation does not establish absence. Catalog reads do not own
-forwarding resources or grant permission to subscribe.
+the exact query and request. Each page carries whole records from one view
+revision. Follow the opaque cursor until explicit completion. Only completion
+establishes absence.
+
+The edge rechecks Discover authority and owner coverage for each page. If a
+required owner has no admitted boot, the edge returns `CoverageUnavailable`
+without rows or a cursor. Discard the old cut and retry from the head. Catalog
+reads do not own forwarding resources or grant permission to subscribe.
 
 ## Prepared media reception and failure
 

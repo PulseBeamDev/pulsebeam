@@ -365,6 +365,11 @@ impl Routing {
             .filter(|member| *member != self.local)
     }
 
+    pub(super) fn missing_catalog_boot(&self) -> bool {
+        self.catalog_coverage_members()
+            .any(|member| !self.reads.contains_key(&member))
+    }
+
     pub(super) fn catalog_members(&self) -> impl Iterator<Item = Member> + '_ {
         self.reads.keys().copied()
     }

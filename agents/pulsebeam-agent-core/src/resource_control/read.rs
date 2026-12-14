@@ -162,6 +162,12 @@ impl Sources {
             .collect()
     }
 
+    pub(crate) fn recheck(&mut self, reference: u64, now: Duration) {
+        if let Some(read) = self.entries.get_mut(&reference) {
+            read.reset(Some(now));
+        }
+    }
+
     pub(crate) fn lookup(
         &mut self,
         reference: u64,

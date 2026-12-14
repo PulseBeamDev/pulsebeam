@@ -124,6 +124,7 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
             }
         }
         match page_one.progress.unwrap() {
+            Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),
             Progress::Complete(_) => {
                 complete = true;
                 break;

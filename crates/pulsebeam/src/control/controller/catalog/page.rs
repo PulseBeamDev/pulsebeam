@@ -184,6 +184,23 @@ impl CatalogRuntime {
         Ok(())
     }
 
+    pub(super) fn coverage_unavailable(
+        &mut self,
+        controller: &mut ControllerActor,
+        key: WatchKey,
+        watch: &mut Watch,
+    ) -> Result<(), wire::FailureCode> {
+        let empty = watch.page.start(&mut self.view_serial)?;
+        watch.build = None;
+        self.send_page(
+            controller,
+            key,
+            watch,
+            empty.result,
+            Progress::CoverageUnavailable(wire::control_catalog_page::CoverageUnavailable {}),
+        )
+    }
+
     pub(super) fn finish_page(
         &mut self,
         controller: &mut ControllerActor,
@@ -192,10 +209,7 @@ impl CatalogRuntime {
         more: bool,
         now: Instant,
     ) -> Result<(), wire::FailureCode> {
-        let Build {
-            position,
-            mut result,
-        } = watch
+        let Build { position, result } = watch
             .build
             .take()
             .ok_or(wire::FailureCode::InternalFailure)?;
@@ -220,6 +234,17 @@ impl CatalogRuntime {
         } else {
             Progress::Complete(Complete {})
         };
+        self.send_page(controller, key, watch, result, progress)
+    }
+
+    fn send_page(
+        &mut self,
+        controller: &mut ControllerActor,
+        key: WatchKey,
+        watch: &mut Watch,
+        mut result: wire::ControlCatalogResult,
+        progress: Progress,
+    ) -> Result<(), wire::FailureCode> {
         let Some(Outcome::Page(page)) = &mut result.outcome else {
             return Err(wire::FailureCode::InternalFailure);
         };

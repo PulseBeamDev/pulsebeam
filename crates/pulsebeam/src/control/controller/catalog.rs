@@ -602,6 +602,13 @@ impl CatalogRuntime {
             }
             watch.interest = Some(read_scope);
         }
+        if controller
+            .regional_routing
+            .as_ref()
+            .is_some_and(super::regional_routing::Routing::missing_catalog_boot)
+        {
+            return self.coverage_unavailable(controller, key, watch);
+        }
         if !expected.is_empty() && watch.remote.is_none() && self.regional.len() < REGIONAL_WATCHES
         {
             self.begin_remote(watch)?;

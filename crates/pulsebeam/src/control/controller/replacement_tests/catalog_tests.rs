@@ -617,6 +617,7 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
                     },
                 ));
                 match page.progress.unwrap() {
+                    Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),
                     Progress::Complete(_) => {
                         complete = true;
                         break;
@@ -716,6 +717,7 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
                     }),
             );
             match page.progress.unwrap() {
+                Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),
                 Progress::Complete(_) => {
                     complete = true;
                     break;
@@ -1257,6 +1259,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
                 }
             }
             match page.progress.unwrap() {
+                Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),
                 Progress::Complete(_) => return (participants, publications),
                 Progress::NextCursor(cursor) => {
                     request.request += 1;

@@ -838,8 +838,11 @@ message ControlCatalogPage {
     bytes next_cursor = 4;
     // All expected responders were covered, with no more rows at this cut.
     Complete complete = 5;
+    // A required owner has no admitted boot. Discard the cut; no rows or cursor.
+    CoverageUnavailable coverage_unavailable = 6;
   }
   message Complete {}
+  message CoverageUnavailable {}
 }
 
 // Complete presence and publication rows, never serialized fragments. Each

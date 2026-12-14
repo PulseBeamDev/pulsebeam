@@ -1029,8 +1029,6 @@ pub(super) fn reconcile(
                 continue;
             };
             if physical.offer != Some(offer) || physical.restart {
-                // A routed source can return with the same offer after the edge
-                // retired its binding. Only SID reuse needs the reset barrier.
                 session.payload_resources.remove(&resource);
                 match physical.state {
                     PayloadState::Active => {
@@ -2386,13 +2384,6 @@ impl Agent {
                                 == Some(physical.parameters);
                             if evaluates_current || retired_current {
                                 physical.clear_receiver();
-                            }
-                            if retired_current
-                                && confirmed.rejection.is_none()
-                                && matches!(&confirmed.value, Some(state::confirmed_state::Value::Absent(absent))
-                                    if absent.reason() == state::AbsenceReason::SourceEnded)
-                            {
-                                physical.restart = true;
                             }
                             if retired_current && physical.state == PayloadState::Active {
                                 physical.state = PayloadState::Closing;

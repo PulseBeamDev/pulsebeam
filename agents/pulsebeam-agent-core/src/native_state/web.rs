@@ -376,6 +376,7 @@ impl NativeState {
         };
         use wire::confirmed_state::Value;
         let mut rejection = None;
+        let mut withdrawn = None;
         let value = match outcome {
             Some(Outcome::Selector(_))
                 if !owned.retiring
@@ -430,6 +431,17 @@ impl NativeState {
                     || failure.code() != wire::FailureCode::ResourceGone
                 {
                     rejection = Some(failure);
+                } else if let Resource::ByteReception(selector) = &owned.resource
+                    && self.reference(&owned.resource) == Some(reference)
+                    && let Some(Declaration::Subscription(binding)) = &owned.sent.declaration
+                    && let Some((offer, logical)) =
+                        self.logical_offer(&Resource::LogicalData(selector.clone()))
+                    && logical
+                        .source
+                        .as_ref()
+                        .is_some_and(|track| track.publication_id == binding.publication_id)
+                {
+                    withdrawn = Some(offer.reference);
                 }
                 Some(Value::Absent(wire::AbsentState {
                     reason: reason.into(),
@@ -454,16 +466,20 @@ impl NativeState {
             }
             _ => return Ok(Vec::new()),
         };
-        Ok(self
-            .apply_owned(
-                reference,
-                wire::ConfirmedState {
-                    evaluated_revision: revision,
-                    value,
-                    rejection,
-                },
-            )?
-            .into_iter()
-            .collect())
+        let mut changes = Vec::new();
+        changes.extend(self.apply_owned(
+            reference,
+            wire::ConfirmedState {
+                evaluated_revision: revision,
+                value,
+                rejection,
+            },
+        )?);
+        if let Some(lookup) = withdrawn {
+            // Fence the old offer and any in-flight lookup before preparing another channel.
+            self.web.control.sources.recheck(lookup, now);
+            changes.extend(self.update_web_source(lookup, None)?);
+        }
+        Ok(changes)
     }
 }
