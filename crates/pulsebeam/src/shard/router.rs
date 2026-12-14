@@ -6,8 +6,8 @@ use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection, SourceFanout,
 };
 use crate::route::fabric::{
-    CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    ShardBinding, ShardOffer, relay::LiveRelays, subscriber::Subscriber,
+    CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, ShardBinding,
+    ShardOffer, relay::LiveRelays, subscriber::Subscriber,
 };
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
@@ -833,7 +833,7 @@ impl ShardRuntime {
                 return None;
             }
             if let Some(existing) = children.iter().find(|entry| entry.spec == child) {
-                return existing.binding.cutoff.is_live().then_some(child);
+                return (existing.binding.cutoff.id() == binding.cutoff.id()).then_some(child);
             }
             children.retain(|entry| entry.binding.cutoff.is_live());
             if children.len() >= MAX_BRANCHES {
@@ -1049,16 +1049,10 @@ impl ShardRuntime {
         &mut self,
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
-        image: NetworkPacket,
+        image: &crate::fabric::Packet,
         now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(pulsebeam_link::FabricIngress, NetworkPacket)> {
-        let NetworkPacket {
-            window,
-            position,
-            packet,
-            expires,
-            ..
-        } = image;
+    ) -> Option<pulsebeam_link::FabricIngress> {
+        let original = image.parent()?;
         let source = self.network_fabric_source(address)?;
         let FabricIngress::Network {
             children,
@@ -1071,27 +1065,17 @@ impl ShardRuntime {
         let index = media_repairs.iter().position(|repair| {
             repair.child.ingress() == ingress
                 && repair.child.parent.destination == address
-                && repair.child.window == window
-                && repair.child.position == position
-                && now < repair.child.expires
+                && repair.child.parent.window == Some(original.window)
+                && repair.child.position == image.position
+                && original.expires <= repair.child.expires
+                && image.live(now)
                 && repair.lifetime.is_live()
                 && children.iter().any(|parent| {
-                    parent.spec == repair.child.parent && parent.binding.cutoff.is_live()
+                    parent.spec == repair.child.parent
+                        && parent.binding.cutoff.id() == original.cutoff.id()
                 })
         })?;
-        let repair = media_repairs.swap_remove(index);
-        let parent = repair.child.parent;
-        Some((
-            parent.ingress,
-            NetworkPacket {
-                window: parent.window?,
-                expires: expires.min(repair.child.expires),
-                position,
-                packet,
-                capture: None,
-                omitted: None,
-            },
-        ))
+        Some(media_repairs.swap_remove(index).child.parent.ingress)
     }
 
     pub(super) fn observe_network_media_position(
@@ -1130,8 +1114,7 @@ impl ShardRuntime {
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
         now: pulsebeam_runtime::time::Instant,
-        arrival: pulsebeam_runtime::time::Instant,
-        image: NetworkPacket,
+        image: crate::fabric::SharedPacket,
     ) -> Result<Offers, Rejection> {
         let source = self
             .network_fabric_source(address)
@@ -1163,28 +1146,14 @@ impl ShardRuntime {
         if members.is_empty() && !(*wan_transit && input.window.is_some()) {
             return Err(Rejection::Binding);
         }
-        let NetworkPacket {
-            window,
-            position,
-            packet,
-            expires,
-            capture,
-            omitted,
-        } = image;
-        if input.window != Some(window) || !window.contains(position) {
+        let parent = image.parent().ok_or(Rejection::Binding)?;
+        if input.window != Some(parent.window)
+            || child.binding.cutoff.id() != parent.cutoff.id()
+            || !image.live(now)
+        {
             return Err(Rejection::Binding);
         }
-        let packet = crate::fabric::Packet::imported(
-            packet,
-            position,
-            arrival,
-            window,
-            child.binding.cutoff.clone(),
-            expires,
-        );
-        let admission = bound
-            .fanout
-            .offer_import(now, child.ingress, packet, omitted);
+        let admission = bound.fanout.offer_import(now, child.ingress, image);
         let (sequence, mut report) = match admission {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -1197,11 +1166,6 @@ impl ShardRuntime {
                 return Err(error);
             }
         };
-        if let Some(capture) = capture {
-            bound
-                .fanout
-                .attach_network_capture(sequence, child.ingress, arrival, capture);
-        }
         media_repairs.retain(|repair| {
             repair.child.position != sequence
                 && now < repair.child.expires

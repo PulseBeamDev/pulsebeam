@@ -327,9 +327,13 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
             local.image.clone(),
             local.position,
             local.arrival,
-            window,
-            cutoff,
-            local.arrival + age,
+            Parent {
+                window,
+                cutoff,
+                expires: local.arrival + age,
+                capture: None,
+                omitted: None,
+            },
         )
         .into()
     };

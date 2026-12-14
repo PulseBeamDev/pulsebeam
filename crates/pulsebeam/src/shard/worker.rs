@@ -207,7 +207,7 @@ pub(crate) enum ShardFrame {
     WanFeedback(Box<crate::link::wan_host::FeedbackRequest>),
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
-        image: crate::route::fabric::NetworkPacket,
+        image: crate::fabric::SharedPacket,
     },
 }
 
@@ -639,20 +639,13 @@ impl ShardWorker {
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
         for mut received in self.frame_batch.drain(..) {
-            let mut deliver_fabric = |ingress, image| {
-                if let Some(address) = crate::link::delivery_address(received.tag)
-                    .filter(|address| address.shard() == self.router.shard_id)
-                    && let Some(arrival) = self.router.clock_origin.checked_add(
-                        Duration::from_nanos(received.received_at.monotonic.as_nanos()),
-                    )
-                {
-                    self.core
-                        .on_network_fabric(address, ingress, now, arrival, image);
-                }
-            };
             match received.packet {
                 ShardFrame::FabricWanImage { ingress, image } => {
-                    deliver_fabric(ingress, image);
+                    if let Some(address) = crate::link::delivery_address(received.tag)
+                        .filter(|address| address.shard() == self.router.shard_id)
+                    {
+                        self.core.on_network_fabric(address, ingress, now, image);
+                    }
                     continue;
                 }
                 ShardFrame::WanFeedback(request) => {

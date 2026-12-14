@@ -8,10 +8,7 @@ use super::*;
 use crate::{
     entity::{ConnectionId, TrackKind},
     id::ShardId,
-    route::{
-        NodeRouteAddress, RouteId,
-        fabric::{NetworkPacket, local::Emission},
-    },
+    route::{NodeRouteAddress, RouteId, fabric::local::Emission},
 };
 
 impl Commands {
@@ -721,10 +718,11 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             else {
                 panic!("expected a single authenticated image on both destinations")
             };
-            assert!(std::ptr::eq(
-                first.packet.payload(),
-                second.packet.payload()
-            ));
+            assert!(std::ptr::eq(first.image.payload(), second.image.payload()));
+            assert_ne!(
+                first.parent().unwrap().cutoff.id(),
+                second.parent().unwrap().cutoff.id()
+            );
             let full = (0..4096)
                 .find_map(|_| {
                     other_tx
@@ -743,10 +741,11 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert_eq!(right.socket.counters().received_bytes - received, expected);
 
         assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
-            if ingress == child.ingress && bound == window && received == position
-                && packet.same_content(&original)
-                && packet.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len))
+            matches!(frame.packet, ShardFrame::FabricWanImage { ingress, image }
+            if ingress == child.ingress && image.position == position
+                && image.parent().is_some_and(|p| p.window == window && p.cutoff.id() == cutoff.id())
+                && image.image.same_content(&original)
+                && image.image.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len))
         );
     }
     assert!(activity.observed());
@@ -841,8 +840,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut frames = Vec::new();
     assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
     assert!(matches!(frames.pop().unwrap().packet,
-        ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
-        if ingress == repair.ingress() && bound == repair_window && received == position && packet.same_content(&original)));
+        ShardFrame::FabricWanImage { ingress, image }
+        if ingress == repair.ingress() && image.position == position
+        && image.parent().is_some_and(|p| p.window == window && p.cutoff.id() == cutoff.id() && p.expires == repair.expires)
+        && image.image.same_content(&original)));
     left.driver.retire(repair_send);
     repair_cutoff.fence();
     right.poll(now).unwrap();
@@ -928,8 +929,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     .unwrap();
     for ((_, wanted, position, _), frame) in positions.into_iter().zip(frames) {
         assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { image: NetworkPacket { window, position: received, .. }, .. }
-            if window == wanted && received == position)
+            matches!(frame.packet, ShardFrame::FabricWanImage { image, .. }
+            if image.parent().is_some_and(|p| p.window == wanted) && image.position == position)
         );
     }
     let queued_old = left
@@ -1071,8 +1072,8 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         if selected {
             assert!(
                 matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
-                if image.position == position && image.omitted == Some(run) && image.packet.same_content(&packet)
-                    && image.packet.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
+                if image.position == position && image.parent().is_some_and(|p| p.omitted == Some(run)) && image.image.same_content(&packet)
+                    && image.image.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
             );
         }
     }

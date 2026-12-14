@@ -527,6 +527,7 @@ impl RefreshInbox {
 )]
 pub(crate) type SharedPacket = Arc<Packet>;
 
+#[derive(Debug)]
 pub(crate) struct Packet {
     pub image: OwnedPacket,
     pub position: u64,
@@ -534,10 +535,13 @@ pub(crate) struct Packet {
     parent: Option<Parent>,
 }
 
-struct Parent {
-    window: pulsebeam_core::fabric::wan::Window,
-    cutoff: pulsebeam_link::BindingCutoff,
-    expires: Instant,
+#[derive(Debug)]
+pub(crate) struct Parent {
+    pub window: pulsebeam_core::fabric::wan::Window,
+    pub cutoff: pulsebeam_link::BindingCutoff,
+    pub expires: Instant,
+    pub capture: Option<pulsebeam_clock::deadline::Timing>,
+    pub omitted: Option<pulsebeam_core::fabric::wan::OmissionRun>,
 }
 
 impl Packet {
@@ -554,20 +558,18 @@ impl Packet {
         image: OwnedPacket,
         position: u64,
         arrival: Instant,
-        window: pulsebeam_core::fabric::wan::Window,
-        cutoff: pulsebeam_link::BindingCutoff,
-        expires: Instant,
+        parent: Parent,
     ) -> Self {
         Self {
             image,
             position,
             arrival,
-            parent: Some(Parent {
-                window,
-                cutoff,
-                expires,
-            }),
+            parent: Some(parent),
         }
+    }
+
+    pub(crate) fn parent(&self) -> Option<&Parent> {
+        self.parent.as_ref()
     }
 
     pub(crate) fn deadline(&self, age: std::time::Duration) -> Option<Instant> {

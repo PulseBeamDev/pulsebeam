@@ -238,7 +238,7 @@ async fn prove_regional_lanes() {
     assert!(matches!(
         received.pop().unwrap().packet,
         ShardFrame::FabricWanImage { ingress, image } if ingress.association == expected_ingress
-            && image.window == window && image.position == window.start() && image.packet.same_content(&packet)
+            && image.parent().is_some_and(|p| p.window == window) && image.position == window.start() && image.image.same_content(&packet)
     ));
 
     assert!(edge_control.is_ready() && router_control.is_ready());

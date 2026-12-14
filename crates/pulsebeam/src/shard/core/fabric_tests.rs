@@ -12,7 +12,7 @@ use crate::{
 
 #[test]
 fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
-    use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
+    use crate::route::fabric::LiveNetworkChild;
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::new_shard_update;
@@ -123,6 +123,13 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(installed.try_recv(), Ok(Some(child)));
     assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
+    assert_eq!(
+        execution.runtime.install_live_network_child(
+            child,
+            crate::link::wan_host::LiveBinding::without_refresh(adjacent.clone()),
+        ),
+        None
+    );
     let packet = || {
         FabricPacket::new(
             Header {
@@ -137,14 +144,22 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         .unwrap()
     };
     let position = (1 << 32) | 0x7fff;
-    let image = || NetworkPacket {
-        expires: now + std::time::Duration::from_millis(50),
-        window,
-        position,
-        omitted: None,
-        capture: None,
-        packet: packet(),
+    let received = |packet, window, position, cutoff| -> crate::fabric::SharedPacket {
+        crate::fabric::Packet::imported(
+            packet,
+            position,
+            now,
+            crate::fabric::Parent {
+                expires: now + std::time::Duration::from_millis(50),
+                window,
+                cutoff,
+                omitted: None,
+                capture: None,
+            },
+        )
+        .into()
     };
+    let image = || received(packet(), window, position, binding.clone());
     let timing = crate::route::fabric::WindowTiming {
         position,
         capture: pulsebeam_clock::deadline::Timing {
@@ -153,14 +168,11 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             quality: pulsebeam_clock::domain::Quality::Degraded,
         },
     };
-    assert_eq!(timing.capture_for(&image()), Some(timing.capture));
     assert_eq!(
-        timing.capture_for(&NetworkPacket {
-            position: 1,
-            ..image()
-        }),
-        None
+        timing.capture_for(position, &packet()),
+        Some(timing.capture)
     );
+    assert_eq!(timing.capture_for(1, &packet()), None);
     let inconsistent = crate::route::fabric::WindowTiming {
         capture: pulsebeam_clock::deadline::Timing {
             instant: pulsebeam_clock::time::GlobalInstant::from_nanos(1_000_000_000),
@@ -168,25 +180,25 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         },
         ..timing
     };
-    assert_eq!(inconsistent.capture_for(&image()), None);
-    let wrong = NetworkPacket {
-        expires: now + std::time::Duration::from_millis(50),
-        window,
-        position: 1,
-        omitted: None,
-        capture: None,
-        packet: packet(),
-    };
+    assert_eq!(inconsistent.capture_for(position, &packet()), None);
+    let wrong = received(packet(), window, 1, binding.clone());
+    let unrelated = received(packet(), window, position, adjacent.clone());
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, child.ingress, now, now, wrong),
+            .offer_live_network(destination, child.ingress, now, unrelated),
+        Err(crate::route::fabric::local::Rejection::Binding)
+    );
+    assert_eq!(
+        execution
+            .runtime
+            .offer_live_network(destination, child.ingress, now, wrong),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
     assert!(
         execution
             .runtime
-            .offer_live_network(destination, child.ingress, now, now, image())
+            .offer_live_network(destination, child.ingress, now, image())
             .is_ok()
     );
     let source = execution
@@ -204,7 +216,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, repair_ingress, now, now, image()),
+            .offer_live_network(destination, repair_ingress, now, image()),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
     let next_ssrc = std::num::NonZeroU32::new(0x0200_0000).unwrap();
@@ -220,32 +232,31 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         window: Some(next_window),
         ..child
     };
-    let next_image = |position, sequence| NetworkPacket {
-        expires: now + std::time::Duration::from_millis(50),
-        window: next_window,
-        position,
-        omitted: None,
-        capture: None,
-        packet: FabricPacket::new(
-            Header {
-                sequence,
-                ..packet().header()
-            },
-            &[],
-            std::sync::Arc::<[u8]>::from([2]),
+    let next_image = |position, sequence| {
+        received(
+            FabricPacket::new(
+                Header {
+                    sequence,
+                    ..packet().header()
+                },
+                &[],
+                std::sync::Arc::<[u8]>::from([2]),
+            )
+            .unwrap(),
+            next_window,
+            position,
+            adjacent.clone(),
         )
-        .unwrap(),
     };
     let mut receipt = writer.stage_live_network_child(
         3,
         next,
-        crate::link::wan_host::LiveBinding::without_refresh(adjacent),
+        crate::link::wan_host::LiveBinding::without_refresh(adjacent.clone()),
     );
     assert_eq!(
         execution.runtime.offer_live_network(
             destination,
             next.ingress,
-            now,
             now,
             next_image(next_start, 0x8000)
         ),
@@ -260,7 +271,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             .offer_live_network(
                 destination,
                 next.ingress,
-                now,
                 now,
                 next_image(next_start, 0x8000)
             )
@@ -282,7 +292,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 destination,
                 next.ingress,
                 now,
-                now,
                 next_image(next_start + 1, 0x8001)
             )
             .is_ok()
@@ -290,7 +299,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .offer_live_network(destination, child.ingress, now, now, image()),
+            .offer_live_network(destination, child.ingress, now, image()),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
 

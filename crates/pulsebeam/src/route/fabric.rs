@@ -68,42 +68,13 @@ pub(crate) fn capture_rate(
 impl WindowTiming {
     pub(crate) fn capture_for(
         self,
-        image: &NetworkPacket,
+        position: u64,
+        packet: &local::OwnedPacket,
     ) -> Option<pulsebeam_clock::deadline::Timing> {
-        let rate = capture_rate(image.window.profile())?;
-        (self.position == image.position
-            && rate.timestamp(self.capture.instant).ok()?.0 == image.packet.header().timestamp)
+        let rate = capture_rate(packet.header().profile)?;
+        (self.position == position
+            && rate.timestamp(self.capture.instant).ok()?.0 == packet.header().timestamp)
             .then_some(self.capture)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NetworkPacket {
-    pub(crate) expires: Instant,
-    pub(crate) window: pulsebeam_core::fabric::wan::Window,
-    pub(crate) position: u64,
-    pub(crate) packet: local::OwnedPacket,
-    pub(crate) omitted: Option<pulsebeam_core::fabric::wan::OmissionRun>,
-    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
-}
-
-impl From<pulsebeam_link::wan::Received<local::OwnedPacket, pulsebeam_core::fabric::wan::Window>>
-    for NetworkPacket
-{
-    fn from(
-        input: pulsebeam_link::wan::Received<
-            local::OwnedPacket,
-            pulsebeam_core::fabric::wan::Window,
-        >,
-    ) -> Self {
-        Self {
-            expires: Instant::from_std(input.expires),
-            window: input.route.descriptor(),
-            position: input.position,
-            packet: input.packet,
-            omitted: None,
-            capture: None,
-        }
     }
 }
 

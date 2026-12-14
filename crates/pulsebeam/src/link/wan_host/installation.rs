@@ -501,7 +501,7 @@ impl WanHost {
                 .all(|destination| destination.tx.is_live()),
             Route::Repair(repair) => {
                 let route = &repair.route;
-                route.tx.is_live() && Self::has_live_parent(&self.receives, route.parent, &route.tx)
+                route.tx.is_live() && route.parent.is_live()
             }
         };
         let rtx = match &route {

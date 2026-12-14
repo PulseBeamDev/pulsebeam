@@ -458,7 +458,6 @@ enum LiveIngress<'a> {
 
 struct Frozen {
     packet: SharedPacket,
-    capture: Option<pulsebeam_clock::deadline::Timing>,
     ready_at: Option<std::time::Instant>,
     live_ingress: Option<NonZeroU64>,
     interests_through: Option<u64>,
@@ -1049,7 +1048,6 @@ impl SourceFanout {
                 sequence,
                 Frozen {
                     packet,
-                    capture: None,
                     ready_at,
                     live_ingress: ingress,
                     interests_through,
@@ -1219,14 +1217,14 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         ingress: NonZeroU64,
-        packet: Packet,
-        omitted: Option<OmissionRun>,
+        packet: SharedPacket,
     ) -> Result<(u64, Offers), Rejection> {
         let sequence = packet.position;
+        let omitted = packet.parent().and_then(|parent| parent.omitted);
         self.offer_from(
             now,
             sequence,
-            packet.into(),
+            packet,
             LiveIngress::Network { ingress, omitted },
             None,
         )
@@ -1243,28 +1241,14 @@ impl SourceFanout {
         packet: OwnedPacket,
         omitted: Option<OmissionRun>,
     ) -> Result<(u64, Offers), Rejection> {
-        self.offer_import(
+        self.offer_from(
             now,
-            ingress,
-            Packet::local(packet, sequence, arrival),
-            omitted,
+            sequence,
+            Packet::local(packet, sequence, arrival).into(),
+            LiveIngress::Network { ingress, omitted },
+            None,
         )
-    }
-
-    pub(crate) fn attach_network_capture(
-        &mut self,
-        sequence: u64,
-        ingress: NonZeroU64,
-        arrival: Instant,
-        capture: pulsebeam_clock::deadline::Timing,
-    ) {
-        if let Some(frozen) = self.fates.get_mut(&sequence)
-            && frozen.live_ingress == Some(ingress)
-            && frozen.packet.arrival == arrival
-            && frozen.capture.is_none()
-        {
-            frozen.capture = Some(capture);
-        }
+        .map(|offers| (sequence, offers))
     }
 
     #[cfg(test)]
@@ -1452,7 +1436,9 @@ impl SourceFanout {
             }
         }
         let capture = frozen
-            .capture
+            .packet
+            .parent()
+            .and_then(|parent| parent.capture)
             .filter(|_| frozen.live_ingress == queued.ingress);
         let projected = OutputEvidence {
             mode: queued.selection,

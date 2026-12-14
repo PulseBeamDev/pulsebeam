@@ -246,39 +246,38 @@ impl ShardCore {
         address: crate::route::NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
         now: Instant,
-        arrival: Instant,
-        image: crate::route::fabric::NetworkPacket,
+        packet: crate::fabric::SharedPacket,
     ) {
-        let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
-        let (ingress, image) = if repair {
-            if image.window.profile() != pulsebeam_core::fabric::Profile::Data {
-                let Some(repaired) = self
-                    .execution
-                    .runtime
-                    .take_media_repair(address, ingress, image, now)
-                else {
-                    return;
-                };
-                repaired
-            } else {
-                return;
-            }
-        } else {
-            (ingress, image)
+        let Some(parent) = packet.parent() else {
+            return;
         };
-        let profile = image.packet.header().profile;
+        let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
+        let ingress = if repair {
+            let Some(live) = self
+                .execution
+                .runtime
+                .take_media_repair(address, ingress, &packet, now)
+            else {
+                return;
+            };
+            live
+        } else {
+            ingress
+        };
+        let arrival = packet.arrival;
+        let profile = packet.image.header().profile;
         let data = profile == pulsebeam_core::fabric::Profile::Data;
         #[cfg(feature = "sim")]
-        let wan_protected_bytes = image.packet.wan_received_bytes();
-        let position = image.position;
+        let wan_protected_bytes = packet.image.wan_received_bytes();
+        let position = packet.position;
         #[cfg(feature = "sim")]
-        let timestamp = image.packet.header().timestamp;
-        let omitted = image.omitted;
-        let capture = image.capture;
+        let timestamp = packet.image.header().timestamp;
+        let omitted = parent.omitted;
+        let capture = parent.capture;
         let result = self
             .execution
             .runtime
-            .offer_live_network(address, ingress, now, arrival, image);
+            .offer_live_network(address, ingress, now, packet);
         if let Ok(report) = result
             && let Some(source) = self.execution.runtime.network_fabric_source(address)
         {

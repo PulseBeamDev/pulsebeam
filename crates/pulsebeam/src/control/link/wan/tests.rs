@@ -12,7 +12,7 @@ use pulsebeam_link::{
 use crate::route::fabric::local::Emission;
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
-    route::{RouteId, fabric::NetworkPacket},
+    route::RouteId,
     shard_update::PublisherAnchor,
 };
 
@@ -361,8 +361,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut frames = Vec::new();
     assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window, position, packet: received, .. } }
-        if ingress == child.ingress && window == live_window && position == start && received.same_content(&packet))
+        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image }
+        if ingress == child.ingress && image.parent().is_some_and(|p| p.window == live_window)
+            && image.position == start && image.image.same_content(&packet))
     );
 
     let at = |offset| {
@@ -413,8 +414,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     assert_eq!(repaired.0, child.ingress);
-    assert_eq!(repaired.1.window, live_window);
-    assert!(repaired.1.packet.same_content(&expected));
+    assert_eq!(repaired.1.parent().unwrap().window, live_window);
+    assert!(repaired.1.image.same_content(&expected));
 
     assert!(live_cutoff.is_live());
 
@@ -680,8 +681,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(mailbox.try_recv_batch(&mut frames, 2), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image: NetworkPacket { window, position, .. }, .. }
-        if window == replacement_window && position == start)
+        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
+        if image.parent().is_some_and(|p| p.window == replacement_window) && image.position == start)
     );
     links.close_peer(peer);
     assert!(!relay_tx.try_send(Instant::now(), deadline, start, packet));
