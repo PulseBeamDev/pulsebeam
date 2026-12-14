@@ -1062,11 +1062,21 @@ impl LinkBranch {
         let tx = &self.tx;
         match &mut self.projection {
             LinkProjection::Whole => {
-                tx.send_live(now, packet, None);
+                let _sent = tx.send_live(now, packet, None);
+                #[cfg(feature = "sim")]
+                if _sent && let Some(parent) = packet.parent() {
+                    crate::sim_metrics::wan_repair::admitted(
+                        packet.image.header().profile,
+                        parent.ingress.association,
+                        packet.position,
+                        parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly,
+                        1,
+                    );
+                }
             }
             LinkProjection::Base(base) => base.send(now, tx, packet, proof),
             LinkProjection::Selected(demand, projection) => {
-                projection.project(
+                let _omitted = projection.project(
                     now,
                     tx,
                     demand.live(now),
@@ -1074,6 +1084,10 @@ impl LinkBranch {
                     proof,
                     |image, omitted| tx.send_live(now, image, omitted),
                 );
+                #[cfg(feature = "sim")]
+                if _omitted > 0 && packet.parent().is_some() {
+                    crate::sim_metrics::record_routing_counter("fabric_wan_relay_projected_runs");
+                }
             }
         }
     }

@@ -13,14 +13,8 @@ const MAX_PENDING: usize = 32;
 const MAX_REQUESTS: usize = 4096;
 
 type RequestKey = (NonZeroU32, NonZeroU64, NonZeroU64);
-pub(in crate::control::controller) enum Source {
-    Publisher(crate::link::wan_host::WanTx),
-    Relay(Box<crate::route::fabric::CompiledLiveRelay>),
-    Warm,
-}
-
 pub(in crate::control::controller) struct Grant {
-    pub(in crate::control::controller) path: Source,
+    pub(in crate::control::controller) output: Option<crate::link::wan_host::WanTx>,
     pub(in crate::control::controller) parent: ParentSend,
     pub(in crate::control::controller) expires: Instant,
 }
@@ -32,11 +26,10 @@ impl Grant {
 
     pub(in crate::control::controller) fn apply_target_demand(
         self,
-        actor: &mut crate::control::controller::ControllerActor,
         demand: super::super::target_demand::Demand,
         now: Instant,
     ) {
-        use crate::route::fabric::{LiveRelayChange, target_demand::VersionedUpdate};
+        use crate::route::fabric::target_demand::VersionedUpdate;
         if self.parent.window.profile() != pulsebeam_core::fabric::Profile::Vp9 {
             return;
         }
@@ -47,12 +40,8 @@ impl Grant {
             generation: demand.generation,
             update,
         };
-        match self.path {
-            Source::Publisher(tx) => tx.update_demand(update),
-            Source::Relay(route) => {
-                let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(*route, update));
-            }
-            Source::Warm => {}
+        if let Some(output) = self.output {
+            output.update_demand(update);
         }
     }
 }
@@ -153,7 +142,7 @@ mod tests {
             .repair_window(demand.position, NonZeroU32::new(2).unwrap())
             .unwrap();
         let grant = || Grant {
-            path: Source::Warm,
+            output: None,
             parent: ParentSend {
                 cutoff: cutoff.clone(),
                 window: live,

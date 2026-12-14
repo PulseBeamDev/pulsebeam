@@ -119,28 +119,6 @@ impl PublisherSendChange {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompiledLiveRelay {
-    pub input: LiveNetworkChild,
-    pub next: LiveNextHop,
-    pub tx: crate::link::wan_host::WanTx,
-}
-
-#[derive(Debug)]
-pub(crate) enum LiveRelayChange {
-    Install(CompiledLiveRelay),
-    Retire(CompiledLiveRelay),
-    Demand(CompiledLiveRelay, target_demand::VersionedUpdate),
-}
-
-impl LiveRelayChange {
-    pub(crate) fn route(&self) -> &CompiledLiveRelay {
-        match self {
-            Self::Install(route) | Self::Retire(route) | Self::Demand(route, _) => route,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct ShardOffer {
     pub binding: ShardBinding,
     pub interests_through: u64,

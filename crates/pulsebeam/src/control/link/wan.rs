@@ -116,6 +116,17 @@ struct RegionalReceive {
 }
 
 impl Receive {
+    // The host publishes one image, using its first live destination's cutoff.
+    fn publication_input(&self) -> Option<(LiveNetworkChild, BindingCutoff)> {
+        let live = self.live.as_ref()?;
+        let (_, tx) = self.bindings.iter().find(|(_, tx)| tx.is_live())?;
+        let input = live
+            .children
+            .iter()
+            .find(|child| crate::link::delivery_tag(child.destination) == tx.delivery_tag())?;
+        Some((*input, tx.cutoff()?))
+    }
+
     fn can_sample_projection(&self, now: Instant) -> bool {
         now < self.expires()
             && self.pending.is_none()
@@ -411,7 +422,6 @@ impl Links {
         &self,
         upstream: NetworkId,
         source: WanSourceWindow,
-        shard: ShardId,
         routed_window: Option<Window>,
         now: Instant,
     ) -> Option<(LiveNetworkChild, Instant, Option<Lineage>)> {
@@ -433,15 +443,8 @@ impl Links {
             {
                 return None;
             }
-            live.children.iter().find_map(|child| {
-                let tag = crate::link::delivery_tag(child.destination);
-                (child.destination.shard() == shard
-                    && receive
-                        .bindings
-                        .iter()
-                        .any(|(_, tx)| tx.is_live() && tx.delivery_tag() == tag))
-                .then_some((*child, receive.expires(), live.source.lineage))
-            })
+            let (input, _) = receive.publication_input()?;
+            Some((input, receive.expires(), live.source.lineage))
         };
         match routed_window {
             Some(window) => receives
@@ -462,7 +465,7 @@ impl Links {
         expires: Instant,
         renewable: bool,
         now: Instant,
-    ) -> Result<(BindingCutoff, wan_host::PendingTx), BindError> {
+    ) -> Result<(BindingCutoff, wan_host::PendingTx, crate::fabric::Source), BindError> {
         self.reap();
         let upstream = input.ingress.association;
         let window = input.window;
@@ -476,7 +479,6 @@ impl Links {
         if peer == upstream
             || renewable != live.path.routed()
             || (live.path.routed() && live.source.lineage.is_none())
-            || !live.children.contains(&input)
             || ack.rtx.is_some() != live.rtx.is_some()
             || ack.room != live.source.room
             || ack.publication != input.publication
@@ -489,16 +491,11 @@ impl Links {
         if now >= expires {
             return Err(BindError::Closed);
         }
-        let tag = crate::link::delivery_tag(input.destination);
-        let parent = receive
-            .bindings
-            .iter()
-            .find_map(|(_, tx)| {
-                (tx.is_live() && tx.delivery_tag() == tag)
-                    .then(|| tx.cutoff())
-                    .flatten()
-            })
+        let (_, parent) = receive
+            .publication_input()
+            .filter(|(child, _)| *child == input)
             .ok_or(BindError::Closed)?;
+        let source = live.publication.publisher().source();
         let expected = Window::new(
             window.profile(),
             window.start(),
@@ -530,7 +527,7 @@ impl Links {
             rtx: ack.rtx,
             feedback: None,
         };
-        self.stage_wan_send(
+        let (cutoff, pending) = self.stage_wan_send(
             peer,
             expected,
             acknowledged,
@@ -540,8 +537,9 @@ impl Links {
             } else {
                 wan_host::SendPolicy::Fixed
             },
-            Some(wan_host::SendParent::Transit(Box::new(upstream))),
-        )
+            Some(wan_host::SendParent::transit(upstream)),
+        )?;
+        Ok((cutoff, pending, source))
     }
 
     pub(in crate::control) fn stage_wan_repair_transport(

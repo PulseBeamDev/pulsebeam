@@ -100,7 +100,7 @@ impl PublisherSends {
         incarnation: std::num::NonZeroU64,
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
-        use super::super::media_repair::{Grant, Source};
+        use super::super::media_repair::Grant;
         let entry = self.entries.get(&label)?;
         let Phase::Installed(route) = &entry.phase else {
             return None;
@@ -117,7 +117,7 @@ impl PublisherSends {
             return None;
         }
         Some(Grant {
-            path: Source::Publisher(route.tx.clone()),
+            output: Some(route.tx.clone()),
             parent: ParentSend {
                 cutoff: entry.cutoff.clone(),
                 window,

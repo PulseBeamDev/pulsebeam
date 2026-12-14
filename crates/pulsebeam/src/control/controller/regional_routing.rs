@@ -496,7 +496,7 @@ impl Routing {
                             grant.expires(),
                         );
                     }
-                    grant.apply_target_demand(actor, demand, now);
+                    grant.apply_target_demand(demand, now);
                 }
             }
         }

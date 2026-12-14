@@ -303,7 +303,7 @@ impl Transit {
             return None;
         }
         Some(media_repair::Grant {
-            path: media_repair::Source::Warm,
+            output: None,
             parent: ParentSend {
                 cutoff: output.cutoff.clone(),
                 window: leg.child.window,

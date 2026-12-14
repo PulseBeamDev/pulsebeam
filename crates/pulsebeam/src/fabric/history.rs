@@ -32,6 +32,7 @@ pub(crate) enum PeerProof {
 }
 
 impl PeerProof {
+    #[cfg(test)]
     pub(crate) fn resolve(
         profile: Profile,
         context: &SourceContext,

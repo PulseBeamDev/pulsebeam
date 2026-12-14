@@ -148,11 +148,6 @@ impl ShardUpdateApplication {
             for update in delta.publisher_sends.drain(..) {
                 execution.update_publisher_send(update);
             }
-            for update in delta.fabric_relays.drain(..) {
-                let _ = update
-                    .result
-                    .send(execution.update_live_relay(update.change));
-            }
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
             }

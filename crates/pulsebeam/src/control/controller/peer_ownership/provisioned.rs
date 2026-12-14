@@ -801,7 +801,7 @@ impl Association {
                 demand,
                 grant.expires,
             );
-            grant.apply_target_demand(actor, demand, now);
+            grant.apply_target_demand(demand, now);
         }
     }
 
@@ -1670,13 +1670,9 @@ impl ControllerActor {
                     }
                     if let Some((input, expires, _)) = demanded
                         .then(|| {
-                            self.links.as_ref()?.wan_transit_input(
-                                network,
-                                source,
-                                wan_transit::SHARD,
-                                None,
-                                now,
-                            )
+                            self.links
+                                .as_ref()?
+                                .wan_transit_input(network, source, None, now)
                         })
                         .flatten()
                     {

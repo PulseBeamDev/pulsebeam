@@ -22,7 +22,7 @@ use pulsebeam_runtime::{
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::{
-    fabric::{Packet, PeerProof, SharedPacket, observe_descriptor, spatial_filtered_marker},
+    fabric::{Packet, SharedPacket, observe_descriptor, spatial_filtered_marker},
     keys::ParticipantHandle,
     rtp::fabric_egress::OutputEvidence,
 };
@@ -299,19 +299,6 @@ impl SourceEvidence {
         observe_descriptor(&mut self.context, &mut self.frames, sequence, raw)
             .map_err(|()| Rejection::InvalidDescriptor)
     }
-
-    fn peer_proof(
-        &mut self,
-        emission: Emission,
-        evidence: Option<&(Qualified, FrameStatus)>,
-    ) -> PeerProof {
-        PeerProof::resolve(
-            emission.profile(),
-            &self.context,
-            &mut self.frames,
-            evidence,
-        )
-    }
 }
 
 fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) -> bool {
@@ -337,7 +324,6 @@ struct Frozen {
     live_ingress: Option<NonZeroU64>,
     interests_through: Option<u64>,
     omitted: Option<OmissionRun>,
-    proof: PeerProof,
 }
 
 /// A live position validated by the installed source owner. Every branch
@@ -358,10 +344,6 @@ impl LiveWork {
             arrival: packet.arrival,
             expires_at: packet.live_deadline()?,
         })
-    }
-
-    pub(super) fn for_packet(self, packet: &Packet) -> Option<Self> {
-        Self::new(self.high, packet)
     }
 
     pub(crate) fn sequence(self) -> u64 {
@@ -389,7 +371,6 @@ pub(crate) struct Transit<'a> {
     pub(crate) interests_through: Option<u64>,
     pub work: LiveWork,
     pub packet: &'a SharedPacket,
-    pub(crate) proof: &'a PeerProof,
     pub ready_at: Option<std::time::Instant>,
 }
 
@@ -807,11 +788,6 @@ impl SourceFanout {
             original.and_then(|frozen| frozen.interests_through)
         };
         if new_live {
-            let proof = self
-                .evidence
-                .as_mut()
-                .map(|source| source.peer_proof(self.emission, qualified.as_ref()))
-                .unwrap_or_default();
             self.retire_before(oldest);
             self.fates.insert(
                 sequence,
@@ -821,7 +797,6 @@ impl SourceFanout {
                     live_ingress: ingress,
                     interests_through,
                     omitted,
-                    proof,
                 },
             );
         } else if protected_omissions
@@ -955,9 +930,6 @@ impl SourceFanout {
                     &mut report,
                 );
             }
-            if let Some(frozen) = self.fates.get_mut(&position) {
-                frozen.proof = evidence.peer_proof(self.emission, qualified.as_ref());
-            }
         }
         report
     }
@@ -1041,27 +1013,11 @@ impl SourceFanout {
     }
 
     pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {
-        self.transit_image(self.fates.get(&sequence)?)
-    }
-
-    pub(crate) fn network_transit(
-        &self,
-        sequence: u64,
-        ingress: NonZeroU64,
-    ) -> Option<Transit<'_>> {
         let frozen = self.fates.get(&sequence)?;
-        if frozen.live_ingress != Some(ingress) {
-            return None;
-        }
-        self.transit_image(frozen)
-    }
-
-    fn transit_image<'a>(&self, frozen: &'a Frozen) -> Option<Transit<'a>> {
         Some(Transit {
             interests_through: frozen.interests_through,
             work: LiveWork::new(self.high?, &frozen.packet)?,
             packet: &frozen.packet,
-            proof: &frozen.proof,
             ready_at: frozen.ready_at,
         })
     }

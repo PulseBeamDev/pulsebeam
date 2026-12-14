@@ -608,13 +608,8 @@ impl Receives {
                     installed.last_sent_permit = Some(offer.issued_ms);
                 }
                 if !children.is_empty()
-                    && let Some((input, deadline, Some(lineage))) = links.wan_transit_input(
-                        upstream.network,
-                        source,
-                        wan_transit::SHARD,
-                        Some(window),
-                        now,
-                    )
+                    && let Some((input, deadline, Some(lineage))) =
+                        links.wan_transit_input(upstream.network, source, Some(window), now)
                     && let Some(lineage) = lineage.extend(local_member.node)
                 {
                     for lease in children {

@@ -164,8 +164,7 @@ fn network_wrap_and_duplicate_parents_preserve_exact_ingress() {
             .duplicates,
         1
     );
-    assert!(fanout.network_transit(anchor, alternate).is_none());
-    assert!(fanout.network_transit(anchor, original).is_some());
+    assert_eq!(fanout.fates[&anchor].live_ingress, Some(original));
     assert_eq!(
         fanout
             .offer_network(now, now, anchor, alternate, packet(0, b"next"))
@@ -179,8 +178,7 @@ fn network_wrap_and_duplicate_parents_preserve_exact_ingress() {
         Err(Rejection::Stale)
     );
     let next = anchor.saturating_add(1);
-    assert!(fanout.network_transit(next, original).is_none());
-    assert!(fanout.network_transit(next, alternate).is_some());
+    assert_eq!(fanout.fates[&next].live_ingress, Some(alternate));
     let delivered = fanout.admit_with_evidence(
         now,
         branch,
@@ -365,18 +363,23 @@ fn write_dd_test_packet(
 
 #[test]
 fn protection_requires_qualified_h264_base_packets() {
-    let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
-    let mut fanout = SourceFanout::new(emission);
-    let now = Instant::now();
+    use crate::fabric::PeerProof;
+    let mut source = SourceEvidence::default();
     let mut writer = DependencyDescriptorWriter::new();
-    let base = dd_test_packet(&mut writer, 100, 10, true, false);
-    let enhanced = dd_test_packet(&mut writer, 101, 11, false, true);
-    for (position, image) in [(100, base), (101, enhanced), (102, packet(102, b"no DD"))] {
-        fanout.offer(now, now, position, image).unwrap();
-    }
-    let base = fanout.transit(100).unwrap().proof;
-    let enhancement = fanout.transit(101).unwrap().proof;
-    let unknown = fanout.transit(102).unwrap().proof;
+    let mut resolve = |position, image| {
+        let evidence = source
+            .qualify_position(position, &image, None, None)
+            .unwrap();
+        PeerProof::resolve(
+            Profile::H264,
+            &source.context,
+            &mut source.frames,
+            evidence.as_ref(),
+        )
+    };
+    let base = &resolve(100, dd_test_packet(&mut writer, 100, 10, true, false));
+    let enhancement = &resolve(101, dd_test_packet(&mut writer, 101, 11, false, true));
+    let unknown = &resolve(102, packet(102, b"no DD"));
     assert!(base.is_base());
     assert!(matches!(enhancement, PeerProof::Enhancement(_)));
     assert!(matches!(unknown, PeerProof::Unknown));
@@ -691,6 +694,7 @@ fn vp9_picture_marker_follows_the_highest_retained_spatial_frame() {
 
 #[test]
 fn wan_projection_flushes_unproved_or_oversized_runs() {
+    use crate::fabric::PeerProof;
     use crate::{
         link::wan_host::SendFixture,
         route::fabric::{relay::SendProjection, target_demand::Projection},
@@ -743,7 +747,6 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
     };
     let requested = demand(90);
     let mut projection = SendProjection::default();
-    let mut admissions = LiveAdmissions::default();
     let held: std::sync::Arc<[u8]> = vec![1; 100].into();
     let mut offer = |position, excluded: bool, length, requested| {
         let packet = FabricPacket::new(
@@ -765,20 +768,23 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
         )
         .unwrap();
         let packet: SharedPacket = Packet::local(packet, position, now).into();
-        let work = LiveWork::new(position, &packet).unwrap();
-        let transit = Transit {
-            interests_through: None,
-            work,
-            packet: &packet,
-            proof: if excluded {
+        let mut report = Offers::default();
+        report.omitted = projection.project(
+            now,
+            &tx,
+            requested,
+            &packet,
+            if excluded {
                 &proof
             } else {
                 &PeerProof::Unknown
             },
-            ready_at: None,
-        };
-        let mut report = Offers::default();
-        projection.offer(now, &tx, &mut admissions, requested, &transit, &mut report);
+            |packet, run| {
+                let sent = tx.send_live(now, packet, run);
+                report.enqueued += usize::from(sent);
+                sent
+            },
+        );
         report
     };
     offer(100, false, 100, requested);

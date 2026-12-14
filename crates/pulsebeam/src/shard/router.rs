@@ -6,8 +6,8 @@ use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, Offers, Rejection, SourceFanout,
 };
 use crate::route::fabric::{
-    CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, ShardBinding,
-    ShardOffer, relay::LiveRelays, subscriber::Subscriber,
+    CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, ShardBinding, ShardOffer,
+    subscriber::Subscriber,
 };
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
@@ -156,7 +156,6 @@ enum FabricIngress {
         media_repairs: Vec<NetworkMediaRepair>,
         last_ingress: NonZeroU64,
         wan_transit: bool,
-        relays: LiveRelays,
     },
 }
 
@@ -895,7 +894,6 @@ impl ShardRuntime {
                         media_repairs: Vec::new(),
                         last_ingress: NonZeroU64::MIN,
                         wan_transit: plan.wan_transit,
-                        relays: LiveRelays::default(),
                     },
                     fanout,
                     direct_publisher: None,
@@ -917,19 +915,6 @@ impl ShardRuntime {
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
     }
 
-    #[cfg(feature = "sim")]
-    pub(super) fn transit_source(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_sources.get(&source).is_some_and(|bound| {
-            matches!(
-                &bound.ingress,
-                FabricIngress::Network {
-                    wan_transit: true,
-                    ..
-                }
-            )
-        })
-    }
-
     pub(super) fn is_shard_fabric_source(&self, source: FabricSourceHandle) -> bool {
         self.fabric_sources
             .get(&source)
@@ -949,70 +934,6 @@ impl ShardRuntime {
         let handle = FabricLocalBranch { source, branch };
         self.fabric_handoff_owner(handle, member)?;
         Some(handle)
-    }
-
-    pub(super) fn install_live_relay(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        compiled: CompiledLiveRelay,
-    ) -> bool {
-        let Some(source) = self
-            .network_fabric_source(compiled.input.destination)
-            .and_then(|source| self.fabric_sources.get_mut(&source))
-        else {
-            return false;
-        };
-        let FabricIngress::Network {
-            children, relays, ..
-        } = &mut source.ingress
-        else {
-            return false;
-        };
-        if !children
-            .iter()
-            .any(|child| child.spec == compiled.input && child.binding.cutoff.is_live())
-            || compiled.input.ingress.association == compiled.next.peer
-        {
-            return false;
-        }
-        relays.install(now, compiled)
-    }
-
-    pub(super) fn apply_relay_demand(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        route: &CompiledLiveRelay,
-        update: crate::route::fabric::target_demand::VersionedUpdate,
-    ) -> bool {
-        let Some(source) = self
-            .network_fabric_source(route.input.destination)
-            .and_then(|source| self.fabric_sources.get_mut(&source))
-        else {
-            return false;
-        };
-        let FabricIngress::Network {
-            children, relays, ..
-        } = &mut source.ingress
-        else {
-            return false;
-        };
-        children
-            .iter()
-            .any(|child| child.spec == route.input && child.binding.cutoff.is_live())
-            && relays.apply_demand(now, route, update)
-    }
-
-    pub(super) fn retire_live_relay(&mut self, relay: &CompiledLiveRelay) -> bool {
-        if relay.tx.is_live() {
-            return false;
-        }
-        if let Some(source) = self.network_fabric_source(relay.input.destination)
-            && let Some(bound) = self.fabric_sources.get_mut(&source)
-            && let FabricIngress::Network { relays, .. } = &mut bound.ingress
-        {
-            relays.retire(relay);
-        }
-        true
     }
 
     pub(super) fn install_media_repair_child(
@@ -1144,9 +1065,7 @@ impl ShardRuntime {
             .ok_or(Rejection::Binding)?;
         let FabricIngress::Network {
             children,
-            wan_transit,
             media_repairs,
-            relays,
             ..
         } = &mut bound.ingress
         else {
@@ -1168,11 +1087,11 @@ impl ShardRuntime {
         {
             return Err(Rejection::Binding);
         }
-        if child.binding.source.is_some() && !*wan_transit {
+        if child.binding.source.is_some() {
             return Ok(Offers::default());
         }
         let admission = bound.fanout.offer_import(now, child.ingress, image);
-        let (sequence, mut report) = match admission {
+        let (sequence, report) = match admission {
             Ok(admitted) => admitted,
             Err(error) => {
                 if error == Rejection::Conflict {
@@ -1189,9 +1108,6 @@ impl ShardRuntime {
                 && now < repair.child.expires
                 && repair.lifetime.is_live()
         });
-        if let Some(frozen) = bound.fanout.network_transit(sequence, child.ingress) {
-            relays.offer(now, input, frozen, &mut report);
-        }
         Ok(report)
     }
 
@@ -1209,12 +1125,10 @@ impl ShardRuntime {
                 FabricIngress::Network {
                     children,
                     media_repairs,
-                    relays,
                     ..
                 } => {
                     children.retain(|child| child.spec.destination != address);
                     media_repairs.retain(|repair| repair.child.parent.destination != address);
-                    relays.retire_input(address);
                 }
                 _ => {}
             }

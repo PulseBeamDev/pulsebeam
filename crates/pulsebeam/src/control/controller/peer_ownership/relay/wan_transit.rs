@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
+use pulsebeam_link::{BindingCutoff, NetworkId};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
@@ -14,8 +14,8 @@ use crate::{
         ownership::{observations::EndpointFact, receipt::Authority},
     },
     entity::EndpointKey,
-    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx},
-    route::fabric::{CompiledLiveRelay, LiveNetworkChild, LiveNextHop, LiveRelayChange},
+    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, WanTx},
+    route::fabric::LiveNetworkChild,
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -54,6 +54,7 @@ pub(in crate::control) struct Sends {
 }
 
 struct Entry {
+    peer: NetworkId,
     input: LiveNetworkChild,
     ack: WanLiveRouteAck,
     expires: Instant,
@@ -63,9 +64,9 @@ struct Entry {
 }
 
 enum Phase {
-    Host(PendingTx),
-    Shard(CompiledLiveRelay, oneshot::Receiver<bool>),
-    Active(CompiledLiveRelay),
+    Host(PendingTx, crate::fabric::Source),
+    Installing(WanTx, oneshot::Receiver<bool>),
+    Active(WanTx),
 }
 
 impl Sends {
@@ -80,14 +81,13 @@ impl Sends {
         interval: Duration,
     ) -> Option<(LiveNetworkChild, Instant)> {
         let entry = self.entries.get_mut(&ack.window.ssrc())?;
-        let Phase::Active(route) = &entry.phase else {
+        let Phase::Active(tx) = &entry.phase else {
             return None;
         };
         if entry.ack != ack
             || now < entry.next_path_announcement
             || now >= entry.expires
-            || !entry.cutoff.is_live()
-            || !route.tx.is_live()
+            || !tx.is_live()
         {
             return None;
         }
@@ -112,24 +112,23 @@ impl Sends {
         incarnation: std::num::NonZeroU64,
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
-        use super::super::media_repair::{Grant, Source};
+        use super::super::media_repair::Grant;
         use crate::link::wan_host::ParentSend;
         let entry = self.entries.get(&label)?;
-        let Phase::Active(route) = &entry.phase else {
+        let Phase::Active(tx) = &entry.phase else {
             return None;
         };
         let window = entry.ack.window;
-        if route.next.peer != peer
-            || route.input.incarnation != incarnation
+        if entry.peer != peer
+            || entry.input.incarnation != incarnation
             || window.profile() == pulsebeam_core::fabric::Profile::Data
             || now >= entry.expires
-            || !entry.cutoff.is_live()
-            || !route.tx.is_live()
+            || !tx.is_live()
         {
             return None;
         }
         Some(Grant {
-            path: Source::Relay(Box::new(route.clone())),
+            output: Some(tx.clone()),
             parent: ParentSend {
                 cutoff: entry.cutoff.clone(),
                 window,
@@ -187,7 +186,8 @@ impl Sends {
                     && entry.ack == ack
                     && now < entry.expires.min(expires)
                     && entry.cutoff.is_live()
-                    && entry.advance(actor, peer)
+                    && entry.peer == peer
+                    && entry.advance()
                     && (!routed || entry.renew(now, expires))
             });
             if !keep {
@@ -205,18 +205,19 @@ impl Sends {
             if now >= expires || self.used.contains(&ssrc) {
                 continue;
             }
-            if let Ok((cutoff, pending)) =
+            if let Ok((cutoff, pending, source)) =
                 links.stage_wan_relay_transport(peer, input, ack, expires, routed, now)
             {
                 self.used.insert(ssrc);
                 self.entries.insert(
                     ssrc,
                     Entry {
+                        peer,
                         input,
                         ack,
                         expires,
                         cutoff,
-                        phase: Phase::Host(pending),
+                        phase: Phase::Host(pending, source),
                         next_path_announcement: now,
                     },
                 );
@@ -234,9 +235,9 @@ impl Drop for Entry {
 impl Entry {
     fn renew(&mut self, now: Instant, expires: Instant) -> bool {
         match &self.phase {
-            Phase::Host(_) => return expires >= self.expires,
-            Phase::Shard(route, _) | Phase::Active(route) => {
-                if !route.tx.renew(now, expires) {
+            Phase::Host(..) => return expires >= self.expires,
+            Phase::Installing(tx, _) | Phase::Active(tx) => {
+                if !tx.renew(now, expires) {
                     return false;
                 }
             }
@@ -245,33 +246,20 @@ impl Entry {
         true
     }
 
-    fn advance(&mut self, actor: &mut ControllerActor, peer: NetworkId) -> bool {
+    fn advance(&mut self) -> bool {
         match &mut self.phase {
-            Phase::Host(pending) => match pending.poll() {
+            Phase::Host(pending, source) => match pending.poll() {
                 Poll::Pending => true,
                 Poll::Ready(None) => false,
                 Poll::Ready(Some(tx)) => {
-                    let route = CompiledLiveRelay {
-                        input: self.input,
-                        next: LiveNextHop {
-                            peer,
-                            key: NodeRouteKey::from_bytes(
-                                self.ack.window.ssrc().get().to_be_bytes(),
-                            ),
-                        },
-                        tx,
-                    };
-                    let Some(receipt) =
-                        actor.stage_fabric_relay_change(LiveRelayChange::Install(route.clone()))
-                    else {
-                        return false;
-                    };
-                    self.phase = Phase::Shard(route, receipt);
+                    let (result, receipt) = oneshot::channel();
+                    source.export(tx.clone(), result);
+                    self.phase = Phase::Installing(tx, receipt);
                     true
                 }
             },
-            Phase::Shard(route, receipt) => match receipt.try_recv() {
-                Ok(true) => {
+            Phase::Installing(tx, receipt) => match receipt.try_recv() {
+                Ok(true) if tx.is_live() => {
                     #[cfg(feature = "sim")]
                     if self.ack.window.profile() == pulsebeam_core::fabric::Profile::Opaque {
                         crate::sim_metrics::record_wan_data_send(
@@ -280,13 +268,13 @@ impl Entry {
                             self.cutoff.clone(),
                         );
                     }
-                    self.phase = Phase::Active(route.clone());
+                    self.phase = Phase::Active(tx.clone());
                     true
                 }
                 Err(oneshot::error::TryRecvError::Empty) => true,
                 _ => false,
             },
-            Phase::Active(route) => route.tx.is_live(),
+            Phase::Active(tx) => tx.is_live(),
         }
     }
 
@@ -294,9 +282,6 @@ impl Entry {
         self.cutoff.fence();
         if let Some(links) = &mut actor.links {
             links.retire_wan_send(&self.cutoff);
-        }
-        if let Phase::Shard(route, _) | Phase::Active(route) = &self.phase {
-            let _ = actor.stage_fabric_relay_change(LiveRelayChange::Retire(route.clone()));
         }
     }
 }

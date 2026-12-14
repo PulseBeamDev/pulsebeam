@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::fabric::{LiveNetworkChild, LiveRelayChange};
+use crate::route::fabric::LiveNetworkChild;
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
@@ -247,12 +247,6 @@ pub(crate) struct UpdatePublisherSend {
 }
 
 #[derive(Debug)]
-pub(crate) struct UpdateLiveRelay {
-    pub change: LiveRelayChange,
-    pub result: oneshot::Sender<bool>,
-}
-
-#[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
@@ -268,7 +262,6 @@ pub(crate) struct ShardUpdate {
     pub viewer_projections: Vec<SampleViewerProjection>,
     pub publisher_interests: Vec<PublisherInterest>,
 
-    pub fabric_relays: Vec<UpdateLiveRelay>,
     pub publisher_sends: Vec<UpdatePublisherSend>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
@@ -290,7 +283,6 @@ impl ShardUpdate {
             viewer_projections: Vec::new(),
             publisher_interests: Vec::new(),
 
-            fabric_relays: Vec::new(),
             publisher_sends: Vec::new(),
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
@@ -308,7 +300,6 @@ impl ShardUpdate {
             && self.source_anchors.is_empty()
             && self.viewer_projections.is_empty()
             && self.publisher_interests.is_empty()
-            && self.fabric_relays.is_empty()
             && self.publisher_sends.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
@@ -328,10 +319,6 @@ impl ShardUpdate {
                 .iter()
                 .all(|install| install.child.parent.destination.shard() == shard)
             && self
-                .fabric_relays
-                .iter()
-                .all(|update| update.change.route().input.destination.shard() == shard)
-            && self
                 .publisher_sends
                 .iter()
                 .all(|update| update.change.route().shard == shard)
@@ -349,25 +336,6 @@ pub(crate) struct ShardUpdateWriter {
 impl ShardUpdateWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    pub(crate) fn stage_live_relay(
-        &mut self,
-        generation: u64,
-        change: LiveRelayChange,
-    ) -> oneshot::Receiver<bool> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || change.route().input.destination.shard() != self.shard
-        {
-            pulsebeam_runtime::fatal!("a Fabric relay update must target its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .fabric_relays
-            .push(UpdateLiveRelay { change, result });
-        receipt
     }
 
     pub(crate) fn stage_live_network_child(

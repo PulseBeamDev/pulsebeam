@@ -2,8 +2,8 @@ mod receives;
 mod sends;
 
 pub(super) use receives::RepairReceives;
+pub(in crate::control::controller) use sends::Grant;
 pub(super) use sends::RepairRequests;
-pub(in crate::control::controller) use sends::{Grant, Source};
 
 use std::num::{NonZeroU32, NonZeroU64};
 

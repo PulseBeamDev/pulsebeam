@@ -3337,21 +3337,6 @@ impl ControllerActor {
         Some(receipt)
     }
 
-    fn stage_fabric_relay_change(
-        &mut self,
-        change: crate::route::fabric::LiveRelayChange,
-    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<bool>> {
-        let shard = change.route().input.destination.shard();
-        let update = self.updates.get_mut(shard.index())?;
-        if update.is_closed() {
-            return None;
-        }
-        let receipt = update.stage_live_relay(self.lifecycle.next_generation(), change);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        Some(receipt)
-    }
-
     fn stage_participant_at(
         &mut self,
         shard: ShardId,

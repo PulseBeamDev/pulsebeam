@@ -258,18 +258,6 @@ impl ShardCore {
                         "ingress",
                     );
                 }
-                #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::Opus
-                    && self.execution.runtime.transit_source(source)
-                {
-                    crate::sim_metrics::wan_repair::admitted(
-                        profile,
-                        ingress.association,
-                        position,
-                        repair,
-                        report.enqueued,
-                    );
-                }
                 if let Some(interest) = self
                     .execution
                     .runtime
@@ -729,23 +717,6 @@ impl ShardExecution {
             },
         );
         let _ = sample.result.send(result);
-    }
-
-    pub(super) fn update_live_relay(
-        &mut self,
-        change: crate::route::fabric::LiveRelayChange,
-    ) -> bool {
-        use crate::route::fabric::LiveRelayChange;
-        match change {
-            LiveRelayChange::Install(relay) => {
-                self.runtime.install_live_relay(Instant::now(), relay)
-            }
-            LiveRelayChange::Retire(relay) => self.runtime.retire_live_relay(&relay),
-            LiveRelayChange::Demand(route, demand) => {
-                self.runtime
-                    .apply_relay_demand(Instant::now(), &route, demand)
-            }
-        }
     }
 
     pub(super) fn install_live_network_child(
