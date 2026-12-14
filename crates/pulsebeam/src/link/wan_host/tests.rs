@@ -318,48 +318,50 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     let dd = ExtensionKind::DependencyDescriptor;
     let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
     let authority = NonZeroU64::MIN;
-    let stage = |commands: &Commands, control: &mut LinkControl<ShardFrame>, window: Window| {
-        let mut fabric = crate::fabric::Control::new();
-        let mut spawned = fabric.capture_publication_actor();
-        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
-        let emission = Emission::new(Profile::H264, &[dd]).unwrap();
-        let owner =
-            crate::fabric::Import::new(&fabric, publication, emission, authority, None).unwrap();
-        let actor =
-            pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
-        let input = LiveInput {
-            ingress: pulsebeam_link::FabricIngress {
-                association: commands.peer(),
-                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-                purpose: pulsebeam_link::FabricPurpose::Live,
-            },
-            publication,
-            emission,
-            incarnation: authority,
-            window,
-            sequence_anchor: start,
+    let stage =
+        |commands: &Commands, control: &mut LinkControl<ShardFrame>, window: Window, rtx| {
+            let mut fabric = crate::fabric::Control::new();
+            let mut spawned = fabric.capture_publication_actor();
+            let publication =
+                ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
+            let emission = Emission::new(Profile::H264, &[dd]).unwrap();
+            let owner = crate::fabric::Import::new(&fabric, publication, emission, authority, None)
+                .unwrap();
+            let actor =
+                pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+            let input = LiveInput {
+                ingress: pulsebeam_link::FabricIngress {
+                    association: commands.peer(),
+                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                    purpose: pulsebeam_link::FabricPurpose::Live,
+                },
+                publication,
+                emission,
+                incarnation: authority,
+                window,
+                sequence_anchor: start,
+            };
+            let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
+            let deadline = wan::LiveDeadline::new(expires.into_std());
+            let activity = ReceiveActivity::new(true);
+            let (report, receipt) = oneshot::channel();
+            commands
+                .try_send(ReceiveCommand::Live {
+                    publication: commands.import(owner.clone()),
+                    deadline: deadline.clone(),
+                    timing: None,
+                    activity: Some(activity.clone()),
+                    rtx,
+                    target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
+                    report,
+                })
+                .unwrap();
+            (
+                receipt, activity, actor, owner, input, cutoff, deadline, fabric,
+            )
         };
-        let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
-        let deadline = wan::LiveDeadline::new(expires.into_std());
-        let activity = ReceiveActivity::new(true);
-        let (report, receipt) = oneshot::channel();
-        commands
-            .try_send(ReceiveCommand::Live {
-                publication: commands.import(owner.clone()),
-                deadline: deadline.clone(),
-                timing: None,
-                activity: Some(activity.clone()),
-                rtx: None,
-                target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
-                report,
-            })
-            .unwrap();
-        (
-            receipt, activity, actor, owner, input, cutoff, deadline, fabric,
-        )
-    };
     let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
-        stage(&commands, &mut control, window);
+        stage(&commands, &mut control, window, None);
     assert!(matches!(
         active.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -368,7 +370,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
     assert_eq!(warm.last_observed(), None);
     let (mut duplicate, _, _actor, _owner, _, rejected, _, _) =
-        stage(&commands, &mut control, window);
+        stage(&commands, &mut control, window, None);
     right.poll(now).unwrap();
     assert!(duplicate.try_recv().unwrap().is_err());
     assert!(!rejected.is_live());
@@ -383,6 +385,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         expires: expires.into_std(),
     };
     let downstream_label = ssrc.saturating_add(1);
+    let alias = downstream_label.saturating_add(1);
     let downstream = Window::new(
         Profile::H264,
         start,
@@ -391,8 +394,12 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         dd.bit(),
     )
     .unwrap();
-    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _, _) =
-        stage(&terminal_commands, &mut onward_control, downstream);
+    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _, _) = stage(
+        &terminal_commands,
+        &mut onward_control,
+        downstream,
+        Some(alias),
+    );
     terminal.poll(now).unwrap();
     assert_eq!(receipt.try_recv().unwrap().unwrap(), downstream);
     assert_eq!(downstream_receive.last_observed(), None);
@@ -401,7 +408,10 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .install_send(
             cutoff,
             downstream,
-            downstream,
+            SendAck {
+                rtx: Some(alias),
+                ..downstream.into()
+            },
             WindowSpec {
                 ssrc: downstream_label,
                 ..spec
@@ -443,21 +453,26 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .activate(now.into_std(), sender, window, spec, None)
         .unwrap();
     let position = start + 2;
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::H264,
-            marker: true,
-            sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
-            timestamp: 9000,
-        },
-        &[Extension {
-            kind: dd,
-            value: &[0xc0, 0, 0],
-        }],
-        std::sync::Arc::<[u8]>::from([0x65, 1, 2, 3]),
-    )
-    .unwrap();
+    let packet = |bytes| {
+        FabricPacket::new(
+            Header {
+                profile: Profile::H264,
+                marker: true,
+                sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
+                timestamp: 9000,
+            },
+            &[Extension {
+                kind: dd,
+                value: &[0xc0, 0, 0],
+            }],
+            vec![0x65; bytes].into(),
+        )
+        .unwrap()
+    };
+    assert!(!output.try_send(now, expires, position, packet(1195)));
+    let packet = packet(1194);
     let protected_len = Window::protected_len(&packet).unwrap();
+    assert_eq!(protected_len + size_of::<u16>(), wan::MAX_DATAGRAM_BYTES);
     assert!(
         onward
             .protection_funding(
@@ -492,7 +507,35 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         window: downstream,
     };
     assert!(onward.egress.emitted(now, &parent, position).is_none());
+    let primary = terminal.receives[&downstream_label].window;
     pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
+        // Drop B's actual primary before C can authenticate it.
+        loop {
+            let at = Instant::now();
+            onward.poll(at).unwrap();
+            if let Ok(batch) = terminal.socket.try_recv_batch()
+                && batch.iter().any(|datagram| {
+                    datagram.payload.len() == protected_len
+                        && datagram.payload.get(8..12)
+                            == Some(downstream_label.get().to_be_bytes().as_slice())
+                })
+            {
+                break;
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!downstream_receive.observed());
+        assert!(
+            terminal
+                .driver
+                .send_nack(
+                    Instant::now().into_std(),
+                    primary,
+                    (0x8002, 0),
+                    &mut |destination, bytes| send(&mut terminal.socket, destination, bytes, false)
+                )
+                .unwrap()
+        );
         loop {
             let at = Instant::now();
             onward.poll(at).unwrap();
@@ -507,7 +550,14 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     .unwrap();
 
     now = Instant::now();
-    let primary = terminal.receives[&downstream_label].window;
+    assert_eq!(
+        terminal.receives[&downstream_label]
+            .repair
+            .as_ref()
+            .unwrap()
+            .bounds,
+        Some((position, position))
+    );
     let send_pli = |host: &mut WanHost, at: Instant| {
         assert!(
             host.driver

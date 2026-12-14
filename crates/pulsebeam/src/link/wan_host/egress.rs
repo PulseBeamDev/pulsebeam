@@ -374,6 +374,7 @@ pub(crate) struct WanTx {
     parent: Option<SendParent>,
     window: Window,
     purpose: Purpose,
+    rtx: bool,
     expires: Instant,
     deadline: Option<wan::LiveDeadline>,
     class: Class,
@@ -422,6 +423,7 @@ impl SendFixture {
             parent: None,
             window,
             purpose: Purpose::Live,
+            rtx: false,
             expires,
             deadline: None,
             class: media_class(window.profile().default_service(), Purpose::Live, false),
@@ -654,7 +656,13 @@ impl WanTx {
     ) -> bool {
         let expires = self.expires();
         let deadline = deadline.min(expires);
-        if deadline <= now || !self.is_live() || !self.covers(position) {
+        if deadline <= now
+            || !self.is_live()
+            || !self.covers(position)
+            || (self.rtx
+                && packet.rtp_plaintext_len()
+                    > const { pulsebeam_core::fabric::MAX_GCM_RTP_BYTES - size_of::<u16>() })
+        {
             return false;
         }
         let queued = self
@@ -767,6 +775,7 @@ impl Commands {
             parent: parent.clone(),
             window,
             purpose: spec.purpose,
+            rtx: acknowledged.rtx.is_some(),
             expires: Instant::from_std(spec.expires),
             deadline: deadline.clone(),
             class,
@@ -1238,6 +1247,7 @@ impl WanHost {
                 self.egress.route(now, scope).is_some_and(|route| {
                     let live = route.route.spec();
                     live.purpose == Purpose::Live
+                        && route.rtx.is_none()
                         && live.authority == spec.authority
                         && spec.expires <= route.expires()
                         && parent.window.repair_window(position, window.ssrc()).ok() == Some(window)
@@ -1249,8 +1259,6 @@ impl WanHost {
             || window != acknowledged.window
             || !allowed_parent
             || (spec.purpose != Purpose::Live && acknowledged.rtx.is_some())
-            || (acknowledged.rtx.is_some()
-                && window.profile() != pulsebeam_core::fabric::Profile::Opaque)
             || !cutoff.is_live()
             || report.is_closed()
             || self.egress.routes.contains_key(&window.ssrc())
@@ -1512,7 +1520,10 @@ impl WanHost {
                     wait: Wait::Writable,
                 }
             };
-            let funding = if class == Class::Protected {
+            let Some(active) = self.egress.route(now, scope) else {
+                continue;
+            };
+            let funding = if active.protection.is_some() {
                 let Some(funding) = self.protection_funding(
                     now,
                     scope.binding,
@@ -1520,16 +1531,11 @@ impl WanHost {
                     scope.deadline,
                     prepared.wire_len(),
                 ) else {
-                    if self.egress.route(now, scope).is_some() {
-                        metrics::counter!("fabric_wan_protected_envelope_dropped").increment(1);
-                    }
+                    metrics::counter!("fabric_wan_protected_envelope_dropped").increment(1);
                     continue;
                 };
                 Some(funding)
             } else {
-                if self.egress.route(now, scope).is_none() {
-                    continue;
-                }
                 None
             };
             let reserve = if Class::PRIORITY

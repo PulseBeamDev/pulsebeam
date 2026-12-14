@@ -365,7 +365,7 @@ impl WanHost {
         let live = self
             .receives
             .get(&child.parent.input.window.ssrc())
-            .filter(|live| child.expires.into_std() <= live.expires())
+            .filter(|live| live.repair.is_none() && child.expires.into_std() <= live.expires())
             .ok_or(Error::Binding)?;
         let primary = live.window;
         let parent = live
