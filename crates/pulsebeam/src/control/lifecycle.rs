@@ -24,8 +24,7 @@ use crate::{
         fabric::{RtpSourceEncoding, local::Emission, subscriber::Target},
     },
     shard_update::{
-        FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate,
-        TrackRouteAction, TrackRuntime,
+        FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate, TrackRuntime,
     },
     track::{Track, TrackSelector},
 };
@@ -99,8 +98,7 @@ impl BoundParticipantLocation {
 ///
 /// Candidate shards reserve a placement before they become active. `resident`
 /// means the shard currently has the track runtime/plan installed.
-/// `route_installed` tracks the route table separately because an origin shard
-/// only needs a route for tracks with a reverse path.
+/// Only active remote destinations need a forwarding route.
 #[derive(Debug, Clone, Copy)]
 struct TrackDestination {
     placement: TrackPlacement,
@@ -323,7 +321,6 @@ struct RuntimePlan {
     remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
     direct_demand: bool,
-    reverse: Option<NodeRouteAddress>,
 }
 
 #[derive(Clone)]
@@ -945,40 +942,6 @@ impl TrackLifecycle {
         ))
     }
 
-    pub(crate) fn allows_network_reverse(
-        &self,
-        room: ProjectRoomKey,
-        track: PublicationKey,
-        shard: ShardId,
-        registry: &RoomRegistry,
-    ) -> bool {
-        self.network_source(room, track, registry)
-            .is_some_and(|origin| origin != shard)
-            && self
-                .topology
-                .source(room, track)
-                .is_some_and(crate::track::Track::requires_reverse_route)
-    }
-
-    pub(super) fn allows_ingress_reverse(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        shard: ShardId,
-        peer: pulsebeam_link::NetworkId,
-    ) -> bool {
-        let Some(track) = self.topology.source(room, publication) else {
-            return false;
-        };
-        let identity = TrackAncestry::from_track(track);
-        self.ingress.get(&identity) == Some(&peer)
-            && track.requires_reverse_route()
-            && self
-                .placements
-                .get(&(identity, shard))
-                .is_some_and(|placement| placement.route_installed)
-    }
-
     pub(crate) fn source_by_address<'a>(
         &'a self,
         source_room: ProjectRoomKey,
@@ -1418,11 +1381,10 @@ impl TrackLifecycle {
         now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
-        let mut desired = self.desired_state(identity, registry);
+        let desired = self.desired_state(identity, registry);
 
         if let Some(origin) = desired.origin {
-            let placement = self.ensure_destination(identity, origin.shard, now);
-            self.ensure_reverse_route(identity, &mut desired.track, placement.placement.route);
+            self.ensure_destination(identity, origin.shard, now);
         }
         self.reserve_candidate_destinations(identity, &desired, now);
 
@@ -1496,11 +1458,7 @@ impl TrackLifecycle {
             );
             debug_assert_eq!(
                 destination.route_installed,
-                if Some(shard) == origin {
-                    track.requires_reverse_route()
-                } else {
-                    active_shards.contains(&shard)
-                },
+                Some(shard) != origin && active_shards.contains(&shard),
                 "route residency must match origin semantics or active bindings"
             );
         }
@@ -1624,27 +1582,6 @@ impl TrackLifecycle {
         let destination = TrackDestination::reserved(placement);
         self.placements.insert((identity, shard), destination);
         destination
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "the desired track is cloned from the topology entry updated here"
-    )]
-    fn ensure_reverse_route(
-        &mut self,
-        identity: TrackAncestry,
-        desired_track: &mut Track,
-        route: NodeRouteAddress,
-    ) {
-        if !desired_track.requires_reverse_route() || desired_track.reverse().is_some() {
-            return;
-        }
-
-        desired_track.set_reverse(Some(route));
-        self.topology
-            .track_mut(identity)
-            .expect("published track disappeared while installing its reverse route")
-            .set_reverse(Some(route));
     }
 
     fn reserve_candidate_destinations(
@@ -1846,14 +1783,14 @@ impl TrackLifecycle {
                     shard,
                     ShardUpdateOp::InstallRoute {
                         address: destination.placement.route,
-                        action: TrackRouteAction::Forward {
-                            publication_id: destination.placement.publication_id,
-                        },
+                        publication_id: destination.placement.publication_id,
                     },
-                    Some(super::link::RouteScope {
-                        room: identity.room_id,
-                        ingress: self.ingress.get(&identity).copied(),
-                    }),
+                    self.ingress
+                        .get(&identity)
+                        .map(|&ingress| super::link::RouteScope {
+                            room: identity.room_id,
+                            ingress,
+                        }),
                 );
                 self.set_route_installed(identity, shard, true);
             } else if destination.route_installed && !should_have_route {
@@ -1886,29 +1823,7 @@ impl TrackLifecycle {
             .expect("origin placement must exist before staging its track view");
         let origin_was_resident = placement.resident;
 
-        if desired.track.requires_reverse_route() {
-            if !placement.route_installed {
-                stager.route_update(
-                    origin.shard,
-                    ShardUpdateOp::InstallRoute {
-                        address: placement.placement.route,
-                        action: TrackRouteAction::Reverse {
-                            publication_id: placement.placement.publication_id,
-                        },
-                    },
-                    Some(super::link::RouteScope {
-                        room: identity.room_id,
-                        ingress: None,
-                    }),
-                );
-                self.set_route_installed(identity, origin.shard, true);
-            }
-        } else {
-            debug_assert!(
-                !placement.route_installed,
-                "origin route must only exist for tracks with a reverse path"
-            );
-        }
+        debug_assert!(!placement.route_installed);
 
         let remote = desired
             .active_remote_shards()
@@ -1935,7 +1850,6 @@ impl TrackLifecycle {
                     .next()
                     .is_some()
                     || (origin.native_rtc && desired.direct_whep_locations().next().is_some()),
-                reverse: desired.track.reverse(),
             },
         );
         self.set_resident(identity, origin.shard, true);
@@ -2036,7 +1950,6 @@ impl TrackLifecycle {
                     remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
                     direct_demand: false,
-                    reverse: desired.track.reverse(),
                 },
             );
             self.set_resident(identity, shard, true);
@@ -2083,7 +1996,7 @@ impl TrackLifecycle {
         // Keep the generation/update-stream marker between preparing the runtime
         // and publishing the forwarding plan for that shard.
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
-        let mut plan = TrackPlan::new(runtime.remote, runtime.reverse);
+        let mut plan = TrackPlan::new(runtime.remote);
         plan.wan_transit = runtime.wan_transit;
         plan.direct_demand = runtime.direct_demand;
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
@@ -2390,7 +2303,6 @@ mod tests {
         Published,
         Unpublished,
         InstallForward,
-        InstallReverse,
         RetireRoute,
         InsertRuntime,
         RemoveRuntime,
@@ -2444,10 +2356,10 @@ mod tests {
                     .map_or((DataLane::Latest, label), |topic| {
                         (DataLane::Ordered, topic)
                     });
-                Track::data(meta, Topic::for_test(topic), lane, None)
+                Track::data(meta, Topic::for_test(topic), lane)
             }
-            TrackKind::Audio => Track::audio(meta, None),
-            TrackKind::Video => Track::video(meta, Vec::new(), None),
+            TrackKind::Audio => Track::audio(meta),
+            TrackKind::Video => Track::video(meta, Vec::new()),
         }
     }
 
@@ -2522,10 +2434,7 @@ mod tests {
                 }
                 TrackLifecycleOperation::Interests { .. } => {}
                 TrackLifecycleOperation::Update { op, .. } => match op {
-                    ShardUpdateOp::InstallRoute { action, .. } => match action {
-                        TrackRouteAction::Forward { .. } => kinds.push(OpKind::InstallForward),
-                        TrackRouteAction::Reverse { .. } => kinds.push(OpKind::InstallReverse),
-                    },
+                    ShardUpdateOp::InstallRoute { .. } => kinds.push(OpKind::InstallForward),
                     ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
@@ -2568,10 +2477,7 @@ mod tests {
                 TrackLifecycleOperation::Update {
                     shard: held, op, ..
                 } if *held == shard => match op {
-                    ShardUpdateOp::InstallRoute { action, .. } => match action {
-                        TrackRouteAction::Forward { .. } => kinds.push(OpKind::InstallForward),
-                        TrackRouteAction::Reverse { .. } => kinds.push(OpKind::InstallReverse),
-                    },
+                    ShardUpdateOp::InstallRoute { .. } => kinds.push(OpKind::InstallForward),
                     ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
@@ -2618,29 +2524,7 @@ mod tests {
                     op:
                         ShardUpdateOp::InstallRoute {
                             address,
-                            action: TrackRouteAction::Forward { publication_id },
-                        },
-                    ..
-                } if *held == shard => Some((*address, *publication_id)),
-                _ => None,
-            })
-    }
-
-    fn reverse_install_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-    ) -> Option<(NodeRouteAddress, PublicationKey)> {
-        let shard = ShardId::new(shard);
-        outcome
-            .operations
-            .iter()
-            .find_map(|operation| match operation {
-                TrackLifecycleOperation::Update {
-                    shard: held,
-                    op:
-                        ShardUpdateOp::InstallRoute {
-                            address,
-                            action: TrackRouteAction::Reverse { publication_id },
+                            publication_id,
                         },
                     ..
                 } if *held == shard => Some((*address, *publication_id)),
@@ -2736,15 +2620,7 @@ mod tests {
                 BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
                     .expect("published track must retain a bound publisher");
             if *shard == origin.shard {
-                let track = lifecycle
-                    .topology
-                    .track(*identity)
-                    .expect("placement identity must still resolve to its track");
-                assert_eq!(
-                    destination.route_installed,
-                    track.requires_reverse_route(),
-                    "origin route residency must exactly match reverse-route semantics"
-                );
+                assert!(!destination.route_installed);
             } else {
                 let has_candidate = lifecycle.candidates[identity].iter().any(|participant| {
                     BoundParticipantLocation::for_subscriber(registry, *participant)
@@ -2975,10 +2851,12 @@ mod tests {
         let installed = lifecycle
             .set_wan_transit(room(1), publication, upstream, Some(shard), &registry, now)
             .unwrap();
-        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Update {
-            op: ShardUpdateOp::InstallRoute { action: TrackRouteAction::Forward { publication_id }, .. },
-            route_scope: Some(super::super::link::RouteScope { ingress: Some(peer), .. }), ..
-        } if *publication_id == publication && *peer == upstream)));
+        assert!(installed.operations.iter().any(
+            |operation| matches!(operation, TrackLifecycleOperation::Update {
+            op: ShardUpdateOp::InstallRoute { publication_id, .. },
+            route_scope: Some(super::super::link::RouteScope { ingress: peer, .. }), ..
+        } if *publication_id == publication && *peer == upstream)
+        ));
         assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
             if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.wan_transit)))));
         assert!(!installed.operations.iter().any(|operation| matches!(
@@ -3177,7 +3055,7 @@ mod tests {
                 encoding: crate::track::SourceEncoding::Ssrc(1_u32.into()),
                 quality: crate::track::LayerQuality::Low,
             };
-            let Track::Video(mut video) = Track::video(meta.clone(), vec![layer], None) else {
+            let Track::Video(mut video) = Track::video(meta.clone(), vec![layer]) else {
                 unreachable!()
             };
             use pulsebeam_proto::state::{
@@ -3274,10 +3152,7 @@ mod tests {
                     op:
                         ShardUpdateOp::InstallShardFabricSource { .. }
                         | ShardUpdateOp::BindShardFabricDestination { .. }
-                        | ShardUpdateOp::InstallRoute {
-                            action: TrackRouteAction::Forward { .. },
-                            ..
-                        },
+                        | ShardUpdateOp::InstallRoute { .. },
                     ..
                 } => panic!("direct RTP must not compile a shard handoff"),
                 _ => None,
@@ -3327,7 +3202,7 @@ mod tests {
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
         let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
         meta.connection_id = connection;
-        let track = Track::audio(meta, None);
+        let track = Track::audio(meta);
         let identity = TrackAncestry::from_track(&track);
         let now = Instant::now();
         lifecycle.publish(track, &registry, now).unwrap();
@@ -3499,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn network_branches_require_a_current_publication_and_reverse_capability() {
+    fn network_branches_require_a_current_publication_in_the_exact_room() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let connection = registry
             .get_participant(&participant(1))
@@ -3520,11 +3395,6 @@ mod tests {
                 Some(ShardId::new(0))
             );
             assert_eq!(lifecycle.network_source(room(2), id, &registry), None);
-            assert!(!lifecycle.allows_network_reverse(room(1), id, ShardId::new(0), &registry));
-            assert_eq!(
-                lifecycle.allows_network_reverse(room(1), id, ShardId::new(1), &registry),
-                kind == TrackKind::Video
-            );
             assert!(
                 lifecycle
                     .unpublish(
@@ -4538,49 +4408,6 @@ mod tests {
                 .placements
                 .contains_key(&(identity, ShardId::new(1)))
         );
-    }
-
-    #[test]
-    fn reverse_route_is_installed_exactly_when_the_track_requires_one_and_only_once() {
-        for (kind, label) in [
-            (TrackKind::Audio, "audio"),
-            (TrackKind::Video, "video"),
-            (TrackKind::Data, "chat"),
-            (TrackKind::Data, "rel:chat"),
-        ] {
-            let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
-            let publication = track(kind, 1, 1, label);
-            let identity = TrackAncestry::from_track(&publication);
-            let requires_reverse = publication.requires_reverse_route();
-            let publish = lifecycle
-                .publish(publication, &registry, Instant::now())
-                .unwrap();
-            let origin = destination(&lifecycle, identity, 0);
-
-            assert_eq!(
-                reverse_install_on(&publish, 0).is_some(),
-                requires_reverse,
-                "reverse-route installation must match track semantics for {kind:?}"
-            );
-            assert_eq!(origin.route_installed, requires_reverse);
-
-            let reconcile = lifecycle
-                .subscribe(
-                    room(1),
-                    participant(2),
-                    TrackSelector::track(identity.publication_id),
-                    SelectionPolicy::All,
-                    &registry,
-                    Instant::now(),
-                )
-                .pop()
-                .unwrap();
-            assert!(
-                reverse_install_on(&reconcile, 0).is_none(),
-                "reconciliation must not reinstall an already-installed reverse route"
-            );
-            assert_internal_invariants(&lifecycle, &registry);
-        }
     }
 
     #[test]

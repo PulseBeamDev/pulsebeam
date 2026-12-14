@@ -739,7 +739,6 @@ pub enum Track {
 pub struct AudioTrack {
     pub meta: TrackMeta,
     pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 #[derive(Debug, Clone)]
@@ -750,7 +749,6 @@ pub struct VideoTrack {
     pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
     pub layers: Vec<TrackLayer>,
     stats: VideoStats,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 #[derive(Debug, Clone)]
@@ -760,7 +758,6 @@ pub struct DataTrack {
     pub(crate) facts: pulsebeam_proto::state::DataTrack,
     layers: Option<Box<(Vec<TrackLayer>, VideoStats)>>,
     topic: Option<(crate::track::DataLane, crate::track::Topic)>,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 mod wan_budget;
@@ -1053,19 +1050,11 @@ impl NullStats {
 }
 
 impl Track {
-    pub fn audio(meta: TrackMeta, reverse: Option<crate::route::NodeRouteAddress>) -> Self {
-        Self::Audio(AudioTrack {
-            meta,
-            reverse,
-            format: None,
-        })
+    pub fn audio(meta: TrackMeta) -> Self {
+        Self::Audio(AudioTrack { meta, format: None })
     }
 
-    pub fn video(
-        meta: TrackMeta,
-        layers: Vec<TrackLayer>,
-        reverse: Option<crate::route::NodeRouteAddress>,
-    ) -> Self {
+    pub fn video(meta: TrackMeta, layers: Vec<TrackLayer>) -> Self {
         Self::Video(VideoTrack {
             meta,
             guarantees_video_dd: false,
@@ -1073,23 +1062,16 @@ impl Track {
             format: None,
             stats: VideoStats::new(&layers),
             layers,
-            reverse,
         })
     }
 
-    pub fn data(
-        meta: TrackMeta,
-        topic: Topic,
-        lane: DataLane,
-        reverse: Option<crate::route::NodeRouteAddress>,
-    ) -> Self {
+    pub fn data(meta: TrackMeta, topic: Topic, lane: DataLane) -> Self {
         Self::Data(DataTrack {
             layers: None,
             meta,
             topic: Some((lane, topic)),
             fabric_source: None,
             facts: lane.topic_facts(),
-            reverse,
         })
     }
 
@@ -1118,7 +1100,6 @@ impl Track {
             topic: None,
             fabric_source,
             facts,
-            reverse: None,
         })
     }
 
@@ -1153,22 +1134,6 @@ impl Track {
         self.id().kind()
     }
 
-    pub fn reverse(&self) -> Option<crate::route::NodeRouteAddress> {
-        match self {
-            Self::Audio(track) => track.reverse,
-            Self::Video(track) => track.reverse,
-            Self::Data(track) => track.reverse,
-        }
-    }
-
-    pub fn set_reverse(&mut self, reverse: Option<crate::route::NodeRouteAddress>) {
-        match self {
-            Self::Audio(track) => track.reverse = reverse,
-            Self::Video(track) => track.reverse = reverse,
-            Self::Data(track) => track.reverse = reverse,
-        }
-    }
-
     pub fn publication_label(&self) -> Option<String> {
         match self {
             Self::Data(track) => track.topic.as_ref().map_or_else(
@@ -1185,10 +1150,6 @@ impl Track {
             Self::Data(data) => data.facts.require_descriptor,
             Self::Audio(_) => false,
         }
-    }
-
-    pub fn requires_reverse_route(&self) -> bool {
-        matches!(self, Self::Video(_))
     }
 
     pub fn layers(&self) -> &[TrackLayer] {
@@ -1329,7 +1290,7 @@ pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
         }]),
         stats: UpstreamStats::Audio(NullStats::new()),
     };
-    (sender, Track::audio(meta, None))
+    (sender, Track::audio(meta))
 }
 
 /// Order layers by RID-derived quality, not declaration order.
@@ -1408,7 +1369,6 @@ fn new_layered_encodings(
             layers: Some(Box::new((layers, stats.clone()))),
             topic: None,
             fabric_source: None,
-            reverse: None,
         })
     } else {
         Track::Video(VideoTrack {
@@ -1418,7 +1378,6 @@ fn new_layered_encodings(
             format: None,
             layers,
             stats: stats.clone(),
-            reverse: None,
         })
     };
 

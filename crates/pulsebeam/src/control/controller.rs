@@ -240,8 +240,6 @@ struct AuthorizationExpiryWork {
 
 #[derive(Debug, derive_more::From)]
 pub enum ControllerCommand {
-    OpenLink(crate::link::OpenPeer),
-    InspectLinks(oneshot::Sender<Result<crate::link::HostHealth, pulsebeam_link::LinkError>>),
     InspectMediaProtection {
         room: ProjectRoomKey,
         publication: PublicationKey,
@@ -253,12 +251,6 @@ pub enum ControllerCommand {
         relay: (pulsebeam_core::identity::NodeId, std::num::NonZeroU64),
         reply: oneshot::Sender<bool>,
     },
-    LinkDestinations(crate::link::Destinations),
-    CloseLink(pulsebeam_link::NetworkId),
-    BindLinkReceive(crate::link::BindReceive),
-    BindLinkReverse(crate::link::BindReverse),
-    UnbindLinkSend(crate::link::UnbindSend),
-    UnbindLinkReceive(pulsebeam_link::BindingId),
     Admission(AdmissionCommand),
     PeerOwnership(peer_ownership::Command),
     PublisherHandoff(PublisherHandoffCommand),
@@ -780,17 +772,6 @@ impl ControllerActor {
         }
     }
 
-    pub(crate) fn set_link_host(
-        &mut self,
-        host: pulsebeam_queue::Sender<crate::link::host::Command>,
-        node: log::RelayNode,
-    ) {
-        if let Some(links) = &mut self.links {
-            links.set_node(node);
-            links.set_host(host);
-        }
-    }
-
     pub(crate) fn with_placement(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         shard_contexts: Vec<ShardContext>,
@@ -1065,32 +1046,6 @@ impl ControllerActor {
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
         match command {
-            ControllerCommand::LinkDestinations(command) => {
-                let ingress = self.lifecycle.ingress_peer(command.room, command.track);
-                let result = if ingress.is_some()
-                    || self
-                        .lifecycle
-                        .network_source(command.room, command.track, &self.core.registry)
-                        .is_some()
-                {
-                    self.links
-                        .as_mut()
-                        .ok_or(pulsebeam_link::BindError::Closed)
-                        .map(|links| links.destinations(command.track, ingress))
-                } else {
-                    Err(pulsebeam_link::BindError::Closed)
-                };
-                let _ = command.reply.send(result);
-                None
-            }
-            ControllerCommand::InspectLinks(reply) => {
-                if let Some(links) = &self.links {
-                    links.inspect(reply);
-                } else {
-                    let _ = reply.send(Err(pulsebeam_link::LinkError::Closed));
-                }
-                None
-            }
             ControllerCommand::InspectMediaProtection {
                 room,
                 publication,
@@ -1120,82 +1075,6 @@ impl ControllerActor {
                     result
                 });
                 let _ = reply.send(drained);
-                None
-            }
-            ControllerCommand::OpenLink(command) => {
-                let result = self
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::LinkError::Closed)
-                    .and_then(|links| links.open_peer(command.peer));
-                if let Err(Ok(peer)) = command.reply.send(result)
-                    && let Some(links) = &mut self.links
-                {
-                    let _ = links.close_peer(peer);
-                }
-                None
-            }
-            ControllerCommand::BindLinkReverse(command) => {
-                let allowed = self.lifecycle.allows_network_reverse(
-                    command.room,
-                    command.track,
-                    command.shard,
-                    &self.core.registry,
-                ) || self.lifecycle.allows_ingress_reverse(
-                    command.room,
-                    command.track,
-                    command.shard,
-                    command.peer,
-                );
-                let result = allowed
-                    .then_some(())
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|()| {
-                        let (binding, plan) = self
-                            .links
-                            .as_mut()
-                            .ok_or(pulsebeam_link::BindError::Closed)?
-                            .bind_reverse(
-                                command.shard,
-                                command.track,
-                                command.peer,
-                                command.address,
-                            )?;
-                        let generation = self.lifecycle.next_generation();
-                        self.stage_plans_at(command.shard, generation, vec![plan]);
-                        self.publish_staged();
-                        Ok(binding)
-                    });
-                if let Err(Ok(binding)) = command.reply.send(result) {
-                    self.retire_network_send(binding);
-                }
-                None
-            }
-            ControllerCommand::UnbindLinkSend(command) => {
-                self.retire_network_send(command.0);
-                None
-            }
-            ControllerCommand::BindLinkReceive(command) => {
-                let result = self
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|links| links.bind_receive(command.peer, command.destinations));
-                if let Err(Ok(route)) = command.reply.send(result)
-                    && let Some(links) = &mut self.links
-                {
-                    links.unbind_receive(route.binding);
-                }
-                None
-            }
-            ControllerCommand::UnbindLinkReceive(binding) => {
-                if let Some(links) = &mut self.links {
-                    links.unbind_receive(binding);
-                }
-                None
-            }
-            ControllerCommand::CloseLink(peer) => {
-                self.close_link_peer(peer);
                 None
             }
             ControllerCommand::Admission(command) => {
@@ -3148,18 +3027,19 @@ impl ControllerActor {
             _ => None,
         };
         let installed = match &op {
-            crate::shard_update::ShardUpdateOp::InstallRoute { address, action } => {
-                Some((*address, *action))
-            }
+            crate::shard_update::ShardUpdateOp::InstallRoute {
+                address,
+                publication_id,
+            } => Some((*address, *publication_id)),
             _ => None,
         };
         update.stage(generation, op);
-        if let (Some((address, action)), Some(links)) = (installed, self.links.as_mut())
-            && links.network_enabled()
+        if let (Some((address, publication)), Some(links)) = (installed, self.links.as_mut())
+            && let Some(route_scope) = route_scope
         {
             links.install_after(
                 address,
-                action,
+                publication,
                 route_scope,
                 update.stage_cutoff(generation),
             );
@@ -3167,9 +3047,7 @@ impl ControllerActor {
         if let (Some(address), Some(links)) = (retired, self.links.as_mut())
             && links.contains(address)
         {
-            links.retire_after(address, |bindings| {
-                update.stage_link_cutoff(generation, bindings)
-            });
+            links.retire_after(address, || update.stage_cutoff(generation));
         }
         self.mark_update_touched(shard);
     }
@@ -3184,37 +3062,17 @@ impl ControllerActor {
             debug_assert!(false, "plans must target a live shard");
             return;
         };
-        let mut retired = Vec::new();
         if let Some(links) = &mut self.links {
-            for update in &mut plans {
-                retired.extend(links.prepare_plan(shard, update));
+            for plan in plans.iter_mut().filter_map(|update| update.plan.as_mut()) {
+                plan.compiled_remote = plan
+                    .remote
+                    .iter()
+                    .map(|address| links.compile(*address))
+                    .collect();
             }
         }
         update.stage_plans(generation, plans);
-        if !retired.is_empty()
-            && let Some(links) = &mut self.links
-        {
-            links.retire_bindings_after(retired, update.stage_cutoff(generation));
-        }
         self.mark_update_touched(shard);
-    }
-
-    fn retire_network_send(&mut self, binding: pulsebeam_link::BindingId) {
-        let Some((shard, plan)) = self
-            .links
-            .as_mut()
-            .and_then(|links| links.remove_send(binding))
-        else {
-            return;
-        };
-        let generation = self.lifecycle.next_generation();
-        self.stage_plans_at(shard, generation, vec![plan]);
-        if let (Some(update), Some(links)) =
-            (self.updates.get_mut(shard.index()), self.links.as_mut())
-        {
-            links.retire_bindings_after(vec![binding], update.stage_cutoff(generation));
-        }
-        self.publish_staged();
     }
 
     fn stage_peer_wan_live_receive(
@@ -7221,7 +7079,6 @@ mod replacement_tests {
                 },
                 crate::track::Topic::for_test("topic"),
                 crate::track::DataLane::Ordered,
-                None,
             )
         };
         let first = make_track(1);
@@ -10160,7 +10017,6 @@ mod replacement_tests {
                 },
                 crate::track::Topic::for_test("chat"),
                 crate::track::DataLane::Latest,
-                None,
             )
         };
         let stale_track = make_track(room_id, stale);

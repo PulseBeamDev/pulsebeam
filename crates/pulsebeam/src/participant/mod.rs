@@ -7,7 +7,6 @@ pub(crate) mod event;
 pub(crate) mod intent;
 pub mod packet;
 pub(crate) mod policy;
-pub(crate) mod reverse;
 pub(crate) mod signaling;
 pub(crate) mod transport;
 mod upstream;

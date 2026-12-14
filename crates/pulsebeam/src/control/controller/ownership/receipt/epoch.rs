@@ -124,7 +124,7 @@ impl Trust {
         {
             return Err(Error::Invalid);
         }
-        if self.peers.len() >= crate::link::host::PEERS {
+        if self.peers.len() >= crate::link::PEERS {
             return Err(Error::NoAuthority);
         }
         self.peers.insert(

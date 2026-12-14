@@ -64,25 +64,16 @@ pub(crate) struct TrackPlan {
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
     pub direct_demand: bool,
-    pub reverse_route: Option<NodeRouteAddress>,
     pub compiled_remote: Vec<CompiledRoute>,
-    pub compiled_reverse: Option<CompiledRoute>,
-    pub compiled_network_reverse: Option<CompiledRoute>,
 }
 
 impl TrackPlan {
-    pub(crate) fn new(
-        remote: Vec<NodeRouteAddress>,
-        reverse_route: Option<NodeRouteAddress>,
-    ) -> Self {
+    pub(crate) fn new(remote: Vec<NodeRouteAddress>) -> Self {
         Self {
             remote,
             wan_transit: false,
             direct_demand: false,
-            reverse_route,
             compiled_remote: Vec::new(),
-            compiled_reverse: None,
-            compiled_network_reverse: None,
         }
     }
 
@@ -97,15 +88,6 @@ impl TrackPlan {
                 .copied()
                 .zip(&self.compiled_remote)
                 .all(|(address, route)| matches(address, route))
-            && match (self.reverse_route, &self.compiled_reverse) {
-                (None, None) => true,
-                (Some(address), Some(route)) => matches(address, route),
-                _ => false,
-            }
-            && self
-                .compiled_network_reverse
-                .as_ref()
-                .is_none_or(|route| route.tx.local_delivery_tag().is_none())
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -162,20 +144,6 @@ impl FabricInterests {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum TrackRouteAction {
-    Forward { publication_id: PublicationKey },
-    Reverse { publication_id: PublicationKey },
-}
-
-impl TrackRouteAction {
-    pub(crate) fn publication_id(self) -> PublicationKey {
-        match self {
-            Self::Forward { publication_id } | Self::Reverse { publication_id } => publication_id,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct TrackDescriptor {
     pub origin: ConnectionId,
@@ -196,7 +164,7 @@ pub(crate) struct TrackRuntime {
 pub(crate) enum ShardUpdateOp {
     InstallRoute {
         address: NodeRouteAddress,
-        action: TrackRouteAction,
+        publication_id: PublicationKey,
     },
     InstallDirectRtp {
         shard: ShardId,
@@ -332,7 +300,6 @@ pub(crate) struct ShardUpdate {
     pub repair_handoffs: Vec<crate::route::fabric::relay::PeerRepairHandoff>,
     pub fabric_relays: Vec<UpdateLiveRelay>,
     pub publisher_sends: Vec<UpdatePublisherSend>,
-    pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
     pub packet_cutoffs: Vec<(PacketCutoff, oneshot::Sender<()>)>,
@@ -356,7 +323,6 @@ impl ShardUpdate {
             repair_handoffs: Vec::new(),
             fabric_relays: Vec::new(),
             publisher_sends: Vec::new(),
-            cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
             packet_cutoffs: Vec::new(),
@@ -377,7 +343,6 @@ impl ShardUpdate {
             && self.repair_handoffs.is_empty()
             && self.fabric_relays.is_empty()
             && self.publisher_sends.is_empty()
-            && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -588,13 +553,6 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_cutoff(
-        &mut self,
-        generation: u64,
-    ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
-        self.stage_link_cutoff(generation, Vec::new())
-    }
-
     pub(crate) fn stage_packet_cutoff(
         &mut self,
         generation: u64,
@@ -627,10 +585,9 @@ impl ShardUpdateWriter {
         rx
     }
 
-    pub(crate) fn stage_link_cutoff(
+    pub(crate) fn stage_cutoff(
         &mut self,
         generation: u64,
-        link: Vec<pulsebeam_link::BindingCutoff>,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         let commit = self
             .staged
@@ -639,7 +596,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a cutoff fence must have its own shard generation");
         }
         let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
-        commit.cutoff_bindings.extend(link);
         commit.cutoff_acks.push(tx);
         rx
     }

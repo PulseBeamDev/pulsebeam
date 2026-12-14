@@ -279,17 +279,6 @@ impl TrackTopology {
         })
     }
 
-    pub(crate) fn track_mut(&mut self, identity: TrackAncestry) -> Option<&mut Track> {
-        let room = self.rooms.get_mut(&identity.room_id)?;
-        let publication = room.tracks.get_mut(&identity.publication_id)?;
-        self.catalog_version = self
-            .catalog_version
-            .checked_add(1)
-            .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
-        room.catalog_version = self.catalog_version;
-        Some(&mut publication.track)
-    }
-
     #[cfg(test)]
     pub(crate) fn subscribe(
         &mut self,
@@ -1014,10 +1003,10 @@ mod tests {
                     .map_or((crate::track::DataLane::Latest, label), |topic| {
                         (crate::track::DataLane::Ordered, topic)
                     });
-                Track::data(meta, crate::track::Topic::for_test(topic), lane, None)
+                Track::data(meta, crate::track::Topic::for_test(topic), lane)
             }
-            TrackKind::Audio => Track::audio(meta, None),
-            TrackKind::Video => Track::video(meta, Vec::new(), None),
+            TrackKind::Audio => Track::audio(meta),
+            TrackKind::Video => Track::video(meta, Vec::new()),
         }
     }
 
@@ -1033,9 +1022,7 @@ mod tests {
         assert_eq!(topology.active_subscribers(first).count(), 1);
 
         topology.unpublish(first).unwrap();
-        let second = topology
-            .publish(Track::video(encoder, Vec::new(), None))
-            .unwrap();
+        let second = topology.publish(Track::video(encoder, Vec::new())).unwrap();
         assert_eq!(first.publication_id, second.publication_id);
         assert_eq!(topology.candidate_subscribers(second).count(), 0);
         assert!(

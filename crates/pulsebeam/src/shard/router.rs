@@ -9,7 +9,7 @@ use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
     ShardBinding, ShardOffer, relay::LiveRelays, subscriber::Subscriber,
 };
-use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
+use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
 use pulsebeam_core::fabric::BorrowedPacket as PacketView;
 use pulsebeam_runtime::time::Instant;
@@ -709,9 +709,7 @@ impl ShardRuntime {
         if binding.origin == binding.destination.shard() {
             return None;
         }
-        let RouteAction::Forward { target } = self.routes.resolve(binding.destination)? else {
-            return None;
-        };
+        let target = self.routes.resolve(binding.destination)?;
         (self.publication_id(target) == Some(binding.publication)).then_some(target)
     }
 
@@ -766,9 +764,7 @@ impl ShardRuntime {
         child: LiveNetworkChild,
         binding: crate::link::wan_host::LiveBinding,
     ) -> Option<LiveNetworkChild> {
-        let RouteAction::Forward { target } = self.routes.resolve(child.destination)? else {
-            return None;
-        };
+        let target = self.routes.resolve(child.destination)?;
         let track = self.tracks.get(target)?;
         let plan = track.plan.as_ref()?;
         let subscribers = &track.subscriptions;
@@ -900,9 +896,7 @@ impl ShardRuntime {
         &self,
         address: NodeRouteAddress,
     ) -> Option<FabricSourceHandle> {
-        let RouteAction::Forward { target } = self.routes.resolve(address)? else {
-            return None;
-        };
+        let target = self.routes.resolve(address)?;
         let source = self.tracks.get(target)?.media.fabric()?;
         let bound = self.fabric_sources.get(&source)?;
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
@@ -2776,16 +2770,6 @@ impl ShardRuntime {
         self.track_handles.insert(publication_id, handle);
         handle
     }
-
-    pub fn resolve_reverse(&self, action: RouteAction) -> Option<(ParticipantHandle, TrackHandle)> {
-        let RouteAction::Reverse { target } = action else {
-            debug_assert!(false, "reverse frame resolved a non-reverse route");
-            return None;
-        };
-        let runtime = self.tracks.get(target)?;
-        let origin = runtime.publisher.or(runtime.origin)?;
-        Some((origin, target))
-    }
 }
 
 #[cfg(test)]
@@ -2973,9 +2957,7 @@ mod tests {
         let publication = publication_id(crate::entity::TrackKind::Video, "imported");
         let track = runtime.install_track(publication, None, None, None);
         let route = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
-        runtime
-            .routes
-            .install_action(route, RouteAction::Forward { target: track });
+        runtime.routes.install(route, track);
         let plan = InstalledTrackPlan::default();
         let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication);
         runtime.change_fabric_interests(track, &[], &[(receiver, interest.clone())], 1);

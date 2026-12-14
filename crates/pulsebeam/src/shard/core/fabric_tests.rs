@@ -15,7 +15,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{TrackRouteAction, new_shard_update};
+    use crate::shard_update::new_shard_update;
     use pulsebeam_link::{Destination, FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
@@ -78,9 +78,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         1,
         ShardUpdateOp::InstallRoute {
             address: destination,
-            action: TrackRouteAction::Forward {
-                publication_id: publication,
-            },
+            publication_id: publication,
         },
     );
     let mut without_plan = writer.stage_live_network_child(1, child, lifetime());
@@ -928,7 +926,7 @@ impl FabricRtpFixture {
                 tag: crate::link::delivery_tag(address),
             })
             .unwrap();
-        let mut plan = TrackPlan::new(vec![address], None);
+        let mut plan = TrackPlan::new(vec![address]);
         plan.compiled_remote.push(CompiledRoute {
             address,
             tx,
@@ -954,9 +952,7 @@ impl FabricRtpFixture {
         });
         execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
             address,
-            action: crate::shard_update::TrackRouteAction::Forward {
-                publication_id: publication,
-            },
+            publication_id: publication,
         });
         execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
             binding,
@@ -998,7 +994,7 @@ impl FabricRtpFixture {
         struct IngressOnly;
         impl IngressTransport for IngressOnly {
             fn send_frame(&self, _: ShardId, _: ShardFrame) {
-                panic!("AV1 forward witness did not configure a reverse route");
+                panic!("AV1 ingress must not dispatch another shard frame");
             }
         }
         let cross = self.cross_shard.as_mut().unwrap();
@@ -1144,7 +1140,7 @@ impl FabricRtpFixture {
                 tag: crate::link::delivery_tag(address),
             })
             .unwrap();
-        let mut plan = TrackPlan::new(vec![address], None);
+        let mut plan = TrackPlan::new(vec![address]);
         plan.compiled_remote.push(CompiledRoute {
             address,
             tx,
@@ -1558,7 +1554,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         fabric::{ShardBinding, ShardOffer},
     };
     use crate::shard::worker::{ShardFrame, bind_received_frame};
-    use crate::shard_update::{CompiledRoute, TrackRouteAction};
+    use crate::shard_update::CompiledRoute;
     use pulsebeam_link::{Destination, LinkControl, LinkTime};
     use pulsebeam_runtime::time::Duration;
 
@@ -1644,9 +1640,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         |execution: &mut ShardExecution, binding: ShardBinding, receiver: ParticipantHandle| {
             execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
                 address: binding.destination,
-                action: TrackRouteAction::Forward {
-                    publication_id: publication,
-                },
+                publication_id: publication,
             });
             execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
                 binding,
@@ -1672,7 +1666,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         tx,
         clock_origin: now,
     };
-    let mut plan = TrackPlan::new(vec![address], None);
+    let mut plan = TrackPlan::new(vec![address]);
     plan.compiled_remote.push(route.clone());
     producer.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
@@ -1912,9 +1906,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     };
     execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
         address: new_binding.destination,
-        action: TrackRouteAction::Forward {
-            publication_id: publication,
-        },
+        publication_id: publication,
     });
     execution.apply_lifecycle_op_at(
         &ShardUpdateOp::InstallShardFabricSource {
@@ -1964,7 +1956,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             tag: crate::link::delivery_tag(address),
         })
         .unwrap();
-    let mut plan = TrackPlan::new(vec![address], None);
+    let mut plan = TrackPlan::new(vec![address]);
     plan.compiled_remote.push(CompiledRoute {
         address,
         tx,

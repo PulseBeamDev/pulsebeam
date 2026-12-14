@@ -287,7 +287,7 @@ impl PublisherHandoffs {
             let successor = proof.handoff.successor;
             anyhow::ensure!(
                 outstanding.len() == pending.peers.len()
-                    && outstanding.len() <= crate::link::host::PEERS
+                    && outstanding.len() <= crate::link::PEERS
                     && outstanding.contains_key(&(successor.node, successor.generation))
                     && outstanding
                         .keys()

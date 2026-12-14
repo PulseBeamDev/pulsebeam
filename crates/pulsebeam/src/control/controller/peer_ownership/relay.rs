@@ -22,20 +22,14 @@ pub(in crate::control) struct Key {
     room: ProjectRoomKey,
     publication: PublicationId,
     kind: TrackKind,
-    reverse: bool,
 }
 
 impl Key {
-    pub(in crate::control) fn new(
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        reverse: bool,
-    ) -> Self {
+    pub(in crate::control) fn new(room: ProjectRoomKey, publication: PublicationKey) -> Self {
         Self {
             room,
             publication: publication.publication_id(),
             kind: publication.kind(),
-            reverse,
         }
     }
 }

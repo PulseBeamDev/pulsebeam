@@ -124,10 +124,6 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            // This fences lifecycle/plan cutoff, not delivery of observation effects.
-            for binding in delta.cutoff_bindings.drain(..) {
-                binding.fence();
-            }
             let now = pulsebeam_runtime::time::Instant::now();
             for interest in delta.publisher_interests.drain(..) {
                 execution.renew_publisher_interest(interest, now);

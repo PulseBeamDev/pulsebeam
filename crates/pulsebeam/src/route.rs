@@ -208,9 +208,7 @@ route_family!(
 );
 
 route_family!(
-    /// A distributed endpoint — an imported track, an audio stream, a data or
-    /// reliable stream, or a reverse path. Travels on the wire at a fixed
-    /// offset in the inter-node envelope.
+    /// A node-local destination for an imported or forwarded publication.
     RouteId,
     "rt"
 );
@@ -266,45 +264,12 @@ impl std::fmt::Display for NodeTransportAddress {
     }
 }
 
-/// What the destination does with a frame that arrives on a route.
-///
-/// Every variant holds keys, never names — `Copy`, and nothing here is ever
-/// hashed to resolve it further. A dispatch function that takes a
-/// `RouteAction` apart has nothing left to look up; whatever it needs next
-/// comes off the object the key already resolved to.
-///
-/// Video and data point at a *shard-local* object rather than embedding
-/// subscriber membership: local subscribe/unsubscribe is frequent and purely
-/// local, while a cluster route is expensive to install. Churn mutates the
-/// local object and leaves the route untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteAction {
-    Forward {
-        target: crate::keys::TrackHandle,
-    },
-    /// The reverse path for one published stream, resolving at the shard that
-    /// owns the publisher.
-    ///
-    /// Exactly one of these exists per published stream, shared by every
-    /// subscribing shard rather than allocated per sender the way media routes
-    /// are. Everything on the reverse lane is an idempotent request the sender
-    /// repeats if it still needs it, so there is no per-link bookkeeping a
-    /// per-sender route would protect — and with a 32-bit id space, paying
-    /// `streams x shards` here would make it the largest consumer in the table.
-    ///
-    /// No `origin` field: the track key resolves to
-    /// an arena entry that already knows its own publisher.
-    Reverse {
-        target: crate::keys::TrackHandle,
-    },
-}
-
 /// Destination-owned semantic dispatch. Link owns
 /// transport receipt, loss and transmission identity.
 #[derive(Debug)]
 pub(crate) struct RouteRuntimeEntry {
     pub epoch: u16,
-    pub action: RouteAction,
+    pub target: crate::keys::TrackHandle,
 }
 
 /// Hands out `(slot, epoch)` pairs within one shard's slot namespace.
@@ -451,26 +416,17 @@ pub(crate) struct RouteRuntime {
     /// on every packet, so moving them out would touch two lines rather than
     /// making one colder.
     slots: Vec<Option<RouteRuntimeEntry>>,
-    reverse_dedup: Vec<Option<VecDeque<ReverseDedupEntry>>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ReverseDedupEntry {
-    key: [u8; 32],
-    expires_at: Instant,
 }
 
 /// Working set preallocated up front so steady-state operation never
 /// allocates.
 const ROUTE_TABLE_PREALLOCATED_SLOTS: usize = 1 << 14;
-const REVERSE_DEDUP_CAPACITY: usize = 32;
 
 impl RouteRuntime {
     pub fn new(shard_id: ShardId) -> Self {
         Self {
             shard_id,
             slots: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
-            reverse_dedup: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
         }
     }
 
@@ -478,12 +434,10 @@ impl RouteRuntime {
         if index >= self.slots.len() {
             let len = index.saturating_add(1);
             self.slots.resize_with(len, || None);
-            self.reverse_dedup.resize_with(len, || None);
         }
-        debug_assert_eq!(self.slots.len(), self.reverse_dedup.len());
     }
 
-    pub fn install_action(&mut self, address: NodeRouteAddress, action: RouteAction) {
+    pub fn install(&mut self, address: NodeRouteAddress, target: crate::keys::TrackHandle) {
         debug_assert_eq!(
             address.shard(),
             self.shard_id,
@@ -495,23 +449,9 @@ impl RouteRuntime {
             debug_assert!(false, "the resize above guarantees this slot exists");
             return;
         };
-        if let Some(entry) = slot.as_mut()
-            && entry.epoch == address.epoch
-        {
-            if entry.action != action
-                && let Some(cache) = self.reverse_dedup.get_mut(idx)
-            {
-                *cache = None;
-            }
-            entry.action = action;
-            return;
-        }
-        if let Some(cache) = self.reverse_dedup.get_mut(idx) {
-            *cache = None;
-        }
         *slot = Some(RouteRuntimeEntry {
             epoch: address.epoch,
-            action,
+            target,
         });
     }
 
@@ -529,9 +469,6 @@ impl RouteRuntime {
             _ => return false,
         }
         *slot = None;
-        if let Some(cache) = self.reverse_dedup.get_mut(address.route.index()) {
-            *cache = None;
-        }
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_counter("route_retired");
         true
@@ -555,46 +492,8 @@ impl RouteRuntime {
         }
     }
 
-    pub fn resolve(&self, address: NodeRouteAddress) -> Option<RouteAction> {
-        self.entry(address).map(|entry| entry.action)
-    }
-
-    pub(crate) fn accept_reverse(
-        &mut self,
-        address: NodeRouteAddress,
-        dedup: crate::participant::reverse::ReverseDedup,
-        now: Instant,
-    ) -> bool {
-        // Feedback can arrive after retirement or slot reuse during reconnection.
-        let Some(action) = self.resolve(address) else {
-            return false;
-        };
-        let RouteAction::Reverse { .. } = action else {
-            debug_assert!(false, "a reverse envelope must resolve to a reverse route");
-            return false;
-        };
-        let index = address.route.index();
-        let Some(cache_slot) = self.reverse_dedup.get_mut(index) else {
-            debug_assert!(
-                false,
-                "a resolved route must have reverse deduplication state"
-            );
-            return false;
-        };
-        let cache = cache_slot.get_or_insert_with(VecDeque::new);
-        cache.retain(|entry| entry.expires_at > now);
-        if cache.iter().any(|entry| entry.key == dedup.key()) {
-            return false;
-        }
-        if cache.len() >= REVERSE_DEDUP_CAPACITY {
-            let _ = cache.pop_front();
-        }
-        let expires_at = now.checked_add(dedup.window()).unwrap_or(now);
-        cache.push_back(ReverseDedupEntry {
-            key: dedup.key(),
-            expires_at,
-        });
-        true
+    pub fn resolve(&self, address: NodeRouteAddress) -> Option<crate::keys::TrackHandle> {
+        self.entry(address).map(|entry| entry.target)
     }
 
     #[cfg(test)]
@@ -749,12 +648,7 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn accounting_is_scoped_to_one_incarnation() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install_action(
-            address(0, 0, 1),
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
+        runtime.install(address(0, 0, 1), crate::keys::TrackHandle::default());
 
         assert!(runtime.entry_mut(address(0, 0, 1)).is_some());
         assert!(!runtime.retire(address(1, 0, 1)));
@@ -770,116 +664,13 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn same_epoch_action_updates_dispatch() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let route = address(0, 0, 7);
-        runtime.install_action(
-            route,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-        runtime.install_action(
-            route,
-            RouteAction::Reverse {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-
-        let entry = runtime.entry(route).unwrap();
-        assert_eq!(
-            entry.action,
-            RouteAction::Reverse {
-                target: crate::keys::TrackHandle::default()
-            }
-        );
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn reverse_deduplication_expires_without_retaining_payloads() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let route = address(0, 0, 7);
-        runtime.install_action(
-            route,
-            RouteAction::Reverse {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-        let packet = crate::participant::reverse::ReversePacket::keyframe(
-            None,
-            crate::media::KeyframeRequestKind::Pli,
-        );
-        let now = Instant::now();
-
-        assert!(runtime.accept_reverse(route, packet.dedup(), now));
-        assert!(!runtime.accept_reverse(route, packet.dedup(), now));
-        pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE + Duration::from_nanos(1))
-            .await;
-        assert!(runtime.accept_reverse(route, packet.dedup(), Instant::now()));
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn stale_reverse_packets_do_not_poison_a_replacement_route() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let old = address(0, 0, 7);
-        let replacement = address(0, 0, 8);
-        let action = RouteAction::Reverse {
-            target: crate::keys::TrackHandle::default(),
-        };
-        let packet = crate::participant::reverse::ReversePacket::keyframe(
-            None,
-            crate::media::KeyframeRequestKind::Pli,
-        );
-        let now = Instant::now();
-
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
-        runtime.install_action(old, action);
-        assert!(runtime.accept_reverse(old, packet.dedup(), now));
-        assert!(runtime.retire(old));
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
-
-        runtime.install_action(replacement, action);
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
-        assert!(runtime.accept_reverse(replacement, packet.dedup(), now));
-        assert!(!runtime.accept_reverse(replacement, packet.dedup(), now));
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    #[should_panic(expected = "a reverse envelope must resolve to a reverse route")]
-    async fn reverse_packets_must_not_target_a_live_forward_route() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let route = address(0, 0, 7);
-        runtime.install_action(
-            route,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-        let packet = crate::participant::reverse::ReversePacket::keyframe(
-            None,
-            crate::media::KeyframeRequestKind::Pli,
-        );
-        runtime.accept_reverse(route, packet.dedup(), Instant::now());
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_new_epoch_hides_superseded_dispatch() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let old = address(0, 0, 7);
-        runtime.install_action(
-            old,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
+        runtime.install(old, crate::keys::TrackHandle::default());
 
         let replacement = address(0, 0, 8);
-        runtime.install_action(
-            replacement,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
+        runtime.install(replacement, crate::keys::TrackHandle::default());
 
         assert!(runtime.entry(replacement).is_some());
         assert!(runtime.entry(old).is_none());
@@ -888,12 +679,7 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn retiring_accounting_is_idempotent_and_epoch_checked() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install_action(
-            address(0, 0, 4),
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
+        runtime.install(address(0, 0, 4), crate::keys::TrackHandle::default());
 
         assert!(
             !runtime.retire(address(0, 0, 3)),

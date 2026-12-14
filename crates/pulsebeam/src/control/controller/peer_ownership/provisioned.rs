@@ -870,7 +870,7 @@ impl Association {
         // window. Discover demand without requiring an installed relay route.
         for endpoint in actor.peer_ownership.endpoints_for_session(session) {
             for (track, network) in actor.lifecycle.ingress_sources(endpoint) {
-                let key = relay::Key::new(endpoint.room, track.id(), false);
+                let key = relay::Key::new(endpoint.room, track.id());
                 if network != self.network || after.is_some_and(|after| key <= after) {
                     continue;
                 }
@@ -1730,10 +1730,7 @@ impl ControllerActor {
             .filter(|demand| !desired.contains(demand))
             .collect();
         retired.sort_by_key(|&(room, publication, network)| {
-            (
-                super::relay::Key::new(room, publication, false),
-                network.epoch(),
-            )
+            (super::relay::Key::new(room, publication), network.epoch())
         });
         for (room, publication, network) in retired {
             if let Some(outcome) = self.lifecycle.set_wan_transit(

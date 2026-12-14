@@ -231,7 +231,7 @@ impl Leases {
                     let key = (
                         from.link.member,
                         request.target,
-                        relay::Key::new(ack.room, ack.publication, false),
+                        relay::Key::new(ack.room, ack.publication),
                         ack.window.start(),
                         leg,
                     );

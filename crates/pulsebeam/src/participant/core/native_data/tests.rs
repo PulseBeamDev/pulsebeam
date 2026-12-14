@@ -701,7 +701,6 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     pending.enabled = true;
     let track = Track::opaque(pending.meta.clone(), pending.facts, None);
     assert_eq!(track.publication_label().as_deref(), Some("camera-updates"));
-    assert!(!track.requires_reverse_route());
     let id = track.id();
     assert!(!pending.admit());
     assert_eq!(pending.meta.id, id);

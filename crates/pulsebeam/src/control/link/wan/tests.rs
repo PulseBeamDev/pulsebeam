@@ -154,13 +154,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (committed, receipt) = oneshot::channel();
     links.install_after(
         address,
-        TrackRouteAction::Forward {
-            publication_id: publication,
-        },
-        Some(RouteScope {
+        publication,
+        RouteScope {
             room,
-            ingress: Some(peer),
-        }),
+            ingress: peer,
+        },
         receipt,
     );
     let start = (1 << 34) | 0x18000;
@@ -600,13 +598,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (committed, receipt) = oneshot::channel();
     links.install_after(
         replacement.live.addresses[0],
-        TrackRouteAction::Forward {
-            publication_id: replacement_source.publisher.publication,
-        },
-        Some(RouteScope {
+        replacement_source.publisher.publication,
+        RouteScope {
             room,
-            ingress: Some(peer),
-        }),
+            ingress: peer,
+        },
         receipt,
     );
     committed.send(()).unwrap();

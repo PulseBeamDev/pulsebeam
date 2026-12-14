@@ -22,7 +22,6 @@ use crate::{
     link::wan_host,
     route::{NodeRouteAddress, RouteId, fabric::local::Emission},
     shard::{ShardContext, metrics::ShardMetrics, worker::ShardFrame},
-    shard_update::TrackRouteAction,
 };
 
 use super::*;
@@ -364,13 +363,11 @@ async fn send_data(
     let (commit, receipt) = oneshot::channel();
     receiver.install_after(
         address,
-        TrackRouteAction::Forward {
-            publication_id: publication,
-        },
-        Some(RouteScope {
+        publication,
+        RouteScope {
             room,
-            ingress: Some(receiver_peer),
-        }),
+            ingress: receiver_peer,
+        },
         receipt,
     );
     commit.send(()).unwrap();

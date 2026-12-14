@@ -36,14 +36,14 @@ or media kind.
   packet + TrackHandle
           │
           ▼
-  Fabric publication { local subscriptions, remote routes, reverse route }
+  Fabric publication { local subscriptions, remote routes, refresh capability }
           │
           ├─► local ParticipantHandle ─► participant
           │
           └─► one envelope per destination shard
                                       │
                                       ▼
-                            RouteAction::Forward
+                            TrackHandle
                                       │
                                       ▼
                               destination TrackHandle
@@ -136,21 +136,9 @@ and re-adding the same recipient creates a new lifetime.
 
 The route plan supplies one forward route per destination shard, not one per
 remote participant. Fabric on the destination shard performs the local fanout.
-The reverse route carries feedback or reliable control toward the publisher.
-
-There is no generic destination type and no audio, video, realtime-data or
-reliable-data plan image. Fabric stores the installed plan on the publication
-runtime. The shard route table has only two endpoint actions:
-
-```text
-RouteAction::Forward { target: TrackHandle }
-RouteAction::Reverse { target: TrackHandle }
-```
-
-`Forward` maps an arriving envelope to the destination shard's local track
-handle. `Reverse` maps feedback to the publisher-side track handle, whose runtime
-already identifies the publishing participant. Both actions are `Copy` values
-containing dense keys; neither ends in a hash lookup by a stable name.
+The destination resolves each address and epoch to a local `TrackHandle`.
+Only peer imports need a receive authorization. It becomes usable after the
+destination acknowledges installation for that publication, room and peer.
 
 The participant boundary owns the remaining semantics. A routed packet is
 delivered as a track packet plus `TrackHandle`. Participant-local state maps that
@@ -176,16 +164,13 @@ children. An eligible compiled relay may forward the image again if its hop
 budget permits. Repair-only receives are separately bound to an acknowledged
 request and an exact branch; they are not live fanout routes.
 
-### Reverse traffic
+### Refresh requests
 
-Keyframe requests and reliable data acknowledgements use the same reverse
-shape. The route identifies the publisher-side `TrackHandle`; the small body
-carries only information that cannot be derived from the track, such as an
-encoding index or acknowledgement bytes.
-
-Reverse messages are best-effort and idempotent. A consumer repeats a request
-while it still needs the result. One reverse route can therefore be shared by
-all destination shards instead of allocating one per sender.
+An installed subscriber requests refresh for a live encoding. The publisher
+coalesces requests for that encoding. On a peer hop, authenticated RTCP PLI
+names the primary SSRC of the installed send window. A relay resolves that
+window to the exact upstream binding, including on protected transit paths.
+Retiring either binding fences requests still waiting for submission.
 
 ## Publishing plans to shards
 
@@ -289,7 +274,7 @@ semantic route families wrap it and use separate allocator namespaces:
 
 - `NodeTransportAddress = TransportRoute + epoch` addresses client ICE, DTLS and
   SRTP state;
-- `NodeRouteAddress = RouteId + epoch` addresses a forwarded or reverse track
+- `NodeRouteAddress = RouteId + epoch` addresses a forwarded track
   endpoint.
 
 The types are intentionally not interchangeable even though their packed bits
@@ -329,8 +314,8 @@ the ufrag to hand the whole accepted connection to its owner once.
 Same-node transfers use typed messages in bounded shard mailboxes. Network
 forwarding carries one Fabric image per protected datagram. There is no
 normalized media or DATA envelope on a network peer and no decoder fallback.
-A peer without Fabric carries only the separate reverse-control envelope and
-the peer control lane.
+Provisioned and enrolled peers use DTLS-SRTP. The small ownership lane uses
+SRTCP APP; regional stream control uses TLS.
 
 ## Invariants
 
@@ -339,7 +324,7 @@ tests pass:
 
 1. The controller owns rooms, track identities, selectors and placement.
 2. The shard routes only by `TrackHandle`, `ParticipantHandle` and node route address.
-3. Every track kind uses the same `TrackPlan` and `Forward` action.
+3. Every track kind uses the same forwarding plan.
 4. A plan contains exact outputs, never selectors or stable application ids.
 5. A remote origin sends one copy per destination shard; that shard performs
    local fanout and never forwards the packet again.
@@ -360,8 +345,8 @@ tests pass:
 - `control/controller.rs` reconciles a track and compiles per-shard plans.
 - `shard_update.rs` defines the unified plan and ordered update message.
 - `shard/core.rs` applies updates and owns the packet loop.
-- `shard/router.rs` executes local, remote and reverse track forwarding.
-- `route.rs` defines packed routes, epochs, actions and the envelope.
+- `shard/router.rs` executes local and remote track forwarding.
+- `route.rs` resolves node-local routes and checks epochs.
 - `participant` owns audio/video/data interpretation after track delivery.
 
 The wire constants in code are authoritative. The invariants in this document

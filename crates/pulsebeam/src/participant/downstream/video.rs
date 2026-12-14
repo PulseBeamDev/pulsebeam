@@ -39,16 +39,8 @@ const VIDEO_MAX_SLOTS: usize = 25;
 
 /// How long to wait before the *first* PLI retry while a slot is transitioning.
 ///
-/// A slot's opening request is routinely lost: it is made the moment the slot
-/// is staged, which is often before the reverse route carrying it upstream
-/// exists. Waiting a full second to find that out is a second of black screen
-/// on every subscribe, and it is the largest single term in time-to-first-frame.
-///
-/// A faster retry cannot flood the publisher — [`KEYFRAME_DEBOUNCE`] is a
-/// leading-edge 500ms on the way upstream, so the extra attempts are absorbed
-/// there rather than turning into keyframes.
-///
-/// [`KEYFRAME_DEBOUNCE`]: crate::track::KEYFRAME_DEBOUNCE
+/// Staging can precede installation of the upstream refresh capability.
+/// Retry promptly; the publisher coalesces requests per live encoding.
 const KEYFRAME_FIRST_RETRY: Duration = Duration::from_millis(250);
 
 /// The interval those retries back off to, and hold at until keep-alive.
@@ -2532,7 +2524,7 @@ mod assignment_tests {
 
             ids.push(meta.id);
             allocator.seed_layer_states(&states);
-            allocator.add_track(Track::video(meta, track.layers().to_vec(), None));
+            allocator.add_track(Track::video(meta, track.layers().to_vec()));
         }
 
         TestTracks { ids }
@@ -2555,7 +2547,7 @@ mod assignment_tests {
             Mid::from("v0"),
             vec![SimulcastLayer::new("q"), SimulcastLayer::new("h")],
         );
-        let track = Track::video(tx.meta, built.layers().to_vec(), None);
+        let track = Track::video(tx.meta, built.layers().to_vec());
 
         // The "h" encoding advertises three decode targets (L1T3); "q", none.
         let scalable = track.by_quality(LayerQuality::Medium).unwrap();
@@ -2636,7 +2628,7 @@ mod assignment_tests {
             Mid::from("v0"),
             vec![SimulcastLayer::new("f")],
         );
-        let track = Track::video(tx.meta, built.layers().to_vec(), None);
+        let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
         let state = state_of_mut(&mut states, high);
         state.bitrate(1_000_000).set_height(720);
@@ -2690,7 +2682,7 @@ mod assignment_tests {
             Mid::from("v0"),
             vec![SimulcastLayer::new("f")],
         );
-        let track = Track::video(tx.meta, built.layers().to_vec(), None);
+        let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
         state_of_mut(&mut states, high)
             .update_for_test()
@@ -2780,7 +2772,7 @@ mod assignment_tests {
             Mid::from("v0"),
             vec![SimulcastLayer::new("f")],
         );
-        let focus = Track::video(tx.meta, built.layers().to_vec(), None);
+        let focus = Track::video(tx.meta, built.layers().to_vec());
         let focus_layer = focus.by_quality(LayerQuality::High).unwrap();
         state_of_mut(&mut states, focus_layer)
             .update_for_test()
@@ -2791,7 +2783,7 @@ mod assignment_tests {
             vec![SimulcastLayer::new("f")],
         );
         states.extend(background_states);
-        let background = Track::video(tx.meta, built.layers().to_vec(), None);
+        let background = Track::video(tx.meta, built.layers().to_vec());
         let background_layer = background.by_quality(LayerQuality::High).unwrap();
         let state = state_of_mut(&mut states, background_layer);
         state.update_for_test().bitrate(300_000);
@@ -2875,7 +2867,7 @@ mod assignment_tests {
                 SimulcastLayer::new("f"),
             ],
         );
-        let track = Track::video(tx.meta, built.layers().to_vec(), None);
+        let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
         state_of_mut(&mut states, high)
             .update_for_test()
@@ -2927,7 +2919,7 @@ mod assignment_tests {
                 SimulcastLayer::new("f"),
             ],
         );
-        let track = Track::video(tx.meta, built.layers().to_vec(), None);
+        let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let key = keys.insert(());
@@ -2994,7 +2986,7 @@ mod assignment_tests {
         );
         let publication_id = tx.meta.id;
         allocator.seed_layer_states(&states);
-        allocator.add_track(Track::video(tx.meta, built.layers().to_vec(), None));
+        allocator.add_track(Track::video(tx.meta, built.layers().to_vec()));
         add_slots(&mut allocator, 1);
         let mut intents = HashMap::new();
         intents.insert(
@@ -3257,7 +3249,7 @@ mod assignment_tests {
         let (tx, track, states) = video_track_with_states(pid, mid, track_layers);
         let publication_id = tx.meta.id;
         allocator.seed_layer_states(&states);
-        allocator.add_track(Track::video(tx.meta, track.layers().to_vec(), None));
+        allocator.add_track(Track::video(tx.meta, track.layers().to_vec()));
         add_slots(&mut allocator, 1);
 
         let track = allocator.track(&publication_id).unwrap();
@@ -3355,7 +3347,7 @@ mod assignment_tests {
             vec![SimulcastLayer::new("h"), SimulcastLayer::new("f")],
         );
         allocator.seed_layer_states(&states);
-        allocator.add_track(Track::video(tx.meta.clone(), track.layers().to_vec(), None));
+        allocator.add_track(Track::video(tx.meta.clone(), track.layers().to_vec()));
         add_slots(&mut allocator, 1);
 
         let track = allocator.track(&tx.meta.id).unwrap();
@@ -3402,7 +3394,7 @@ mod assignment_tests {
             Mid::from("source"),
             vec![],
         );
-        let track = Track::video(publisher.meta, track.layers().to_vec(), None);
+        let track = Track::video(publisher.meta, track.layers().to_vec());
         allocator.seed_layer_states(&states);
         let mid = Mid::from("owned");
         assert!(allocator.install_owned_slot(mid, None, 805.into(), 96u8.into()));
@@ -3650,7 +3642,7 @@ mod assignment_tests {
 
         allocator.seed_layer_states(&states);
 
-        allocator.add_track(Track::video(tx.meta, track.layers().to_vec(), None));
+        allocator.add_track(Track::video(tx.meta, track.layers().to_vec()));
         add_slots(&mut allocator, 1);
 
         allocator.bind_sdp_slot(Mid::from("s0"), track.id());

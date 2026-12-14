@@ -1233,20 +1233,15 @@ impl ShardExecution {
     ) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::InstallRoute { address, action } => {
-                let Some(handle) = self.runtime.track_handle(action.publication_id()) else {
+            crate::shard_update::ShardUpdateOp::InstallRoute {
+                address,
+                publication_id,
+            } => {
+                let Some(handle) = self.runtime.track_handle(*publication_id) else {
                     debug_assert!(false, "a route must target a live shard track");
                     return;
                 };
-                let action = match action {
-                    crate::shard_update::TrackRouteAction::Forward { .. } => {
-                        crate::route::RouteAction::Forward { target: handle }
-                    }
-                    crate::shard_update::TrackRouteAction::Reverse { .. } => {
-                        crate::route::RouteAction::Reverse { target: handle }
-                    }
-                };
-                self.runtime.routes.install_action(*address, action);
+                self.runtime.routes.install(*address, handle);
             }
             crate::shard_update::ShardUpdateOp::InstallDirectRtp {
                 grant,
@@ -3106,42 +3101,6 @@ impl ShardExecution {
                 }
             }
             ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => {}
-            ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
-        }
-    }
-
-    fn on_reverse_frame(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        packet: crate::participant::reverse::ReversePacket,
-        now: Instant,
-    ) {
-        if !self
-            .runtime
-            .routes
-            .accept_reverse(address, packet.dedup(), now)
-        {
-            return;
-        }
-        let Some(action) = self.runtime.routes.resolve(address) else {
-            return;
-        };
-        let Some((origin, target)) = self.runtime.resolve_reverse(action) else {
-            return;
-        };
-        let Some((encoding, _)) = packet.decode() else {
-            return;
-        };
-        let source = match encoding {
-            crate::track::SourceEncoding::Rid(None) => self.runtime.fabric_source_for_track(target),
-            _ => self.runtime.fabric_source_for_encoding(target, encoding),
-        };
-        if let Some(source) = source {
-            self.runtime
-                .request_publisher_refresh(source, now, |publisher, ssrc| {
-                    publisher == origin
-                        && Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
-                });
         }
     }
 
@@ -3418,7 +3377,7 @@ mod wrong_owner_tests {
             1,
             crate::shard_update::ShardUpdateOp::InstallRoute {
                 address: route,
-                action: crate::shard_update::TrackRouteAction::Forward { publication_id },
+                publication_id,
             },
         );
         let plans = vec![crate::shard_update::TrackPlanUpdate {
@@ -3930,9 +3889,7 @@ mod wrong_owner_tests {
         };
         let plan = crate::shard_update::TrackPlan {
             remote: vec![local.address],
-            reverse_route: Some(local.address),
             compiled_remote: vec![local.clone()],
-            compiled_reverse: Some(local.clone()),
             ..Default::default()
         };
         assert_eq!(
@@ -4029,9 +3986,7 @@ mod wrong_owner_tests {
             1,
             crate::shard_update::ShardUpdateOp::InstallRoute {
                 address: route,
-                action: crate::shard_update::TrackRouteAction::Forward {
-                    publication_id: track_ids[0],
-                },
+                publication_id: track_ids[0],
             },
         );
         writer.stage_plans(1, plans);
@@ -4075,9 +4030,7 @@ mod wrong_owner_tests {
             3,
             crate::shard_update::ShardUpdateOp::InstallRoute {
                 address: route,
-                action: crate::shard_update::TrackRouteAction::Forward {
-                    publication_id: track_ids[0],
-                },
+                publication_id: track_ids[0],
             },
         );
         writer.stage_plans(

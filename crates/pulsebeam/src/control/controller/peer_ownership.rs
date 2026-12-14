@@ -458,11 +458,9 @@ impl ControllerActor {
     }
 
     pub(super) fn close_link_peer(&mut self, network: NetworkId) {
-        let plans = self
-            .links
-            .as_mut()
-            .map(|links| links.close_peer(network))
-            .unwrap_or_default();
+        if let Some(links) = &mut self.links {
+            links.close_peer(network);
+        }
         let now = Instant::now();
         let mut affected: BTreeSet<_> = self
             .peer_selections
@@ -474,13 +472,6 @@ impl ControllerActor {
             .collect();
         affected.extend(self.peer_ownership.detach_media(network));
         self.reconcile_peer_source_changes(affected, now);
-        if !plans.is_empty() {
-            let generation = self.lifecycle.next_generation();
-            for (shard, plan) in plans {
-                self.stage_plans_at(shard, generation, vec![plan]);
-            }
-            self.publish_staged();
-        }
     }
 
     pub(super) fn reconcile_peer_source_changes(

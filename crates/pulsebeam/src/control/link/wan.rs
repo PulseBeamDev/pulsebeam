@@ -204,7 +204,7 @@ impl Links {
         commands: Commands,
         carriage: Carriage,
     ) -> Result<(), BindError> {
-        if self.wan.len() >= crate::link::host::PEERS || self.wan.contains_key(&commands.peer()) {
+        if self.wan.len() >= crate::link::PEERS || self.wan.contains_key(&commands.peer()) {
             return Err(BindError::Capacity);
         }
         self.wan.insert(
@@ -841,7 +841,6 @@ impl Links {
                         label: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
                         project: live.room.project,
                         publication: live.publication,
-                        reverse: false,
                     }),
                 }),
                 repair: None,

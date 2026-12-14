@@ -276,7 +276,7 @@ impl WanSourceWindow {
     }
 
     pub(in crate::control) fn scope(self) -> super::Key {
-        super::Key::new(self.room, self.publisher.publication, false)
+        super::Key::new(self.room, self.publisher.publication)
     }
 
     pub(in crate::control) fn forms(self) -> u8 {

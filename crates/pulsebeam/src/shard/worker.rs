@@ -209,10 +209,6 @@ pub(crate) enum ShardFrame {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
     },
-    Reverse {
-        address: crate::route::NodeRouteAddress,
-        packet: crate::participant::reverse::ReversePacket,
-    },
 }
 
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
@@ -317,7 +313,7 @@ pub(crate) fn send_link_frame(
         }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
         ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => return false,
-        ShardFrame::Reverse { .. } | ShardFrame::FabricRefresh(_) => (Instant::now(), None),
+        ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
         monotonic: pulsebeam_link::LinkTime::from_nanos(
@@ -348,13 +344,6 @@ pub(super) fn bind_received_frame(
                 && received.tag == shard_tag(shard)
         }
         ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => false,
-        ShardFrame::Reverse { address, .. } => {
-            let Some(destination) = tagged_route() else {
-                return false;
-            };
-            *address = destination;
-            true
-        }
         ShardFrame::Ingress { .. } => true,
     }
 }
