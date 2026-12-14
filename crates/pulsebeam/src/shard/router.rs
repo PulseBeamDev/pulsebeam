@@ -349,7 +349,7 @@ fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bo
     use pulsebeam_core::fabric::Profile;
     matches!(
         (kind, emission.profile()),
-        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Data | Profile::ByteRecord)
+        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Data | Profile::Opaque)
     ) || (kind == TrackKind::Video && emission.profile().is_video())
 }
 

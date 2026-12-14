@@ -466,7 +466,7 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
         Packet::local(
             pulsebeam_core::fabric::FabricPacket::new(
                 Header {
-                    profile: Profile::ByteRecord,
+                    profile: Profile::Opaque,
                     marker: true,
                     sequence,
                     timestamp: 1_000,

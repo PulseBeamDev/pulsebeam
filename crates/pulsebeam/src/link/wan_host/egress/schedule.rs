@@ -192,7 +192,7 @@ mod tests {
         use pulsebeam_core::fabric::{PacketService, Profile};
         let mut schedule = Schedule::default();
         let live = media_class(PacketService::Normal, Purpose::Live, false);
-        for profile in [Profile::H264, Profile::Vp9, Profile::ByteRecord] {
+        for profile in [Profile::H264, Profile::Vp9, Profile::Opaque] {
             assert_eq!(
                 media_class(profile.default_service(), Purpose::Live, false),
                 live

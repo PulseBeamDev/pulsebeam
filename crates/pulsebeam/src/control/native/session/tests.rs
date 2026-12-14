@@ -769,7 +769,7 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
             wire::PublicationSpec {
                 track_id: label.to_owned(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    delivery: wire::DataDelivery::Ordered as i32,
+                    opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Ordered)),
                     binding: Some(wire::TrackBinding {
                         transport: Some(wire::track_binding::Transport::Sctp(
                             wire::SctpRtpInstance {
@@ -804,7 +804,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
         let Some(wire::publication_spec::Kind::Data(data)) = &mut publication.kind else {
             panic!("DATA publication")
         };
-        data.delivery = delivery as i32;
+        data.opaque = Some(wire::OpaqueOptions::topic(delivery));
         data.binding = Some(wire::TrackBinding {
             transport: Some(transport),
         });
@@ -877,7 +877,7 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
     let mut track = source(work.reference, &publication.track_id);
     if let Some(wire::publication_spec::Kind::Data(data)) = &publication.kind {
         track.kind = Some(wire::track::Kind::Data(wire::DataTrack::topic(
-            data.delivery(),
+            data.opaque.unwrap().topic_delivery(),
         )));
     }
     let enabled = spec.settings.as_ref().unwrap().enabled == Some(true);
@@ -1448,7 +1448,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         let Some(wire::publication_spec::Kind::Data(data)) = &mut declaration.kind else {
             panic!("data")
         };
-        data.delivery = expected as i32;
+        data.opaque = Some(wire::OpaqueOptions::topic(expected));
         assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         let fact = crate::participant::policy::PublicationExecution {

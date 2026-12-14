@@ -151,7 +151,7 @@ impl TrackIntent {
         profile_id: u32,
         settings: Option<wire::ResourceSettings>,
         binding_id: Option<u64>,
-        data_delivery: Option<i32>,
+        opaque: Option<wire::OpaqueOptions>,
     ) -> Action {
         match self {
             Self::Publish(name) => Action::Publication(wire::ControlPublication {
@@ -159,7 +159,7 @@ impl TrackIntent {
                 profile_id,
                 settings,
                 binding_id,
-                data_delivery,
+                opaque,
             }),
             Self::Subscribe {
                 room,

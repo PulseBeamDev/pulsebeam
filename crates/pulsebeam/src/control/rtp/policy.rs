@@ -11,12 +11,12 @@ pub(crate) fn publication(
     rtp: Admission<'_>,
     enabled: bool,
 ) -> Result<crate::control::native::RtpPublication, wire::FailureCode> {
-    use crate::control::native::{RtpPublication, data_lane, track_kind};
+    use crate::control::native::{RtpPublication, track_kind};
     use wire::FailureCode::Unsupported;
     let Some(resource_spec::Declaration::Publication(publication)) = &spec.declaration else {
         return Err(Unsupported);
     };
-    let (kind, binding, byte_record_lane) = match publication.kind.as_ref().ok_or(Unsupported)? {
+    let (kind, binding, options) = match publication.kind.as_ref().ok_or(Unsupported)? {
         wire::publication_spec::Kind::Audio(audio) => {
             (wire::TrackKind::Audio, &audio.binding, None)
         }
@@ -26,7 +26,7 @@ pub(crate) fn publication(
         wire::publication_spec::Kind::Data(data) => (
             wire::TrackKind::Data,
             &data.binding,
-            Some(data_lane(data.delivery)?),
+            Some(data.opaque.ok_or(wire::FailureCode::InvalidConfiguration)?),
         ),
     };
     let Some(wire::track_binding::Transport::Rtp(parameters)) = binding
@@ -68,14 +68,33 @@ pub(crate) fn publication(
     {
         return Err(wire::FailureCode::Unsupported);
     }
-    let fabric_dd_video = kind == wire::TrackKind::Video
-        && parameters.encodings.iter().any(|encoding| {
-            encoding.require_descriptor
-                || encoding
-                    .scalability_mode
-                    .as_deref()
-                    .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
-        });
+    let opaque = options
+        .map(|request| {
+            let codec = parameters.codec.as_ref().ok_or(Unsupported)?;
+            request
+                .admit(
+                    binding
+                        .codec
+                        .parameters
+                        .clock_rate
+                        .try_into()
+                        .map_err(|_| Unsupported)?,
+                    &parameters.header_extensions,
+                    &codec.feedback,
+                    pulsebeam_proto::native_lite::OpaqueService::LowDelay,
+                )
+                .map_err(|_| Unsupported)
+        })
+        .transpose()?;
+    let described = opaque.is_some_and(|data| data.require_descriptor)
+        || kind == wire::TrackKind::Video
+            && parameters.encodings.iter().any(|encoding| {
+                encoding.require_descriptor
+                    || encoding
+                        .scalability_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
+            });
     Ok(RtpPublication {
         track_id,
         kind: track_kind(kind as i32).ok_or(Unsupported)?,
@@ -85,8 +104,8 @@ pub(crate) fn publication(
             .codec
             .as_ref()
             .and_then(|codec| codec.media_format().cloned()),
-        byte_record_lane,
-        fabric_dd_video,
+        opaque,
+        described,
         enabled,
     })
 }
@@ -140,7 +159,12 @@ pub(crate) fn receiver(
         Track::Data(data)
             if kind == wire::TrackKind::Data
                 && data.facts.clock_rate == binding.codec.parameters.clock_rate
-                && !data.facts.require_descriptor =>
+                && (!data.facts.require_capture_time
+                    || parameters.header_extensions.iter().any(|ext| {
+                        ext.uri
+                            == wire::RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime
+                                .as_str()
+                    })) =>
         {
             None
         }
@@ -153,9 +177,9 @@ pub(crate) fn receiver(
     {
         return Err(wire::FailureCode::Incompatible);
     }
-    let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd);
+    let selected = source.described();
     if selected
-        && (encoding.repair.is_none()
+        && (kind == wire::TrackKind::Video && encoding.repair.is_none()
             || !binding
                 .extensions
                 .iter()
@@ -163,7 +187,7 @@ pub(crate) fn receiver(
     {
         return Err(wire::FailureCode::Incompatible);
     }
-    let video = receiver_settings(binding.kind, spec)?;
+    let video = receiver_settings(binding.kind, spec, selected)?;
     if !selected && video.is_some_and(|options| options.exact_target.is_some()) {
         return Err(wire::FailureCode::Unsupported);
     }
@@ -196,19 +220,21 @@ pub(crate) fn receiver(
 pub(crate) fn receiver_settings(
     kind: MediaKind,
     spec: &wire::ResourceSpec,
+    described: bool,
 ) -> Result<Option<VideoPolicy>, wire::FailureCode> {
     let receive = spec
         .settings
         .as_ref()
         .and_then(|settings| settings.receive.as_ref());
+    let layered = kind == MediaKind::Video || kind == MediaKind::Data && described;
     if let Some(receive) = receive {
         match receive {
             wire::resource_settings::Receive::Audio(_) if kind == MediaKind::Audio => {}
-            wire::resource_settings::Receive::Video(_) if kind == MediaKind::Video => {}
+            wire::resource_settings::Receive::Video(_) if layered => {}
             _ => return Err(wire::FailureCode::Unsupported),
         }
     }
-    if kind != MediaKind::Video {
+    if !layered {
         return Ok(None);
     }
     let options = match receive {
@@ -237,6 +263,125 @@ pub(crate) fn receiver_settings(
 mod tests {
     use super::*;
     use wire::RtpHeaderExtensionType as Extension;
+
+    #[test]
+    fn opaque_admission_uses_installed_facts_and_not_clock_or_label() {
+        use super::super::lite;
+        use pulsebeam_proto::native_lite::{
+            CCFB, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
+            OpaqueCapability, OpaqueClock,
+        };
+        let direction = DirectionCapabilities {
+            rtp: wire::RtpCapabilities {
+                codecs: vec![],
+                header_extensions: vec![
+                    Extension::RtpHeaderExtensionMid.into(),
+                    Extension::RtpHeaderExtensionAbsoluteCaptureTime.into(),
+                    Extension::RtpHeaderExtensionWebRtcDependencyDescriptor.into(),
+                ],
+                rtcp_modes: vec![wire::RtcpMode::ReducedSize.into()],
+            },
+            extension_forms: vec![ExtensionForm::Mixed],
+            opaque: [OpaqueClock::Khz48, OpaqueClock::Khz90]
+                .map(|clock_rate| OpaqueCapability {
+                    clock_rate,
+                    feedback: vec![CCFB.into(), wire::RtcpFeedback::NackPli.into()],
+                    rtx_supported: false,
+                })
+                .into(),
+        };
+        let (profiles, rtc) = lite::select(&DirectionalCapabilities {
+            client_to_edge: direction.clone(),
+            edge_to_client: direction,
+        })
+        .unwrap();
+        let compiler = pulsebeam_rtc::RtpBindingCompiler::new(rtc).unwrap();
+        let capabilities = lite::media_capabilities(&profiles);
+        let admission = Admission {
+            compiler: Some(&compiler),
+            capabilities: &capabilities,
+        };
+        let instance = wire::LiteRtpInstance {
+            primary: 19,
+            mid: "data".into(),
+            cname: "sender".into(),
+            ..Default::default()
+        };
+        let profiles: Vec<_> = profiles.for_direction(Direction::ClientToEdge).collect();
+        assert_eq!(profiles.len(), 2);
+        for (profile, rate) in profiles.into_iter().zip([48_000, 90_000]) {
+            let declare = |options| wire::ControlIntent {
+                resource: 1,
+                revision: 1,
+                action: Some(wire::control_intent::Action::Publication(
+                    wire::ControlPublication {
+                        name: "camera".into(),
+                        profile_id: profile.id,
+                        settings: Some(wire::ResourceSettings {
+                            enabled: Some(true),
+                            receive: None,
+                        }),
+                        opaque: Some(options),
+                        binding_id: None,
+                    },
+                )),
+            };
+            let prepare = |profile, options| {
+                publication(
+                    &lite::resolve_media(profile, &declare(options), &instance).unwrap(),
+                    admission,
+                    true,
+                )
+            };
+            let normal = prepare(profile, wire::OpaqueOptions::default()).unwrap();
+            assert_eq!(normal.kind, crate::entity::TrackKind::Data);
+            let facts = normal.opaque.unwrap();
+            assert_eq!(facts.clock_rate, rate);
+            assert!(
+                !normal.described
+                    && !facts.low_delay
+                    && !facts.refreshable
+                    && facts.topic_delivery.is_none()
+            );
+            let described = wire::OpaqueOptions {
+                low_delay: true,
+                require_descriptor: true,
+                require_capture_time: true,
+                refreshable: true,
+                topic_delivery: None,
+            };
+            let mut missing = profile.clone();
+            missing.feedback.retain(|f| f == CCFB);
+            assert!(prepare(&missing, described).is_err());
+            let admitted = prepare(profile, described).unwrap();
+            let facts = admitted.opaque.unwrap();
+            assert!(
+                admitted.described
+                    && facts.low_delay
+                    && facts.require_capture_time
+                    && facts.refreshable
+            );
+            let spec = wire::ResourceSpec {
+                declaration: None,
+                settings: Some(wire::ResourceSettings {
+                    enabled: Some(true),
+                    receive: Some(wire::resource_settings::Receive::Video(
+                        wire::VideoReceiveOptions {
+                            decode_target: Some(2),
+                            max_height: Some(360),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+            };
+            assert!(receiver_settings(MediaKind::Data, &spec, normal.described).is_err());
+            let settings = receiver_settings(MediaKind::Data, &spec, admitted.described)
+                .unwrap()
+                .unwrap();
+            assert_eq!(settings.exact_target.unwrap().index(), 2);
+            assert_eq!(settings.height_ceiling, Some(360));
+        }
+    }
 
     #[test]
     fn h264_rejects_multiple_encodings_even_with_dd() {

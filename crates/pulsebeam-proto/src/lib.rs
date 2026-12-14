@@ -27,6 +27,24 @@ pub mod state {
         }
     }
 
+    impl OpaqueOptions {
+        pub fn topic(mode: DataDelivery) -> Self {
+            Self {
+                topic_delivery: Some(mode.into()),
+                ..Self::default()
+            }
+        }
+        pub fn valid(self) -> bool {
+            self.topic_delivery.is_none_or(|mode| {
+                !self.require_descriptor
+                    && matches!(
+                        DataDelivery::try_from(mode),
+                        Ok(DataDelivery::Latest | DataDelivery::Lossy | DataDelivery::Ordered)
+                    )
+            })
+        }
+    }
+
     impl DataTrack {
         pub fn topic(mode: DataDelivery) -> Self {
             Self {

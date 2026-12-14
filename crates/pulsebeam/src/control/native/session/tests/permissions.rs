@@ -131,6 +131,27 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
     );
     assert!(!model.rows.contains_key(&Key::Owned(4)));
     let restored = permissions(Action::Publish, None, None);
+    let Some(wire::resource_spec::Declaration::Publication(mut raw)) =
+        publication("camera", true).declaration
+    else {
+        panic!("publication")
+    };
+    let Some(wire::publication_spec::Kind::Data(data)) = &mut raw.kind else {
+        panic!("data")
+    };
+    data.opaque = Some(wire::OpaqueOptions {
+        require_descriptor: true,
+        refreshable: true,
+        ..Default::default()
+    });
+    assert!(restored.can_publish(&raw));
+    for stock in [
+        wire::publication_spec::Kind::Video(Default::default()),
+        wire::publication_spec::Kind::Audio(Default::default()),
+    ] {
+        raw.kind = Some(stock);
+        assert!(!restored.can_publish(&raw));
+    }
     model.authorization(10_000, 3, restored.clone()).unwrap();
     model
         .authorization(10_000, 2, ResourcePermissions::RoomBound)

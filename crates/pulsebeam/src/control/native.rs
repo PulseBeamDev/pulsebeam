@@ -242,9 +242,10 @@ fn enabled(spec: &wire::ResourceSpec) -> bool {
 pub(crate) fn receiver_policy(
     spec: &wire::ResourceSpec,
     rtp: Option<MediaKind>,
+    described: bool,
 ) -> Result<ReceiverPolicy, wire::FailureCode> {
     let video = match rtp {
-        Some(kind) => policy::receiver_settings(kind, spec)?,
+        Some(kind) => policy::receiver_settings(kind, spec, described)?,
         None => non_rtc_video(spec)?,
     };
     Ok(ReceiverPolicy {
@@ -254,8 +255,10 @@ pub(crate) fn receiver_policy(
 }
 
 fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire::FailureCode> {
-    if !matches!(spec.settings.as_ref().and_then(|settings| settings.receive.as_ref()),
-        Some(wire::resource_settings::Receive::Video(options)) if options.decode_target.is_some())
+    if spec
+        .settings
+        .as_ref()
+        .is_none_or(|settings| settings.receive.is_none())
     {
         return Ok(None);
     }
@@ -275,8 +278,8 @@ pub(crate) struct RtpPublication {
     pub(crate) kind: TrackKind,
     pub(crate) binding: CompiledRtpBinding,
     pub(crate) format: Option<wire::CodecFormat>,
-    pub(crate) byte_record_lane: Option<DataLane>,
-    pub(crate) fabric_dd_video: bool,
+    pub(crate) opaque: Option<wire::DataTrack>,
+    pub(crate) described: bool,
     pub(crate) enabled: bool,
 }
 
@@ -318,7 +321,15 @@ pub(crate) fn publication(
         Some(wire::publication_spec::Kind::Data(data))
             if !wire::validation::is_opaque_rtp(data.binding.as_ref()) =>
         {
-            let lane = data_lane(data.delivery)?;
+            let options = data.opaque.ok_or(wire::FailureCode::InvalidConfiguration)?;
+            let lane = data_lane(
+                options
+                    .topic_delivery
+                    .ok_or(wire::FailureCode::Unsupported)?,
+            )?;
+            if options != wire::OpaqueOptions::topic(options.topic_delivery()) {
+                return Err(wire::FailureCode::Unsupported);
+            }
             let Some(wire::track_binding::Transport::Sctp(parameters)) = data
                 .binding
                 .as_ref()

@@ -96,7 +96,7 @@ impl DirectDataSource {
         let [a, b, c, d, ..] = position.to_le_bytes();
         let Ok(image) = FabricPacket::new(
             Header {
-                profile: Profile::ByteRecord,
+                profile: Profile::Opaque,
                 sequence: u32::from_le_bytes([a, b, c, d]),
                 marker: packet.marker(),
                 timestamp: packet.timestamp(),

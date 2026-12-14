@@ -1069,7 +1069,7 @@ pub(super) fn reconcile(
                     &publisher.topic,
                     true,
                     state::publication_spec::Kind::Data(state::DataPublication {
-                        delivery: publisher.mode.delivery() as i32,
+                        opaque: Some(state::OpaqueOptions::topic(publisher.mode.delivery())),
                         binding: Some(binding),
                     }),
                 ),

@@ -813,7 +813,7 @@ impl StreamMonitor {
         // Step B: Windowed Packet Loss Calculation. Audio has no simulcast
         // layer for a loss signal to act on yet, so it's stubbed Excellent
         // at construction and never evaluated here — see `new`.
-        if self.kind != TrackKind::Video {
+        if self.kind == TrackKind::Audio {
             return;
         }
 
@@ -862,10 +862,8 @@ impl StreamMonitor {
         actual: u64,
     ) {
         // Only Bad makes a layer ineligible; don't let one 500ms loss
-        // window withdraw it. Severe loss still acts immediately. Video
-        // only — audio is stubbed Excellent in `new` and never reaches
-        // here (see `poll`'s Step B kind gate).
-        debug_assert_eq!(self.kind, TrackKind::Video);
+        // window withdraw it. Severe loss still acts immediately.
+        debug_assert_ne!(self.kind, TrackKind::Audio);
         let new_quality = match self.current_quality {
             StreamQuality::Bad => {
                 if self.smoothed_loss_ratio <= VIDEO_BAD_TO_GOOD_THRESHOLD {

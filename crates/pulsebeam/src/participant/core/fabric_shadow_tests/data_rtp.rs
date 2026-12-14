@@ -206,7 +206,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             fabric::Packet::local(
                 FabricPacket::new(
                     Header {
-                        profile: Profile::ByteRecord,
+                        profile: Profile::Opaque,
                         sequence: rtp.sequence().into(),
                         marker: rtp.marker(),
                         timestamp: rtp.timestamp(),

@@ -175,7 +175,6 @@ impl ConnectionConfig {
 }
 
 struct PendingSdpSender {
-    media_index: u32,
     kind: MediaKind,
     track_id: Option<entity::TrackId>,
     codec: Option<pulsebeam_rtc::CodecInfo>,
@@ -502,7 +501,7 @@ impl Connection {
         if self.native_receivers.contains_source(publication_id) {
             self.native_source_added(key, &track);
         }
-        if track.kind() != TrackKind::Data {
+        if track.kind() != TrackKind::Data || track.described() {
             self.on_track_published(key, track);
         }
     }
@@ -531,14 +530,15 @@ impl Connection {
             return;
         };
         debug_assert_eq!(candidate.publication_id, publication_id);
-        if self.native_receivers.contains_source(publication_id)
-            && publication_id.kind() == TrackKind::Video
+        if publication_id.kind() == TrackKind::Data
+            || publication_id.kind() == TrackKind::Video
+                && self.native_receivers.contains_source(publication_id)
         {
             self.downstream
                 .video
                 .forget_owned_track(key, publication_id);
             self.downstream.dirty_allocation = true;
-        } else if publication_id.kind() != TrackKind::Data {
+        } else {
             let _ = self.on_tracks_unpublished(std::slice::from_ref(&publication_id));
         }
     }
@@ -1114,13 +1114,13 @@ impl Connection {
 
     fn output_timeline(
         &self,
-        profile: pulsebeam_core::fabric::Profile,
+        clock_rate: u32,
     ) -> Option<crate::rtp::fabric_egress::timeline::Timeline<pulsebeam_rtc::MediaScope>> {
         let [.., a, b, c, d, e, f] = *self.connection_id.as_bytes();
         crate::rtp::fabric_egress::timeline::Timeline::new(
             u16::from_be_bytes([a, b]),
             u32::from_be_bytes([c, d, e, f]),
-            profile.clock_rate(),
+            clock_rate,
             64,
         )
     }
@@ -1144,7 +1144,7 @@ impl Connection {
         let Some(form) = self.transport.local_rtp_output_form(mid, primary) else {
             return false;
         };
-        let mut mappings = arrayvec::ArrayVec::<_, 1>::new();
+        let mut mappings = arrayvec::ArrayVec::<_, 2>::new();
         if emission.includes(ExtensionKind::AudioLevel)
             && let Some(id) = self
                 .transport
@@ -1169,10 +1169,27 @@ impl Connection {
         } else if requires_dd {
             return false;
         }
+        let uri = pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI;
+        if emission.includes(ExtensionKind::AbsoluteCaptureTime)
+            && let Some(id) = self.transport.fabric_rtp_extension_id(mid, primary, uri)
+        {
+            if mappings
+                .try_push(Mapping {
+                    id,
+                    uri,
+                    attributes: None,
+                })
+                .is_err()
+            {
+                return false;
+            }
+        } else if emission.require_capture_time {
+            return false;
+        }
         let Ok(hints) = EndpointHints::new(profile, form, &mappings) else {
             return false;
         };
-        let Some(timeline) = self.output_timeline(profile) else {
+        let Some(timeline) = self.output_timeline(emission.clock_rate) else {
             return false;
         };
         let [a, b, ..] = *self.connection_id.as_bytes();
@@ -1211,7 +1228,11 @@ impl Connection {
             leg,
             SourceMetadata {
                 vad: Vad::On,
-                capture: CaptureClock::Unmapped,
+                capture: if direct {
+                    CaptureClock::SameSender
+                } else {
+                    CaptureClock::Unmapped
+                },
                 same_topology: false,
             },
         )
@@ -1241,7 +1262,7 @@ impl Connection {
             if selected_encoding.is_some() {
                 return false;
             }
-            let Some(timeline) = self.output_timeline(emission.profile()) else {
+            let Some(timeline) = self.output_timeline(emission.clock_rate) else {
                 return false;
             };
             (
@@ -1519,7 +1540,7 @@ impl Connection {
                 Profile::Av1 => Some("av1"),
                 Profile::Vp8 => Some("vp8"),
                 Profile::Vp9 => Some("vp9"),
-                Profile::ByteRecord => Some("byte_record"),
+                Profile::Opaque => Some("opaque"),
                 Profile::Data => None,
             };
             if let Some(profile) = profile {
@@ -2061,7 +2082,6 @@ impl Connection {
                 self.sdp_senders.insert(
                     media.mid,
                     PendingSdpSender {
-                        media_index: resource.media_index,
                         kind: media.kind,
                         track_id: media.publish_name,
                         codec: media.publish_codec,
@@ -2091,33 +2111,29 @@ impl Connection {
             MediaKind::Video => TrackKind::Video,
             MediaKind::Data | MediaKind::Control => return false,
         };
-        if !self
-            .upstream
-            .add_published_track(sender.media_index, mid, kind, || {
-                let meta = track::TrackMeta {
-                    room,
-                    id: PublicationKey::new(kind, entity::PublicationId::mint()),
-                    origin: self.participant_id,
-                    connection_id: self.connection_id,
-                    track_id: sender.track_id,
-                };
-                let format = sender.codec.and_then(crate::control::sdp::codec_format);
-                if kind == TrackKind::Audio {
-                    let mut track = track::new_audio(mid, meta);
-                    if let Track::Audio(audio) = &mut track.1 {
-                        audio.format = format;
-                    }
-                    track
-                } else {
-                    let mut track =
-                        track::new_video(mid, meta, self.transport.incoming_layers(mid));
-                    if let Track::Video(video) = &mut track.1 {
-                        video.format = format;
-                    }
-                    track
+        if !self.upstream.add_published_track(mid, kind, || {
+            let meta = track::TrackMeta {
+                room,
+                id: PublicationKey::new(kind, entity::PublicationId::mint()),
+                origin: self.participant_id,
+                connection_id: self.connection_id,
+                track_id: sender.track_id,
+            };
+            let format = sender.codec.and_then(crate::control::sdp::codec_format);
+            if kind == TrackKind::Audio {
+                let mut track = track::new_audio(mid, meta);
+                if let Track::Audio(audio) = &mut track.1 {
+                    audio.format = format;
                 }
-            })
-        {
+                track
+            } else {
+                let mut track = track::new_video(mid, meta, self.transport.incoming_layers(mid));
+                if let Track::Video(video) = &mut track.1 {
+                    video.format = format;
+                }
+                track
+            }
+        }) {
             self.disconnect(DisconnectReason::TooManyUpstreamTracks);
             return false;
         }
@@ -2753,7 +2769,7 @@ mod upstream_route_table_tests {
         assert!(
             connection
                 .upstream
-                .add_published_track(0, mid, TrackKind::Video, || (track, descriptor))
+                .add_published_track(mid, TrackKind::Video, || (track, descriptor))
         );
         let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
         let old = handles.insert(());

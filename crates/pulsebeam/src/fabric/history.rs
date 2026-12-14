@@ -50,7 +50,7 @@ impl DecodeTargetSample {
             *self = Self::Unknown { through };
             return;
         };
-        let structure = (matches!(profile, Profile::Vp9 | Profile::Av1)
+        let structure = (matches!(profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
             && qualified.descriptor.end_of_frame)
             .then(|| source.structure_for(qualified))
             .flatten();

@@ -62,18 +62,24 @@ pub struct Emission {
     mask: u16,
     minimum_revision: u8,
     selectable: bool,
+    pub(crate) clock_rate: u32,
+    pub(crate) service: pulsebeam_core::fabric::PacketService,
+    pub(crate) require_capture_time: bool,
 }
 
 impl Emission {
     pub(crate) const DATA: Self = Self {
         profile: Profile::Data,
+        clock_rate: 90_000,
+        service: pulsebeam_core::fabric::PacketService::Normal,
+        require_capture_time: false,
         mask: 0,
         minimum_revision: 0,
         selectable: false,
     };
 
-    pub(crate) const BYTE_RECORD: Self = Self {
-        profile: Profile::ByteRecord,
+    pub(crate) const OPAQUE: Self = Self {
+        profile: Profile::Opaque,
         ..Self::DATA
     };
 
@@ -91,9 +97,29 @@ impl Emission {
             profile,
             mask,
             minimum_revision,
+            clock_rate: profile.clock_rate(),
+            service: profile.default_service(),
+            require_capture_time: false,
             selectable: matches!(profile, Profile::H264 | Profile::Vp8 | Profile::Vp9)
                 && mask & bit(ExtensionKind::DependencyDescriptor) != 0,
         })
+    }
+
+    pub(crate) fn with_opaque(mut self, facts: pulsebeam_proto::state::DataTrack) -> Option<Self> {
+        if self.profile != Profile::Opaque
+            || !matches!(facts.clock_rate, 48_000 | 90_000)
+            || facts.require_descriptor && !self.includes(ExtensionKind::DependencyDescriptor)
+            || facts.require_capture_time && !self.includes(ExtensionKind::AbsoluteCaptureTime)
+        {
+            return None;
+        }
+        self.selectable = facts.require_descriptor;
+        self.clock_rate = facts.clock_rate;
+        self.require_capture_time = facts.require_capture_time;
+        if facts.low_delay {
+            self.service = pulsebeam_core::fabric::PacketService::LowDelay;
+        }
+        Some(self)
     }
 
     pub(crate) const fn profile(self) -> Profile {
@@ -128,7 +154,7 @@ impl Emission {
             Profile::Av1 => !self.selectable,
             Profile::Vp8 => !self.carries_video_dd(),
             Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data | Profile::ByteRecord => false,
+            Profile::Data | Profile::Opaque => false,
         }
     }
 
@@ -164,7 +190,9 @@ impl Emission {
     }
 
     pub(crate) fn fits(self, receiver: Self) -> bool {
-        self.profile == receiver.profile && self.mask & !receiver.mask == 0
+        self.profile == receiver.profile
+            && self.clock_rate == receiver.clock_rate
+            && self.mask & !receiver.mask == 0
     }
 }
 

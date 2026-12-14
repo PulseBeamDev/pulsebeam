@@ -101,7 +101,7 @@ impl NativeReceivers {
             return None;
         }
         let source = self.sources.get(publication.as_bytes())?;
-        (!source.retired && matches!(source.track, Track::Video(_))).then_some(&source.track)
+        (!source.retired && !source.track.layers().is_empty()).then_some(&source.track)
     }
 
     pub(super) fn contains_source(&self, source: PublicationKey) -> bool {
@@ -273,6 +273,7 @@ impl Connection {
         label: &str,
         source_id: &str,
         rtp_kind: Option<MediaKind>,
+        layered: bool,
     ) -> usize {
         execution_bytes(label)
             .saturating_add(source_id.len())
@@ -290,10 +291,10 @@ impl Connection {
                     Some(MediaKind::Audio) => {
                         crate::participant::downstream::DownstreamAudio::owned_slot_bytes()
                     }
-                    Some(MediaKind::Video) => {
+                    _ if layered => {
                         crate::participant::downstream::DownstreamVideo::owned_slot_bytes()
                     }
-                    Some(MediaKind::Data | MediaKind::Control) | None => 0,
+                    _ => 0,
                 }
                 .saturating_mul(12),
             )
@@ -696,7 +697,9 @@ impl Connection {
             }
             ReceivePlan::Rtp(configuration) => {
                 let receiver = rtp::RtpReceiver::new(*configuration);
-                if receiver.video_options.is_some() != (receiver.kind == MediaKind::Video) {
+                if receiver.kind != MediaKind::Data
+                    && receiver.video_options.is_some() != (receiver.kind == MediaKind::Video)
+                {
                     return Err(ExecutionFailureKind::Invalid);
                 }
                 if self.native_receivers.mids.contains_key(&receiver.mid()) {
@@ -905,7 +908,7 @@ impl Connection {
             || !receiver.opened
             || receiver.retiring
             || receiver.relay_rtp.is_some()
-            || source.profile() != pulsebeam_core::fabric::Profile::ByteRecord
+            || source.profile() != pulsebeam_core::fabric::Profile::Opaque
             || source.data_incarnation() != fabric.incarnation
         {
             return None;
@@ -1236,9 +1239,7 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Retired.into()));
             return;
         };
-        if policy.decode_target().is_some()
-            && !matches!(&source.track, Track::Video(video) if video.guarantees_video_dd)
-        {
+        if policy.decode_target().is_some() && !source.track.described() {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Unsupported.into()));
             return;
         }

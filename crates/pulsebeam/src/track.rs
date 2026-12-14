@@ -759,6 +759,7 @@ pub struct DataTrack {
     pub meta: TrackMeta,
     pub(crate) fabric_source: Option<std::num::NonZeroU64>,
     pub(crate) facts: pulsebeam_proto::state::DataTrack,
+    layers: Option<Box<(Vec<TrackLayer>, VideoStats)>>,
     topic: Option<(crate::track::DataLane, crate::track::Topic)>,
     pub reverse: Option<crate::route::NodeRouteAddress>,
 }
@@ -1084,6 +1085,7 @@ impl Track {
         reverse: Option<crate::route::NodeRouteAddress>,
     ) -> Self {
         Self::Data(DataTrack {
+            layers: None,
             meta,
             topic: Some((lane, topic)),
             fabric_source: None,
@@ -1111,6 +1113,7 @@ impl Track {
         fabric_source: Option<std::num::NonZeroU64>,
     ) -> Self {
         Self::Data(DataTrack {
+            layers: None,
             meta,
             topic: None,
             fabric_source,
@@ -1176,6 +1179,14 @@ impl Track {
         }
     }
 
+    pub(crate) fn described(&self) -> bool {
+        match self {
+            Self::Video(video) => video.guarantees_video_dd,
+            Self::Data(data) => data.facts.require_descriptor,
+            Self::Audio(_) => false,
+        }
+    }
+
     pub fn requires_reverse_route(&self) -> bool {
         matches!(self, Self::Video(_))
     }
@@ -1183,7 +1194,11 @@ impl Track {
     pub fn layers(&self) -> &[TrackLayer] {
         match self {
             Self::Video(track) => &track.layers,
-            Self::Audio(_) | Self::Data(_) => &[],
+            Self::Data(track) => track
+                .layers
+                .as_ref()
+                .map_or(&[], |layer| layer.0.as_slice()),
+            Self::Audio(_) => &[],
         }
     }
 
@@ -1202,7 +1217,11 @@ impl Track {
     }
 
     pub(crate) fn stats(&self) -> Option<VideoStats> {
-        self.as_video().map(|track| track.stats.clone())
+        match self {
+            Self::Data(data) => data.layers.as_ref().map(|layers| layers.1.clone()),
+            Self::Video(video) => Some(video.stats.clone()),
+            Self::Audio(_) => None,
+        }
     }
 
     pub fn lowest_quality(&self) -> Option<&TrackLayer> {
@@ -1340,9 +1359,10 @@ pub fn new_video(mid: Mid, meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (Ups
         layers.iter().map(|l| Some(l.rid)).collect()
     };
 
-    new_video_encodings(
+    new_layered_encodings(
         mid,
         meta,
+        None,
         simulcast_rids
             .into_iter()
             .map(|rid| (SourceEncoding::Rid(rid), rid))
@@ -1350,14 +1370,16 @@ pub fn new_video(mid: Mid, meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (Ups
     )
 }
 
-pub(crate) fn new_video_ssrcs(
+pub(crate) fn new_layered_ssrcs(
     mid: Mid,
     meta: TrackMeta,
     encodings: Vec<(Ssrc, Option<Rid>)>,
+    opaque: Option<pulsebeam_proto::state::DataTrack>,
 ) -> (UpstreamTrack, Track) {
-    new_video_encodings(
+    new_layered_encodings(
         mid,
         meta,
+        opaque,
         encodings
             .into_iter()
             .map(|(ssrc, rid)| (SourceEncoding::Ssrc(ssrc), rid))
@@ -1365,9 +1387,10 @@ pub(crate) fn new_video_ssrcs(
     )
 }
 
-fn new_video_encodings(
+fn new_layered_encodings(
     mid: Mid,
     meta: TrackMeta,
+    opaque: Option<pulsebeam_proto::state::DataTrack>,
     encodings: Vec<(SourceEncoding, Option<Rid>)>,
 ) -> (UpstreamTrack, Track) {
     let mut senders = Vec::new();
@@ -1401,15 +1424,26 @@ fn new_video_encodings(
 
     tracing::info!(publication_id = ?meta.id, layers = ?layers.len(), "discovered video layers mapping");
     let stats = VideoStats::new(&layers);
-    let track = Track::Video(VideoTrack {
-        meta: meta.clone(),
-        guarantees_video_dd: false,
-        av1_whole_source: false,
-        format: None,
-        layers,
-        stats: stats.clone(),
-        reverse: None,
-    });
+    let track = if let Some(facts) = opaque {
+        Track::Data(DataTrack {
+            meta: meta.clone(),
+            facts,
+            layers: Some(Box::new((layers, stats.clone()))),
+            topic: None,
+            fabric_source: None,
+            reverse: None,
+        })
+    } else {
+        Track::Video(VideoTrack {
+            meta: meta.clone(),
+            guarantees_video_dd: false,
+            av1_whole_source: false,
+            format: None,
+            layers,
+            stats: stats.clone(),
+            reverse: None,
+        })
+    };
 
     (
         UpstreamTrack {
@@ -1877,10 +1911,11 @@ mod simulcast_pause_tests {
     #[test]
     fn a_layer_dropped_while_siblings_send_is_paused() {
         let (upstream, start) = track();
-        let (mut upstream, _) = new_video_ssrcs(
+        let (mut upstream, _) = new_layered_ssrcs(
             Mid::from("v"),
             upstream.meta,
             [1_u32, 2, 3].map(|ssrc| (ssrc.into(), None)).to_vec(),
+            None,
         );
         for ssrc in [1_u32, 2, 3] {
             feed_source(&mut upstream, SourceEncoding::Ssrc(ssrc.into()), start);

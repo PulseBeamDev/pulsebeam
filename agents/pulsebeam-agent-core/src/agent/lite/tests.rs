@@ -134,7 +134,7 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     };
     assert_eq!(publish.name, "dict");
     assert_eq!(
-        publish.data_delivery,
+        publish.opaque.unwrap().topic_delivery,
         Some(wire::DataDelivery::Ordered.into())
     );
     assert!(publish.binding_id.is_none());

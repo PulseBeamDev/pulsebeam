@@ -38,7 +38,7 @@ pub(super) fn resolve(
                 name: publication.track_id.clone(),
                 profile_id: 1,
                 settings: spec.settings,
-                data_delivery: Some(data.delivery),
+                opaque: data.opaque,
                 binding_id: None,
             })
         }
@@ -105,7 +105,7 @@ fn present(resource: u64, revision: u64, name: &str, enabled: bool) -> wire::Con
         resource,
         revision,
         action: Some(Action::Publication(wire::ControlPublication {
-            data_delivery: Some(wire::DataDelivery::Ordered.into()),
+            opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Ordered)),
             name: name.into(),
             profile_id: 1,
             settings: publication(name, enabled).settings,
@@ -237,9 +237,16 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert_eq!(
         b_result.outcome,
         Some(Outcome::Live(wire::ControlLive {
-            publication_id: b_publication,
+            publication_id: b_publication.clone(),
             binding_id: SECOND,
-            ..Default::default()
+            track: Some(wire::Track {
+                publication_id: b_publication,
+                kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+                    wire::DataDelivery::Ordered
+                ))),
+                ..super::source(SECOND, "second")
+            }),
+            activity: None,
         }))
     );
 

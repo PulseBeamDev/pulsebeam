@@ -49,7 +49,7 @@ pub(crate) fn resolve_media(
         transport: Some(Transport::Rtp(parameters)),
     });
     let (settings, declaration) = match intent.action.as_ref() {
-        Some(Action::Publication(value)) if value.data_delivery.is_none() => (
+        Some(Action::Publication(value)) if value.opaque.is_none() => (
             value.settings,
             Declaration::Publication(wire::PublicationSpec {
                 track_id: value.name.clone(),
@@ -108,7 +108,7 @@ pub(crate) fn resolve_bytes(
         Action::Publication(publication) => Declaration::Publication(wire::PublicationSpec {
             track_id: publication.name.clone(),
             kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                delivery: publication.data_delivery.ok_or(Invalid)?,
+                opaque: publication.opaque,
                 binding,
             })),
         }),

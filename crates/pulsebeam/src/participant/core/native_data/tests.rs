@@ -86,8 +86,8 @@ impl NativeParticipant {
                     name: value.track_id.clone(),
                     profile_id: 1,
                     settings: spec.settings,
-                    data_delivery: match &value.kind {
-                        Some(wire::publication_spec::Kind::Data(data)) => Some(data.delivery),
+                    opaque: match &value.kind {
+                        Some(wire::publication_spec::Kind::Data(data)) => data.opaque,
                         _ => None,
                     },
                     binding_id: None,
@@ -305,7 +305,7 @@ fn declaration() -> wire::ResourceSpec {
             wire::PublicationSpec {
                 track_id: "camera-updates".into(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    delivery: wire::DataDelivery::Latest as i32,
+                    opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Latest)),
                     binding: Some(wire::TrackBinding {
                         transport: Some(wire::track_binding::Transport::Sctp(
                             wire::SctpRtpInstance {
@@ -391,7 +391,7 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
         primary: 7,
         rtcp_sender: 99,
     };
-    data.delivery = wire::DataDelivery::Latest as i32;
+    data.opaque = Some(wire::OpaqueOptions::topic(wire::DataDelivery::Latest));
     data.binding = Some(wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::Sctp(parameters)),
     });

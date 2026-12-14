@@ -489,7 +489,7 @@ impl TrackLifecycle {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
             TrackKind::Data => {
-                emission.profile() == Profile::ByteRecord
+                emission.profile() == Profile::Opaque
                     && source.direct.as_ref().is_some_and(|direct| {
                         direct.data_incarnation() == track.fabric_data_source()
                             && direct.data_incarnation().is_none_or(|id| id == incarnation)
@@ -1998,7 +1998,7 @@ impl TrackLifecycle {
                         continue;
                     };
                     let selected_encoding = (target.receiver.is_some()
-                        && matches!(&desired.track, Track::Video(video) if video.guarantees_video_dd)
+                        && desired.track.described()
                         && source.emission.selects_dd_encoding())
                     .then_some(source.encoding);
                     if one_encoding || selected_encoding.is_some() {
@@ -2017,9 +2017,7 @@ impl TrackLifecycle {
         }
         let rtp = sources
             .iter()
-            .filter(|source| {
-                source.emission.profile() != pulsebeam_core::fabric::Profile::ByteRecord
-            })
+            .filter(|source| source.emission.profile() != pulsebeam_core::fabric::Profile::Opaque)
             .map(|source| (source.incarnation, Some(source.encoding), source.emission));
         for shard in desired.candidate_remote_shards() {
             let destination = self

@@ -34,7 +34,7 @@ pub(crate) struct LiteTarget {
     target: TrackIntent,
     profile_id: u32,
     settings: wire::ResourceSettings,
-    delivery: Option<i32>,
+    opaque: Option<wire::OpaqueOptions>,
 }
 
 impl LiteTarget {
@@ -58,7 +58,7 @@ impl LiteTarget {
             && self.receive_mode == next.receive_mode
             && self.target == next.target
             && self.profile_id == next.profile_id
-            && self.delivery == next.delivery
+            && self.opaque == next.opaque
     }
 
     pub(crate) fn publication_label(&self) -> Option<(wire::TrackKind, &str)> {
@@ -88,7 +88,7 @@ impl LiteTarget {
             self.profile_id,
             Some(self.settings),
             binding_id,
-            self.delivery,
+            self.opaque,
         );
         wire::ControlIntent {
             resource,
@@ -516,7 +516,7 @@ fn publication(
             enabled: Some(enabled),
             receive: None,
         },
-        delivery: mode.map(|mode| mode.delivery().into()),
+        opaque: mode.map(|mode| wire::OpaqueOptions::topic(mode.delivery())),
     }
 }
 
@@ -541,7 +541,7 @@ fn subscription(
             enabled: Some(true),
             receive,
         },
-        delivery: None,
+        opaque: None,
     }
 }
 

@@ -201,7 +201,7 @@ impl WirePeer {
                         profile_id: profile.id,
                         settings: spec.settings,
                         binding_id,
-                        data_delivery: None,
+                        opaque: None,
                     })
                 }
                 Declaration::Subscription(subscription) => {

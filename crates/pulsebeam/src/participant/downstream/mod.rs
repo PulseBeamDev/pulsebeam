@@ -179,7 +179,7 @@ impl Downstream {
     }
 
     pub(crate) fn install_track(&mut self, key: TrackHandle, track: Track) {
-        if track.kind() == TrackKind::Video {
+        if track.kind() == TrackKind::Video || track.described() {
             self.video.install_track(key, track);
             self.dirty_allocation = true;
             return;
@@ -198,7 +198,7 @@ impl Downstream {
         if let Some(entry) = self.catalog.get_mut(key) {
             entry.bound = true;
         }
-        if publication_id.kind() == TrackKind::Video {
+        if self.video.track(&publication_id).is_some() {
             self.video.activate_track_binding(key, publication_id);
         }
     }
@@ -211,7 +211,7 @@ impl Downstream {
         if let Some(entry) = self.catalog.get_mut(key) {
             entry.bound = false;
         }
-        if publication_id.kind() == TrackKind::Video {
+        if self.video.track(&publication_id).is_some() {
             self.video.deactivate_track_binding(key, publication_id);
         }
     }

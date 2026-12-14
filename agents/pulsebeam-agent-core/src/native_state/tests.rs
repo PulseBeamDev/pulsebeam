@@ -687,7 +687,7 @@ fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {
             wire::PublicationSpec {
                 track_id: "updates".into(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    delivery: wire::DataDelivery::Ordered as i32,
+                    opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Ordered)),
                     binding: Some(binding(stream)),
                 })),
             },

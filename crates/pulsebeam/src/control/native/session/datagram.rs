@@ -158,7 +158,9 @@ impl NativeSession {
                             Outcome::Live(wire::ControlLive {
                                 publication_id: track.publication_id.clone(),
                                 binding_id: resource,
-                                track: self.reserves_web_resource_keys.then(|| track.clone()),
+                                track: (self.reserves_web_resource_keys
+                                    || matches!(track.kind, Some(wire::track::Kind::Data(_))))
+                                .then(|| track.clone()),
                                 activity: live.activity.filter(|_| self.reserves_web_resource_keys),
                             })
                         })

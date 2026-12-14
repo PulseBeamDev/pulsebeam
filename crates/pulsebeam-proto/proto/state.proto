@@ -257,10 +257,17 @@ message VideoPublication {
   TrackBinding binding = 1;
 }
 
-// Transport declaration only. Application payload protocols are independent.
+// Explicit per-publication requests. Neither the label nor the clock implies service.
+message OpaqueOptions {
+  bool low_delay = 1;
+  bool require_descriptor = 2;
+  bool require_capture_time = 3;
+  bool refreshable = 4;
+  optional DataDelivery topic_delivery = 5;
+}
+
 message DataPublication {
-  // Known nonzero topic delivery mode.
-  DataDelivery delivery = 1;
+  OpaqueOptions opaque = 1;
 
   // The prepared RTP or SCTP payload binding, never the control channel.
   TrackBinding binding = 2;
@@ -624,7 +631,7 @@ message ControlPublication {
   uint32 profile_id = 2; // Nonzero reference into the agreed directional table.
   ResourceSettings settings = 3; // Required, with no receive variant.
   optional uint64 binding_id = 4; // Nonzero exact binding when present.
-  optional DataDelivery data_delivery = 5; // Byte-record application policy only.
+  OpaqueOptions opaque = 5; // Required exactly for an opaque profile.
 }
 
 message ControlSubscription {

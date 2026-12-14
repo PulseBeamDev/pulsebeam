@@ -66,6 +66,7 @@ pub enum DropReason {
     ExtensionForm,
     DuplicateExtension,
     MissingDependencyDescriptor,
+    MissingCaptureTime,
     InvalidDependencyDescriptor(pulsebeam_core::dd::DdReadError),
     MixerAttribution,
     EmptyMedia,
@@ -80,6 +81,7 @@ pub struct RtpIngress {
     profile: Profile,
     identity: Option<MediaIdentity<crate::fabric::SharedPacket>>,
     requires_descriptor: bool,
+    emission: crate::route::fabric::local::Emission,
 }
 
 impl RtpIngress {
@@ -109,13 +111,41 @@ impl RtpIngress {
                 &[]
             },
             Anchors::default(),
-            Limits {
-                positions: std::num::NonZeroU16::new(64)?,
-                max_age: std::time::Duration::from_millis(120),
-                max_idle: std::time::Duration::from_secs(2),
-            },
+            Self::local_limits()?,
         )
         .ok()
+    }
+
+    pub(crate) fn bind_opaque(
+        binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
+        facts: pulsebeam_proto::state::DataTrack,
+    ) -> Option<Self> {
+        if binding.primary_codec.clock_rate != facts.clock_rate
+            || facts.refreshable && !binding.primary_codec.feedback.pli
+        {
+            return None;
+        }
+        let mut permitted = ArrayVec::<_, 2>::new();
+        if facts.dependency_descriptor {
+            permitted.push(ExtensionKind::DependencyDescriptor);
+        }
+        if facts.capture_time {
+            permitted.push(ExtensionKind::AbsoluteCaptureTime);
+        }
+        let mut ingress = Self::bind_whole(
+            Profile::Opaque,
+            binding,
+            binding.extension_form(),
+            &permitted,
+            Anchors::default(),
+            Self::local_limits()?,
+        )
+        .ok()?;
+        ingress.binding.capture_clock_ssrc = Some(binding.primary_ssrc);
+        ingress.binding.codec.feedback.pli = facts.refreshable;
+        ingress.requires_descriptor = facts.require_descriptor;
+        ingress.emission = ingress.emission.with_opaque(facts)?;
+        Some(ingress)
     }
 
     /// Bind an encoding that must not deliver media without negotiated DD.
@@ -131,22 +161,32 @@ impl RtpIngress {
             form,
             &[ExtensionKind::DependencyDescriptor],
             Anchors::default(),
-            Limits {
-                positions: std::num::NonZeroU16::new(64)?,
-                max_age: std::time::Duration::from_millis(120),
-                max_idle: std::time::Duration::from_secs(2),
-            },
+            Self::local_limits()?,
         )
         .ok()?;
         ingress.require_descriptor().then_some(ingress)
     }
 
     fn require_descriptor(&mut self) -> bool {
-        self.requires_descriptor = self
-            .selected
-            .iter()
-            .any(|(_, kind)| *kind == ExtensionKind::DependencyDescriptor);
-        self.requires_descriptor
+        if !self.emission.includes(ExtensionKind::DependencyDescriptor) {
+            return false;
+        }
+        if self.profile == Profile::Av1 {
+            let Some(emission) = self.emission.with_required_av1_dd() else {
+                return false;
+            };
+            self.emission = emission;
+        }
+        self.requires_descriptor = true;
+        true
+    }
+
+    fn local_limits() -> Option<Limits> {
+        Some(Limits {
+            positions: std::num::NonZeroU16::new(64)?,
+            max_age: std::time::Duration::from_millis(120),
+            max_idle: std::time::Duration::from_secs(2),
+        })
     }
 
     /// Bind an approved core-only whole source to RTC's negotiated facts. The
@@ -217,7 +257,11 @@ impl RtpIngress {
             .ok_or(BindError::Codec)?;
         if profile == Profile::Data
             || codec.channels != (profile == Profile::Opus).then_some(2)
-            || codec.clock_rate != profile.clock_rate()
+            || if profile == Profile::Opaque {
+                !matches!(codec.clock_rate, 48_000 | 90_000)
+            } else {
+                codec.clock_rate != profile.clock_rate()
+            }
         {
             return Err(BindError::Codec);
         }
@@ -255,6 +299,9 @@ impl RtpIngress {
                 .try_push((id, kind))
                 .map_err(|_| BindError::Extensions)?;
         }
+        let extensions: ArrayVec<_, 8> = selected.iter().map(|(_, kind)| *kind).collect();
+        let emission = crate::route::fabric::local::Emission::new(profile, &extensions)
+            .ok_or(BindError::Extensions)?;
         let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
             binding,
@@ -262,17 +309,12 @@ impl RtpIngress {
             profile,
             identity: Some(identity),
             requires_descriptor: false,
+            emission,
         })
     }
 
-    pub(crate) fn emission(&self) -> Option<crate::route::fabric::local::Emission> {
-        let extensions: ArrayVec<_, 8> = self.selected.iter().map(|(_, kind)| *kind).collect();
-        let emission = crate::route::fabric::local::Emission::new(self.profile, &extensions)?;
-        if self.profile == Profile::Av1 && self.requires_descriptor {
-            emission.with_required_av1_dd()
-        } else {
-            Some(emission)
-        }
+    pub(crate) fn emission(&self) -> crate::route::fabric::local::Emission {
+        self.emission
     }
 
     pub(crate) fn source_encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {
@@ -398,6 +440,17 @@ impl RtpIngress {
             })
         {
             return Err(DropReason::MissingDependencyDescriptor);
+        }
+        if self.emission.require_capture_time
+            && packet.as_ref().is_some_and(|(_, media)| {
+                !media.payload.is_empty()
+                    && !media
+                        .extensions
+                        .iter()
+                        .any(|ext| ext.kind == ExtensionKind::AbsoluteCaptureTime)
+            })
+        {
+            return Err(DropReason::MissingCaptureTime);
         }
         Ok(packet)
     }

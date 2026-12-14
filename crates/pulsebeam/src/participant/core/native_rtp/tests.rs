@@ -201,7 +201,7 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
         .unwrap();
     assert_eq!(ingress.primary_ssrc(), 1234);
     assert_eq!(
-        ingress.emission(),
+        Some(ingress.emission()),
         crate::route::fabric::local::Emission::new(
             pulsebeam_core::fabric::Profile::Opus,
             &[pulsebeam_core::fabric::ExtensionKind::AudioLevel],
@@ -265,7 +265,7 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
     assert_eq!(encoding.primary, 1234_u32.into());
     assert_eq!(encoding.payload_type, 96_u8.into());
     assert!(encoding.rid.is_none());
-    assert!(ingress.emission().unwrap().includes(dd));
+    assert!(ingress.emission().includes(dd));
 }
 
 #[test]

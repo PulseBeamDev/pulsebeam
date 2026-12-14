@@ -116,22 +116,70 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         })
         .is_none()
     );
-    let ingress = RtpIngress::bind_dd_encoding(binding).unwrap();
-    for (repair, payload) in [(false, &[3][..]), (true, &[0, 9, 3][..])] {
-        assert!(matches!(
-            ingress.normalize_test(wire(payload, repair), []),
-            Err(DropReason::MissingDependencyDescriptor)
-        ));
-        assert!(matches!(
-            ingress.normalize_test(wire(payload, repair), [(12, &[0xc0, 0, 1, 0x80][..])]),
-            Err(DropReason::InvalidDependencyDescriptor(_))
-        ));
-        assert!(
-            ingress
-                .normalize_test(wire(payload, repair), [(12, &[0x80, 0, 1][..])])
-                .unwrap()
-                .is_some()
-        );
+    let stock = RtpIngress::bind_dd_encoding(binding).unwrap();
+    let mut raw = endpoint.codec.clone();
+    raw.profile = Some(CodecProfile::Opaque);
+    raw.clock_rate = 48_000;
+    let facts = pulsebeam_proto::state::DataTrack {
+        clock_rate: 48_000,
+        dependency_descriptor: true,
+        require_descriptor: true,
+        capture_time: true,
+        ..Default::default()
+    };
+    let opaque = pulsebeam_rtc::RtpReceiveBinding {
+        primary_codec: &raw,
+        ..binding
+    };
+    let described = RtpIngress::bind_opaque(opaque, facts).unwrap();
+    assert_eq!(
+        described.emission().service,
+        pulsebeam_core::fabric::PacketService::Normal
+    );
+    assert!(!described.refreshable());
+    let timed = RtpIngress::bind_opaque(
+        opaque,
+        pulsebeam_proto::state::DataTrack {
+            require_capture_time: true,
+            refreshable: true,
+            low_delay: true,
+            ..facts
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        timed.emission().service,
+        pulsebeam_core::fabric::PacketService::LowDelay
+    );
+    assert!(timed.refreshable());
+    let dd = &[0x80, 0, 1][..];
+    assert!(matches!(
+        timed.normalize_test(wire(&[3], false), [(12, dd)]),
+        Err(DropReason::MissingCaptureTime)
+    ));
+    assert!(
+        timed
+            .normalize_test(wire(&[3], false), [(12, dd), (10, &[0; 8])])
+            .unwrap()
+            .is_some()
+    );
+    for ingress in [stock, described] {
+        for (repair, payload) in [(false, &[3][..]), (true, &[0, 9, 3][..])] {
+            assert!(matches!(
+                ingress.normalize_test(wire(payload, repair), []),
+                Err(DropReason::MissingDependencyDescriptor)
+            ));
+            assert!(matches!(
+                ingress.normalize_test(wire(payload, repair), [(12, &[0xc0, 0, 1, 0x80][..])]),
+                Err(DropReason::InvalidDependencyDescriptor(_))
+            ));
+            assert!(
+                ingress
+                    .normalize_test(wire(payload, repair), [(12, &[0x80, 0, 1][..])])
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 }
 

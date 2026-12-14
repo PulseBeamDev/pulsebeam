@@ -20,7 +20,7 @@ pub enum Profile {
     Data = 99,
     Vp8 = 100,
     Vp9 = 101,
-    ByteRecord = 102,
+    Opaque = 102,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,7 +33,7 @@ impl Profile {
     pub const fn default_service(self) -> PacketService {
         match self {
             Self::Opus => PacketService::LowDelay,
-            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Data | Self::ByteRecord => {
+            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Data | Self::Opaque => {
                 PacketService::Normal
             }
         }
@@ -42,9 +42,7 @@ impl Profile {
     pub const fn clock_rate(self) -> u32 {
         match self {
             Self::Opus => 48_000,
-            Self::H264 | Self::Av1 | Self::Data | Self::Vp8 | Self::Vp9 | Self::ByteRecord => {
-                90_000
-            }
+            Self::H264 | Self::Av1 | Self::Data | Self::Vp8 | Self::Vp9 | Self::Opaque => 90_000,
         }
     }
 
@@ -56,7 +54,7 @@ impl Profile {
             99 => Ok(Self::Data),
             100 => Ok(Self::Vp8),
             101 => Ok(Self::Vp9),
-            102 => Ok(Self::ByteRecord),
+            102 => Ok(Self::Opaque),
             _ => Err(WireError::PayloadType),
         }
     }
@@ -108,9 +106,7 @@ impl ExtensionKind {
 
     pub const fn is_permitted_on(self, profile: Profile) -> bool {
         match self {
-            Self::DependencyDescriptor | Self::AbsoluteCaptureTime => {
-                !matches!(profile, Profile::ByteRecord)
-            }
+            Self::DependencyDescriptor | Self::AbsoluteCaptureTime => true,
             Self::AudioLevel => matches!(profile, Profile::Opus),
             _ => profile.is_video(),
         }

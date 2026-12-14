@@ -44,19 +44,19 @@ fn intent(
             None,
         ));
     }
-    let (target, binding, data, delivery) = match spec.declaration.as_ref() {
+    let (target, binding, data, opaque) = match spec.declaration.as_ref() {
         Some(Declaration::Publication(publication)) => {
-            let (binding, delivery) = match publication.kind.as_ref() {
+            let (binding, opaque) = match publication.kind.as_ref() {
                 Some(Kind::Audio(value)) => (value.binding.as_ref(), None),
                 Some(Kind::Video(value)) => (value.binding.as_ref(), None),
-                Some(Kind::Data(value)) => (value.binding.as_ref(), Some(value.delivery)),
+                Some(Kind::Data(value)) => (value.binding.as_ref(), value.opaque),
                 _ => return Err(invalid),
             };
             (
                 TrackIntent::Publish(publication.track_id.clone()),
                 binding,
-                delivery.is_some(),
-                delivery,
+                opaque.is_some(),
+                opaque,
             )
         }
         Some(Declaration::Subscription(subscription)) => (
@@ -71,38 +71,38 @@ fn intent(
         _ => return Err(invalid),
     };
     let direction = target.direction();
-    let (profile, attachment, delivery) =
-        match binding.and_then(|binding| binding.transport.as_ref()) {
-            Some(Transport::Rtp(parameters)) if !data => {
-                let profile = bootstrap
-                    .select_media(direction, parameters)
-                    .map_err(|_| invalid.clone())?;
-                let attachment = if binding_id.is_none() {
-                    Some(Attachment::Web(
-                        wire::WebRtpInstance::try_from(parameters).map_err(|_| invalid.clone())?,
-                    ))
-                } else {
-                    None
-                };
-                (profile.id, attachment, None)
-            }
-            Some(Transport::Sctp(parameters)) if data => {
-                let profile = bootstrap
-                    .select_topic(direction)
-                    .map_err(|_| invalid.clone())?;
-                parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
-                (
-                    profile.id,
-                    binding_id
-                        .is_none()
-                        .then_some(Attachment::Sctp(*parameters)),
-                    delivery,
-                )
-            }
-            _ => return Err(invalid),
-        };
+    let (profile, attachment, opaque) = match binding.and_then(|binding| binding.transport.as_ref())
+    {
+        Some(Transport::Rtp(parameters)) if !data => {
+            let profile = bootstrap
+                .select_media(direction, parameters)
+                .map_err(|_| invalid.clone())?;
+            let attachment = if binding_id.is_none() {
+                Some(Attachment::Web(
+                    wire::WebRtpInstance::try_from(parameters).map_err(|_| invalid.clone())?,
+                ))
+            } else {
+                None
+            };
+            (profile.id, attachment, None)
+        }
+        Some(Transport::Sctp(parameters)) if data => {
+            let profile = bootstrap
+                .select_topic(direction)
+                .map_err(|_| invalid.clone())?;
+            parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
+            (
+                profile.id,
+                binding_id
+                    .is_none()
+                    .then_some(Attachment::Sctp(*parameters)),
+                opaque,
+            )
+        }
+        _ => return Err(invalid),
+    };
     Ok((
-        target.lower(profile, spec.settings, binding_id, delivery),
+        target.lower(profile, spec.settings, binding_id, opaque),
         attachment,
     ))
 }

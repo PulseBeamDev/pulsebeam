@@ -354,7 +354,7 @@ impl PublicationActor {
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<Publisher> {
         self.create_publisher(
-            Emission::BYTE_RECORD,
+            Emission::OPAQUE,
             Some(incarnation),
             packet_budget,
             expiry,

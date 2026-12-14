@@ -144,23 +144,64 @@ pub struct OpaqueProfile<'a> {
 
 impl OpaqueProfile<'_> {
     pub fn permits(&self, requirements: OpaqueRequirements, service: OpaqueService) -> bool {
-        let mapped = |kind: RtpHeaderExtensionType| {
-            self.rtp
-                .header_extensions
-                .iter()
-                .any(|ext| ext.uri == kind.as_str())
-        };
-        (requirements.service == OpaqueService::Normal || service == OpaqueService::LowDelay)
-            && (requirements.forwarding == OpaqueForwarding::Whole
-                || mapped(RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor))
-            && (!requirements.capture_time
-                || mapped(RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime))
-            && (!requirements.refreshable
-                || self
-                    .rtp
-                    .feedback
+        crate::state::OpaqueOptions::from(requirements)
+            .admit(
+                self.clock,
+                &self.rtp.header_extensions,
+                &self.rtp.feedback,
+                service,
+            )
+            .is_ok()
+    }
+}
+
+impl From<OpaqueRequirements> for crate::state::OpaqueOptions {
+    fn from(request: OpaqueRequirements) -> Self {
+        Self {
+            low_delay: request.service == OpaqueService::LowDelay,
+            require_descriptor: request.forwarding == OpaqueForwarding::Described,
+            require_capture_time: request.capture_time,
+            refreshable: request.refreshable,
+            topic_delivery: None,
+        }
+    }
+}
+
+impl crate::state::OpaqueOptions {
+    pub fn admit(
+        self,
+        clock: OpaqueClock,
+        mappings: &[RtpHeaderExtensionParameters],
+        feedback: &[String],
+        service: OpaqueService,
+    ) -> Result<crate::state::DataTrack, InvalidProfile> {
+        let mapped =
+            |kind: RtpHeaderExtensionType| mappings.iter().any(|ext| ext.uri == kind.as_str());
+        let dependency_descriptor =
+            mapped(RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor);
+        let capture_time = mapped(RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime);
+        if !self.valid()
+            || self.topic_delivery.is_some() && clock != OpaqueClock::Khz90
+            || self.low_delay && service != OpaqueService::LowDelay
+            || self.require_descriptor && !dependency_descriptor
+            || self.require_capture_time && !capture_time
+            || self.refreshable
+                && !feedback
                     .iter()
-                    .any(|item| item == RtcpFeedback::NackPli.as_str()))
+                    .any(|item| item == RtcpFeedback::NackPli.as_str())
+        {
+            return Err(InvalidProfile);
+        }
+        Ok(crate::state::DataTrack {
+            clock_rate: clock.into(),
+            low_delay: self.low_delay,
+            dependency_descriptor,
+            capture_time,
+            require_descriptor: self.require_descriptor,
+            require_capture_time: self.require_capture_time,
+            refreshable: self.refreshable,
+            topic_delivery: self.topic_delivery,
+        })
     }
 }
 
@@ -432,13 +473,7 @@ impl RtpProfile {
                 || sdp::extension_uri(&extension.uri).is_err()
                 || !webrtc_media && TWCC_URIS.contains(&extension.uri.as_str())
                 || matches!(self.format, PayloadFormat::Opaque { .. })
-                    && ![
-                        MID_URI,
-                        RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.as_str(),
-                        RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor
-                            .as_str(),
-                    ]
-                    .contains(&extension.uri.as_str())
+                    && !validation::opaque_extension(&extension.uri)
                 || maps.by_id.contains_key(&extension.id)
                 || maps.by_uri.contains_key(extension.uri.as_str())
             {
@@ -664,7 +699,7 @@ impl AppliedProfiles {
             Action::Publication(value) => (
                 self.table.get(value.profile_id, Direction::ClientToEdge),
                 None,
-                Some(value.data_delivery.is_some()),
+                Some(value.opaque.is_some()),
             ),
             Action::Subscription(value) => (
                 self.table.get(value.profile_id, Direction::EdgeToClient),
@@ -678,7 +713,9 @@ impl AppliedProfiles {
         };
         let profile = profile.ok_or(InvalidProfile)?;
         let is_data = match &profile.format {
-            PayloadFormat::Opaque { .. } if receive.is_none() => true,
+            PayloadFormat::Opaque { .. } if matches!(receive, None | Some(Receive::Video(_))) => {
+                true
+            }
             PayloadFormat::Media { codec } => {
                 let audio = validation::validate_format(codec).map_err(|_| InvalidProfile)?;
                 if data_publication.is_none()
@@ -693,6 +730,20 @@ impl AppliedProfiles {
             }
             _ => return Err(InvalidProfile),
         };
+        if let Action::Publication(value) = action
+            && let Some(options) = value.opaque
+            && let PayloadFormat::Opaque { clock_rate } = profile.format
+        {
+            options.admit(
+                clock_rate,
+                &profile.header_extensions,
+                &profile.feedback,
+                match self.carrier {
+                    ResourceCarrier::Lite => OpaqueService::LowDelay,
+                    ResourceCarrier::Web => OpaqueService::Normal,
+                },
+            )?;
+        }
         let repair = profile.rtx_payload_type.is_some();
         let attachment_matches = match (self.carrier, &request.attachment) {
             (_, None) => true,

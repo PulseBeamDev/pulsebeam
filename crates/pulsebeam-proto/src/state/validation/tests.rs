@@ -19,7 +19,7 @@ fn publication() -> ResourceSpec {
         declaration: Some(resource_spec::Declaration::Publication(PublicationSpec {
             track_id: String::from("cursor"),
             kind: Some(publication_spec::Kind::Data(DataPublication {
-                delivery: DataDelivery::Lossy as i32,
+                opaque: Some(crate::state::OpaqueOptions::topic(DataDelivery::Lossy)),
                 binding: Some(TrackBinding {
                     transport: Some(track_binding::Transport::Sctp(SctpRtpInstance {
                         stream_id: 2,
@@ -43,7 +43,7 @@ fn sctp_coordinates_are_independent_of_topic_delivery() {
         let Some(publication_spec::Kind::Data(data)) = publication.kind.as_mut() else {
             panic!("DATA fixture")
         };
-        data.delivery = delivery as i32;
+        data.opaque = Some(crate::state::OpaqueOptions::topic(delivery));
         data.binding = Some(TrackBinding {
             transport: Some(track_binding::Transport::Sctp(parameters)),
         });

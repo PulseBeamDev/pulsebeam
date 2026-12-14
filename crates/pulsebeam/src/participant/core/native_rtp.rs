@@ -16,7 +16,7 @@ struct RtpPublication {
     track: Track,
     slot: Option<UpstreamSlotKey>,
     binding: CompiledRtpBinding,
-    fabric_dd_video: bool,
+    described: bool,
     enabled: bool,
     demanded: bool,
     retiring: bool,
@@ -47,12 +47,12 @@ impl NativeRtp {
 
     pub(super) fn requires_dd_fabric(&self, ssrc: u32) -> bool {
         self.publication_for_ssrc(ssrc)
-            .is_some_and(|publication| publication.fabric_dd_video)
+            .is_some_and(|publication| publication.described)
     }
 
     pub(super) fn fabric_measurement_slot(&self, ssrc: u32) -> Option<UpstreamSlotKey> {
         let source = self.publication_for_ssrc(ssrc)?;
-        if source.fabric_dd_video && source.enabled && source.demanded && !source.retiring {
+        if source.described && source.enabled && source.demanded && !source.retiring {
             source.slot
         } else {
             None
@@ -174,10 +174,7 @@ fn execution_bytes(spec_bytes: usize, encodings: usize) -> usize {
     // Prepay sparse B-tree/hash backing, monitor state, transport encoding caches
     // and cloned immutable binding/descriptor storage, including cutoff retention.
     std::mem::size_of::<RtpPublication>()
-        .saturating_add(std::mem::size_of::<(
-            usize,
-            crate::participant::upstream::UpstreamSlot,
-        )>())
+        .saturating_add(std::mem::size_of::<(usize, crate::track::UpstreamTrack)>())
         .saturating_add(std::mem::size_of::<((u8, [u8; 16]), UpstreamSlotKey)>())
         .saturating_add(std::mem::size_of::<((u8, [u8; 16]), TrackHandle)>())
         .saturating_add(std::mem::size_of::<(u64, PublicationKey)>())
@@ -202,14 +199,17 @@ impl Connection {
         fanout: TrackHandle,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         let source = self.fabric_publication(publication, fanout)?;
-        if source.fabric_dd_video {
+        if source.described {
             return None;
         }
         let [encoding] = source.binding.description().encodings.as_slice() else {
             return None;
         };
         let binding = self.fabric_encoding_binding(source, encoding)?;
-        let ingress = RtpIngress::bind_local_endpoint(source.profile, binding)?;
+        let ingress = match &source.track {
+            Track::Data(data) => RtpIngress::bind_opaque(binding, data.facts)?,
+            _ => RtpIngress::bind_local_endpoint(source.profile, binding)?,
+        };
         Some((source.track.meta().clone(), ingress))
     }
 
@@ -223,14 +223,17 @@ impl Connection {
     )> {
         let source = self.fabric_publication(publication, fanout)?;
         let description = source.binding.description();
-        if !source.fabric_dd_video {
+        if !source.described {
             return None;
         }
         let mut ingresses = arrayvec::ArrayVec::new();
         for encoding in &description.encodings {
             let binding = self.fabric_encoding_binding(source, encoding)?;
             ingresses
-                .try_push(RtpIngress::bind_dd_encoding(binding)?)
+                .try_push(match &source.track {
+                    Track::Data(data) => RtpIngress::bind_opaque(binding, data.facts)?,
+                    _ => RtpIngress::bind_dd_encoding(binding)?,
+                })
                 .ok()?;
         }
         Some((source.track.meta().clone(), ingresses))
@@ -294,8 +297,8 @@ impl Connection {
             kind,
             mut binding,
             format,
-            byte_record_lane,
-            fabric_dd_video,
+            opaque,
+            described,
             enabled,
         } = plan;
         tracing::debug!(
@@ -374,9 +377,10 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Conflict.into()));
             return;
         }
-        let video_encodings = match kind {
-            TrackKind::Audio | TrackKind::Data => None,
-            TrackKind::Video => {
+        let monitored = match kind {
+            TrackKind::Audio => None,
+            TrackKind::Data if !described => None,
+            TrackKind::Video | TrackKind::Data => {
                 let encodings = binding
                     .description()
                     .encodings
@@ -437,25 +441,25 @@ impl Connection {
             connection_id: self.connection_id,
             track_id: Some(track_id),
         };
-        let registered = if let Some(lane) = byte_record_lane {
-            Some((None, Track::native_data_publication(meta, lane, None)))
+        let registered = if let Some(facts) = opaque.filter(|_| !described) {
+            Some((None, Track::opaque(meta, facts, None)))
         } else {
             self.upstream
-                .insert_managed_track(mid, kind, || {
-                    let (mut upstream, mut track) = match video_encodings {
-                        Some(encodings) => track::new_video_ssrcs(mid, meta, encodings),
+                .insert_managed_track(|| {
+                    let (mut upstream, mut track) = match monitored {
+                        Some(encodings) => track::new_layered_ssrcs(mid, meta, encodings, opaque),
                         None => track::new_audio(mid, meta),
                     };
                     match &mut track {
                         Track::Audio(audio) => audio.format = format,
                         Track::Video(video) => {
                             video.format = format;
-                            video.guarantees_video_dd = fabric_dd_video;
+                            video.guarantees_video_dd = described;
                             if video.uses_spatial_dd() {
                                 upstream.monitor.measure_spatial_dd();
                             }
                         }
-                        Track::Data(_) => {}
+                        Track::Data(_) => upstream.monitor.measure_spatial_dd(),
                     }
                     (upstream, track)
                 })
@@ -495,7 +499,7 @@ impl Connection {
                 track: track.clone(),
                 slot,
                 binding,
-                fabric_dd_video,
+                described,
                 enabled,
                 demanded: false,
                 retiring: false,
@@ -531,7 +535,7 @@ impl Connection {
             return;
         }
         let active = source.enabled && demanded;
-        if active && !source.demanded && track.kind() != TrackKind::Data {
+        if active && !source.demanded && source.slot.is_some() {
             for encoding in &source.binding.description().encodings {
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {
                     binding.loss_measurement = FabricLossMeasurement::AwaitingPrimary;

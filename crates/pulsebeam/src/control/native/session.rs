@@ -1012,17 +1012,18 @@ impl NativeSession {
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let target = crate::control::native::receiver_target(spec).map_err(failure)?;
-        if let Some(binding) = self
+        if let Some(owned) = self
             .rows
             .get(&Key::Owned(work.reference))
             .and_then(|row| row.owned.as_ref())
-            .and_then(|owned| owned.receiver_binding)
+            && let Some(binding) = owned.receiver_binding
         {
             if !binding.available {
                 return Err(failure(wire::FailureCode::Incompatible));
             }
-            let policy =
-                crate::control::native::receiver_policy(spec, binding.rtp).map_err(failure)?;
+            let described = matches!(owned.receiver_source.as_ref().and_then(|source|source.track.kind.as_ref()),Some(wire::track::Kind::Data(data)) if data.require_descriptor);
+            let policy = crate::control::native::receiver_policy(spec, binding.rtp, described)
+                .map_err(failure)?;
             let preview = crate::participant::policy::ReceiverExecution {
                 source: target.source,
                 enabled: policy.enabled,
@@ -1079,6 +1080,7 @@ impl NativeSession {
                 ReceiveTransport::Rtp(rtp) => Some(rtp.kind),
                 ReceiveTransport::FabricData(_) => None,
             },
+            plan.policy.video.is_some(),
         );
         self.reserve_receiver_source(work, bytes, participant, track)
             .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?;

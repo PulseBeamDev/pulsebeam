@@ -169,12 +169,12 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
                     (action, Some(Attachment::Lite(instance))) => {
                         valid_lite_instance(instance)
                             && (!instance.require_descriptor
-                                || matches!(action, Some(Action::Publication(value)) if value.data_delivery.is_none()))
+                                || matches!(action, Some(Action::Publication(value)) if value.opaque.is_none()))
                     }
                     (_, Some(Attachment::Web(instance))) => valid_web_instance(instance),
                     (Some(Action::Publication(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
-                            && value.data_delivery.is_some()
+                            && value.opaque.is_some()
                             && instance.rtp_scope().is_some()
                     }
                     (Some(Action::Subscription(value)), Some(Attachment::Sctp(instance))) => {
@@ -389,7 +389,7 @@ fn valid_intent(intent: &ControlIntent) -> bool {
                 is_application_name(&publication.name)
                     && publication.profile_id != 0
                     && publication.binding_id != Some(0)
-                    && publication.data_delivery.is_none_or(valid_delivery)
+                    && publication.opaque.is_none_or(super::OpaqueOptions::valid)
                     && publication.settings.as_ref().is_some_and(|settings| {
                         settings.enabled.is_some() && settings.receive.is_none()
                     })
@@ -414,13 +414,6 @@ fn valid_intent(intent: &ControlIntent) -> bool {
             Some(Action::Retire(_)) => true,
             None => false,
         }
-}
-
-fn valid_delivery(delivery: i32) -> bool {
-    matches!(
-        super::DataDelivery::try_from(delivery),
-        Ok(super::DataDelivery::Latest | super::DataDelivery::Lossy | super::DataDelivery::Ordered)
-    )
 }
 
 fn valid_lite_instance(instance: &LiteRtpInstance) -> bool {
@@ -613,7 +606,9 @@ mod tests {
     fn sctp_attachment_binds_the_initial_stream_and_rtcp_sender() {
         let mut publication = publication();
         publication.binding_id = None;
-        publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
+        publication.opaque = Some(super::super::OpaqueOptions::topic(
+            super::super::DataDelivery::Ordered,
+        ));
         let mut request = ResourceRequest {
             generation: 1,
             intent: Some(ControlIntent {
@@ -654,7 +649,9 @@ mod tests {
 
         let mut publication = self::publication();
         publication.binding_id = None;
-        publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
+        publication.opaque = Some(super::super::OpaqueOptions::topic(
+            super::super::DataDelivery::Ordered,
+        ));
         request.intent.as_mut().unwrap().action = Some(Action::Publication(publication));
         let resource_request::Attachment::Sctp(instance) = request.attachment.as_mut().unwrap()
         else {
@@ -691,7 +688,7 @@ mod tests {
 
     fn publication() -> ControlPublication {
         ControlPublication {
-            data_delivery: None,
+            opaque: None,
             name: "p".into(),
             profile_id: 7,
             settings: Some(settings(false, None)),

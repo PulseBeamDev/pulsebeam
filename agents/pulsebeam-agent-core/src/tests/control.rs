@@ -160,7 +160,7 @@ impl Control {
                 &publication.name,
                 "p1",
                 source,
-                publication.data_delivery.unwrap(),
+                publication.opaque.unwrap().topic_delivery.unwrap(),
             ),
         );
     }

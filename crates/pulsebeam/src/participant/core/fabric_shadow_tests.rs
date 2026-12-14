@@ -694,13 +694,12 @@ fn topic_request(
         enabled: Some(true),
         receive: None,
     });
-    let data_delivery = Some(delivery.into());
     let action = match source {
         None => Action::Publication(wire::ControlPublication {
             name: "cursor".into(),
             profile_id: 1,
             settings,
-            data_delivery,
+            opaque: Some(wire::OpaqueOptions::topic(delivery)),
             binding_id: None,
         }),
         Some(track) => Action::Subscription(wire::ControlSubscription {

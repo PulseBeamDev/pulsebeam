@@ -43,7 +43,10 @@ pub fn validate_spec(spec: &ResourceSpec) -> Result {
                     validate_binding(video.binding.as_ref(), TrackKind::Video, true)
                 }
                 publication_spec::Kind::Data(data) => {
-                    validate_data_binding(data.binding.as_ref(), data.delivery)
+                    if !data.opaque.is_some_and(OpaqueOptions::valid) {
+                        return Err(ValidationError::Binding);
+                    }
+                    validate_binding(data.binding.as_ref(), TrackKind::Data, true)
                 }
             }
         }
@@ -78,7 +81,7 @@ pub fn validate_spec(spec: &ResourceSpec) -> Result {
 
 fn validate_receive_settings(settings: &ResourceSettings, kind: TrackKind) -> Result {
     match (kind, &settings.receive) {
-        (TrackKind::Video, Some(resource_settings::Receive::Video(options))) => {
+        (TrackKind::Video | TrackKind::Data, Some(resource_settings::Receive::Video(options))) => {
             validate_video(options)
         }
         (TrackKind::Audio, Some(resource_settings::Receive::Audio(_)))
@@ -260,13 +263,6 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
     Ok(())
 }
 
-fn validate_data_binding(binding: Option<&TrackBinding>, delivery: i32) -> Result {
-    if !known::<DataDelivery>(delivery) {
-        return Err(ValidationError::Binding);
-    }
-    validate_binding(binding, TrackKind::Data, true)
-}
-
 fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
     match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::Sctp(sctp))
@@ -298,6 +294,16 @@ pub fn validate_rtp(rtp: &RtpParameters, kind: TrackKind, publication: bool) -> 
         return Err(ValidationError::Binding);
     }
     Ok(())
+}
+
+pub fn opaque_extension(uri: &str) -> bool {
+    [
+        RtpHeaderExtensionType::RtpHeaderExtensionMid,
+        RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor,
+        RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime,
+    ]
+    .iter()
+    .any(|kind| kind.as_str() == uri)
 }
 
 pub fn is_opaque_rtp(binding: Option<&TrackBinding>) -> bool {
@@ -338,15 +344,22 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
         if !matches!(
             format,
             rtp_codec_parameters::Format::OpaqueClockRate(48_000 | 90_000)
-        ) || codec.feedback.len() != if repair { 2 } else { 1 }
-            || !codec.feedback.iter().any(|item| item == "ack ccfb")
+        ) || !codec.feedback.iter().any(|item| item == "ack ccfb")
             || repair
-                && !codec
+                != codec
                     .feedback
                     .iter()
                     .any(|item| item == RtcpFeedback::Nack.as_str())
+            || codec.feedback.iter().any(|item| {
+                item != "ack ccfb"
+                    && item != RtcpFeedback::Nack.as_str()
+                    && item != RtcpFeedback::NackPli.as_str()
+            })
             || rtp.encodings.len() != 1
-            || rtp.header_extensions.len() != 1
+            || rtp
+                .header_extensions
+                .iter()
+                .any(|mapping| !opaque_extension(&mapping.uri))
             || rtp
                 .encodings
                 .iter()
@@ -426,7 +439,7 @@ pub fn declarations_equivalent(left: &ResourceSpec, right: &ResourceSpec) -> boo
                         bindings_equivalent(left.binding.as_ref(), right.binding.as_ref())
                     }
                     (Some(Kind::Data(left)), Some(Kind::Data(right))) => {
-                        left.delivery == right.delivery
+                        left.opaque == right.opaque
                             && bindings_equivalent(left.binding.as_ref(), right.binding.as_ref())
                     }
                     _ => false,

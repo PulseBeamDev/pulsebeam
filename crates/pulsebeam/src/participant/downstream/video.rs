@@ -943,8 +943,7 @@ impl VideoAllocator {
         true
     }
 
-    #[cfg(test)]
-    fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
+    pub(super) fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
         self.track_handles
             .get(publication_id)
             .and_then(|key| self.tracks.get(*key))
@@ -1544,10 +1543,11 @@ impl AllocationEngine {
         let layer_count = slots.iter().map(|s| s.track.layers().len()).sum();
         let mut snaps = HashMap::with_capacity_and_hasher(layer_count, Default::default());
         let layers = slots.iter().flat_map(|slot| {
-            let spatial_dd = slot
-                .track
-                .as_video()
-                .is_some_and(crate::track::VideoTrack::uses_spatial_dd);
+            let spatial_dd = match slot.track {
+                Track::Data(data) => data.facts.require_descriptor,
+                Track::Video(video) => video.uses_spatial_dd(),
+                Track::Audio(_) => false,
+            };
             slot.track
                 .layers()
                 .iter()

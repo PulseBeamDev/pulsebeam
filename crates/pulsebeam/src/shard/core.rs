@@ -1426,11 +1426,11 @@ impl ShardExecution {
             let mut installed =
                 arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
             for ingress in encodings {
-                let Some((encoding, emission)) = ingress.source_encoding().zip(ingress.emission())
-                else {
+                let Some(encoding) = ingress.source_encoding() else {
                     break;
                 };
-                let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
+                let Some((source, emission)) =
+                    self.install_local_rtp_ingress(track, handle, ingress)
                 else {
                     break;
                 };
@@ -1465,9 +1465,8 @@ impl ShardExecution {
             }
         }
         if let Some((track, (meta, ingress))) = ingress
-            && let Some(emission) = ingress.emission()
             && let Some(encoding) = ingress.source_encoding()
-            && let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
+            && let Some((source, emission)) = self.install_local_rtp_ingress(track, handle, ingress)
             && let Some(incarnation) = self.runtime.fabric_incarnation(source)
         {
             let publication = meta.id;
@@ -1669,8 +1668,8 @@ impl ShardExecution {
         track: crate::keys::TrackHandle,
         publisher: ParticipantHandle,
         ingress: crate::rtp::fabric_ingress::RtpIngress,
-        emission: Emission,
-    ) -> Option<FabricSourceHandle> {
+    ) -> Option<(FabricSourceHandle, Emission)> {
+        let emission = ingress.emission();
         let primary = ingress.primary_ssrc();
         let refresh = std::num::NonZeroU32::new(primary).filter(|_| ingress.refreshable());
         if !self.fabric_io_authorized(publisher) {
@@ -1716,7 +1715,7 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        Some(source)
+        Some((source, emission))
     }
 
     #[cfg(test)]
@@ -1928,7 +1927,7 @@ impl ShardExecution {
                         meta,
                         encoding,
                         incarnation,
-                        emission: Emission::BYTE_RECORD,
+                        emission: Emission::OPAQUE,
                         direct: Some(source),
                     });
             }

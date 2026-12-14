@@ -292,7 +292,10 @@ pub(super) async fn witness(
                             receive: None,
                         }),
                         binding_id: None,
-                        data_delivery: mode,
+                        opaque: mode.map(|delivery| wire::OpaqueOptions {
+                            topic_delivery: Some(delivery),
+                            ..Default::default()
+                        }),
                     })),
                 },
                 installed.instance,

@@ -118,10 +118,11 @@ pub(crate) fn select(
             });
             rtc.codecs.push(RtpCodecCapability { parameters, repair });
         }
-        if let Some(opaque) = offered.opaque.iter().find(|profile| {
-            profile.clock_rate == pulsebeam_proto::native_lite::OpaqueClock::Khz90
-                && profile.feedback.iter().any(|item| item == CCFB)
-        }) {
+        for opaque in offered
+            .opaque
+            .iter()
+            .filter(|profile| profile.feedback.iter().any(|item| item == CCFB))
+        {
             let repair = opaque.rtx_supported
                 && opaque
                     .feedback
@@ -130,6 +131,10 @@ pub(crate) fn select(
             let mut feedback = std::collections::BTreeSet::from([CCFB.to_owned()]);
             if repair {
                 feedback.insert(wire::RtcpFeedback::Nack.as_str().to_owned());
+            }
+            let pli = wire::RtcpFeedback::NackPli.as_str();
+            if opaque.feedback.iter().any(|item| item == pli) {
+                feedback.insert(pli.to_owned());
             }
             let parameters =
                 pulsebeam_rtc::RtpCodecParameters::opaque(opaque.clock_rate.into(), feedback);
@@ -146,8 +151,9 @@ pub(crate) fn select(
                 payload_type,
                 rtx_payload_type,
                 header_extensions: header_extensions
-                    .into_iter()
-                    .filter(|extension| extension.uri == mid)
+                    .iter()
+                    .filter(|extension| validation::opaque_extension(&extension.uri))
+                    .cloned()
                     .collect(),
                 extension_form,
                 rtcp_mode,
@@ -254,7 +260,7 @@ pub(crate) fn resolve_media(
     let declaration = match intent.action.as_ref() {
         Some(Action::Publication(value)) => Declaration::Publication(wire::PublicationSpec {
             track_id: value.name.clone(),
-            kind: Some(match (kind, value.data_delivery) {
+            kind: Some(match (kind, value.opaque) {
                 (wire::TrackKind::Audio, None) => {
                     wire::publication_spec::Kind::Audio(wire::AudioPublication {
                         binding: Some(binding),
@@ -265,9 +271,9 @@ pub(crate) fn resolve_media(
                         binding: Some(binding),
                     })
                 }
-                (wire::TrackKind::Data, Some(delivery)) => {
+                (wire::TrackKind::Data, Some(opaque)) => {
                     wire::publication_spec::Kind::Data(wire::DataPublication {
-                        delivery,
+                        opaque: Some(opaque),
                         binding: Some(binding),
                     })
                 }

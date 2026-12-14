@@ -42,7 +42,7 @@ pub(crate) fn packet_profile(
     use pulsebeam_rtc::CodecProfile;
     match codec {
         CodecProfile::Opus => Some(Profile::Opus),
-        CodecProfile::Opaque => Some(Profile::ByteRecord),
+        CodecProfile::Opaque => Some(Profile::Opaque),
         CodecProfile::H264 {
             packetization_mode: 1,
             ..
