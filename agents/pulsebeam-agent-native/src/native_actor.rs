@@ -26,10 +26,10 @@ pub use catalog::Watch;
 mod control;
 use control::{Control, PublicationControl};
 mod data;
-use data::DataIo;
 pub(crate) use data::MediaCollection;
 pub use data::{
-    DataPublication, DataReceiver, LocalDataTrack, Participant, RemoteDataTrack, RoomRef,
+    DataPublication, DataReceiver, LocalDataTrack, PacketPublication, PacketSubscription,
+    Participant, RemoteDataTrack, RoomRef,
 };
 mod producer;
 pub use producer::ProducerInput;
@@ -375,13 +375,6 @@ enum Command {
         data: Vec<u8>,
         response: oneshot::Sender<Result<(), Error>>,
     },
-    RegisterDataReceiver {
-        receiver: DataReceiver,
-    },
-    ReadData {
-        owner: u64,
-        response: oneshot::Sender<Result<agent_core::DataUpdate, Error>>,
-    },
     #[cfg(test)]
     ForeignDesired {
         desired: agent_core::ffi::DesiredState,
@@ -624,7 +617,6 @@ impl Agent {
             sources: BTreeMap::new(),
             publications: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
-            data_receivers: BTreeMap::new(),
             data_sends: BTreeMap::new(),
             observations: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -1090,7 +1082,6 @@ where
     producers: BTreeMap<u64, ProducerIo>,
     next_producer: u64,
     subscriptions: BTreeMap<u64, Weak<SubscriptionLease>>,
-    data_receivers: BTreeMap<u64, DataIo>,
     data_sends: BTreeMap<OperationId, oneshot::Sender<Result<(), Error>>>,
     observations: BTreeMap<agent_core::MediaObservationId, ObservationIo>,
     streams: BTreeMap<MediaSlot, StreamObservation>,
@@ -1135,7 +1126,6 @@ where
             let more = self.progress_peer();
             self.drain_effects();
             self.progress_observations();
-            self.progress_data_reads();
             self.drain_effects();
             self.publish().await;
             let woke = self.wake_core();
@@ -1326,8 +1316,6 @@ where
                     let _ = response.send(Err(error.into()));
                 }
             },
-            Command::RegisterDataReceiver { receiver } => self.register_data_receiver(receiver),
-            Command::ReadData { owner, response } => self.read_data(owner, response),
             #[cfg(test)]
             Command::ForeignDesired { desired, response } => {
                 let result = self.core.external(|core| {
@@ -1670,7 +1658,6 @@ where
         self.retire_producers();
         self.retire_publications();
         self.retire_subscriptions();
-        self.retire_data_receivers();
         let dropped: Vec<_> = self
             .sources
             .iter()
@@ -2345,7 +2332,6 @@ where
                 self.core.revoke_publication(publication.inner.owner);
             }
         }
-        self.data_receivers.clear();
         for (_, response) in std::mem::take(&mut self.data_sends) {
             let _ = response.send(Err(Error::Closed));
         }
@@ -2751,47 +2737,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_a_data_cursor_before_the_actor_sweep_settles_its_read() {
-        let (_agent, mut actor) = Agent::parts(
+    async fn closing_a_channel_retires_its_read_without_an_actor_sweep() {
+        let (agent, _actor) = Agent::parts(
             config(),
             Host::new(Box::new(reqwest::Client::new())),
             || Ok((rtc::ThreadedRuntime, ())),
         )
         .unwrap();
-        let cursor = actor
-            .receive_data(
-                agent_core::TrackSpec::Data {
-                    track_id: "control".into(),
-                    delivery: agent_core::DataDelivery::Reliable,
-                },
-                agent_core::TrackSelector {
-                    room: "room".into(),
-                    participant_id: "remote".into(),
-                    track_id: "control".into(),
-                },
-            )
+        let remote = agent
+            .room("room".into())
+            .unwrap()
+            .participant("remote".into())
             .unwrap();
-        let owner = *actor.data_receivers.keys().next().unwrap();
-        let mut closing = Box::pin(cursor.close());
+        let cursor = remote.data("control".into()).unwrap().subscribe().unwrap();
+        let packet = remote
+            .data("Radar".into())
+            .unwrap()
+            .subscribe_packets(None)
+            .unwrap();
+        let mut data = Box::pin(cursor.next());
+        let mut reading = Box::pin(packet.next());
         assert!(
-            std::future::poll_fn(|cx| std::task::Poll::Ready(closing.as_mut().poll(cx)))
+            std::future::poll_fn(|cx| std::task::Poll::Ready(data.as_mut().poll(cx)))
                 .await
                 .is_pending()
         );
-        let (response, result) = oneshot::channel();
-        actor.read_data(owner, response);
-        actor.progress_data_reads();
-        assert!(matches!(
-            result.await.unwrap(),
-            Ok(agent_core::DataUpdate::Closed)
-        ));
-        let command = actor.commands.try_recv().unwrap();
-        actor.command(command);
-        closing.await.unwrap();
-        assert!(matches!(
-            cursor.next().await,
-            Ok(agent_core::DataUpdate::Closed)
-        ));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(reading.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(matches!(packet.next().await, Err(Error::Operation(_))));
+        packet.close().unwrap();
+        assert_eq!(reading.await.unwrap(), None);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(data.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        cursor.close().await.unwrap();
+        assert!(matches!(data.await, Ok(agent_core::DataUpdate::Closed)));
     }
 
     #[tokio::test]
@@ -2840,26 +2825,22 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_data_read_failure_wakes_owner_retirement() {
-        let (_agent, mut actor) = Agent::parts(
+        let (agent, actor) = Agent::parts(
             config(),
             Host::new(Box::new(reqwest::Client::new())),
             || Ok((rtc::ThreadedRuntime, ())),
         )
         .unwrap();
-        let cursor = actor
-            .receive_data(
-                agent_core::TrackSpec::Data {
-                    track_id: "control".into(),
-                    delivery: agent_core::DataDelivery::Reliable,
-                },
-                agent_core::TrackSelector {
-                    room: "room".into(),
-                    participant_id: "remote".into(),
-                    track_id: "control".into(),
-                },
-            )
+        let cursor = agent
+            .room("room".into())
+            .unwrap()
+            .participant("remote".into())
+            .unwrap()
+            .data("control".into())
+            .unwrap()
+            .subscribe()
             .unwrap();
-        let owner = *actor.data_receivers.keys().next().unwrap();
+        let owner = cursor.owner();
         let mut queued = Box::pin(cursor.next());
         assert!(
             std::future::poll_fn(|cx| std::task::Poll::Ready(queued.as_mut().poll(cx)))
@@ -2870,39 +2851,14 @@ mod tests {
             .core
             .resource(agent_core::ResourceCommand::Release { owner })
             .unwrap();
-        let (response, result) = oneshot::channel();
-        actor.read_data(owner, response);
-        actor.progress_data_reads();
-        assert!(matches!(
-            result.await.unwrap(),
-            Err(Error::Core(agent_core::AgentError::InvalidResource(
-                agent_core::TrackResourceError::Released
-            )))
-        ));
-        assert!(cursor.is_closed());
         let sibling = cursor.clone();
-        {
-            let changed = actor.leases_changed.notified();
-            tokio::pin!(changed);
-            assert!(
-                std::future::poll_fn(|cx| std::task::Poll::Ready(changed.as_mut().poll(cx)))
-                    .await
-                    .is_ready()
-            );
-        }
-        actor.retire_data_receivers();
-        assert!(actor.data_receivers.is_empty());
-        let command = actor.commands.try_recv().unwrap();
-        assert!(
-            matches!(command, Command::ReadData { owner: queued_owner, .. } if queued_owner == owner)
-        );
-        actor.command(command);
         assert!(matches!(
             queued.await,
             Err(Error::Core(agent_core::AgentError::InvalidResource(
                 agent_core::TrackResourceError::Released
             )))
         ));
+        assert!(cursor.is_closed());
         cursor.close().await.unwrap();
         for reader in [cursor, sibling] {
             assert!(matches!(
@@ -2939,7 +2895,6 @@ mod tests {
         assert_eq!(other.source("control".into()).room, "other");
         let _remote = remote.data("control".into()).unwrap();
         assert_eq!(actor.core.snapshot(), initial);
-        assert!(actor.data_receivers.is_empty());
         assert!(actor.core.next_effect().is_none());
         assert!(
             agent

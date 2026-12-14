@@ -343,6 +343,16 @@ pub struct LocalDataTrack {
 #[uniffi::export]
 impl LocalDataTrack {
     #[uniffi::method(default(options = None))]
+    pub fn publish_packets(
+        &self,
+        options: Option<core_ffi::PacketPublishOptions>,
+    ) -> Result<Arc<PacketPublication>, NativeError> {
+        Ok(Arc::new(PacketPublication(
+            self.runtime.publish_packets(options.unwrap_or_default())?,
+        )))
+    }
+
+    #[uniffi::method(default(options = None))]
     pub fn publish(
         &self,
         options: Option<core_ffi::DataPublishOptions>,
@@ -559,10 +569,55 @@ pub struct RemoteDataTrack {
 
 #[uniffi::export]
 impl RemoteDataTrack {
+    #[uniffi::method(default(decode_target = None))]
+    pub fn subscribe_packets(
+        &self,
+        decode_target: Option<u32>,
+    ) -> Result<Arc<PacketSubscription>, NativeError> {
+        Ok(Arc::new(PacketSubscription(
+            self.runtime.subscribe_packets(decode_target)?,
+        )))
+    }
+
     pub fn subscribe(&self) -> Result<Arc<DataSubscription>, NativeError> {
         Ok(Arc::new(DataSubscription {
             runtime: self.runtime.subscribe()?,
         }))
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PacketPublication(crate::PacketPublication);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl PacketPublication {
+    pub fn submit(
+        &self,
+        packet: agent_core::PacketPayload,
+    ) -> Result<Option<core_ffi::RejectedPacket>, NativeError> {
+        self.0.submit(packet).map_err(Into::into)
+    }
+    pub async fn next(&self) -> Result<Option<agent_core::PacketEvent>, NativeError> {
+        self.0.next().await.map_err(Into::into)
+    }
+    pub async fn close(&self) -> Result<(), NativeError> {
+        self.0.close().map_err(Into::into)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PacketSubscription(crate::PacketSubscription);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl PacketSubscription {
+    pub fn request_refresh(&self) -> Result<(), NativeError> {
+        self.0.request_refresh().map_err(Into::into)
+    }
+    pub async fn next(&self) -> Result<Option<agent_core::PacketEvent>, NativeError> {
+        self.0.next().await.map_err(Into::into)
+    }
+    pub async fn close(&self) -> Result<(), NativeError> {
+        self.0.close().map_err(Into::into)
     }
 }
 

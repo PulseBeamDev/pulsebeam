@@ -240,6 +240,7 @@ pub(super) struct Control {
     pipe_observers: PipeObservers,
     resource_observers: Arc<std::sync::Mutex<Vec<resource_state::ResourceObservation>>>,
     watch_observers: catalog::WatchObservers,
+    data_ready: Arc<std::sync::Mutex<BTreeMap<u64, Arc<Notify>>>>,
 }
 
 impl Control {
@@ -256,6 +257,7 @@ impl Control {
             pipe_observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             resource_observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             watch_observers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            data_ready: Arc::default(),
         }
     }
 
@@ -568,10 +570,43 @@ impl Control {
         })
     }
 
+    pub(super) fn register_reader(&self, owner: u64) -> Arc<Notify> {
+        let ready = Arc::new(Notify::new());
+        self.data_ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(owner, ready.clone());
+        ready
+    }
+
+    fn wake_reader(&self, owner: u64, retire: bool) {
+        let ready = {
+            let mut readers = self
+                .data_ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if retire {
+                readers.remove(&owner)
+            } else {
+                readers.get(&owner).cloned()
+            }
+        };
+        if let Some(ready) = ready {
+            ready.notify_one();
+        }
+    }
+
     pub(super) fn resource(
         &self,
         command: agent_core::ResourceCommand,
     ) -> Result<agent_core::ResourceResult, agent_core::AgentError> {
+        if matches!(
+            command,
+            agent_core::ResourceCommand::ReadData { .. }
+                | agent_core::ResourceCommand::ReadPacket { .. }
+        ) {
+            return self.with(|core| core.resource(command));
+        }
         if let agent_core::ResourceCommand::DetachPublicationInput { input } = &command {
             return self.detach_input_resource(*input);
         }
@@ -662,6 +697,7 @@ impl Control {
         for notification in pipe_notifications {
             let _ = notification.notify();
         }
+        self.wake_reader(owner, true);
         result
     }
 
@@ -764,6 +800,11 @@ impl Control {
 
     pub(super) fn next_notification(&self) -> Option<Notification> {
         let notification = self.with(agent_core::Agent::next_notification);
+        if let Some(Notification::DataReady { owners }) = &notification {
+            for &owner in owners {
+                self.wake_reader(owner, false);
+            }
+        }
         if let Some(Notification::CatalogWatchTerminated { owner, state }) = &notification {
             self.watch_terminated(*owner, state.clone());
         }

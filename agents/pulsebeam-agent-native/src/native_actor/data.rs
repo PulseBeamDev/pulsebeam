@@ -1,8 +1,6 @@
 use super::*;
 use agent_core::{DataDelivery, DataUpdate, ResourceCommand, ResourceResult, TrackSpec};
 
-type ReadResponse = oneshot::Sender<Result<DataUpdate, Error>>;
-
 #[derive(Clone)]
 struct DataAddress {
     spec: TrackSpec,
@@ -244,7 +242,6 @@ impl RoomRef {
     ) -> Result<DataReceiver, Error> {
         DataReceiver::subscribe(
             &self.core,
-            &self.commands,
             &self.closed,
             &self.finished,
             ResourceCommand::OpenDataSet {
@@ -328,7 +325,6 @@ impl RemoteDataTrack {
     pub fn subscribe(&self) -> Result<DataReceiver, Error> {
         DataReceiver::subscribe(
             &self.participant.core,
-            &self.participant.commands,
             &self.participant.closed,
             &self.participant.finished,
             ResourceCommand::ReceiveInheritedData {
@@ -386,34 +382,113 @@ impl Agent {
     }
 }
 
-struct DataLease {
+struct ChannelLease {
     owner: u64,
     core: Control,
-    observer: Arc<agent_core::observer::DataSubscriptionStateObserver>,
-    closed: Arc<Signal>,
+    closed: AtomicBool,
     finished: Arc<Signal>,
-    commands: mpsc::Sender<Command>,
-    changed: Arc<Notify>,
+    ready: Arc<Notify>,
     reader: Mutex<()>,
-    failure: std::sync::OnceLock<Error>,
 }
 
-impl DataLease {
-    fn read_result(&self, result: Result<DataUpdate, Error>) -> Result<DataUpdate, Error> {
-        self.failure
-            .get()
-            .map_or(result, |error| Err(error.clone()))
+impl ChannelLease {
+    fn open(
+        core: &Control,
+        closed: &Signal,
+        finished: &Arc<Signal>,
+        command: ResourceCommand,
+    ) -> Result<Self, Error> {
+        if closed.is_closed() || finished.is_closed() {
+            return Err(Error::Closed);
+        }
+        let ResourceResult::Owned { owner } = core.resource(command)? else {
+            return Err(Error::Rtc("Core did not allocate a channel owner".into()));
+        };
+        let lease = Self {
+            owner,
+            core: core.clone(),
+            closed: AtomicBool::new(false),
+            finished: finished.clone(),
+            ready: core.register_reader(owner),
+            reader: Mutex::new(()),
+        };
+        if closed.is_closed() || finished.is_closed() {
+            return Err(Error::Closed);
+        }
+        core.changed.notify_one();
+        Ok(lease)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.finished.is_closed()
+    }
+
+    fn close(&self) -> Result<(), Error> {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let released = self
+                .core
+                .resource(ResourceCommand::Release { owner: self.owner });
+            self.core.changed.notify_one();
+            released?;
+        }
+        Ok(())
+    }
+
+    fn reserve_reader(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        self.reader.try_lock().map_err(|_| {
+            Error::Operation(agent_core::ffi::ErrorInfo::new(
+                agent_core::ffi::ErrorCode::Conflict,
+                "A channel read is already pending",
+            ))
+        })
+    }
+    async fn next<T>(
+        &self,
+        read: impl Fn() -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        loop {
+            if self.is_closed() {
+                return Ok(None);
+            }
+            let result = read();
+            if self.is_closed() {
+                return Ok(None);
+            }
+            if !matches!(result, Ok(None)) {
+                return result;
+            }
+            tokio::select! {
+                () = self.ready.notified() => {},
+                () = self.finished.wait() => return Ok(None),
+            }
+        }
+    }
+
+    async fn packet(&self) -> Result<Option<agent_core::PacketEvent>, Error> {
+        let _reader = self.reserve_reader()?;
+        self.next(|| {
+            match self
+                .core
+                .resource(ResourceCommand::ReadPacket { owner: self.owner })?
+            {
+                ResourceResult::Packet(event) => Ok(event),
+                _ => Err(Error::Rtc("Core did not return a packet event".into())),
+            }
+        })
+        .await
     }
 }
 
-impl Drop for DataLease {
+impl Drop for ChannelLease {
     fn drop(&mut self) {
-        self.closed.close();
-        let _ = self
-            .core
-            .resource(ResourceCommand::Release { owner: self.owner });
-        self.changed.notify_one();
+        let _ = self.close();
     }
+}
+
+struct DataLease {
+    channel: ChannelLease,
+    observer: Arc<agent_core::observer::DataSubscriptionStateObserver>,
+    failure: std::sync::OnceLock<Error>,
 }
 
 #[derive(Clone)]
@@ -424,72 +499,28 @@ pub struct DataReceiver {
 impl DataReceiver {
     fn subscribe(
         core: &Control,
-        commands: &mpsc::Sender<Command>,
         closed: &Signal,
         finished: &Arc<Signal>,
         command: ResourceCommand,
     ) -> Result<Self, Error> {
-        if closed.is_closed() || finished.is_closed() {
-            return Err(Error::Closed);
-        }
-        let ResourceResult::Owned { owner } = core.resource(command)? else {
-            return Err(Error::Rtc(
-                "Core did not reserve a data subscription".into(),
-            ));
-        };
-        let receiver = Self::new(
-            owner,
-            core.clone(),
-            commands.clone(),
-            finished.clone(),
-            core.changed.clone(),
-        )?;
-        if closed.is_closed() || finished.is_closed() {
-            return Err(Error::Closed);
-        }
-        match commands.try_send(Command::RegisterDataReceiver {
-            receiver: receiver.clone(),
-        }) {
-            Ok(()) => {
-                core.changed.notify_one();
-                Ok(receiver)
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::Backpressure),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
-        }
-    }
-
-    fn new(
-        owner: u64,
-        core: Control,
-        commands: mpsc::Sender<Command>,
-        finished: Arc<Signal>,
-        changed: Arc<Notify>,
-    ) -> Result<Self, Error> {
-        let observer = match core.data_subscription_observer(owner) {
-            Ok(observer) => observer,
-            Err(error) => {
-                let _ = core.resource(ResourceCommand::Release { owner });
-                return Err(error);
-            }
-        };
+        let channel = ChannelLease::open(core, closed, finished, command)?;
+        let observer = core.data_subscription_observer(channel.owner)?;
         Ok(Self {
             inner: Arc::new(DataLease {
-                owner,
-                core,
+                channel,
                 observer,
-                commands,
-                finished,
-                changed,
-                closed: Arc::new(Signal::default()),
-                reader: Mutex::new(()),
                 failure: std::sync::OnceLock::new(),
             }),
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn owner(&self) -> u64 {
+        self.inner.channel.owner
+    }
+
     pub fn state(&self) -> agent_core::ffi::DataSubscriptionState {
-        self.inner.core.state();
+        self.inner.channel.core.state();
         self.inner.observer.state()
     }
 
@@ -502,176 +533,133 @@ impl DataReceiver {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.is_closed() || self.inner.finished.is_closed()
+        self.inner.channel.is_closed()
     }
 
     pub async fn next(&self) -> Result<DataUpdate, Error> {
-        let _reader = self.inner.reader.try_lock().map_err(|_| {
-            Error::Core(agent_core::AgentError::OperationFailed(
-                agent_core::ffi::ErrorInfo::new(
-                    agent_core::ffi::ErrorCode::Conflict,
-                    "A data read is already pending",
-                ),
-            ))
-        })?;
-        if self.is_closed() || self.inner.failure.get().is_some() {
-            return self.inner.read_result(Ok(DataUpdate::Closed));
+        let _reader = self.inner.channel.reserve_reader()?;
+        if let Some(error) = self.inner.failure.get() {
+            return Err(error.clone());
         }
-        let (response, result) = oneshot::channel();
-        if self
-            .inner
-            .commands
-            .send(Command::ReadData {
-                owner: self.inner.owner,
-                response,
-            })
-            .await
-            .is_err()
-        {
-            return self.inner.read_result(Ok(DataUpdate::Closed));
-        }
-        self.inner
-            .read_result(result.await.unwrap_or(Ok(DataUpdate::Closed)))
-    }
-
-    pub async fn close(&self) -> Result<(), Error> {
-        if self.is_closed() {
-            return Ok(());
-        }
-        self.inner.closed.close();
-        self.inner.core.resource(ResourceCommand::Release {
-            owner: self.inner.owner,
-        })?;
-        self.inner.changed.notify_one();
-        let (response, result) = oneshot::channel();
-        if self
-            .inner
-            .commands
-            .send(Command::Resource {
-                command: ResourceCommand::Release {
-                    owner: self.inner.owner,
-                },
-                response,
-            })
-            .await
-            .is_ok()
-        {
-            result.await.unwrap_or(Ok(ResourceResult::Updated))?;
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct DataIo {
-    lease: Weak<DataLease>,
-    pending: Option<ReadResponse>,
-}
-
-impl<R, F, O> Actor<R, F, O>
-where
-    R: rtc::SessionRuntime,
-    F: FnMut() -> Result<(R, O), Error>,
-{
-    #[cfg(test)]
-    pub(super) fn receive_data(
-        &mut self,
-        spec: TrackSpec,
-        source: agent_core::TrackSelector,
-    ) -> Result<DataReceiver, Error> {
-        let ResourceResult::Owned { owner } = self
-            .core
-            .resource(ResourceCommand::ReceiveData { spec, source })?
-        else {
-            return Err(Error::Rtc(
-                "Core did not allocate a data receive owner".into(),
-            ));
-        };
-        let receiver = DataReceiver::new(
-            owner,
-            self.core.clone(),
-            self.command_tx.clone(),
-            self.finished.clone(),
-            self.leases_changed.clone(),
-        )?;
-        self.register_data_receiver(receiver.clone());
-        Ok(receiver)
-    }
-
-    pub(super) fn register_data_receiver(&mut self, receiver: DataReceiver) {
-        let owner = receiver.inner.owner;
-        if receiver.is_closed() {
-            let _ = self.core.resource(ResourceCommand::Release { owner });
-            return;
-        }
-        self.data_receivers.insert(
-            owner,
-            DataIo {
-                lease: Arc::downgrade(&receiver.inner),
-                pending: None,
-            },
-        );
-    }
-
-    pub(super) fn read_data(&mut self, owner: u64, response: ReadResponse) {
-        if let Some(io) = self.data_receivers.get_mut(&owner) {
-            io.pending = Some(response);
-        } else {
-            let _ = response.send(Ok(DataUpdate::Closed));
-        }
-    }
-
-    pub(super) fn progress_data_reads(&mut self) {
-        for (&owner, io) in &mut self.data_receivers {
-            let Some(response) = io.pending.take() else {
-                continue;
-            };
-            if response.is_closed() {
-                continue;
-            }
-            let result = self.core.resource(ResourceCommand::ReadData { owner });
-            // Closing a cursor releases the resource before the actor drains its lease queue.
-            let Some(lease) = io.lease.upgrade().filter(|lease| !lease.closed.is_closed()) else {
-                let _ = response.send(Ok(DataUpdate::Closed));
-                continue;
-            };
-            match result {
-                Ok(ResourceResult::Event { event: Some(event) }) => {
-                    let _ = response.send(Ok(DataUpdate::Event { event }));
-                }
-                Ok(ResourceResult::Event { event: None }) => io.pending = Some(response),
-                result => {
-                    let error = lease
+        let lease = &self.inner.channel;
+        let event = lease
+            .next(|| {
+                match lease
+                    .core
+                    .resource(ResourceCommand::ReadData { owner: lease.owner })
+                {
+                    Ok(ResourceResult::Event { event }) => Ok(event),
+                    result => Err(self
+                        .inner
                         .observer
                         .state()
                         .terminal_error
                         .map(Error::Operation)
                         .or_else(|| result.err().map(Error::Core))
-                        .unwrap_or_else(|| {
-                            Error::Rtc("Core did not return a data receive event".into())
-                        });
-                    let _ = lease.failure.set(error.clone());
-                    lease.closed.close();
-                    self.leases_changed.notify_one();
-                    let _ = response.send(Err(error));
+                        .unwrap_or_else(|| Error::Rtc("Core did not return a data event".into()))),
                 }
+            })
+            .await;
+        match event {
+            Ok(Some(event)) => Ok(DataUpdate::Event { event }),
+            Ok(None) => Ok(DataUpdate::Closed),
+            Err(error) => {
+                let _ = self.inner.failure.set(error.clone());
+                let _ = lease.close();
+                Err(error)
             }
         }
     }
 
-    pub(super) fn retire_data_receivers(&mut self) {
-        self.data_receivers.retain(|&owner, io| {
-            if io
-                .lease
-                .upgrade()
-                .is_some_and(|lease| !lease.closed.is_closed())
-            {
-                return true;
-            }
-            let _ = self.core.resource(ResourceCommand::Release { owner });
-            if let Some(response) = io.pending.take() {
-                let _ = response.send(Ok(DataUpdate::Closed));
-            }
-            false
+    pub async fn close(&self) -> Result<(), Error> {
+        self.inner.channel.close()
+    }
+}
+
+impl LocalDataTrack {
+    pub fn publish_packets(
+        &self,
+        options: agent_core::ffi::PacketPublishOptions,
+    ) -> Result<PacketPublication, Error> {
+        let intent = options
+            .publication(self.address.spec.track_id().to_owned())
+            .map_err(Error::Operation)?;
+        Ok(PacketPublication(Arc::new(ChannelLease::open(
+            &self.address.core,
+            &self.address.closed,
+            &self.address.finished,
+            ResourceCommand::OpenPackets { intent },
+        )?)))
+    }
+}
+
+impl RemoteDataTrack {
+    pub fn subscribe_packets(
+        &self,
+        decode_target: Option<u32>,
+    ) -> Result<PacketSubscription, Error> {
+        let intent = agent_core::PacketIntent::Subscribe(agent_core::OpaqueSubscription {
+            source: self.source.clone(),
+            decode_target,
         });
+        Ok(PacketSubscription(Arc::new(ChannelLease::open(
+            &self.participant.core,
+            &self.participant.closed,
+            &self.participant.finished,
+            ResourceCommand::OpenPackets { intent },
+        )?)))
+    }
+}
+
+#[derive(Clone)]
+pub struct PacketPublication(Arc<ChannelLease>);
+impl PacketPublication {
+    pub fn submit(
+        &self,
+        packet: agent_core::PacketPayload,
+    ) -> Result<Option<agent_core::ffi::RejectedPacket>, Error> {
+        if self.0.is_closed() {
+            return Ok(Some(agent_core::ffi::RejectedPacket {
+                packet,
+                reason: agent_core::ffi::ErrorCode::Closed,
+            }));
+        }
+        let result = self.0.core.resource(ResourceCommand::SubmitPacket {
+            owner: self.0.owner,
+            packet,
+        })?;
+        let rejected =
+            agent_core::ffi::RejectedPacket::from_submission(result).map_err(Error::Operation)?;
+        if rejected.is_none() {
+            self.0.core.changed.notify_one();
+        }
+        Ok(rejected)
+    }
+    pub async fn next(&self) -> Result<Option<agent_core::PacketEvent>, Error> {
+        self.0.packet().await
+    }
+    pub fn close(&self) -> Result<(), Error> {
+        self.0.close()
+    }
+}
+
+#[derive(Clone)]
+pub struct PacketSubscription(Arc<ChannelLease>);
+impl PacketSubscription {
+    pub fn request_refresh(&self) -> Result<(), Error> {
+        if self.0.is_closed() {
+            return Err(Error::Closed);
+        }
+        self.0.core.resource(ResourceCommand::RequestRefresh {
+            owner: self.0.owner,
+        })?;
+        self.0.core.changed.notify_one();
+        Ok(())
+    }
+    pub async fn next(&self) -> Result<Option<agent_core::PacketEvent>, Error> {
+        self.0.packet().await
+    }
+    pub fn close(&self) -> Result<(), Error> {
+        self.0.close()
     }
 }
