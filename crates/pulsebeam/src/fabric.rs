@@ -1105,7 +1105,7 @@ impl LinkBranch {
         let tx = &self.tx;
         match &mut self.projection {
             LinkProjection::Whole => {
-                let _sent = tx.send_live(now, packet, None);
+                let _sent = tx.send_live(now, packet, packet.position, None);
                 #[cfg(feature = "sim")]
                 if _sent && let Some(parent) = packet.parent() {
                     crate::sim_metrics::wan_repair::admitted(
@@ -1125,7 +1125,7 @@ impl LinkBranch {
                     demand.live(now),
                     packet,
                     proof,
-                    |image, omitted| tx.send_live(now, image, omitted),
+                    |image, position| tx.send_live(now, image, position, None),
                 );
                 #[cfg(feature = "sim")]
                 if _omitted > 0 && packet.parent().is_some() {

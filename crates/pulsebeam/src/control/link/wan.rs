@@ -1208,30 +1208,11 @@ impl Links {
                 continue;
             };
             let ack = live.source.ack(receive.window, live.rtx);
-            if !live.projection.selected {
-                if let Some(receipt) = &mut live.projection.selecting {
-                    match receipt.try_recv() {
-                        Ok(selected) => {
-                            live.projection.selected = selected;
-                        }
-                        Err(oneshot::error::TryRecvError::Empty) => continue,
-                        Err(oneshot::error::TryRecvError::Closed) => {}
-                    }
-                    live.projection.selecting = None;
-                } else {
-                    live.projection.selecting = peer
-                        .commands
-                        .select_projection(receive.window, ack.incarnation)
-                        .ok();
-                }
-            }
-            if live.projection.selected {
-                live.projection.step(
-                    now,
-                    || sample(&live.children),
-                    |generation, projection| emit(ack, generation, projection, expires),
-                );
-            }
+            live.projection.step(
+                now,
+                || sample(&live.children),
+                |generation, projection| emit(ack, generation, projection, expires),
+            );
         }
     }
 

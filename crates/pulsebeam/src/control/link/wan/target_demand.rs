@@ -19,8 +19,6 @@ pub(super) type Receipt = oneshot::Receiver<Option<Projection>>;
 
 #[derive(Default)]
 pub(super) struct ProjectionTx {
-    pub selected: bool,
-    pub selecting: Option<oneshot::Receiver<bool>>,
     next: Option<Instant>,
     generation: u64,
     last_budget: u64,
@@ -55,10 +53,9 @@ impl ProjectionTx {
 
     pub(super) fn accepts_budget(&mut self, generation: NonZeroU64) -> bool {
         let generation = generation.get();
-        if !self.selected
-            || self
-                .targeted_since
-                .is_none_or(|since| generation < since.get())
+        if self
+            .targeted_since
+            .is_none_or(|since| generation < since.get())
             || generation <= self.last_budget
             || generation > self.generation
             || self.generation.saturating_sub(generation) > 1
@@ -163,10 +160,7 @@ mod tests {
     fn sibling_samples_refresh_and_withdraw_without_accepting_stale_budget() {
         use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
 
-        let mut tx = ProjectionTx {
-            selected: true,
-            ..Default::default()
-        };
+        let mut tx = ProjectionTx::default();
         let origin = Instant::now();
         let context = ProjectionContext {
             attachment: 100,
@@ -214,7 +208,6 @@ mod tests {
     fn completed_sample_wakes_early_but_backpressure_does_not_spin() {
         let now = Instant::now();
         let mut tx = ProjectionTx {
-            selected: true,
             targeted_since: Some(NonZeroU64::MIN),
             generation: 1,
             ..Default::default()

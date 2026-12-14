@@ -959,7 +959,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
+async fn selected_vp9_uses_the_full_plaintext_budget_without_hop_metadata() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
@@ -1004,11 +1004,9 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
             report,
         },
     );
-    assert!(!right.select_projection(now, window, child.incarnation));
     installed.send(Some(child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
-    assert!(!right.select_projection(now, window, child.incarnation.saturating_add(1)));
     let spec = WindowSpec {
         authority: child.incarnation,
         direction: Direction::Send,
@@ -1024,62 +1022,37 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
     left.driver
         .activate(now.into_std(), sender, window, spec, None)
         .unwrap();
-    let run = OmissionRun::new(1).unwrap();
-    for (delta, selected) in [(1, false), (3, true)] {
-        if selected {
-            assert!(right.select_projection(now, window, child.incarnation));
-        }
-        let position = start + delta;
-        let packet = |payload_len| {
-            FabricPacket::new(
-                Header {
-                    profile: Profile::Vp9,
-                    marker: true,
-                    sequence: u32::try_from(position).unwrap(),
-                    timestamp: 9000,
-                },
-                &[Extension {
-                    kind: dd,
-                    value: &[0xc0, 0, 0],
-                }],
-                vec![1; payload_len].into(),
-            )
-            .unwrap()
-        };
-        // The omission element grows the DD's four-byte block to eight
-        // padded bytes. A 1193-byte payload still fits without the run.
-        let over = packet(1193);
-        assert_eq!(Window::protected_len(&over, None), Ok(1229));
-        assert_eq!(
-            Window::protected_len(&over, Some(run)),
-            Err(pulsebeam_core::fabric::WireError::Oversize)
-        );
-        assert!(
-            left.prepare_projected(now, sender, position, &over, Some(run))
-                .is_err()
-        );
-        let packet = packet(1192);
-        assert_eq!(Window::protected_len(&packet, Some(run)), Ok(1232));
-        let prepared = left
-            .prepare_projected(now, sender, position, &packet, Some(run))
-            .unwrap();
-        assert!(matches!(
-            submit_paced(&mut left, &mut now, prepared).await,
-            Submission::Accepted { bytes: 1232 }
-        ));
-        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
-            .await
-            .unwrap()
-            .unwrap();
-        right.poll(now).unwrap();
-        let mut frames = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut frames, 2), usize::from(selected));
-        if selected {
-            assert!(
-                matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
-                if image.position == position && image.parent().is_some_and(|p| p.omitted == Some(run)) && image.image.same_content(&packet)
-                    && image.image.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
-            );
-        }
-    }
+    let position = start + 1;
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Vp9,
+            marker: true,
+            sequence: u32::try_from(position).unwrap(),
+            timestamp: 9000,
+        },
+        &[Extension {
+            kind: dd,
+            value: &[0xc0, 0, 0],
+        }],
+        vec![1; 1196].into(),
+    )
+    .unwrap();
+    assert_eq!(Window::protected_len(&packet, None), Ok(1232));
+    let prepared = left.prepare(now, sender, position, &packet).unwrap();
+    assert!(matches!(
+        submit_paced(&mut left, &mut now, prepared).await,
+        Submission::Accepted { bytes: 1232 }
+    ));
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+        .await
+        .unwrap()
+        .unwrap();
+    right.poll(now).unwrap();
+    let mut frames = Vec::new();
+    assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
+    assert!(
+        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
+        if image.position == position && image.image.same_content(&packet)
+            && image.image.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
+    );
 }

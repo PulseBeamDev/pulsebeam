@@ -120,7 +120,6 @@ impl ReceiveActivity {
 struct LiveReceive {
     publication: Option<installation::BoundImport>,
     window: Staged<Window>,
-    projection_selected: bool,
     last_pli: Option<Instant>,
     protected: bool,
     deadline: Option<wan::LiveDeadline>,
@@ -335,7 +334,6 @@ impl WanHost {
         Ok(LiveReceive {
             publication: None,
             window: staged,
-            projection_selected: protected,
             last_pli: None,
             protected,
             deadline,
@@ -450,29 +448,6 @@ impl WanHost {
             .map_err(Error::from)
     }
 
-    fn select_projection(
-        &mut self,
-        now: Instant,
-        window: Window,
-        incarnation: std::num::NonZeroU64,
-    ) -> bool {
-        window.profile() == pulsebeam_core::fabric::Profile::Vp9
-            && self.receives.get_mut(&window.ssrc()).is_some_and(|route| {
-                if route.window.descriptor() != window
-                    || route.window.spec().authority != incarnation
-                    || now.into_std() >= route.expires()
-                    || !route
-                        .destinations
-                        .iter()
-                        .any(|destination| destination.tx.is_live())
-                {
-                    return false;
-                }
-                route.projection_selected = true;
-                true
-            })
-    }
-
     pub(crate) fn poll(&mut self, now: Instant) -> Result<(), Error> {
         let socket = &mut self.socket;
         let result = self.driver.tick(now.into_std(), &mut |destination, bytes| {
@@ -499,13 +474,6 @@ impl WanHost {
                 Ok(Command::ForwardWarm(forward)) => self.forward_warm(now, *forward),
                 Ok(Command::Pli(request)) => self.send_pli(now, *request),
                 Ok(Command::NackUpstream(miss)) => self.coalesce_upstream(now, *miss),
-                Ok(Command::SelectProjection {
-                    window,
-                    incarnation,
-                    receipt,
-                }) => {
-                    let _ = receipt.send(self.select_projection(now, window, incarnation));
-                }
                 Err(pulsebeam_queue::TryRecvError::Empty) => break,
                 Err(pulsebeam_queue::TryRecvError::Closed) => return Err(Error::ControllerClosed),
             }
@@ -712,7 +680,7 @@ impl WanHost {
                 let selected = ticket.spec().purpose == Purpose::Live
                     && (receives
                         .get(&ticket.spec().ssrc)
-                        .is_some_and(|route| route.window == ticket && route.projection_selected)
+                        .is_some_and(|route| route.window == ticket && route.protected)
                         || warm
                             .get(&ticket.spec().ssrc)
                             .is_some_and(|route| route.window == ticket));

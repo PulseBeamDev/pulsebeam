@@ -28,6 +28,7 @@ pub(crate) enum PeerProof {
     Unknown,
     Base(FrameProof),
     Enhancement(FrameProof),
+    Attachment,
     Targets(ProjectionEvidence, FrameProof),
 }
 
@@ -68,6 +69,8 @@ impl PeerProof {
             {
                 return proof().map_or(Self::Unknown, Self::Enhancement);
             }
+        } else if dd.descriptor.attached_structure.is_some() {
+            return Self::Attachment;
         } else if let Some(targets) = ProjectionEvidence::new(dd, FrameStatus::Resolved(number))
             && let Some(proof) = proof()
         {

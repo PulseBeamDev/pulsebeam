@@ -64,28 +64,25 @@ impl BaseProjection {
             );
         }
         let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
-        tx.send_live(now, packet, omitted);
+        tx.send_live(now, packet, position, omitted);
     }
 }
 
-/// One outbound window's tentative exclusions. Keep originals until the
-/// carrier can take the proof, so a gap, update or oversized packet can fall
-/// back to ordinary forwarding without turning an omission into false loss.
+/// Retain tentative exclusions until the next contiguous output is admitted.
+/// A gap, demand change or contradicted proof still permits ordinary forwarding.
 #[derive(Default)]
 pub(crate) struct SendProjection {
     through: Option<u64>,
+    positions: crate::rtp::fabric_egress::Compaction,
+    // A demand can still refer to an earlier copy of the same template
+    // while its refresh is in flight. Only translate actual attachments.
+    attachments: std::collections::VecDeque<(u64, u64)>,
     pending: Vec<PendingExclusion>,
 }
 
 struct PendingExclusion {
     packet: SharedPacket,
     proof: PeerProof,
-}
-
-fn excludes(requested: Option<Projection>, proof: &PeerProof) -> bool {
-    matches!((requested,proof),
-        (Some(Projection::Targets {context,targets}), PeerProof::Targets(evidence,frame))
-            if !frame.is_contradicted() && evidence.excludes(context, targets))
 }
 
 impl SendProjection {
@@ -96,39 +93,51 @@ impl SendProjection {
         requested: Option<Projection>,
         packet: &SharedPacket,
         proof: &PeerProof,
-        mut emit: impl FnMut(&SharedPacket, Option<OmissionRun>) -> bool,
+        mut emit: impl FnMut(&SharedPacket, u64) -> bool,
     ) -> usize {
+        const MAX_PENDING: usize = 16;
         let position = packet.position;
-        if !tx.accepts_live(now, packet) {
+        if !tx.accepts_live(now, packet) || self.through.is_some_and(|last| position <= last) {
             return 0;
         }
-        let fresh = self.through.is_none_or(|previous| position > previous);
-        if !fresh
-            && self
+        let translated = requested.and_then(|request| {
+            let Projection::Targets {
+                mut context,
+                targets,
+            } = request
+            else {
+                return None;
+            };
+            let &(input, _) = self
+                .attachments
+                .iter()
+                .rev()
+                .find(|&&(_, output)| context.attachment == output)?;
+            context.attachment = input;
+            Some((context, targets))
+        });
+        let excludes = |proof: &PeerProof| {
+            matches!((translated, proof),
+                (Some((context, targets)), PeerProof::Targets(evidence, frame))
+                    if !frame.is_contradicted() && evidence.excludes(context, targets))
+        };
+        let contiguous = self.through.and_then(|last| last.checked_add(1)) == Some(position);
+        self.through = Some(position);
+        if !contiguous
+            || !self
                 .pending
                 .iter()
-                .any(|pending| pending.packet.position == position)
+                .all(|item| item.packet.live(now) && excludes(&item.proof))
         {
-            return 0;
+            for item in self.pending.drain(..) {
+                if let Some(output) = self.positions.project(item.packet.position) {
+                    emit(&item.packet, output);
+                }
+            }
         }
-        let continues = fresh
-            && self.through.and_then(|last| last.checked_add(1)) == Some(position)
-            && self
-                .pending
-                .iter()
-                .all(|pending| pending.packet.live(now) && excludes(requested, &pending.proof));
-        if !continues && fresh {
-            self.flush(&mut emit);
-        }
-        if fresh {
-            self.through = Some(position);
-        }
-
-        // An omission must be proved by a later packet in this same window.
-        if fresh
-            && excludes(requested, proof)
+        if excludes(proof)
             && position.checked_add(1).is_some_and(|next| tx.covers(next))
-            && self.pending.len() < usize::from(OmissionRun::MAX)
+            && self.pending.len() < MAX_PENDING
         {
             self.pending.push(PendingExclusion {
                 packet: packet.clone(),
@@ -136,27 +145,25 @@ impl SendProjection {
             });
             return 0;
         }
-        if continues
-            && let Some(run) = u8::try_from(self.pending.len())
-                .ok()
-                .and_then(OmissionRun::new)
-            && tx.accommodates_omission(position, &packet.image, run)
-            && emit(packet, Some(run))
-        {
-            let omitted = self.pending.len();
-            self.pending.clear();
-            return omitted;
-        }
-        if fresh {
-            self.flush(&mut emit);
-        }
-        emit(packet, None);
-        0
-    }
 
-    fn flush(&mut self, emit: &mut impl FnMut(&SharedPacket, Option<OmissionRun>) -> bool) {
-        for pending in self.pending.drain(..) {
-            emit(&pending.packet, None);
+        let skipped = self.pending.len();
+        self.pending.clear();
+        let Some(next) = self.positions.skip(skipped) else {
+            return 0;
+        };
+        let Some(output) = next.project(position) else {
+            return 0;
+        };
+        if !emit(packet, output) {
+            return 0;
         }
+        self.positions = next;
+        if matches!(proof, PeerProof::Attachment) {
+            if self.attachments.len() == pulsebeam_core::dd::evidence::CONTEXT_HISTORY {
+                self.attachments.pop_front();
+            }
+            self.attachments.push_back((position, output));
+        }
+        skipped
     }
 }

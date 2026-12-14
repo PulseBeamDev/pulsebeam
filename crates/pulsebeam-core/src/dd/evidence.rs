@@ -14,7 +14,7 @@ pub use projection::{ProjectionContext, ProjectionEvidence, TargetSet};
 pub use selection::{Decision, DecodeTarget, Enqueue, FilteredBranch};
 
 const SEQUENCE_HISTORY: u64 = 4096;
-const CONTEXT_HISTORY: usize = 16;
+pub const CONTEXT_HISTORY: usize = 16;
 
 /// With no proven context, a reference to an unattached structure is unresolved,
 /// not malformed. A self-contained descriptor must still pass the full parser.

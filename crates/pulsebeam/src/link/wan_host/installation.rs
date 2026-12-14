@@ -62,20 +62,6 @@ impl Commands {
         }
     }
 
-    pub(crate) fn select_projection(
-        &self,
-        window: Window,
-        incarnation: std::num::NonZeroU64,
-    ) -> Result<oneshot::Receiver<bool>, pulsebeam_link::BindError> {
-        let (receipt, confirmation) = oneshot::channel();
-        self.try_send(Command::SelectProjection {
-            window,
-            incarnation,
-            receipt,
-        })?;
-        Ok(confirmation)
-    }
-
     pub(crate) fn try_send(
         &self,
         command: impl Into<Command>,
@@ -255,11 +241,6 @@ pub(crate) enum Command {
     ForwardWarm(Box<super::warm::Forward>),
     NackUpstream(Box<UpstreamMiss>),
     Pli(Box<Pli>),
-    SelectProjection {
-        window: Window,
-        incarnation: std::num::NonZeroU64,
-        receipt: oneshot::Sender<bool>,
-    },
 }
 
 impl From<ReceiveCommand> for Command {

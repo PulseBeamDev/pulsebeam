@@ -10,7 +10,7 @@ use crate::{
     fabric::{Dd, Delivery, final_spatial},
     participant::Connection,
     route::fabric::RtpSourceEncoding,
-    rtp::fabric_egress::OutputEvidence,
+    rtp::fabric_egress::{Compaction, OutputEvidence},
 };
 
 use super::{Match, Output, VideoOutput, admit_channel, scope};
@@ -26,7 +26,7 @@ struct Selection {
     branch: FilteredBranch,
     origin: u64,
     final_spatial: Option<u8>,
-    omitted: u64,
+    positions: Compaction,
 }
 
 impl Selector {
@@ -153,7 +153,7 @@ impl Picture {
     fn project(
         &self,
         target: DecodeTarget,
-        omitted: u64,
+        positions: Compaction,
     ) -> Option<(Selection, Vec<(usize, u64)>)> {
         let first = proved_dd(self.packets.first()?)?;
         let structure = first.qualified.descriptor.attached_structure.as_deref()?;
@@ -161,7 +161,7 @@ impl Picture {
             branch: FilteredBranch::new(target, true),
             origin: first.qualified.structure_origin,
             final_spatial: final_spatial(structure, target.index()),
-            omitted,
+            positions,
         };
         let mut projected = Vec::with_capacity(self.packets.len());
         for (index, packet) in self.packets.iter().enumerate() {
@@ -174,13 +174,13 @@ impl Picture {
                 |_| true,
             ) {
                 Decision::Entered if index == 0 => {
-                    projected.push((index, packet.projected.checked_sub(selection.omitted)?));
+                    projected.push((index, selection.positions.project(packet.projected)?));
                 }
                 Decision::Admitted if index > 0 => {
-                    projected.push((index, packet.projected.checked_sub(selection.omitted)?));
+                    projected.push((index, selection.positions.project(packet.projected)?));
                 }
                 Decision::Omitted if index > 0 => {
-                    selection.omitted = selection.omitted.checked_add(1)?;
+                    selection.positions = selection.positions.skip(1)?;
                 }
                 _ => return None,
             }
@@ -282,8 +282,10 @@ pub(super) fn deliver(
             // A policy pause intentionally omits only observed positions.
             // Never resume a dependent chain across that cut.
             active.branch.lose_context();
-            if dd.is_some() {
-                active.omitted = active.omitted.saturating_add(1);
+            if dd.is_some()
+                && let Some(next) = active.positions.skip(1)
+            {
+                active.positions = next;
             }
             return;
         }
@@ -294,7 +296,7 @@ pub(super) fn deliver(
         };
         let packet = &delivery.packet;
         let image = packet.image.as_view();
-        let Some(position) = delivery.projected.checked_sub(active.omitted) else {
+        let Some(position) = active.positions.project(delivery.projected) else {
             return;
         };
         let marker = active.final_spatial.map_or_else(
@@ -321,8 +323,10 @@ pub(super) fn deliver(
                         .is_ok()
             },
         );
-        if verdict == Decision::Omitted {
-            active.omitted = active.omitted.saturating_add(1);
+        if verdict == Decision::Omitted
+            && let Some(next) = active.positions.skip(1)
+        {
+            active.positions = next;
         }
         return;
     }
@@ -362,11 +366,15 @@ pub(super) fn retry_entry(
         return true;
     }
     let mut blocked = false;
-    let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);
+    let positions = selector
+        .active
+        .as_ref()
+        .map(|active| active.positions)
+        .unwrap_or_default();
     let admission = (|| {
         // A template can change allocation while this picture is in flight.
         // No packets have been filtered yet. Project the complete entry once.
-        let (next, projected) = entry.project(target, omitted)?;
+        let (next, projected) = entry.project(target, positions)?;
         let target = target.index();
         if !entry.live(now, unix_now)
             || entry
@@ -588,10 +596,19 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     let high = DecodeTarget::new(1).unwrap();
     let mut picture = Picture::start(receive(0, base), 1200).unwrap();
     assert!(picture.complete(low));
-    assert_eq!(picture.project(low, 0).unwrap().1, [(0, 100)]);
+    assert_eq!(
+        picture.project(low, Compaction::default()).unwrap().1,
+        [(0, 100)]
+    );
     assert!(!picture.complete(high));
     assert!(picture.push(receive(1, upper)));
     assert!(picture.complete(high));
-    assert_eq!(picture.project(high, 0).unwrap().1, [(0, 100), (1, 101)]);
-    assert_eq!(picture.project(low, 0).unwrap().1, [(0, 100)]);
+    assert_eq!(
+        picture.project(high, Compaction::default()).unwrap().1,
+        [(0, 100), (1, 101)]
+    );
+    assert_eq!(
+        picture.project(low, Compaction::default()).unwrap().1,
+        [(0, 100)]
+    );
 }

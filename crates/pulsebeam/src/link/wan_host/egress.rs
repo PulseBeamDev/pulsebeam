@@ -615,16 +615,23 @@ impl WanTx {
         &self,
         now: Instant,
         packet: &crate::fabric::Packet,
+        position: u64,
         omitted: Option<OmissionRun>,
     ) -> bool {
+        let Ok(sequence) = u32::try_from(position & u64::from(u32::MAX)) else {
+            return false;
+        };
         self.accepts_live(now, packet)
             && packet.live_deadline().is_some_and(|deadline| {
                 self.try_send_projected(
                     now,
                     deadline,
                     packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
-                    packet.position,
-                    packet.image.clone(),
+                    position,
+                    packet
+                        .image
+                        .clone()
+                        .with_position(sequence, packet.image.header().timestamp),
                     omitted,
                 )
             })

@@ -23,6 +23,21 @@ use super::fabric_ingress::{ExtensionForm, extension_kind};
 
 pub mod timeline;
 
+/// Count only proved exclusions. Missing inputs and refused writes retain
+/// their positions on every carrier.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Compaction(u64);
+
+impl Compaction {
+    pub(crate) fn project(self, input: u64) -> Option<u64> {
+        input.checked_sub(self.0)
+    }
+
+    pub(crate) fn skip(self, count: usize) -> Option<Self> {
+        self.0.checked_add(u64::try_from(count).ok()?).map(Self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Vad {
     On,

@@ -80,12 +80,7 @@ fn media_keeps_both_extension_forms_and_minimum_padding() {
 
 #[test]
 fn selected_omission_run_is_not_part_of_the_fabric_image() {
-    for (profile, marked_pt) in [(Profile::Vp9, 0xe5), (Profile::H264, 0xe1)] {
-        check_omission_run(profile, marked_pt);
-    }
-}
-
-fn check_omission_run(profile: Profile, marked_pt: u8) {
+    let (profile, marked_pt) = (Profile::H264, 0xe1);
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
     let window = Window::new(profile, 0x18000, 3, ssrc, 1 << 2).unwrap();
     let position = 0x18002;
@@ -158,18 +153,22 @@ fn check_omission_run(profile: Profile, marked_pt: u8) {
                 .2
                 .is_none()
         );
-        let vp8 = Window::new(Profile::Vp8, 0x18000, 3, ssrc, 1 << 2).unwrap();
+        let vp9 = Window::new(Profile::Vp9, 0x18000, 3, ssrc, 1 << 2).unwrap();
+        bytes[1] = 0xe5;
         bytes[count] = 2;
-        assert!(vp8.decode_projected(&bytes).is_err());
+        assert!(matches!(
+            vp9.decode_projected(&bytes),
+            Err(WireError::Window)
+        ));
     }
 }
 
 #[test]
 fn projected_carrier_cannot_exceed_the_plaintext_budget() {
-    let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, 1 << 2).unwrap();
+    let window = Window::new(Profile::H264, 0, 1, NonZeroU32::MIN, 1 << 2).unwrap();
     let packet = FabricPacket::pack(
         Header {
-            profile: Profile::Vp9,
+            profile: Profile::H264,
             marker: true,
             sequence: 1,
             timestamp: 0,

@@ -175,10 +175,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
             TemplateDependencyStructure,
             evidence::{DecodeTarget, ProjectionContext},
         },
-        fabric::{
-            FabricPacket,
-            wan::{OmissionRun, Window},
-        },
+        fabric::{FabricPacket, wan::Window},
     };
     use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
@@ -295,10 +292,15 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 102, 5, false, true);
     assert_eq!(wire.take(), None);
     ingest(&mut service, 103, 5, false, false);
-    assert_eq!(wire.take(), Some((103, OmissionRun::new(1))));
+    assert_eq!(wire.take(), Some((102, None)));
 
-    ingest(&mut service, 104, 8, true, false);
-    ingest(&mut service, 105, 8, false, true);
+    ingest(&mut service, 104, 5, true, false);
+    ingest(&mut service, 105, 5, false, true);
+    assert_eq!(wire.take(), Some((103, None)));
+    assert_eq!(wire.take(), None, "a repeated template preserves demand");
+
+    ingest(&mut service, 106, 8, true, false);
+    ingest(&mut service, 107, 8, false, true);
     assert_eq!(wire.take(), Some((104, None)));
     assert_eq!(
         wire.take(),
@@ -308,16 +310,16 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
 
     let changed = viewer(104, 0);
     tx.update_demand(lease(3, changed));
-    ingest(&mut service, 106, 8, false, true);
+    ingest(&mut service, 108, 8, false, true);
     assert_eq!(wire.take(), None);
     tx.retire_publisher();
     let replacement = wire.publisher(peer, &template);
     install(&mut service, &replacement);
     tx.update_demand(lease(4, changed));
-    ingest(&mut service, 107, 8, false, true);
+    ingest(&mut service, 109, 8, false, true);
     assert_eq!(
         wire.take(),
-        Some((107, None)),
+        Some((109, None)),
         "replacement starts without old demand or held packets"
     );
     replacement.update_demand(lease(1, changed));
@@ -326,8 +328,8 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
         update: Update::Withdraw,
     });
     replacement.update_demand(lease(1, changed));
-    ingest(&mut service, 108, 8, false, true);
-    assert_eq!(wire.take(), Some((108, None)));
+    ingest(&mut service, 110, 8, false, true);
+    assert_eq!(wire.take(), Some((110, None)));
     assert_eq!(wire.take(), None);
 }
 

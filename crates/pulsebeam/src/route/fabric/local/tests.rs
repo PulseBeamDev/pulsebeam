@@ -693,7 +693,7 @@ fn vp9_picture_marker_follows_the_highest_retained_spatial_frame() {
 }
 
 #[test]
-fn wan_projection_flushes_unproved_or_oversized_runs() {
+fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     use crate::fabric::PeerProof;
     use crate::{
         link::wan_host::SendFixture,
@@ -745,7 +745,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             TargetSet::new(1).unwrap(),
         )
     };
-    let requested = demand(90);
+    let requested = demand(91);
     let mut projection = SendProjection::default();
     let held: std::sync::Arc<[u8]> = vec![1; 100].into();
     let mut offer = |position, excluded: bool, length, requested| {
@@ -774,46 +774,52 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             &tx,
             requested,
             &packet,
-            if excluded {
+            if position == 91 {
+                &PeerProof::Attachment
+            } else if excluded {
                 &proof
             } else {
                 &PeerProof::Unknown
             },
-            |packet, run| {
-                let sent = tx.send_live(now, packet, run);
+            |packet, output| {
+                let sent = tx.send_live(now, packet, output, None);
                 report.enqueued += usize::from(sent);
                 sent
             },
         );
         report
     };
+    offer(91, false, 100, None);
+    assert_eq!(fixture.take(), Some((91, None)));
     offer(100, false, 100, requested);
     offer(101, true, 100, requested);
     offer(101, true, 100, requested);
     assert_eq!(fixture.take(), Some((100, None)));
     assert_eq!(fixture.take(), None);
     assert_eq!(offer(102, false, 100, requested).omitted, 1);
-    assert_eq!(fixture.take(), Some((102, OmissionRun::new(1))));
+    assert_eq!(fixture.take(), Some((101, None)));
 
     offer(103, true, 100, requested);
     assert_eq!(offer(105, false, 100, requested).omitted, 0);
     let (position, omitted, packet) = fixture.take_packet().unwrap();
-    assert_eq!((position, omitted), (103, None));
+    assert_eq!((position, omitted), (102, None));
     assert!(std::sync::Arc::ptr_eq(&held, &packet.shared_payload()));
-    assert_eq!(fixture.take(), Some((105, None)));
+    assert_eq!(fixture.take(), Some((104, None)));
 
     offer(106, true, 100, requested);
     assert_eq!(
         offer(107, false, MAX_GCM_RTP_BYTES - 20, requested).omitted,
-        0
+        1
     );
-    assert_eq!(fixture.take(), Some((106, None)));
-    assert_eq!(fixture.take(), Some((107, None)));
+    let (position, omitted, packet) = fixture.take_packet().unwrap();
+    assert_eq!((position, omitted), (105, None));
+    assert_eq!(packet.header().sequence, 105);
+    assert_eq!(Window::protected_len(&packet, None), Ok(1232));
 
     offer(108, true, 100, requested);
     assert_eq!(offer(109, false, 100, None).omitted, 0);
-    assert_eq!(fixture.take(), Some((108, None)));
-    assert_eq!(fixture.take(), Some((109, None)));
+    assert_eq!(fixture.take(), Some((106, None)));
+    assert_eq!(fixture.take(), Some((107, None)));
     assert_eq!(fixture.take(), None);
 
     for position in 110..114 {
@@ -824,20 +830,20 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
     assert_eq!(saturated.omitted, 0);
     assert_eq!(saturated.enqueued, 0);
     for position in 110..114 {
-        assert_eq!(fixture.take(), Some((position, None)));
+        assert_eq!(fixture.take(), Some((position - 2, None)));
     }
     offer(116, false, 100, requested);
-    assert_eq!(fixture.take(), Some((116, None)));
+    assert_eq!(fixture.take(), Some((114, None)));
 
     offer(117, true, 100, requested);
     assert_eq!(offer(118, false, 100, demand(91)).omitted, 1);
-    assert_eq!(fixture.take(), Some((118, OmissionRun::new(1))));
+    assert_eq!(fixture.take(), Some((115, None)));
     assert_eq!(fixture.take(), None);
 
     offer(119, true, 100, demand(91));
     assert_eq!(offer(120, false, 100, demand(92)).omitted, 0);
-    assert_eq!(fixture.take(), Some((119, None)));
-    assert_eq!(fixture.take(), Some((120, None)));
+    assert_eq!(fixture.take(), Some((116, None)));
+    assert_eq!(fixture.take(), Some((117, None)));
 
     offer(121, true, 100, demand(91));
     qualified.descriptor.start_of_frame = false;
@@ -846,105 +852,8 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
         FrameStatus::Contradictory(10)
     );
     assert_eq!(offer(122, false, 100, demand(91)).omitted, 0);
-    assert_eq!(fixture.take(), Some((121, None)));
-    assert_eq!(fixture.take(), Some((122, None)));
-}
-
-#[test]
-fn wan_omission_carrier_bridges_only_the_proven_gap() {
-    use pulsebeam_core::dd::{
-        DecodeTargetIndication::Switch, DependencyDescriptor, FrameDependencyTemplate,
-        TemplateDependencyStructure,
-    };
-    let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
-    let now = Instant::now();
-    let primary = NonZeroU64::MIN;
-    let fallback = primary.saturating_add(1);
-    for (count, expected) in [(2, true), (1, false)] {
-        let mut fanout = SourceFanout::new(emission);
-        let mut destinations = SlotMap::with_key();
-        let destination = destinations.insert(());
-        let branch = fanout
-            .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
-            .unwrap();
-        let template = FrameDependencyTemplate {
-            dtis: [Switch].into_iter().collect(),
-            ..Default::default()
-        };
-        let mut writer = DependencyDescriptorWriter::new();
-        let mut image = |sequence, first: bool| {
-            write_dd_test_packet(
-                &mut writer,
-                Profile::Vp9,
-                sequence,
-                sequence * 3000,
-                &DependencyDescriptor {
-                    start_of_frame: true,
-                    end_of_frame: true,
-                    frame_number: u16::try_from(sequence).unwrap(),
-                    attached_structure: first.then(|| {
-                        Box::new(TemplateDependencyStructure {
-                            decode_target_count: 1,
-                            templates: [template.clone()].into_iter().collect(),
-                            ..Default::default()
-                        })
-                    }),
-                    frame_dependencies: template.clone(),
-                    ..Default::default()
-                },
-            )
-        };
-        let take = |fanout: &mut SourceFanout, at, expected| {
-            assert_eq!(
-                fanout
-                    .admit_with_evidence(
-                        at,
-                        branch,
-                        destination,
-                        |_| true,
-                        |source, _, output| { Ok::<_, ()>((source, output.output_position)) }
-                    )
-                    .unwrap(),
-                expected
-            );
-        };
-        let entry = image(100, true);
-        assert_eq!(
-            fanout
-                .offer_bound_network(now, now, 100, primary, entry, None)
-                .unwrap()
-                .1
-                .enqueued,
-            1
-        );
-        take(&mut fanout, now, Some((100, 100)));
-        let carrier = image(103, false);
-        let report = fanout
-            .offer_bound_network(
-                now,
-                now,
-                103,
-                primary,
-                carrier.clone(),
-                OmissionRun::new(count),
-            )
-            .unwrap()
-            .1;
-        assert_eq!(report.enqueued, usize::from(expected));
-        take(&mut fanout, now, expected.then_some((103, 101)));
-        let after_wait = now + crate::fabric::REORDER_WAIT;
-        assert_eq!(
-            fanout
-                .offer_bound_network(after_wait, after_wait, 103, fallback, carrier, None)
-                .unwrap()
-                .1
-                .enqueued,
-            0
-        );
-        take(&mut fanout, after_wait, None);
-        assert!(!fanout.has_media_position(101));
-        assert!(!fanout.has_media_position(102));
-    }
+    assert_eq!(fixture.take(), Some((118, None)));
+    assert_eq!(fixture.take(), Some((119, None)));
 }
 
 #[test]
