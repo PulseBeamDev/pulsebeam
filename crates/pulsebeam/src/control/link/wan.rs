@@ -1141,13 +1141,14 @@ impl Links {
         {
             return None;
         }
+        let (_, cutoff) = receive.publication_input()?;
         let live = receive.live.as_mut()?;
         if live.source.publisher.incarnation != incarnation
+            || !live.publication.refresh()?.owns(&cutoff)
             || !live.projection.accepts_budget(generation)
         {
             return None;
         }
-        let cutoff = receive.bindings.first()?.1.cutoff()?;
         Some((live.source.ack(receive.window, live.rtx), cutoff, expires))
     }
 
@@ -1203,13 +1204,16 @@ impl Links {
             if !receive.can_sample_projection(now) {
                 continue;
             }
+            let Some((_, parent)) = receive.publication_input() else {
+                continue;
+            };
             let Some(live) = &mut receive.live else {
                 continue;
             };
             let ack = live.source.ack(receive.window, live.rtx);
             live.projection.step(
                 now,
-                || live.publication.sample(),
+                || live.publication.sample(parent.id()),
                 |generation, projection| emit(ack, generation, projection, expires),
             );
         }

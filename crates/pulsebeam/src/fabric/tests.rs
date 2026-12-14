@@ -258,10 +258,10 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
         };
     let viewer = |attachment, target| {
         Projection::viewer(
-            Some(ProjectionContext {
+            ProjectionContext {
                 attachment,
                 active_targets: 0b11,
-            }),
+            },
             DecodeTarget::new(target).unwrap(),
             None,
             None,
@@ -295,9 +295,16 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     let (upper_match, _upper) = subscribe();
     turn(&mut viewers);
     let low = viewer(100, 0);
-    base_match.publish_viewer(Some(low));
-    upper_match.publish_viewer(Some(viewer(100, 1)));
-    let mut sample = import.sample();
+    let parent = tx.cutoff().id();
+    let scoped = |projection| {
+        Some(Viewer {
+            parent: Some(parent),
+            projection,
+        })
+    };
+    base_match.publish_viewer(scoped(low));
+    upper_match.publish_viewer(scoped(viewer(100, 1)));
+    let mut sample = import.sample(parent);
     turn(&mut viewers);
     let both = sample.try_recv().unwrap().unwrap();
     assert_eq!(both, low.union(viewer(100, 1)));
@@ -309,7 +316,10 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
         "the upper sibling still needs this frame"
     );
 
-    let mut sample = import.sample();
+    let mut unrelated = import.sample(template.cutoff().id());
+    turn(&mut viewers);
+    assert_eq!(unrelated.try_recv().unwrap(), Some(Projection::Whole));
+    let mut sample = import.sample(parent);
     upper_match.revoke();
     turn(&mut viewers);
     let remaining = sample.try_recv().unwrap().unwrap();

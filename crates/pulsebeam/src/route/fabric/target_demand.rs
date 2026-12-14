@@ -14,9 +14,30 @@ pub(crate) enum Projection {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewer {
+    pub parent: Option<pulsebeam_link::BindingId>,
+    pub projection: Projection,
+}
+
+impl Viewer {
+    pub(crate) const WHOLE: Self = Self {
+        parent: None,
+        projection: Projection::Whole,
+    };
+
+    pub(crate) fn for_input(self, parent: pulsebeam_link::BindingId) -> Projection {
+        if self.parent == Some(parent) {
+            self.projection
+        } else {
+            Projection::Whole
+        }
+    }
+}
+
 impl Projection {
     pub(crate) fn viewer(
-        context: Option<ProjectionContext>,
+        context: ProjectionContext,
         desired: DecodeTarget,
         incumbent: Option<DecodeTarget>,
         allowed: Option<u32>,
@@ -30,9 +51,7 @@ impl Projection {
                 targets = targets.union(active);
             }
         }
-        context
-            .and_then(|context| Self::targets(context, targets))
-            .unwrap_or(Self::Whole)
+        Self::targets(context, targets).unwrap_or(Self::Whole)
     }
 
     pub(crate) fn targets(context: ProjectionContext, targets: TargetSet) -> Option<Self> {
@@ -125,10 +144,10 @@ mod tests {
 
     #[test]
     fn staged_demand_retains_only_a_usable_incumbent() {
-        let context = Some(ProjectionContext {
+        let context = ProjectionContext {
             attachment: 100,
             active_targets: 3,
-        });
+        };
         let base = DecodeTarget::new(0).unwrap();
         let high = DecodeTarget::new(1).unwrap();
         let demand =

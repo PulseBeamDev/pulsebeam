@@ -138,10 +138,7 @@ struct ActiveRtx {
 
 impl Active {
     fn upstream(&self) -> Option<&super::installation::Upstream> {
-        let ParentGate::Publisher(gate) = self.parent.as_ref()? else {
-            return None;
-        };
-        gate.0.upstream.as_ref()
+        self.parent.as_ref()?.upstream()
     }
 
     fn expires(&self) -> std::time::Instant {
@@ -257,6 +254,13 @@ enum ParentGate {
 }
 
 impl ParentGate {
+    fn upstream(&self) -> Option<&super::installation::Upstream> {
+        let Self::Publisher(gate) = self else {
+            return None;
+        };
+        gate.0.upstream.as_ref()
+    }
+
     fn source(&self) -> Option<&crate::fabric::Source> {
         let Self::Publisher(gate) = self else {
             return None;
@@ -497,6 +501,10 @@ impl WanTx {
 
     pub(crate) fn is_protected_base(&self) -> bool {
         self.class == Class::Protected
+    }
+
+    pub(crate) fn upstream_binding(&self) -> Option<pulsebeam_link::BindingId> {
+        Some(self.parent.as_ref()?.upstream()?.cutoff.id())
     }
 
     pub(crate) fn parent_send(&self) -> ParentSend {

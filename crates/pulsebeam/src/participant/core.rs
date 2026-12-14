@@ -1411,7 +1411,7 @@ impl Connection {
         binding: &super::direct_rtp::Binding,
         now: Instant,
         unix_now: u64,
-    ) -> Option<crate::route::fabric::target_demand::Projection> {
+    ) -> Option<crate::route::fabric::target_demand::Viewer> {
         if !self.fabric_io_authorized()
             || !binding.authority.is_live_at(unix_now)
             || !self.direct_native_rtp_active(&binding.authority)
@@ -1419,7 +1419,7 @@ impl Connection {
             return None;
         }
         let Some(selector) = &binding.selected else {
-            return Some(crate::route::fabric::target_demand::Projection::Whole);
+            return Some(crate::route::fabric::target_demand::Viewer::WHOLE);
         };
         let publication = binding.authority.grant().publication();
         let target = self.direct_selected_target(binding.output.key(), publication, None)?;

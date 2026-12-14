@@ -845,8 +845,9 @@ impl VideoTrack {
             Some(budget) if budget.cutoff.id() == cutoff.id() => {
                 budget.refreshed(bps, expires, now)
             }
-            Some(_) => return,
-            None => wan_budget::Lease::new(cutoff, bps, expires),
+            // The verified media input can advance while the previous window
+            // remains installed for late packets. Its upgrade history ends here.
+            _ => wan_budget::Lease::new(cutoff, bps, expires),
         };
         self.stats.0.store(Arc::new(VideoStatsSnapshot {
             wan_budget: Some(next),

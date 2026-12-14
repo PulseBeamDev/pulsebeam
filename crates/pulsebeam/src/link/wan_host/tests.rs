@@ -1060,6 +1060,15 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         owner.publisher().source().export(writer.clone(), result);
         crate::fabric::turn(&mut actor);
         assert!(receipt.try_recv().unwrap());
+        let mut unrelated = owner.sample(cutoff.id());
+        crate::fabric::turn(&mut actor);
+        assert_eq!(unrelated.try_recv().unwrap(), None);
+        let mut current = owner.sample(parent.id());
+        crate::fabric::turn(&mut actor);
+        assert_eq!(
+            current.try_recv().unwrap(),
+            Some(crate::route::fabric::target_demand::Projection::Whole)
+        );
         if let Some(stale) = &held {
             assert!(!writer.accepts_live(now, stale.as_ref()));
         }
@@ -1114,6 +1123,9 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             parent.fence();
             held = Some(image);
             assert!(!writer.is_live());
+            let mut retired = owner.sample(parent.id());
+            crate::fabric::turn(&mut actor);
+            assert_eq!(retired.try_recv().unwrap(), None);
         }
         onward.drain_media(now);
         let sent = onward.socket.counters().submitted_bytes - submitted;

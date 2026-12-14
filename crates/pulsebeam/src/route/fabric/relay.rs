@@ -22,6 +22,26 @@ struct PendingExclusion {
 }
 
 impl SendProjection {
+    pub(crate) fn upstream(&self, request: Projection) -> Projection {
+        let Projection::Targets {
+            mut context,
+            targets,
+        } = request
+        else {
+            return Projection::Whole;
+        };
+        let Some(&(input, _)) = self
+            .attachments
+            .iter()
+            .rev()
+            .find(|&&(_, output)| context.attachment == output)
+        else {
+            return Projection::Whole;
+        };
+        context.attachment = input;
+        Projection::Targets { context, targets }
+    }
+
     pub(crate) fn project(
         &mut self,
         now: Instant,
@@ -36,25 +56,10 @@ impl SendProjection {
         if !tx.accepts_live(now, packet) || self.through.is_some_and(|last| position <= last) {
             return 0;
         }
-        let translated = requested.and_then(|request| {
-            let Projection::Targets {
-                mut context,
-                targets,
-            } = request
-            else {
-                return None;
-            };
-            let &(input, _) = self
-                .attachments
-                .iter()
-                .rev()
-                .find(|&&(_, output)| context.attachment == output)?;
-            context.attachment = input;
-            Some((context, targets))
-        });
+        let translated = requested.map(|request| self.upstream(request));
         let excludes = |proof: &PeerProof| {
             matches!((translated, proof),
-                (Some((context, targets)), PeerProof::Targets(evidence, frame))
+                (Some(Projection::Targets { context, targets }), PeerProof::Targets(evidence, frame))
                     if !frame.is_contradicted() && evidence.excludes(context, targets))
         };
         let contiguous = self.through.and_then(|last| last.checked_add(1)) == Some(position);

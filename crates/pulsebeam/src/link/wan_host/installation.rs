@@ -168,6 +168,13 @@ impl BoundImport {
 pub(crate) struct RefreshPort(arc_swap::ArcSwapOption<Upstream>);
 
 impl RefreshPort {
+    pub(crate) fn owns(&self, cutoff: &pulsebeam_link::BindingCutoff) -> bool {
+        self.0
+            .load()
+            .as_deref()
+            .is_some_and(|active| active.cutoff.id() == cutoff.id() && active.cutoff.is_live())
+    }
+
     pub(crate) fn request(&self, viewer: &crate::fabric::Match) -> bool {
         let target = self.0.load();
         let Some(target) = target.as_ref() else {

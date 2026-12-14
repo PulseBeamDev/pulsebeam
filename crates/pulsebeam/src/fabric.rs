@@ -38,7 +38,7 @@ use crate::{
         local::{Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         relay::SendProjection,
         subscriber::Subscriber as Grant,
-        target_demand::{Demand, Projection, VersionedUpdate},
+        target_demand::{Demand, Projection, VersionedUpdate, Viewer},
     },
 };
 
@@ -454,13 +454,17 @@ impl Import {
         &self.0.1
     }
 
-    pub(crate) fn sample(&self) -> oneshot::Receiver<Option<Projection>> {
+    pub(crate) fn sample(
+        &self,
+        parent: pulsebeam_link::BindingId,
+    ) -> oneshot::Receiver<Option<Projection>> {
         let (reply, receipt) = oneshot::channel();
         let (actor, publisher) = self.0.as_ref();
-        let _ = actor
-            .lifecycle
-            .queue
-            .try_send(Change::Sample(publisher.source.0.key, reply));
+        let _ =
+            actor
+                .lifecycle
+                .queue
+                .try_send(Change::Sample(publisher.source.0.key, parent, reply));
         receipt
     }
 
@@ -875,7 +879,7 @@ struct Authority {
     receiver: ReceiverKey,
     grant: Grant,
     state: AtomicU8,
-    viewer: ArcSwapOption<Projection>,
+    viewer: ArcSwapOption<Viewer>,
     install_wake: Option<Waker>,
     lifecycle: Weak<LifecycleSender>,
 }
@@ -931,7 +935,7 @@ impl Match {
         clippy::disallowed_types,
         reason = "publish only changed allocator snapshots across workers"
     )]
-    pub(crate) fn publish_viewer(&self, projection: Option<Projection>) {
+    pub(crate) fn publish_viewer(&self, projection: Option<Viewer>) {
         if self.0.viewer.load().as_deref() != projection.as_ref() {
             self.0.viewer.store(projection.map(Arc::new));
         }
@@ -1124,7 +1128,11 @@ impl LifecycleSender {
 enum Change {
     Install(Installed),
     Demand(SourceKey, u64, VersionedUpdate),
-    Sample(SourceKey, oneshot::Sender<Option<Projection>>),
+    Sample(
+        SourceKey,
+        pulsebeam_link::BindingId,
+        oneshot::Sender<Option<Projection>>,
+    ),
     RetireSource(SourceKey),
     RetireMatch(Match),
     Sweep,
@@ -1359,15 +1367,29 @@ impl Publication {
         }
     }
 
-    fn projection(&self) -> Option<Projection> {
+    fn projection(&self, parent: pulsebeam_link::BindingId) -> Option<Projection> {
+        let now = Instant::now();
         self.matches
             .values()
             .filter(|route| route.is_live())
             .filter_map(|route| match route {
-                Installed::Endpoint { authority, .. } => {
-                    authority.0.viewer.load().as_deref().copied()
+                Installed::Endpoint { authority, .. } => authority
+                    .0
+                    .viewer
+                    .load()
+                    .as_deref()
+                    .map(|viewer| viewer.for_input(parent)),
+                Installed::Link(branch) => {
+                    if branch.tx.upstream_binding() != Some(parent) {
+                        return None;
+                    }
+                    Some(match &branch.projection {
+                        LinkProjection::Selected(demand, projection) => demand
+                            .live(now)
+                            .map_or(Projection::Whole, |request| projection.upstream(request)),
+                        _ => Projection::Whole,
+                    })
                 }
-                Installed::Link(_) => Some(Projection::Whole),
             })
             .reduce(Projection::union)
     }
@@ -1435,8 +1457,8 @@ impl Driver {
                     demand.apply(Instant::now(), branch.tx.expires(), update.generation, update.update);
                 }
             }
-            Change::Sample(source, reply) => {
-                let _ = reply.send(self.sources.get(&source).and_then(Publication::projection));
+            Change::Sample(source, parent, reply) => {
+                let _ = reply.send(self.sources.get(&source).and_then(|publication| publication.projection(parent)));
             }
             Change::RetireSource(source) => self.retire_source(source),
             Change::RetireMatch(authority) => {

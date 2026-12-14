@@ -19,7 +19,7 @@ pub(in crate::participant) struct Selector {
     // A Link source already identifies one encoding across its SSRC windows.
     pub(super) encoding: Option<RtpSourceEncoding>,
     active: Option<Selection>,
-    context: Option<ProjectionContext>,
+    context: Option<(pulsebeam_link::BindingId, ProjectionContext)>,
 }
 
 struct Selection {
@@ -42,18 +42,20 @@ impl Selector {
         &self,
         desired: DecodeTarget,
         allowed: Option<u32>,
-    ) -> crate::route::fabric::target_demand::Projection {
+    ) -> crate::route::fabric::target_demand::Viewer {
+        use crate::route::fabric::target_demand::{Projection, Viewer};
+        let Some((parent, context)) = self.context else {
+            return Viewer::WHOLE;
+        };
         let incumbent = self
             .active
             .as_ref()
             .filter(|active| !active.branch.awaiting_entry())
             .map(|active| active.branch.selected_target());
-        crate::route::fabric::target_demand::Projection::viewer(
-            self.context,
-            desired,
-            incumbent,
-            allowed,
-        )
+        Viewer {
+            parent: Some(parent),
+            projection: Projection::viewer(context, desired, incumbent, allowed),
+        }
     }
 }
 
@@ -227,11 +229,22 @@ pub(super) fn deliver(
         Output::Sctp { writer, projection } => (projection.active(scope), writer.packet_budget()),
     };
     let dd = proved_dd(&delivery);
-    if let Some(dd) = dd {
-        selector.context = Some(ProjectionContext {
-            attachment: dd.qualified.structure_sequence,
-            active_targets: dd.qualified.active_targets,
-        });
+    if let Some(dd) = dd
+        && let Some(parent) = delivery.packet.parent()
+    {
+        let input = parent.cutoff.id();
+        let attachment = dd.qualified.structure_sequence;
+        let attached = attachment == delivery.packet.position
+            || selector.context.is_some_and(|(previous, context)| {
+                previous == input && context.attachment == attachment
+            });
+        selector.context = attached.then_some((
+            input,
+            ProjectionContext {
+                attachment,
+                active_targets: dd.qualified.active_targets,
+            },
+        ));
     }
     let starts = dd.zip(desired).is_some_and(|(dd, target)| {
         let descriptor = &dd.qualified.descriptor;
