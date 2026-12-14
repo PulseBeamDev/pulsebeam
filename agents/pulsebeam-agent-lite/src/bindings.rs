@@ -63,6 +63,22 @@ pub struct LiveBinding<'a> {
 }
 
 impl LiveBinding<'_> {
+    /// PLI must be both part of the directional profile and enabled on this source.
+    pub fn refreshable(&self) -> bool {
+        self.rtp
+            .codec
+            .parameters
+            .feedback
+            .contains(pulsebeam_proto::state::RtcpFeedback::NackPli.as_str())
+            && data_facts(self.admission).is_none_or(|facts| facts.refreshable)
+    }
+
+    fn publication_refresh(&self) -> Option<MediaScope> {
+        (self.preparation.direction() == Direction::ClientToEdge
+            && data_facts(self.admission).is_none_or(|facts| facts.refreshable))
+        .then_some(self.scope)
+    }
+
     /// Create an optional consumer, not another installed binding. Feed only
     /// primaries from this scope and discard it when the scope is retired.
     pub fn message_receiver(
@@ -141,6 +157,7 @@ struct SendLeg<'a> {
     facts: Option<&'a DataTrack>,
 }
 
+pub use pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI;
 pub use pulsebeam_rtc::{
     MediaPayloadBitrate, MediaScope, ReceiverReport, RejectedRtp, RtpExtension, RtpPacket,
     RtpPayload, SenderReport, WriteError,
@@ -166,7 +183,7 @@ fn has_metadata(
             .any(|ext| ext.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI && !ext.value.is_empty()))
         && (!facts.is_some_and(|data| data.require_capture_time)
             || extensions.iter().any(|ext| {
-                ext.uri.as_ref() == pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI
+                ext.uri.as_ref() == ABS_CAPTURE_TIME_URI
                     && pulsebeam_core::rtp_wire::valid_absolute_capture_time(&ext.value)
             }))
 }
@@ -815,12 +832,13 @@ impl Bindings {
             // is reserved for this generation even after its installation retires.
             Event::KeyframeRequested { ssrc } => {
                 let live = self.live(*self.by_primary.get(ssrc)?)?;
-                (live.preparation.direction() == Direction::ClientToEdge)
-                    .then_some(Feedback::Refresh(live.scope))
+                live.publication_refresh().map(Feedback::Refresh)
             }
-            Event::ScopedKeyframeRequested { scope } if self.authorizes(*scope) => {
-                Some(Feedback::Refresh(*scope))
-            }
+            Event::ScopedKeyframeRequested { scope } => self
+                .live(resource_id(*scope)?)?
+                .publication_refresh()
+                .filter(|live| live == scope)
+                .map(Feedback::Refresh),
             Event::BandwidthEstimate(rate) => Some(Feedback::Budget(*rate)),
             _ => None,
         }
@@ -832,7 +850,9 @@ impl Bindings {
         let primary = resource_id(scope)
             .and_then(|id| self.live(id))
             .filter(|live| {
-                live.scope == scope && live.preparation.direction() == Direction::EdgeToClient
+                live.scope == scope
+                    && live.preparation.direction() == Direction::EdgeToClient
+                    && live.refreshable()
             })
             .ok_or(WriteError::InvalidState)?
             .instance

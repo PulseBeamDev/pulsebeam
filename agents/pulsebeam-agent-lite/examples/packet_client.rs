@@ -102,10 +102,12 @@ pub fn packet_track(
     publisher: &mut DesiredState,
     reader: &mut DesiredState,
     source: TrackSelector,
+    requirements: pulsebeam_agent_lite::native_lite::OpaqueRequirements,
 ) -> (LiteResource, LiteResource) {
     let label = source.track_id.clone();
     publisher.opaque_publications.push(OpaquePublication {
         label: label.clone(),
+        requirements,
         ..Default::default()
     });
     reader.opaque_subscriptions.push(OpaqueSubscription {

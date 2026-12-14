@@ -520,7 +520,11 @@ async fn raw_tracks(
     reading: &mut DesiredState,
 ) -> Result<()> {
     let generations = (tx.generation()?, rx.generation()?);
-    let tracks = ["Radar", "radar"].map(|label| {
+    use pulsebeam_agent_lite::{
+        bindings::{ABS_CAPTURE_TIME_URI, RtpExtension},
+        native_lite::OpaqueRequirements,
+    };
+    let tracks = [("Radar", false), ("radar", true)].map(|(label, timed)| {
         packet_client::packet_track(
             publishing,
             reading,
@@ -528,6 +532,11 @@ async fn raw_tracks(
                 room: "stage".into(),
                 participant_id: "alice".into(),
                 track_id: label.into(),
+            },
+            OpaqueRequirements {
+                refreshable: timed,
+                capture_time: timed,
+                ..Default::default()
             },
         )
     });
@@ -546,14 +555,29 @@ async fn raw_tracks(
         if let Some((other, shared)) = first.replace((source, pt)) {
             ensure!(other != source && shared == pt && tx.bindings()?.authorizes(other));
         }
+        let timed = byte == 0x81;
+        ensure!(binding.refreshable() == timed);
+        let extensions = if timed {
+            vec![RtpExtension {
+                uri: ABS_CAPTURE_TIME_URI.into(),
+                value: 0xe8fe6f80_00000001u64.to_be_bytes().to_vec().into(),
+            }]
+        } else {
+            vec![]
+        };
         let sender = tx.bindings_mut()?.sender(source);
-        let budget = sender.payload_budget(&[]).context("opaque packet budget")?;
+        if timed {
+            ensure!(sender.payload_budget(&[]).is_none());
+        }
+        let budget = sender
+            .payload_budget(&extensions)
+            .context("opaque packet budget")?;
         ensure!(budget > usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES));
         let packet = RtpPayload {
             timestamp: 0x87654321,
             marker: false,
             payload: vec![byte; budget].into(),
-            extensions: vec![],
+            extensions,
         };
         sender.submit(Instant::now().into(), packet.clone())?;
         let receive = async {
@@ -564,12 +588,29 @@ async fn raw_tracks(
                         input.scope == sink
                             && input.packet.payload == packet.payload
                             && !input.packet.header.marker
+                            && packet
+                                .extensions
+                                .iter()
+                                .all(|ext| input.packet.extensions.contains(ext))
                     );
                     return anyhow::Ok(());
                 }
             }
         };
-        pulsebeam_runtime::select! {result=drive(tx)=>return result,result=timeout(Duration::from_secs(1),receive)=>result.context("opaque packet did not arrive")??}
+        pulsebeam_runtime::select! {
+            result = drive(tx) => return result,
+            result = timeout(Duration::from_secs(1),receive) => result.context("opaque packet did not arrive")??,
+        }
+        let feedback = rx.bindings_mut()?.request_refresh(sink);
+        if timed {
+            feedback?;
+            pulsebeam_runtime::select! {
+                result = drive(rx) => return result,
+                result = timeout(Duration::from_secs(1),refresh(tx,source)) => result.context("opaque refresh did not arrive")??,
+            }
+        } else {
+            ensure!(matches!(feedback, Err(WriteError::InvalidState)));
+        }
     }
     ensure!(generations == (tx.generation()?, rx.generation()?));
     Ok(())

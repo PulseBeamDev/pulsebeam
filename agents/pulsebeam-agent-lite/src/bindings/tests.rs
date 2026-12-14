@@ -314,6 +314,21 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert_eq!(scope, live.scope);
     assert!(bindings.authorizes(scope));
     assert!(bindings.sender(scope).payload_budget(&[]).is_some());
+    for inner in [
+        Event::KeyframeRequested {
+            ssrc: actual.primary,
+        },
+        Event::ScopedKeyframeRequested { scope },
+    ] {
+        assert!(
+            bindings
+                .feedback(&pump::Event {
+                    generation: GEN,
+                    inner
+                })
+                .is_none()
+        );
+    }
     assert_eq!(
         bindings.request_refresh(scope),
         Err(WriteError::InvalidState)

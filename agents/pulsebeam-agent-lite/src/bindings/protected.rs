@@ -81,9 +81,16 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     let mut connected = 0;
     for _ in 0..100 {
         now += STEP;
-        pump(&mut client, &mut edge, now, scope, |event| {
-            connected += usize::from(matches!(event, Event::Connected));
-        });
+        pump(
+            &mut client,
+            &mut edge,
+            now,
+            scope,
+            |_| true,
+            |event| {
+                connected += usize::from(matches!(event, Event::Connected));
+            },
+        );
         if connected == 2 {
             break;
         }
@@ -101,7 +108,17 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     ));
     let mut blocked = false;
     let mut originals = 0;
-    let mut next_position = u64::from(first_sequence);
+    // Lose the primary immediately before wrap. A zero-delay consumer and a
+    // message receiver see the same repaired packet with different deadlines.
+    let lost = u64::from(u16::MAX);
+    let mut immediate = jitter::Buffer::new(
+        scope,
+        jitter::Limits::for_rtp(Duration::ZERO, 8, 4, 8192).unwrap(),
+    );
+    let mut positions = std::collections::BTreeSet::new();
+    let mut repaired = false;
+    let mut expired = false;
+    let mut budget = false;
     let mut records = Vec::new();
     let mut queued_second = false;
     for _ in 0..1_000 {
@@ -120,28 +137,72 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
                 step => panic!("unexpected local send step: {step:?}"),
             }
         }
-        originals += pump(&mut client, &mut edge, now, scope, |event| {
-            let Event::Rtp { mid, packet, .. } = &event else {
-                return;
-            };
-            if next_position == u64::from(first_sequence) {
-                assert_eq!(packet.payload.len(), topic_payload);
-            }
-            assert_eq!(packet.position, next_position);
-            assert_eq!(u64::from(packet.header.sequence), next_position & 0xffff);
-            next_position += 1;
-            assert_eq!(packet.header.timestamp, timestamp);
-            assert_eq!(mid.as_ref(), instance.mid);
-            receiver
-                .push_primary(
-                    now.duration_since(at),
-                    packet.arrival.duration_since(at),
-                    packet.position,
-                    packet.header,
-                    &packet.payload,
-                )
-                .unwrap();
-        });
+        originals += pump(
+            &mut client,
+            &mut edge,
+            now,
+            scope,
+            |tx| match tx.kind {
+                TransmitKind::Original { .. } => tx.payload[2..4] != u16::MAX.to_be_bytes(),
+                TransmitKind::Repair { ssrc } => {
+                    assert_eq!(Some(ssrc), instance.repair);
+                    repaired = true;
+                    true
+                }
+                _ => true,
+            },
+            |event| {
+                if let Event::BandwidthEstimate(rate) = &event {
+                    budget |= rate.as_bps() > 0;
+                }
+                let Event::Rtp { mid, packet, .. } = &event else {
+                    return;
+                };
+                assert!(positions.insert(packet.position));
+                if packet.position == u64::from(first_sequence) {
+                    assert_eq!(packet.payload.len(), topic_payload);
+                }
+                assert_eq!(u64::from(packet.header.sequence), packet.position & 0xffff);
+                let input = Primary {
+                    scope,
+                    resource: 1,
+                    packet,
+                }
+                .jitter_input();
+                let result = immediate.push(now, input);
+                if packet.position == lost {
+                    assert!(
+                        expired
+                            && matches!(
+                                result,
+                                jitter::Push::Rejected {
+                                    reason: jitter::Rejected::Late,
+                                    ..
+                                }
+                            )
+                    );
+                } else {
+                    assert!(matches!(result, jitter::Push::Queued));
+                    while let Some(output) = immediate.poll(now).unwrap() {
+                        if let jitter::Output::Gap { sequence, .. } = output {
+                            assert_eq!(sequence, lost..lost + 1);
+                            expired = true;
+                        }
+                    }
+                }
+                assert_eq!(packet.header.timestamp, timestamp);
+                assert_eq!(mid.as_ref(), instance.mid);
+                receiver
+                    .push_primary(
+                        now.duration_since(at),
+                        packet.arrival.duration_since(at),
+                        packet.position,
+                        packet.header,
+                        &packet.payload,
+                    )
+                    .unwrap();
+            },
+        );
         loop {
             match receiver.poll(now.duration_since(at)).unwrap() {
                 message::Step::Pending => break,
@@ -158,6 +219,13 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         now += STEP;
     }
     assert!(blocked);
+    assert!(budget && repaired && expired);
+    assert_eq!(positions.len(), originals);
+    assert!(
+        positions
+            .into_iter()
+            .eq((u64::from(first_sequence)..).take(originals))
+    );
     assert_eq!(originals, MAX_BYTES.div_ceil(topic_payload - 10) + 1);
     assert_eq!(
         records,
@@ -292,6 +360,7 @@ fn pump(
     edge: &mut RtcConnection,
     now: Instant,
     scope: MediaScope,
+    mut forward: impl FnMut(&Transmit) -> bool,
     mut observe: impl FnMut(Event),
 ) -> usize {
     let mut originals = 0_usize;
@@ -315,7 +384,9 @@ fn pump(
                         assert!(transmit.payload.len() <= CAP - 2);
                         originals = originals.saturating_add(1);
                     }
-                    deliver(now, transmit, to);
+                    if forward(&transmit) {
+                        deliver(now, transmit, to);
+                    }
                     assert!(from.resolve_handoff(id, true));
                 }
                 Output::Event(event) => observe(event),

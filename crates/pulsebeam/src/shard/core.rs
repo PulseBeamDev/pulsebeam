@@ -1671,7 +1671,7 @@ impl ShardExecution {
     ) -> Option<(FabricSourceHandle, Emission)> {
         let emission = ingress.emission();
         let primary = ingress.primary_ssrc();
-        let refresh = std::num::NonZeroU32::new(primary).filter(|_| ingress.refreshable());
+        let refresh = ingress.refreshable();
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
@@ -1691,11 +1691,11 @@ impl ShardExecution {
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
             let measure = emission.selects_dd_encoding();
-            let feedback = refresh.is_some() || measure;
+            let feedback = refresh || measure;
             let channel = feedback
                 .then(|| self.fabric_wakes.register(owner.connection_id))
                 .flatten()
-                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh.is_some(), measure));
+                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh, measure));
             if !feedback || channel.is_some() {
                 let (signal, inbox) = channel.unzip();
                 if self
@@ -1729,8 +1729,18 @@ impl ShardExecution {
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
-        self.runtime
-            .install_fabric_source(track, publisher, emission, refresh_ssrc, None)
+        let encoding = refresh_ssrc.map(|primary| crate::route::fabric::RtpSourceEncoding {
+            primary: primary.get().into(),
+            rid: None,
+            payload_type: (emission.profile() as u8).into(),
+        });
+        self.runtime.install_fabric_source(
+            track,
+            publisher,
+            emission,
+            refresh_ssrc.is_some(),
+            encoding,
+        )
     }
 
     pub(super) fn install_fabric_branch(

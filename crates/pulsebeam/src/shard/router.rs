@@ -486,7 +486,7 @@ impl ShardRuntime {
         track: TrackHandle,
         publisher: ParticipantHandle,
         emission: Emission,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
+        refreshable: bool,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ) -> Option<FabricSourceHandle> {
         let incarnation = self.next_incarnation()?;
@@ -494,7 +494,7 @@ impl ShardRuntime {
             track,
             publisher,
             emission,
-            refresh_ssrc,
+            refreshable,
             encoding,
             incarnation,
         )
@@ -505,12 +505,10 @@ impl ShardRuntime {
         track: TrackHandle,
         publisher: ParticipantHandle,
         emission: Emission,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
+        refreshable: bool,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         incarnation: NonZeroU64,
     ) -> Option<FabricSourceHandle> {
-        use crate::entity::TrackKind;
-
         if emission.profile() == pulsebeam_core::fabric::Profile::Data
             && fabric_reservations_full(&self.fabric_sources)
         {
@@ -529,11 +527,15 @@ impl ShardRuntime {
                 emission,
                 |ingress| matches!(ingress, FabricIngress::Publisher { participant, .. } if *participant == publisher),
             )
-            || (refresh_ssrc.is_some() && bound.id.kind() != TrackKind::Video)
             || !fabric_profile_fits(bound.id.kind(), emission)
         {
             return None;
         }
+        let refresh_ssrc = if refreshable {
+            Some(std::num::NonZeroU32::new(*encoding?.primary)?)
+        } else {
+            None
+        };
         let source = FabricSourceHandle::allocate()?;
         self.fabric_sources.insert(
             source,
@@ -1859,7 +1861,7 @@ impl ShardRuntime {
             track,
             publisher,
             Emission::DATA,
-            None,
+            false,
             None,
             route.publisher.incarnation,
         ) else {
@@ -2905,7 +2907,7 @@ mod tests {
             let track = runtime.install_track(publication, None, Some(publisher), None);
             let emission = Emission::new(profile, &[]).unwrap();
             let source = runtime
-                .install_fabric_source(track, publisher, emission, None, Some(encoding))
+                .install_fabric_source(track, publisher, emission, false, Some(encoding))
                 .unwrap();
             assert_eq!(runtime.fabric_emission(source), Some(emission));
             assert_eq!(runtime.fabric_source_for_track(track), Some(source));
@@ -2915,7 +2917,7 @@ mod tests {
                         track,
                         publisher,
                         emission,
-                        None,
+                        false,
                         Some(RtpSourceEncoding {
                             primary: 74_u32.into(),
                             ..encoding
@@ -2943,13 +2945,7 @@ mod tests {
             payload_type: 96_u8.into(),
         };
         let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
-            runtime.install_fabric_source(
-                track,
-                publisher,
-                emission,
-                std::num::NonZeroU32::new(*encoding.primary),
-                Some(encoding),
-            )
+            runtime.install_fabric_source(track, publisher, emission, true, Some(encoding))
         };
         let first = install(&mut runtime, dd, encoding(1, "q")).unwrap();
         assert!(install(&mut runtime, dd, encoding(1, "h")).is_none());
@@ -3097,7 +3093,7 @@ mod tests {
         let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
         let bind = |runtime: &mut ShardRuntime| {
             let source = runtime
-                .install_fabric_source(key, publisher, emission, None, None)
+                .install_fabric_source(key, publisher, emission, false, None)
                 .unwrap();
             let branch = runtime
                 .install_fabric_branch(key, source, subscriber, emission, None)
