@@ -39,8 +39,8 @@ mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
 pub(crate) use egress::{
-    FeedbackOwner, FeedbackRequest, FeedbackTarget, ParentSend, PendingTx, RefreshRequest, SendAck,
-    SendParent, SendPolicy, WanTx,
+    FeedbackRequest, FeedbackTarget, ParentSend, PendingTx, RefreshRequest, SendAck, SendParent,
+    SendPolicy, WanTx,
 };
 pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand, RefreshPort};
 use installation::{Command, Pending};
@@ -603,10 +603,7 @@ impl WanHost {
                 let Some(route) = Self::feedback_route(&mut self.receives, input, binding) else {
                     return;
                 };
-                if now.into_std() >= route.expires()
-                    || now >= expires
-                    || downstream.is_some_and(|edge| !edge.live_at(now))
-                {
+                if now.into_std() >= route.expires() || now >= expires || !downstream.live_at(now) {
                     return;
                 }
                 (route.window, &mut route.last_pli)

@@ -402,7 +402,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     // it. Request it on the exact live parent without a shard repair writer.
     links.wan[&peer]
         .commands
-        .repair_upstream(child, live_cutoff.clone())
+        .upstream(child, live_cutoff.clone())
         .request(start, deadline, &send_cutoff);
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())

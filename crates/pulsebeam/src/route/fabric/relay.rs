@@ -329,18 +329,6 @@ impl LiveRelays {
         }
     }
 
-    pub(crate) fn admits_refresh(
-        &self,
-        input: LiveNetworkChild,
-        request: &crate::link::wan_host::RefreshRequest,
-        now: Instant,
-    ) -> bool {
-        self.branches
-            .iter()
-            .flat_map(|branch| &branch.paths)
-            .any(|path| path.input == input && path.tx.matches_refresh(request, now))
-    }
-
     fn exact_path(branches: &[Branch], route: &CompiledLiveRelay, now: Instant) -> bool {
         route.tx.is_live()
             && branches.iter().any(|branch| {

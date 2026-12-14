@@ -346,11 +346,7 @@ impl Links {
         let policy = protected_wire_bps.map_or(wan_host::SendPolicy::Renewable, |wire_bps| {
             wan_host::SendPolicy::Protected { wire_bps }
         });
-        let acknowledged = self.scoped_send_ack(
-            ack,
-            shard,
-            wan_host::FeedbackOwner::Publisher(source.publisher),
-        )?;
+        let acknowledged = self.scoped_send_ack(ack, shard, source.publisher)?;
         let parent = Some(wan_host::SendParent::Publisher(Default::default()));
         self.stage_wan_send(peer, expected, acknowledged, spec, policy, parent)
     }
@@ -522,16 +518,17 @@ impl Links {
             purpose: pulsebeam_link::wan::Purpose::Live,
             expires: expires.into_std(),
         };
-        let acknowledged = self.scoped_send_ack(
-            ack,
-            input.destination.shard(),
-            wan_host::FeedbackOwner::Transit(input),
-        )?;
-        let repair = if ack.rtx.is_some() {
-            let commands = &self.wan.get(&upstream).ok_or(BindError::Closed)?.commands;
-            Some(commands.repair_upstream(input, parent.clone()))
-        } else {
-            None
+        let upstream = self
+            .wan
+            .get(&upstream)
+            .ok_or(BindError::Closed)?
+            .commands
+            .upstream(input, parent);
+        let acknowledged = wan_host::SendAck {
+            window: ack.window,
+            service: input.emission.service,
+            rtx: ack.rtx,
+            feedback: None,
         };
         self.stage_wan_send(
             peer,
@@ -543,11 +540,7 @@ impl Links {
             } else {
                 wan_host::SendPolicy::Fixed
             },
-            Some(wan_host::SendParent::Transit {
-                cutoff: parent,
-                window,
-                repair,
-            }),
+            Some(wan_host::SendParent::Transit(Box::new(upstream))),
         )
     }
 
@@ -597,7 +590,7 @@ impl Links {
         &self,
         ack: WanLiveRouteAck,
         shard: ShardId,
-        owner: wan_host::FeedbackOwner,
+        owner: crate::shard_update::PublisherAnchor,
     ) -> Result<wan_host::SendAck, BindError> {
         let pli =
             crate::route::fabric::network_repair::supports_media_refresh(ack.window.profile());
@@ -617,10 +610,7 @@ impl Links {
         };
         Ok(wan_host::SendAck {
             window: ack.window,
-            service: match owner {
-                wan_host::FeedbackOwner::Publisher(anchor) => anchor.emission.service,
-                wan_host::FeedbackOwner::Transit(input) => input.emission.service,
-            },
+            service: owner.emission.service,
             rtx: ack.rtx,
             feedback,
         })
@@ -787,7 +777,6 @@ impl Links {
             }
         };
         let bindings = self.bind_wan_locals(&addresses)?;
-        let commands = &self.wan.get(&network).ok_or(BindError::Closed)?.commands;
         let built = addresses
             .iter()
             .zip(&bindings)
@@ -811,11 +800,10 @@ impl Links {
                     tx: tx.clone(),
                     receipt: stage_child(
                         child,
-                        commands.live_binding(
-                            window,
+                        wan_host::LiveBinding {
                             cutoff,
-                            Some(publication.publisher().source()),
-                        ),
+                            source: Some(publication.publisher().source()),
+                        },
                     ),
                 })
             })

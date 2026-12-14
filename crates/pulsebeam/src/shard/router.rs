@@ -2085,37 +2085,6 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn relay_media_refresh(
-        &mut self,
-        source: FabricSourceHandle,
-        now: Instant,
-        input: LiveNetworkChild,
-        request: crate::link::wan_host::RefreshRequest,
-    ) {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return;
-        };
-        let FabricIngress::Network {
-            children, relays, ..
-        } = &mut bound.ingress
-        else {
-            return;
-        };
-        let Some(path) = children
-            .iter()
-            .find(|path| path.spec == input && path.binding.cutoff.is_live())
-        else {
-            return;
-        };
-        if relays.admits_refresh(input, &request, now)
-            && let Some(limit) =
-                now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-        {
-            path.binding
-                .request_refresh(input, limit.min(request.expires()), request);
-        }
-    }
-
     pub(super) fn request_publisher_pli(
         &mut self,
         source: FabricSourceHandle,

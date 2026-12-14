@@ -49,28 +49,12 @@ impl Commands {
         }
     }
 
-    pub(crate) fn live_binding(
-        &self,
-        window: Window,
-        cutoff: pulsebeam_link::BindingCutoff,
-        source: Option<crate::fabric::Source>,
-    ) -> LiveBinding {
-        LiveBinding {
-            source,
-            cutoff,
-            feedback: crate::route::fabric::network_repair::supports_media_refresh(
-                window.profile(),
-            )
-            .then(|| self.sender.clone()),
-        }
-    }
-
-    pub(crate) fn repair_upstream(
+    pub(crate) fn upstream(
         &self,
         input: LiveNetworkChild,
         cutoff: pulsebeam_link::BindingCutoff,
-    ) -> RepairUpstream {
-        RepairUpstream {
+    ) -> Upstream {
+        Upstream {
             sender: self.sender.clone(),
             input,
             cutoff,
@@ -110,14 +94,29 @@ impl Drop for Commands {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct RepairUpstream {
+pub(crate) struct Upstream {
     sender: pulsebeam_queue::Sender<Command>,
-    input: LiveNetworkChild,
-    cutoff: pulsebeam_link::BindingCutoff,
+    pub(super) input: LiveNetworkChild,
+    pub(super) cutoff: pulsebeam_link::BindingCutoff,
 }
 
-impl RepairUpstream {
+impl Upstream {
+    pub(super) fn refresh(&self, expires: Instant, downstream: RefreshDemand) -> bool {
+        self.cutoff.is_live()
+            && crate::route::fabric::network_repair::supports_media_refresh(
+                self.input.window.profile(),
+            )
+            && self
+                .sender
+                .try_send(Command::Pli(Box::new(Pli::Live {
+                    input: self.input,
+                    binding: self.cutoff.id(),
+                    expires,
+                    downstream,
+                })))
+                .is_ok()
+    }
+
     pub(crate) fn request(
         &self,
         position: u64,
@@ -158,14 +157,14 @@ impl BoundImport {
             return;
         };
         // A prearmed window must carry a primary before taking over from a live parent.
-        let replaces = |current: &RepairUpstream| {
+        let replaces = |current: &Upstream| {
             !current.cutoff.is_live()
                 || (observed && current.input.window.start() < input.window.start())
         };
         if port.0.load().as_deref().is_none_or(replaces) {
             port.0.rcu(|current| {
                 if cutoff.is_live() && current.as_deref().is_none_or(replaces) {
-                    Some(std::sync::Arc::new(RepairUpstream {
+                    Some(std::sync::Arc::new(Upstream {
                         sender: sender.clone(),
                         input,
                         cutoff: cutoff.clone(),
@@ -179,7 +178,7 @@ impl BoundImport {
 }
 
 #[derive(Default)]
-pub(crate) struct RefreshPort(arc_swap::ArcSwapOption<RepairUpstream>);
+pub(crate) struct RefreshPort(arc_swap::ArcSwapOption<Upstream>);
 
 impl RefreshPort {
     pub(crate) fn request(&self, viewer: &crate::fabric::Match) -> bool {
@@ -192,17 +191,7 @@ impl RefreshPort {
         else {
             return false;
         };
-        viewer.is_live()
-            && target.cutoff.is_live()
-            && target
-                .sender
-                .try_send(Command::Pli(Box::new(Pli::Live {
-                    input: target.input,
-                    binding: target.cutoff.id(),
-                    expires,
-                    downstream: Some(RefreshDemand::Viewer(viewer.clone())),
-                })))
-                .is_ok()
+        viewer.is_live() && target.refresh(expires, RefreshDemand::Viewer(viewer.clone()))
     }
 }
 
@@ -223,43 +212,22 @@ impl RefreshDemand {
 pub(crate) struct LiveBinding {
     pub source: Option<crate::fabric::Source>,
     pub cutoff: pulsebeam_link::BindingCutoff,
-    feedback: Option<pulsebeam_queue::Sender<Command>>,
 }
 
 impl std::fmt::Debug for LiveBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveBinding")
             .field("cutoff", &self.cutoff)
-            .field("refresh", &self.feedback.is_some())
             .finish()
     }
 }
 
 impl LiveBinding {
     #[cfg(test)]
-    pub(crate) fn without_refresh(cutoff: pulsebeam_link::BindingCutoff) -> Self {
+    pub(crate) fn fixture(cutoff: pulsebeam_link::BindingCutoff) -> Self {
         Self {
             source: None,
             cutoff,
-            feedback: None,
-        }
-    }
-
-    pub(crate) fn request_refresh(
-        &self,
-        input: LiveNetworkChild,
-        expires: Instant,
-        downstream: RefreshRequest,
-    ) {
-        if self.cutoff.is_live()
-            && let Some(sender) = &self.feedback
-        {
-            let _ = sender.try_send(Command::Pli(Box::new(Pli::Live {
-                input,
-                binding: self.cutoff.id(),
-                expires,
-                downstream: Some(RefreshDemand::Peer(downstream)),
-            })));
         }
     }
 }
@@ -269,7 +237,7 @@ pub(crate) enum Pli {
         input: LiveNetworkChild,
         binding: pulsebeam_link::BindingId,
         expires: Instant,
-        downstream: Option<RefreshDemand>,
+        downstream: RefreshDemand,
     },
     Warm {
         window: Window,

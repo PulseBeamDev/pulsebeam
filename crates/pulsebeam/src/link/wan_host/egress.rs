@@ -133,7 +133,6 @@ struct Sent {
 
 struct ActiveRtx {
     stream: wan::RepairStream,
-    upstream: Option<super::installation::RepairUpstream>,
     sequence: u16,
 }
 
@@ -231,14 +230,9 @@ impl ParentSend {
 )]
 pub(crate) struct PublisherGate(std::sync::Arc<std::sync::OnceLock<(crate::fabric::Source, u64)>>);
 
-#[derive(Clone)]
 pub(crate) enum SendParent {
     Publisher(PublisherGate),
-    Transit {
-        cutoff: BindingCutoff,
-        window: Window,
-        repair: Option<super::installation::RepairUpstream>,
-    },
+    Transit(Box<super::installation::Upstream>),
     Repair(ParentSend),
     Warm(super::warm::Fence, pulsebeam_queue::Sender<Command>),
 }
@@ -285,7 +279,7 @@ impl SendParent {
     fn gate(&self) -> ParentGate {
         match self {
             Self::Publisher(gate) => ParentGate::Publisher(gate.clone()),
-            Self::Transit { cutoff, .. } => ParentGate::Local(cutoff.clone()),
+            Self::Transit(upstream) => ParentGate::Local(upstream.cutoff.clone()),
             Self::Repair(parent) => ParentGate::Repair(parent.clone()),
             Self::Warm(fence, _) => ParentGate::Warm(fence.clone()),
         }
@@ -298,15 +292,9 @@ pub(crate) enum SendPolicy {
     Protected { wire_bps: NonZeroU64 },
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FeedbackOwner {
-    Publisher(crate::shard_update::PublisherAnchor),
-    Transit(LiveNetworkChild),
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct FeedbackRequest {
-    pub owner: FeedbackOwner,
+    pub owner: crate::shard_update::PublisherAnchor,
     pub shard: crate::id::ShardId,
     pub refresh: RefreshRequest,
 }
@@ -328,6 +316,7 @@ impl RefreshRequest {
 
 enum FeedbackSink {
     Shard(Box<FeedbackTarget>),
+    Transit(Box<super::installation::Upstream>),
     Warm {
         window: Window,
         sender: pulsebeam_queue::Sender<Command>,
@@ -335,7 +324,7 @@ enum FeedbackSink {
 }
 
 pub(crate) struct FeedbackTarget {
-    pub owner: FeedbackOwner,
+    pub owner: crate::shard_update::PublisherAnchor,
     pub shard: crate::id::ShardId,
     pub tx: LinkTx<ShardFrame>,
 }
@@ -835,12 +824,10 @@ impl Egress {
                             == pulsebeam_core::fabric::Profile::Vp9
                 })
                 .filter(|active| {
-                    let Some(FeedbackSink::Shard(target)) = &active.feedback else {
-                        return true;
-                    };
-                    let publication = match target.owner {
-                        FeedbackOwner::Publisher(source) => source.publication,
-                        FeedbackOwner::Transit(input) => input.publication,
+                    let publication = match &active.feedback {
+                        Some(FeedbackSink::Shard(target)) => target.owner.publication,
+                        Some(FeedbackSink::Transit(upstream)) => upstream.input.publication,
+                        _ => return true,
                     };
                     sources.insert((publication.publication_id(), active.route.spec().authority))
                 })
@@ -1094,7 +1081,7 @@ impl WanHost {
                 deadline,
             };
             if let wan::Feedback::Nack(request) = request {
-                let Some(rtx) = &active.rtx else {
+                if active.rtx.is_none() {
                     continue;
                 };
                 let position = request.position();
@@ -1103,7 +1090,7 @@ impl WanHost {
                     .as_ref()
                     .and_then(|history| history.get(&position))
                 else {
-                    if let Some(upstream) = &rtx.upstream {
+                    if let Some(FeedbackSink::Transit(upstream)) = &active.feedback {
                         upstream.request(position, deadline, &active.cutoff);
                     }
                     continue;
@@ -1136,6 +1123,10 @@ impl WanHost {
                         })));
                     continue;
                 }
+                Some(FeedbackSink::Transit(upstream)) => {
+                    upstream.refresh(deadline, super::installation::RefreshDemand::Peer(refresh));
+                    continue;
+                }
                 Some(FeedbackSink::Shard(target)) => target,
                 None => continue,
             };
@@ -1164,9 +1155,7 @@ impl WanHost {
         else {
             return;
         };
-        if matches!(target.owner, FeedbackOwner::Publisher(_))
-            && let Some(request) = primary.refresh(position, deadline)
-        {
+        if let Some(request) = primary.refresh(position, deadline) {
             let expires = LinkTime::from_nanos(
                 u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
                     .unwrap_or(u64::MAX),
@@ -1205,15 +1194,12 @@ impl WanHost {
         }
         let allowed_parent = match (spec.purpose, &parent) {
             (Purpose::Live, None | Some(SendParent::Publisher(_))) => true,
-            (
-                Purpose::Live,
-                Some(SendParent::Transit {
-                    cutoff,
-                    window: input,
-                    ..
-                }),
-            ) => {
-                cutoff.is_live()
+            (Purpose::Live, Some(SendParent::Transit(upstream))) => {
+                let input = upstream.input.window;
+                upstream.cutoff.is_live()
+                    && upstream.input.incarnation == spec.authority
+                    && upstream.input.emission.service == acknowledged.service
+                    && acknowledged.feedback.is_none()
                     && Window::new(
                         input.profile(),
                         input.start(),
@@ -1349,10 +1335,6 @@ impl WanHost {
             {
                 Ok(stream) => stream.map(|stream| ActiveRtx {
                     stream,
-                    upstream: match &parent {
-                        Some(SendParent::Transit { repair, .. }) => repair.clone(),
-                        _ => None,
-                    },
                     sequence: 0,
                 }),
                 Err(error) => {
@@ -1372,6 +1354,7 @@ impl WanHost {
                 cutoff,
                 parent: parent.as_ref().map(SendParent::gate),
                 feedback: match parent {
+                    Some(SendParent::Transit(upstream)) => Some(FeedbackSink::Transit(upstream)),
                     Some(SendParent::Warm(fence, sender))
                         if crate::route::fabric::network_repair::supports_media_refresh(
                             window.profile(),

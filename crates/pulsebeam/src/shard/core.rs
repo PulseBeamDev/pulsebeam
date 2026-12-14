@@ -1000,38 +1000,22 @@ impl ShardExecution {
 
     fn forward_peer_media_refresh(
         &mut self,
-        owner: crate::link::wan_host::FeedbackOwner,
+        anchor: crate::shard_update::PublisherAnchor,
         request: crate::link::wan_host::RefreshRequest,
         now: Instant,
     ) {
-        use crate::link::wan_host::FeedbackOwner;
-        match owner {
-            FeedbackOwner::Transit(input) => {
-                if let Some(source) = self.runtime.network_fabric_source(input.destination) {
-                    self.runtime
-                        .relay_media_refresh(source, now, input, request);
-                }
-            }
-            FeedbackOwner::Publisher(anchor) => {
-                let Some((publisher, source)) = self.authorized_rtp_publisher_source(anchor) else {
-                    return;
-                };
-                let requested =
-                    self.runtime
-                        .request_publisher_pli(source, anchor, &request, now, |ssrc| {
-                            Self::deliver_fabric_refresh(
-                                &mut self.registry,
-                                source,
-                                publisher,
-                                ssrc,
-                            )
-                        });
-                tracing::debug!(?anchor, requested, "Resolved publisher WAN PLI");
-                #[cfg(feature = "sim")]
-                if requested && anchor.emission.profile() == pulsebeam_core::fabric::Profile::H264 {
-                    crate::sim_metrics::record_routing_counter("fabric_wan_h264_refresh");
-                }
-            }
+        let Some((publisher, source)) = self.authorized_rtp_publisher_source(anchor) else {
+            return;
+        };
+        let requested = self
+            .runtime
+            .request_publisher_pli(source, anchor, &request, now, |ssrc| {
+                Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
+            });
+        tracing::debug!(?anchor, requested, "Resolved publisher WAN PLI");
+        #[cfg(feature = "sim")]
+        if requested && anchor.emission.profile() == pulsebeam_core::fabric::Profile::H264 {
+            crate::sim_metrics::record_routing_counter("fabric_wan_h264_refresh");
         }
     }
 
