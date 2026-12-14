@@ -81,13 +81,14 @@ fn capture(wire: &mut Wire) -> impl FnMut(SocketAddr, &[u8]) -> SocketOutcome + 
     }
 }
 
-fn open_pair(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire) {
-    tx.tick(now, &mut capture(wire)).unwrap();
-    rx.tick(now, &mut capture(wire)).unwrap();
+fn deliver(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire, limit: usize) {
     for _ in 0..64 {
         let Some((destination, packet)) = wire.pop_front() else {
             break;
         };
+        if packet.len() > limit {
+            continue;
+        }
         let target = if destination.port() == 10001 {
             &mut *rx
         } else {
@@ -101,6 +102,12 @@ fn open_pair(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire) {
         );
     }
     assert!(wire.is_empty());
+}
+
+fn open_pair(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire) {
+    tx.tick(now, &mut capture(wire)).unwrap();
+    rx.tick(now, &mut capture(wire)).unwrap();
+    deliver(tx, rx, now, wire, MAX_DATAGRAM_BYTES);
     assert!(tx.lease(now).is_some());
     assert!(rx.lease(now).is_some());
 }
@@ -133,10 +140,15 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         start: window.start,
         ssrc: window.key,
         purpose: Purpose::Repair { position },
-        expires: now.checked_add(Duration::from_secs(1)).unwrap(),
+        expires: now.checked_add(Duration::from_secs(4)).unwrap(),
     };
     assert!(tx.stage(now, tx.binding(), spec, window).is_err());
-    open_pair(&mut tx, &mut rx, now, &mut wire);
+    tx.tick(now, &mut capture(&mut wire)).unwrap();
+    rx.tick(now, &mut capture(&mut wire)).unwrap();
+    deliver(&mut tx, &mut rx, now, &mut wire, 1200);
+    assert!(tx_control.is_ready() && rx_control.is_ready());
+    assert!(tx.lease(now).is_none() && rx.lease(now).is_none());
+    assert!(tx.stage(now, tx.binding(), spec, window).is_err());
     assert!(tx.send_budget(now).is_none());
     tx_control
         .try_send(ownership.clone(), LinkTime(u64::MAX))
@@ -158,6 +170,8 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     );
     assert_eq!(rx_control.try_recv(), Some(ownership.clone()));
     assert!(wire.is_empty());
+    let now = now + Duration::from_secs(2);
+    open_pair(&mut tx, &mut rx, now, &mut wire);
     let send = tx.stage(now, tx.binding(), spec, window).unwrap();
     let receive_spec = WindowSpec {
         direction: Direction::Receive,
@@ -310,6 +324,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert_eq!(mtu_attempts, 1);
     assert!(wire.is_empty());
     assert!(tx.lease(feedback_at).is_none());
+    assert!(tx_control.is_ready());
     assert!(tx.prepare(feedback_at, staged, next_position, &43).is_err());
 
     let binding = Binding {

@@ -99,7 +99,8 @@ async fn ready_pair_with_windows(
         let now = Instant::now();
         left.poll(now).map_err(host_error)?;
         right.poll(now).map_err(host_error)?;
-        if left_lane.is_ready() && right_lane.is_ready() {
+        if left.lease.is_some() && right.lease.is_some() {
+            assert!(left_lane.is_ready() && right_lane.is_ready());
             return Ok((left, right, control));
         }
         pulsebeam_runtime::select! {

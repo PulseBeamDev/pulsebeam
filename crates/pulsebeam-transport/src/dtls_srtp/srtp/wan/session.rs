@@ -137,8 +137,9 @@ impl Session {
         })
     }
 
-    pub fn selected(&self) -> bool {
-        self.path.is_some() && !self.closed
+    /// Capability agreement needs an authenticated exporter but no media lease.
+    pub fn control_ready(&self) -> bool {
+        self.path.is_some()
     }
 
     pub const fn is_closed(&self) -> bool {
@@ -207,7 +208,7 @@ impl Session {
         send: &mut Send<'_>,
     ) -> Result<SocketOutcome, Error> {
         self.advance(now)?;
-        if !self.selected() || !owner_control(bytes) {
+        if !self.control_ready() || !owner_control(bytes) {
             return Err(Error::Control);
         }
         match self.dtls.send_application_data(bytes) {
@@ -330,7 +331,13 @@ impl Session {
                             }
                             // A client must receive this answer and prove the full envelope
                             // before the server can get a directional lease of its own.
-                            Emission::Accept => self.confirm(),
+                            Emission::Accept => {
+                                if matches!(outcome,SocketOutcome::Accepted{bytes} if bytes==size)
+                                    || matches!(outcome, SocketOutcome::Unknown)
+                                {
+                                    self.confirm();
+                                }
+                            }
                             Emission::Probe(probe) => {
                                 if let (Some(path), SocketOutcome::Accepted { bytes }) =
                                     (&mut self.path, outcome)
@@ -367,16 +374,18 @@ impl Session {
                             }
                             _ => return Err(Error::Incompatible),
                         }
-                    } else if let Some(path) = &mut self.path {
-                        if owner_control(bytes) {
-                            if self.incoming_owner.is_none() && wire <= self.bootstrap_mtu {
-                                self.incoming_owner = Some(bytes.into());
-                            }
-                        } else {
-                            self.receipt = path
-                                .receive(self.now, self.binding, bytes, wire)
-                                .or(self.receipt);
+                    } else if owner_control(bytes) {
+                        // An owner datagram can overtake the accept. It cannot establish agreement.
+                        if self.path.is_some()
+                            && self.incoming_owner.is_none()
+                            && wire <= self.bootstrap_mtu
+                        {
+                            self.incoming_owner = Some(bytes.into());
                         }
+                    } else if let Some(path) = &mut self.path {
+                        self.receipt = path
+                            .receive(self.now, self.binding, bytes, wire)
+                            .or(self.receipt);
                     } else {
                         return Err(Error::Incompatible);
                     }

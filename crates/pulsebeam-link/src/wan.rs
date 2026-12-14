@@ -122,7 +122,6 @@ pub struct Driver<C, W> {
 struct ControlLane {
     state: Shared<Fence>,
     host: control::HostLane,
-    lease: Option<Lease>,
 }
 
 impl<C, W> Driver<C, W>
@@ -182,17 +181,13 @@ where
         )
     }
 
-    pub fn attach_control(&mut self) -> Result<PeerControl, Error> {
+    fn attach_control(&mut self) -> Result<PeerControl, Error> {
         if self.control.is_some() || self.session.is_closed() {
             return Err(Error::Scope);
         }
         let state = Shared::new(Fence::new(network::NOT_READY));
         let (peer, host) = control::pair(state.clone());
-        self.control = Some(ControlLane {
-            state,
-            host,
-            lease: None,
-        });
+        self.control = Some(ControlLane { state, host });
         Ok(peer)
     }
 
@@ -235,7 +230,7 @@ where
     /// Wake the socket owner for an ownership frame even when UDP is idle.
     pub async fn control_readable(&mut self) {
         if let Some(control) = &mut self.control
-            && control.lease.is_some()
+            && self.session.control_ready()
             && control.host.pending.is_none()
             && control.host.outgoing.readable().await
         {
@@ -246,9 +241,9 @@ where
 
     pub fn tick(&mut self, now: Instant, send: &mut Send<'_>) -> Result<(), Error> {
         let result = self.session.tick(now, send);
-        self.sync_control(now);
+        self.sync_control();
         result?;
-        if self.session.lease(now).is_none() {
+        if !self.session.control_ready() {
             return Ok(());
         }
         let Some(control) = &mut self.control else {
@@ -271,47 +266,31 @@ where
         if matches!(result, Ok(SocketOutcome::WouldBlock)) {
             lane.pending = Some(chunk);
         }
-        self.sync_control(now);
+        self.sync_control();
         match result {
             Ok(_) | Err(pulsebeam_transport::dtls_srtp::wan::session::Error::Control) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn sync_control(&mut self, now: Instant) {
-        let lease = self.session.lease(now);
-        if self.session.is_closed()
-            || self
-                .control
-                .as_ref()
-                .is_some_and(|control| control.lease.is_some() && control.lease != lease)
+    fn sync_control(&mut self) {
+        let frame = self.session.take_control();
+        if self.session.is_closed() {
+            self.close_control();
+        } else if self.session.control_ready()
+            && let Some(control) = &mut self.control
         {
-            if let Some(control) = self.control.take() {
-                control.state.store(network::CLOSED, Ordering::Release);
-            }
-            let _ = self.session.take_control();
-            return;
-        }
-        if let Some(control) = &mut self.control {
-            control.lease = lease;
-            control.state.store(
-                if lease.is_some() {
-                    network::READY
-                } else {
-                    network::NOT_READY
-                },
-                Ordering::Release,
-            );
-            if let Some(frame) = self.session.take_control()
-                && lease.is_some()
-            {
+            control.state.store(network::READY, Ordering::Release);
+            if let Some(frame) = frame {
                 let _ = control.host.incoming.try_send(frame);
             }
         }
     }
 
-    pub fn take_control(&mut self) -> Option<Box<[u8]>> {
-        self.session.take_control()
+    fn close_control(&mut self) {
+        if let Some(control) = self.control.take() {
+            control.state.store(network::CLOSED, Ordering::Release);
+        }
     }
 
     pub fn stage<P>(
@@ -456,9 +435,7 @@ where
         }
         self.binding = binding;
         self.windows.clear();
-        if let Some(control) = self.control.take() {
-            control.state.store(network::CLOSED, Ordering::Release);
-        }
+        self.close_control();
         true
     }
 
@@ -517,7 +494,7 @@ where
             .session
             .submit_media_with_reserve(now, prepared, reserve_bytes, send);
         if matches!(outcome, Submission::Dropped(_)) {
-            self.sync_control(now);
+            self.sync_control();
         }
         outcome
     }
@@ -568,14 +545,14 @@ where
         match classify(bytes, false) {
             PacketKind::Dtls => {
                 let result = self.session.receive(now, binding, bytes, send);
-                self.sync_control(now);
+                self.sync_control();
                 result?;
                 Ok(None)
             }
             // RFC 5761 excludes RTP PTs that overlap RTCP with marker set.
             PacketKind::RtpRtcp if matches!(bytes.get(1), Some(192..=223)) => {
                 let result = self.session.receive_feedback(now, binding, bytes);
-                self.sync_control(now);
+                self.sync_control();
                 let requests: Vec<_> = result?
                     .into_iter()
                     .filter_map(|request| {

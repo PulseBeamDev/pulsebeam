@@ -100,8 +100,14 @@ fn authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path() 
     server.tick(start, &mut wire.send(true)).unwrap();
     wire.deliver(start, &mut client, &mut server);
     assert!(!wire.drop_accept);
-    assert!(server.selected());
-    assert!(!client.selected());
+    assert!(server.control_ready());
+    assert!(!client.control_ready());
+    assert!(client.protector.is_some());
+    server
+        .send_control(start, &[1, 11, 1], &mut wire.send(true))
+        .unwrap();
+    wire.deliver(start, &mut client, &mut server);
+    assert!(client.take_control().is_none());
     assert_eq!(wire.probes, [0, 0]);
     assert!(server.lease(start).is_none());
     assert!(client.lease(start).is_none());
@@ -109,7 +115,7 @@ fn authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path() 
     let retry = start + RETRY;
     client.tick(retry, &mut wire.send(false)).unwrap();
     wire.deliver(retry, &mut client, &mut server);
-    assert!(server.selected() && client.selected());
+    assert!(server.control_ready() && client.control_ready());
     assert_eq!(wire.probes, [1, 1]);
     assert!(server.lease(retry).is_some());
     assert!(client.lease(retry).is_some());
@@ -1013,7 +1019,7 @@ fn reject_incompatible_peer(role: Role, revision_zero: bool) {
             _ => panic!("unexpected incompatible peer event"),
         }
     }
-    assert!(!wan.selected());
+    assert!(!wan.control_ready());
     assert!(wan.lease(now).is_none());
     assert_eq!(rejected_offer, wan_is_client);
     assert!(wan.take_control().is_none());
