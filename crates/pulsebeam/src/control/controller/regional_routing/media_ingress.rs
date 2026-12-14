@@ -62,7 +62,6 @@ struct Offer<'a> {
     permit: &'a [u8],
     issued_ms: u64,
     expires: Instant,
-    cursor: Option<&'a Lease>,
 }
 
 struct Group<'a> {
@@ -120,7 +119,6 @@ pub(super) fn plan<'a>(
             permit: &demand.permit,
             issued_ms: demand.issued_ms,
             expires: demand.expires,
-            cursor: None,
         };
         match groups.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -147,7 +145,6 @@ pub(super) fn plan<'a>(
             permit: &lease.permit,
             issued_ms: lease.issued_ms,
             expires: lease.permit_deadline,
-            cursor: Some(lease),
         };
         match groups.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -179,18 +176,24 @@ pub(super) fn plan<'a>(
             }
             let target = offer.source.origin?;
             children.retain(|lease| offer.source.same_window(lease.source));
-            let mut visited = offer
-                .cursor
+            // Permit freshness must not switch a shared route on every child
+            // renewal. Prefer the local route, then stable downstream order.
+            let cursor = if local.is_some_and(|demand| offer.source.same_window(demand.source)) {
+                None
+            } else {
+                Some(*children.first()?)
+            };
+            let mut visited = children
+                .iter()
+                .max_by_key(|lease| lease.visited.len())
                 .map_or_else(Vec::new, |lease| lease.visited.clone());
             visited.push(router.local);
             let budget = (HOPS + 1).checked_sub(u8::try_from(visited.len()).ok()?)?;
             let request = Request {
                 target,
-                border: offer.cursor.and_then(|lease| lease.border),
+                border: cursor.and_then(|lease| lease.border),
                 budget,
-                attempt: offer
-                    .cursor
-                    .map_or_else(|| attempt_for(target), |lease| lease.attempt),
+                attempt: cursor.map_or_else(|| attempt_for(target), |lease| lease.attempt),
                 payload: &[],
             };
             let pin_ingress = protect

@@ -1698,6 +1698,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         matches!(result.outcome,Some(wire::control_result::Outcome::Live(live)) if live.publication_id==track.publication_id)
     );
     assert!(session.wants_media(1));
+    assert!(session.receives_publication(1, &track.publication_id));
     assert!(
         matches!(session.take_lookup_changes().as_slice(),[change] if change.active && change.reference==1)
     );
@@ -1755,6 +1756,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert!(
         matches!(session.project_receiver(&work, &wrong_source), Err(error) if error.code == wire::FailureCode::ResourceGone as i32)
     );
+    assert!(!session.receives_publication(1, &wrong_source.source.as_str()));
     let projected = session
         .project_receiver(&work, &disabled_execution)
         .unwrap();
@@ -1775,6 +1777,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         ExecutionDisposition::Accepted
     ));
     assert!(!session.wants_media(1));
+    assert!(!session.receives_publication(1, &source_id.as_str()));
     assert!(
         matches!(session.take_lookup_changes().as_slice(),[change] if !change.active && change.reference==1)
     );

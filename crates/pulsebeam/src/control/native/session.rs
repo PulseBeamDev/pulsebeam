@@ -676,6 +676,20 @@ impl NativeSession {
         Ok(())
     }
 
+    pub(in crate::control) fn receives_publication(
+        &self,
+        reference: u64,
+        publication: &str,
+    ) -> bool {
+        self.lookup_interests.contains_key(&reference)
+            && self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
+                row.owned.as_ref().is_some_and(|owned| !owned.retired)
+                    && row
+                        .receiver_source()
+                        .is_some_and(|(_, track)| track.publication_id == publication)
+            })
+    }
+
     pub(in crate::control) fn wants_media(&self, reference: u64) -> bool {
         self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
             if row.owned.as_ref().is_none_or(|owned| owned.retired) {

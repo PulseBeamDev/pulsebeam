@@ -14,7 +14,7 @@ use crate::{
     control::{
         controller::{
             ControllerActor,
-            native_service::{MediaInterest, MediaInterestId},
+            native_service::{InterestOwner, MediaInterest, MediaInterestId},
             peer_ownership::relay::{self, wan_source::WanSourceWindow},
         },
         permissions::grant_kind,
@@ -169,16 +169,32 @@ impl Demand {
         {
             return false;
         }
-        self.owners.retain(|&owner, revision| {
-            actor.media_interest_matches(
-                owner,
-                *revision,
-                self.endpoint,
-                self.source.publisher.publication.kind(),
-                self.track,
-                wall,
-            )
+        let kind = self.source.publisher.publication.kind();
+        let current = |owner, revision| {
+            actor.media_interest_matches(owner, revision, self.endpoint, kind, self.track, wall)
+        };
+        // An exact receiver can install between signed replies. Its lookup
+        // may expire first, but neither the permit nor the grant is renewed here.
+        let mut installed = Vec::new();
+        self.owners.retain(|&owner, &mut revision| {
+            if current(owner, revision) {
+                return true;
+            }
+            if matches!(owner.1, InterestOwner::Read(_))
+                && let Some(receiver) = actor.installed_media_interest(
+                    owner.0,
+                    self.endpoint,
+                    kind,
+                    self.track,
+                    &self.descriptor.publication_id,
+                )
+                && current(receiver, revision)
+            {
+                installed.push((receiver, revision));
+            }
+            false
         });
+        self.owners.extend(installed);
         !self.owners.is_empty()
     }
 }

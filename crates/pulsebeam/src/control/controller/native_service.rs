@@ -377,6 +377,34 @@ impl ControllerActor {
             })
     }
 
+    pub(super) fn installed_media_interest(
+        &self,
+        connection: ConnectionId,
+        endpoint: EndpointKey,
+        kind: TrackKind,
+        track_id: TrackId,
+        publication: &str,
+    ) -> Option<MediaInterestId> {
+        let key = InterestKey::Exact(SourceLookupKey {
+            room: endpoint.room,
+            participant: endpoint.participant,
+            kind,
+            track_id,
+        });
+        let native = self.native_connections.get(&connection)?;
+        self.source_lookup_index
+            .by_source
+            .get(&key)?
+            .range((connection, 0)..=(connection, u64::MAX))
+            .find(|&&(_, reference)| {
+                native
+                    .handler
+                    .model
+                    .receives_publication(reference, publication)
+            })
+            .map(|&(_, reference)| (connection, InterestOwner::Resource(reference)))
+    }
+
     pub(super) fn media_interest_matches(
         &self,
         owner: MediaInterestId,
