@@ -1722,10 +1722,6 @@ mod internal {
 #[path = "node/transport_conformance.rs"]
 mod transport_conformance;
 
-#[cfg(all(test, feature = "sim"))]
-#[path = "node/link_conformance.rs"]
-mod link_conformance;
-
 #[cfg(test)]
 mod tests {
     // Convenience only: a test is not a shard, so nothing here is

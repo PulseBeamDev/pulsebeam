@@ -16,10 +16,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::{TrackRouteAction, new_shard_update};
-    use pulsebeam_link::{
-        DeliveryTag, FabricIngress, LinkControl, LinkTime, NetworkClass, NetworkPeer, NodeRouteKey,
-        PeerRole, SecretCredential,
-    };
+    use pulsebeam_link::{Destination, FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -37,31 +34,21 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         .install_track(publication, None, None, None);
     let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let credential = SecretCredential::generate().unwrap();
-    let association = link
-        .open_network(
-            NetworkPeer {
-                endpoint: "127.0.0.1:17001".parse().unwrap(),
-                expected_peer: credential.fingerprint(),
-                credential,
-                role: PeerRole::Initiator,
-                class: NetworkClass::Lan,
-            },
-            crate::link::ReverseCodec,
-        )
-        .unwrap();
+    let association = link.reserve_network_id().unwrap();
     let (port, _receiver) = link.create_port().unwrap();
-    let (binding, _) = link
-        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
-        .unwrap();
-    let (adjacent, _) = link
-        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
-        .unwrap();
-    let lifetime = || {
-        crate::link::wan_host::LiveBinding::without_refresh(
-            link.receive_port_cutoff(binding, port).unwrap(),
-        )
+    let mut bind = || {
+        link.bind_send(Destination::Local {
+            port,
+            tag: crate::link::delivery_tag(destination),
+        })
+        .unwrap()
+        .1
+        .local_cutoff()
+        .unwrap()
     };
+    let binding = bind();
+    let adjacent = bind();
+    let lifetime = || crate::link::wan_host::LiveBinding::without_refresh(binding.clone());
     let window = pulsebeam_core::fabric::wan::Window::new(
         Profile::Opus,
         1 << 32,
@@ -147,7 +134,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 timestamp: 0,
             },
             &[],
-            Box::<[u8]>::from([1]),
+            std::sync::Arc::<[u8]>::from([1]),
         )
         .unwrap()
     };
@@ -247,16 +234,14 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 ..packet().header()
             },
             &[],
-            Box::<[u8]>::from([2]),
+            std::sync::Arc::<[u8]>::from([2]),
         )
         .unwrap(),
     };
     let mut receipt = writer.stage_live_network_child(
         3,
         next,
-        crate::link::wan_host::LiveBinding::without_refresh(
-            link.receive_port_cutoff(adjacent, port).unwrap(),
-        ),
+        crate::link::wan_host::LiveBinding::without_refresh(adjacent),
     );
     assert_eq!(
         execution.runtime.offer_live_network(
@@ -1481,7 +1466,7 @@ fn packet(sequence: u32) -> OwnedPacket {
             timestamp: 24,
         },
         &[],
-        Box::from(&b"opaque"[..]),
+        std::sync::Arc::from(&b"opaque"[..]),
     )
     .unwrap()
 }
@@ -1613,12 +1598,12 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         .install_track(publication, None, Some(publisher), None);
     let emission = Emission::new(Profile::H264, &[]).unwrap();
     let packet = |sequence| {
-        let payload: Box<[u8]> = if sequence == 2 {
+        let payload: std::sync::Arc<[u8]> = if sequence == 2 {
             let mut bytes = vec![0x65; 1188];
             bytes[1187] = 0xa5;
-            bytes.into_boxed_slice()
+            bytes.into()
         } else {
-            Box::from(&b"opaque"[..])
+            std::sync::Arc::from(&b"opaque"[..])
         };
         FabricPacket::new(
             Header {

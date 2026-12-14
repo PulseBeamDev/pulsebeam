@@ -639,7 +639,7 @@ mod tests {
                         kind: dd,
                         value: &raw[..len],
                     }],
-                    Box::from(&b"opaque"[..]),
+                    std::sync::Arc::from(&b"opaque"[..]),
                 )
                 .unwrap();
                 fanout.offer(now, now, position.into(), packet).unwrap();

@@ -206,7 +206,7 @@ pub struct FabricPacket<P, E = Box<[u8]>> {
 }
 
 impl FabricPacket<&[u8]> {
-    fn copy_payload(self) -> FabricPacket<Box<[u8]>> {
+    fn copy_payload(self) -> OwnedPacket {
         FabricPacket {
             header: self.header,
             form: self.form,
@@ -278,6 +278,16 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
     }
 }
 
+/// Fanout can give one authenticated payload to independent destinations
+/// with different metadata and cutoff lifetimes.
+pub type OwnedPacket = FabricPacket<std::sync::Arc<[u8]>>;
+
+impl OwnedPacket {
+    pub fn shared_payload(&self) -> std::sync::Arc<[u8]> {
+        self.payload.clone()
+    }
+}
+
 pub type BorrowedPacket<'a> = FabricPacket<&'a [u8], &'a [u8]>;
 
 impl<'a> BorrowedPacket<'a> {
@@ -286,7 +296,7 @@ impl<'a> BorrowedPacket<'a> {
     }
 
     /// Move a validated borrowed image into owner-local immutable storage.
-    pub fn into_owned(self) -> FabricPacket<Box<[u8]>> {
+    pub fn into_owned(self) -> OwnedPacket {
         FabricPacket {
             header: self.header,
             form: self.form,

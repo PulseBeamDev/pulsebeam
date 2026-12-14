@@ -34,7 +34,7 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
                 timestamp: 1000,
             },
             dd.as_slice(),
-            Box::from([0xff, 0x00, 0x17]),
+            std::sync::Arc::from([0xff, 0x00, 0x17]),
         )
         .unwrap(),
         u64::from(position),
@@ -480,7 +480,7 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
                     timestamp: 1_000,
                 },
                 &[],
-                vec![7; bytes - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES].into_boxed_slice(),
+                vec![7; bytes - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES].into(),
             )
             .unwrap(),
             u64::from(sequence),

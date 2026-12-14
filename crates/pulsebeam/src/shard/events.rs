@@ -487,7 +487,7 @@ mod tests {
                     timestamp: 480,
                 },
                 &[],
-                Box::<[u8]>::from([0xf8, 0xff, 0xfe]),
+                std::sync::Arc::<[u8]>::from([0xf8, 0xff, 0xfe]),
             )
             .unwrap(),
         }

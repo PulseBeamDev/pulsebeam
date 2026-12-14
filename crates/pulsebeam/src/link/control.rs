@@ -164,25 +164,25 @@ mod tests {
     fn trusted_capability_reports_mailbox_backpressure_and_closure() {
         let (sender, mut receiver) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let control = Control::new(sender);
-        let mut links =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
-        let (port, _packets) = links.create_port().unwrap();
-        let (binding, _tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
-                port,
-                tag: pulsebeam_link::DeliveryTag::from_raw(0),
+        let room = ProjectRoomKey {
+            project: crate::entity::ProjectId::from_bytes([1; 16]),
+            room: crate::entity::RoomId::new("control").unwrap(),
+        };
+        let publication = crate::entity::ConnectionId::from_bytes([5; 16])
+            .fixture_publication(crate::entity::TrackKind::Video, "video");
+        let inspect = || {
+            control.submit(ControllerCommand::InspectMediaProtection {
+                room,
+                publication,
+                reply: oneshot::channel().0,
             })
-            .unwrap();
-        assert_eq!(control.request_unbind_send(binding), Ok(()));
-        assert_eq!(
-            control.request_unbind_send(binding),
-            Err(BindError::Capacity)
-        );
+        };
+        assert_eq!(inspect(), Ok(()));
+        assert_eq!(inspect(), Err(LinkError::Capacity));
         assert!(
-            matches!(receiver.try_recv(), Ok(ControllerCommand::UnbindLinkSend(UnbindSend(actual))) if actual == binding)
+            matches!(receiver.try_recv(),Ok(ControllerCommand::InspectMediaProtection{room:actual,publication:track,..}) if room==actual && publication==track)
         );
         drop(receiver);
-        assert_eq!(control.request_unbind_send(binding), Err(BindError::Closed));
+        assert_eq!(inspect(), Err(LinkError::Closed));
     }
 }

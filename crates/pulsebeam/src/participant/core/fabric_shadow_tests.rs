@@ -2785,7 +2785,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     const GCM_TAG: usize = 16;
     const RTX_OSN: usize = 2;
     const PAYLOAD_CAP: usize = WIRE_CAP as usize - RTP_HEADER - GCM_TAG - RTX_OSN;
-    let packets: Vec<(Box<[u8]>, bool)> = if filtered {
+    let packets: Vec<(std::sync::Arc<[u8]>, bool)> = if filtered {
         let mut source = crate::stock_rtc::PeerFixture::connected_video_with_rfc8888();
         assert!(matches!(
             source.native_media_srtp_profile(&source.sender_mid.clone()),
@@ -2804,7 +2804,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
         pulsebeam_core::h264::Packetizer::new(PAYLOAD_CAP)
             .packetize(&unit.data)
             .into_iter()
-            .map(|chunk| (chunk.payload.into_boxed_slice(), chunk.end_of_frame))
+            .map(|chunk| (chunk.payload.into(), chunk.end_of_frame))
             .collect()
     };
     let media = if filtered {
@@ -3063,7 +3063,7 @@ fn prove_filtered_dd_switch(
                 kind: ExtensionKind::DependencyDescriptor,
                 value: raw,
             }],
-            Box::from(payload),
+            std::sync::Arc::from(payload),
         )
         .unwrap()
     };
@@ -4434,7 +4434,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
                 timestamp,
             },
             &[],
-            Box::from(payload(sequence).as_slice()),
+            std::sync::Arc::from(payload(sequence).as_slice()),
         )
         .unwrap()
     };

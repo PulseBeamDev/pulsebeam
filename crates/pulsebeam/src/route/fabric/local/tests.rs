@@ -1,4 +1,7 @@
-use pulsebeam_core::{dd::DependencyDescriptorWriter, fabric::Header};
+use pulsebeam_core::{
+    dd::DependencyDescriptorWriter,
+    fabric::{FabricPacket, Header},
+};
 use slotmap::SlotMap;
 
 use super::*;
@@ -36,7 +39,7 @@ fn fresh_data_receive_anchor_advances_without_reopening_the_old_window() {
                 timestamp: 3,
             },
             &[],
-            Box::<[u8]>::from(&b"opaque"[..]),
+            std::sync::Arc::<[u8]>::from(&b"opaque"[..]),
         )
         .unwrap()
     };
@@ -137,7 +140,7 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
             kind: ExtensionKind::VideoOrientation,
             value: &[0],
         }],
-        Box::<[u8]>::from(&b"payload"[..]),
+        std::sync::Arc::<[u8]>::from(&b"payload"[..]),
     )
     .unwrap();
 
@@ -368,7 +371,7 @@ fn write_dd_test_packet(
             kind: ExtensionKind::DependencyDescriptor,
             value: &raw[..len],
         }],
-        Box::from(&b"opaque"[..]),
+        std::sync::Arc::from(&b"opaque"[..]),
     )
     .unwrap()
 }
@@ -819,7 +822,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
                 kind: dd,
                 value: &[0xc0, 0, 0],
             }],
-            vec![1; length].into_boxed_slice(),
+            vec![1; length].into(),
         )
         .unwrap();
         let packet = Packet::local(packet, position, now);

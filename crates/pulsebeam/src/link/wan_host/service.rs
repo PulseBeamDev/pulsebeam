@@ -7,9 +7,6 @@ use super::*;
 
 pub(crate) const MAX_EPOCH_WINDOWS: usize = 4096;
 
-#[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-mod tests;
-
 const LIMITS: wan::Limits = wan::Limits {
     active_windows: 128,
     epoch_windows: MAX_EPOCH_WINDOWS,

@@ -348,7 +348,7 @@ async fn send_data(
     receiver: &mut Links,
     [sender_peer, receiver_peer]: [NetworkId; 2],
     room: ProjectRoomKey,
-) -> (FabricPacket<Box<[u8]>>, NetworkId, fabric::wan::Window) {
+) -> (fabric::OwnedPacket, NetworkId, fabric::wan::Window) {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(5);
     let start = fabric::wan::Window::start_for(0x1_8000);
@@ -467,7 +467,7 @@ async fn send_data(
             timestamp: 1,
         },
         &[],
-        payload.to_vec().into_boxed_slice(),
+        std::sync::Arc::<[u8]>::from(payload.as_slice()),
     )
     .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start, packet.clone()));

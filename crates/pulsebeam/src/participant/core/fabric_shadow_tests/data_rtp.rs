@@ -256,7 +256,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
                 kind: ExtensionKind::DependencyDescriptor,
                 value: raw,
             }],
-            Box::<[u8]>::from([u8::from(marker), 77]),
+            std::sync::Arc::<[u8]>::from([u8::from(marker), 77]),
         )
         .unwrap();
         publisher.publish(fabric::Packet::local(image, sequence.into(), Instant::now()).into());
@@ -406,7 +406,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
                         timestamp: rtp.timestamp,
                     },
                     &[],
-                    Box::<[u8]>::from(rtp.payload),
+                    std::sync::Arc::<[u8]>::from(rtp.payload),
                 )
                 .unwrap(),
                 rtp.sequence.into(),

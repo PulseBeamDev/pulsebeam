@@ -11,8 +11,8 @@ use pulsebeam_core::{
         Qualified, SourceContext,
     },
     fabric::{
-        BorrowedPacket as PacketView, ExtensionKind, FabricPacket, MAJOR, Profile,
-        REGISTRY_REVISION, media_source::MediaIdentity, wan::OmissionRun,
+        BorrowedPacket as PacketView, ExtensionKind, MAJOR, Profile, REGISTRY_REVISION,
+        media_source::MediaIdentity, wan::OmissionRun,
     },
 };
 use pulsebeam_runtime::{
@@ -40,7 +40,7 @@ impl FabricBranchHandle {
     }
 }
 
-pub type OwnedPacket = FabricPacket<Box<[u8]>>;
+pub use pulsebeam_core::fabric::OwnedPacket;
 
 #[derive(Clone, Copy)]
 struct FrameReservation {

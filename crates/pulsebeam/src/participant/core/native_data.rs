@@ -89,7 +89,7 @@ impl DirectDataSource {
         at: Instant,
         events: &mut impl ParticipantSink,
     ) {
-        use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
+        use pulsebeam_core::fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile};
         let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
         if let Some(value) = packet.descriptor {
             extensions.push(Extension {
@@ -110,7 +110,7 @@ impl DirectDataSource {
             return;
         };
         let [a, b, c, d, ..] = position.to_le_bytes();
-        let Ok(image) = FabricPacket::new(
+        let Ok(image) = OwnedPacket::new(
             Header {
                 profile: Profile::Opaque,
                 sequence: u32::from_le_bytes([a, b, c, d]),
@@ -118,7 +118,7 @@ impl DirectDataSource {
                 timestamp: packet.timestamp,
             },
             &extensions,
-            Box::<[u8]>::from(packet.payload),
+            packet.payload.into(),
         ) else {
             return;
         };

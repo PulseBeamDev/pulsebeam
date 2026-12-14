@@ -725,222 +725,10 @@ impl Links {
     }
 }
 
-#[cfg(all(test, feature = "sim"))]
-#[path = "link_simulation.rs"]
-mod simulation;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pulsebeam_link::{LinkTime, SendErrorKind};
-
-    #[test]
-    fn network_provisioning_requires_a_host_and_rolls_back_full_host_admission() {
-        use pulsebeam_link::{LinkError, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
-        let credential = SecretCredential::generate().unwrap();
-        let peer = || NetworkPeer {
-            endpoint: "127.0.0.1:17001".parse().unwrap(),
-            expected_peer: credential.fingerprint(),
-            credential: credential.clone(),
-            role: PeerRole::Initiator,
-            class: NetworkClass::Lan,
-        };
-        let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _rx) = control.create_port().unwrap();
-        let (second_port, _second_rx) = control.create_port().unwrap();
-        let mut links = Links::new(control, vec![port, second_port], Instant::now());
-        assert_eq!(links.open_peer(peer()), Err(LinkError::Closed));
-        let (sender, mut installs) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-        links.set_host(sender);
-        let obsolete = peer().with_fabric_path(pulsebeam_link::FabricPath {
-            udp_payload_limit: 1200,
-            additional_overhead: 0,
-        });
-        assert_eq!(
-            links.open_peer(obsolete),
-            Err(LinkError::UnsupportedProfile)
-        );
-        assert!(links.peers.is_empty());
-        assert!(installs.try_recv().is_err());
-        let first = links.open_peer(peer()).unwrap();
-        assert_eq!(links.open_peer(peer()), Err(LinkError::AlreadyOpen));
-        links.close_peer(first);
-        // The closed driver's pending host command still occupies the one slot.
-        assert_eq!(links.open_peer(peer()), Err(LinkError::Capacity));
-        assert!(links.peers.is_empty());
-        drop(installs.try_recv().unwrap());
-        let replacement = links.open_peer(peer()).unwrap();
-        assert_ne!(first, replacement);
-
-        let address =
-            NodeRouteAddress::new(crate::route::RouteId::new(crate::id::ShardId::new(0), 1), 1);
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        let track = crate::entity::ConnectionId::from_bytes([5; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "network-source");
-        let action = TrackRouteAction::Reverse {
-            publication_id: track,
-        };
-        let (installed, wait) = oneshot::channel();
-        links.install_after(address, action, None, wait);
-        assert!(links.destinations(track, None).is_empty());
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        installed.send(()).unwrap();
-        let receive = links.bind_receive(replacement, vec![address]).unwrap();
-        assert!(links.receives.contains_key(&receive.binding));
-        let other_address =
-            NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(1), 2), 1);
-        let other_track = crate::entity::ConnectionId::from_bytes([5; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "other-source");
-        for other_action in [
-            TrackRouteAction::Forward {
-                publication_id: track,
-            },
-            TrackRouteAction::Reverse {
-                publication_id: other_track,
-            },
-        ] {
-            let (ack, wait) = oneshot::channel();
-            links.install_after(other_address, other_action, None, wait);
-            ack.send(()).unwrap();
-            assert_eq!(
-                links.bind_receive(replacement, vec![address, other_address]),
-                Err(pulsebeam_link::BindError::Closed)
-            );
-            let (ack, wait) = oneshot::channel();
-            links.retire_after(other_address, |_| wait);
-            let _ = ack.send(());
-            links.reap();
-        }
-
-        assert_eq!(
-            links.destinations(track, None),
-            vec![crate::link::ReceiveDestination {
-                address,
-                kind: crate::link::ReceiveKind::Reverse,
-            }]
-        );
-        let shard = ShardId::new(0);
-        let mut source = TrackPlanUpdate {
-            publication_id: track,
-            plan: Some(TrackPlan {
-                reverse_route: Some(address),
-                ..Default::default()
-            }),
-        };
-        assert!(links.prepare_plan(shard, &mut source).is_empty());
-        let (reverse_binding, mut reverse_plan) = links
-            .bind_reverse(shard, track, replacement, receive.address)
-            .unwrap();
-        assert!(matches!(
-            links.bind_reverse(shard, track, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Capacity)
-        ));
-        assert!(links.prepare_plan(shard, &mut reverse_plan).is_empty());
-        let reverse_tx = reverse_plan
-            .plan
-            .as_ref()
-            .unwrap()
-            .compiled_network_reverse
-            .as_ref()
-            .unwrap()
-            .tx
-            .clone();
-        let (_, mut restored) = links.remove_send(reverse_binding).unwrap();
-        assert!(links.prepare_plan(shard, &mut restored).is_empty());
-        let restored = restored.plan.unwrap();
-        assert!(restored.compiled_network_reverse.is_none());
-        assert!(restored.compiled_reverse.is_some());
-        assert!(restored.compiled_remote.is_empty());
-        let (reverse_cutoff, wait) = oneshot::channel();
-        links.retire_bindings_after(vec![reverse_binding], wait);
-        reverse_cutoff.send(()).unwrap();
-        links.reap();
-        let reverse_frame = ShardFrame::Reverse {
-            address,
-            packet: crate::participant::reverse::ReversePacket::keyframe(
-                None,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
-        };
-        assert_eq!(
-            reverse_tx
-                .try_send(reverse_frame, LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::Stale
-        );
-        let (next_binding, mut next_plan) = links
-            .bind_reverse(shard, track, replacement, receive.address)
-            .unwrap();
-        assert!(links.prepare_plan(shard, &mut next_plan).is_empty());
-        let tx = next_plan.plan.unwrap().compiled_network_reverse.unwrap().tx;
-        let mut withdrawal = TrackPlanUpdate {
-            publication_id: track,
-            plan: None,
-        };
-        let bindings = links.prepare_plan(shard, &mut withdrawal);
-        assert_eq!(bindings, vec![next_binding]);
-        let (cleared, wait) = oneshot::channel();
-        links.retire_bindings_after(bindings, wait);
-        links.reap();
-        let frame = || ShardFrame::Reverse {
-            address,
-            packet: crate::participant::reverse::ReversePacket::keyframe(
-                None,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
-        };
-        assert_eq!(
-            tx.try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::NotReady
-        );
-        cleared.send(()).unwrap();
-        links.reap();
-        assert_eq!(
-            tx.try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::Stale
-        );
-        assert!(matches!(
-            links.bind_reverse(shard, track, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Closed)
-        ));
-
-        let (retired, wait) = oneshot::channel();
-        links.retire_after(address, |_| wait);
-        links.reap();
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        assert!(links.retirements.iter().any(|(bindings, _, _)| {
-            bindings
-                .iter()
-                .any(|action| action.binding() == receive.binding)
-        }));
-        retired.send(()).unwrap();
-        links.reap();
-        assert!(links.retirements.is_empty());
-        assert!(links.destinations(track, None).is_empty());
-        let (failed, wait) = oneshot::channel();
-        links.install_after(address, action, None, wait);
-        drop(failed);
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        assert!(!links.installed.contains(&address));
-        links.close_peer(replacement);
-    }
 
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
@@ -982,12 +770,14 @@ mod tests {
             NodeRouteAddress::new(crate::route::RouteId::new(crate::id::ShardId::new(0), 1), 1);
         let compiled = links.compile(address);
         assert_eq!(compiled.tx, links.compile(address).tx);
-        let frame = || ShardFrame::Reverse {
-            address,
-            packet: crate::participant::reverse::ReversePacket::keyframe(
-                None,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
+        let frame = || {
+            ShardFrame::FabricRefresh(crate::route::fabric::ShardBinding {
+                destination: address,
+                publication: crate::entity::ConnectionId::from_bytes([5; 16])
+                    .fixture_publication(crate::entity::TrackKind::Video, "retired"),
+                origin: ShardId::new(0),
+                incarnation: std::num::NonZeroU64::MIN,
+            })
         };
         let (ack, wait) = oneshot::channel();
         links.retire_after(address, |_| wait);

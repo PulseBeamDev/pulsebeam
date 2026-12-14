@@ -11,10 +11,6 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 use crate::shard::worker::ShardFrame;
 
-#[cfg(test)]
-#[path = "host_tests.rs"]
-mod tests;
-
 const WORK: usize = 64;
 const BATCH: usize = 64;
 const PER_PEER_INBOUND: usize = BATCH;
@@ -182,11 +178,6 @@ impl Host {
             u64::try_from(instant.saturating_duration_since(self.origin).as_nanos())
                 .unwrap_or(u64::MAX),
         )
-    }
-
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(in crate::link) fn test_socket(&self) -> &pulsebeam_udp::UdpSocket {
-        &self.socket
     }
 
     pub(in crate::link) fn poll_at(&mut self, instant: Instant) -> std::io::Result<()> {

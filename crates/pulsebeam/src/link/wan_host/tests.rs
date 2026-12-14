@@ -427,7 +427,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             kind: dd,
             value: &[0xc0, 0, 0],
         }],
-        Box::<[u8]>::from([0x65, 1, 2, 3]),
+        std::sync::Arc::<[u8]>::from([0x65, 1, 2, 3]),
     )
     .unwrap();
     let omitted = OmissionRun::new(2);
@@ -584,6 +584,19 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let expires = now.checked_add(Duration::from_secs(2)).unwrap();
     let (installed, receipt) = oneshot::channel();
     let (report, mut active) = oneshot::channel();
+    let sibling = LiveNetworkChild {
+        destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
+        ..child
+    };
+    let (other_port, mut other) = control.create_port().unwrap();
+    let (_, other_tx) = control
+        .bind_send(LinkDestination::Local {
+            port: other_port,
+            tag: delivery_tag(sibling.destination),
+        })
+        .unwrap();
+    let (ready, other_receipt) = oneshot::channel();
+    ready.send(Some(sibling)).unwrap();
     let activity = ReceiveActivity::default();
     right.install(
         now,
@@ -593,11 +606,18 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             timing: None,
             activity: Some(activity.clone()),
             rtx: None,
-            children: vec![ChildInstall {
-                child,
-                tx: tx.clone(),
-                receipt,
-            }],
+            children: vec![
+                ChildInstall {
+                    child: sibling,
+                    tx: other_tx.clone(),
+                    receipt: other_receipt,
+                },
+                ChildInstall {
+                    child,
+                    tx: tx.clone(),
+                    receipt,
+                },
+            ],
             report,
         },
     );
@@ -619,7 +639,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
                 timestamp: 9000,
             },
             &[],
-            vec![0x65; len].into_boxed_slice(),
+            vec![0x65; len].into(),
         )
     };
     assert!(
@@ -671,6 +691,36 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
         let frame = frames.pop().unwrap();
         assert_eq!(frame.tag, delivery_tag(address));
+        if delta == 1 {
+            assert_eq!(other.try_recv_batch(&mut frames, 2), 1);
+            let copy = frames.pop().unwrap();
+            assert_eq!(copy.tag, delivery_tag(sibling.destination));
+            assert_eq!(copy.received_at, frame.received_at);
+            assert!(frame.received_at.wall.is_some());
+            let (
+                ShardFrame::FabricWanImage { image: first, .. },
+                ShardFrame::FabricWanImage { image: second, .. },
+            ) = (&frame.packet, &copy.packet)
+            else {
+                panic!("expected a single authenticated image on both destinations")
+            };
+            assert!(std::ptr::eq(
+                first.packet.payload(),
+                second.packet.payload()
+            ));
+            let full = (0..4096)
+                .find_map(|_| {
+                    other_tx
+                        .try_send(copy.packet.clone(), LinkTime::from_nanos(u64::MAX))
+                        .err()
+                })
+                .unwrap();
+            assert_eq!(full.kind, pulsebeam_link::SendErrorKind::Full);
+        } else {
+            other_tx.local_cutoff().unwrap().fence();
+            assert_eq!(other.try_recv_batch(&mut frames, 2), 0);
+            assert!(other.drop_counts().stale > 0);
+        }
         let expected = u64::try_from(sealed_len).unwrap();
         assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
         assert_eq!(right.socket.counters().received_bytes - received, expected);
@@ -950,7 +1000,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
                     kind: dd,
                     value: &[0xc0, 0, 0],
                 }],
-                vec![1; payload_len].into_boxed_slice(),
+                vec![1; payload_len].into(),
             )
             .unwrap()
         };

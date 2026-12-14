@@ -1,15 +1,13 @@
 use super::*;
 
-type Image = FabricPacket<Box<[u8]>>;
-
-impl MediaIdentity<Image> {
+impl MediaIdentity<OwnedPacket> {
     fn admit(
         &mut self,
         now: Instant,
         arrival: Instant,
         low: u16,
         input: Input<'_>,
-    ) -> Result<Admission<Image>, Rejected> {
+    ) -> Result<Admission<OwnedPacket>, Rejected> {
         self.accept(now, arrival, Position::LowSequence(low), input)
     }
 
@@ -19,7 +17,7 @@ impl MediaIdentity<Image> {
         arrival: Instant,
         position: Position,
         input: Input<'_>,
-    ) -> Result<Admission<Image>, Rejected> {
+    ) -> Result<Admission<OwnedPacket>, Rejected> {
         self.admit_with(
             now,
             arrival,
@@ -31,7 +29,7 @@ impl MediaIdentity<Image> {
     }
 }
 
-fn source(positions: u16, anchors: Anchors) -> MediaIdentity<Image> {
+fn source(positions: u16, anchors: Anchors) -> MediaIdentity<OwnedPacket> {
     MediaIdentity::new(
         Profile::H264,
         anchors,

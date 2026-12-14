@@ -3914,7 +3914,7 @@ mod wrong_owner_tests {
             .install_track(publication_id, None, None, None);
         let mut control =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        use pulsebeam_link::{Destination, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
+        use pulsebeam_link::Destination;
         let (port, _rx) = control.create_port().unwrap();
         let address = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 1), 1);
         let (_, tx) = control
@@ -3928,36 +3928,11 @@ mod wrong_owner_tests {
             tx,
             clock_origin: origin,
         };
-        let credential = SecretCredential::generate().unwrap();
-        let peer = control
-            .open_network(
-                NetworkPeer {
-                    endpoint: "127.0.0.1:17001".parse().unwrap(),
-                    expected_peer: credential.fingerprint(),
-                    credential,
-                    role: PeerRole::Initiator,
-                    class: NetworkClass::Wan,
-                },
-                crate::link::ReverseCodec,
-            )
-            .unwrap();
-        let (_, tx) = control
-            .bind_send(Destination::Network {
-                peer,
-                address: pulsebeam_link::NodeRouteKey::from_bytes([1, 0, 0, 0]),
-            })
-            .unwrap();
-        let reverse = crate::shard_update::CompiledRoute {
-            address: crate::route::NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
-            tx,
-            clock_origin: origin,
-        };
         let plan = crate::shard_update::TrackPlan {
             remote: vec![local.address],
             reverse_route: Some(local.address),
             compiled_remote: vec![local.clone()],
             compiled_reverse: Some(local.clone()),
-            compiled_network_reverse: Some(reverse),
             ..Default::default()
         };
         assert_eq!(
@@ -3975,7 +3950,6 @@ mod wrong_owner_tests {
         let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
         wrong.remote[0] = wrong_address;
         wrong.compiled_remote[0].address = wrong_address;
-        wrong.compiled_network_reverse = None;
         assert_eq!(
             core.execution
                 .apply_plan(&crate::shard_update::TrackPlanUpdate {

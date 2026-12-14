@@ -17,7 +17,9 @@ use arrayvec::ArrayVec;
 use crate::rtp_serial::{ExtensionError, extend_u16, extend_u32};
 
 use self::window::{MAX_POSITIONS, PositionError, Window};
-use super::{Extension, ExtensionKind, ExtensionWidth, FabricPacket, Header, Profile, WireError};
+use super::{
+    Extension, ExtensionKind, ExtensionWidth, FabricPacket, Header, OwnedPacket, Profile, WireError,
+};
 
 mod window;
 
@@ -172,8 +174,8 @@ impl<T: Clone> MediaIdentity<T> {
         arrival: Instant,
         position: Position,
         input: Input<'_>,
-        freeze: impl FnOnce(u64, FabricPacket<Box<[u8]>>) -> T,
-        image: impl FnOnce(&T) -> &FabricPacket<Box<[u8]>>,
+        freeze: impl FnOnce(u64, OwnedPacket) -> T,
+        image: impl FnOnce(&T) -> &OwnedPacket,
     ) -> Result<Admission<T>, Rejected> {
         if self.fenced {
             return Err(Rejected::Fenced);
@@ -328,7 +330,7 @@ impl<T: Clone> MediaIdentity<T> {
 impl CopyEvidence {
     fn observe(
         &mut self,
-        retained: &FabricPacket<Box<[u8]>>,
+        retained: &OwnedPacket,
         copy: &FabricPacket<&[u8]>,
         primary: bool,
     ) -> bool {

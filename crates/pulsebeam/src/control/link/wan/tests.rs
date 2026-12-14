@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use pulsebeam_core::{
-    fabric::{FabricPacket, Header, Profile},
+    fabric::{Header, OwnedPacket, Profile},
     identity::NodeId,
 };
 use pulsebeam_link::{LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
@@ -112,6 +112,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         (left, sender_lane, right, receiver_lane)
     };
     let (sender_peer, sender_lane, peer, mut receiver_lane) = initiate(&mut links);
+    let refused = links.reserve_wan_peer().unwrap();
+    assert!(matches!(
+        sender.open(outbound.clone(), refused, NonZeroU64::MIN, origin),
+        Err(pulsebeam_link::LinkError::Capacity)
+    ));
+    assert!(!links.is_wan_peer(refused));
+    links.close_peer(refused);
     let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
     let sender_task = pulsebeam_runtime::task::spawn(sender_host.run(shutdown.child_token()));
     let receiver_task = pulsebeam_runtime::task::spawn(receiver_host.run(shutdown.child_token()));
@@ -184,6 +191,15 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         Err(BindError::Closed)
     ));
     committed.send(()).unwrap();
+    let mut unknown = spec();
+    unknown
+        .live
+        .addresses
+        .push(NodeRouteAddress::new(RouteId::new(ShardId::new(0), 999), 1));
+    assert!(matches!(
+        links.stage_wan_live_receive(now, unknown, |_, _| panic!("partial receive installed")),
+        Err(BindError::Closed)
+    ));
     let mut wrong_ingress = spec();
     wrong_ingress.canonical_ingress = sender_peer;
     assert!(matches!(
@@ -312,7 +328,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let extended = deadline + Duration::from_secs(1);
     assert!(tx.renew(now, extended));
     assert_eq!(tx.expires(), extended);
-    let packet = FabricPacket::new(
+    let packet = OwnedPacket::new(
         Header {
             profile: Profile::Data,
             marker: true,
@@ -320,7 +336,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             timestamp: 0,
         },
         &[],
-        vec![0; 64].into_boxed_slice(),
+        vec![0; 64].into(),
     )
     .unwrap();
     let sent_at = Instant::now();
@@ -338,13 +354,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
 
     let at = |offset| {
-        FabricPacket::new(
+        OwnedPacket::new(
             Header {
                 sequence: packet.header().sequence + offset,
                 ..packet.header()
             },
             &[],
-            vec![1; 64].into_boxed_slice(),
+            vec![1; 64].into(),
         )
         .unwrap()
     };
@@ -636,13 +652,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     assert!(sender_lane.is_ready() && receiver_lane.is_ready());
-    let old_packet = FabricPacket::new(
+    let old_packet = OwnedPacket::new(
         Header {
             sequence: packet.header().sequence + 1,
             ..packet.header()
         },
         &[],
-        vec![0; 64].into_boxed_slice(),
+        vec![0; 64].into(),
     )
     .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start + 1, old_packet));
