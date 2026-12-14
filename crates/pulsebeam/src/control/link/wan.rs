@@ -163,8 +163,8 @@ impl Receive {
     // The host publishes one image, using its first live destination's cutoff.
     fn publication_input(&self) -> Option<(LiveInput, BindingCutoff)> {
         let live = self.live.as_ref()?;
-        let (_, tx) = self.bindings.iter().find(|(_, tx)| tx.is_live())?;
-        Some((live.input, tx.cutoff()?))
+        let (_, cutoff) = self.bindings.iter().find(|(_, cutoff)| cutoff.is_live())?;
+        Some((live.input, cutoff.clone()))
     }
 
     fn can_sample_projection(&self, now: Instant) -> bool {
@@ -197,7 +197,7 @@ impl Receive {
                         && let Some(evidence) = live.evidence
                         && now < self.expires()
                         && self.bindings.len() == live.addresses.len()
-                        && self.bindings.iter().all(|(_, tx)| tx.is_live())
+                        && self.bindings.iter().all(|(_, cutoff)| cutoff.is_live())
                     {
                         evidence.record("relay_installed", live.addresses.len());
                     }
@@ -210,7 +210,7 @@ impl Receive {
     }
 }
 
-type Local = (BindingId, LinkTx<ShardFrame>);
+type Local = (usize, BindingCutoff);
 
 impl WanPeer {
     fn allocate_label(&mut self) -> Result<NonZeroU32, BindError> {
@@ -237,11 +237,11 @@ impl WanPeer {
                 return false;
             }
             let expires = receive.expires();
-            receive.bindings.retain(|(binding, tx)| {
-                if now < expires && tx.is_live() {
+            receive.bindings.retain(|(_, cutoff)| {
+                if now < expires && cutoff.is_live() {
                     true
                 } else {
-                    control.unbind(*binding);
+                    control.unbind(cutoff.id());
                     false
                 }
             });
@@ -256,8 +256,8 @@ impl WanPeer {
 }
 
 fn unbind(control: &mut LinkControl<ShardFrame>, bindings: Vec<Local>) {
-    for (binding, _) in bindings {
-        control.unbind(binding);
+    for (_, cutoff) in bindings {
+        control.unbind(cutoff.id());
     }
 }
 
@@ -647,30 +647,23 @@ impl Links {
         self.control.unbind(cutoff.id());
     }
 
-    fn bind_wan_locals(&mut self, addresses: &[NodeRouteAddress]) -> Result<Vec<Local>, BindError> {
-        let ports = addresses
-            .iter()
-            .map(|address| {
-                self.ports
-                    .get(address.shard().index())
-                    .copied()
-                    .ok_or(BindError::Closed)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut bindings = Vec::with_capacity(ports.len());
-        for (&address, port) in addresses.iter().zip(ports) {
-            match self.control.bind_send(Destination {
-                port,
-                tag: crate::link::delivery_tag(address),
-            }) {
-                Ok(binding) => bindings.push(binding),
-                Err(error) => {
-                    unbind(&mut self.control, bindings);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(bindings)
+    fn bind_wan_local(
+        &mut self,
+        address: NodeRouteAddress,
+    ) -> Result<(LinkTx<ShardFrame>, BindingCutoff), BindError> {
+        let port = *self
+            .ports
+            .get(address.shard().index())
+            .ok_or(BindError::Closed)?;
+        let (binding, tx) = self.control.bind_send(Destination {
+            port,
+            tag: crate::link::delivery_tag(address),
+        })?;
+        let Some(cutoff) = tx.cutoff() else {
+            self.control.unbind(binding);
+            return Err(BindError::Closed);
+        };
+        Ok((tx, cutoff))
     }
 
     pub(in crate::control) fn stage_wan_live_receive(
@@ -755,7 +748,8 @@ impl Links {
                 .values()
                 .flat_map(|peer| peer.receives.values())
                 .filter(|receive| {
-                    now < receive.expires() && receive.bindings.iter().any(|(_, tx)| tx.is_live())
+                    now < receive.expires()
+                        && receive.bindings.iter().any(|(_, cutoff)| cutoff.is_live())
                 })
                 .filter_map(|receive| receive.live.as_ref())
                 .find(|live| {
@@ -782,7 +776,6 @@ impl Links {
                 }
             }
         };
-        let bindings = self.bind_wan_locals(&addresses)?;
         let input = LiveInput {
             ingress: FabricIngress {
                 association: network,
@@ -795,32 +788,38 @@ impl Links {
             emission: publisher.emission,
             window,
         };
-        let built = addresses
-            .iter()
+        let mut bindings = Vec::with_capacity(addresses.len());
+        let mut senders = Vec::with_capacity(addresses.len());
+        for (index, &address) in addresses.iter().enumerate() {
+            match self.bind_wan_local(address) {
+                Ok((tx, cutoff)) => {
+                    senders.push((address, tx));
+                    bindings.push((index, cutoff));
+                }
+                Err(error) => {
+                    unbind(&mut self.control, bindings);
+                    return Err(error);
+                }
+            }
+        }
+        let children = senders
+            .into_iter()
             .zip(&bindings)
-            .map(|(&destination, (_, tx))| {
+            .map(|((destination, tx), (_, cutoff))| {
                 let child = LiveNetworkChild { input, destination };
-                let cutoff = tx.cutoff().ok_or(BindError::Closed)?;
-                Ok(ChildInstall {
+                ChildInstall {
                     child,
-                    tx: tx.clone(),
+                    tx,
                     receipt: stage_child(
                         child,
                         wan_host::LiveBinding {
-                            cutoff,
+                            cutoff: cutoff.clone(),
                             source: publication.publisher().source(),
                         },
                     ),
-                })
+                }
             })
-            .collect::<Result<Vec<_>, BindError>>();
-        let children = match built {
-            Ok(children) => children,
-            Err(error) => {
-                unbind(&mut self.control, bindings);
-                return Err(error);
-            }
-        };
+            .collect();
         let (report, installed) = oneshot::channel();
         let Some(peer) = self.wan.get_mut(&network) else {
             unbind(&mut self.control, bindings);
@@ -923,7 +922,7 @@ impl Links {
                         && now < receive.expires()
                         && live.canonical_ingress == canonical
                         && receive.bindings.len() == live.addresses.len()
-                        && receive.bindings.iter().all(|(_, tx)| tx.is_live())
+                        && receive.bindings.iter().all(|(_, cutoff)| cutoff.is_live())
                         && live.addresses == addresses
                         && live.source.same_window(source)
                         && live.source.origin == source.origin
@@ -979,7 +978,7 @@ impl Links {
             }
             if now < expires.min(receive.expires())
                 && receive.bindings.len() == live.addresses.len()
-                && receive.bindings.iter().all(|(_, tx)| tx.is_live())
+                && receive.bindings.iter().all(|(_, cutoff)| cutoff.is_live())
                 && keep(
                     live.source,
                     live.rtx.is_some(),
@@ -1019,7 +1018,7 @@ impl Links {
             .is_some_and(|receive| {
                 receive.window == window
                     && now < receive.expires()
-                    && receive.bindings.iter().all(|(_, tx)| tx.is_live())
+                    && receive.bindings.iter().all(|(_, cutoff)| cutoff.is_live())
                     && receive.live.as_ref().is_some_and(|live| {
                         live.path.routed()
                             && live.rtx.is_some() == ordered
@@ -1057,7 +1056,7 @@ impl Links {
             && now < receive.expires()
             && receive.pending.is_none()
             && receive.bindings.len() == live.addresses.len()
-            && receive.bindings.iter().all(|(_, tx)| tx.is_live())
+            && receive.bindings.iter().all(|(_, cutoff)| cutoff.is_live())
             && live.addresses.iter().all(|&address| {
                 self.allows_live_scope(
                     live.canonical_ingress,
@@ -1278,15 +1277,14 @@ impl Links {
         (now < receive.expires()
             && receive.pending.is_none()
             && live.input == parent.input
-            && live.addresses.contains(&parent.destination)
             && self.allows_live_scope(
                 live.canonical_ingress,
                 live.source.room,
                 parent.input.publication,
                 parent.destination,
             )
-            && receive.bindings.iter().any(|(_, tx)| {
-                tx.is_live() && tx.delivery_tag() == crate::link::delivery_tag(parent.destination)
+            && receive.bindings.iter().any(|(index, cutoff)| {
+                cutoff.is_live() && live.addresses.get(*index) == Some(&parent.destination)
             }))
         .then_some(receive.expires())
     }
@@ -1343,17 +1341,11 @@ impl Links {
             position,
             expires,
         };
-        let bindings = self.bind_wan_locals(&[parent.destination])?;
-        let Some((tx, cutoff)) = bindings
-            .first()
-            .and_then(|(_, tx)| Some((tx, tx.cutoff()?)))
-        else {
-            unbind(&mut self.control, bindings);
-            return Err(BindError::Closed);
-        };
+        let (tx, cutoff) = self.bind_wan_local(parent.destination)?;
+        let bindings = vec![(0, cutoff.clone())];
         let install = ChildInstall {
             child,
-            tx: tx.clone(),
+            tx,
             receipt: stage_child(child, cutoff),
         };
         let (report, installed) = oneshot::channel();
@@ -1395,7 +1387,7 @@ impl Links {
             .filter(|receive| {
                 receive.repair == Some(child)
                     && now < receive.expires()
-                    && receive.bindings.iter().any(|(_, tx)| tx.is_live())
+                    && receive.bindings.iter().any(|(_, cutoff)| cutoff.is_live())
             })
         else {
             return Poll::Ready(None);
