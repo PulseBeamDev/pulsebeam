@@ -347,7 +347,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
 
     let mut reports = Vec::new();
     let mut at = recovery_at;
-    for slot in [4u8, 5] {
+    for slot in [4u8, 5, 6] {
         let data = [0x80, 0xe6, 0x80, slot, 1, 2, 3, 4, 5, 6, 7, 8, slot];
         let prepared = client
             .prepare_media(at, send_window, spec.start + u64::from(slot), &data)
@@ -362,7 +362,11 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         at += Duration::from_millis(10);
         reports.push(feedback_wire(&mut server, at));
     }
-    for (slot, report) in [5, 4].into_iter().zip(reports.iter().rev()) {
+    for (slot, report) in [6, 5, 4].into_iter().zip(reports.iter().rev()) {
+        if slot == 4 {
+            at += Duration::from_millis(501);
+            assert!(client.send_budget(at).is_none());
+        }
         client.receive_feedback(at, binding(true), report).unwrap();
         let input = client.history.send.observations();
         let received: Vec<_> = input
@@ -370,9 +374,16 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
             .iter()
             .filter(|entry| entry.received)
             .collect();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].packet.0, spec.start + slot);
-        assert_eq!(received[0].recovered, slot == 4);
+        if slot == 4 {
+            assert!(received.is_empty());
+            assert!(!input.fresh_network_feedback);
+            assert!(client.send_budget(at).is_none());
+        } else {
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].packet.0, spec.start + slot);
+            assert_eq!(received[0].recovered, slot == 5);
+            assert!(client.send_budget(at).is_some());
+        }
         assert_eq!(input.bytes_in_flight, 0);
         assert!(client.receive_feedback(at, binding(true), report).is_err());
     }
@@ -391,8 +402,8 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         .prepare_media(
             after_idle,
             send_window,
-            spec.start + 6,
-            &[0x80, 0xe6, 0x80, 6, 1, 2, 3, 4, 5, 6, 7, 8, 6],
+            spec.start + 7,
+            &[0x80, 0xe6, 0x80, 7, 1, 2, 3, 4, 5, 6, 7, 8, 7],
         )
         .unwrap();
     assert!(matches!(

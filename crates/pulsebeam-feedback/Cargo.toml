@@ -9,5 +9,8 @@ repository.workspace = true
 license.workspace = true
 description = "Bounded sans-I/O transport receipt and send accounting"
 
+[dependencies]
+pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
+
 [lints]
 workspace = true

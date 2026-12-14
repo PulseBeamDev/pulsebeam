@@ -296,21 +296,56 @@ impl Receiver {
         })
     }
 
-    /// Visit retained receipts in an issued report range in a single pass.
-    pub fn report_receipts(&self, report: ReportWindow) -> impl Iterator<Item = &Receipt> {
-        self.receipts
-            .iter()
-            .map(|entry| &entry.receipt)
-            .filter(move |receipt| {
-                report.epoch == self.epoch
-                    && report.version == self.version
-                    && receipt.space == report.space
-                    && receipt
-                        .packet
-                        .0
-                        .checked_sub(report.base.0)
-                        .is_some_and(|offset| offset < report.count as u64)
-            })
+    /// Serialize one independent receipt window in a single history pass.
+    pub fn encode_ccfb(
+        &self,
+        report: ReportWindow,
+        sender_ssrc: u32,
+        now: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        use pulsebeam_core::rtcp::ccfb::{self, ArrivalOffset, Status};
+        if self.config.order != ReportOrder::Independent
+            || report.version != self.version
+            || report.epoch != self.epoch
+            || self.deadline.is_none_or(|due| due > now)
+            || report.count == 0
+            || report.count > self.config.max_report_statuses
+        {
+            return Err(Error::StaleReport);
+        }
+        let ssrc = u32::try_from(report.space.0).map_err(|_| Error::WrongSpace)?;
+        let receipts = self.receipts.iter().filter_map(|entry| {
+            let receipt = entry.receipt;
+            if receipt.space != report.space {
+                return None;
+            }
+            let index = usize::try_from(receipt.packet.0.checked_sub(report.base.0)?).ok()?;
+            if index >= report.count {
+                return None;
+            }
+            let ecn = match receipt.ecn {
+                Some(Ecn::Ect1) => 1,
+                Some(Ecn::Ect0) => 2,
+                Some(Ecn::Ce) => 3,
+                _ => 0,
+            };
+            Some((
+                index,
+                Status::Received {
+                    ecn,
+                    arrival_offset: ArrivalOffset::from_delay(
+                        now.saturating_sub(receipt.arrived_at),
+                    ),
+                },
+            ))
+        });
+        let ticks = now.as_micros().saturating_mul(65_536) / 1_000_000;
+        let timestamp =
+            u32::try_from(ticks & u128::from(u32::MAX)).map_err(|_| Error::InvalidRange)?;
+        let begin =
+            u16::try_from(report.base.0 & u64::from(u16::MAX)).map_err(|_| Error::InvalidRange)?;
+        ccfb::encode(sender_ssrc, ssrc, begin, timestamp, report.count, receipts)
+            .map_err(|_| Error::InvalidRange)
     }
 
     /// The first retained receipt at or beyond the window base, even if beyond

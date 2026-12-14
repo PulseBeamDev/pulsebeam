@@ -1,5 +1,5 @@
 use super::*;
-use pulsebeam_core::rtp_serial::extend_u16;
+use pulsebeam_core::rtp_serial::{extend_feedback, extend_u16};
 use pulsebeam_feedback::{IndependentReport, SendFeedback, SendReport, SendStatus};
 
 impl SentHistory {
@@ -40,18 +40,16 @@ impl SentHistory {
                     || Some(u64::from(base_sequence)),
                     |newest| extend_u16(base_sequence, newest.0).ok(),
                 );
-                let reference = unambiguous_generation(
-                    i64::from(reference_time),
+                let reference = extend_feedback::<24>(
+                    reference_time,
                     self.sender
                         .receiver_reference_micros()
                         .map(|micros| micros / 64_000),
-                    1 << 24,
                 )
                 .and_then(|reference| reference.checked_mul(64_000));
-                let generation = unambiguous_generation(
-                    i64::from(feedback_count),
+                let generation = extend_feedback::<8>(
+                    u32::from(feedback_count),
                     self.sender.report_generation(),
-                    1 << 8,
                 );
                 let (Some(base), Some(reference_micros), Some(generation)) =
                     (base, reference, generation)
@@ -104,53 +102,19 @@ impl SentHistory {
                         || Some(u64::from(report.begin_sequence)),
                         |(newest, _)| extend_u16(report.begin_sequence, newest.0).ok(),
                     );
-                    let generation = unambiguous_generation(
-                        i64::from(report_timestamp),
+                    let generation = extend_feedback::<32>(
+                        report_timestamp,
                         anchor.and_then(|(_, generation)| generation),
-                        1 << 32,
                     );
                     let (Some(base), Some(generation)) = (base, generation) else {
                         self.sender
                             .reject_unmapped_feedback(epoch, report.statuses.len());
                         continue;
                     };
-                    let report_micros = generation.saturating_mul(1_000_000) / 65_536;
                     let statuses: Vec<_> = report
                         .statuses
                         .iter()
-                        .map(|status| match status {
-                            Rfc8888Status::NotReceived => SendStatus {
-                                received: false,
-                                arrival: None,
-                                ecn: None,
-                                hold: None,
-                            },
-                            Rfc8888Status::Received {
-                                ecn,
-                                arrival_offset,
-                            } => {
-                                let (arrival, hold) = match arrival_offset {
-                                    ArrivalOffset::Ticks(ticks) => {
-                                        let micros =
-                                            u64::from(*ticks).saturating_mul(1_000_000) / 1_024;
-                                        (
-                                            ReceiverTime::Micros(report_micros.saturating_sub(
-                                                i64::try_from(micros).unwrap_or(i64::MAX),
-                                            )),
-                                            Some(Duration::from_micros(micros)),
-                                        )
-                                    }
-                                    ArrivalOffset::OverRange => (ReceiverTime::OverRange, None),
-                                    ArrivalOffset::Unavailable => (ReceiverTime::Unavailable, None),
-                                };
-                                SendStatus {
-                                    received: true,
-                                    arrival: Some(arrival),
-                                    ecn: Some(ecn_mark(*ecn)),
-                                    hold,
-                                }
-                            }
-                        })
+                        .map(|&status| SendStatus::from_ccfb(generation, status))
                         .collect();
                     normalized.push((space, PacketId(base), generation, statuses));
                 }
@@ -170,14 +134,5 @@ impl SentHistory {
                 });
             }
         }
-    }
-}
-
-fn unambiguous_generation(value: i64, previous: Option<i64>, modulus: i64) -> Option<i64> {
-    let value = unwrap_near_signed(value, previous, modulus);
-    if previous.is_some_and(|previous| value.abs_diff(previous) == modulus.unsigned_abs() / 2) {
-        None
-    } else {
-        Some(value)
     }
 }

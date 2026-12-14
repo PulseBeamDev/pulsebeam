@@ -118,7 +118,26 @@ fn independent_spaces_preserve_report_order_and_explicit_retirement() {
         (first.space, first.base, first.count),
         (SpaceId(7), PacketId(70_000), 2)
     );
+    let encoded = receiver.encode_ccfb(first, 99, now).unwrap();
+    let packet = pulsebeam_core::packet::RtcpPacket::parse(&encoded).unwrap();
+    let report = pulsebeam_core::rtcp::ccfb::Report::parse(packet).unwrap();
+    let block = report.blocks().next().unwrap();
+    assert_eq!(
+        (report.sender_ssrc, block.ssrc, block.begin_sequence),
+        (99, 7, 4464)
+    );
+    let mut statuses = block
+        .statuses()
+        .map(|metric| crate::SendStatus::from_ccfb(i64::from(report.timestamp), metric));
+    let received = statuses.next().unwrap();
+    assert_eq!(received.ecn, Some(Ecn::Ce));
+    assert_eq!(received.hold, Some(Duration::from_micros(6835)));
+    assert!(!statuses.next().unwrap().received);
     receiver.accept(first, 1, now).unwrap();
+    assert_eq!(
+        receiver.encode_ccfb(first, 99, now),
+        Err(Error::StaleReport)
+    );
     let next = receiver.report(now).unwrap();
     assert_eq!(
         (next.space, next.base, next.count),

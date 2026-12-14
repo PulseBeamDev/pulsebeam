@@ -252,7 +252,7 @@ fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
 #[test]
 fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
     use feedback::Report;
-    use pulsebeam_core::rtcp::ccfb::{ArrivalOffset, Status};
+    use pulsebeam_core::rtcp::ccfb::{self, ArrivalOffset, Status};
 
     let plaintext = hex("8bcd00060a0b0c0d0506070880000003c0020000e000000012345678");
     let metrics = [
@@ -267,7 +267,14 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
         },
     ];
     assert_eq!(
-        Report::encode(REPORTER, SSRC, 0x8000, 0x12345678, &metrics),
+        ccfb::encode(
+            REPORTER.get(),
+            SSRC.get(),
+            0x8000,
+            0x12345678,
+            metrics.len(),
+            metrics.into_iter().enumerate()
+        ),
         Ok(plaintext.clone())
     );
     let report =
@@ -282,15 +289,19 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
         (0, ArrivalOffset::Ticks(0x1ffe)),
     ] {
         assert!(
-            Report::encode(
-                REPORTER,
-                SSRC,
+            ccfb::encode(
+                REPORTER.get(),
+                SSRC.get(),
                 0,
                 1,
-                &[Status::Received {
-                    ecn,
-                    arrival_offset
-                }]
+                1,
+                std::iter::once((
+                    0,
+                    Status::Received {
+                        ecn,
+                        arrival_offset
+                    }
+                ))
             )
             .is_err()
         );
@@ -310,23 +321,21 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
             Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&crossing).unwrap()),
             Err(SrtpError::InvalidPacket)
         ));
-        assert!(Report::encode(REPORTER, SSRC, begin, 0, &metrics[..1]).is_ok());
-        assert!(Report::encode(REPORTER, SSRC, begin, 0, &metrics[..2]).is_err());
+        assert!(feedback::validate(begin, 1).is_ok());
+        assert!(feedback::validate(begin, 2).is_err());
     }
 }
 
 #[test]
 fn feedback_is_encrypted_authenticated_and_separately_bounded() {
-    use feedback::{MAX_METRICS, Report};
-    use pulsebeam_core::rtcp::ccfb::Status;
-
     let (mut tx, mut rx) = peers();
-    let mut plaintext = Report::encode(
-        REPORTER,
-        SSRC,
+    let mut plaintext = pulsebeam_core::rtcp::ccfb::encode(
+        REPORTER.get(),
+        SSRC.get(),
         0x8000,
         1,
-        &[Status::NotReceived; MAX_METRICS],
+        feedback::MAX_METRICS,
+        std::iter::empty(),
     )
     .unwrap();
     // SRTCP has a 16-byte tag plus a four-byte index, not the RTP trailer.

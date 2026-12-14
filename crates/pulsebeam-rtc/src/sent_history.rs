@@ -12,7 +12,7 @@ use crate::{
     PacketFeedbackKind,
     congestion::{EcnMark as ControllerEcnMark, FeedbackSample, LossOrigin},
     connection::TransmitCommitContext,
-    rtcp::{ArrivalOffset, FeedbackBatch, FeedbackReport, Rfc8888Status, TwccStatus},
+    rtcp::{FeedbackBatch, FeedbackReport, TwccStatus},
     transport::{DatagramKind, PathEpoch, RtpService},
 };
 pub(crate) use pulsebeam_feedback::{Ecn as EcnMark, HistoryCounters, ReceiverTime, SentPacketId};
@@ -348,31 +348,8 @@ fn unwrap_forward(value: u16, previous: u64) -> Option<u64> {
     }
 }
 
-fn unwrap_near_signed(value: i64, reference: Option<i64>, modulus: i64) -> i64 {
-    let Some(reference) = reference else {
-        return value;
-    };
-    let base = reference.div_euclid(modulus).saturating_mul(modulus);
-    let candidate = base.saturating_add(value);
-    let half = modulus / 2;
-    if candidate.saturating_add(half) < reference {
-        candidate.saturating_add(modulus)
-    } else if candidate > reference.saturating_add(half) {
-        candidate.saturating_sub(modulus)
-    } else {
-        candidate
-    }
-}
-
-fn ecn_mark(value: u8) -> EcnMark {
-    match value {
-        0 => EcnMark::NotEct,
-        1 => EcnMark::Ect1,
-        2 => EcnMark::Ect0,
-        _ => EcnMark::Ce,
-    }
-}
-
+#[cfg(test)]
+use crate::rtcp::{ArrivalOffset, Rfc8888Status};
 mod feedback;
 #[cfg(test)]
 mod tests;

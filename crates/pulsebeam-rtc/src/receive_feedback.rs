@@ -155,7 +155,12 @@ impl ReceiveFeedback {
         let report = self.receiver.as_ref()?.report(elapsed)?;
         let encoded = match self.mode? {
             PacketFeedbackKind::TransportWide => self.twcc(elapsed, sender_ssrc, report),
-            PacketFeedbackKind::Rfc8888 => self.rfc8888(elapsed, sender_ssrc, report),
+            PacketFeedbackKind::Rfc8888 => self
+                .receiver
+                .as_ref()?
+                .encode_ccfb(report, sender_ssrc, elapsed)
+                .ok()
+                .map(|bytes| (bytes, report.count)),
         };
         let receiver = self.receiver.as_mut()?;
         let Some((bytes, count)) = encoded else {
@@ -254,43 +259,6 @@ impl ReceiveFeedback {
             return None;
         }
         Some((bytes, serialized))
-    }
-
-    fn rfc8888(
-        &self,
-        now: Duration,
-        sender_ssrc: u32,
-        window: ReportWindow,
-    ) -> Option<(Vec<u8>, usize)> {
-        let receiver = self.receiver.as_ref()?;
-        let ssrc = u32::try_from(window.space.0).ok()?;
-        let base = window.base.0;
-        use pulsebeam_core::rtcp::ccfb::{self, ArrivalOffset, Status};
-        let count = u16::try_from(window.count).ok()?;
-        base.checked_add(u64::from(count))?;
-        let metrics = (0..count).map(|offset| {
-            let sequence = base.saturating_add(u64::from(offset));
-            receiver.receipt(window.space, PacketId(sequence)).map_or(
-                Status::NotReceived,
-                |receipt| {
-                    let ecn = match receipt.ecn {
-                        Some(Ecn::Ect1) => 1,
-                        Some(Ecn::Ect0) => 2,
-                        Some(Ecn::Ce) => 3,
-                        _ => 0,
-                    };
-                    Status::Received {
-                        ecn,
-                        arrival_offset: ArrivalOffset::from_delay(
-                            now.saturating_sub(receipt.arrived_at),
-                        ),
-                    }
-                },
-            )
-        });
-        let timestamp = (now.as_micros().saturating_mul(65536) / 1_000_000) as u32;
-        let bytes = ccfb::encode(sender_ssrc, ssrc, base as u16, timestamp, metrics).ok()?;
-        Some((bytes, window.count))
     }
 }
 

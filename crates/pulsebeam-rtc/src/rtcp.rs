@@ -6,13 +6,12 @@ use crate::{
     transport::PathEpoch,
 };
 
+#[cfg(test)]
+pub(crate) use pulsebeam_core::rtcp::ccfb::ArrivalOffset;
 const MAX_FEEDBACK_STATUSES: usize = 8_192;
 const MAX_REPORT_RECEIPTS: usize = 256;
 use pulsebeam_core::rtcp::{FeedbackPacket, ReportBlock, TwccPacketStatus};
-pub(crate) use pulsebeam_core::rtcp::{
-    ccfb::{ArrivalOffset, Status as Rfc8888Status},
-    compound,
-};
+pub(crate) use pulsebeam_core::rtcp::{ccfb::Status as Rfc8888Status, compound};
 #[cfg(test)]
 use pulsebeam_core::{packet::RtcpPacket, rtcp::append_cname};
 
@@ -413,7 +412,8 @@ mod tests {
             reports[0].ssrc,
             reports[0].begin_sequence,
             *report_timestamp,
-            reports[0].statuses.iter().copied(),
+            reports[0].statuses.len(),
+            reports[0].statuses.iter().copied().enumerate(),
         )
         .unwrap();
         assert_eq!(round_trip, bytes);

@@ -12,6 +12,7 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
 rust_library(
     name = "pulsebeam-feedback",
     crate_root = "src/lib.rs",
+    deps = ["//crates/pulsebeam-core:pulsebeam-core-portable"],
     srcs = glob(["src/**/*.rs"]),
     edition = "2024",
     rustc_env_files = [":cargo_env"],

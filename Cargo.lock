@@ -3951,6 +3951,9 @@ dependencies = [
 [[package]]
 name = "pulsebeam-feedback"
 version = "0.3.2"
+dependencies = [
+ "pulsebeam-core",
+]
 
 [[package]]
 name = "pulsebeam-link"

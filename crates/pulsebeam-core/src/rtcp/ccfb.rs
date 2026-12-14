@@ -164,14 +164,16 @@ impl<'a> Report<'a> {
     }
 }
 
+/// Place sparse receipts directly into one zero-filled block. Offsets are
+/// relative to the start of the window, not wrapping wire sequence numbers.
 pub fn encode(
     sender_ssrc: u32,
     ssrc: u32,
     begin: u16,
     timestamp: u32,
-    metrics: impl ExactSizeIterator<Item = Status>,
+    count: usize,
+    metrics: impl Iterator<Item = (usize, Status)>,
 ) -> Result<Vec<u8>, PacketError> {
-    let count = metrics.len();
     if count > MAX_METRICS {
         return Err(PacketError::TooManyItems);
     }
@@ -186,15 +188,21 @@ pub fn encode(
     bytes.extend(ssrc.to_be_bytes());
     bytes.extend(begin.to_be_bytes());
     bytes.extend(count.to_be_bytes());
-    for metric in metrics.take(usize::from(count)) {
-        bytes.extend(metric.encode()?.to_be_bytes());
-    }
-    if !count.is_multiple_of(2) {
-        bytes.extend([0, 0]);
+    bytes.resize(size.saturating_sub(4), 0);
+    let (slots, _) = bytes
+        .get_mut(16..)
+        .ok_or(PacketError::InvalidLength)?
+        .as_chunks_mut::<2>();
+    for (index, metric) in metrics {
+        if index >= usize::from(count) {
+            return Err(PacketError::InvalidLength);
+        }
+        let slot = slots.get_mut(index).ok_or(PacketError::InvalidLength)?;
+        if *slot != [0, 0] {
+            return Err(PacketError::InvalidValue);
+        }
+        *slot = metric.encode()?.to_be_bytes();
     }
     bytes.extend(timestamp.to_be_bytes());
-    if bytes.len() != size {
-        return Err(PacketError::InvalidLength);
-    }
     Ok(bytes)
 }

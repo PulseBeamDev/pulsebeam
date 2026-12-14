@@ -39,27 +39,9 @@ impl<'a> Report<'a> {
     pub fn metrics(&self) -> impl ExactSizeIterator<Item = ccfb::Status> + 'a {
         self.block.statuses()
     }
-
-    pub fn encode(
-        sender_ssrc: NonZeroU32,
-        ssrc: NonZeroU32,
-        begin: u16,
-        timestamp: u32,
-        metrics: &[ccfb::Status],
-    ) -> Result<Vec<u8>, SrtpError> {
-        validate(begin, metrics.len())?;
-        ccfb::encode(
-            sender_ssrc.get(),
-            ssrc.get(),
-            begin,
-            timestamp,
-            metrics.iter().copied(),
-        )
-        .map_err(|_| SrtpError::InvalidPacket)
-    }
 }
 
-fn validate(begin: u16, count: usize) -> Result<(), SrtpError> {
+pub(super) fn validate(begin: u16, count: usize) -> Result<(), SrtpError> {
     if count > MAX_METRICS {
         return Err(SrtpError::OutputTooLarge);
     }

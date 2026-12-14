@@ -375,7 +375,33 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));
 
+    let first = tx.prepare(now, send, window.start, &41).unwrap();
+    assert!(matches!(
+        tx.submit(now, first, &mut capture(&mut wire)),
+        Submission::Accepted { .. }
+    ));
+    let (_, primary) = wire.pop_front().unwrap();
+    assert!(matches!(
+        rx.receive_with_decoder::<u8>(
+            now,
+            rx.binding(),
+            &primary,
+            None,
+            &mut capture(&mut wire),
+            |_, _, _| Err(CodecError::TooLarge),
+        ),
+        Err(Error::Codec(CodecError::TooLarge))
+    ));
     let at = now + Duration::from_millis(10);
+    rx.tick(at, &mut capture(&mut wire)).unwrap();
+    let (_, report) = wire.pop_front().unwrap();
+    tx.receive(at, tx.binding(), &report, &mut capture(&mut wire))
+        .unwrap();
+    assert_eq!(
+        tx.send_budget(at).unwrap().feedback_at,
+        at,
+        "local refusal cannot erase an authenticated hop receipt"
+    );
     assert!(
         rx.send_nack(at, receive, (0x8001, 0), &mut capture(&mut wire))
             .unwrap()
