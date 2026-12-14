@@ -3861,7 +3861,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 .get_mut(&mid)
                 .unwrap()
                 .leg
-                .set_wire_budget(if refused { 128 } else { 1200 });
+                .set_wire_budget(match picture {
+                    17 => 2, // 128 bytes for the entire staged picture.
+                    _ if refused => 128,
+                    _ => 1200,
+                });
             for (index, (template, start, end, marker)) in [
                 (base.clone(), true, false, false),
                 (base.clone(), false, true, temporal),
@@ -3919,7 +3923,24 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                         Some(0)
                     );
                 }
-                path.receiver().drain_direct_rtp(rx.clock.monotonic);
+                let deadline = path.receiver().drain_direct_rtp(rx.clock.monotonic);
+                if index == 0 && picture == 16 {
+                    let due = deadline.expect("partial picture owns an absolute deadline");
+                    pulsebeam_runtime::time::sleep_until(due).await;
+                    tx.clock.monotonic = due;
+                    rx.clock.monotonic = due;
+                    assert!(path.receiver().drain_direct_rtp(due).is_none());
+                }
+                if index == 0 && picture == 17 {
+                    assert!(deadline.is_some());
+                    // Larger writer capacity cannot enlarge an in-flight reservation.
+                    path.receiver()
+                        .media_egress
+                        .get_mut(&mid)
+                        .unwrap()
+                        .leg
+                        .set_wire_budget(1200);
+                }
                 if refused || picture == 19 && !marker {
                     assert_eq!(
                         path.receiver().media_egress[&mid].leg.projected_epoch(),

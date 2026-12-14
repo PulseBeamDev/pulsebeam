@@ -125,7 +125,8 @@ impl Inbox {
         unix_now: u64,
         owner: &mut super::Connection,
     ) -> Option<Instant> {
-        self.pictures.retain(|_, picture| now < picture.expires);
+        self.pictures
+            .retain(|_, picture| picture.live(now, unix_now));
         for _ in 0..8 {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
                 break;
@@ -151,11 +152,13 @@ impl Inbox {
                         .map_or(arrival, |due| arrival.min(due)),
                 );
             }
-            let (mid, sender) = match binding.output {
-                Output::Media { mid, sender } if owner.direct_sender_installed(mid, sender) => {
-                    (mid, sender)
+            let (leg, sender) = match binding.output {
+                Output::Media { mid, sender } => {
+                    let Some(leg) = owner.direct_sender(mid, sender) else {
+                        continue;
+                    };
+                    (leg, sender)
                 }
-                Output::Media { .. } => continue,
                 Output::Data(writer) => {
                     owner.write_direct_rtp_data(writer, &delivery.packet.image);
                     continue;
@@ -164,7 +167,7 @@ impl Inbox {
             if let Some(selector) = &mut binding.selected {
                 selected::deliver(
                     owner,
-                    (mid, sender, &binding.authority),
+                    (leg, sender, &binding.authority),
                     selector,
                     &mut self.pictures,
                     delivery,
@@ -202,7 +205,7 @@ impl Inbox {
             };
             if matches!(
                 owner.queue_bound_fabric_rtp(
-                    mid,
+                    leg.mid,
                     scope(delivery.authority.id()),
                     (position, &image, output),
                     None,

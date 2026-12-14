@@ -11,10 +11,10 @@ use crate::{
     fabric::{Dd, Delivery},
     participant::Connection,
     route::fabric::RtpSourceEncoding,
-    rtp::fabric_egress::OutputEvidence,
+    rtp::fabric_egress::{OutputEvidence, OutputLeg},
 };
 
-use super::{Match, Mid, scope};
+use super::{Match, scope};
 
 pub(in crate::participant) struct Selector {
     pub(super) encoding: RtpSourceEncoding,
@@ -40,6 +40,7 @@ impl Selector {
 pub(super) struct Picture {
     pub(super) authority: std::num::NonZeroU64,
     pub(super) expires: Instant,
+    remaining: usize,
     packets: Vec<Delivery>,
 }
 
@@ -51,12 +52,26 @@ fn proved_dd(delivery: &Delivery) -> Option<&Dd> {
 }
 
 impl Picture {
-    fn start(delivery: Delivery, expires: Instant) -> Self {
-        Self {
+    fn start(delivery: Delivery, leg: OutputLeg) -> Option<Self> {
+        // The staged images are shared. Reserve their canonical byte lengths
+        // per output, independently of RTC's final projected batch admission.
+        let bytes = leg
+            .max_wire_bytes
+            .checked_mul(RtcConnection::MAX_RTP_ADMISSION_BATCH)?;
+        Some(Self {
             authority: delivery.authority.id(),
-            expires,
+            expires: delivery.packet.live_deadline()?,
+            remaining: bytes.checked_sub(delivery.packet.image.rtp_plaintext_len())?,
             packets: vec![delivery],
-        }
+        })
+    }
+
+    pub(super) fn live(&self, now: Instant, unix_now: u64) -> bool {
+        now < self.expires
+            && self
+                .packets
+                .first()
+                .is_some_and(|first| first.authority.is_live_at(unix_now))
     }
 
     fn push(&mut self, packet: Delivery) -> bool {
@@ -82,6 +97,13 @@ impl Picture {
         let Some(expires) = packet.packet.live_deadline() else {
             return false;
         };
+        let Some(remaining) = self
+            .remaining
+            .checked_sub(packet.packet.image.rtp_plaintext_len())
+        else {
+            return false;
+        };
+        self.remaining = remaining;
         self.expires = self.expires.min(expires);
         self.packets.push(packet);
         true
@@ -144,13 +166,14 @@ impl Picture {
 
 pub(super) fn deliver(
     owner: &mut Connection,
-    (mid, sender, authority): (Mid, pulsebeam_rtc::SenderId, &Match),
+    (leg, sender, authority): (OutputLeg, pulsebeam_rtc::SenderId, &Match),
     selector: &mut Selector,
     pictures: &mut std::collections::BTreeMap<pulsebeam_rtc::SenderId, Picture>,
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
 ) {
+    let mid = leg.mid;
     let scope = scope(authority.id());
     let publication = authority.grant().publication();
     let encoding = selector.encoding;
@@ -183,10 +206,10 @@ pub(super) fn deliver(
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
     if wants_entry && starts && (picture.is_none() || belongs) {
-        let Some(expires) = delivery.packet.live_deadline() else {
+        let Some(start) = Picture::start(delivery, leg) else {
             return;
         };
-        pictures.insert(sender, Picture::start(delivery, expires));
+        pictures.insert(sender, start);
     } else if belongs {
         let Some(entry) = picture else {
             return;
@@ -270,8 +293,7 @@ pub(super) fn deliver(
         let target = desired?;
         let (next, projected) = entry.project(target, omitted)?;
         let target = target.index();
-        if now >= entry.expires
-            || !authority.is_live_at(unix_now)
+        if !entry.live(now, unix_now)
             || entry
                 .packets
                 .iter()

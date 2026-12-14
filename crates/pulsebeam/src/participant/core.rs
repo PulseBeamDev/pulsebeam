@@ -1405,14 +1405,13 @@ impl Connection {
         .then_some(target)
     }
 
-    pub(super) fn direct_sender_installed(
+    pub(super) fn direct_sender(
         &self,
         mid: Mid,
         sender: pulsebeam_rtc::SenderId,
-    ) -> bool {
-        self.media_egress
-            .get(&mid)
-            .is_some_and(|output| output.leg.sender() == Some(sender))
+    ) -> Option<crate::rtp::fabric_egress::OutputLeg> {
+        let leg = &self.media_egress.get(&mid)?.leg;
+        (leg.sender() == Some(sender)).then(|| leg.output())
     }
 
     pub(super) fn direct_selected_active(
