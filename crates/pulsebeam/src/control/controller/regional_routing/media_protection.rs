@@ -750,7 +750,7 @@ impl ReceiveLegs {
         };
         let matches = |leg: &Input<()>| {
             leg.hop.upstream.network == interest.parent.ingress.association
-                && Some(leg.ack.window) == interest.parent.window
+                && leg.ack.window == interest.parent.window
         };
         let other = match (matches(left), matches(right)) {
             (true, false) => right,

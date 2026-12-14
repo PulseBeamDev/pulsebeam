@@ -43,11 +43,18 @@ pub(crate) struct LiveNetworkChild {
     pub destination: NodeRouteAddress,
     pub publication: PublicationKey,
     pub incarnation: NonZeroU64,
-    pub major: u8,
-    pub revision: u8,
     pub sequence_anchor: u64,
     pub emission: local::Emission,
-    pub window: Option<pulsebeam_core::fabric::wan::Window>,
+    pub window: pulsebeam_core::fabric::wan::Window,
+}
+
+impl LiveNetworkChild {
+    pub(crate) fn valid_window(self) -> bool {
+        self.ingress.purpose == pulsebeam_link::FabricPurpose::Live
+            && self.window.profile() == self.emission.profile()
+            && self.window.emission() == self.emission.wire_profile().1
+            && self.window.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

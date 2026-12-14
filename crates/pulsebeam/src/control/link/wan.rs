@@ -406,7 +406,7 @@ impl Links {
         input: LiveNetworkChild,
         now: Instant,
     ) -> Option<Lineage> {
-        let window = input.window?;
+        let window = input.window;
         let receive = self
             .wan
             .get(&input.ingress.association)?
@@ -479,7 +479,7 @@ impl Links {
     ) -> Result<(BindingCutoff, wan_host::PendingTx), BindError> {
         self.reap();
         let upstream = input.ingress.association;
-        let window = input.window.ok_or(BindError::Closed)?;
+        let window = input.window;
         let receive = self
             .wan
             .get(&upstream)
@@ -808,10 +808,8 @@ impl Links {
                     publication: publisher.publication,
                     incarnation: publisher.incarnation,
                     sequence_anchor: source.sequence_anchor,
-                    major: fabric::MAJOR,
-                    revision: fabric::REGISTRY_REVISION,
                     emission: publisher.emission,
-                    window: Some(window),
+                    window,
                 };
                 let cutoff = tx.cutoff().ok_or(BindError::Closed)?;
                 Ok(ChildInstall {
@@ -1102,7 +1100,7 @@ impl Links {
             .wan
             .get(&parent.ingress.association)?
             .receives
-            .get(&parent.window?.ssrc())?;
+            .get(&parent.window.ssrc())?;
         let live = receive.live.as_ref()?;
         live.path.protected().then_some(live.source)
     }
@@ -1319,7 +1317,7 @@ impl Links {
         parent: LiveNetworkChild,
         now: Instant,
     ) -> Option<Instant> {
-        let window = parent.window?;
+        let window = parent.window;
         let receive = self
             .wan
             .get(&parent.ingress.association)?
@@ -1353,7 +1351,7 @@ impl Links {
         ) -> oneshot::Receiver<Option<MediaRepairChild>>,
     ) -> Result<MediaRepairChild, BindError> {
         self.reap();
-        let live = parent.window.ok_or(BindError::UnsupportedProfile)?;
+        let live = parent.window;
         if live.profile() == fabric::Profile::Data || !live.contains(position) {
             return Err(BindError::UnsupportedProfile);
         }

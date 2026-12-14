@@ -66,11 +66,9 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         destination,
         publication,
         incarnation: std::num::NonZeroU64::MIN,
-        major: pulsebeam_core::fabric::MAJOR,
-        revision: 0,
         sequence_anchor: 0,
         emission: Emission::new(Profile::Opus, &[]).unwrap(),
-        window: Some(window),
+        window,
     };
     let (mut writer, rx) = new_shard_update(shard);
     let mut updates = ShardUpdateApplication::new(shard, rx);
@@ -222,7 +220,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
             ..child.ingress
         },
-        window: Some(next_window),
+        window: next_window,
         ..child
     };
     let next_image = |position, sequence| {

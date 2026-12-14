@@ -291,26 +291,21 @@ impl WanHost {
         activity: Option<ReceiveActivity>,
     ) -> Result<LiveReceive, Error> {
         let first = destinations.first().ok_or(Error::Binding)?.child;
-        let window = first.window.ok_or(Error::Binding)?;
+        let window = first.window;
         let protected = activity.as_ref().is_some_and(|activity| activity.protected);
         if (protected
             && (window.profile() != pulsebeam_core::fabric::Profile::H264
                 || !first.emission.carries_video_dd()))
-            || window.profile() != first.emission.profile()
-            || window.emission() != first.emission.wire_profile().1
+            || !first.valid_window()
             || destinations.len() > MAX_BRANCHES
             || destinations.iter().enumerate().any(|(i, destination)| {
                 let child = destination.child;
                 child.ingress != first.ingress
                     || child.ingress.association != self.id
-                    || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
-                    || child.ingress.key.to_bytes() != window.ssrc().get().to_be_bytes()
-                    || child.window != Some(window)
+                    || child.window != window
                     || child.incarnation != first.incarnation
                     || child.publication != first.publication
                     || child.emission != first.emission
-                    || child.major != first.major
-                    || child.revision != first.revision
                     || child.sequence_anchor != first.sequence_anchor
                     || destination.tx.delivery_tag() != delivery_tag(child.destination)
                     || !destination.tx.is_live()
@@ -366,7 +361,7 @@ impl WanHost {
         {
             return Err(Error::Binding);
         }
-        let primary = child.parent.window.ok_or(Error::Binding)?;
+        let primary = child.parent.window;
         let parent = self
             .receives
             .get(&primary.ssrc())
@@ -583,7 +578,7 @@ impl WanHost {
         input: LiveNetworkChild,
         binding: pulsebeam_link::BindingId,
     ) -> Option<&mut LiveReceive> {
-        let window = input.window?;
+        let window = input.window;
         receives.get_mut(&window.ssrc()).filter(|route| {
             route.window.descriptor() == window
                 && route.destinations.iter().any(|destination| {
@@ -650,11 +645,7 @@ impl WanHost {
         if now >= miss.expires || !miss.downstream.is_live() {
             return;
         }
-        if !miss
-            .input
-            .window
-            .is_some_and(|window| window.contains(miss.position))
-        {
+        if !miss.input.window.contains(miss.position) {
             return;
         }
         #[cfg(feature = "sim")]

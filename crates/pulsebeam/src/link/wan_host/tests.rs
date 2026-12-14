@@ -583,11 +583,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         destination: address,
         publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
         incarnation: NonZeroU64::MIN,
-        major: 0,
-        revision: 0,
         sequence_anchor: 0,
         emission: Emission::new(Profile::H264, &[]).unwrap(),
-        window: Some(window),
+        window,
     };
     let mut now = Instant::now();
     let expires = now.checked_add(Duration::from_secs(2)).unwrap();
@@ -887,7 +885,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
             ..child.ingress
         },
-        window: Some(next_window),
+        window: next_window,
         ..child
     };
     let (_, tx) = control
@@ -1010,11 +1008,9 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         destination: address,
         publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
         incarnation: NonZeroU64::MIN,
-        major: 0,
-        revision: 0,
         sequence_anchor: start,
         emission: Emission::new(Profile::Vp9, &[dd]).unwrap(),
-        window: Some(window),
+        window,
     };
     let mut now = Instant::now();
     let expires = now + Duration::from_secs(2);

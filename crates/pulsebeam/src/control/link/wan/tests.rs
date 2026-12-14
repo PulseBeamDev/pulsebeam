@@ -288,7 +288,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             window: live_window
         }]
     );
-    assert_eq!(child.window, Some(live_window));
+    assert_eq!(child.window, live_window);
     assert_eq!(live_window.start(), start);
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);

@@ -160,12 +160,7 @@ impl BoundImport {
         // A prearmed window must carry a primary before taking over from a live parent.
         let replaces = |current: &RepairUpstream| {
             !current.cutoff.is_live()
-                || (observed
-                    && current
-                        .input
-                        .window
-                        .zip(input.window)
-                        .is_some_and(|(a, b)| a.start() < b.start()))
+                || (observed && current.input.window.start() < input.window.start())
         };
         if port.0.load().as_deref().is_none_or(replaces) {
             port.0.rcu(|current| {
@@ -362,7 +357,7 @@ impl ReceiveCommand {
 
     fn window(&self) -> Option<Window> {
         match self {
-            Self::Live { children, .. } => children.first()?.child.window,
+            Self::Live { children, .. } => Some(children.first()?.child.window),
             Self::MediaRepair { install, .. } => Some(install.child.window),
         }
     }

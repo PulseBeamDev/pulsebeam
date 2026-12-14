@@ -23,13 +23,11 @@ pub(crate) struct MediaRepairChild {
 
 impl MediaRepairChild {
     pub(crate) fn valid(self) -> bool {
+        let live = self.parent.window;
         self.parent.ingress.purpose == pulsebeam_link::FabricPurpose::Live
-            && self.parent.window.is_some_and(|live| {
-                live.profile() != Profile::Data
-                    && live.contains(self.position)
-                    && live.repair_window(self.position, self.window.ssrc()).ok()
-                        == Some(self.window)
-            })
+            && live.profile() != Profile::Data
+            && live.contains(self.position)
+            && live.repair_window(self.position, self.window.ssrc()).ok() == Some(self.window)
     }
 
     pub(crate) fn ingress(self) -> FabricIngress {

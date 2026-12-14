@@ -152,7 +152,6 @@ enum FabricIngress {
     Network {
         incarnation: NonZeroU64,
         emission: Emission,
-        sequence_anchor: u64,
         children: Vec<NetworkChild>,
         media_repairs: Vec<NetworkMediaRepair>,
         last_ingress: NonZeroU64,
@@ -792,18 +791,9 @@ impl ShardRuntime {
         let plan = track.plan.as_ref()?;
         let subscribers = &track.subscriptions;
         if !binding.cutoff.is_live()
-            || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
+            || !child.valid_window()
             || self.publication_id(target) != Some(child.publication)
-            || !child.window.map_or_else(
-                || child.emission.fits_registry(child.major, child.revision),
-                |window| {
-                    window.profile() == child.emission.profile()
-                        && window.emission() == child.emission.wire_profile().1
-                        && window.ssrc().get().to_be_bytes() == child.ingress.key.to_bytes()
-                },
-            )
-            || (!subscribers.iter().any(|entry| entry.subscriber.is_live())
-                && !(plan.wan_transit && child.window.is_some()))
+            || (!plan.wan_transit && !subscribers.iter().any(|entry| entry.subscriber.is_live()))
             || subscribers.len() > MAX_BRANCHES
         {
             return None;
@@ -832,7 +822,6 @@ impl ShardRuntime {
             let FabricIngress::Network {
                 incarnation,
                 emission,
-                sequence_anchor,
                 children,
                 last_ingress,
                 ..
@@ -842,12 +831,6 @@ impl ShardRuntime {
             };
             if *incarnation != child.incarnation
                 || *emission != child.emission
-                || (child.window.is_none()
-                    && child.emission.profile() != pulsebeam_core::fabric::Profile::Data
-                    && *sequence_anchor != child.sequence_anchor)
-                || children
-                    .iter()
-                    .any(|member| member.spec.window.is_some() != child.window.is_some())
                 || children
                     .iter()
                     .filter(|entry| entry.binding.cutoff.is_live())
@@ -857,7 +840,7 @@ impl ShardRuntime {
                         _ => true,
                     })
                 || binding.source.is_none()
-                    && (child.window.is_none() || !child.emission.supports_wan_video_projection())
+                    && !child.emission.supports_wan_video_projection()
                     && !destinations().all(|member| source.fanout.branch_for(member).is_some())
             {
                 return None;
@@ -899,7 +882,6 @@ impl ShardRuntime {
                     ingress: FabricIngress::Network {
                         incarnation: child.incarnation,
                         emission: child.emission,
-                        sequence_anchor: child.sequence_anchor,
                         children: vec![NetworkChild {
                             ingress: NonZeroU64::MIN,
                             spec: child,
@@ -944,10 +926,10 @@ impl ShardRuntime {
         })
     }
 
-    pub(super) fn is_windowed_network_fabric_source(&self, source: FabricSourceHandle) -> bool {
+    pub(super) fn has_live_network_child(&self, source: FabricSourceHandle) -> bool {
         self.fabric_sources.get(&source).is_some_and(|bound| {
             matches!(&bound.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|child| child.spec.window.is_some() && child.binding.cutoff.is_live()))
+                if children.iter().any(|child| child.binding.cutoff.is_live()))
         })
     }
 
@@ -1104,7 +1086,7 @@ impl ShardRuntime {
         let index = media_repairs.iter().position(|repair| {
             repair.child.ingress() == ingress
                 && repair.child.parent.destination == address
-                && repair.child.parent.window == Some(original.window)
+                && repair.child.parent.window == original.window
                 && repair.child.position == image.position
                 && original.expires <= repair.child.expires
                 && image.live(now)
@@ -1182,7 +1164,7 @@ impl ShardRuntime {
             .ok_or(Rejection::Binding)?;
         let input = child.spec;
         let parent = image.parent().ok_or(Rejection::Binding)?;
-        if input.window != Some(parent.window)
+        if input.window != parent.window
             || child.binding.cutoff.id() != parent.cutoff.id()
             || !image.live(now)
         {
@@ -1549,7 +1531,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
     ) -> Option<TrackHandle> {
         let bound = self.fabric_sources.get(&source)?;
-        (self.is_windowed_network_fabric_source(source)
+        (self.has_live_network_child(source)
             && bound.fanout.emission().supports_wan_video_projection())
         .then_some(bound.track)
     }
@@ -2339,15 +2321,13 @@ impl ShardRuntime {
             (live.find(|path| path.spec == input), Some(request))
         } else {
             let high = bound.fanout.live_sequence_anchor(now);
-            let path = live
-                .filter_map(|path| Some((path, path.spec.window?)))
-                .max_by_key(|(_, window)| {
-                    (
-                        high.is_some_and(|position| window.contains(position)),
-                        window.start(),
-                    )
-                })
-                .map(|(path, _)| path);
+            let path = live.max_by_key(|path| {
+                let window = path.spec.window;
+                (
+                    high.is_some_and(|position| window.contains(position)),
+                    window.start(),
+                )
+            });
             (path, None)
         };
         let Some(path) = path else { return };
@@ -2583,7 +2563,7 @@ impl ShardRuntime {
                     children, relays, ..
                 },
             ) => {
-                if !input.window.is_some_and(|window| window.contains(position)) {
+                if !input.window.contains(position) {
                     return None;
                 }
                 let child = children
@@ -2622,10 +2602,7 @@ impl ShardRuntime {
                 else {
                     return None;
                 };
-                if !route
-                    .input
-                    .window
-                    .is_some_and(|window| window.contains(lookup.position))
+                if !route.input.window.contains(lookup.position)
                     || !route.tx.covers(lookup.position)
                     || !relays.has_live_path(route, now)
                 {

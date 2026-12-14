@@ -565,11 +565,9 @@ mod tests {
                 publication: ConnectionId::from_bytes([7; 16])
                     .fixture_publication(TrackKind::Video, "camera"),
                 incarnation: NonZeroU64::MIN,
-                major: pulsebeam_core::fabric::MAJOR,
-                revision: 0,
                 sequence_anchor: 100,
                 emission,
-                window: Some(window),
+                window,
             },
             next: LiveNextHop {
                 peer,

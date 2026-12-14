@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use pulsebeam_core::{
-    fabric::{ExtensionKind, MAJOR, Profile, REGISTRY_REVISION, wan::Window},
+    fabric::{ExtensionKind, Profile, wan::Window},
     identity::NodeId,
 };
 use pulsebeam_link::{FabricIngress, FabricPurpose, LinkControl, LinkTime, NodeRouteKey};
@@ -253,11 +253,9 @@ impl Fixture {
                 destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
                 publication: leg.ack.publication,
                 incarnation: leg.ack.incarnation,
-                major: MAJOR,
-                revision: REGISTRY_REVISION,
                 sequence_anchor: leg.ack.sequence_anchor,
                 emission: leg.source.publisher.emission,
-                window: Some(leg.ack.window),
+                window: leg.ack.window,
             },
             branch: NonZeroU64::MIN,
             position: leg.ack.sequence_anchor,

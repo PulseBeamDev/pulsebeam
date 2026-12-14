@@ -97,10 +97,7 @@ impl RepairReceives {
                 return request.attempts < ATTEMPT_LIMIT
                     && request.allocate(actor, last_request, now);
             }
-            let Some(parent) = attempt.child.parent.window else {
-                request.retire(actor);
-                return false;
-            };
+            let parent = attempt.child.parent.window;
             let Some(link_deadline) = attempt
                 .child
                 .expires
@@ -144,9 +141,7 @@ impl Request {
             return false;
         };
         let interest = self.interest;
-        let Some(live) = interest.parent.window else {
-            return false;
-        };
+        let live = interest.parent.window;
         let demand = Demand {
             live: live.ssrc(),
             source: interest.parent.incarnation,
