@@ -102,13 +102,14 @@ pub fn packet_track(
     publisher: &mut DesiredState,
     reader: &mut DesiredState,
     source: TrackSelector,
+    clock: pulsebeam_agent_lite::native_lite::OpaqueClock,
     requirements: pulsebeam_agent_lite::native_lite::OpaqueRequirements,
 ) -> (LiteResource, LiteResource) {
     let label = source.track_id.clone();
     publisher.opaque_publications.push(OpaquePublication {
         label: label.clone(),
+        clock,
         requirements,
-        ..Default::default()
     });
     reader.opaque_subscriptions.push(OpaqueSubscription {
         source: source.clone(),
@@ -118,6 +119,34 @@ pub fn packet_track(
         LiteResource::DataPublication(label),
         LiteResource::DataSubscription(source),
     )
+}
+
+/// An application-defined block of signed samples, delta-coded independently
+/// so that a missing packet does not corrupt the next block.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Samples(pub [i16; 16]);
+
+impl Samples {
+    pub fn encode(&self) -> [u8; 32] {
+        let mut block = [0; 32];
+        let mut previous = 0;
+        for (chunk, sample) in block.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            chunk.copy_from_slice(&sample.wrapping_sub(previous).to_be_bytes());
+            previous = sample;
+        }
+        block
+    }
+
+    pub fn decode(block: &[u8]) -> Option<Self> {
+        let block: &[u8; 32] = block.try_into().ok()?;
+        let mut previous = 0_i16;
+        let mut samples = [0; 16];
+        for (sample, delta) in samples.iter_mut().zip(block.as_chunks::<2>().0) {
+            *sample = previous.wrapping_add(i16::from_be_bytes(*delta));
+            previous = *sample;
+        }
+        Some(Self(samples))
+    }
 }
 
 /// The caller maps sampling time. Only the destination owns the new RTP identity.

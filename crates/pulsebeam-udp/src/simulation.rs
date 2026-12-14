@@ -8,6 +8,35 @@ use std::{future::Future, pin::Pin};
 mod interfaces;
 pub use interfaces::{Interfaces, ReadWatch};
 
+type Observer = Box<dyn FnMut(SocketAddr, SocketAddr, &[u8])>;
+
+thread_local! {
+    static SUBMITTED: std::cell::RefCell<Option<Observer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Observe accepted datagrams, including each segment of an accepted GSO entry.
+/// The local bind can be wildcard. This is not a network delivery observation.
+#[must_use]
+pub struct SendWatch(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl SendWatch {
+    pub fn start(observe: impl FnMut(SocketAddr, SocketAddr, &[u8]) + 'static) -> io::Result<Self> {
+        SUBMITTED.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            *slot = Some(Box::new(observe));
+            Ok(Self(std::marker::PhantomData))
+        })
+    }
+}
+
+impl Drop for SendWatch {
+    fn drop(&mut self) {
+        SUBMITTED.take();
+    }
+}
+
 pub type Readiness<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
 
 pub struct Metadata {
@@ -148,6 +177,21 @@ impl Socket {
         }
         Ok(())
     }
+    fn submitted(&self, entry: &SendDatagram<'_>) {
+        SUBMITTED.with_borrow_mut(|slot| {
+            if let Some(observe) = slot {
+                let from = self.io.local_addr();
+                if let Some(segment) = entry.gso_segment_size {
+                    for bytes in entry.payload.chunks(usize::from(segment.get())) {
+                        observe(from, entry.destination, bytes);
+                    }
+                } else {
+                    observe(from, entry.destination, entry.payload);
+                }
+            }
+        });
+    }
+
     pub(crate) fn send_one(
         &mut self,
         entry: &SendDatagram<'_>,
@@ -160,6 +204,7 @@ impl Socket {
             }
             self.io
                 .submit_from(entry, source.ok_or(io::ErrorKind::InvalidInput)?)?;
+            self.submitted(entry);
             Ok(1)
         })
     }
@@ -171,6 +216,7 @@ impl Socket {
                 return Ok(0);
             };
             self.io.submit(entry)?;
+            self.submitted(entry);
             Ok(1)
         })
     }

@@ -77,7 +77,7 @@ pub(crate) struct MediaEgress {
     sender_report_time: Option<(Instant, Option<crate::SenderReportTime>)>,
     estimate_changed: Option<MediaPayloadBitrate>,
     next_rtcp: Instant,
-    rtcp_cursor: u64,
+    rtcp_round: Option<(u64, u64)>,
     offer_window_started: Instant,
     offered_bytes: u64,
     offered_rate: u64,
@@ -424,7 +424,7 @@ impl MediaEgress {
             next_rtcp: accepted_at
                 .checked_add(Duration::from_secs(1))
                 .unwrap_or(accepted_at),
-            rtcp_cursor: 0,
+            rtcp_round: None,
             offer_window_started: accepted_at,
             offered_bytes: 0,
             offered_rate: 0,
@@ -1844,7 +1844,7 @@ impl MediaEgress {
                             .map_or(timestamp, |previous| previous.max(timestamp)),
                     );
                 }
-                self.next_rtcp = at.checked_add(Duration::from_secs(1)).unwrap_or(at);
+                self.advance_reports(at, sender);
             }
             PendingTransmit::Padding {
                 sender, ssrc, twcc, ..
@@ -1891,9 +1891,7 @@ impl MediaEgress {
                 );
             }
             PendingTransmit::Padding { sender, .. } => self.consume_repair_index(sender),
-            PendingTransmit::Control { .. } => {
-                self.next_rtcp = at.checked_add(Duration::from_secs(1)).unwrap_or(at);
-            }
+            PendingTransmit::Control { sender, .. } => self.advance_reports(at, sender),
         }
         self.refresh_pacer_queue(at);
     }
@@ -2484,28 +2482,38 @@ impl MediaEgress {
         self.sender_report_time = Some((at, time));
     }
 
+    fn advance_reports(&mut self, at: Instant, sender: u64) {
+        if let Some((_, last)) = self.rtcp_round
+            && sender < last
+        {
+            self.rtcp_round = Some((sender + 1, last));
+        } else {
+            self.rtcp_round = None;
+            self.next_rtcp = at.checked_add(Duration::from_secs(1)).unwrap_or(at);
+        }
+    }
+
     fn prepare_rtcp(&mut self, at: Instant, transport: &mut Transport) -> Option<PrepareResult> {
-        let &sender_index = self
-            .rtcp_senders
-            .range((
-                std::ops::Bound::Excluded(self.rtcp_cursor),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .or_else(|| self.rtcp_senders.first())?;
+        // One sender per poll, one round per interval. Newly allocated sender
+        // keys cannot extend a round while its writer is blocked.
+        let &mut (first, last) = self
+            .rtcp_round
+            .get_or_insert((0, *self.rtcp_senders.last()?));
+        let Some(&sender_index) = self.rtcp_senders.range(first..=last).next() else {
+            self.advance_reports(at, last);
+            return None;
+        };
         let sender = self.senders.get(&sender_index)?;
         let projected = match self.sender_report_time {
             Some((observed, Some(time))) if observed == at => canonical_report(sender, time),
             _ => None,
         };
         let Some((timestamp, packet)) = projected else {
-            self.rtcp_cursor = sender_index;
-            self.next_rtcp = at.checked_add(Duration::from_secs(1)).unwrap_or(at);
+            self.advance_reports(at, sender_index);
             return None;
         };
         match transport.send_rtcp(&packet) {
             Ok(()) => {
-                self.rtcp_cursor = sender_index;
                 self.pending = Some(PendingTransmit::Control {
                     sender: sender_index,
                     timestamp,

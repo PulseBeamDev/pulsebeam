@@ -31,6 +31,12 @@ fn lite_opus_uses_negotiated_rtp_binding_and_timing() {
 }
 
 #[test]
+fn lite_opus_matches_opaque_across_workers() {
+    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
+    replay_scenario(host, Scenario::PairedAudio);
+}
+
+#[test]
 fn lite_mobility_replaces_failed_path_using_authenticated_placement() {
     run_media_witness(|_| Scenario::FailedPath);
 }
@@ -706,6 +712,7 @@ enum Scenario {
     WholeVp9,
     SpatialVp9Bandwidth(Box<SpatialVp9Bandwidth>),
     Opus,
+    PairedAudio,
     FailedPath,
     MixedOpus {
         host: std::net::IpAddr,
@@ -791,6 +798,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let shards = if matches!(
         scenario,
         Scenario::Topics { .. }
+            | Scenario::PairedAudio
             | Scenario::MixedOpus { .. }
             | Scenario::SpatialVp9Bandwidth(_)
             | Scenario::DdVideoTargets {
@@ -922,7 +930,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         if let Scenario::FailedPath = scenario {
             return super::lite::mobility::exchange(address, edge, &credential).await;
         }
-        super::lite::opus_exchange(address, &credential, &subscriber_token).await
+        super::lite::opus_exchange(address, &credential, &subscriber_token,matches!(scenario,Scenario::PairedAudio),edge).await
     }
     .await;
     shutdown.cancel();

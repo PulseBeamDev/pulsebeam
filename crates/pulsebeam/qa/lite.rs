@@ -21,6 +21,7 @@ use pulsebeam_agent_lite::{
 use pulsebeam_proto::{
     native_lite::{
         DirectionCapabilities, DirectionalCapabilities, ExtensionForm, OpaqueCapability,
+        OpaqueClock,
     },
     state as wire,
 };
@@ -377,16 +378,18 @@ impl Client {
         let directional = DirectionCapabilities {
             rtp,
             extension_forms: vec![ExtensionForm::Mixed, ExtensionForm::OneByte],
-            opaque: [
-                pulsebeam_proto::native_lite::OpaqueClock::Khz90,
-                pulsebeam_proto::native_lite::OpaqueClock::Khz48,
-            ]
-            .map(|clock_rate| OpaqueCapability {
-                clock_rate,
-                rtx_supported: true,
-                feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
-            })
-            .into(),
+            opaque: vec![
+                OpaqueCapability {
+                    clock_rate: OpaqueClock::Khz90,
+                    rtx_supported: true,
+                    feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
+                },
+                OpaqueCapability {
+                    clock_rate: OpaqueClock::Khz48,
+                    rtx_supported: false,
+                    feedback: vec!["ack ccfb".into()],
+                },
+            ],
         };
         let capabilities = DirectionalCapabilities {
             client_to_edge: directional.clone(),
