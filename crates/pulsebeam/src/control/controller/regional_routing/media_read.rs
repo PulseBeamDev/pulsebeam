@@ -153,6 +153,13 @@ pub(super) struct OwnerReads {
 }
 
 impl OwnerReads {
+    pub(super) fn withdraw_member(&mut self, member: Member) {
+        self.queued.retain(|(ticket, _)| ticket.from() != member);
+        self.pending
+            .retain(|pending| pending.ticket.from() != member);
+        self.replies.retain(|(ticket, _)| ticket.from() != member);
+    }
+
     pub(super) fn enqueue(&mut self, ticket: Ticket, get: Get) {
         if self.pending.len().saturating_add(self.queued.len()) < MAX_PENDING {
             self.queued.push((ticket, get));
@@ -244,8 +251,6 @@ impl OwnerReads {
                     ticket,
                     Reply {
                         id: get.id,
-                        // The empty proof has no installable descriptor or permit, so older
-                        // clients skip it like an unresolved row but still follow the cursor.
                         page: Some(Page {
                             next,
                             row: empty_confirmed.then(Row::empty_proof),

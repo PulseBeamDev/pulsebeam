@@ -200,7 +200,6 @@ pub(super) struct Routing {
     reads: BTreeMap<Member, Reads>,
     media_key: Option<ApiSigningKey>,
     media_owner: media_read::OwnerReads,
-    media_targets: Vec<Member>,
     media_client: media_client::Client,
     media_branches: media_branch::Leases,
     media_sends: media_branch::BranchSends,
@@ -391,7 +390,8 @@ impl Routing {
     fn withdraw_boot(&mut self, member: Member) {
         self.tree.withdraw_boot(member);
         self.reads.remove(&member);
-        self.media_targets.retain(|candidate| *candidate != member);
+        self.forwarding.withdraw_member(member);
+        self.media_owner.withdraw_member(member);
         self.inbox.retain(|(link, _)| link.member != member);
         self.media_client.withdraw_member(member);
         self.media_branches.withdraw_member(member);
@@ -421,16 +421,6 @@ impl Routing {
             .any(|candidate| candidate == member)
         {
             self.reads.entry(member).or_default();
-        }
-        self.media_targets
-            .retain(|old| old.node != member.node || *old == member);
-        if self.reads.contains_key(&member)
-            && self.tree.media_key(member).is_some()
-            && (self.protected_base_stream_bps.is_some()
-                || self.tree.region(member) != self.tree.region(self.local))
-            && !self.media_targets.contains(&member)
-        {
-            self.media_targets.push(member);
         }
         self.inbox
             .retain(|(link, _)| link.member.node != member.node || link.member == member);
@@ -635,14 +625,8 @@ impl Routing {
                 })
             });
         }
-        self.media_client.step(
-            actor,
-            &router,
-            &mut self.forwarding,
-            &self.media_targets,
-            now,
-            wall_now,
-        );
+        self.media_client
+            .step(actor, &router, &mut self.forwarding, now, wall_now);
         let protected_plans = self
             .media_branches
             .protected()
@@ -738,15 +722,9 @@ impl ControllerActor {
             .filter(|&member| member != local)
             .map(|member| (member, Reads::default()))
             .collect();
-        let media_targets = tree
-            .catalog_members()
-            .filter(|&member| {
-                member != local
-                    && tree.media_key(member).is_some()
-                    && (protected_base_stream_bps.is_some()
-                        || tree.region(member) != tree.region(local))
-            })
-            .collect();
+        let media_client = media_client::Client::new(
+            tree.media_read_slots(local, protected_base_stream_bps.is_some()),
+        );
         self.regional_routing = Some(Routing {
             local,
             tree,
@@ -761,8 +739,7 @@ impl ControllerActor {
             forwarding: Forwarding::default(),
             media_key: None,
             media_owner: media_read::OwnerReads::default(),
-            media_targets,
-            media_client: media_client::Client::default(),
+            media_client,
             media_branches: media_branch::Leases::default(),
             media_sends: media_branch::BranchSends::default(),
             media_receives: media_ingress::Receives::default(),
@@ -1004,10 +981,9 @@ impl ControllerActor {
         revision: u64,
         now: Instant,
     ) -> bool {
-        self.regional_routing.as_ref().is_none_or(|routing| {
-            routing.media_targets.is_empty()
-                || routing.media_client.empty_confirmed(owner, revision, now)
-        })
+        self.regional_routing
+            .as_ref()
+            .is_none_or(|routing| routing.media_client.empty_confirmed(owner, revision, now))
     }
 
     pub(super) fn drive_regional_routing(&mut self, now: Instant) {

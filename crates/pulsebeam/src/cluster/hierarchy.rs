@@ -336,6 +336,26 @@ impl RegionTree {
             .filter_map(|(_, member)| self.current(*member))
     }
 
+    /// A boot can disappear mid-scan. Its enrollment still occupies a slot
+    /// and cannot prove an empty result while the owner is unreachable.
+    pub(crate) fn media_read_slots(
+        &self,
+        local: Member,
+        include_local_region: bool,
+    ) -> Box<[NodeId]> {
+        let local_region = self.region(local);
+        self.members
+            .values()
+            .filter_map(|(region, member)| {
+                (member.catalog
+                    && member.media_key.is_some()
+                    && member.node != local.node
+                    && (include_local_region || Some(region.as_str()) != local_region))
+                    .then_some(member.node)
+            })
+            .collect()
+    }
+
     pub(crate) fn catalog_coverage_members(&self) -> impl Iterator<Item = Member> + '_ {
         self.members
             .values()

@@ -233,6 +233,7 @@ fn enrolled_roster_has_stable_policy_but_authorizes_only_admitted_boots() {
     assert_eq!(tree.discovery_key(enrolled), Some(pin));
     assert_eq!(tree.discovery_key(rebooted), Some(pin));
     assert_eq!(tree.catalog_members().count(), 0);
+    assert_eq!(&*tree.media_read_slots(local, false), &[enrolled.node]);
     assert_eq!(
         tree.catalog_coverage_members().collect::<Vec<_>>(),
         expected_coverage
@@ -250,6 +251,7 @@ fn enrolled_roster_has_stable_policy_but_authorizes_only_admitted_boots() {
     assert!(tree.adjacency(local, enrolled).is_none());
     assert!(tree.adjacency(local, rebooted).is_some());
     assert_eq!(tree.catalog_members().collect::<Vec<_>>(), [rebooted]);
+    assert_eq!(&*tree.media_read_slots(local, false), &[rebooted.node]);
     *expected_coverage
         .iter_mut()
         .find(|member| **member == enrolled)

@@ -25,6 +25,10 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
+    pub(super) fn from(self) -> Member {
+        self.link.member
+    }
+
     pub(super) fn live(self, now: Instant) -> bool {
         now < self.expires
     }
@@ -34,15 +38,10 @@ impl Ticket {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Return {
-    Local(Member),
-    Remote(Ticket),
-}
-
 struct Flight {
     next: Link,
-    origin: Return,
+    target: Member,
+    previous: Option<Ticket>,
     expires: Instant,
 }
 
@@ -174,6 +173,14 @@ impl<L: Links> Router<'_, L> {
 }
 
 impl Forwarding {
+    pub(super) fn withdraw_member(&mut self, member: Member) {
+        self.flights.retain(|_, flight| {
+            flight.target != member
+                && flight.next.member != member
+                && flight.previous.is_none_or(|ticket| ticket.from() != member)
+        });
+    }
+
     fn reserve(&mut self, now: Instant) -> Option<NonZeroU64> {
         self.flights.retain(|_, flight| now < flight.expires);
         (self.flights.len() < MAX_FLIGHTS).then_some(())?;
@@ -208,7 +215,8 @@ impl Forwarding {
             id,
             Flight {
                 next,
-                origin: Return::Local(owner),
+                target: owner,
+                previous: None,
                 expires,
             },
         );
@@ -243,7 +251,10 @@ impl Forwarding {
                     return Some(Arrival::Request(ticket, request.payload));
                 }
                 if self.flights.values().any(|flight| {
-                    now < flight.expires && matches!(flight.origin, Return::Remote(previous) if previous.link == from && previous.id == id)
+                    now < flight.expires
+                        && flight
+                            .previous
+                            .is_some_and(|previous| previous.link == from && previous.id == id)
                 }) {
                     return None;
                 }
@@ -254,7 +265,8 @@ impl Forwarding {
                     outgoing,
                     Flight {
                         next,
-                        origin: Return::Remote(ticket),
+                        target: request.target,
+                        previous: Some(ticket),
                         expires: ticket.expires,
                     },
                 );
@@ -265,9 +277,10 @@ impl Forwarding {
                 if now >= flight.expires || from != flight.next {
                     return None;
                 }
-                match self.flights.remove(&id)?.origin {
-                    Return::Local(owner) => Some(Arrival::Reply(owner, payload)),
-                    Return::Remote(ticket) => {
+                let flight = self.flights.remove(&id)?;
+                match flight.previous {
+                    None => Some(Arrival::Reply(flight.target, payload)),
+                    Some(ticket) => {
                         router.reply(ticket, payload, now);
                         None
                     }

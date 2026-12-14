@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use pulsebeam_core::identity::NodeId;
 use pulsebeam_proto::state::{Track, track::Kind};
 use pulsebeam_runtime::time::Instant;
 
@@ -63,6 +64,17 @@ impl Query {
             self.retry = Some(attempt.wrapping_add(1));
         } else {
             self.observe_page(false, None);
+        }
+    }
+
+    fn withdraw(&mut self, slot: usize) {
+        match self.target.cmp(&slot) {
+            std::cmp::Ordering::Less => (),
+            std::cmp::Ordering::Equal => {
+                self.after = None;
+                self.retry = None;
+            }
+            std::cmp::Ordering::Greater => self.empty = false,
         }
     }
 
@@ -224,6 +236,7 @@ fn allows(
 
 #[derive(Default)]
 pub(super) struct Client {
+    targets: Box<[NodeId]>,
     after: Option<MediaInterestId>,
     ready: VecDeque<Query>,
     flights: BTreeMap<NonZeroU64, Flight>,
@@ -236,8 +249,27 @@ pub(super) struct Client {
 }
 
 impl Client {
+    pub(super) fn new(targets: Box<[NodeId]>) -> Self {
+        Self {
+            targets,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn withdraw_member(&mut self, member: Member) {
-        self.flights.retain(|_, flight| flight.target != member);
+        let Some(slot) = self.targets.iter().position(|node| *node == member.node) else {
+            return;
+        };
+        for query in &mut self.ready {
+            query.withdraw(slot);
+        }
+        self.flights.retain(|_, flight| {
+            if flight.target == member {
+                return false;
+            }
+            flight.query.withdraw(slot);
+            true
+        });
         self.demand.retain(|(owner, _), _| *owner != member);
         self.attempts.remove(&member);
         self.changed
@@ -254,9 +286,10 @@ impl Client {
         revision: u64,
         now: Instant,
     ) -> bool {
-        self.empty
-            .get(&owner)
-            .is_some_and(|(interest, expires)| revision == interest.authorization && now < *expires)
+        self.targets.is_empty()
+            || self.empty.get(&owner).is_some_and(|(interest, expires)| {
+                revision == interest.authorization && now < *expires
+            })
     }
 
     fn finish(&mut self, actor: &ControllerActor, query: Query, now: Instant) {
@@ -371,7 +404,6 @@ impl Client {
         actor: &ControllerActor,
         router: &Router<'_, impl Links>,
         forwarding: &mut Forwarding,
-        targets: &[Member],
         now: Instant,
         wall: SystemTime,
     ) {
@@ -384,7 +416,7 @@ impl Client {
         });
         self.demand
             .retain(|_, demand| demand.refresh(actor, now, wall));
-        if targets.is_empty() {
+        if self.targets.is_empty() {
             return;
         }
         self.flights.retain(|_, flight| {
@@ -432,8 +464,13 @@ impl Client {
             let Some(interest) = query.interests.first() else {
                 continue;
             };
-            let Some(&target) = targets.get(query.target) else {
+            let Some(&node) = self.targets.get(query.target) else {
                 self.finish(actor, query, now);
+                continue;
+            };
+            let Some(target) = router.tree.current_member(node) else {
+                query.observe_page(false, None);
+                self.ready.push_back(query);
                 continue;
             };
             let Some(id) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
@@ -536,6 +573,18 @@ mod tests {
         complete.observe_page(true, None);
         assert_eq!(complete.target, 2);
         assert!(complete.empty);
+
+        complete.withdraw(0);
+        assert!(
+            !complete.empty,
+            "a previous boot cannot certify an empty slot"
+        );
+        let mut paging = query();
+        paging.observe_page(true, after);
+        paging.withdraw(1);
+        assert_eq!(paging.after, after);
+        paging.withdraw(0);
+        assert_eq!(paging.after, None, "continuations are boot-scoped");
 
         let mut stalled = query();
         stalled.observe_page(true, after);

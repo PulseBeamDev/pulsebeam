@@ -145,15 +145,29 @@ fn inconsistent_local_routes_run_out_of_budget_without_forking() {
             .is_none()
     );
     let bytes = relay.links.take(target);
-    let mut forwarding = Forwarding::default();
-    let arrival = forwarding.receive(
+    let arrival = Forwarding::default().receive(
         &destination,
         destination.links.link(b).unwrap(),
         &bytes,
         retry,
     );
-    let Some(Arrival::Request(_, payload)) = arrival else {
+    let Some(Arrival::Request(ticket, payload)) = arrival else {
         panic!("the repaired next hop should reach the owner");
     };
     assert_eq!(payload, b"query");
+    assert!(destination.reply(ticket, b"row", retry));
+    let reply = destination.links.take(b);
+    forwarding[1].withdraw_member(c);
+    assert!(
+        forwarding[1]
+            .receive(relay, relay.links.link(target).unwrap(), &reply, retry)
+            .is_none()
+    );
+    let delayed = relay.links.take(a);
+    forwarding[0].withdraw_member(target);
+    assert!(
+        forwarding[0]
+            .receive(start, start.links.link(b).unwrap(), &delayed, retry)
+            .is_none()
+    );
 }
