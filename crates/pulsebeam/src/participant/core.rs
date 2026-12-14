@@ -697,10 +697,15 @@ impl Connection {
 
     fn update_downstream_allocations(&mut self, now: Instant) -> bool {
         let receivers = &self.native_receivers;
-        self.downstream
+        let changed = self
+            .downstream
             .update_allocations(now, |output, publication| {
                 receivers.video_source(output, publication)
-            })
+            });
+        if let Some(inbox) = &self.direct_rtp {
+            inbox.publish_viewers(self, now, native_data::unix_now());
+        }
+        changed
     }
 
     fn refresh_video(&mut self, now: Instant, request: Option<crate::media::KeyframeRequest>) {
@@ -996,10 +1001,6 @@ impl Connection {
         self.downstream
             .video
             .allows_fabric_encoding(mid, source, selected, active)
-    }
-
-    pub(crate) fn wan_allowed_targets(&self, track: TrackHandle, now: Instant) -> Option<u32> {
-        self.downstream.video.wan_allowed_targets(track, now)
     }
 
     pub(crate) fn whep_rtp_output(
@@ -1405,21 +1406,14 @@ impl Connection {
         deadline
     }
 
-    pub(crate) fn viewer_projection(
+    pub(super) fn viewer_projection(
         &self,
-        track: TrackHandle,
-        source: &crate::fabric::Source,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        binding: &super::direct_rtp::Binding,
         now: Instant,
+        unix_now: u64,
     ) -> Option<crate::route::fabric::target_demand::Projection> {
-        let binding = self.direct_rtp.as_ref()?.binding(
-            grant.publication(),
-            grant.target().receiver,
-            None,
-        )?;
-        if !binding.authority.covers(source, grant)
-            || !self.fabric_io_authorized()
-            || !binding.authority.is_live_at(native_data::unix_now())
+        if !self.fabric_io_authorized()
+            || !binding.authority.is_live_at(unix_now)
             || !self.direct_native_rtp_active(&binding.authority)
         {
             return None;
@@ -1427,11 +1421,11 @@ impl Connection {
         let Some(selector) = &binding.selected else {
             return Some(crate::route::fabric::target_demand::Projection::Whole);
         };
-        let target =
-            self.direct_selected_target(binding.output.key(), grant.publication(), None)?;
+        let publication = binding.authority.grant().publication();
+        let target = self.direct_selected_target(binding.output.key(), publication, None)?;
         Some(selector.demand(
             pulsebeam_core::dd::evidence::DecodeTarget::new(target)?,
-            self.wan_allowed_targets(track, now),
+            self.downstream.video.wan_allowed_targets(publication, now),
         ))
     }
 

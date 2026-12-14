@@ -15,7 +15,7 @@ use crate::route::fabric::target_demand::Projection;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 const SAMPLE_LIFETIME: Duration = Duration::from_millis(350);
 
-pub(super) type Receipt = oneshot::Receiver<Option<Projection>>;
+type Receipt = oneshot::Receiver<Option<Projection>>;
 
 #[derive(Default)]
 pub(super) struct ProjectionTx {
@@ -28,7 +28,7 @@ pub(super) struct ProjectionTx {
 
 struct Sample {
     expires: Instant,
-    receipts: Vec<Receipt>,
+    receipt: Option<Receipt>,
     projection: Option<Projection>,
     attempted: bool,
 }
@@ -38,17 +38,19 @@ impl ProjectionTx {
         let Some(sample) = self.sample.as_mut().filter(|sample| !sample.attempted) else {
             return false;
         };
-        sample.collect(|receipt| match Pin::new(receipt).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => Poll::Ready(result.unwrap_or(Some(Projection::Whole))),
-        });
+        if let Some(receipt) = &mut sample.receipt
+            && let Poll::Ready(result) = Pin::new(receipt).poll(cx)
+        {
+            sample.projection = result.unwrap_or(Some(Projection::Whole));
+            sample.receipt = None;
+        }
         self.delivery_ready()
     }
 
     pub(super) fn delivery_ready(&self) -> bool {
         self.sample
             .as_ref()
-            .is_some_and(|sample| !sample.attempted && sample.receipts.is_empty())
+            .is_some_and(|sample| !sample.attempted && sample.receipt.is_none())
     }
 
     pub(super) fn accepts_budget(&mut self, generation: NonZeroU64) -> bool {
@@ -69,7 +71,7 @@ impl ProjectionTx {
     pub(super) fn step(
         &mut self,
         now: Instant,
-        sample: impl FnOnce() -> Vec<Receipt>,
+        sample: impl FnOnce() -> Receipt,
         mut send: impl FnMut(NonZeroU64, Option<Projection>) -> bool,
     ) {
         if let Some(expired) = self.sample.as_mut().filter(|sample| now >= sample.expires) {
@@ -80,9 +82,13 @@ impl ProjectionTx {
             self.sample = None;
         }
         if let Some(pending) = &mut self.sample {
-            pending.poll();
-            if !pending.receipts.is_empty() {
-                return;
+            if let Some(receipt) = &mut pending.receipt {
+                pending.projection = match receipt.try_recv() {
+                    Ok(result) => result,
+                    Err(oneshot::error::TryRecvError::Empty) => return,
+                    Err(oneshot::error::TryRecvError::Closed) => Some(Projection::Whole),
+                };
+                pending.receipt = None;
             }
             let projection = pending.projection;
             // Backpressure retries on the regular ownership turn.
@@ -99,7 +105,7 @@ impl ProjectionTx {
             };
             self.sample = Some(Sample {
                 expires,
-                receipts: sample(),
+                receipt: Some(sample()),
                 projection: None,
                 attempted: false,
             });
@@ -127,37 +133,12 @@ impl ProjectionTx {
     }
 }
 
-impl Sample {
-    fn poll(&mut self) {
-        self.collect(|receipt| match receipt.try_recv() {
-            Ok(result) => Poll::Ready(result),
-            Err(oneshot::error::TryRecvError::Empty) => Poll::Pending,
-            Err(oneshot::error::TryRecvError::Closed) => Poll::Ready(Some(Projection::Whole)),
-        });
-    }
-
-    fn collect(&mut self, mut read: impl FnMut(&mut Receipt) -> Poll<Option<Projection>>) {
-        self.receipts.retain_mut(|receipt| {
-            let Poll::Ready(result) = read(receipt) else {
-                return true;
-            };
-            if let Some(result) = result {
-                self.projection = Some(
-                    self.projection
-                        .map_or(result, |previous| previous.union(result)),
-                );
-            }
-            false
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sibling_samples_refresh_and_withdraw_without_accepting_stale_budget() {
+    fn samples_refresh_and_withdraw_without_accepting_stale_budget() {
         use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
 
         let mut tx = ProjectionTx::default();
@@ -167,39 +148,35 @@ mod tests {
             active_targets: 0b11,
         };
         let demand = |mask| Projection::targets(context, TargetSet::new(mask).unwrap());
-        let [base, upper, union] = [demand(0b01), demand(0b10), demand(0b11)];
-        let sample =
-            |tx: &mut ProjectionTx, n: u32, siblings: [Option<Projection>; 2], expected| {
-                let now = origin + SAMPLE_INTERVAL * (n - 1);
-                let receipts = siblings.map(|projection| {
-                    let (reply, receipt) = oneshot::channel();
-                    reply.send(projection).unwrap();
-                    receipt
-                });
-                tx.step(now, || Vec::from(receipts), |_, _| unreachable!());
-                let mut sent = None;
-                tx.step(
-                    now,
-                    || unreachable!(),
-                    |generation, projection| {
-                        assert!(sent.replace((generation.get(), projection)).is_none());
-                        true
-                    },
-                );
-                assert_eq!(sent, Some((u64::from(n), expected)));
-            };
+        let [base, union] = [demand(0b01), demand(0b11)];
+        let sample = |tx: &mut ProjectionTx, n: u32, expected| {
+            let now = origin + SAMPLE_INTERVAL * (n - 1);
+            let (reply, receipt) = oneshot::channel();
+            reply.send(expected).unwrap();
+            tx.step(now, || receipt, |_, _| unreachable!());
+            let mut sent = None;
+            tx.step(
+                now,
+                || unreachable!(),
+                |generation, projection| {
+                    assert!(sent.replace((generation.get(), projection)).is_none());
+                    true
+                },
+            );
+            assert_eq!(sent, Some((u64::from(n), expected)));
+        };
         let budget = |n| NonZeroU64::new(n).unwrap();
 
-        sample(&mut tx, 1, [base, upper], union);
-        sample(&mut tx, 2, [base, upper], union);
-        sample(&mut tx, 3, [base, None], base);
+        sample(&mut tx, 1, union);
+        sample(&mut tx, 2, union);
+        sample(&mut tx, 3, base);
         assert!(!tx.accepts_budget(budget(1)), "two samples behind");
         assert!(tx.accepts_budget(budget(2)), "one sample behind");
         assert!(!tx.accepts_budget(budget(2)), "replayed feedback");
         assert!(tx.accepts_budget(budget(3)));
-        sample(&mut tx, 4, [None, None], None);
+        sample(&mut tx, 4, None);
         assert!(!tx.accepts_budget(budget(3)), "demand withdrawn");
-        sample(&mut tx, 5, [base, None], base);
+        sample(&mut tx, 5, base);
         assert!(!tx.accepts_budget(budget(4)), "preceding targeting run");
         assert!(tx.accepts_budget(budget(5)));
     }
@@ -213,7 +190,7 @@ mod tests {
             ..Default::default()
         };
         let (reply, receipt) = oneshot::channel();
-        tx.step(now, || vec![receipt], |_, _| unreachable!());
+        tx.step(now, || receipt, |_, _| unreachable!());
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(!tx.poll_delivery(&mut cx));
         reply.send(None).unwrap();

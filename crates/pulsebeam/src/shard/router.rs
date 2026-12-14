@@ -1269,49 +1269,6 @@ impl ShardRuntime {
             .then_some((source.track, source.encoding?))
     }
 
-    pub(super) fn sample_viewer_projection(
-        &self,
-        child: LiveNetworkChild,
-        mut viewer: impl FnMut(
-            ParticipantHandle,
-            TrackHandle,
-            &crate::fabric::Source,
-            &Subscriber,
-        ) -> Option<crate::route::fabric::target_demand::Projection>,
-    ) -> Option<crate::route::fabric::target_demand::Projection> {
-        use crate::route::fabric::target_demand::Projection;
-        let handle = self.network_fabric_source(child.destination)?;
-        let source = self.fabric_sources.get(&handle)?;
-        let FabricIngress::Network {
-            children,
-            wan_transit,
-            ..
-        } = &source.ingress
-        else {
-            return None;
-        };
-        let path = children
-            .iter()
-            .find(|path| path.spec == child && path.binding.cutoff.is_live())?;
-        if *wan_transit {
-            return Some(Projection::Whole);
-        }
-        let publisher = &path.binding.source;
-        self.tracks
-            .get(source.track)?
-            .subscriptions
-            .iter()
-            .filter_map(|entry| {
-                viewer(
-                    entry.destination,
-                    source.track,
-                    publisher,
-                    &entry.subscriber,
-                )
-            })
-            .reduce(Projection::union)
-    }
-
     pub(super) fn fabric_source_for_encoding(
         &self,
         track: TrackHandle,

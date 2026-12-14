@@ -278,8 +278,30 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 100, 5, true, false);
     assert_eq!(wire.take(), Some(100));
     assert_eq!(wire.take(), None);
+    let mut downstream = Control::new();
+    let mut spawned = downstream.capture_publication_actor();
+    let import = Import::new(&downstream, publication(), emission, NonZeroU64::MIN, None).unwrap();
+    let mut viewers = ManagedService::without_socket(spawned.try_recv().unwrap());
+    let source = import.publisher().source();
+    let subscribe = || {
+        let (sink, receiver) = downstream.subscriber(ConnectionId::new(), None).unwrap();
+        let authority = downstream
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        assert!(authority.samples_viewer());
+        (authority, receiver)
+    };
+    let (base_match, _base) = subscribe();
+    let (upper_match, _upper) = subscribe();
+    turn(&mut viewers);
     let low = viewer(100, 0);
-    tx.update_demand(lease(1, low.union(viewer(100, 1))));
+    base_match.publish_viewer(Some(low));
+    upper_match.publish_viewer(Some(viewer(100, 1)));
+    let mut sample = import.sample();
+    turn(&mut viewers);
+    let both = sample.try_recv().unwrap().unwrap();
+    assert_eq!(both, low.union(viewer(100, 1)));
+    tx.update_demand(lease(1, both));
     ingest(&mut service, 101, 5, false, true);
     assert_eq!(
         wire.take(),
@@ -287,7 +309,12 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
         "the upper sibling still needs this frame"
     );
 
-    tx.update_demand(lease(2, low));
+    let mut sample = import.sample();
+    upper_match.revoke();
+    turn(&mut viewers);
+    let remaining = sample.try_recv().unwrap().unwrap();
+    assert_eq!(remaining, low, "cutoff precedes queued retirement");
+    tx.update_demand(lease(2, remaining));
     tx.update_demand(lease(1, Projection::Whole));
     ingest(&mut service, 102, 5, false, true);
     assert_eq!(wire.take(), None);

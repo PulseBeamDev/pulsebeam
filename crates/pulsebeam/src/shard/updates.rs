@@ -148,9 +148,6 @@ impl ShardUpdateApplication {
             for update in delta.publisher_sends.drain(..) {
                 execution.update_publisher_send(update);
             }
-            for sample in delta.viewer_projections.drain(..) {
-                execution.sample_viewer_projection(sample);
-            }
             for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
                 execution.fence_retirement(connection, ack);
             }

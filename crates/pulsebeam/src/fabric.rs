@@ -38,7 +38,7 @@ use crate::{
         local::{Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         relay::SendProjection,
         subscriber::Subscriber as Grant,
-        target_demand::{Demand, VersionedUpdate},
+        target_demand::{Demand, Projection, VersionedUpdate},
     },
 };
 
@@ -260,6 +260,7 @@ impl Control {
             receiver: (sink.key, grant.target().receiver),
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
+            viewer: ArcSwapOption::empty(),
             install_wake: sink.install_wake.clone(),
             lifecycle: Arc::downgrade(&lifecycle),
         }));
@@ -451,6 +452,16 @@ impl Import {
 
     pub(crate) fn publisher(&self) -> &Publisher {
         &self.0.1
+    }
+
+    pub(crate) fn sample(&self) -> oneshot::Receiver<Option<Projection>> {
+        let (reply, receipt) = oneshot::channel();
+        let (actor, publisher) = self.0.as_ref();
+        let _ = actor
+            .lifecycle
+            .queue
+            .try_send(Change::Sample(publisher.source.0.key, reply));
+        receipt
     }
 
     pub(crate) fn refresh(&self) -> Option<&crate::link::wan_host::RefreshPort> {
@@ -864,6 +875,7 @@ struct Authority {
     receiver: ReceiverKey,
     grant: Grant,
     state: AtomicU8,
+    viewer: ArcSwapOption<Projection>,
     install_wake: Option<Waker>,
     lifecycle: Weak<LifecycleSender>,
 }
@@ -910,6 +922,21 @@ impl std::fmt::Debug for Match {
 }
 
 impl Match {
+    pub(crate) fn samples_viewer(&self) -> bool {
+        self.profile() == Profile::Vp9
+            && matches!(self.source().0.refresh, Some(RefreshSignal::Link(_)))
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "publish only changed allocator snapshots across workers"
+    )]
+    pub(crate) fn publish_viewer(&self, projection: Option<Projection>) {
+        if self.0.viewer.load().as_deref() != projection.as_ref() {
+            self.0.viewer.store(projection.map(Arc::new));
+        }
+    }
+
     pub(crate) fn request_refresh(&self) -> bool {
         let refresh = match &self.0.source.0.refresh {
             Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
@@ -1097,6 +1124,7 @@ impl LifecycleSender {
 enum Change {
     Install(Installed),
     Demand(SourceKey, u64, VersionedUpdate),
+    Sample(SourceKey, oneshot::Sender<Option<Projection>>),
     RetireSource(SourceKey),
     RetireMatch(Match),
     Sweep,
@@ -1331,6 +1359,19 @@ impl Publication {
         }
     }
 
+    fn projection(&self) -> Option<Projection> {
+        self.matches
+            .values()
+            .filter(|route| route.is_live())
+            .filter_map(|route| match route {
+                Installed::Endpoint { authority, .. } => {
+                    authority.0.viewer.load().as_deref().copied()
+                }
+                Installed::Link(_) => Some(Projection::Whole),
+            })
+            .reduce(Projection::union)
+    }
+
     fn has_gap_before(&self, packet: &Packet) -> bool {
         self.history
             .expected(packet, self.source.0.initial_sequence)
@@ -1393,6 +1434,9 @@ impl Driver {
                 {
                     demand.apply(Instant::now(), branch.tx.expires(), update.generation, update.update);
                 }
+            }
+            Change::Sample(source, reply) => {
+                let _ = reply.send(self.sources.get(&source).and_then(Publication::projection));
             }
             Change::RetireSource(source) => self.retire_source(source),
             Change::RetireMatch(authority) => {
@@ -1663,7 +1707,12 @@ impl Service for Driver {
             let Ok(change) = self.changes.try_recv() else {
                 break;
             };
+            // At most one MAX_BRANCHES reduction per control turn, never per packet.
+            let sampled = matches!(change, Change::Sample(..));
             self.change(change);
+            if sampled {
+                break;
+            }
         }
         self.sweep();
         let mut fanout_budget = FANOUT_BATCH;

@@ -258,6 +258,18 @@ impl Inbox {
         })
     }
 
+    pub(super) fn publish_viewers(&self, owner: &super::Connection, now: Instant, unix_now: u64) {
+        for binding in self
+            .bindings
+            .values()
+            .filter(|binding| binding.authority.samples_viewer())
+        {
+            binding
+                .authority
+                .publish_viewer(owner.viewer_projection(binding, now, unix_now));
+        }
+    }
+
     pub(super) fn refresh_match(
         &self,
         output: VideoOutput,

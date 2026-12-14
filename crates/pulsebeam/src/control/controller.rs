@@ -3150,60 +3150,29 @@ impl ControllerActor {
             return;
         }
         let Some(links) = &mut self.links else { return };
-        let generation = self.lifecycle.next_generation();
-        let mut touched = Vec::new();
-        links.drive_wan_target_demands(
-            network,
-            now,
-            |children| {
-                children
-                    .iter()
-                    .map(|&child| {
-                        let shard = child.destination.shard();
-                        if let Some(writer) = self
-                            .updates
-                            .get_mut(shard.index())
-                            .filter(|writer| !writer.is_closed())
-                        {
-                            touched.push(shard);
-                            writer.stage_viewer_projection(generation, child)
-                        } else {
-                            let (_, receipt) = oneshot::channel();
-                            receipt
-                        }
-                    })
-                    .collect()
-            },
-            |ack, generation, projection, expires| {
-                let demand = peer_ownership::target_demand::Demand {
-                    label: ack.window.ssrc(),
-                    incarnation: ack.incarnation,
-                    generation,
-                    projection,
-                    ttl_ms: if projection.is_some() { 600 } else { 0 },
-                };
-                let deadline = now
-                    .checked_add(Duration::from_millis(150))
-                    .unwrap_or(now)
-                    .min(expires);
-                let Some(cutoff) = deadline
-                    .checked_duration_since(epoch)
-                    .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-                    .map(pulsebeam_link::LinkTime)
-                else {
-                    return false;
-                };
-                demand
-                    .encode()
-                    .is_some_and(|frame| lane.try_send(frame, cutoff).is_ok())
-            },
-        );
-        if !touched.is_empty() {
-            for shard in touched {
-                self.mark_update_touched(shard);
-            }
-            self.publish_staged();
-        }
+        links.drive_wan_target_demands(network, now, |ack, generation, projection, expires| {
+            let demand = peer_ownership::target_demand::Demand {
+                label: ack.window.ssrc(),
+                incarnation: ack.incarnation,
+                generation,
+                projection,
+                ttl_ms: if projection.is_some() { 600 } else { 0 },
+            };
+            let deadline = now
+                .checked_add(Duration::from_millis(150))
+                .unwrap_or(now)
+                .min(expires);
+            let Some(cutoff) = deadline
+                .checked_duration_since(epoch)
+                .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+                .map(pulsebeam_link::LinkTime)
+            else {
+                return false;
+            };
+            demand
+                .encode()
+                .is_some_and(|frame| lane.try_send(frame, cutoff).is_ok())
+        });
     }
 
     fn sample_wan_publisher_anchors(

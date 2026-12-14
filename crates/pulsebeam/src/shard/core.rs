@@ -637,22 +637,6 @@ impl ShardExecution {
                 })
     }
 
-    pub(super) fn sample_viewer_projection(
-        &mut self,
-        sample: crate::shard_update::SampleViewerProjection,
-    ) {
-        let now = Instant::now();
-        let result = self.runtime.sample_viewer_projection(
-            sample.child,
-            |destination, track, source, grant| {
-                self.registry
-                    .resolve_mut(destination)?
-                    .viewer_projection(track, source, grant, now)
-            },
-        );
-        let _ = sample.result.send(result);
-    }
-
     pub(super) fn install_live_network_child(
         &mut self,
         child: crate::route::fabric::LiveNetworkChild,

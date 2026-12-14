@@ -1188,7 +1188,6 @@ impl Links {
         &mut self,
         network: NetworkId,
         now: Instant,
-        mut sample: impl FnMut(&[LiveNetworkChild]) -> Vec<target_demand::Receipt>,
         mut emit: impl FnMut(
             WanLiveRouteAck,
             NonZeroU64,
@@ -1210,7 +1209,7 @@ impl Links {
             let ack = live.source.ack(receive.window, live.rtx);
             live.projection.step(
                 now,
-                || sample(&live.children),
+                || live.publication.sample(),
                 |generation, projection| emit(ack, generation, projection, expires),
             );
         }

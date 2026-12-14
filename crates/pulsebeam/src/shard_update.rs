@@ -228,12 +228,6 @@ pub(crate) struct SamplePublisherAnchor {
     pub result: oneshot::Sender<Option<PublisherPosition>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct SampleViewerProjection {
-    pub child: LiveNetworkChild,
-    pub result: oneshot::Sender<Option<crate::route::fabric::target_demand::Projection>>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublisherInterest {
     pub publisher: PublisherAnchor,
@@ -261,7 +255,6 @@ pub(crate) struct ShardUpdate {
     pub media_repair_children:
         Vec<InstallNetworkChild<crate::route::fabric::network_repair::MediaRepairChild>>,
     pub source_anchors: Vec<SamplePublisherAnchor>,
-    pub viewer_projections: Vec<SampleViewerProjection>,
     pub publisher_interests: Vec<PublisherInterest>,
 
     pub publisher_sends: Vec<UpdatePublisherSend>,
@@ -282,7 +275,6 @@ impl ShardUpdate {
             fabric_children: Vec::new(),
             media_repair_children: Vec::new(),
             source_anchors: Vec::new(),
-            viewer_projections: Vec::new(),
             publisher_interests: Vec::new(),
 
             publisher_sends: Vec::new(),
@@ -300,7 +292,6 @@ impl ShardUpdate {
             && self.fabric_children.is_empty()
             && self.media_repair_children.is_empty()
             && self.source_anchors.is_empty()
-            && self.viewer_projections.is_empty()
             && self.publisher_interests.is_empty()
             && self.publisher_sends.is_empty()
             && self.cutoff_acks.is_empty()
@@ -404,24 +395,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a publisher interest must target its shard generation");
         }
         commit.publisher_interests.push(interest);
-    }
-
-    pub(crate) fn stage_viewer_projection(
-        &mut self,
-        generation: u64,
-        child: LiveNetworkChild,
-    ) -> oneshot::Receiver<Option<crate::route::fabric::target_demand::Projection>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("viewer demand must be sampled at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .viewer_projections
-            .push(SampleViewerProjection { child, result });
-        receipt
     }
 
     pub(crate) fn stage_publisher_anchor(
