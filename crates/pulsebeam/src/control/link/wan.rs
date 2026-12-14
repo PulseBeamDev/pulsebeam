@@ -116,6 +116,43 @@ struct LiveInstallation {
     projection: target_demand::ProjectionTx,
 }
 
+impl LiveInstallation {
+    fn matches_offer(&self, source: WanSourceWindow) -> bool {
+        self.source.same_window(source)
+            && self.source.origin == source.origin
+            && self.source.offer_cut == source.offer_cut
+    }
+}
+
+pub(in crate::control) struct RoutedInput<'a> {
+    receive: &'a Receive,
+    live: &'a LiveInstallation,
+}
+
+impl RoutedInput<'_> {
+    pub(in crate::control) fn ack(&self) -> WanLiveRouteAck {
+        self.live.source.ack(self.receive.window, self.live.rtx)
+    }
+
+    pub(in crate::control) fn transit(
+        &self,
+        source: WanSourceWindow,
+    ) -> Option<(LiveNetworkChild, Instant, Lineage)> {
+        if !self.live.matches_offer(source) {
+            return None;
+        }
+        self.forwarding()
+    }
+
+    fn forwarding(&self) -> Option<(LiveNetworkChild, Instant, Lineage)> {
+        if self.live.path.protected() {
+            return None;
+        }
+        let (input, _) = self.receive.publication_input()?;
+        Some((input, self.receive.expires(), self.live.source.lineage?))
+    }
+}
+
 struct RegionalReceive {
     activity: wan_host::ReceiveActivity,
     warming: bool,
@@ -430,56 +467,34 @@ impl Links {
         input: LiveNetworkChild,
         now: Instant,
     ) -> Option<Lineage> {
-        let window = input.window;
-        let receive = self
-            .wan
-            .get(&input.ingress.association)?
-            .receives
-            .get(&window.ssrc())?;
-        if receive.window != window || receive.pending.is_some() || now >= receive.expires() {
-            return None;
-        }
-        let live = receive.live.as_ref()?;
-        (live.path.routed() && !live.path.protected() && live.children.contains(&input))
-            .then_some(live.source.lineage)
-            .flatten()
+        let route = self.routed_input(input.ingress.association, input.window, now)?;
+        let (active, _, lineage) = route.forwarding()?;
+        (active == input).then_some(lineage)
     }
 
-    pub(in crate::control) fn wan_transit_input(
+    pub(in crate::control) fn provisioned_input(
         &self,
         upstream: NetworkId,
         source: WanSourceWindow,
-        routed_window: Option<Window>,
         now: Instant,
-    ) -> Option<(LiveNetworkChild, Instant, Option<Lineage>)> {
-        let receives = &self.wan.get(&upstream)?.receives;
-        let input_for = |receive: &Receive| {
-            let live = receive.live.as_ref()?;
-            if live.path.routed() != routed_window.is_some()
-                || live.path.protected()
-                || receive.pending.is_some()
-                || now >= receive.expires()
-                || !source.same_window(live.source)
-                || source.origin != live.source.origin
-                || source.offer_cut != live.source.offer_cut
-                || if live.path.routed() {
-                    live.source.lineage.is_none()
-                } else {
-                    source.lineage != live.source.lineage
+    ) -> Option<(LiveNetworkChild, Instant)> {
+        self.wan
+            .get(&upstream)?
+            .receives
+            .values()
+            .find_map(|receive| {
+                let live = receive.live.as_ref()?;
+                if live.path.routed()
+                    || receive.pending.is_some()
+                    || now >= receive.expires()
+                    || !live.matches_offer(source)
+                    || source.lineage != live.source.lineage
+                {
+                    return None;
                 }
-            {
-                return None;
-            }
-            let (input, _) = receive.publication_input()?;
-            Some((input, receive.expires(), live.source.lineage))
-        };
-        match routed_window {
-            Some(window) => receives
-                .get(&window.ssrc())
-                .filter(|receive| receive.window == window)
-                .and_then(input_for),
-            None => receives.values().find_map(input_for),
-        }
+                let (input, _) = receive.publication_input()?;
+                Some((input, receive.expires()))
+            })
     }
 
     /// Bind an already-authorized outgoing branch to the exact live receive
@@ -1041,12 +1056,12 @@ impl Links {
             })
     }
 
-    pub(in crate::control) fn routed_wan_ack(
+    pub(in crate::control) fn routed_input(
         &self,
         peer: NetworkId,
         window: Window,
         now: Instant,
-    ) -> Option<WanLiveRouteAck> {
+    ) -> Option<RoutedInput<'_>> {
         let receive = self.wan.get(&peer)?.receives.get(&window.ssrc())?;
         let live = receive.live.as_ref()?;
         (live.path.routed()
@@ -1063,7 +1078,7 @@ impl Links {
                     child.destination,
                 )
             }))
-        .then_some(live.source.ack(receive.window, live.rtx))
+        .then_some(RoutedInput { receive, live })
     }
 
     pub(in crate::control) fn protected_wan_source(
@@ -1088,19 +1103,11 @@ impl Links {
         destination: NodeRouteAddress,
         now: Instant,
     ) -> Option<LiveNetworkChild> {
-        if self.routed_wan_ack(peer, ack.window, now)? != ack {
+        let route = self.routed_input(peer, ack.window, now)?;
+        if route.ack() != ack || !route.live.path.protected() {
             return None;
         }
-        let live = self
-            .wan
-            .get(&peer)?
-            .receives
-            .get(&ack.window.ssrc())?
-            .live
-            .as_ref()?;
-        if !live.path.protected() {
-            return None;
-        }
+        let live = route.live;
         live.children
             .iter()
             .copied()
@@ -1113,9 +1120,10 @@ impl Links {
         window: Window,
         now: Instant,
     ) -> Option<Instant> {
-        self.routed_wan_ack(peer, window, now)?;
-        let receive = self.wan.get(&peer)?.receives.get(&window.ssrc())?;
-        let live = receive.live.as_ref().filter(|live| live.path.protected())?;
+        let live = self.routed_input(peer, window, now)?.live;
+        if !live.path.protected() {
+            return None;
+        }
         live.regional.as_ref()?.activity.last_observed()
     }
 

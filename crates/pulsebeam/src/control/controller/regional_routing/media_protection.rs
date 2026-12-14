@@ -580,7 +580,11 @@ impl Input<()> {
         let window = self.ack.window;
         links
             .retain_routed_wan_receive(peer, window, addresses, false, expires, now)
-            .then(|| links.routed_wan_ack(peer, window, now) == Some(self.ack))
+            .then(|| {
+                links
+                    .routed_input(peer, window, now)
+                    .is_some_and(|input| input.ack() == self.ack)
+            })
     }
 
     fn fresh_media(&self, links: &MediaLinks, now: Instant) -> bool {

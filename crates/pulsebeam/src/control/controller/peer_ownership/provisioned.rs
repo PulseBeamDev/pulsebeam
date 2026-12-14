@@ -1660,12 +1660,8 @@ impl ControllerActor {
                     {
                         self.publish_track_lifecycle(outcome);
                     }
-                    if let Some((input, expires, _)) = demanded
-                        .then(|| {
-                            self.links
-                                .as_ref()?
-                                .wan_transit_input(network, source, None, now)
-                        })
+                    if let Some((input, expires)) = demanded
+                        .then(|| self.links.as_ref()?.provisioned_input(network, source, now))
                         .flatten()
                     {
                         let expires = expires.min(ad.expires);
