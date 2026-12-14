@@ -2,6 +2,8 @@
 mod destination;
 #[path = "support/lite.rs"]
 mod lite;
+#[path = "support/placement.rs"]
+mod placement;
 mod support;
 
 use destination::DestinationServer;

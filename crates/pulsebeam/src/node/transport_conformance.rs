@@ -16,8 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "transport_conformance/lite.rs"]
 mod lite;
-#[path = "transport_conformance/placement.rs"]
-mod placement;
+use lite_fixture::placement;
 
 const CONNECT: Duration = Duration::from_secs(30);
 const DELIVERY: Duration = Duration::from_secs(30);

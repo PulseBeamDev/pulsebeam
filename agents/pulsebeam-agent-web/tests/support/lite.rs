@@ -25,31 +25,22 @@ use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSour
 use thirtyfour::bidi::{BiDi, BrowsingContextId};
 
 use super::{TestResult, evaluate_json, mint_development_token};
-use crate::destination::DestinationServer;
+use crate::{destination::DestinationServer, placement::LiteEndpoint};
 
 const ROOM: &str = "lite-browser-smoke";
 const BROWSER: &str = "shipped-browser";
 const NATIVE: &str = "linux-lite";
 
-pub struct LiteEndpoint {
-    pub https: String,
-    pub certificate: Vec<u8>,
-}
-
 pub async fn start_destination() -> TestResult<(DestinationServer, LiteEndpoint, SocketAddr)> {
-    let (endpoint, listener, acceptor) = lite_endpoint()?;
     // Only the admission witness opens the process-global metrics exporter.
     let metrics = std::net::TcpListener::bind("127.0.0.1:0")?;
     metrics.set_nonblocking(true)?;
     let metrics_address = metrics.local_addr()?;
-    let destination =
-        DestinationServer::bind_configured("127.0.0.1:0".parse()?, move |node, address| {
-            let metrics = TcpListener::from_std(metrics)?;
-            let listener = TcpListener::from_std(listener)?;
-            tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
-            Ok(node.with_internal_metrics_listener(metrics))
-        })
-        .await?;
+    let (destination, endpoint) = DestinationServer::with_lite(move |node| {
+        let metrics = TcpListener::from_std(metrics)?;
+        Ok(node.with_internal_metrics_listener(metrics))
+    })
+    .await?;
     Ok((destination, endpoint, metrics_address))
 }
 
@@ -82,56 +73,6 @@ pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<(
         |_| "no committed H.264 and Opus Fabric RTP branches in the connected browser smoke",
     )??;
     Ok(())
-}
-
-#[allow(
-    clippy::disallowed_types,
-    reason = "rustls owns shared immutable HTTPS configuration"
-)]
-fn lite_endpoint() -> TestResult<(
-    LiteEndpoint,
-    std::net::TcpListener,
-    tokio_rustls::TlsAcceptor,
-)> {
-    use rustls::pki_types::PrivatePkcs8KeyDer;
-    use std::sync::Arc;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-    let certificate = identity.cert.der().clone();
-    let key = || PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate.clone()], key())?;
-    Ok((
-        LiteEndpoint {
-            https: format!("https://localhost:{}", listener.local_addr()?.port()),
-            certificate: certificate.to_vec(),
-        },
-        listener,
-        tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
-    ))
-}
-
-async fn serve_placement_tls(
-    listener: TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-    destination: SocketAddr,
-) {
-    while let Ok((stream, _)) = listener.accept().await {
-        let acceptor = acceptor.clone();
-        tokio::task::spawn_local(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(15), async {
-                let mut client = acceptor.accept(stream).await?;
-                let mut upstream = TcpStream::connect(destination).await?;
-                tokio::io::copy_bidirectional(&mut client, &mut upstream).await
-            })
-            .await;
-        });
-    }
 }
 
 pub async fn witness(

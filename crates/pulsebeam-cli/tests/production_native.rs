@@ -19,6 +19,8 @@ mod support {
 }
 #[path = "../../../agents/pulsebeam-agent-web/tests/support/destination.rs"]
 mod destination;
+#[path = "../../../agents/pulsebeam-agent-web/tests/support/placement.rs"]
+mod placement;
 
 const ROOM: &str = "native-production-boundary";
 const WIDTH: u32 = 160;
@@ -225,6 +227,86 @@ async fn foreign_witness(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> Result<()> {
+    use pulsebeam_agent_native::agent_core::{PacketEvent, ffi::PacketPublishOptions};
+    let tx = agent
+        .data("radar".into(), DataDelivery::Reliable)?
+        .publish_packets(PacketPublishOptions {
+            require_capture_time: true,
+            refreshable: true,
+            ..Default::default()
+        })?;
+    let rx = agent
+        .room(ROOM.into())?
+        .participant("linux-lite".into())?
+        .data("Radar".into())?
+        .subscribe_packets(None)?;
+    let config = config(&endpoint.https, "linux-lite", false)?.session;
+    let native = async {
+        let ready = |event| {
+            matches!(
+                event,
+                Some(PacketEvent::Ready {
+                    clock_rate: 90_000,
+                    require_capture_time: true,
+                    refreshable: true,
+                    ..
+                })
+            )
+        };
+        ensure!(ready(tx.next().await?));
+        ensure!(ready(rx.next().await?));
+        rx.request_refresh()?;
+        while !matches!(
+            tx.next().await?.context("publisher closed")?,
+            PacketEvent::Refresh
+        ) {}
+        let mut origin = None;
+        for (index, delta) in [(0, 0), (1, 1800), (2, 3600)] {
+            let mut packet = loop {
+                if let PacketEvent::Primary { packet, .. } =
+                    rx.next().await?.context("subscriber closed")?
+                {
+                    break packet;
+                }
+            };
+            ensure!(packet.payload == [0xff, index, 0x80, 7] && packet.marker);
+            let first = *origin.get_or_insert(packet.timestamp);
+            ensure!(packet.timestamp.wrapping_sub(first) == delta);
+            ensure!(
+                packet.capture_time.as_deref()
+                    == Some(0xe8fe6f80_00000001u64.to_be_bytes().as_slice())
+            );
+            if index != 2 {
+                packet.payload = vec![0xfe, index.saturating_add(1), 0x80, 7];
+                ensure!(tx.submit(packet)?.is_none());
+                loop {
+                    if let PacketEvent::Write { accepted } =
+                        tx.next().await?.context("publisher closed")?
+                    {
+                        ensure!(accepted);
+                        break;
+                    }
+                }
+            }
+        }
+        tx.close()?;
+        rx.close()?;
+        ensure!(tx.next().await?.is_none() && rx.next().await?.is_none());
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            native,
+            lite_fixture::opaque::exchange(config, &endpoint.certificate, ROOM, "publisher")
+        )?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("Native/Lite packet exchange")??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn production_native_i420_crosses_real_sfu_and_closes() -> Result<()> {
     for receiver_room in [ROOM, "native-production-receiver"] {
@@ -267,8 +349,16 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
             "baseline is not glibc 2.39"
         );
     }
-    let server = destination::DestinationServer::start()
-        .await
+    let (server, lite) =
+        if receiver_room == ROOM && std::env::var_os("PULSEBEAM_FOREIGN_SMOKE").is_none() {
+            destination::DestinationServer::with_lite(Ok)
+                .await
+                .map(|(server, endpoint)| (server, Some(endpoint)))
+        } else {
+            destination::DestinationServer::start()
+                .await
+                .map(|server| (server, None))
+        }
         .map_err(|error| anyhow!(error.to_string()))?;
     ensure!(
         server.address().ip().is_loopback(),
@@ -347,6 +437,10 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
             && subscriber.snapshot().room_id.as_deref() == Some(receiver_room),
         "production participants did not occupy the intended room scopes"
     );
+    if let Some(endpoint) = lite {
+        exchange_packets(&publisher, &endpoint).await?;
+        ensure!(publisher.snapshot().generation == before.generation);
+    }
     publication.ready().await?;
     let mut producer = tokio::spawn(produce_i420(camera.clone()));
     let mut observation = None;

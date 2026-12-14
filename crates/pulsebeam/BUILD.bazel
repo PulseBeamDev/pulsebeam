@@ -838,7 +838,7 @@ rust_test(
     crate_name = "lite_fixture",
     testonly = True,
     crate_root = "qa/lite.rs",
-    srcs = ["qa/lite.rs"],
+    srcs = ["qa/lite.rs", "qa/opaque.rs", "qa/placement.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
@@ -849,9 +849,13 @@ rust_test(
         "//crates/pulsebeam-runtime:pulsebeam-runtime" + suffix,
         "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,
         "@crates//:anyhow",
+        "@crates//:rcgen",
         "@crates//:reqwest",
+        "@crates//:rustls",
+        "@crates//:tokio-rustls",
+        "@crates//:tracing",
     ],
-    visibility = ["//crates/pulsebeam-simulator:__pkg__"] if suffix else ["//agents/pulsebeam-agent-web:__pkg__", "//release:__pkg__"],
+    visibility = ["//crates/pulsebeam-simulator:__pkg__"] if suffix else ["//agents/pulsebeam-agent-web:__pkg__", "//crates/pulsebeam-cli:__pkg__", "//release:__pkg__"],
 ) for suffix in ["", "-sim"]]
 
 rust_test(

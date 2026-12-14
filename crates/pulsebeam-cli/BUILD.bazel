@@ -51,6 +51,7 @@ py_binary(
         aliases = aliases(normal = True, normal_dev = True),
         deps = all_crate_deps(normal = True, normal_dev = True) + [
             "//agents/pulsebeam-agent-native",
+            "//crates/pulsebeam:lite_fixture",
             "//crates/pulsebeam:pulsebeam",
             "//crates/pulsebeam-core:pulsebeam-core",
             "//crates/pulsebeam-runtime:pulsebeam-runtime",

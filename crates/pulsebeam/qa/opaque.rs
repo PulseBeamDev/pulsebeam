@@ -1,0 +1,178 @@
+//! One opaque exchange against either production WebRTC host. Each endpoint
+//! sends only after an explicit refresh from its live subscriber.
+use std::{net::Ipv4Addr, num::NonZeroU16};
+
+use super::{Client, JoinCheck, client};
+use anyhow::{Result, ensure};
+use pulsebeam_agent_core::{
+    AgentCommand, AgentConfig, DesiredState, LiteResource, OpaquePublication, OpaqueSubscription,
+    TrackSelector,
+};
+use pulsebeam_agent_lite::{
+    bindings::{ABS_CAPTURE_TIME_URI, Bindings, Feedback, RtpExtension, RtpPayload},
+    native_lite::{OpaqueClock, OpaqueRequirements},
+    pump::Event,
+    udp,
+};
+use pulsebeam_runtime::time::Instant;
+
+const CAPTURE: [u8; 8] = 0xe8fe6f80_00000001u64.to_be_bytes();
+const TIMESTAMP: u32 = 0x87654321;
+
+#[derive(Debug)]
+pub struct Exchange {
+    source: LiteResource,
+    sink: LiteResource,
+    requested: bool,
+    sent: u8,
+    origin: Option<u32>,
+}
+
+impl Exchange {
+    pub fn install(desired: &mut DesiredState, room: &str, peer: &str) -> Self {
+        let label = "Radar".to_owned();
+        let source = TrackSelector {
+            room: room.into(),
+            participant_id: peer.into(),
+            track_id: "radar".into(),
+        };
+        desired.opaque_publications.push(OpaquePublication {
+            label: label.clone(),
+            clock: OpaqueClock::Khz90,
+            requirements: OpaqueRequirements {
+                portable_bytes: NonZeroU16::new(
+                    pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+                ),
+                capture_time: true,
+                refreshable: true,
+                ..Default::default()
+            },
+        });
+        desired.opaque_subscriptions.push(OpaqueSubscription {
+            source: source.clone(),
+            decode_target: None,
+        });
+        Self {
+            source: LiteResource::DataPublication(label),
+            sink: LiteResource::DataSubscription(source),
+            requested: false,
+            sent: 0,
+            origin: None,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.sent == 3
+    }
+
+    pub fn observe(
+        &mut self,
+        bindings: &mut Bindings,
+        at: std::time::Instant,
+        event: &Event,
+    ) -> Result<bool> {
+        if let Some(Feedback::Refresh(scope)) = bindings.feedback(event)
+            && bindings
+                .live_target(&self.source)
+                .is_some_and(|(_, live)| live.scope == scope)
+        {
+            self.requested = true;
+        }
+        let (Some((_, tx)), Some((_, rx))) = (
+            bindings.live_target(&self.source),
+            bindings.live_target(&self.sink),
+        ) else {
+            return Ok(false);
+        };
+        let (tx, rx) = (tx.scope, rx.scope);
+        let response = bindings
+            .primary(event)
+            .filter(|primary| primary.scope == rx);
+        let echoed = response.is_some();
+        if let Some(primary) = response {
+            let packet = primary.packet;
+            ensure!((1..=2).contains(&self.sent) && packet.header.marker);
+            let origin = *self.origin.get_or_insert(packet.header.timestamp);
+            let delta = if self.sent == 1 { 0 } else { 1800 };
+            ensure!(packet.header.timestamp.wrapping_sub(origin) == delta);
+            ensure!(packet.payload.as_ref() == [0xfe, self.sent, 0x80, 7]);
+            ensure!(packet.extensions.iter().any(
+                |ext| ext.uri.as_ref() == ABS_CAPTURE_TIME_URI && ext.value.as_ref() == CAPTURE
+            ));
+        }
+        if echoed || (self.requested && self.sent == 0) {
+            if self.sent == 0 {
+                bindings.request_refresh(rx)?;
+            }
+            let packet = RtpPayload {
+                timestamp: TIMESTAMP.wrapping_add(u32::from(self.sent).wrapping_mul(1800)),
+                marker: true,
+                payload: vec![0xff, self.sent, 0x80, 7].into(),
+                extensions: vec![RtpExtension {
+                    uri: ABS_CAPTURE_TIME_URI.into(),
+                    value: CAPTURE.to_vec().into(),
+                }],
+            };
+            bindings
+                .sender(tx)
+                .submit(at, packet)
+                .map_err(|err| err.reason)?;
+            self.sent = self.sent.saturating_add(1);
+        }
+        Ok(echoed)
+    }
+}
+
+pub async fn exchange(
+    config: AgentConfig,
+    certificate: &[u8],
+    room: &str,
+    peer: &str,
+) -> Result<()> {
+    let http = client(certificate)?;
+    let mut lite = Client::join(
+        &http,
+        config,
+        room,
+        Ipv4Addr::LOCALHOST.into(),
+        JoinCheck::Ordinary,
+    )
+    .await?;
+    let mut desired = DesiredState {
+        connected: true,
+        revision: 2,
+        ..Default::default()
+    };
+    let mut opaque = Exchange::install(&mut desired, room, peer);
+    lite.command(AgentCommand::ReplaceDesired(desired))?;
+    lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+    loop {
+        let turn = lite.turn(Instant::now(), |bindings, at, event, update| {
+            if let Err(error) = opaque.observe(bindings, at, &event) {
+                return Some(Err(error));
+            }
+            update.map(Ok)
+        })?;
+        match turn {
+            udp::Turn::Observed(update) => {
+                lite.observe(update?)?;
+                lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+            }
+            udp::Turn::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
+            udp::Turn::Yield => pulsebeam_runtime::task::yield_now().await,
+            udp::Turn::Idle(_) if opaque.complete() => break,
+            udp::Turn::Idle(deadline) => {
+                let socket = &lite.carrier(lite.active()?)?.socket;
+                if let Some(at) = deadline {
+                    pulsebeam_runtime::select! {
+                        result=socket.readable()=>result?,
+                        ()=pulsebeam_runtime::time::sleep_until(at.into())=>(),
+                    }
+                } else {
+                    socket.readable().await?;
+                }
+            }
+        }
+    }
+    lite.leave(&http).await
+}

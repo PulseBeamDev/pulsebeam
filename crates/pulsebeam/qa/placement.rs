@@ -9,16 +9,16 @@ use pulsebeam_runtime::{
 };
 use tokio_rustls::TlsAcceptor;
 
-pub(super) struct Tls {
-    pub(super) https: TlsAcceptor,
-    pub(super) certificate: CertificateDer<'static>,
+pub struct Tls {
+    pub https: TlsAcceptor,
+    pub certificate: CertificateDer<'static>,
 }
 
 #[allow(
     clippy::disallowed_types,
     reason = "rustls requires shared immutable HTTPS configuration"
 )]
-pub(super) fn tls() -> Result<Tls> {
+pub fn tls() -> Result<Tls> {
     use std::sync::Arc;
 
     let identity =
@@ -38,7 +38,7 @@ pub(super) fn tls() -> Result<Tls> {
 }
 
 /// Mirror TLS termination in front of the node's real placement HTTP API.
-pub(super) async fn placement_https(
+pub async fn placement_https(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     backend: SocketAddr,

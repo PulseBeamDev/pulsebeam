@@ -30,6 +30,9 @@ use pulsebeam_runtime::{
     time::{Instant, timeout},
 };
 
+pub mod opaque;
+pub mod placement;
+
 pub trait Signaling {
     fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse>>;
 }
