@@ -125,9 +125,18 @@ struct Active {
     history: Option<BTreeMap<u64, Sent>>,
 }
 
-struct Sent {
-    packet: OwnedPacket,
-    expires: Instant,
+// The owning Active fixes both windows, their cutoffs and primary SSRCs.
+// The map key is the projected position. Neither coordinate can be inferred
+// from the other after layer selection.
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    pub(super) position: u64,
+    pub(super) expires: Instant,
+}
+
+pub(super) struct Sent {
+    pub(super) origin: Origin,
+    pub(super) packet: Option<OwnedPacket>,
 }
 
 struct ActiveRtx {
@@ -184,7 +193,7 @@ pub(super) struct Media {
     position: u64,
     packet: OwnedPacket,
     mode: MediaMode,
-    repair_until: Option<Instant>,
+    origin: Option<Origin>,
 }
 
 enum MediaMode {
@@ -440,6 +449,11 @@ impl SendFixture {
         self.take_packet().map(|(position, _)| position)
     }
 
+    pub(crate) fn take_projection(&mut self) -> Option<(u64, u64)> {
+        let media = self.receiver.try_recv().ok()?;
+        Some((media.origin?.position, media.position))
+    }
+
     pub(crate) fn take_packet(&mut self) -> Option<(u64, OwnedPacket)> {
         let media = self.receiver.try_recv().ok()?;
         let MediaMode::Live = media.mode else {
@@ -561,7 +575,16 @@ impl WanTx {
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
-        self.enqueue_live(now, deadline, Some(deadline), position, packet)
+        self.enqueue_live(
+            now,
+            deadline,
+            Some(Origin {
+                position,
+                expires: deadline,
+            }),
+            position,
+            packet,
+        )
     }
 
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
@@ -606,7 +629,12 @@ impl WanTx {
                 self.enqueue_live(
                     now,
                     deadline,
-                    packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
+                    packet
+                        .deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+                        .map(|expires| Origin {
+                            position: packet.position,
+                            expires,
+                        }),
                     position,
                     packet
                         .image
@@ -616,15 +644,16 @@ impl WanTx {
             })
     }
 
-    pub(super) fn enqueue_live(
+    fn enqueue_live(
         &self,
         now: Instant,
         deadline: Instant,
-        repair_until: Option<Instant>,
+        origin: Option<Origin>,
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
-        let deadline = deadline.min(self.expires());
+        let expires = self.expires();
+        let deadline = deadline.min(expires);
         if deadline <= now || !self.is_live() || !self.covers(position) {
             return false;
         }
@@ -640,7 +669,12 @@ impl WanTx {
                 position,
                 packet,
                 mode: MediaMode::Live,
-                repair_until: repair_until.filter(|_| self.purpose == Purpose::Live),
+                origin: origin
+                    .filter(|_| self.purpose == Purpose::Live)
+                    .map(|mut origin| {
+                        origin.expires = origin.expires.min(expires);
+                        origin
+                    }),
             })
             .is_ok();
         if self.class == Class::LowDelay {
@@ -964,15 +998,7 @@ impl Egress {
         // One association-wide eviction order. Retiring a window releases
         // its payloads immediately, even before its keys leave the FIFO.
         let label = scope.window.ssrc();
-        let Some(active) = self
-            .routes
-            .get_mut(&label)
-            .filter(|route| route.cutoff.id() == scope.binding)
-        else {
-            return;
-        };
-
-        let Some(history) = &mut active.history else {
+        let Some(history) = self.history(label, scope.binding) else {
             return;
         };
         let std::collections::btree_map::Entry::Vacant(slot) = history.entry(position) else {
@@ -980,15 +1006,39 @@ impl Egress {
         };
         slot.insert(sent);
         self.emitted.push_back((label, scope.binding, position));
-        if self.emitted.len() > pulsebeam_core::rtp_window::Receipts::<64>::SPAN
+        const PAYLOADS: usize = pulsebeam_core::rtp_window::Receipts::<64>::SPAN;
+        const POSITIONS: usize = PAYLOADS * 2;
+        if let Some(index) = self.emitted.len().checked_sub(PAYLOADS + 1)
+            && let Some(&(label, binding, oldest)) = self.emitted.get(index)
+        {
+            self.evict_payload(label, binding, oldest);
+        }
+        if self.emitted.len() > POSITIONS
             && let Some((label, binding, oldest)) = self.emitted.pop_front()
-            && let Some(history) = self
-                .routes
-                .get_mut(&label)
-                .filter(|route| route.cutoff.id() == binding)
-                .and_then(|route| route.history.as_mut())
+            && let Some(history) = self.history(label, binding)
         {
             history.remove(&oldest);
+        }
+    }
+
+    fn history(
+        &mut self,
+        label: NonZeroU32,
+        binding: BindingId,
+    ) -> Option<&mut BTreeMap<u64, Sent>> {
+        self.routes
+            .get_mut(&label)
+            .filter(|route| route.cutoff.id() == binding)?
+            .history
+            .as_mut()
+    }
+
+    pub(super) fn evict_payload(&mut self, label: NonZeroU32, binding: BindingId, position: u64) {
+        if let Some(sent) = self
+            .history(label, binding)
+            .and_then(|history| history.get_mut(&position))
+        {
+            sent.packet = None;
         }
     }
 
@@ -997,7 +1047,7 @@ impl Egress {
         now: Instant,
         parent: &ParentSend,
         position: u64,
-    ) -> Option<(&OwnedPacket, Instant)> {
+    ) -> Option<&Sent> {
         let primary = self.routes.get(&parent.window.ssrc())?;
         let sent = primary.history.as_ref()?.get(&position)?;
         self.route(
@@ -1005,10 +1055,10 @@ impl Egress {
             Scope {
                 binding: parent.cutoff.id(),
                 window: parent.window,
-                deadline: sent.expires,
+                deadline: sent.origin.expires,
             },
         )?;
-        Some((&sent.packet, sent.expires))
+        Some(sent)
     }
 
     pub(super) fn commit_funding(&mut self, funding: Funding) {
@@ -1102,17 +1152,23 @@ impl WanHost {
                     }
                     continue;
                 };
-                let deadline = deadline.min(sent.expires);
+                let deadline = deadline.min(sent.origin.expires);
                 if now >= deadline {
                     continue;
                 }
+                let Some(packet) = &sent.packet else {
+                    if let Some(upstream) = active.upstream() {
+                        upstream.request(sent.origin.position, deadline, &active.cutoff);
+                    }
+                    continue;
+                };
                 let media = Media {
                     scope: Scope { deadline, ..scope },
                     queued_at: now,
                     position,
-                    packet: sent.packet.clone(),
+                    packet: packet.clone(),
                     mode: MediaMode::Rtx(Box::new(request)),
-                    repair_until: None,
+                    origin: None,
                 };
                 self.egress.enqueue(Class::Repair, media);
                 continue;
@@ -1206,7 +1262,11 @@ impl WanHost {
         let replay = if let (Purpose::Repair { position }, Some(SendParent::Repair(primary))) =
             (spec.purpose, &parent)
         {
-            let Some((image, until)) = self.egress.emitted(now, primary, position) else {
+            let Some((image, until)) = self
+                .egress
+                .emitted(now, primary, position)
+                .and_then(|sent| Some((sent.packet.as_ref()?, sent.origin.expires)))
+            else {
                 if let Some(request) = primary.refresh(position, Instant::from_std(spec.expires))
                     && let Some(parent) = self
                         .egress
@@ -1229,7 +1289,7 @@ impl WanHost {
                 position,
                 packet: image.clone(),
                 mode: MediaMode::Live,
-                repair_until: None,
+                origin: None,
             })
         } else {
             None
@@ -1440,12 +1500,12 @@ impl WanHost {
                     scope: media.scope,
                     queued_at: media.queued_at,
                     prepared,
-                    primary: media.repair_until.map(|expires| {
+                    primary: media.origin.map(|origin| {
                         (
                             media.position,
                             Sent {
-                                packet: media.packet,
-                                expires,
+                                packet: Some(media.packet),
+                                origin,
                             },
                         )
                     }),

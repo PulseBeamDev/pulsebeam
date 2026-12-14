@@ -534,8 +534,10 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
-    let (cached, deadline) = onward.egress.emitted(now, &parent, position).unwrap();
-    assert!(cached.same_content(&packet));
+    let sent = onward.egress.emitted(now, &parent, position).unwrap();
+    let deadline = sent.origin.expires;
+    assert_eq!(sent.origin.position, position);
+    assert!(sent.packet.as_ref().unwrap().same_content(&packet));
     assert!(
         onward
             .egress
@@ -547,6 +549,24 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         window: downstream,
     };
     assert!(onward.egress.emitted(now, &other, position).is_none());
+    onward
+        .egress
+        .evict_payload(downstream_label, other.cutoff.id(), position);
+    assert!(
+        onward
+            .egress
+            .emitted(now, &parent, position)
+            .unwrap()
+            .packet
+            .is_some()
+    );
+    onward
+        .egress
+        .evict_payload(downstream_label, parent.cutoff.id(), position);
+    let evicted = onward.egress.emitted(now, &parent, position).unwrap();
+    assert!(evicted.packet.is_none());
+    assert_eq!(evicted.origin.position, position);
+    assert_eq!(evicted.origin.expires, deadline);
     assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
     assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 
@@ -1213,7 +1233,14 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             assert!(emitted.is_none());
         } else {
             assert_eq!(sent, 1232);
-            assert!(emitted.unwrap().0.same_content(&packet));
+            assert!(
+                emitted
+                    .unwrap()
+                    .packet
+                    .as_ref()
+                    .unwrap()
+                    .same_content(&packet)
+            );
         }
     }
 }

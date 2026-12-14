@@ -329,7 +329,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 102, 5, false, true);
     assert_eq!(wire.take(), None);
     ingest(&mut service, 103, 5, false, false);
-    assert_eq!(wire.take(), Some(102));
+    assert_eq!(wire.take_projection(), Some((103, 102)));
 
     ingest(&mut service, 104, 5, true, false);
     ingest(&mut service, 105, 5, false, true);
@@ -338,7 +338,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
 
     ingest(&mut service, 106, 8, true, false);
     ingest(&mut service, 107, 8, false, true);
-    assert_eq!(wire.take(), Some(104));
+    assert_eq!(wire.take_projection(), Some((106, 104)));
     assert_eq!(
         wire.take(),
         Some(105),
@@ -355,8 +355,8 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     tx.update_demand(lease(4, changed));
     ingest(&mut service, 109, 8, false, true);
     assert_eq!(
-        wire.take(),
-        Some(109),
+        wire.take_projection(),
+        Some((109, 109)),
         "replacement starts without old demand or held packets"
     );
     replacement.update_demand(lease(1, changed));
