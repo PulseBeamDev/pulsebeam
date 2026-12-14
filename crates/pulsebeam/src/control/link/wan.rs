@@ -760,7 +760,11 @@ impl Links {
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;
-        let publication = if window.profile() == fabric::Profile::Opus {
+        let publication = if matches!(
+            window.profile(),
+            fabric::Profile::Opus | fabric::Profile::Opaque
+        ) && !publisher.emission.selects_dd_encoding()
+        {
             let existing = self
                 .wan
                 .values()
@@ -780,8 +784,13 @@ impl Links {
                 None => {
                     let worker = addresses.first().ok_or(BindError::Closed)?.shard().index();
                     let control = self.publications.get(worker).ok_or(BindError::Closed)?;
-                    crate::fabric::Import::new(control, publisher.publication, publisher.emission)
-                        .ok_or(BindError::Capacity)?
+                    crate::fabric::Import::new(
+                        control,
+                        publisher.publication,
+                        publisher.emission,
+                        publisher.incarnation,
+                    )
+                    .ok_or(BindError::Capacity)?
                 }
             })
         } else {

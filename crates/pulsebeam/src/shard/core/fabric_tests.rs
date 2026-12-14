@@ -542,9 +542,7 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn drive_fabric(&mut self) {
-        use std::future::Future;
-        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(std::pin::Pin::new(&mut self.driver).poll(cx).is_pending());
+        crate::fabric::turn(&mut self.driver);
     }
 
     pub(crate) fn poll_wake(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {

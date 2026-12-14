@@ -43,14 +43,6 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
     .into()
 }
 
-fn turn(service: &mut ManagedService<Driver>) {
-    assert!(
-        pin!(service)
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-}
-
 #[test]
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, actor, driver) = Control::fixture(publication());

@@ -955,19 +955,8 @@ fn exercise_direct_data_match(
     // No packed receiving route or DATA control receipt is needed for install.
     use crate::route::fabric::subscriber::{Interests, Target};
     use pulsebeam_runtime::rt::{EndpointWakes, ManagedService};
-    use std::{
-        future::Future,
-        pin::pin,
-        task::{Context, Waker},
-    };
     let mut service = ManagedService::without_socket(driver);
-    let mut turn = || {
-        assert!(
-            pin!(&mut service)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    };
+    let mut turn = || crate::fabric::turn(&mut service);
     let mut interests = Interests::default();
     let target = Target {
         connection: shard.receiver().connection_id,
@@ -981,19 +970,11 @@ fn exercise_direct_data_match(
     } else {
         NonZeroU64::MIN
     };
-    let wrong_actor = fabric.publication_actor(id).unwrap();
-    let wrong = wrong_actor
-        .create_publisher(
-            crate::route::fabric::local::Emission::OPAQUE,
-            Some(wrong_incarnation),
-            usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES),
-            None,
-            None,
-        )
-        .unwrap();
+    let wrong =
+        crate::fabric::Import::new(&fabric, id, source.emission(), wrong_incarnation).unwrap();
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
-        &wrong.source(),
+        &wrong.publisher().source(),
         None,
         grant.clone(),
         &wakes,

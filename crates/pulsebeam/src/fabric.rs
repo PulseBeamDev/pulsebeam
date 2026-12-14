@@ -354,9 +354,18 @@ impl Import {
         control: &Control,
         publication: PublicationKey,
         emission: Emission,
+        incarnation: NonZeroU64,
     ) -> Option<Self> {
         let actor = control.publication_actor(publication)?;
-        let publisher = actor.publisher(emission, None, None)?;
+        let publisher = actor.create_publisher(
+            emission,
+            (emission.profile() == Profile::Opaque).then_some(incarnation),
+            emission
+                .portable_bytes
+                .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
+            None,
+            None,
+        )?;
         Some(Self(Arc::new((actor, publisher))))
     }
 
@@ -1383,6 +1392,15 @@ impl Drop for Driver {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn turn(service: &mut pulsebeam_runtime::rt::ManagedService<Driver>) {
+    assert!(
+        pin!(service)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
 }
 
 #[cfg(test)]

@@ -865,7 +865,9 @@ impl ShardExecution {
         track: crate::keys::TrackHandle,
         publication: crate::entity::PublicationKey,
     ) {
-        if publication.kind() != crate::entity::TrackKind::Data {
+        if publication.kind() != crate::entity::TrackKind::Data
+            || self.runtime.imported_source(track).is_some()
+        {
             self.bind_installed_fabric_rtp_receivers(track, publication);
         } else {
             for member in self.runtime.fabric_subscribers(track) {
@@ -1844,6 +1846,10 @@ impl ShardExecution {
         };
         // A local match is settled by its actor, even when it also has a peer export.
         if self.runtime.source_origin(track).is_some() {
+            return;
+        }
+        if self.runtime.imported_source(track).is_some() {
+            self.bind_fabric_rtp_receiver(track, prepared.source, receiver);
             return;
         }
         let Some(source) = self.runtime.fabric_source_for_track(track) else {

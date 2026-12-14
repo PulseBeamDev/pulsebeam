@@ -604,7 +604,15 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         );
     }
 
+    use crate::route::fabric::subscriber::{Interests, Target};
+    use pulsebeam_runtime::rt::ManagedService;
+
+    let mut fabric = crate::fabric::Control::new();
+    let mut spawned = fabric.capture_publication_actor();
+    links.publications.push(fabric.clone());
     let mut replacement = spec();
+    replacement.ordered = false;
+    replacement.source.publisher.emission = Emission::OPAQUE;
     replacement.source.publisher.publication =
         receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.source.publisher.incarnation = NonZeroU64::new(2).unwrap();
@@ -621,14 +629,36 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         receipt,
     );
     committed.send(()).unwrap();
+    let mut imported = None;
     let replacement_window = links
-        .stage_wan_live_receive(now, replacement, |child, _| {
+        .stage_wan_live_receive(now, replacement, |child, binding| {
+            imported = binding.source;
             let (installed, receipt) = oneshot::channel();
             installed.send(Some(child)).unwrap();
             receipt
         })
         .unwrap();
     assert_ne!(replacement_window.ssrc(), live_window.ssrc());
+    let imported = imported.unwrap();
+    assert_eq!(
+        imported.data_incarnation(),
+        Some(replacement_source.publisher.incarnation)
+    );
+    let target = Target {
+        connection: receiver,
+        receiver: Some(7),
+    };
+    let mut interests = Interests::default();
+    let grant = interests
+        .replace(replacement_source.publisher.publication, &[target].into())
+        .opened
+        .pop()
+        .unwrap();
+    let (sink, mut viewer) = fabric.subscriber(receiver, None).unwrap();
+    let authority = fabric.try_install(&imported, &sink, grant).unwrap();
+    let mut service = ManagedService::without_socket(spawned.try_recv().unwrap());
+    crate::fabric::turn(&mut service);
+    assert!(authority.is_live());
     let replacement_ack = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
             if let [ack] = links.wan_offers(peer).as_ref() {
@@ -673,18 +703,35 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     )
     .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start + 1, old_packet));
-    assert!(replacement_tx.try_send(Instant::now(), deadline, start, packet.clone()));
+    let opaque = OwnedPacket::new(
+        Header {
+            profile: Profile::Opaque,
+            ..packet.header()
+        },
+        &[],
+        std::sync::Arc::from(&b"arbitrary bytes"[..]),
+    )
+    .unwrap();
+    assert!(replacement_tx.try_send(Instant::now(), deadline, start, opaque.clone()));
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
             .await
             .unwrap()
     );
     assert_eq!(mailbox.try_recv_batch(&mut frames, 2), 1);
-    assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
-        if image.parent().is_some_and(|p| p.window == replacement_window) && image.position == start)
-    );
+    let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
+        panic!("expected an authenticated primary");
+    };
+    assert_eq!(image.parent().unwrap().window, replacement_window);
+    assert_eq!(image.position, start);
+    crate::fabric::turn(&mut service);
+    let held = viewer.try_receive().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&held.packet, &image));
+    assert!(held.packet.image.same_content(&opaque));
+    assert!(held.packet.live(Instant::now()));
+    assert!(viewer.try_receive().is_none());
     links.close_peer(peer);
+    assert!(!held.packet.live(Instant::now()));
     assert!(!relay_tx.try_send(Instant::now(), deadline, start, packet));
     assert!(links.wan_offers(peer).is_empty());
     assert!(!live_cutoff.is_live());
