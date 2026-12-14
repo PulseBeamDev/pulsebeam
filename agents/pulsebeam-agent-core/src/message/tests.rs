@@ -341,18 +341,78 @@ fn wrong_scope_and_oversize_packets_do_not_establish_an_ordering_origin() {
 
 #[test]
 fn sctp_compound_feedback_never_establishes_a_byte_receive_origin() {
-    let stream = ByteStream::new(15, 103, 128).unwrap();
+    use pulsebeam_core::{
+        rtcp::{self, ReportBlock},
+        rtp_wire::channel::{
+            ChannelMessage, ChannelWire,
+            RtpDirection::{Receive, Send},
+        },
+    };
+    let stream = ByteStream::new(42, 103, 128).unwrap();
     let mut rx = receiver(stream);
-    let rr = [0x80, 201, 0, 1, 0, 0, 0, 15];
-    let sdes = [0x81, 202, 0, 2, 0, 0, 0, 15, 1, 1, b'a', 0];
-    let feedback: [(&str, &[u8]); 5] = [
+    let wire = ChannelWire::new(stream.0, 15, true).unwrap();
+    let no_refresh = ChannelWire::new(stream.0, 15, false).unwrap();
+    let receipt = ReportBlock {
+        ssrc: 42,
+        fraction_lost: 1,
+        cumulative_lost: 2,
+        highest_sequence: 65_537,
+        jitter: 3,
+        last_sender_report: 4,
+        delay_since_last_sender_report: 5,
+    };
+    let rr = wire
+        .receiver_report("viewer", Some(receipt), false)
+        .unwrap();
+    let request = wire.receiver_report("viewer", Some(receipt), true).unwrap();
+    assert!(
+        no_refresh
+            .receiver_report("viewer", Some(receipt), true)
+            .is_none()
+    );
+    for (scope, allowed) in [(wire, true), (no_refresh, false)] {
+        let ChannelMessage::Control(control) = scope.parse(Receive, &request).unwrap() else {
+            panic!()
+        };
+        assert_eq!(control.refresh, allowed);
+        assert_eq!(control.receipt, Some(receipt));
+        assert_eq!(control.cname, "viewer");
+    }
+    assert!(wire.parse(Send, &request).is_err());
+    let mut wrong = request;
+    *wrong.last_mut().unwrap() = 43;
+    assert!(wire.parse(Receive, &wrong).is_err());
+    let mut sender = rtcp::sender_report(42, 1, 2, 3, 4, 5, b"camera").unwrap();
+    sender.extend_from_slice(&[0x81, 203, 0, 1, 0, 0, 0, 42]);
+    let ChannelMessage::Control(control) = wire.parse(Send, &sender).unwrap() else {
+        panic!()
+    };
+    assert!(control.bye);
+    assert_eq!(control.sender.unwrap().rtp_timestamp(), 3);
+    assert!(wire.parse(Receive, &sender).is_err());
+    let feedback: [(&str, &[u8]); 7] = [
+        (
+            "NACK",
+            &[0x81, 205, 0, 3, 0, 0, 0, 15, 0, 0, 0, 42, 0, 1, 0, 0],
+        ),
+        (
+            "FIR",
+            &[
+                0x84, 206, 0, 4, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 42, 1, 0, 0, 0,
+            ],
+        ),
         (
             "TWCC",
             &[
                 0x8f, 205, 0, 4, 0, 0, 0, 15, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1,
             ],
         ),
-        ("CCFB", &[0x8b, 205, 0, 2, 0, 0, 0, 15, 0, 0, 0, 1]),
+        (
+            "CCFB",
+            &[
+                0x8b, 205, 0, 5, 0, 0, 0, 15, 0, 0, 0, 42, 0, 1, 0, 1, 0x80, 1, 0, 0, 0, 0, 0, 1,
+            ],
+        ),
         (
             "TMMBR",
             &[
@@ -369,7 +429,23 @@ fn sctp_compound_feedback_never_establishes_a_byte_receive_origin() {
         ),
     ];
     for (name, member) in feedback {
-        let compound = [rr.as_slice(), sdes.as_slice(), member].concat();
+        let compound = [rr.as_slice(), member].concat();
+        let ChannelMessage::Control(reports) = wire
+            .parse(Receive, &compound)
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+        else {
+            panic!()
+        };
+        assert_eq!(reports.receipt, Some(receipt), "{name}");
+        assert!(
+            !reports.refresh && !reports.bye && reports.sender.is_none(),
+            "{name}"
+        );
+        assert!(wire.parse(Receive, member).is_err());
+        assert!(
+            wire.parse(Receive, &compound[..compound.len() - 1])
+                .is_err()
+        );
         for wire in [compound.as_slice(), member] {
             assert!(rx.push(NOW, NOW, wire).is_err(), "{name}");
         }

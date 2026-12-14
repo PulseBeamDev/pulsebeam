@@ -184,17 +184,18 @@ impl ReceiveStream {
             return Some(GenericNack::encode(receiver_ssrc, source_ssrc, id, lost).to_vec());
         }
         let report = self.take_report(now)?;
-        let mut packet = vec![0x81, 201, 0, 7];
-        packet.extend_from_slice(&receiver_ssrc.to_be_bytes());
-        packet.extend_from_slice(&source_ssrc.to_be_bytes());
-        packet.push(report.interval.fraction_lost());
-        let [_, high, middle, low] = report.cumulative_lost.to_be_bytes();
-        packet.extend_from_slice(&[high, middle, low]);
-        packet.extend_from_slice(&report.highest_sequence.to_be_bytes());
-        packet.extend_from_slice(&report.jitter.to_be_bytes());
-        packet.extend_from_slice(&report.last_sender_report.to_be_bytes());
-        packet.extend_from_slice(&report.delay_since_last_sender_report.to_be_bytes());
-        Some(packet)
+        Some(
+            pulsebeam_core::rtcp::ReportBlock {
+                ssrc: source_ssrc,
+                fraction_lost: report.interval.fraction_lost(),
+                cumulative_lost: report.cumulative_lost,
+                highest_sequence: report.highest_sequence,
+                jitter: report.jitter,
+                last_sender_report: report.last_sender_report,
+                delay_since_last_sender_report: report.delay_since_last_sender_report,
+            }
+            .receiver_report(receiver_ssrc),
+        )
     }
 
     fn take_report(&mut self, now: Instant) -> Option<ReceiverReport> {
@@ -239,7 +240,6 @@ mod rr_math;
 mod tests {
     use super::*;
     use crate::packet::RtcpCompound;
-    use crate::rtcp::RtcpPacketExt;
 
     #[test]
     fn reorder_repair_and_wrap_share_one_bounded_primary_history() {
@@ -296,10 +296,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let block = report.reports().next().unwrap();
-        assert_eq!(block.highest_sequence(), 65_537);
-        assert_eq!(block.cumulative_lost(), 0);
-        assert_eq!(block.last_sender_report(), 0x000c_3456);
-        assert_eq!(block.delay_since_last_sender_report(), 65_536);
+        assert_eq!(block.highest_sequence, 65_537);
+        assert_eq!(block.cumulative_lost, 0);
+        assert_eq!(block.last_sender_report, 0x000c_3456);
+        assert_eq!(block.delay_since_last_sender_report, 65_536);
     }
 
     #[test]

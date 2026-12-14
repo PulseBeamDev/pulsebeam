@@ -281,6 +281,15 @@ impl Receiver {
             PrimaryError::Wire => Refused::Wire,
             PrimaryError::Scope => Refused::Binding,
         })?;
+        self.push_packet(now, arrived_at, packet)
+    }
+
+    pub(crate) fn push_packet(
+        &mut self,
+        now: Duration,
+        arrived_at: Duration,
+        packet: ChannelPacket<'_>,
+    ) -> Result<(), Refused> {
         let position = match self.order.next_position() {
             Some(next) => pulsebeam_core::rtp_serial::extend_u16(packet.sequence, next)
                 .map_err(|error| Refused::Ordering(jitter::Rejected::Sequence(error)))?,

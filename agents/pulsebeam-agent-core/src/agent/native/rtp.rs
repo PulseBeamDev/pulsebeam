@@ -3,13 +3,14 @@ use crate::{
     PreparedDataChannel,
     message::{self, SendRefused, Step},
 };
+use pulsebeam_core::rtp_wire::channel::{ChannelMessage, ChannelWire, RtpDirection};
 
 #[derive(Clone, Copy)]
 pub(in crate::agent) struct Channel {
     id: ChannelId,
     generation: Generation,
     binding: state::SctpRtpInstance,
-    stream: message::ByteStream,
+    wire: ChannelWire,
 }
 
 impl Channel {
@@ -37,12 +38,12 @@ impl Channel {
             pulsebeam_proto::data_endpoint::SCTP_DD_ID,
             pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
         )?;
-        let stream = message::ByteStream::from_rtp(wire)?;
+        let wire = ChannelWire::new(wire, scope.rtcp_sender.get(), true)?;
         Some(Self {
             id,
             generation,
             binding,
-            stream,
+            wire,
         })
     }
 
@@ -129,9 +130,11 @@ impl Sender {
         if self.pending.is_some() || self.paced(now) {
             return None;
         }
-        let bytes = self
-            .sender
-            .next_packet(now, self.channel.stream, &mut self.sequence)?;
+        let bytes = self.sender.next_packet(
+            now,
+            message::ByteStream::from_rtp(self.channel.wire.primary())?,
+            &mut self.sequence,
+        )?;
         if now >= self.refill {
             self.remaining = BURST_PACKETS;
             self.refill = now.saturating_add(BURST_INTERVAL);
@@ -172,21 +175,35 @@ impl Sender {
     }
 }
 
-pub(super) fn receiver(
-    channel: Channel,
-    registration: &crate::TopicChannel,
-) -> Option<message::Receiver> {
+pub(in crate::agent) struct Receiver {
+    wire: ChannelWire,
+    pub(in crate::agent) messages: message::Receiver,
+}
+
+impl Receiver {
+    pub(super) fn receive(&mut self, now: Duration, bytes: &[u8]) -> bool {
+        let Ok(ChannelMessage::Primary(packet)) = self.wire.parse(RtpDirection::Send, bytes) else {
+            return false;
+        };
+        self.messages.push_packet(now, now, packet).is_ok()
+    }
+}
+
+pub(super) fn receiver(channel: Channel, registration: &crate::TopicChannel) -> Option<Receiver> {
     let crate::TopicChannel::Subscriber(subscriber) = registration else {
         return None;
     };
     let mut receiver = message::Receiver::new(
-        channel.stream,
+        message::ByteStream::from_rtp(channel.wire.primary())?,
         crate::DataDelivery::Unreliable,
         crate::jitter::Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024)?,
         RECORD_LIFETIME,
     );
     receiver.share(subscriber.mode);
-    Some(receiver)
+    Some(Receiver {
+        wire: channel.wire,
+        messages: receiver,
+    })
 }
 
 pub(super) fn drain(

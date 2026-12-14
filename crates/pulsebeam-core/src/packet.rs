@@ -28,10 +28,10 @@ pub fn split_rtx(payload: &[u8]) -> Option<(u16, &[u8])> {
     (!media.is_empty()).then_some((u16::from_be_bytes(*sequence), media))
 }
 
-fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, PacketError> {
+pub(crate) fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, PacketError> {
     bytes.get(offset).copied().ok_or(PacketError::TooShort)
 }
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PacketError> {
+pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PacketError> {
     let end = offset.checked_add(2).ok_or(PacketError::InvalidLength)?;
     bytes
         .get(offset..end)
@@ -39,7 +39,7 @@ fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PacketError> {
         .map(u16::from_be_bytes)
         .ok_or(PacketError::TooShort)
 }
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, PacketError> {
+pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, PacketError> {
     let end = offset.checked_add(4).ok_or(PacketError::InvalidLength)?;
     bytes
         .get(offset..end)

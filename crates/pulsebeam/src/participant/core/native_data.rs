@@ -712,9 +712,9 @@ impl Connection {
             return;
         };
         if enabled
-            && let Some(packet) =
-                self.transport
-                    .read_rtp_data(source.binding, installation, message)
+            && let Some(pulsebeam_rtc::ChannelMessage::Primary(packet)) = self
+                .transport
+                .read_rtp_data(source.binding, installation, message)
         {
             source.publish(packet, Instant::now(), events);
         }

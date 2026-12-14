@@ -43,13 +43,18 @@ fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
 
 fn fabric_wire(
     parameters: pulsebeam_proto::state::SctpRtpInstance,
-) -> Option<pulsebeam_rtc::PrimaryRtp> {
+) -> Option<pulsebeam_rtc::ChannelWire> {
     let scope = parameters.rtp_scope()?;
-    pulsebeam_rtc::PrimaryRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?
-        .with_metadata(
-            pulsebeam_proto::data_endpoint::SCTP_DD_ID,
-            pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
-        )
+    let primary = pulsebeam_rtc::PrimaryRtp::new(
+        scope.ssrc.get(),
+        scope.payload_type,
+        scope.plaintext_bytes,
+    )?
+    .with_metadata(
+        pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+        pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+    )?;
+    pulsebeam_rtc::ChannelWire::new(primary, scope.rtcp_sender.get(), true)
 }
 
 pub(super) fn fabric_data_config(
@@ -689,7 +694,7 @@ impl RtcDriver {
         binding: pulsebeam_rtc::RtpDataChannel,
         installation: pulsebeam_rtc::DataChannelInstallation,
         message: &'a pulsebeam_rtc::DataMessage,
-    ) -> Option<pulsebeam_rtc::ChannelPacket<'a>> {
+    ) -> Option<pulsebeam_rtc::ChannelMessage<'a>> {
         self.rtc.read_rtp_data(binding, installation, message)
     }
 

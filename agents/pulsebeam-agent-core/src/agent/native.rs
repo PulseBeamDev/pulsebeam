@@ -17,7 +17,7 @@ pub(super) struct PayloadChannel {
     pub restart: bool,
     pub offer: Option<Offer>,
     pub(super) instance: state::SctpRtpInstance,
-    pub(super) rtp_receiver: Option<Box<crate::message::Receiver>>,
+    pub(super) rtp_receiver: Option<Box<rtp::Receiver>>,
     pub(super) sender: Option<Box<rtp::Sender>>,
 }
 
@@ -627,7 +627,7 @@ fn payload(
             // cannot change this installation or reset its partial record.
             current.mode = next.mode;
             if let Some(receiver) = &mut physical.rtp_receiver {
-                receiver.share(current.mode);
+                receiver.messages.share(current.mode);
             }
         }
         channel
@@ -1958,11 +1958,13 @@ impl Agent {
         let hint = facts
             .topic_delivery
             .and_then(crate::DataDelivery::from_delivery);
-        if let Some(packet) = packet {
-            let _ = receiver.push(self.data_now, self.data_now, packet);
+        if let Some(packet) = packet
+            && !receiver.receive(self.data_now, packet)
+        {
+            return;
         }
         rtp::drain(
-            receiver,
+            &mut receiver.messages,
             subscriber,
             &source.publication_id,
             self.data_now,

@@ -200,7 +200,7 @@ impl DataChannelFraming {
     fn packet_bytes(self) -> Option<usize> {
         match self {
             Self::Messages => None,
-            Self::Primary(_, wire) => Some(wire.wire_budget()),
+            Self::Primary(_, wire) => Some(wire.primary().wire_budget()),
             Self::Resource(wire) => Some(wire.wire_budget()),
         }
     }
@@ -208,9 +208,9 @@ impl DataChannelFraming {
     fn accepts(self, message: &Message) -> bool {
         match self {
             Self::Messages => !message.payload.is_empty(),
-            Self::Primary(crate::RtpDirection::Send, _) => false,
-            Self::Primary(crate::RtpDirection::Receive, wire) => {
-                message.ppid == BINARY_PPID && wire.parse(&message.payload).is_ok()
+            Self::Primary(direction, wire) => {
+                message.ppid == BINARY_PPID
+                    && wire.parse(direction.opposite(), &message.payload).is_ok()
             }
             Self::Resource(wire) => {
                 message.ppid == BINARY_PPID && wire.payload(&message.payload).is_some()
@@ -699,7 +699,7 @@ impl Association {
     pub(crate) fn primary(
         &self,
         installation: DataChannelInstallation,
-    ) -> Option<(crate::RtpDirection, crate::PrimaryRtp)> {
+    ) -> Option<(crate::RtpDirection, crate::ChannelWire)> {
         let DataChannelInstallationState::Open { .. } = self.installation_state(installation)?
         else {
             return None;
@@ -747,20 +747,10 @@ impl Association {
             let payload_bytes = match &message {
                 DataMessage::Text(bytes) | DataMessage::Binary(bytes) => bytes.len(),
             };
-            if matches!(
-                entry.config.framing,
-                DataChannelFraming::Primary(crate::RtpDirection::Receive, _)
-            ) || entry.config.framing.packet_bytes().is_some()
-                && !matches!(&message, DataMessage::Binary(bytes) if !bytes.is_empty())
+            if entry.config.framing.packet_bytes().is_some()
+                && !matches!(&message,DataMessage::Binary(bytes) if !bytes.is_empty())
             {
                 return Err(WriteError::InvalidState);
-            }
-            if let (DataChannelFraming::Primary(_, wire), DataMessage::Binary(bytes)) =
-                (entry.config.framing, &message)
-                && bytes.len() <= wire.wire_budget()
-                && wire.parse(bytes).is_err()
-            {
-                return Err(WriteError::InvalidRtp);
             }
             if !ownership::fits_outbound(
                 payload_bytes,
@@ -773,6 +763,12 @@ impl Association {
                 .is_some_and(|cap| payload_bytes > cap)
             {
                 return Err(WriteError::MessageTooLarge);
+            }
+            if let (DataChannelFraming::Primary(direction, wire), DataMessage::Binary(bytes)) =
+                (entry.config.framing, &message)
+                && wire.parse(direction, bytes).is_err()
+            {
+                return Err(WriteError::InvalidRtp);
             }
             if self
                 .buffered_payload_bytes
@@ -2984,7 +2980,8 @@ mod tests {
             .unwrap()
             .with_metadata(1, 2)
             .unwrap();
-        data.framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, wire);
+        let scoped = crate::ChannelWire::new(wire, 9, true).unwrap();
+        data.framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, scoped);
         data.id = Some(DataChannelId::from_value(1));
         assert!(right.install(now, data.clone()).is_err());
         data.id = Some(stream);
@@ -3005,7 +3002,7 @@ mod tests {
         );
         assert_eq!(
             right.primary(installation),
-            Some((crate::RtpDirection::Receive, wire))
+            Some((crate::RtpDirection::Receive, scoped))
         );
         let header = crate::ChannelPacket {
             sequence: 1,
@@ -3023,7 +3020,7 @@ mod tests {
         };
         assert!(wire.write(primary, &mut packet));
         assert_eq!(wire.parse(&packet), Ok(primary));
-        let framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, wire);
+        let framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, scoped);
         for (ppid, payload) in [
             (TEXT_PPID, packet.clone()),
             (BINARY_PPID, Vec::new()),

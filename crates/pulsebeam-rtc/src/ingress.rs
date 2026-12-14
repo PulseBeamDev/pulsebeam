@@ -1300,11 +1300,7 @@ impl IngressOwner {
         if !permitted {
             return Err(crate::WriteError::UnknownEncoding);
         }
-        let mut packet = [0_u8; 12];
-        packet[..4].copy_from_slice(&[0x81, 206, 0, 2]);
-        packet[4..8].copy_from_slice(&self.receiver_ssrc.to_be_bytes());
-        packet[8..].copy_from_slice(&ssrc.to_be_bytes());
-        Ok(packet)
+        Ok(pulsebeam_core::rtcp::pli(self.receiver_ssrc, ssrc))
     }
 
     pub(crate) fn abort(&mut self) {
@@ -1573,7 +1569,6 @@ fn queued_backing_bytes(
 mod tests {
     use super::*;
     use crate::RtpReceiveExtension;
-    use crate::rtcp::RtcpPacketExt;
 
     fn rid_ingress(now: Instant) -> IngressOwner {
         IngressOwner::new(
@@ -2198,7 +2193,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(
-                    control.reports().next().unwrap().last_sender_report(),
+                    control.reports().next().unwrap().last_sender_report,
                     if admitted { (14 << 16) | 0x3456 } else { 0 }
                 );
             }
@@ -2600,7 +2595,7 @@ mod tests {
                     .unwrap();
                 let previous = if index == 0 { 0 } else { 0x000c_3456 };
                 assert_eq!(
-                    report.reports().next().unwrap().last_sender_report(),
+                    report.reports().next().unwrap().last_sender_report,
                     if admitted {
                         (seconds << 16) | 0x3456
                     } else {
@@ -2783,7 +2778,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                report.reports().next().unwrap().last_sender_report(),
+                report.reports().next().unwrap().last_sender_report,
                 ((if admitted { 14 } else { 13 }) << 16) | 0x3456
             );
         }

@@ -2497,7 +2497,7 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                     physical
                         .rtp_receiver
                         .as_ref()
-                        .and_then(|receiver| receiver.deadline()),
+                        .and_then(|receiver| receiver.messages.deadline()),
                     physical
                         .sender
                         .as_ref()
@@ -2546,7 +2546,7 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                                 && physical
                                     .rtp_receiver
                                     .as_ref()
-                                    .and_then(|receiver| receiver.deadline())
+                                    .and_then(|receiver| receiver.messages.deadline())
                                     .is_some_and(|ready| ready <= self.data_now)
                             {
                                 rtp_due.push(channel);

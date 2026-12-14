@@ -28,6 +28,7 @@ pub mod net;
 /// Transport-independent RTP and compound RTCP wire views.
 #[cfg_attr(test, allow(clippy::indexing_slicing, clippy::unwrap_used))]
 pub mod packet;
+pub mod rtcp;
 pub mod rtp_nack;
 pub mod rtp_serial;
 pub mod rtp_window;

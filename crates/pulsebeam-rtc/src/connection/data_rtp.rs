@@ -1,5 +1,5 @@
+use crate::{ChannelMessage, ChannelPacket, ChannelWire};
 use bytes::Bytes;
-use pulsebeam_core::rtp_wire::{ChannelPacket, PrimaryRtp};
 use std::time::Instant;
 
 use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, WriteError};
@@ -9,12 +9,12 @@ use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, W
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RtpDataChannel {
     installation: DataChannelInstallation,
-    wire: PrimaryRtp,
+    wire: ChannelWire,
 }
 
 impl RtpDataChannel {
     pub fn packet_budget(self) -> usize {
-        self.wire.wire_budget()
+        self.wire.primary().wire_budget()
     }
 
     pub const fn installation(self) -> DataChannelInstallation {
@@ -26,7 +26,7 @@ impl RtcConnection {
     pub fn bind_rtp_data_channel(
         &self,
         installation: DataChannelInstallation,
-        wire: PrimaryRtp,
+        wire: ChannelWire,
     ) -> Option<RtpDataChannel> {
         self.sctp
             .as_ref()
@@ -37,23 +37,24 @@ impl RtcConnection {
             .then_some(RtpDataChannel { installation, wire })
     }
 
-    /// Consume a primary packet from an authenticated message for this exact installation.
+    /// Consume RTP or a complete RTCP compound from an authenticated message for this exact installation.
     pub fn read_rtp_data<'a>(
         &self,
         binding: RtpDataChannel,
         installation: DataChannelInstallation,
         message: &'a DataMessage,
-    ) -> Option<ChannelPacket<'a>> {
-        if installation != binding.installation
-            || self.sctp.as_ref()?.primary(installation)
-                != Some((RtpDirection::Receive, binding.wire))
-        {
+    ) -> Option<ChannelMessage<'a>> {
+        if installation != binding.installation {
             return None;
         }
+        let (direction, wire) = self.sctp.as_ref()?.primary(installation)?;
         let DataMessage::Binary(bytes) = message else {
             return None;
         };
-        binding.wire.parse(bytes).ok()
+        if wire != binding.wire {
+            return None;
+        }
+        wire.parse(direction.opposite(), bytes).ok()
     }
 
     /// Admit one RTP packet to SCTP on this exact installation. Success does
@@ -74,6 +75,7 @@ impl RtcConnection {
         }
         let bytes = binding
             .wire
+            .primary()
             .layout(data)
             .ok_or(WriteError::InvalidRtp)?
             .wire_bytes();
@@ -81,7 +83,7 @@ impl RtcConnection {
             return Err(WriteError::MessageTooLarge);
         }
         let mut packet = Vec::with_capacity(bytes);
-        if !binding.wire.write(data, &mut packet) {
+        if !binding.wire.primary().write(data, &mut packet) {
             return Err(WriteError::InvalidRtp);
         }
         self.send_installed_data(

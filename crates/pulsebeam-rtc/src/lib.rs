@@ -43,6 +43,7 @@ pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;
 pub use pulsebeam_core::rtp_wire::{
     ChannelPacket, PrimaryRtp,
+    channel::{ChannelMessage, ChannelWire, RtpDirection},
     resource::{ResourceSender, SctpResourceRtp},
 };
 pub use pulsebeam_transport::dtls_srtp::init_ice_entropy;
@@ -57,7 +58,7 @@ pub use session::{
     DataChannelConfigError, DataChannelFraming, DataChannelPriority, DataMessage, DataReliability,
     InboundMediaInfo, LocalCandidate, LocalIceCredentials, MediaDirection, MediaKind,
     MediaPayloadBitrate, MediaSectionKind, OfferedMediaSection, PacketFeedbackKind, PlayoutDelay,
-    PlayoutDelayError, RtpDirection, RtpExtensionInfo, RtpTemplate, SdpAnswer, SdpOffer,
-    SenderInfo, SessionInfo, UnknownExtensionPolicy,
+    PlayoutDelayError, RtpExtensionInfo, RtpTemplate, SdpAnswer, SdpOffer, SenderInfo, SessionInfo,
+    UnknownExtensionPolicy,
 };
 pub use time::ConnectionEntropy;

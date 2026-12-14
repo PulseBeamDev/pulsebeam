@@ -2884,25 +2884,13 @@ fn encode_sender_report(
     seconds: u32,
     fraction: u32,
 ) -> Option<(u64, Vec<u8>)> {
-    let mut packet = vec![0x80, 200, 0, 6];
-    packet.extend_from_slice(&sender.ssrc.to_be_bytes());
-    packet.extend_from_slice(&seconds.to_be_bytes());
-    packet.extend_from_slice(&fraction.to_be_bytes());
-    packet.extend_from_slice(&wire_u32(timestamp).to_be_bytes());
-    packet.extend_from_slice(
-        &u32::try_from(sender.committed_packets)
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    packet.extend_from_slice(
-        &u32::try_from(sender.committed_payload_bytes)
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-
-    crate::rtcp::append_cname(
-        &mut packet,
+    let packet = pulsebeam_core::rtcp::sender_report(
         sender.ssrc,
+        seconds,
+        fraction,
+        wire_u32(timestamp),
+        sender.committed_packets,
+        sender.committed_payload_bytes,
         sender.facts.rtcp.as_ref()?.cname.as_bytes(),
     )?;
     Some((timestamp, packet))

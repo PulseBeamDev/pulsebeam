@@ -27,7 +27,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(direction: str0m::media::Direction, wire: PrimaryRtp) -> Self {
+    fn new(direction: str0m::media::Direction, wire: pulsebeam_rtc::ChannelWire) -> Self {
         let sid = NonZeroU16::new(2).unwrap();
         let (pair, config, _, _, _, peer_channel) =
             endpoint_pair(str0m::media::MediaKind::Audio, direction, false, Some(sid));
@@ -116,7 +116,7 @@ impl Endpoint {
         self.pair.clock.monotonic += Duration::from_millis(1);
     }
 
-    fn connect(&mut self, wire: PrimaryRtp) -> RtpDataChannel {
+    fn connect(&mut self, wire: pulsebeam_rtc::ChannelWire) -> RtpDataChannel {
         for _ in 0..2000 {
             self.step(|_, _| {});
             if self.pair.peer.channel(self.peer_channel).is_some()
@@ -128,9 +128,9 @@ impl Endpoint {
         panic!("negotiated SCTP DATA channel never opened");
     }
 
-    fn inject(&mut self, wire: PrimaryRtp, sequence: u16, bytes: &[u8]) {
-        let mut packet = Vec::with_capacity(wire.wire_budget());
-        assert!(wire.write(
+    fn inject(&mut self, wire: pulsebeam_rtc::ChannelWire, sequence: u16, bytes: &[u8]) {
+        let mut packet = Vec::with_capacity(wire.primary().wire_budget());
+        assert!(wire.primary().write(
             pulsebeam_rtc::ChannelPacket {
                 sequence,
                 timestamp: 7,
@@ -167,7 +167,12 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     .rtp_scope()
     .unwrap();
     let wire = |scope: pulsebeam_proto::data_endpoint::SctpRtpScope| {
-        PrimaryRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes).unwrap()
+        pulsebeam_rtc::ChannelWire::new(
+            PrimaryRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes).unwrap(),
+            scope.rtcp_sender.get(),
+            true,
+        )
+        .unwrap()
     };
     let input = wire(input_scope);
     let output = wire(output_scope);
@@ -229,7 +234,9 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             rtc.read_rtp_data(incoming, outgoing.installation(), &message)
                 .is_none()
         );
-        let Some(rtp) = rtc.read_rtp_data(incoming, installation, &message) else {
+        let Some(pulsebeam_rtc::ChannelMessage::Primary(rtp)) =
+            rtc.read_rtp_data(incoming, installation, &message)
+        else {
             return;
         };
         publisher.publish(
@@ -265,7 +272,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
 
     // Short bytes are not byte-record headers. Fabric and both carrier edges
     // must forward the payload without using the application record format.
-    let ceiling = vec![0xc0; input.payload_budget()];
+    let ceiling = vec![0xc0; input.primary().payload_budget()];
     for (sequence, bytes) in [
         (39, b"blocked".as_slice()),
         (40, b"xyz".as_slice()),
@@ -317,7 +324,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             panic!("exactly one channel message");
         };
         assert_eq!(message.id, rx.peer_channel);
-        let decoded = output.parse(&message.data).unwrap();
+        let decoded = output.primary().parse(&message.data).unwrap();
         assert_eq!(
             (decoded.sequence, decoded.timestamp, decoded.marker),
             (if sequence == 40 { u16::MAX } else { 0 }, 1_500, true)
@@ -326,6 +333,41 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         rx.pair.data_received.clear();
     }
 
+    let refresh = output.receiver_report("viewer", None, true).unwrap();
+    rx.pair
+        .peer
+        .channel(rx.peer_channel)
+        .unwrap()
+        .write(true, &refresh)
+        .unwrap();
+    let mut observed = false;
+    for _ in 0..128 {
+        rx.step(|rtc, event| {
+            if let Event::DataChannel(DataChannelEvent::Message {
+                installation,
+                message,
+                ..
+            }) = event
+            {
+                assert!(
+                    rtc.read_rtp_data(incoming, installation, &message)
+                        .is_none()
+                );
+                let Some(pulsebeam_rtc::ChannelMessage::Control(control)) =
+                    rtc.read_rtp_data(outgoing, installation, &message)
+                else {
+                    panic!("missing feedback")
+                };
+                assert_eq!(control.cname, "viewer");
+                assert!(control.refresh && !observed);
+                observed = true;
+            }
+        });
+        if observed {
+            break;
+        }
+    }
+    assert!(observed);
     tx.inject(input, 42, b"prefetched");
     let held = (0..128)
         .find_map(|_| {

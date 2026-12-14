@@ -2,6 +2,7 @@
 
 use crate::packet::{RtpPacket, mux_payload_type};
 
+pub mod channel;
 pub mod resource;
 
 pub const RTP_HEADER_BYTES: usize = 12;
