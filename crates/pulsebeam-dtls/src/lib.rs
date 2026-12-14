@@ -250,6 +250,10 @@ fn config(
         .max_queue_tx(32);
     builder = match profile {
         Profile::FabricWan => builder
+            // Allow the first three retries (1 + 2 + 4 seconds, up to 25%
+            // jitter), then reopen instead of spending the entire ownership
+            // lease waiting for a fourth flight to a retired association.
+            .handshake_timeout(std::time::Duration::from_secs(9))
             .dtls12_cipher_suites(&[])
             .srtp_profiles(&[SrtpProfile::AEAD_AES_256_GCM]),
         Profile::DtlsSrtp(_) => builder.use_server_cookie(false).srtp_profiles(&[
