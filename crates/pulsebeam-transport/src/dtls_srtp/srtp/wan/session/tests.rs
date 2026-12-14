@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{
+    collections::VecDeque,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use super::*;
 
@@ -131,7 +134,6 @@ fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
         Direction,
         handoff::{Dropped, Submission},
     };
-    use std::num::NonZeroU32;
 
     let client_id = LocalIdentity::generate().unwrap();
     let server_id = LocalIdentity::generate().unwrap();
@@ -230,7 +232,6 @@ fn feedback_wire(session: &mut Session, now: Instant) -> Vec<u8> {
 #[test]
 fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     use crate::dtls_srtp::wan::{Direction, handoff::Submission};
-    use std::num::NonZeroU32;
 
     let client_id = LocalIdentity::generate().unwrap();
     let server_id = LocalIdentity::generate().unwrap();
@@ -606,7 +607,6 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
 #[test]
 fn retired_repair_keeps_feedback_without_reopening_media() {
     use crate::dtls_srtp::wan::{Direction, handoff::Submission};
-    use std::num::NonZeroU32;
 
     let now = Instant::now();
     let client_id = LocalIdentity::generate().unwrap();
@@ -711,7 +711,6 @@ fn retired_repair_keeps_feedback_without_reopening_media() {
 #[test]
 fn feedback_timeout_tracks_only_authorized_send_windows() {
     use crate::dtls_srtp::wan::{Direction, handoff::Submission};
-    use std::num::NonZeroU32;
 
     let client_id = LocalIdentity::generate().unwrap();
     let server_id = LocalIdentity::generate().unwrap();
@@ -777,7 +776,6 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
         Direction,
         handoff::{Dropped, Submission},
     };
-    use std::num::NonZeroU32;
 
     fn rtp(ssrc: u32, sequence: u16) -> [u8; 14] {
         let [hi, lo] = sequence.to_be_bytes();

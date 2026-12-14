@@ -145,7 +145,11 @@ type Local = (BindingId, LinkTx<ShardFrame>);
 
 impl WanPeer {
     fn allocate_label(&mut self) -> Result<NonZeroU32, BindError> {
-        let label = self.next_label.checked_add(1).ok_or(BindError::Capacity)?;
+        let label = self
+            .next_label
+            .checked_add(1)
+            .filter(|&label| label <= pulsebeam_link::wan::MAX_MEDIA_SSRC)
+            .ok_or(BindError::Capacity)?;
         self.next_label = label;
         NonZeroU32::new(label).ok_or(BindError::Capacity)
     }

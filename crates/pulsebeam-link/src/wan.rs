@@ -10,7 +10,7 @@ use pulsebeam_transport::{
 };
 
 pub use pulsebeam_transport::dtls_srtp::wan::{
-    Direction, Limits, MAX_DATAGRAM_BYTES,
+    Direction, Limits, MAX_DATAGRAM_BYTES, MAX_MEDIA_SSRC,
     handoff::{Dropped, Prepared, SocketOutcome, Submission},
     path::{Binding, Lease},
     session::{

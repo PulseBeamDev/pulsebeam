@@ -3,7 +3,6 @@
 
 use std::{
     net::SocketAddr,
-    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
@@ -78,7 +77,6 @@ pub struct Session {
     path: Option<Path>,
     windows: routes::Windows,
     history: history::History,
-    reporter: NonZeroU32,
     now: Instant,
     dtls_deadline: Option<Instant>,
     capability_deadline: Option<Instant>,
@@ -103,9 +101,6 @@ pub struct Config<'a> {
 
 impl Session {
     pub fn new(config: Config<'_>, now: Instant) -> Result<Self, Error> {
-        let fingerprint = config.local.fingerprint().to_bytes();
-        let source = fingerprint.first_chunk().ok_or(Error::Control)?;
-        let reporter = NonZeroU32::new(u32::from_be_bytes(*source)).unwrap_or(NonZeroU32::MIN);
         Ok(Self {
             binding: config.binding,
             role: config.role,
@@ -122,7 +117,6 @@ impl Session {
             path: None,
             windows: routes::Windows::default(),
             history: history::History::new(config.binding, now)?,
-            reporter,
             now,
             dtls_deadline: Some(now),
             capability_deadline: None,

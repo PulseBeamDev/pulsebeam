@@ -133,8 +133,9 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
         ),
     ] {
         let sealed = hex(sealed);
-        assert_eq!(tx.seal_rtcp(&feedback), Ok(sealed.clone()));
-        assert_eq!(rx.open_rtcp(&sealed), Ok((feedback.clone(), index)));
+        assert_eq!(tx.crypto.test_rtcp_packets(), index);
+        assert_eq!(tx.crypto.protect_rtcp(&feedback, None), Ok(sealed.clone()));
+        assert_eq!(rx.crypto.unprotect_rtcp(&sealed), Ok(feedback.clone()));
     }
     #[cfg(feature = "datagram")]
     {
@@ -327,10 +328,50 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
 }
 
 #[test]
+fn control_and_reports_share_indexes_but_not_replay_windows() {
+    use app::App;
+    let (mut tx, mut rx) = peers();
+    let mut plaintext = Vec::new();
+    let reply = App::Reply(NonZeroU64::MIN);
+    for wrong in [SSRC, tx.remote.control, tx.local.reporter] {
+        reply.encode(wrong, &mut plaintext).unwrap();
+        assert_eq!(tx.seal_rtcp(&plaintext), Err(Error::Binding));
+        let sealed = tx.crypto.protect_rtcp(&plaintext, None).unwrap();
+        assert_eq!(rx.open_rtcp(&sealed), Err(Error::Binding));
+    }
+    reply.encode(tx.local.control, &mut plaintext).unwrap();
+    let index = tx.crypto.test_rtcp_packets();
+    let control = tx.seal_rtcp(&plaintext).unwrap();
+    let feedback = pulsebeam_core::rtcp::ccfb::encode(
+        tx.local.reporter.get(),
+        SSRC.get(),
+        0,
+        1,
+        1,
+        std::iter::empty(),
+    )
+    .unwrap();
+    let mut mixed = feedback.clone();
+    mixed.extend(&plaintext);
+    assert_eq!(tx.seal_rtcp(&mixed), Err(Error::Binding));
+    let late = tx.seal_rtcp(&feedback).unwrap();
+    for _ in 0..130 {
+        let sealed = tx.seal_rtcp(&plaintext).unwrap();
+        rx.open_rtcp(&sealed).unwrap();
+    }
+    assert_eq!(rx.open_rtcp(&late), Ok((feedback.clone(), index + 1)));
+    assert_eq!(rx.open_rtcp(&late), Err(SrtpError::Replay.into()));
+    assert_eq!(rx.open_rtcp(&control), Err(SrtpError::Replay.into()));
+    tx.crypto.tx_rtcp_packets = super::super::srtcp_tx::MAX_SRTCP_PACKETS;
+    assert_eq!(tx.seal_rtcp(&plaintext), Err(SrtpError::OutputFull.into()));
+    assert_eq!(tx.seal_rtcp(&feedback), Err(SrtpError::OutputFull.into()));
+}
+
+#[test]
 fn feedback_is_encrypted_authenticated_and_separately_bounded() {
     let (mut tx, mut rx) = peers();
     let mut plaintext = pulsebeam_core::rtcp::ccfb::encode(
-        REPORTER.get(),
+        tx.local.reporter.get(),
         SSRC.get(),
         0x8000,
         1,
@@ -368,7 +409,18 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
         tx.seal_rtcp(&plaintext),
         Err(SrtpError::OutputTooLarge.into())
     );
-    assert!(tx.install(Direction::Send, REPORTER, 0).is_ok());
+    for id in [
+        tx.local.control,
+        tx.local.reporter,
+        tx.remote.control,
+        tx.remote.reporter,
+    ] {
+        for direction in [Direction::Send, Direction::Receive] {
+            assert_eq!(tx.install(direction, id, 0), Err(Error::Binding));
+        }
+    }
+    tx.install(Direction::Send, NonZeroU32::new(MAX_MEDIA_SSRC).unwrap(), 0)
+        .unwrap();
 }
 
 fn qualify(path: &mut Path, now: Instant) {

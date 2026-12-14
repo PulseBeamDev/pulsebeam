@@ -25,6 +25,53 @@ pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_dtls::FABRIC_WAN_DATAGRAM_BYTES;
 const RTP_TAG_BYTES: usize = 16;
 const RTCP_TRAILER_BYTES: usize = 20;
 
+/// The top four SSRCs are reserved across both primary and repair namespaces.
+pub const MAX_MEDIA_SSRC: u32 = u32::MAX - 4;
+
+#[derive(Clone, Copy)]
+struct Senders {
+    control: NonZeroU32,
+    reporter: NonZeroU32,
+}
+
+impl Senders {
+    const CLIENT: Self = Self {
+        control: NonZeroU32::MAX,
+        reporter: NonZeroU32::new(u32::MAX - 1).unwrap(),
+    };
+    const SERVER: Self = Self {
+        control: NonZeroU32::new(u32::MAX - 2).unwrap(),
+        reporter: NonZeroU32::new(u32::MAX - 3).unwrap(),
+    };
+
+    fn check_header(self, bytes: &[u8]) -> Result<(), Error> {
+        let [_, kind, _, _, a, b, c, d, ..] = bytes else {
+            return Err(SrtpError::InvalidPacket.into());
+        };
+        let expected = match kind {
+            204 => self.control,
+            205 | 206 => self.reporter,
+            _ => return Err(SrtpError::InvalidPacket.into()),
+        };
+        if u32::from_be_bytes([*a, *b, *c, *d]) != expected.get() {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+
+    fn check_compound(self, plaintext: &[u8]) -> Result<(), Error> {
+        let invalid = |_| SrtpError::InvalidPacket;
+        for packet in RtcpCompound::parse(plaintext).map_err(invalid)? {
+            let packet = packet.map_err(invalid)?;
+            self.check_header(packet.as_bytes())?;
+            if packet.packet_type() == 204 && packet.as_bytes().len() != plaintext.len() {
+                return Err(Error::Binding);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Direction {
     Send,
@@ -59,6 +106,8 @@ struct SendRoute {
 
 pub struct Protector {
     crypto: SrtpLayer,
+    local: Senders,
+    remote: Senders,
     send: Windows,
     receive: Windows,
     limits: Limits,
@@ -102,6 +151,16 @@ impl Protector {
             return Err(Error::Binding);
         }
         Ok(Self {
+            local: if active {
+                Senders::CLIENT
+            } else {
+                Senders::SERVER
+            },
+            remote: if active {
+                Senders::SERVER
+            } else {
+                Senders::CLIENT
+            },
             crypto: SrtpLayer::new(
                 KeyingMaterial::new(exporter),
                 profile,
@@ -109,7 +168,7 @@ impl Protector {
                 provider,
                 ReplayLimits {
                     rtp_bytes: 0,
-                    rtcp_bytes: super::RTCP_REPLAY_STATE_BYTES,
+                    rtcp_bytes: 2 * super::RTCP_REPLAY_STATE_BYTES,
                 },
                 0,
             )?,
@@ -125,6 +184,9 @@ impl Protector {
         ssrc: NonZeroU32,
         start: u64,
     ) -> Result<(), Error> {
+        if ssrc.get() > MAX_MEDIA_SSRC {
+            return Err(Error::Binding);
+        }
         let limits = self.limits;
         self.windows(direction).install(ssrc, start, limits)
     }
@@ -188,9 +250,7 @@ impl Protector {
     }
 
     fn seal_rtcp(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        RtcpCompound::parse(plaintext)
-            .and_then(|mut packets| packets.try_for_each(|packet| packet.map(|_| ())))
-            .map_err(|_| SrtpError::InvalidPacket)?;
+        self.local.check_compound(plaintext)?;
         let layout = self
             .crypto
             .rtcp_layout(plaintext.len())?
@@ -209,7 +269,10 @@ impl Protector {
         if index & 0x8000_0000 == 0 {
             return Err(SrtpError::InvalidPacket.into());
         }
+        // Reject unknown cleartext senders before they can claim replay storage.
+        self.remote.check_header(sealed)?;
         let plaintext = self.crypto.unprotect_rtcp(sealed)?;
+        self.remote.check_compound(&plaintext)?;
         Ok((plaintext, index & 0x7fff_ffff))
     }
 }

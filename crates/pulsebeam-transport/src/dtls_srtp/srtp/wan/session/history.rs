@@ -472,8 +472,18 @@ impl Session {
         if GenericNack::pair_sequences(pair).any(|sequence| spec.admits(sequence).is_none()) {
             return Err(Error::Window);
         }
-        let bytes = GenericNack::encode(self.reporter.get(), spec.ssrc.get(), pair.0, pair.1);
+        let bytes = GenericNack::encode(self.reporter()?, spec.ssrc.get(), pair.0, pair.1);
         Ok(self.submit_rtcp(now, expires, &bytes, send))
+    }
+
+    fn reporter(&self) -> Result<u32, Error> {
+        Ok(self
+            .protector
+            .as_ref()
+            .ok_or(Error::Window)?
+            .local
+            .reporter
+            .get())
     }
 
     fn submit_rtcp(
@@ -514,7 +524,7 @@ impl Session {
         let bytes = self
             .history
             .receive
-            .encode_ccfb(window, self.reporter.get(), elapsed)
+            .encode_ccfb(window, self.reporter()?, elapsed)
             .map_err(|_| Error::Window)?;
         if self.submit_rtcp(now, spec.expires, &bytes, send) {
             let _ = self.history.receive.accept(window, window.count, elapsed);
