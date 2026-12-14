@@ -707,7 +707,7 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
         .hosts([issuer_ip, receiver_ip, client_ip])
         .expect("valid simulation topology");
     let root = tempfile::tempdir().unwrap();
-    provisioned::install_provisioned_nodes(
+    let nodes = provisioned::install_provisioned_nodes(
         &mut sim,
         root.path(),
         &[issuer_ip, receiver_ip],
@@ -715,9 +715,14 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
         seed,
     )
     .unwrap();
+    let ready = pulsebeam::sim_metrics::watch_bootstrap(nodes[1]);
     let witness = Arc::new(Mutex::new(None));
     let client_witness = witness.clone();
     sim.start(client_ip, async move {
+        // Measure the absent-source subscription on an admission-ready receiver.
+        tokio::time::timeout(Duration::from_secs(3), ready)
+            .await
+            .map_err(|_| anyhow::anyhow!("receiver never installed its issuer checkpoint"))??;
         let keys = prove_joined_recovery(client_ip, issuer_ip, receiver_ip).await?;
         *client_witness.lock().unwrap() = Some(keys);
         Ok(())

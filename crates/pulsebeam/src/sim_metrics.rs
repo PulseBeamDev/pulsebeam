@@ -87,12 +87,27 @@ struct ControllerStall {
     begun: oneshot::Sender<()>,
 }
 
+type Boot = (pulsebeam_core::identity::NodeId, std::num::NonZeroU64);
+
 thread_local! {
+    static BOOTSTRAP: RefCell<HashMap<Boot, oneshot::Sender<()>>> = RefCell::new(HashMap::new());
     static SAMPLES: RefCell<Samples> = RefCell::new(Samples::default());
     static CONTROLLER_STALL: RefCell<Option<ControllerStall>> = const { RefCell::new(None) };
     static CONTROLLER_STALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STALLED_NATIVE_INPUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FAIL_NEXT_MATERIALIZATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn watch_bootstrap(boot: Boot) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    BOOTSTRAP.with_borrow_mut(|waiters| assert!(waiters.insert(boot, tx).is_none()));
+    rx
+}
+
+pub(crate) fn admission_ready(boot: Boot) {
+    if let Some(tx) = BOOTSTRAP.with_borrow_mut(|waiters| waiters.remove(&boot)) {
+        let _ = tx.send(());
+    }
 }
 
 pub fn fail_next_materialization() {

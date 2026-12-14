@@ -264,6 +264,10 @@ impl Trust {
             return Err(Error::Invalid);
         }
         peer.view = Some(checkpoint.view);
+        #[cfg(feature = "sim")]
+        if self.admission_ready(Instant::now()) {
+            crate::sim_metrics::admission_ready((self.issuer.node, self.issuer.incarnation));
+        }
         Ok(checkpoint.retired)
     }
 
