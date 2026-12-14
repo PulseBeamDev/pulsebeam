@@ -101,7 +101,6 @@ impl PublisherSends {
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
         use super::super::media_repair::{Grant, Source};
-        use crate::route::fabric::relay::MediaRepairParent;
         let entry = self.entries.get(&label)?;
         let Phase::Installed(route) = &entry.phase else {
             return None;
@@ -118,7 +117,7 @@ impl PublisherSends {
             return None;
         }
         Some(Grant {
-            path: Source::Shard(Box::new(MediaRepairParent::Publisher(route.clone()))),
+            path: Source::Publisher(Box::new(route.clone())),
             parent: ParentSend {
                 cutoff: entry.cutoff.clone(),
                 window,

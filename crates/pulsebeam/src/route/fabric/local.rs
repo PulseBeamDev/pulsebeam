@@ -578,30 +578,6 @@ impl SourceFanout {
             && self.fates.contains_key(&sequence)
     }
 
-    pub(crate) fn cached_peer_base(
-        &self,
-        sequence: u64,
-        ingress: Option<NonZeroU64>,
-        now: Instant,
-    ) -> Option<(&OwnedPacket, Instant)> {
-        if !self.fates.get(&sequence)?.proof.is_base() {
-            return None;
-        }
-        self.cached_peer_media(sequence, ingress, now)
-    }
-
-    pub(crate) fn cached_peer_media(
-        &self,
-        sequence: u64,
-        ingress: Option<NonZeroU64>,
-        now: Instant,
-    ) -> Option<(&OwnedPacket, Instant)> {
-        if self.emission.profile() == Profile::Data {
-            return None;
-        }
-        self.cached_peer_image(sequence, ingress, now)
-    }
-
     pub(crate) fn cached_peer_image(
         &self,
         sequence: u64,

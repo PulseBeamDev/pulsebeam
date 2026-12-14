@@ -2127,15 +2127,11 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     );
 }
 
-#[cfg(all(target_os = "linux", not(feature = "sim")))]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budget() {
+#[test]
+fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     use std::num::NonZeroU32;
 
-    use crate::route::fabric::{
-        CompiledPublisherSend, LiveNextHop,
-        relay::{MediaRepairLookup, MediaRepairParent},
-    };
+    use crate::route::fabric::{CompiledPublisherSend, LiveNextHop};
     use crate::shard_update::PublisherAnchor;
     use pulsebeam_core::fabric::wan::Window;
     use pulsebeam_link::NodeRouteKey;
@@ -2162,10 +2158,7 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
     let incarnation = execution.runtime.fabric_incarnation(source).unwrap();
     let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
-    let (_left, _right, _control, peer, tx) =
-        crate::link::wan_host::live_send_fixture(window, incarnation, expires_at)
-            .await
-            .unwrap();
+    let (_fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
     let now = Instant::now();
     let position = window.start();
     let lifetime = tx.cutoff();
@@ -2183,45 +2176,42 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
         },
         tx,
     };
-    let lookup = MediaRepairLookup {
-        parent: MediaRepairParent::Publisher(route.clone()),
-        position,
+    let parent = crate::link::wan_host::ParentSend {
+        cutoff: lifetime.clone(),
+        window,
     };
-    let runtime = &mut execution.runtime;
-    let never = |_| panic!("unauthorized or throttled refresh reached publisher");
-    assert!(!runtime.request_peer_media_refresh(source, &route, position, now, never));
-    assert!(runtime.install_publisher_send(source, route.clone(), lifetime.clone(), now));
     assert!(
-        runtime
-            .locate_media_repair(lookup, Some(source), now)
+        parent
+            .refresh(
+                position + pulsebeam_core::fabric::wan::WINDOW_SPAN,
+                expires_at
+            )
             .is_none()
     );
-    assert!(!runtime.request_peer_media_refresh(
-        source,
-        &route,
-        position + pulsebeam_core::fabric::wan::WINDOW_SPAN,
-        now,
-        never
-    ));
+    let request = parent.refresh(position, expires_at).unwrap();
+    let runtime = &mut execution.runtime;
+    let never = |_| panic!("unauthorized or throttled refresh reached publisher");
+    assert!(!runtime.request_publisher_pli(source, route.publisher, &request, now, never));
+    assert!(runtime.install_publisher_send(source, route.clone(), lifetime.clone(), now));
     let refresh = |ssrc| {
         assert_eq!(ssrc, 123);
         true
     };
-    assert!(runtime.request_peer_media_refresh(source, &route, position, now, refresh));
+    assert!(runtime.request_publisher_pli(source, route.publisher, &request, now, refresh));
     let retry = now + crate::track::KEYFRAME_DEBOUNCE;
-    assert!(!runtime.request_peer_media_refresh(
+    assert!(!runtime.request_publisher_pli(
         source,
-        &route,
-        position,
+        route.publisher,
+        &request,
         retry - Duration::from_millis(1),
         never
     ));
-    assert!(runtime.request_peer_media_refresh(source, &route, position, retry, refresh));
+    assert!(runtime.request_publisher_pli(source, route.publisher, &request, retry, refresh));
     lifetime.fence();
-    assert!(!runtime.request_peer_media_refresh(
+    assert!(!runtime.request_publisher_pli(
         source,
-        &route,
-        position,
+        route.publisher,
+        &request,
         retry + crate::track::KEYFRAME_DEBOUNCE,
         never
     ));

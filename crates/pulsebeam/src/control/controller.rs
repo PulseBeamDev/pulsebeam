@@ -3321,40 +3321,6 @@ impl ControllerActor {
         receipt.ok()
     }
 
-    fn stage_wan_repair_handoff(
-        &mut self,
-        handoff: crate::route::fabric::relay::PeerRepairHandoff,
-    ) -> bool {
-        let shard = handoff.located.lookup.parent.shard();
-        let Some(writer) = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())
-        else {
-            return false;
-        };
-        let generation = self.lifecycle.next_generation();
-        writer.stage_relay_repair_handoff(generation, handoff);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        true
-    }
-
-    fn stage_repair_lookup(
-        &mut self,
-        lookup: crate::route::fabric::relay::MediaRepairLookup,
-    ) -> Option<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
-        let shard = lookup.parent.shard();
-        let writer = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())?;
-        let receipt = writer.stage_relay_repair_lookup(self.lifecycle.next_generation(), lookup);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        Some(receipt)
-    }
-
     fn stage_publisher_send(
         &mut self,
         change: crate::route::fabric::PublisherSendChange,

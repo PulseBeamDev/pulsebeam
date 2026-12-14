@@ -2374,30 +2374,6 @@ impl ShardRuntime {
         refresh.request(now, |ssrc| request(*participant, ssrc))
     }
 
-    pub(super) fn request_peer_media_refresh(
-        &mut self,
-        source: FabricSourceHandle,
-        route: &CompiledPublisherSend,
-        position: u64,
-        now: pulsebeam_runtime::time::Instant,
-        request: impl FnOnce(u32) -> bool,
-    ) -> bool {
-        let Some(FabricIngress::Publisher {
-            publisher_sends,
-            refresh: Some(refresh),
-            ..
-        }) = self
-            .fabric_sources
-            .get_mut(&source)
-            .map(|bound| &mut bound.ingress)
-        else {
-            return false;
-        };
-        route.tx.covers(position)
-            && Self::publisher_path_live(publisher_sends, route, now)
-            && refresh.request(now, request)
-    }
-
     pub(super) fn prepare_shard_fabric_refresh(
         &mut self,
         handle: FabricLocalBranch,
@@ -2466,17 +2442,6 @@ impl ShardRuntime {
             .is_some_and(|source| source.ingress.authorizes(ingress))
     }
 
-    fn publisher_path_live(
-        publisher_sends: &[PublisherHop],
-        route: &CompiledPublisherSend,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        route.tx.is_live()
-            && publisher_sends
-                .iter()
-                .any(|hop| hop.route.matches(route) && now < hop.route.tx.expires())
-    }
-
     pub(super) fn answer_wan_rtx(
         &self,
         source: FabricSourceHandle,
@@ -2525,97 +2490,6 @@ impl ShardRuntime {
             writer.repair_miss(&request, now);
         }
         Some(())
-    }
-
-    fn media_repair_cache(
-        &self,
-        lookup: &crate::route::fabric::relay::MediaRepairLookup,
-        publisher_source: Option<FabricSourceHandle>,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(&OwnedPacket, pulsebeam_runtime::time::Instant)> {
-        use crate::route::fabric::relay::MediaRepairParent;
-        let (bound, ingress, tx) = match &lookup.parent {
-            MediaRepairParent::Relay(route) => {
-                let source = self.network_fabric_source(route.input.destination)?;
-                let bound = self.fabric_sources.get(&source)?;
-                let FabricIngress::Network {
-                    children, relays, ..
-                } = &bound.ingress
-                else {
-                    return None;
-                };
-                if !route.input.window.contains(lookup.position)
-                    || !route.tx.covers(lookup.position)
-                    || !relays.has_live_path(route, now)
-                {
-                    return None;
-                }
-                let child = children
-                    .iter()
-                    .find(|child| child.spec == route.input && child.binding.cutoff.is_live())?;
-                (bound, Some(child.ingress), &route.tx)
-            }
-            MediaRepairParent::Publisher(route) => {
-                let bound = self.fabric_sources.get(&publisher_source?)?;
-                let FabricIngress::Publisher {
-                    publisher_sends, ..
-                } = &bound.ingress
-                else {
-                    return None;
-                };
-                if !route.tx.covers(lookup.position)
-                    || !Self::publisher_path_live(publisher_sends, route, now)
-                {
-                    return None;
-                }
-                (bound, None, &route.tx)
-            }
-        };
-        let (packet, cached_until) = if tx.is_protected_base() {
-            bound
-                .fanout
-                .cached_peer_base(lookup.position, ingress, now)?
-        } else {
-            bound
-                .fanout
-                .cached_peer_media(lookup.position, ingress, now)?
-        };
-        Some((packet, tx.expires().min(cached_until)))
-    }
-
-    pub(super) fn locate_media_repair(
-        &self,
-        lookup: crate::route::fabric::relay::MediaRepairLookup,
-        publisher_source: Option<FabricSourceHandle>,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::relay::LocatedRepair> {
-        use crate::route::fabric::relay::LocatedRepair;
-        let (_, expires) = self.media_repair_cache(&lookup, publisher_source, now)?;
-        Some(LocatedRepair {
-            sequence: lookup.position,
-            lookup: Box::new(lookup),
-            expires,
-        })
-    }
-
-    pub(super) fn send_peer_repair(
-        &self,
-        now: pulsebeam_runtime::time::Instant,
-        handoff: crate::route::fabric::relay::PeerRepairHandoff,
-        publisher_source: Option<FabricSourceHandle>,
-    ) {
-        let located = &handoff.located;
-        let lookup = &located.lookup;
-        if lookup.position == located.sequence
-            && let Some((cached, expires)) = self.media_repair_cache(lookup, publisher_source, now)
-        {
-            let expires = expires.min(located.expires);
-            if now < expires {
-                let _ = handoff
-                    .tx
-                    .try_send(now, expires, lookup.position, cached.clone());
-            }
-        }
     }
 
     pub(super) fn admit_fabric<T, E>(

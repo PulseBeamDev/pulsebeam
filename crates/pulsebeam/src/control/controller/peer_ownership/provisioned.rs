@@ -52,7 +52,6 @@ const LIVENESS: Duration = Duration::from_secs(15);
 const FRAME_TTL: Duration = Duration::from_millis(450);
 const WAN_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(450);
 const RECEIVE_BUDGET: usize = 16;
-pub(super) const REPAIR_LOOKUP_BUDGET: usize = 32;
 
 pub(in crate::control) struct Peer {
     remote: (NodeId, NonZeroU64),
@@ -812,7 +811,6 @@ impl Association {
         demand: media_repair::Demand,
         now: Instant,
     ) {
-        use crate::route::fabric::relay::MediaRepairLookup;
         let publisher = self
             .wan_publishers
             .media_repair_grant(self.network, demand, now);
@@ -829,20 +827,7 @@ impl Association {
         let (Some(grant), None) = (grants.next(), grants.next()) else {
             return;
         };
-        self.media_repairs
-            .demand(demand, grant, now, |source| match source {
-                media_repair::Source::Shard(parent) => actor
-                    .stage_repair_lookup(MediaRepairLookup {
-                        parent: *parent,
-                        position: demand.position,
-                    })
-                    .map(media_repair::Receipt::Shard),
-                media_repair::Source::Warm(fence) => actor
-                    .links
-                    .as_ref()?
-                    .lookup_protected_wan_packet(fence, demand.position)
-                    .map(media_repair::Receipt::Warm),
-            });
+        self.media_repairs.demand(demand, grant, now);
     }
 
     fn send_direct_interests(
@@ -1195,13 +1180,13 @@ impl Association {
                 actor.drive_wan_target_demands(self.network, &self.lane, self.epoch, now);
                 self.media_receives
                     .flush(actor, &self.lane, self.epoch, now, expires_at);
-                self.media_repairs.flush(now, |parent, ready, located| {
+                self.media_repairs.flush(now, |parent, ready, expires| {
                     self.wan_repairs.start(
                         actor,
                         self.network,
                         parent,
                         ready.send_permit(),
-                        located,
+                        expires,
                         now,
                     );
                 });

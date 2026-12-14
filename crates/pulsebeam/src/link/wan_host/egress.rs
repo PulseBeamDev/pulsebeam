@@ -61,6 +61,7 @@ pub(super) struct Egress {
     pub(super) inbox: Option<MediaInbox>,
     pub(super) protected_egress_bps: Option<NonZeroU64>,
     routes: BTreeMap<NonZeroU32, Active>,
+    emitted: std::collections::VecDeque<(NonZeroU32, BindingId, u64)>,
     queued: Schedule<Media>,
     blocked: Lanes<Option<Blocked>>,
     departures: Departures,
@@ -122,6 +123,12 @@ struct Active {
     parent: Option<ParentGate>,
     feedback: Option<FeedbackSink>,
     rtx: Option<ActiveRtx>,
+    history: BTreeMap<u64, Sent>,
+}
+
+struct Sent {
+    packet: OwnedPacket,
+    expires: Instant,
 }
 
 struct ActiveRtx {
@@ -167,6 +174,7 @@ pub(super) struct Media {
     position: u64,
     packet: OwnedPacket,
     mode: MediaMode,
+    repair_until: Option<Instant>,
 }
 
 enum MediaMode {
@@ -178,6 +186,7 @@ struct Blocked {
     scope: Scope,
     queued_at: Instant,
     prepared: wan::Prepared,
+    primary: Option<(u64, Sent)>,
     wait: Wait,
 }
 
@@ -190,6 +199,19 @@ enum Wait {
 pub(crate) struct ParentSend {
     pub cutoff: BindingCutoff,
     pub window: Window,
+}
+
+impl ParentSend {
+    pub(crate) fn refresh(&self, position: u64, deadline: Instant) -> Option<RefreshRequest> {
+        (self.window.contains(position) && self.cutoff.is_live()).then(|| RefreshRequest {
+            scope: Scope {
+                binding: self.cutoff.id(),
+                window: self.window,
+                deadline,
+            },
+            downstream: self.cutoff.clone(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -206,6 +228,7 @@ pub(crate) enum SendParent {
 #[derive(Clone)]
 enum ParentGate {
     Local(BindingCutoff),
+    Repair(ParentSend),
     Warm(super::warm::Fence),
 }
 
@@ -213,13 +236,14 @@ impl ParentGate {
     fn is_live(&self) -> bool {
         match self {
             Self::Local(cutoff) => cutoff.is_live(),
+            Self::Repair(parent) => parent.cutoff.is_live(),
             Self::Warm(fence) => fence.is_live(),
         }
     }
 
     fn limit(&self, expires: std::time::Instant) -> std::time::Instant {
         match self {
-            Self::Local(_) => expires,
+            Self::Local(_) | Self::Repair(_) => expires,
             Self::Warm(fence) => expires.min(fence.expires()),
         }
     }
@@ -229,7 +253,7 @@ impl SendParent {
     fn gate(&self) -> ParentGate {
         match self {
             Self::Transit { cutoff, .. } => ParentGate::Local(cutoff.clone()),
-            Self::Repair(parent) => ParentGate::Local(parent.cutoff.clone()),
+            Self::Repair(parent) => ParentGate::Repair(parent.clone()),
             Self::Warm(fence, _) => ParentGate::Warm(fence.clone()),
         }
     }
@@ -496,6 +520,7 @@ impl WanTx {
                 position: request.position(),
                 packet,
                 mode: MediaMode::Rtx(Box::new(request.request)),
+                repair_until: None,
             });
         }
     }
@@ -532,6 +557,7 @@ impl WanTx {
         self.purpose == Purpose::Live && self.window.accommodates_omission(position, packet, run)
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn try_send(
         &self,
         now: Instant,
@@ -539,7 +565,7 @@ impl WanTx {
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
-        self.try_send_projected(now, deadline, position, packet, None)
+        self.try_send_projected(now, deadline, Some(deadline), position, packet, None)
     }
 
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
@@ -561,6 +587,7 @@ impl WanTx {
         &self,
         now: Instant,
         deadline: Instant,
+        repair_until: Option<Instant>,
         position: u64,
         packet: OwnedPacket,
         omitted: Option<OmissionRun>,
@@ -585,6 +612,10 @@ impl WanTx {
                 position,
                 packet,
                 mode: MediaMode::Live(omitted),
+                repair_until: repair_until.filter(|_| {
+                    self.purpose == Purpose::Live
+                        && self.window.profile() != pulsebeam_core::fabric::Profile::Data
+                }),
             })
             .is_ok();
         if self.class == Class::LowDelay {
@@ -904,7 +935,64 @@ impl Egress {
 
     fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
         let active = self.scoped_route(scope)?;
+        if let Some(ParentGate::Repair(parent)) = &active.parent {
+            let primary = self.scoped_route(Scope {
+                binding: parent.cutoff.id(),
+                window: parent.window,
+                deadline: scope.deadline,
+            })?;
+            if now.into_std() >= primary.expires() {
+                return None;
+            }
+        }
         (now < scope.deadline && now.into_std() < active.expires()).then_some(active)
+    }
+
+    fn remember(&mut self, scope: Scope, position: u64, sent: Sent) {
+        // One association-wide eviction order. Retiring a window releases
+        // its payloads immediately, even before its keys leave the FIFO.
+        let label = scope.window.ssrc();
+        let Some(active) = self
+            .routes
+            .get_mut(&label)
+            .filter(|route| route.cutoff.id() == scope.binding)
+        else {
+            return;
+        };
+        let std::collections::btree_map::Entry::Vacant(slot) = active.history.entry(position)
+        else {
+            return;
+        };
+        slot.insert(sent);
+        self.emitted.push_back((label, scope.binding, position));
+        if self.emitted.len() > pulsebeam_core::rtp_window::Receipts::<64>::SPAN
+            && let Some((label, binding, oldest)) = self.emitted.pop_front()
+            && let Some(route) = self
+                .routes
+                .get_mut(&label)
+                .filter(|route| route.cutoff.id() == binding)
+        {
+            route.history.remove(&oldest);
+        }
+    }
+
+    pub(super) fn emitted(
+        &self,
+        now: Instant,
+        parent: &ParentSend,
+        position: u64,
+    ) -> Option<(&OwnedPacket, Instant)> {
+        let primary = self.routes.get(&parent.window.ssrc())?;
+        let sent = primary.history.get(&position)?;
+        self.route(
+            now,
+            Scope {
+                binding: parent.cutoff.id(),
+                window: parent.window,
+                deadline: sent.expires,
+            },
+        )?;
+        Some((&sent.packet, sent.expires))
     }
 
     pub(super) fn commit_funding(&mut self, funding: Funding) {
@@ -935,6 +1023,7 @@ impl Egress {
         });
         if changed {
             self.queued = Schedule::default();
+            self.emitted.clear();
             self.budget_at = None;
             self.payload_floor = None;
             if let Some(inbox) = &self.inbox {
@@ -1034,6 +1123,34 @@ impl WanHost {
         }
     }
 
+    fn refresh_on_miss(&self, primary: &ParentSend, position: u64, deadline: Instant) {
+        let Some(FeedbackSink::Shard(target)) = self
+            .egress
+            .routes
+            .get(&primary.window.ssrc())
+            .and_then(|active| active.feedback.as_ref())
+        else {
+            return;
+        };
+        if target.pli
+            && matches!(target.owner, FeedbackOwner::Publisher(_))
+            && let Some(request) = primary.refresh(position, deadline)
+        {
+            let expires = LinkTime::from_nanos(
+                u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
+                    .unwrap_or(u64::MAX),
+            );
+            let _ = target.tx.try_send(
+                ShardFrame::WanFeedback(Box::new(FeedbackRequest {
+                    owner: target.owner,
+                    shard: target.shard,
+                    kind: Feedback::Pli(request),
+                })),
+                expires,
+            );
+        }
+    }
+
     pub(super) fn install_send(&mut self, now: Instant, install: Install) {
         let Install {
             class,
@@ -1128,6 +1245,30 @@ impl WanHost {
             let _ = report.send(Err(Error::Binding));
             return;
         }
+        let replay = if let (Purpose::Repair { position }, Some(SendParent::Repair(primary))) =
+            (spec.purpose, &parent)
+        {
+            let Some((image, until)) = self.egress.emitted(now, primary, position) else {
+                self.refresh_on_miss(primary, position, Instant::from_std(spec.expires));
+                cutoff.fence();
+                let _ = report.send(Err(Error::Binding));
+                return;
+            };
+            Some(Media {
+                scope: Scope {
+                    binding: cutoff.id(),
+                    window,
+                    deadline: until.min(Instant::from_std(spec.expires)),
+                },
+                queued_at: now,
+                position,
+                packet: image.clone(),
+                mode: MediaMode::Live(None),
+                repair_until: None,
+            })
+        } else {
+            None
+        };
         let protection = if let Some(wire_bps) = protected_wire_bps {
             if spec.purpose != Purpose::Live || !window.profile().is_video() {
                 cutoff.fence();
@@ -1214,9 +1355,17 @@ impl WanHost {
                     _ => acknowledged.feedback.map(Box::new).map(FeedbackSink::Shard),
                 },
                 rtx,
+                history: BTreeMap::new(),
             },
         );
-        if report.send(Ok(())).is_err() {
+        let accepted = replay.is_none_or(|media| {
+            Window::protected_len(&media.packet, None).is_ok_and(|cost| {
+                self.egress
+                    .queued
+                    .push(Class::Repair, window.ssrc(), cost, media)
+            })
+        });
+        if !accepted || report.send(Ok(())).is_err() {
             self.egress.routes.remove(&window.ssrc());
             self.driver.retire(route);
         }
@@ -1284,6 +1433,7 @@ impl WanHost {
                 scope,
                 queued_at,
                 prepared,
+                primary,
                 ..
             } = if let Some(blocked) = self.egress.blocked[class].take() {
                 blocked
@@ -1346,6 +1496,15 @@ impl WanHost {
                     scope: media.scope,
                     queued_at: media.queued_at,
                     prepared,
+                    primary: media.repair_until.map(|expires| {
+                        (
+                            media.position,
+                            Sent {
+                                packet: media.packet,
+                                expires,
+                            },
+                        )
+                    }),
                     wait: Wait::Writable,
                 }
             };
@@ -1396,6 +1555,9 @@ impl WanHost {
                     if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_sent");
                     }
+                    if let Some((position, sent)) = primary {
+                        self.egress.remember(scope, position, sent);
+                    }
                     self.egress.departures.accepted(now, queued_at, bytes);
                     continue;
                 }
@@ -1410,6 +1572,7 @@ impl WanHost {
                 scope,
                 queued_at,
                 prepared,
+                primary,
                 wait,
             });
             deferred[class] = true;

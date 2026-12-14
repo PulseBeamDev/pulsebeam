@@ -1047,16 +1047,6 @@ impl ShardExecution {
             .then_some((publisher, source))
     }
 
-    pub(super) fn begin_peer_repair_lookup(
-        &mut self,
-        request: crate::shard_update::LocateRelayRepair,
-    ) {
-        if !request.result.is_closed() {
-            let located = self.locate_peer_media_repair(request.lookup, Instant::now());
-            let _ = request.result.send(located);
-        }
-    }
-
     fn authorized_rtp_publisher_source(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -1101,49 +1091,6 @@ impl ShardExecution {
                 }
             }
         }
-    }
-
-    fn locate_peer_media_repair(
-        &mut self,
-        lookup: crate::route::fabric::relay::MediaRepairLookup,
-        now: Instant,
-    ) -> Option<crate::route::fabric::relay::LocatedRepair> {
-        use crate::route::fabric::relay::MediaRepairParent;
-        let MediaRepairParent::Publisher(route) = &lookup.parent else {
-            return self.runtime.locate_media_repair(lookup, None, now);
-        };
-        let (publisher, source) = self.authorized_rtp_publisher_source(route.publisher)?;
-        if let Some(located) = self
-            .runtime
-            .locate_media_repair(lookup.clone(), Some(source), now)
-        {
-            return Some(located);
-        }
-        self.runtime
-            .request_peer_media_refresh(source, route, lookup.position, now, |ssrc| {
-                Self::deliver_fabric_refresh(&mut self.registry, source, publisher, ssrc)
-            });
-        None
-    }
-
-    pub(super) fn send_peer_repair(
-        &mut self,
-        handoff: crate::route::fabric::relay::PeerRepairHandoff,
-    ) {
-        use crate::route::fabric::relay::MediaRepairParent;
-        let now = Instant::now();
-        let publisher_source = match &handoff.located.lookup.parent {
-            MediaRepairParent::Publisher(route) => {
-                let Some((_, source)) = self.authorized_rtp_publisher_source(route.publisher)
-                else {
-                    return;
-                };
-                Some(source)
-            }
-            MediaRepairParent::Relay(_) => None,
-        };
-        self.runtime
-            .send_peer_repair(now, handoff, publisher_source);
     }
 
     pub(super) fn install_media_repair_child(

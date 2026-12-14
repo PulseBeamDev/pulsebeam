@@ -3,16 +3,9 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
 };
 
+use crate::{link::wan_host::ParentSend, route::fabric::network_repair::MAX_REPAIR_LIFETIME};
 use pulsebeam_link::BindingCutoff;
-use pulsebeam_runtime::{sync::oneshot, time::Instant};
-
-use crate::{
-    link::wan_host::{ParentSend, WarmFence, WarmRepairPacket},
-    route::fabric::{
-        network_repair::MAX_REPAIR_LIFETIME,
-        relay::{LocatedRepair, MediaRepairParent},
-    },
-};
+use pulsebeam_runtime::time::Instant;
 
 use super::{Demand, Ready};
 
@@ -21,55 +14,9 @@ const MAX_REQUESTS: usize = 4096;
 
 type RequestKey = (NonZeroU32, NonZeroU64, NonZeroU64);
 pub(in crate::control::controller) enum Source {
-    Shard(Box<MediaRepairParent>),
-    Warm(WarmFence),
-}
-
-pub(in super::super) enum Receipt {
-    Shard(oneshot::Receiver<Option<LocatedRepair>>),
-    Warm(oneshot::Receiver<Option<WarmRepairPacket>>),
-}
-
-pub(in super::super) enum Packet {
-    Shard(LocatedRepair),
-    Warm(WarmRepairPacket),
-}
-
-impl From<LocatedRepair> for Packet {
-    fn from(packet: LocatedRepair) -> Self {
-        Self::Shard(packet)
-    }
-}
-
-impl Packet {
-    pub(in super::super) fn expires(&self) -> Instant {
-        match self {
-            Self::Shard(packet) => packet.expires,
-            Self::Warm(packet) => packet.expires,
-        }
-    }
-
-    fn limit(&mut self, deadline: Instant) {
-        match self {
-            Self::Shard(packet) => packet.expires = packet.expires.min(deadline),
-            Self::Warm(packet) => packet.expires = packet.expires.min(deadline),
-        }
-    }
-}
-
-impl Receipt {
-    fn try_recv(&mut self, position: u64) -> Result<Option<Packet>, oneshot::error::TryRecvError> {
-        Ok(match self {
-            Self::Shard(receipt) => receipt
-                .try_recv()?
-                .filter(|packet| packet.sequence == position)
-                .map(Packet::Shard),
-            Self::Warm(receipt) => receipt
-                .try_recv()?
-                .filter(|packet| packet.position == position)
-                .map(Packet::Warm),
-        })
-    }
+    Publisher(Box<crate::route::fabric::CompiledPublisherSend>),
+    Relay(Box<crate::route::fabric::CompiledLiveRelay>),
+    Warm,
 }
 
 pub(in crate::control::controller) struct Grant {
@@ -90,8 +37,7 @@ impl Grant {
         now: Instant,
     ) {
         use crate::route::fabric::{
-            LiveRelayChange, PublisherSendChange, relay::MediaRepairParent,
-            target_demand::VersionedUpdate,
+            LiveRelayChange, PublisherSendChange, target_demand::VersionedUpdate,
         };
         if self.parent.window.profile() != pulsebeam_core::fabric::Profile::Vp9 {
             return;
@@ -103,16 +49,14 @@ impl Grant {
             generation: demand.generation,
             update,
         };
-        let Source::Shard(path) = self.path else {
-            return;
-        };
-        match *path {
-            MediaRepairParent::Publisher(route) => {
-                let _ = actor.stage_publisher_send(PublisherSendChange::Demand(route, update));
+        match self.path {
+            Source::Publisher(route) => {
+                let _ = actor.stage_publisher_send(PublisherSendChange::Demand(*route, update));
             }
-            MediaRepairParent::Relay(route) => {
-                let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(route, update));
+            Source::Relay(route) => {
+                let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(*route, update));
             }
+            Source::Warm => {}
         }
     }
 }
@@ -129,19 +73,11 @@ struct Request {
     demand: Demand,
     parent: ParentSend,
     expires: Instant,
-    locating: Receipt,
-    located: Option<Packet>,
     ready: Option<Ready>,
 }
 
 impl RepairRequests {
-    pub(in super::super) fn demand(
-        &mut self,
-        demand: Demand,
-        grant: Grant,
-        now: Instant,
-        locate: impl FnOnce(Source) -> Option<Receipt>,
-    ) {
+    pub(in super::super) fn demand(&mut self, demand: Demand, grant: Grant, now: Instant) {
         let key = (demand.live, demand.branch, demand.request);
         if self.pending.len() >= MAX_PENDING
             || self.seen.len() >= MAX_REQUESTS
@@ -158,16 +94,11 @@ impl RepairRequests {
         if expires <= now {
             return;
         }
-        let Some(locating) = locate(grant.path) else {
-            return;
-        };
         self.seen.insert(key, grant.parent.cutoff.clone());
         self.pending.push(Request {
             demand,
             parent: grant.parent,
             expires,
-            locating,
-            located: None,
             ready: None,
         });
     }
@@ -186,34 +117,15 @@ impl RepairRequests {
     pub(in super::super) fn flush(
         &mut self,
         now: Instant,
-        mut handoff: impl FnMut(ParentSend, Ready, Packet),
+        mut handoff: impl FnMut(ParentSend, Ready, Instant),
     ) {
         self.seen.retain(|_, cutoff| cutoff.is_live());
         self.pending.retain_mut(|request| {
             if now >= request.expires || !request.parent.cutoff.is_live() {
                 return false;
             }
-            if request.located.is_none() {
-                match request.locating.try_recv(request.demand.position) {
-                    Ok(Some(mut located)) => {
-                        located.limit(request.expires);
-                        request.located = Some(located);
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => return true,
-                    _ => return false,
-                }
-            }
-            if request
-                .located
-                .as_ref()
-                .is_some_and(|located| now >= located.expires())
-            {
-                return false;
-            }
-            if let Some(ready) = request.ready
-                && let Some(located) = request.located.take()
-            {
-                handoff(request.parent.clone(), ready, located);
+            if let Some(ready) = request.ready {
+                handoff(request.parent.clone(), ready, request.expires);
                 return false;
             }
             true
@@ -224,16 +136,7 @@ impl RepairRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        entity::{ConnectionId, TrackKind},
-        id::ShardId,
-        route::fabric::{
-            CompiledPublisherSend, LiveNextHop, local::Emission, relay::MediaRepairLookup,
-        },
-        shard_update::PublisherAnchor,
-    };
     use pulsebeam_core::fabric::{Profile, wan::Window};
-    use pulsebeam_link::NodeRouteKey;
     use pulsebeam_runtime::time::Duration;
 
     #[test]
@@ -248,29 +151,13 @@ mod tests {
             position: 0x18001,
         };
         let live = Window::new(Profile::H264, 0x18000, 0, demand.live, 0).unwrap();
-        let (_fixture, peer, tx) = crate::link::wan_host::SendFixture::new(live, expires);
+        let (_fixture, _, tx) = crate::link::wan_host::SendFixture::new(live, expires);
         let cutoff = tx.cutoff();
         let repair = live
             .repair_window(demand.position, NonZeroU32::new(2).unwrap())
             .unwrap();
-        let connection = ConnectionId::from_bytes([7; 16]);
         let grant = || Grant {
-            path: Source::Shard(Box::new(MediaRepairParent::Publisher(
-                CompiledPublisherSend {
-                    publisher: PublisherAnchor {
-                        publication: connection.fixture_publication(TrackKind::Video, "camera"),
-                        connection,
-                        incarnation: demand.source,
-                        emission: Emission::new(Profile::H264, &[]).unwrap(),
-                    },
-                    shard: ShardId::new(0),
-                    next: LiveNextHop {
-                        peer,
-                        key: NodeRouteKey::from_bytes(demand.live.get().to_be_bytes()),
-                    },
-                    tx: tx.clone(),
-                },
-            ))),
+            path: Source::Warm,
             parent: ParentSend {
                 cutoff: cutoff.clone(),
                 window: live,
@@ -288,27 +175,7 @@ mod tests {
         };
         let ready = wire(demand);
         book.ready(&ready, demand, now);
-        let mut located = None;
-        book.demand(demand, grant(), now, |source| {
-            let Source::Shard(parent) = source else {
-                panic!("expected shard")
-            };
-            let (result, receipt) = oneshot::channel();
-            located = Some((
-                result,
-                LocatedRepair {
-                    lookup: Box::new(MediaRepairLookup {
-                        parent: *parent,
-                        position: demand.position,
-                    }),
-                    sequence: demand.position,
-                    expires,
-                },
-            ));
-            Some(Receipt::Shard(receipt))
-        });
-        let (result, packet) = located.unwrap();
-        result.send(Some(packet)).unwrap();
+        book.demand(demand, grant(), now);
         book.flush(now, |_, _, _| {
             panic!("unsolicited Ready must not be retained")
         });
@@ -316,33 +183,29 @@ mod tests {
             position: demand.position + 1,
             ..demand
         };
-        book.demand(changed, grant(), now, |_| {
-            panic!("one request cannot change position")
-        });
+        book.demand(changed, grant(), now);
         book.ready(&wire(changed), changed, now);
         book.flush(now, |_, _, _| panic!("changed position cannot send"));
         book.ready(&ready, demand, now);
         let mut sent = 0;
-        book.flush(now, |parent, confirmed, located| {
+        book.flush(now, |parent, confirmed, deadline| {
             assert_eq!(parent.cutoff.id(), cutoff.id());
             assert_eq!(confirmed.demand, demand);
-            assert_eq!(located.expires(), now + MAX_REPAIR_LIFETIME);
+            assert_eq!(deadline, now + MAX_REPAIR_LIFETIME);
             sent += 1;
         });
         assert_eq!(sent, 1);
         let later = now + MAX_REPAIR_LIFETIME;
         book.ready(&ready, demand, later);
-        book.demand(demand, grant(), later, |_| {
-            panic!("expiry does not reopen a spent request")
-        });
+        book.demand(demand, grant(), later);
+        book.ready(&ready, demand, later);
         book.flush(later, |_, _, _| panic!("one request cannot send twice"));
         cutoff.fence();
         let fresh = Demand {
             request: NonZeroU64::new(2).unwrap(),
             ..demand
         };
-        book.demand(fresh, grant(), later, |_| {
-            panic!("retired parent cannot locate a packet")
-        });
+        book.demand(fresh, grant(), later);
+        assert!(book.pending.is_empty());
     }
 }

@@ -144,12 +144,7 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.install_media_repair_child(install.child, install.lifetime));
             }
-            for lookup in delta.repair_lookups.drain(..) {
-                execution.begin_peer_repair_lookup(lookup);
-            }
-            for handoff in delta.repair_handoffs.drain(..) {
-                execution.send_peer_repair(handoff);
-            }
+
             for update in delta.publisher_sends.drain(..) {
                 let _ = update
                     .result

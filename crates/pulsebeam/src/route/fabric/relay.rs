@@ -28,6 +28,7 @@ fn offer_live_network(
         tx.try_send_projected(
             now,
             work.expires_at(),
+            packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
             packet.position,
             packet.image.clone(),
             omitted,
@@ -211,40 +212,6 @@ impl SendProjection {
             }
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct MediaRepairLookup {
-    pub(crate) parent: MediaRepairParent,
-    pub(crate) position: u64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum MediaRepairParent {
-    Relay(CompiledLiveRelay),
-    Publisher(super::CompiledPublisherSend),
-}
-
-impl MediaRepairParent {
-    pub(crate) fn shard(&self) -> crate::id::ShardId {
-        match self {
-            Self::Relay(route) => route.input.destination.shard(),
-            Self::Publisher(route) => route.shard,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct LocatedRepair {
-    pub(crate) lookup: Box<MediaRepairLookup>,
-    pub(crate) sequence: u64,
-    pub(crate) expires: Instant,
-}
-
-#[derive(Debug)]
-pub(crate) struct PeerRepairHandoff {
-    pub(crate) located: LocatedRepair,
-    pub(crate) tx: WanTx,
 }
 
 struct Branch {

@@ -1,12 +1,10 @@
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use pulsebeam_link::BindError;
-use pulsebeam_runtime::sync::{CancellationToken, oneshot, watch};
+use pulsebeam_runtime::sync::{CancellationToken, watch};
 
 use super::*;
 use crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
-
-const CACHE_PACKETS: usize = 64;
 
 #[derive(Clone, Copy, Default)]
 enum Status {
@@ -28,10 +26,6 @@ pub(crate) struct Fence {
 }
 
 impl Fence {
-    pub(crate) fn peer(&self) -> NetworkId {
-        self.peer
-    }
-
     pub(super) fn is_live(&self) -> bool {
         !self.revoked.is_cancelled()
     }
@@ -118,33 +112,12 @@ pub(crate) struct Forward {
     output: WanTx,
 }
 
-pub(crate) struct Lookup {
-    fence: Fence,
-    position: u64,
-    reply: oneshot::Sender<Option<CachedPacket>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct CachedPacket {
-    fence: Fence,
-    pub(crate) position: u64,
-    pub(crate) packet: OwnedPacket,
-    pub(crate) expires: Instant,
-}
-
-impl CachedPacket {
-    pub(crate) fn is_live(&self, now: Instant) -> bool {
-        self.fence.is_live() && now < self.expires && now.into_std() < self.fence.expires()
-    }
-}
-
 pub(super) struct Active {
     pub(super) window: Staged<Window>,
     fence: Fence,
     status: watch::Sender<Status>,
     output: Option<WanTx>,
     pub(super) last_pli: Option<Instant>,
-    cache: VecDeque<CachedPacket>,
 }
 
 impl Active {
@@ -181,31 +154,21 @@ impl Active {
             let (packet, omitted) = image.packet;
             tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, ?omitted, "protected relay authenticated");
             if let Some(output) = &self.output {
-                if let Some(expires) = now.checked_add(MAX_REPAIR_LIFETIME) {
-                    while self
-                        .cache
-                        .front()
-                        .is_some_and(|packet| now >= packet.expires)
-                    {
-                        self.cache.pop_front();
-                    }
-                    if self.cache.len() == CACHE_PACKETS {
-                        self.cache.pop_front();
-                    }
-                    self.cache.push_back(CachedPacket {
-                        fence: self.fence.clone(),
-                        position: image.position,
-                        packet: packet.clone(),
-                        expires,
-                    });
-                }
                 let expiry = Instant::from_std(image.expires);
                 let deadline = now
                     .checked_add(crate::route::fabric::local::MAX_AGE)
                     .map_or(expiry, |fresh| fresh.min(expiry));
                 let omitted = omitted
                     .filter(|&run| output.accommodates_omission(image.position, &packet, run));
-                output.try_send_projected(now, deadline, image.position, packet, omitted);
+                output.try_send_projected(
+                    now,
+                    deadline,
+                    now.checked_add(MAX_REPAIR_LIFETIME)
+                        .map(|limit| limit.min(expiry)),
+                    image.position,
+                    packet,
+                    omitted,
+                );
             }
         }
     }
@@ -218,24 +181,6 @@ impl Drop for Active {
 }
 
 impl Commands {
-    pub(crate) fn lookup_warm(
-        &self,
-        fence: Fence,
-        position: u64,
-    ) -> Option<oneshot::Receiver<Option<CachedPacket>>> {
-        if self.peer() != fence.peer() || !fence.window.contains(position) || !fence.is_live() {
-            return None;
-        }
-        let (reply, result) = oneshot::channel();
-        self.try_send(Command::LookupWarm(Lookup {
-            fence,
-            position,
-            reply,
-        }))
-        .ok()?;
-        Some(result)
-    }
-
     /// The caller must validate the signed source permit and exact path before
     /// staging. The host binds the result to its own current association lease.
     pub(crate) fn stage_warm_receive(
@@ -317,28 +262,12 @@ impl WanHost {
             status,
             output: None,
             last_pli: None,
-            cache: VecDeque::new(),
         });
         installed.status.send_replace(Status::Active {
             #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             last_media_at: None,
         });
         Ok(())
-    }
-
-    pub(super) fn lookup_warm(&self, now: Instant, lookup: Lookup) {
-        let packet = self
-            .warm
-            .get(&lookup.fence.window.ssrc())
-            .filter(|active| active.live(now) && active.fence.matches(&lookup.fence))
-            .and_then(|active| {
-                active
-                    .cache
-                    .iter()
-                    .find(|packet| packet.position == lookup.position && packet.is_live(now))
-            })
-            .cloned();
-        let _ = lookup.reply.send(packet);
     }
 
     pub(super) fn forward_warm(&mut self, now: Instant, command: Forward) {

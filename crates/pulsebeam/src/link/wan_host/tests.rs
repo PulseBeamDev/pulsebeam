@@ -116,45 +116,6 @@ async fn ready_pair_with_windows(
     anyhow::bail!("WAN socket pair did not qualify")
 }
 
-pub(crate) async fn live_send_fixture(
-    window: Window,
-    authority: NonZeroU64,
-    expires: Instant,
-) -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>, NetworkId, WanTx)> {
-    let (mut sender, receiver, mut control) = ready_pair().await?;
-    let peer = sender.id;
-    let (commands, inbox, media) = command_channel(sender.id);
-    sender.commands = Some(inbox);
-    sender.egress.inbox = Some(media);
-    let cutoff = control
-        .reserve_wan_send(peer)
-        .map_err(|error| anyhow::anyhow!("reserve fixture WAN send: {error:?}"))?;
-    let mut pending = commands
-        .install_send(
-            cutoff,
-            window,
-            window,
-            WindowSpec {
-                authority,
-                direction: Direction::Send,
-                start: window.start(),
-                ssrc: window.ssrc(),
-                purpose: Purpose::Live,
-                expires: expires.into_std(),
-            },
-            SendPolicy::Fixed,
-            None,
-        )
-        .map_err(|error| anyhow::anyhow!("install fixture WAN send: {error:?}"))?;
-    sender
-        .poll(Instant::now())
-        .map_err(|error| anyhow::anyhow!("poll fixture WAN host: {error:?}"))?;
-    let std::task::Poll::Ready(Some(tx)) = pending.poll() else {
-        anyhow::bail!("fixture requires an active WAN send");
-    };
-    Ok((sender, receiver, control, peer, tx))
-}
-
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     let (mut host, _remote, mut control) = ready_pair_with_windows(4).await.unwrap();
@@ -467,6 +428,11 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(warm.last_media_at(now), Some(now));
     assert!(right.receives.is_empty());
+    let parent = ParentSend {
+        cutoff: output.cutoff(),
+        window: downstream,
+    };
+    assert!(onward.egress.emitted(now, &parent, position).is_none());
     pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
         loop {
             let at = Instant::now();
@@ -510,13 +476,10 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(right.warm[&ssrc].last_pli, Some(now));
 
-    let mut present = commands.lookup_warm(warm.fence(), position).unwrap();
-    let mut skipped = commands.lookup_warm(warm.fence(), position - 1).unwrap();
-    right.poll(now).unwrap();
-    let cached = present.try_recv().unwrap().unwrap();
-    assert!(cached.is_live(now));
-    assert_eq!(cached.packet.payload(), packet.payload());
-    assert!(skipped.try_recv().unwrap().is_none());
+    let (cached, deadline) = onward.egress.emitted(now, &parent, position).unwrap();
+    assert!(cached.same_content(&packet));
+    assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
+    assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 
     assert!(warm.renew(now, expires + Duration::from_secs(1)));
     assert_eq!(warm.installed(expires), Some(window));
@@ -532,7 +495,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(later).unwrap();
     assert_eq!(right.warm[&ssrc].last_pli, Some(now));
     drop(warm);
-    assert!(!cached.is_live(now));
+    assert!(onward.egress.emitted(now, &parent, position).is_none());
     assert!(!output.is_live());
     right.poll(expires).unwrap();
     assert!(!right.warm.contains_key(&ssrc));

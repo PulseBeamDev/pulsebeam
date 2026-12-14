@@ -261,17 +261,6 @@ impl Links {
         Ok((source.ack(window, None), warming))
     }
 
-    pub(in crate::control) fn lookup_protected_wan_packet(
-        &self,
-        fence: wan_host::WarmFence,
-        position: u64,
-    ) -> Option<oneshot::Receiver<Option<wan_host::WarmRepairPacket>>> {
-        self.wan
-            .get(&fence.peer())?
-            .commands
-            .lookup_warm(fence, position)
-    }
-
     pub(in crate::control) fn stage_protected_wan_transit(
         &mut self,
         downstream: NetworkId,

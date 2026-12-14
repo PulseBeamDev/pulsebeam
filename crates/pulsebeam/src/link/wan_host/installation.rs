@@ -298,7 +298,6 @@ pub(crate) enum Command {
     Send(Box<super::egress::Install>),
     Warm(super::warm::Install),
     ForwardWarm(Box<super::warm::Forward>),
-    LookupWarm(super::warm::Lookup),
     NackUpstream(Box<UpstreamMiss>),
     Pli(Box<Pli>),
     SelectProjection {

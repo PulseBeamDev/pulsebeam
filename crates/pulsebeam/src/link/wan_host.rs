@@ -45,14 +45,12 @@ pub(crate) use egress::{
 pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand, RefreshPort};
 use installation::{Command, Pending};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
-pub(crate) use warm::{CachedPacket as WarmRepairPacket, Fence as WarmFence, WarmReceive};
+pub(crate) use warm::WarmReceive;
 
 const RECEIVE_BUDGET: usize = 32;
 
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
 mod tests;
-#[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-pub(crate) use tests::live_send_fixture;
 
 pub(crate) enum Error {
     Io(io::Error),
@@ -498,7 +496,6 @@ impl WanHost {
                     }
                 }
                 Ok(Command::ForwardWarm(forward)) => self.forward_warm(now, *forward),
-                Ok(Command::LookupWarm(lookup)) => self.lookup_warm(now, lookup),
                 Ok(Command::Pli(request)) => self.send_pli(now, *request),
                 Ok(Command::NackUpstream(miss)) => self.coalesce_upstream(now, *miss),
                 Ok(Command::SelectProjection {

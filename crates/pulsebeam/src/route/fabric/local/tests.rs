@@ -84,19 +84,19 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
         .offer_bound_network(now, now, position, parent, original.clone(), None)
         .unwrap();
     let (cached, deadline) = fanout
-        .cached_peer_media(position, Some(parent), now)
+        .cached_peer_image(position, Some(parent), now)
         .unwrap();
     assert!(cached.same_content(&original));
     assert_eq!(deadline, expiry);
-    assert!(fanout.cached_peer_media(position, None, now).is_none());
+    assert!(fanout.cached_peer_image(position, None, now).is_none());
     assert!(
         fanout
-            .cached_peer_media(position, Some(NonZeroU64::MAX), now)
+            .cached_peer_image(position, Some(NonZeroU64::MAX), now)
             .is_none()
     );
     assert!(
         fanout
-            .cached_peer_media(0x1ffff, Some(parent), now)
+            .cached_peer_image(0x1ffff, Some(parent), now)
             .is_none()
     );
     let duplicate = now + Duration::from_millis(60);
@@ -105,7 +105,7 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
         .unwrap();
     assert!(
         fanout
-            .cached_peer_media(position, Some(parent), expiry)
+            .cached_peer_image(position, Some(parent), expiry)
             .is_none()
     );
 
@@ -122,7 +122,7 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
     );
     assert!(
         fanout
-            .cached_peer_media(position, Some(parent), duplicate)
+            .cached_peer_image(position, Some(parent), duplicate)
             .is_none()
     );
 }

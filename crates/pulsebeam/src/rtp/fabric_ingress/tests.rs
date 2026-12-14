@@ -656,11 +656,11 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     ));
     let later = now.checked_add(Duration::from_millis(121)).unwrap();
     let (original, expiry) = peer
-        .cached_peer_media(packet.position, None, later)
+        .cached_peer_image(packet.position, None, later)
         .unwrap();
     assert_eq!(original.payload().as_ptr(), packet.image.payload().as_ptr());
     assert!(
-        peer.cached_peer_media(packet.position, None, expiry)
+        peer.cached_peer_image(packet.position, None, expiry)
             .is_none()
     );
     assert!(matches!(
