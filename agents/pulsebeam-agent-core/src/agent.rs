@@ -1076,8 +1076,7 @@ impl Agent {
             .get(&channel)
             .and_then(|result| result.as_ref().ok());
         let physical = active.payloads.get_mut(&channel)?;
-        if !matches!(&physical.registration, crate::TopicChannel::Publisher(current) if current == publisher)
-        {
+        if !physical.publishes(publisher) {
             return None;
         }
         physical.data_publisher(active.scope.generation, channel, live, prepared)
@@ -1178,13 +1177,11 @@ impl Agent {
         let active = self.active.as_mut().and_then(Session::webrtc_mut)?;
         for physical in active.payloads.values_mut() {
             let current = !active.scope.signaling_terminal
-                && active
-                    .state
-                    .eligible(&physical.resource)
-                    .is_some_and(|live| {
-                        physical.current_data_publisher(active.scope.generation, live)
-                    })
-                && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
+                && physical.topic_sender_live(
+                    active.scope.generation,
+                    &active.state,
+                    &self.desired,
+                );
             if !current {
                 continue;
             }
@@ -1306,10 +1303,13 @@ impl Agent {
                 let live = session.state.eligible(&resource)?;
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
-                if !matches!(&physical.registration, crate::TopicChannel::Publisher(current) if current == registration) {
+                if !physical.publishes(registration) {
                     return None;
                 }
-                let prepared = session.data_preparations.get(&channel).and_then(|result| result.as_ref().ok());
+                let prepared = session
+                    .data_preparations
+                    .get(&channel)
+                    .and_then(|result| result.as_ref().ok());
                 physical.prepared_publisher(session.generation, channel, live, prepared)?;
                 Some((channel, live.track.as_ref()?.publication_id.as_str()))
             });
@@ -1329,11 +1329,11 @@ impl Agent {
                     participant_id: registration.participant_id.clone(),
                     track_id: registration.topic.clone(),
                 };
-let resource = crate::native_state::Resource::ByteReception(selector);
+                let resource = crate::native_state::Resource::ByteReception(selector);
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
-                (matches!(&physical.registration, crate::TopicChannel::Subscriber(current) if current == registration)
-&& native::payload_ready(session,physical))
+                (physical.subscriber() == Some(registration)
+                    && native::payload_ready(session, physical))
                 .then_some(channel)
             });
             if status.channel != channel {
@@ -1372,13 +1372,11 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                 .filter(|physical| physical.sender.is_some())
             {
                 let current = !active.scope.signaling_terminal
-                    && active
-                        .state
-                        .eligible(&physical.resource)
-                        .is_some_and(|live| {
-                            physical.current_data_publisher(active.scope.generation, live)
-                        })
-                    && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
+                    && physical.topic_sender_live(
+                        active.scope.generation,
+                        &active.state,
+                        &self.desired,
+                    );
                 physical.settle_data_sender(self.data_now, !current);
             }
         }
@@ -2497,7 +2495,7 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                     physical
                         .rtp_receiver
                         .as_ref()
-                        .and_then(|receiver| receiver.messages.deadline()),
+                        .and_then(|receiver| receiver.messages.as_ref()?.deadline()),
                     physical
                         .sender
                         .as_ref()
@@ -2546,7 +2544,7 @@ let resource = crate::native_state::Resource::ByteReception(selector);
                                 && physical
                                     .rtp_receiver
                                     .as_ref()
-                                    .and_then(|receiver| receiver.messages.deadline())
+                                    .and_then(|receiver| receiver.messages.as_ref()?.deadline())
                                     .is_some_and(|ready| ready <= self.data_now)
                             {
                                 rtp_due.push(channel);

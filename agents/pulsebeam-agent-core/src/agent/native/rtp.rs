@@ -177,7 +177,7 @@ impl Sender {
 
 pub(in crate::agent) struct Receiver {
     wire: ChannelWire,
-    pub(in crate::agent) messages: message::Receiver,
+    pub(in crate::agent) messages: Option<Box<message::Receiver>>,
 }
 
 impl Receiver {
@@ -185,25 +185,39 @@ impl Receiver {
         let Ok(ChannelMessage::Primary(packet)) = self.wire.parse(RtpDirection::Send, bytes) else {
             return false;
         };
-        self.messages.push_packet(now, now, packet).is_ok()
+        self.messages
+            .as_mut()
+            .is_some_and(|messages| messages.push_packet(now, now, packet).is_ok())
+    }
+
+    pub(super) fn set_topic(&mut self, subscriber: Option<&crate::TopicSubscriber>) -> Option<()> {
+        let Some(subscriber) = subscriber else {
+            self.messages = None;
+            return Some(());
+        };
+        if self.messages.is_none() {
+            self.messages = Some(Box::new(message::Receiver::new(
+                message::ByteStream::from_rtp(self.wire.primary())?,
+                crate::DataDelivery::Unreliable,
+                crate::jitter::Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024)?,
+                RECORD_LIFETIME,
+            )));
+        }
+        self.messages.as_mut()?.share(subscriber.mode);
+        Some(())
     }
 }
 
-pub(super) fn receiver(channel: Channel, registration: &crate::TopicChannel) -> Option<Receiver> {
-    let crate::TopicChannel::Subscriber(subscriber) = registration else {
-        return None;
-    };
-    let mut receiver = message::Receiver::new(
-        message::ByteStream::from_rtp(channel.wire.primary())?,
-        crate::DataDelivery::Unreliable,
-        crate::jitter::Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024)?,
-        RECORD_LIFETIME,
-    );
-    receiver.share(subscriber.mode);
-    Some(Receiver {
+pub(super) fn receiver(
+    channel: Channel,
+    subscriber: Option<&crate::TopicSubscriber>,
+) -> Option<Receiver> {
+    let mut receiver = Receiver {
         wire: channel.wire,
-        messages: receiver,
-    })
+        messages: None,
+    };
+    receiver.set_topic(subscriber)?;
+    Some(receiver)
 }
 
 pub(super) fn drain(

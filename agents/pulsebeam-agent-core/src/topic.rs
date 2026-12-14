@@ -174,9 +174,24 @@ pub enum TopicError {
 pub(crate) struct SourceDemand {
     explicit: BTreeSet<DataDelivery>,
     inherit: bool,
+    packets: bool,
+    target: Option<u32>,
 }
 
 impl SourceDemand {
+    pub(crate) fn wants_packets(&self) -> bool {
+        self.packets
+    }
+    pub(crate) fn target(&self) -> Option<pulsebeam_proto::state::resource_settings::Receive> {
+        use pulsebeam_proto::state as wire;
+        self.target.map(|target| {
+            wire::resource_settings::Receive::Video(wire::VideoReceiveOptions {
+                decode_target: Some(target),
+                ..Default::default()
+            })
+        })
+    }
+
     pub(crate) fn mode(&self, source: &pulsebeam_proto::state::DataTrack) -> Option<DataDelivery> {
         if source.clock_rate != 90_000 || source.require_descriptor {
             return None;
@@ -197,13 +212,39 @@ impl SourceDemand {
     }
 }
 
-impl TopicRegistrations {
+impl crate::DesiredState {
+    pub(crate) fn data_publishers(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &String,
+            pulsebeam_proto::native_lite::OpaqueClock,
+            pulsebeam_proto::state::OpaqueOptions,
+        ),
+    > {
+        self.topics
+            .publishers
+            .iter()
+            .map(|topic| {
+                (
+                    &topic.topic,
+                    pulsebeam_proto::native_lite::OpaqueClock::Khz90,
+                    pulsebeam_proto::state::OpaqueOptions::topic(topic.mode.delivery()),
+                )
+            })
+            .chain(
+                self.opaque_publications
+                    .iter()
+                    .map(|item| (&item.label, item.clock, item.requirements.into())),
+            )
+    }
+
     pub(crate) fn source_demand(
         &self,
         resources: &TrackResources,
     ) -> BTreeMap<TrackSelector, SourceDemand> {
         let mut demand = BTreeMap::<_, SourceDemand>::new();
-        for subscriber in &self.subscribers {
+        for subscriber in &self.topics.subscribers {
             demand
                 .entry(TrackSelector {
                     room: subscriber.room.clone(),
@@ -217,9 +258,16 @@ impl TopicRegistrations {
         for selector in resources.inherited_data_demand() {
             demand.entry(selector.clone()).or_default().inherit = true;
         }
+        for sub in &self.opaque_subscriptions {
+            let reader = demand.entry(sub.source.clone()).or_default();
+            reader.packets = true;
+            reader.target = sub.decode_target;
+        }
         demand
     }
+}
 
+impl TopicRegistrations {
     pub(crate) fn normalize(&mut self) {
         self.publishers.sort();
         self.subscribers.sort();

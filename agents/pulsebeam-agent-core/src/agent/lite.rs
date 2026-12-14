@@ -227,16 +227,8 @@ impl Agent {
         {
             names.insert((selector.clone(), wire::TrackKind::Video));
         }
-        for selector in self
-            .desired
-            .topics
-            .source_demand(&self.resources)
-            .into_keys()
-        {
+        for selector in self.desired.source_demand(&self.resources).into_keys() {
             names.insert((selector, wire::TrackKind::Data));
-        }
-        for sub in &self.desired.opaque_subscriptions {
-            names.insert((sub.source.clone(), wire::TrackKind::Data));
         }
         names
             .into_iter()
@@ -361,19 +353,7 @@ impl Agent {
                     .media_publication_owner(desired.kind, &desired.track_id),
             ));
         }
-        let topics = self.desired.topics.publishers.iter().map(|topic| {
-            (
-                &topic.topic,
-                OpaqueClock::Khz90,
-                wire::OpaqueOptions::topic(topic.mode.delivery()),
-            )
-        });
-        let raw = self
-            .desired
-            .opaque_publications
-            .iter()
-            .map(|item| (&item.label, item.clock, item.requirements.into()));
-        for (label, clock, options) in topics.chain(raw) {
+        for (label, clock, options) in self.desired.data_publishers() {
             let key = LiteResource::DataPublication(label.clone());
             if let Some(id) = opaque_profile(profiles, Direction::ClientToEdge, clock, options) {
                 targets.push(publication(
@@ -461,18 +441,7 @@ impl Agent {
                 ));
             }
         }
-        // Raw and message consumers of one source share the same installed leg.
-        let mut readers: BTreeMap<_, _> = self
-            .desired
-            .topics
-            .source_demand(&self.resources)
-            .into_iter()
-            .map(|(key, demand)| (key, (demand, None)))
-            .collect();
-        for sub in &self.desired.opaque_subscriptions {
-            readers.entry(sub.source.clone()).or_default().1 = Some(sub);
-        }
-        for (selector, (demand, raw)) in readers {
+        for (selector, demand) in self.desired.source_demand(&self.resources) {
             let Some(track) = control
                 .sources
                 .resolved(&selector.address(wire::TrackKind::Data))
@@ -483,7 +452,7 @@ impl Agent {
                 continue;
             };
             let mode = demand.mode(data);
-            if (raw.is_none() && mode.is_none())
+            if (!demand.wants_packets() && mode.is_none())
                 || (track.room_id == room && track.participant_id == participant)
             {
                 continue;
@@ -494,17 +463,11 @@ impl Agent {
                 require_capture_time: data.require_capture_time,
                 ..Default::default()
             };
-            let target = raw.and_then(|sub| sub.decode_target);
+            let receive = demand.target();
             if let Ok(clock) = data.clock_rate.try_into()
-                && (target.is_none() || data.require_descriptor)
+                && (receive.is_none() || data.require_descriptor)
                 && let Some(id) = opaque_profile(profiles, Direction::EdgeToClient, clock, options)
             {
-                let receive = target.map(|target| {
-                    wire::resource_settings::Receive::Video(wire::VideoReceiveOptions {
-                        decode_target: Some(target),
-                        ..Default::default()
-                    })
-                });
                 targets.push(subscription(
                     key,
                     track.publication_id.clone(),

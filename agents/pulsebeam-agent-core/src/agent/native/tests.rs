@@ -718,6 +718,81 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
 }
 
 #[test]
+fn opaque_installations_need_no_topic_hint_or_message_receiver() {
+    use pulsebeam_proto::native_lite::OpaqueClock;
+    use state::control_intent::Action;
+    let (mut agent, control) = control::connected();
+    let mut desired = crate::DesiredState {
+        revision: 2,
+        connected: true,
+        opaque_publications: vec![crate::OpaquePublication {
+            label: "Radar".into(),
+            clock: OpaqueClock::Khz48,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    agent
+        .command(AgentCommand::ReplaceDesired(desired.clone()))
+        .unwrap();
+    let request = control.prepare_data(&mut agent);
+    let Some(Action::Publication(spec)) = &request.intent.as_ref().unwrap().action else {
+        panic!("publication")
+    };
+    assert_eq!(spec.name, "Radar");
+    assert_eq!(spec.profile_id, 3);
+    assert_eq!(spec.opaque, Some(state::OpaqueOptions::default()));
+    let mut track = state::Track {
+        room_id: "room".into(),
+        participant_id: "p1".into(),
+        track_id: spec.name.clone(),
+        publication_id: "local".into(),
+        kind: Some(state::track::Kind::Data(state::DataTrack {
+            clock_rate: 48_000,
+            portable_bytes: Some(1058),
+            ..Default::default()
+        })),
+    };
+    control.install(&mut agent, &request, 1, track.clone());
+    assert_only_data_timers(&mut agent);
+    let source = crate::TrackSelector {
+        room: "room".into(),
+        participant_id: "other".into(),
+        track_id: "radar".into(),
+    };
+    desired.revision += 1;
+    desired
+        .opaque_subscriptions
+        .push(crate::OpaqueSubscription {
+            source: source.clone(),
+            decode_target: None,
+        });
+    agent
+        .command(AgentCommand::ReplaceDesired(desired))
+        .unwrap();
+    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("lookup")
+    };
+    assert_eq!(query.source.as_ref().unwrap().track_id, "radar");
+    track.track_id = source.track_id.clone();
+    track.participant_id = source.participant_id.clone();
+    track.publication_id = "remote".into();
+    control.lookup(&mut agent, query, Outcome::Track(track.clone()));
+    let request = control.prepare_data(&mut agent);
+    let Some(Action::Subscription(spec)) = &request.intent.as_ref().unwrap().action else {
+        panic!("subscription")
+    };
+    assert_eq!(spec.profile_id, 4);
+    control.install(&mut agent, &request, 1, track);
+    assert_only_data_timers(&mut agent);
+    let active = agent.active.webrtc_fixture_mut();
+    let channel = logical_payload(active, &Resource::LogicalData(source)).unwrap();
+    assert!(payload_ready(active, channel));
+    assert!(channel.rtp_receiver.as_ref().unwrap().messages.is_none());
+    assert_eq!(active.payloads.len(), 2);
+}
+
+#[test]
 fn payload_reservation_skips_the_bootstrap_control_identity() {
     let (mut agent, control) = control::connected();
     let session = agent.active.webrtc_fixture_mut();
@@ -744,10 +819,10 @@ fn payload_reservation_skips_the_bootstrap_control_identity() {
         payload(
             session,
             &resource,
-            crate::TopicChannel::Publisher(crate::TopicPublisher {
-                topic: "events".into(),
-                mode: crate::DataDelivery::Unreliable,
-            }),
+            PayloadPlan::Publish {
+                clock: 90_000,
+                options: state::OpaqueOptions::topic(state::DataDelivery::Lossy),
+            },
             None,
             &mut ids,
             &mut effects,

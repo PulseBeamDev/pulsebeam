@@ -9,19 +9,58 @@ use pulsebeam_proto::state;
 
 pub(super) const STATE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, PartialEq)]
+enum PayloadPlan {
+    Publish {
+        clock: u32,
+        options: state::OpaqueOptions,
+    },
+    Receive {
+        clock: u32,
+        topic: Option<crate::TopicSubscriber>,
+    },
+}
+
+impl PayloadPlan {
+    fn clock(&self) -> u32 {
+        match self {
+            Self::Publish { clock, .. } | Self::Receive { clock, .. } => *clock,
+        }
+    }
+
+    fn delivery(&self) -> Option<i32> {
+        match self {
+            Self::Publish { options, .. } => options.topic_delivery,
+            Self::Receive { topic, .. } => topic.as_ref().map(|topic| topic.mode.delivery().into()),
+        }
+    }
+}
+
 pub(super) struct PayloadChannel {
     pub resource: Resource,
-    pub registration: crate::TopicChannel,
+    plan: PayloadPlan,
     pub stream: u16,
     pub state: PayloadState,
     pub restart: bool,
     pub offer: Option<Offer>,
     pub(super) parameters: state::SctpRtpParameters,
-    pub(super) rtp_receiver: Option<Box<rtp::Receiver>>,
+    pub(super) rtp_receiver: Option<rtp::Receiver>,
     pub(super) sender: Option<Box<rtp::Sender>>,
 }
 
 impl PayloadChannel {
+    pub(super) fn publishes(&self, topic: &crate::TopicPublisher) -> bool {
+        matches!(&self.resource, Resource::Publication {track_id,..} if *track_id == topic.topic)
+            && self.plan.delivery() == Some(topic.mode.delivery().into())
+    }
+
+    pub(super) fn subscriber(&self) -> Option<&crate::TopicSubscriber> {
+        match &self.plan {
+            PayloadPlan::Receive { topic, .. } => topic.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(super) fn clear_receiver(&mut self) {
         self.rtp_receiver = None;
     }
@@ -54,11 +93,24 @@ impl PayloadChannel {
         rtp::Channel::prepare(channel, generation, self.parameters, prepared?)
     }
 
-    pub(super) fn current_data_publisher(
+    pub(super) fn topic_sender_live(
         &self,
         generation: Generation,
-        live: &state::LiveResource,
+        state: &crate::native_state::NativeState,
+        desired: &DesiredState,
     ) -> bool {
+        self.sender.is_some()
+            && state
+                .eligible(&self.resource)
+                .is_some_and(|live| self.current_data_publisher(generation, live))
+            && desired
+                .topics
+                .publishers
+                .iter()
+                .any(|publisher| self.publishes(publisher))
+    }
+
+    fn current_data_publisher(&self, generation: Generation, live: &state::LiveResource) -> bool {
         self.accepted_publisher(live).is_some()
             && self
                 .sender
@@ -599,17 +651,18 @@ fn source_room_for_track(
 fn payload(
     session: &mut WebRtcSession,
     resource: &Resource,
-    registration: crate::TopicChannel,
+    plan: PayloadPlan,
     offer: Option<Offer>,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) -> Option<state::TrackBinding> {
-    let delivery = match &registration {
-        crate::TopicChannel::Publisher(publisher) => publisher.mode,
-        crate::TopicChannel::Subscriber(subscriber) => subscriber.mode,
-    }
-    .delivery();
-    if !session.capabilities.data_delivery.contains(&delivery) {
+    if let Some(delivery) = plan.delivery()
+        && !session
+            .capabilities
+            .data_delivery
+            .iter()
+            .any(|value| i32::from(*value) == delivery)
+    {
         return None;
     }
     let channel = if let Some(channel) = session.payload_resources.get(resource).copied() {
@@ -617,18 +670,17 @@ fn payload(
         if physical.offer != offer || physical.state != PayloadState::Active {
             return None;
         }
-        if physical.registration != registration {
-            let (crate::TopicChannel::Subscriber(current), crate::TopicChannel::Subscriber(next)) =
-                (&mut physical.registration, &registration)
-            else {
+        if physical.plan != plan {
+            let PayloadPlan::Receive { clock, topic } = &plan else {
                 return None;
             };
-            // The resource identifies the literal source. Changing a local reader
-            // cannot change this installation or reset its partial record.
-            current.mode = next.mode;
-            if let Some(receiver) = &mut physical.rtp_receiver {
-                receiver.messages.share(current.mode);
+            if !matches!(&physical.plan, PayloadPlan::Receive {clock: old, ..} if old == clock) {
+                return None;
             }
+            if let Some(receiver) = &mut physical.rtp_receiver {
+                receiver.set_topic(topic.as_ref())?;
+            }
+            physical.plan = plan;
         }
         channel
     } else {
@@ -669,12 +721,12 @@ fn payload(
             primary,
             rtcp_sender: primary | (1 << 31),
         }
-        .install(90_000, session.state.sctp_packet_bytes());
+        .install(plan.clock(), session.state.sctp_packet_bytes());
         session.payloads.insert(
             channel,
             PayloadChannel {
                 resource: resource.clone(),
-                registration,
+                plan,
                 stream,
                 state: PayloadState::Active,
                 restart: false,
@@ -918,17 +970,20 @@ pub(super) fn reconcile(
         }
     }
     let mut data = BTreeMap::new();
-    for publisher in desired.topics.publishers.iter().filter(|_| joined) {
+    for (label, clock, options) in desired.data_publishers().filter(|_| joined) {
         data.insert(
             Resource::Publication {
                 kind: state::TrackKind::Data,
-                track_id: publisher.topic.clone(),
+                track_id: label.clone(),
             },
-            crate::TopicChannel::Publisher(publisher.clone()),
+            PayloadPlan::Publish {
+                clock: clock.into(),
+                options,
+            },
         );
     }
     let mut preparing_web_bytes = BTreeSet::new();
-    for (selector, demand) in desired.topics.source_demand(resources) {
+    for (selector, demand) in desired.source_demand(resources) {
         let resource = Resource::LogicalData(selector.clone());
         wanted.insert(
             resource.clone(),
@@ -948,14 +1003,21 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        let Some(delivery) = demand.mode(format) else {
-            continue;
-        };
-        let registration = crate::TopicSubscriber {
+        let topic = demand.mode(format).map(|mode| crate::TopicSubscriber {
             room: selector.room.clone(),
             participant_id: selector.participant_id.clone(),
             topic: selector.track_id.clone(),
-            mode: delivery,
+            mode,
+        });
+        let receive = demand.target();
+        if (topic.is_none() && !demand.wants_packets())
+            || (receive.is_some() && !format.require_descriptor)
+        {
+            continue;
+        }
+        let plan = PayloadPlan::Receive {
+            clock: format.clock_rate,
+            topic,
         };
         let (publication, room) = (track.publication_id.clone(), track.room_id.clone());
         let resource = Resource::ByteReception(selector);
@@ -982,57 +1044,25 @@ pub(super) fn reconcile(
             }
         }
         preparing_web_bytes.insert(resource.clone());
-        if let Some(binding) = payload(
-            session,
-            &resource,
-            crate::TopicChannel::Subscriber(registration),
-            Some(offer),
-            ids,
-            effects,
-        ) {
+        if let Some(binding) = payload(session, &resource, plan, Some(offer), ids, effects) {
             wanted.insert(
                 resource,
-                subscription(publication, room, state::TrackKind::Data, binding, None),
+                subscription(publication, room, state::TrackKind::Data, binding, receive),
             );
         }
     }
-    let replaced = data
-        .iter()
-        .filter_map(|(resource, registration)| {
-            let channel = *session.payload_resources.get(resource)?;
-            let physical = session.payloads.get(&channel)?;
-            ((physical.registration != *registration || physical.restart)
-                && !session.state.retaining(resource))
-            .then_some((resource.clone(), channel))
-        })
-        .collect::<Vec<_>>();
-    for (resource, channel) in replaced {
-        session.state.stage(resource.clone(), None)?;
-        let Some(physical) = session.payloads.get_mut(&channel) else {
-            continue;
-        };
-        match physical.state {
-            PayloadState::Active => {
-                physical.state = PayloadState::Closing;
-                effects.push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
-                    generation: session.generation,
-                    channel,
-                }));
-                continue;
-            }
-            PayloadState::Closing => continue,
-            PayloadState::Closed { .. } => {}
-        }
-        release_payload(session, &resource, channel);
-    }
-    let data_wanted = data.keys().cloned().collect::<BTreeSet<_>>();
     let released = session
         .payload_resources
         .iter()
-        .filter(|(resource, _)| {
-            !data_wanted.contains(*resource)
-                && !wanted.contains_key(*resource)
-                && !preparing_web_bytes.contains(*resource)
+        .filter(|(resource, channel)| {
+            if let Some(plan) = data.get(*resource) {
+                return session
+                    .payloads
+                    .get(*channel)
+                    .is_some_and(|physical| physical.plan != *plan || physical.restart)
+                    && !session.state.retaining(resource);
+            }
+            !wanted.contains_key(*resource) && !preparing_web_bytes.contains(*resource)
         })
         .map(|(resource, channel)| (resource.clone(), *channel))
         .collect::<Vec<_>>();
@@ -1059,18 +1089,20 @@ pub(super) fn reconcile(
         release_payload(session, &resource, channel);
     }
     for (resource, registration) in data {
-        let crate::TopicChannel::Publisher(publisher) = &registration else {
+        let (Resource::Publication { track_id, .. }, PayloadPlan::Publish { options, .. }) =
+            (&resource, &registration)
+        else {
             continue;
         };
         if let Some(binding) = payload(session, &resource, registration.clone(), None, ids, effects)
         {
             wanted.insert(
-                resource,
+                resource.clone(),
                 publication(
-                    &publisher.topic,
+                    track_id,
                     true,
                     state::publication_spec::Kind::Data(state::DataPublication {
-                        opaque: Some(state::OpaqueOptions::topic(publisher.mode.delivery())),
+                        opaque: Some(*options),
                         binding: Some(binding),
                     }),
                 ),
@@ -1948,8 +1980,13 @@ impl Agent {
             physical.rtp_receiver = None;
             return;
         };
-        let (Some(receiver), crate::TopicChannel::Subscriber(subscriber)) =
-            (&mut physical.rtp_receiver, &physical.registration)
+        let (
+            Some(receiver),
+            PayloadPlan::Receive {
+                topic: Some(subscriber),
+                ..
+            },
+        ) = (&mut physical.rtp_receiver, &physical.plan)
         else {
             return;
         };
@@ -1964,8 +2001,11 @@ impl Agent {
         {
             return;
         }
+        let Some(messages) = receiver.messages.as_mut() else {
+            return;
+        };
         rtp::drain(
-            &mut receiver.messages,
+            messages,
             subscriber,
             &source.publication_id,
             self.data_now,
@@ -2282,9 +2322,8 @@ impl Agent {
                                             )
                                         })
                                         .and_then(|channel| {
-                                            rtp::receiver(channel, &physical.registration)
-                                        })
-                                        .map(Box::new);
+                                            rtp::receiver(channel, physical.subscriber())
+                                        });
                                 }
                                 continue;
                             }
