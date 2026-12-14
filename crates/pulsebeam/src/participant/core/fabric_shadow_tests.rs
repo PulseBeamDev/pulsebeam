@@ -833,7 +833,7 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         .publisher()
         .native_data_direct_source(reference)
         .unwrap();
-    let scope = pulsebeam_rtc::BareRtp::new(
+    let scope = pulsebeam_rtc::PrimaryRtp::new(
         1,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
@@ -848,7 +848,16 @@ fn exercise_native_topic(delivery: pulsebeam_proto::state::DataDelivery) {
         (source, sctp),
         |shard, sequence, bytes| {
             let mut wire = Vec::with_capacity(scope.wire_budget());
-            assert!(scope.write(sequence, 10, true, bytes, &mut wire));
+            assert!(scope.write(
+                pulsebeam_rtc::ChannelPacket {
+                    sequence,
+                    timestamp: 10,
+                    marker: true,
+                    payload: bytes,
+                    ..Default::default()
+                },
+                &mut wire
+            ));
             assert!(
                 publisher
                     .peer
@@ -954,7 +963,7 @@ fn exercise_direct_data_match(
     }
     assert!(!owner.native_receivers.contains_source(id));
     let payload: &[u8] = b"opaque";
-    let wire = pulsebeam_rtc::BareRtp::new(
+    let wire = pulsebeam_rtc::PrimaryRtp::new(
         2,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
@@ -982,9 +991,9 @@ fn exercise_direct_data_match(
             "one authorized copy per subscription"
         );
         let received = wire.parse(&message.data).unwrap();
-        assert!(received.marker());
-        assert_eq!(received.payload(), payload);
-        let coordinates = (received.sequence(), received.timestamp());
+        assert!(received.marker);
+        assert_eq!(received.payload, payload);
+        let coordinates = (received.sequence, received.timestamp);
         if let Some((sequence, timestamp)) = first.replace(coordinates) {
             assert_eq!(coordinates, (sequence.wrapping_add(1), timestamp));
         }

@@ -8,7 +8,9 @@ pub use wire::{Assembly, MAX_BYTES, Record};
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError, RTP_HEADER_BYTES, RtpHeader};
+use pulsebeam_core::rtp_wire::{
+    ChannelPacket, PrimaryError, PrimaryRtp, RTP_HEADER_BYTES, RtpHeader,
+};
 
 use crate::{
     DataDelivery,
@@ -17,15 +19,15 @@ use crate::{
 
 /// Exact primary SSRC and payload type, with the effective RTP payload ceiling.
 #[derive(Clone, Copy)]
-pub struct ByteStream(BareRtp);
+pub struct ByteStream(PrimaryRtp);
 
 impl ByteStream {
     /// Construct from the plaintext datagram budget of a bare RTP carrier.
     pub fn new(ssrc: u32, payload_type: u8, plaintext_bytes: u16) -> Option<Self> {
-        Self::from_rtp(BareRtp::new(ssrc, payload_type, plaintext_bytes)?)
+        Self::from_rtp(PrimaryRtp::new(ssrc, payload_type, plaintext_bytes)?)
     }
 
-    pub fn from_rtp(wire: BareRtp) -> Option<Self> {
+    pub fn from_rtp(wire: PrimaryRtp) -> Option<Self> {
         (wire.payload_budget() > HEADER_BYTES).then_some(Self(wire))
     }
 
@@ -171,7 +173,15 @@ impl Sender {
                 packet.reserve(stream.0.wire_budget());
                 stream
                     .0
-                    .write(*sequence, timestamp, fragment.marker(), &[], &mut packet)
+                    .write(
+                        ChannelPacket {
+                            sequence: *sequence,
+                            timestamp,
+                            marker: fragment.marker(),
+                            ..Default::default()
+                        },
+                        &mut packet,
+                    )
                     .then_some(())
                     .ok_or(())?;
                 fragment.append_to(&mut packet);
@@ -268,25 +278,25 @@ impl Receiver {
         primary: &[u8],
     ) -> Result<(), Refused> {
         let packet = self.stream.0.parse(primary).map_err(|error| match error {
-            BareRtpError::Wire => Refused::Wire,
-            BareRtpError::Scope => Refused::Binding,
+            PrimaryError::Wire => Refused::Wire,
+            PrimaryError::Scope => Refused::Binding,
         })?;
         let position = match self.order.next_position() {
-            Some(next) => pulsebeam_core::rtp_serial::extend_u16(packet.sequence(), next)
+            Some(next) => pulsebeam_core::rtp_serial::extend_u16(packet.sequence, next)
                 .map_err(|error| Refused::Ordering(jitter::Rejected::Sequence(error)))?,
             None => {
                 // A cold suffix can precede the prefix on the wire across a wrap.
-                let suffix = Fragment::read(packet.marker(), packet.payload())
+                let suffix = Fragment::read(packet.marker, packet.payload)
                     .is_some_and(|fragment| !fragment.starts_record());
-                u64::from(packet.sequence()) | if suffix { 1 << 16 } else { 0 }
+                u64::from(packet.sequence) | if suffix { 1 << 16 } else { 0 }
             }
         };
         self.push_primary(
             now,
             arrived_at,
             position,
-            RtpHeader::from(&packet),
-            packet.payload(),
+            self.stream.0.header(packet),
+            packet.payload,
         )
     }
 

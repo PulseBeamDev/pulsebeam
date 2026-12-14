@@ -1385,18 +1385,14 @@ impl Connection {
     pub(super) fn submit_direct_channel(
         &mut self,
         writer: pulsebeam_rtc::RtpDataChannel,
-        sequence: u16,
-        timestamp: u32,
-        marker: bool,
-        payload: &[u8],
+        packet: pulsebeam_rtc::ChannelPacket<'_>,
         now: Instant,
     ) -> Result<(), pulsebeam_rtc::WriteError> {
         self.advance_rtc_clock(now, now);
         if !self.fabric_io_authorized() {
             return Err(pulsebeam_rtc::WriteError::InvalidState);
         }
-        self.transport
-            .write_rtp_data(writer, sequence, timestamp, marker, payload)
+        self.transport.write_rtp_data(writer, packet)
     }
 
     pub(crate) fn direct_rtp_authorizes(&self, scope: pulsebeam_rtc::MediaScope) -> bool {
@@ -1583,10 +1579,13 @@ impl Connection {
             self.transport
                 .write_rtp_data(
                     writer,
-                    u16::from_le_bytes([lo, hi]),
-                    header.timestamp,
-                    header.marker,
-                    packet.payload(),
+                    pulsebeam_rtc::ChannelPacket {
+                        sequence: u16::from_le_bytes([lo, hi]),
+                        timestamp: header.timestamp,
+                        marker: header.marker,
+                        payload: packet.payload(),
+                        ..Default::default()
+                    },
                 )
                 .is_ok()
         })

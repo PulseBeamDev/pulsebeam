@@ -99,12 +99,20 @@ fn browser_packet(
     marker: bool,
     bytes: &[u8],
 ) -> Vec<u8> {
-    let wire = pulsebeam_core::rtp_wire::BareRtp::new(ssrc, pt, 1058).unwrap();
+    let wire = pulsebeam_core::rtp_wire::PrimaryRtp::new(ssrc, pt, 1058).unwrap();
     let mut payload = record.to_be_bytes().to_vec();
     payload.extend_from_slice(&offset.to_be_bytes());
     payload.extend_from_slice(bytes);
     let mut packet = Vec::with_capacity(1058);
-    assert!(wire.write(sequence, 0, marker, &payload, &mut packet));
+    assert!(wire.write(
+        pulsebeam_core::rtp_wire::ChannelPacket {
+            sequence,
+            marker,
+            payload: &payload,
+            ..Default::default()
+        },
+        &mut packet
+    ));
     packet
 }
 

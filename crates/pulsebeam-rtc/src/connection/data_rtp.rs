@@ -1,6 +1,5 @@
 use bytes::Bytes;
-pub use pulsebeam_core::packet::RtpPacket as RtpDataPacket;
-use pulsebeam_core::rtp_wire::{BareRtp, RTP_HEADER_BYTES};
+use pulsebeam_core::rtp_wire::{ChannelPacket, PrimaryRtp};
 use std::time::Instant;
 
 use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, WriteError};
@@ -10,7 +9,7 @@ use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, W
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RtpDataChannel {
     installation: DataChannelInstallation,
-    wire: BareRtp,
+    wire: PrimaryRtp,
 }
 
 impl RtpDataChannel {
@@ -27,7 +26,7 @@ impl RtcConnection {
     pub fn bind_rtp_data_channel(
         &self,
         installation: DataChannelInstallation,
-        wire: BareRtp,
+        wire: PrimaryRtp,
     ) -> Option<RtpDataChannel> {
         self.sctp
             .as_ref()
@@ -44,7 +43,7 @@ impl RtcConnection {
         binding: RtpDataChannel,
         installation: DataChannelInstallation,
         message: &'a DataMessage,
-    ) -> Option<RtpDataPacket<'a>> {
+    ) -> Option<ChannelPacket<'a>> {
         if installation != binding.installation
             || self.sctp.as_ref()?.primary(installation)
                 != Some((RtpDirection::Receive, binding.wire))
@@ -63,10 +62,7 @@ impl RtcConnection {
         &mut self,
         at: Instant,
         binding: RtpDataChannel,
-        sequence: u16,
-        timestamp: u32,
-        marker: bool,
-        payload: &[u8],
+        data: ChannelPacket<'_>,
     ) -> Result<(), WriteError> {
         if self
             .sctp
@@ -76,14 +72,16 @@ impl RtcConnection {
         {
             return Err(WriteError::InvalidState);
         }
-        if payload.len() > binding.wire.payload_budget() {
+        let bytes = binding
+            .wire
+            .layout(data)
+            .ok_or(WriteError::InvalidRtp)?
+            .wire_bytes();
+        if bytes > binding.packet_budget() {
             return Err(WriteError::MessageTooLarge);
         }
-        let mut packet = Vec::with_capacity(RTP_HEADER_BYTES.saturating_add(payload.len()));
-        if !binding
-            .wire
-            .write(sequence, timestamp, marker, payload, &mut packet)
-        {
+        let mut packet = Vec::with_capacity(bytes);
+        if !binding.wire.write(data, &mut packet) {
             return Err(WriteError::InvalidRtp);
         }
         self.send_installed_data(

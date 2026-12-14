@@ -28,8 +28,16 @@ impl Channel {
         {
             return None;
         }
-        let stream =
-            message::ByteStream::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?;
+        let wire = pulsebeam_core::rtp_wire::PrimaryRtp::new(
+            scope.ssrc.get(),
+            scope.payload_type,
+            scope.plaintext_bytes,
+        )?
+        .with_metadata(
+            pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+            pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+        )?;
+        let stream = message::ByteStream::from_rtp(wire)?;
         Some(Self {
             id,
             generation,

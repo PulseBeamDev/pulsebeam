@@ -92,7 +92,7 @@ pub(super) fn admit_channel(
     evidence: OutputEvidence,
     now: Instant,
     unix_now: u64,
-    mut submit: impl FnMut(u16, u32, bool, &[u8]) -> Result<(), pulsebeam_rtc::WriteError>,
+    mut submit: impl FnMut(pulsebeam_rtc::ChannelPacket<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
 ) -> Result<(), AdmissionError> {
     let image = &delivery.packet.image;
     projection.admit(
@@ -102,19 +102,23 @@ pub(super) fn admit_channel(
         image.header().timestamp,
         evidence,
         |layout| {
-            if !delivery.authority.is_live_at(unix_now)
-                || !delivery.packet.live(now)
-                || layout.dd.is_some()
-            {
+            if !delivery.authority.is_live_at(unix_now) || !delivery.packet.live(now) {
                 return Err(pulsebeam_rtc::WriteError::InvalidState);
             }
             let [lo, hi, ..] = layout.output.sequence.to_le_bytes();
-            submit(
-                u16::from_le_bytes([lo, hi]),
-                layout.output.timestamp,
-                layout.marker,
-                image.payload(),
-            )
+            submit(pulsebeam_rtc::ChannelPacket {
+                sequence: u16::from_le_bytes([lo, hi]),
+                timestamp: layout.output.timestamp,
+                marker: layout.marker,
+                payload: image.payload(),
+                descriptor: layout.dd,
+                capture_time: image
+                    .extensions()
+                    .find(|ext| {
+                        ext.kind == pulsebeam_core::fabric::ExtensionKind::AbsoluteCaptureTime
+                    })
+                    .map(|ext| ext.value),
+            })
         },
     )
 }
@@ -262,18 +266,11 @@ impl Inbox {
                         now,
                     )
                 }
-                Output::Sctp { writer, projection } => admit_channel(
-                    projection,
-                    &delivery,
-                    output,
-                    now,
-                    unix_now,
-                    |sequence, timestamp, marker, payload| {
-                        owner.submit_direct_channel(
-                            *writer, sequence, timestamp, marker, payload, now,
-                        )
-                    },
-                ),
+                Output::Sctp { writer, projection } => {
+                    admit_channel(projection, &delivery, output, now, unix_now, |packet| {
+                        owner.submit_direct_channel(*writer, packet, now)
+                    })
+                }
             };
             if matches!(
                 result,

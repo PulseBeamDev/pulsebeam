@@ -699,7 +699,7 @@ impl Association {
     pub(crate) fn primary(
         &self,
         installation: DataChannelInstallation,
-    ) -> Option<(crate::RtpDirection, crate::BareRtp)> {
+    ) -> Option<(crate::RtpDirection, crate::PrimaryRtp)> {
         let DataChannelInstallationState::Open { .. } = self.installation_state(installation)?
         else {
             return None;
@@ -754,6 +754,13 @@ impl Association {
                 && !matches!(&message, DataMessage::Binary(bytes) if !bytes.is_empty())
             {
                 return Err(WriteError::InvalidState);
+            }
+            if let (DataChannelFraming::Primary(_, wire), DataMessage::Binary(bytes)) =
+                (entry.config.framing, &message)
+                && bytes.len() <= wire.wire_budget()
+                && wire.parse(bytes).is_err()
+            {
+                return Err(WriteError::InvalidRtp);
             }
             if !ownership::fits_outbound(
                 payload_bytes,
@@ -2973,7 +2980,10 @@ mod tests {
         control.negotiated = true;
         control.id = Some(signal);
         left.open(now, data.clone()).unwrap();
-        let wire = crate::BareRtp::new(7, 102, u16::try_from(LIMIT).unwrap()).unwrap();
+        let wire = crate::PrimaryRtp::new(7, 102, u16::try_from(LIMIT).unwrap())
+            .unwrap()
+            .with_metadata(1, 2)
+            .unwrap();
         data.framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, wire);
         data.id = Some(DataChannelId::from_value(1));
         assert!(right.install(now, data.clone()).is_err());
@@ -2997,8 +3007,30 @@ mod tests {
             right.primary(installation),
             Some((crate::RtpDirection::Receive, wire))
         );
+        let header = crate::ChannelPacket {
+            sequence: 1,
+            timestamp: 2,
+            marker: true,
+            descriptor: Some(&[0xc0, 0, 0, 0x80, 0, 0xe0]),
+            capture_time: Some(&[9; 8]),
+            payload: &[],
+        };
         let mut packet = Vec::with_capacity(LIMIT);
-        assert!(wire.write(1, 2, true, &vec![1; wire.payload_budget()], &mut packet));
+        let payload = vec![1; LIMIT - wire.layout(header).unwrap().wire_bytes()];
+        let primary = crate::ChannelPacket {
+            payload: &payload,
+            ..header
+        };
+        assert!(wire.write(primary, &mut packet));
+        assert_eq!(wire.parse(&packet), Ok(primary));
+        let framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, wire);
+        for (ppid, payload) in [
+            (TEXT_PPID, packet.clone()),
+            (BINARY_PPID, Vec::new()),
+            (BINARY_PPID, packet[..20].to_vec()),
+        ] {
+            assert!(!framing.accepts(&Message::new(StreamId(stream.value()), ppid, payload)));
+        }
         let legal = Bytes::from(packet);
         let sibling = Bytes::from(vec![4; LIMIT]);
         let mut tails = Vec::new();

@@ -100,10 +100,13 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
             let mut packet = Vec::with_capacity(bare.0.wire_budget());
             tx.try_send(sampled_at, payload_budget, |output| {
                 assert!(bare.0.write(
-                    sequence,
-                    output.timestamp,
-                    output.marker,
-                    &output.payload,
+                    ChannelPacket {
+                        sequence,
+                        timestamp: output.timestamp,
+                        marker: output.marker,
+                        payload: &output.payload,
+                        ..Default::default()
+                    },
                     &mut packet
                 ));
                 sequence = sequence.wrapping_add(1);

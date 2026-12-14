@@ -82,14 +82,27 @@ struct DirectDataSource {
 impl DirectDataSource {
     fn publish(
         &mut self,
-        packet: pulsebeam_rtc::RtpDataPacket<'_>,
+        packet: pulsebeam_rtc::ChannelPacket<'_>,
         at: Instant,
         events: &mut impl ParticipantSink,
     ) {
-        use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
+        use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
+        let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
+        if let Some(value) = packet.descriptor {
+            extensions.push(Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value,
+            });
+        }
+        if let Some(value) = packet.capture_time {
+            extensions.push(Extension {
+                kind: ExtensionKind::AbsoluteCaptureTime,
+                value,
+            });
+        }
         let Some(position) = self.high.map_or_else(
-            || Some(u64::from(packet.sequence())),
-            |high| pulsebeam_core::rtp_serial::extend_u16(packet.sequence(), high).ok(),
+            || Some(u64::from(packet.sequence)),
+            |high| pulsebeam_core::rtp_serial::extend_u16(packet.sequence, high).ok(),
         ) else {
             return;
         };
@@ -98,11 +111,11 @@ impl DirectDataSource {
             Header {
                 profile: Profile::Opaque,
                 sequence: u32::from_le_bytes([a, b, c, d]),
-                marker: packet.marker(),
-                timestamp: packet.timestamp(),
+                marker: packet.marker,
+                timestamp: packet.timestamp,
             },
-            &[],
-            Box::<[u8]>::from(packet.payload()),
+            &extensions,
+            Box::<[u8]>::from(packet.payload),
         ) else {
             return;
         };

@@ -285,11 +285,11 @@ impl RtpProfile {
             rtx_payload_type: None,
             header_extensions: vec![
                 RtpHeaderExtensionParameters {
-                    id: 1,
+                    id: crate::data_endpoint::SCTP_DD_ID.into(),
                     uri: Dd.as_str().into(),
                 },
                 RtpHeaderExtensionParameters {
-                    id: 2,
+                    id: crate::data_endpoint::SCTP_ACT_ID.into(),
                     uri: Act.as_str().into(),
                 },
             ],

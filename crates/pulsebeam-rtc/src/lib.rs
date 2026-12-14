@@ -36,13 +36,13 @@ mod test_support;
 pub use bootstrap::{
     CONTROL_MID, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream, UdpRtpParameters, UdpRtpRole,
 };
-pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel, RtpDataPacket};
+pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel};
 pub use id::{DataChannelId, SenderId};
 pub use io::*;
 pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;
 pub use pulsebeam_core::rtp_wire::{
-    BareRtp,
+    ChannelPacket, PrimaryRtp,
     resource::{ResourceSender, SctpResourceRtp},
 };
 pub use pulsebeam_transport::dtls_srtp::init_ice_entropy;

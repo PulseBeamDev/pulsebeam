@@ -1,4 +1,4 @@
-use super::{BareRtp, RTP_HEADER_BYTES};
+use super::{ChannelPacket, PrimaryRtp, RTP_HEADER_BYTES};
 
 pub const SCTP_RESOURCE_CHANNEL: u16 = 1;
 pub const SCTP_RESOURCE_LABEL: &str = "v1/sys/resource";
@@ -12,7 +12,7 @@ pub enum ResourceSender {
 /// One complete control payload in one RTP packet on the authenticated SCTP
 /// channel. Only the matching direction's primary is accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SctpResourceRtp(BareRtp);
+pub struct SctpResourceRtp(PrimaryRtp);
 
 impl SctpResourceRtp {
     pub fn new(sender: ResourceSender, max_payload_bytes: usize) -> Option<Self> {
@@ -21,7 +21,7 @@ impl SctpResourceRtp {
             ResourceSender::Edge => 2,
         };
         let wire_bytes = u16::try_from(max_payload_bytes.checked_add(RTP_HEADER_BYTES)?).ok()?;
-        Some(Self(BareRtp::new(ssrc, 111, wire_bytes)?))
+        Some(Self(PrimaryRtp::new(ssrc, 111, wire_bytes)?))
     }
 
     pub fn wire_budget(self) -> usize {
@@ -34,14 +34,25 @@ impl SctpResourceRtp {
         }
         let mut packet = Vec::with_capacity(payload.len().checked_add(RTP_HEADER_BYTES)?);
         self.0
-            .write(sequence, timestamp, true, payload, &mut packet)
+            .write(
+                ChannelPacket {
+                    sequence,
+                    timestamp,
+                    marker: true,
+                    payload,
+                    ..Default::default()
+                },
+                &mut packet,
+            )
             .then_some(packet)
     }
 
     pub fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
         let packet = self.0.parse(bytes).ok()?;
-        (packet.marker() && packet.padding_len() == 0 && !packet.payload().is_empty())
-            .then_some(packet.payload())
+        (packet.marker
+            && packet.payload.len().checked_add(RTP_HEADER_BYTES) == Some(bytes.len())
+            && !packet.payload.is_empty())
+        .then_some(packet.payload)
     }
 }
 

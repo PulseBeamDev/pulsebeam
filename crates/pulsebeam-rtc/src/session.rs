@@ -595,7 +595,7 @@ pub enum RtpDirection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataChannelFraming {
     Messages,
-    Primary(RtpDirection, crate::BareRtp),
+    Primary(RtpDirection, crate::PrimaryRtp),
     Resource(crate::SctpResourceRtp),
 }
 

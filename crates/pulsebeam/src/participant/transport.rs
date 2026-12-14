@@ -43,9 +43,13 @@ fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
 
 fn fabric_wire(
     parameters: pulsebeam_proto::state::SctpRtpInstance,
-) -> Option<pulsebeam_rtc::BareRtp> {
+) -> Option<pulsebeam_rtc::PrimaryRtp> {
     let scope = parameters.rtp_scope()?;
-    pulsebeam_rtc::BareRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)
+    pulsebeam_rtc::PrimaryRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?
+        .with_metadata(
+            pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+            pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+        )
 }
 
 pub(super) fn fabric_data_config(
@@ -685,26 +689,17 @@ impl RtcDriver {
         binding: pulsebeam_rtc::RtpDataChannel,
         installation: pulsebeam_rtc::DataChannelInstallation,
         message: &'a pulsebeam_rtc::DataMessage,
-    ) -> Option<pulsebeam_rtc::RtpDataPacket<'a>> {
+    ) -> Option<pulsebeam_rtc::ChannelPacket<'a>> {
         self.rtc.read_rtp_data(binding, installation, message)
     }
 
     pub(super) fn write_rtp_data(
         &mut self,
         binding: pulsebeam_rtc::RtpDataChannel,
-        sequence: u16,
-        timestamp: u32,
-        marker: bool,
-        payload: &[u8],
+        packet: pulsebeam_rtc::ChannelPacket<'_>,
     ) -> Result<(), pulsebeam_rtc::WriteError> {
-        self.rtc.send_rtp_data(
-            self.rtc_clock.into(),
-            binding,
-            sequence,
-            timestamp,
-            marker,
-            payload,
-        )?;
+        self.rtc
+            .send_rtp_data(self.rtc_clock.into(), binding, packet)?;
         self.rtc_needs_drain = true;
         Ok(())
     }

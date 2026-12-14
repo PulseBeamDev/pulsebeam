@@ -9,8 +9,9 @@ use pulsebeam_core::{
     identity::PublicationId,
 };
 use pulsebeam_rtc::{
-    BareRtp, DataChannelConfig, DataChannelId, DataChannelInstallation, DataChannelPriority,
-    DataReliability, NetworkInput, Output, RtcConnection, RtpDataChannel, Transmit, WriteError,
+    DataChannelConfig, DataChannelId, DataChannelInstallation, DataChannelPriority,
+    DataReliability, NetworkInput, Output, PrimaryRtp, RtcConnection, RtpDataChannel, Transmit,
+    WriteError,
 };
 use pulsebeam_runtime::rt::ManagedService;
 
@@ -26,7 +27,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(direction: str0m::media::Direction, wire: BareRtp) -> Self {
+    fn new(direction: str0m::media::Direction, wire: PrimaryRtp) -> Self {
         let sid = NonZeroU16::new(2).unwrap();
         let (pair, config, _, _, _, peer_channel) =
             endpoint_pair(str0m::media::MediaKind::Audio, direction, false, Some(sid));
@@ -115,7 +116,7 @@ impl Endpoint {
         self.pair.clock.monotonic += Duration::from_millis(1);
     }
 
-    fn connect(&mut self, wire: BareRtp) -> RtpDataChannel {
+    fn connect(&mut self, wire: PrimaryRtp) -> RtpDataChannel {
         for _ in 0..2000 {
             self.step(|_, _| {});
             if self.pair.peer.channel(self.peer_channel).is_some()
@@ -127,9 +128,18 @@ impl Endpoint {
         panic!("negotiated SCTP DATA channel never opened");
     }
 
-    fn inject(&mut self, wire: BareRtp, sequence: u16, bytes: &[u8]) {
+    fn inject(&mut self, wire: PrimaryRtp, sequence: u16, bytes: &[u8]) {
         let mut packet = Vec::with_capacity(wire.wire_budget());
-        assert!(wire.write(sequence, 7, true, bytes, &mut packet));
+        assert!(wire.write(
+            pulsebeam_rtc::ChannelPacket {
+                sequence,
+                timestamp: 7,
+                marker: true,
+                payload: bytes,
+                ..Default::default()
+            },
+            &mut packet
+        ));
         self.pair
             .peer
             .channel(self.peer_channel)
@@ -157,7 +167,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     .rtp_scope()
     .unwrap();
     let wire = |scope: pulsebeam_proto::data_endpoint::SctpRtpScope| {
-        BareRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes).unwrap()
+        PrimaryRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes).unwrap()
     };
     let input = wire(input_scope);
     let output = wire(output_scope);
@@ -169,8 +179,14 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let incoming = tx.connect(input);
     let outgoing = rx.connect(output);
     assert_eq!(
-        tx.rtc
-            .send_rtp_data(tx.at(), incoming, 1, 2, true, b"wrong direction"),
+        tx.rtc.send_rtp_data(
+            tx.at(),
+            incoming,
+            pulsebeam_rtc::ChannelPacket {
+                payload: b"wrong direction",
+                ..Default::default()
+            }
+        ),
         Err(WriteError::InvalidState)
     );
     let publication = PublicationKey::Data(PublicationId::mint());
@@ -221,15 +237,15 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
                 FabricPacket::new(
                     Header {
                         profile: Profile::Opaque,
-                        sequence: rtp.sequence().into(),
-                        marker: rtp.marker(),
-                        timestamp: rtp.timestamp(),
+                        sequence: rtp.sequence.into(),
+                        marker: rtp.marker,
+                        timestamp: rtp.timestamp,
                     },
                     &[],
-                    Box::<[u8]>::from(rtp.payload()),
+                    Box::<[u8]>::from(rtp.payload),
                 )
                 .unwrap(),
-                rtp.sequence().into(),
+                rtp.sequence.into(),
                 Instant::now(),
             )
             .into(),
@@ -277,7 +293,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
                 whole(&delivery, false).unwrap(),
                 delivery.packet.arrival,
                 0,
-                |_, _, _, _| Err(WriteError::WouldBlock),
+                |_| Err(WriteError::WouldBlock),
             );
             assert_eq!(blocked, Err(AdmissionError::Rtc(WriteError::WouldBlock)));
             continue;
@@ -288,10 +304,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             whole(&delivery, false).unwrap(),
             delivery.packet.arrival,
             0,
-            |sequence, timestamp, marker, payload| {
-                rx.rtc
-                    .send_rtp_data(at, outgoing, sequence, timestamp, marker, payload)
-            },
+            |packet| rx.rtc.send_rtp_data(at, outgoing, packet),
         )
         .unwrap();
         for _ in 0..128 {
@@ -306,10 +319,10 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         assert_eq!(message.id, rx.peer_channel);
         let decoded = output.parse(&message.data).unwrap();
         assert_eq!(
-            (decoded.sequence(), decoded.timestamp(), decoded.marker()),
+            (decoded.sequence, decoded.timestamp, decoded.marker),
             (if sequence == 40 { u16::MAX } else { 0 }, 1_500, true)
         );
-        assert_eq!(decoded.payload(), bytes);
+        assert_eq!(decoded.payload, bytes);
         rx.pair.data_received.clear();
     }
 
@@ -330,7 +343,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             whole(&held, false).unwrap(),
             held.packet.arrival,
             0,
-            |_, _, _, _| panic!("revoked delivery reached the channel")
+            |_| panic!("revoked delivery reached the channel")
         ),
         Err(AdmissionError::Rtc(WriteError::InvalidState))
     );
@@ -339,8 +352,14 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         .cancel_data_channel_installation(at, outgoing.installation())
         .unwrap();
     assert_eq!(
-        rx.rtc
-            .send_rtp_data(at, outgoing, 42, 7, true, held.packet.image.payload()),
+        rx.rtc.send_rtp_data(
+            at,
+            outgoing,
+            pulsebeam_rtc::ChannelPacket {
+                payload: held.packet.image.payload(),
+                ..Default::default()
+            }
+        ),
         Err(WriteError::InvalidState)
     );
     let mut withheld = Vec::new();
