@@ -170,7 +170,7 @@ pub(crate) struct TcpWrite {
     pub payload: Vec<u8>,
     done: Option<oneshot::Sender<()>>,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-    direct: Option<crate::fabric::Match>,
+    direct: Option<crate::fabric::WritePermit>,
 }
 
 impl TcpFlow {
@@ -194,7 +194,7 @@ impl TcpFlow {
         &self,
         packet: Vec<u8>,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        direct: Option<crate::fabric::Match>,
+        direct: Option<crate::fabric::WritePermit>,
     ) -> Option<oneshot::Receiver<()>> {
         let (done, receipt) = oneshot::channel();
         self.enqueue(packet, Some(done), expiry, direct)
@@ -206,7 +206,7 @@ impl TcpFlow {
         packet: Vec<u8>,
         done: Option<oneshot::Sender<()>>,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        direct: Option<crate::fabric::Match>,
+        direct: Option<crate::fabric::WritePermit>,
     ) -> bool {
         if packet.len() > self.max_frame_bytes
             || self.cancel.is_cancelled()

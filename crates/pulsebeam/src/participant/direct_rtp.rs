@@ -37,10 +37,56 @@ pub(super) struct Binding {
     pub(super) selected: Option<Selector>,
 }
 
+#[derive(Default)]
+pub(super) struct Parents {
+    last: u64,
+    live: Vec<(NonZeroU64, pulsebeam_link::BindingCutoff)>,
+}
+
+impl Parents {
+    fn qualify(
+        &mut self,
+        packet: &crate::fabric::Packet,
+        evidence: &mut OutputEvidence,
+    ) -> Option<()> {
+        let Some(parent) = packet.parent() else {
+            return Some(());
+        };
+        let expires = packet.live_deadline()?;
+        let tag = if let Some((tag, _)) = self
+            .live
+            .iter()
+            .find(|(_, old)| old.id() == parent.cutoff.id())
+        {
+            *tag
+        } else {
+            self.live.retain(|(_, cutoff)| cutoff.is_live());
+            if self.live.len() >= crate::route::fabric::local::MAX_BRANCHES {
+                return None;
+            }
+            let tag = NonZeroU64::new(self.last.checked_add(1)?)?;
+            self.last = tag.get();
+            self.live.push((tag, parent.cutoff.clone()));
+            tag
+        };
+        evidence.ingress = Some((tag, expires.into_std()));
+        evidence.capture = parent.capture;
+        Some(())
+    }
+
+    fn get(&self, tag: NonZeroU64) -> Option<&pulsebeam_link::BindingCutoff> {
+        self.live
+            .iter()
+            .find(|(id, _)| *id == tag)
+            .map(|(_, cutoff)| cutoff)
+    }
+}
+
 pub(super) enum Output {
     Media {
         mid: Mid,
         sender: pulsebeam_rtc::SenderId,
+        parents: Parents,
     },
     Sctp {
         writer: pulsebeam_rtc::RtpDataChannel,
@@ -60,14 +106,20 @@ impl Output {
         &mut self,
         owner: &mut super::Connection,
         delivery: &Delivery,
-        output: OutputEvidence,
+        mut output: OutputEvidence,
         now: Instant,
         unix_now: u64,
     ) -> Result<(), AdmissionError> {
         let position = delivery.packet.position;
         match self {
-            Output::Media { mid, sender } => {
-                if owner.direct_sender(*mid, *sender).is_none() {
+            Output::Media {
+                mid,
+                sender,
+                parents,
+            } => {
+                if owner.direct_sender(*mid, *sender).is_none()
+                    || parents.qualify(&delivery.packet, &mut output).is_none()
+                {
                     return Err(AdmissionError::Rtc(
                         pulsebeam_rtc::WriteError::UnknownStream,
                     ));
@@ -253,10 +305,36 @@ impl Inbox {
         Some((scope(id), binding.output))
     }
 
+    fn resolve(
+        &self,
+        scope: MediaScope,
+    ) -> Option<(&Match, Option<&pulsebeam_link::BindingCutoff>)> {
+        let binding = self.bindings.get(&direct_id(scope)?)?;
+        let parent = if let Some(tag) = scope.provenance() {
+            let Output::Media { parents, .. } = &binding.output else {
+                return None;
+            };
+            Some(parents.get(tag)?)
+        } else {
+            None
+        };
+        Some((&binding.authority, parent))
+    }
+
     pub(super) fn authority(&self, scope: MediaScope) -> Option<&Match> {
-        self.bindings
-            .get(&direct_id(scope)?)
-            .map(|binding| &binding.authority)
+        let (authority, parent) = self.resolve(scope)?;
+        parent
+            .is_none_or(pulsebeam_link::BindingCutoff::is_live)
+            .then_some(authority)
+    }
+
+    pub(super) fn permit(&self, scope: MediaScope) -> Option<crate::fabric::WritePermit> {
+        let (authority, parent) = self.resolve(scope)?;
+        Some(crate::fabric::WritePermit {
+            authority: authority.clone(),
+            parent: parent.cloned(),
+            expires: scope.expires(),
+        })
     }
 
     pub(super) fn drain(
@@ -364,7 +442,7 @@ fn scope(id: NonZeroU64) -> MediaScope {
     MediaScope::new(std::num::NonZeroU128::from(id))
 }
 
-fn direct_id(scope: MediaScope) -> Option<NonZeroU64> {
+pub(super) fn direct_id(scope: MediaScope) -> Option<NonZeroU64> {
     u64::try_from(scope.owner().get())
         .ok()
         .and_then(NonZeroU64::new)

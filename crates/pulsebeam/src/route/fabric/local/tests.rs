@@ -204,7 +204,10 @@ fn network_wrap_and_duplicate_parents_preserve_exact_ingress() {
         |ingress| ingress == Some(alternate),
         |sequence, packet, evidence| {
             assert_eq!(sequence, anchor.saturating_add(1));
-            assert_eq!(evidence.ingress, Some(alternate));
+            assert_eq!(
+                evidence.ingress,
+                Some((alternate, (now + MAX_AGE).into_std()))
+            );
             assert_eq!(packet.payload(), b"next");
             Ok::<_, std::convert::Infallible>(())
         },

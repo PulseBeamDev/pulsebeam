@@ -610,10 +610,11 @@ impl Connection {
         let direct = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.authority(handoff.scope))
-            .cloned();
+            .and_then(|inbox| inbox.permit(handoff.scope));
+        let authorized = authorized
+            && (super::direct_rtp::direct_id(handoff.scope).is_none() || direct.is_some());
         let source_expiry =
-            source_expiry.or_else(|| direct.as_ref().and_then(crate::fabric::Match::expiry));
+            source_expiry.or_else(|| direct.as_ref().and_then(|permit| permit.authority.expiry()));
         let expiry = match (self.authorization_expiry, source_expiry) {
             (Some(receiver), Some(source)) if source.unix_seconds() < receiver.unix_seconds() => {
                 Some(source)
@@ -1221,7 +1222,11 @@ impl Connection {
                 return false;
             };
             (
-                Output::Media { mid, sender },
+                Output::Media {
+                    mid,
+                    sender,
+                    parents: Default::default(),
+                },
                 emission.carries_video_dd() && installed.leg.has_dependency_descriptors(),
             )
         };

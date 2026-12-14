@@ -1343,11 +1343,9 @@ impl MediaEgress {
                 self.runtime_bytes = total;
             }
         }
-        sender.keyframe_scope = Some(
-            sender
-                .media_scope
-                .map_or(RefreshScope::Legacy, RefreshScope::Scoped),
-        );
+        sender.keyframe_scope = Some(sender.media_scope.map_or(RefreshScope::Legacy, |scope| {
+            RefreshScope::Scoped(scope.installation())
+        }));
         self.keyframe_ready.insert(key);
     }
 
@@ -1667,7 +1665,10 @@ impl MediaEgress {
                 .scope
             }
             PendingTransmit::Control { sender, .. } | PendingTransmit::Padding { sender, .. } => {
-                self.senders.get(sender)?.media_scope
+                self.senders
+                    .get(sender)?
+                    .media_scope
+                    .map(crate::MediaScope::installation)
             }
         }
     }
@@ -4003,8 +4004,10 @@ mod tests {
         let original = packet(ssrc, 7, 64);
         let pointer = original.as_ptr();
         egress.max_runtime_bytes = exact;
-        let original_scope = crate::MediaScope::new(std::num::NonZeroU128::MIN)
-            .with_provenance(Some(std::num::NonZeroU64::MIN));
+        let original_scope = crate::MediaScope::new(std::num::NonZeroU128::MIN).with_provenance(
+            std::num::NonZeroU64::MIN,
+            start + Duration::from_millis(100),
+        );
         egress.senders.get_mut(&1).unwrap().media_scope = Some(original_scope);
         egress.retain_original(1, 7, 0, original, start, 64);
         egress.senders.get_mut(&1).unwrap().media_scope = None;

@@ -4153,6 +4153,83 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn imported_primary_retains_its_parent_until_socket_submission() {
+    use pulsebeam_core::fabric::{Header, OwnedPacket, Profile, wan::Window};
+    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
+
+    let DirectVideo {
+        mut rx, mut path, ..
+    } = direct_whip_video(Profile::Vp8);
+    let (_actor, publisher) = path.install_import();
+    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let (port, _inbox) = link.create_port().unwrap();
+    let window = Window::new(Profile::Vp8, 0, 0, std::num::NonZeroU32::MIN, 0).unwrap();
+    for sequence in 1u32..=3 {
+        let (_, tx) = link
+            .bind_send(Destination {
+                port,
+                tag: DeliveryTag::from_raw(1),
+            })
+            .unwrap();
+        let cutoff = tx.cutoff().unwrap();
+        let arrival = Instant::now().max(rx.clock.monotonic);
+        pulsebeam_runtime::time::sleep_until(arrival).await;
+        let expires = arrival + Duration::from_millis(50);
+        let image = OwnedPacket::new(
+            Header {
+                profile: Profile::Vp8,
+                sequence,
+                timestamp: 3000 * sequence,
+                marker: true,
+            },
+            &[],
+            std::sync::Arc::<[u8]>::from([0xff, 0, 3]),
+        )
+        .unwrap();
+        publisher.publish(
+            crate::fabric::Packet::imported(
+                image,
+                sequence.into(),
+                arrival,
+                crate::fabric::Parent {
+                    window,
+                    cutoff: cutoff.clone(),
+                    expires,
+                    capture: None,
+                    omitted: None,
+                },
+            )
+            .into(),
+        );
+        path.drive_fabric();
+        rx.clock.monotonic = Instant::now();
+        path.receiver().drain_direct_rtp(rx.clock.monotonic);
+        let handoff = (0..16)
+            .find_map(|_| {
+                rx.step(path.receiver(), None);
+                path.handoff()
+            })
+            .unwrap();
+        assert!(handoff.scope.provenance().is_some());
+        assert_eq!(handoff.scope.expires(), Some(expires.into_std()));
+        if sequence == 3 {
+            submit_direct_video(&mut rx, &mut path, handoff);
+            break;
+        }
+        path.stage_udp(handoff);
+        if sequence == 1 {
+            cutoff.fence();
+        } else {
+            pulsebeam_runtime::time::sleep_until(expires).await;
+            assert!(cutoff.is_live());
+        }
+        path.assert_udp_refused(handoff);
+    }
+    assert_eq!(rx.received.len(), 1);
+    assert_eq!(rx.received[0].payload.as_ref(), [0xff, 0, 3]);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
     use crate::shard::core::DirectRtpFixture;
     use pulsebeam_core::fabric::Profile;

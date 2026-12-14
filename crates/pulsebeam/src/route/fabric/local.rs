@@ -1472,7 +1472,14 @@ impl SourceFanout {
             reset_after: branch.dd_reset,
             dd,
             output_position: queued.output_position,
-            ingress: queued.ingress,
+            ingress: if let Some(id) = queued.ingress {
+                let Some(deadline) = frozen.packet.live_deadline() else {
+                    return Ok(None);
+                };
+                Some((id, deadline.into_std()))
+            } else {
+                None
+            },
             capture,
         };
         let result = write(queued.sequence, packet, projected)?;

@@ -745,6 +745,13 @@ impl ShardExecution {
         handoff: Handoff,
     ) -> bool {
         use crate::shard::router::FabricOwner;
+        if handoff
+            .scope
+            .expires()
+            .is_some_and(|expires| Instant::now().into_std() >= expires)
+        {
+            return false;
+        }
         let Some(branch) = FabricLocalBranch::from_scope(handoff.scope) else {
             return registry
                 .resolve_mut(handoff.participant)

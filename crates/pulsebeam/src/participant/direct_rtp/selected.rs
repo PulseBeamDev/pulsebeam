@@ -179,7 +179,7 @@ pub(super) fn deliver(
         .direct_selected_target(sender, publication, encoding)
         .and_then(DecodeTarget::new);
     let (source_active, limit) = match output {
-        Output::Media { mid, sender } => {
+        Output::Media { mid, sender, .. } => {
             let Some(leg) = owner.direct_sender(*mid, *sender) else {
                 return;
             };
@@ -345,11 +345,12 @@ pub(super) fn retry_entry(
             ))
         });
         match output {
-            Output::Media { mid, .. } => {
+            Output::Media { mid, parents, .. } => {
                 let views = candidates
                     .map(|candidate| {
-                        let (delivery, evidence) = candidate?;
+                        let (delivery, mut evidence) = candidate?;
                         let packet = &delivery.packet;
+                        parents.qualify(packet, &mut evidence)?;
                         Some((packet.position, packet.image.as_view(), evidence))
                     })
                     .collect::<Option<Vec<_>>>()?;

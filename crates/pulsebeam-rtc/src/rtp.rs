@@ -101,6 +101,7 @@ pub struct RtpEgressProgress {
 pub struct MediaScope {
     owner: std::num::NonZeroU128,
     provenance: Option<std::num::NonZeroU64>,
+    expires: Option<Instant>,
 }
 
 impl MediaScope {
@@ -108,6 +109,7 @@ impl MediaScope {
         Self {
             owner,
             provenance: None,
+            expires: None,
         }
     }
 
@@ -115,8 +117,24 @@ impl MediaScope {
         self.owner
     }
 
-    pub const fn with_provenance(mut self, provenance: Option<std::num::NonZeroU64>) -> Self {
-        self.provenance = provenance;
+    pub const fn with_provenance(
+        mut self,
+        provenance: std::num::NonZeroU64,
+        expires: Instant,
+    ) -> Self {
+        self.provenance = Some(provenance);
+        self.expires = Some(expires);
+        self
+    }
+
+    pub const fn expires(self) -> Option<Instant> {
+        self.expires
+    }
+
+    // Reports and refresh requests still belong to this installation, not to
+    // the last primary's packet lifetime.
+    pub(crate) const fn installation(mut self) -> Self {
+        self.expires = None;
         self
     }
 

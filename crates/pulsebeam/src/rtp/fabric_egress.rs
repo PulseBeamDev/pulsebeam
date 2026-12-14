@@ -118,7 +118,7 @@ pub struct OutputEvidence {
     pub dd: Option<(u64, Qualified)>,
     pub(crate) output_position: u64,
     pub(crate) marker: bool,
-    pub(crate) ingress: Option<NonZeroU64>,
+    pub(crate) ingress: Option<(NonZeroU64, std::time::Instant)>,
     pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
 }
 
@@ -417,7 +417,9 @@ impl Projection {
         let mut enqueue = |dd: Option<&[u8]>| {
             write(WriteLayout {
                 output,
-                scope: scope.with_provenance(evidence.ingress),
+                scope: evidence
+                    .ingress
+                    .map_or(scope, |(id, expires)| scope.with_provenance(id, expires)),
                 replace_queued,
                 dd,
                 marker: evidence.marker,

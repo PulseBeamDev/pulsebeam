@@ -396,7 +396,7 @@ impl RtcDriver {
         handoff: Handoff,
         authorized: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        direct: Option<crate::fabric::Match>,
+        direct: Option<crate::fabric::WritePermit>,
     ) -> Option<crate::ice_tcp::SubmittedWrite> {
         let scoped = self
             .scoped_media
@@ -421,7 +421,9 @@ impl RtcDriver {
                     self.with_tcp_writer(remote, scoped.tcp_flow, payload.len(), |writer| {
                         Some(crate::ice_tcp::SubmittedWrite {
                             flow: writer.route.id,
-                            grant: direct.as_ref().map(|matched| matched.grant().clone()),
+                            grant: direct
+                                .as_ref()
+                                .map(|permit| permit.authority.grant().clone()),
                             completion: writer.try_send_tracked(payload.into(), expiry, direct)?,
                         })
                     })

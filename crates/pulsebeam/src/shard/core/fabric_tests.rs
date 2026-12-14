@@ -483,6 +483,21 @@ impl DirectRtpFixture {
         self.set_receivers(&[None]);
     }
 
+    pub(crate) fn install_import(
+        &mut self,
+    ) -> (crate::fabric::PublicationActor, crate::fabric::Publisher) {
+        let fabric = self.execution.runtime.fabric.as_mut().unwrap();
+        let mut launched = fabric.capture_publication_actor();
+        let actor = fabric.publication_actor(self.publication).unwrap();
+        let publisher = actor.publisher(self.source.emission(), None, None).unwrap();
+        self.driver =
+            pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+        self.source = publisher.source();
+        self.install();
+        self.drive_fabric();
+        (actor, publisher)
+    }
+
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
         use crate::route::fabric::subscriber::Target;
         let connection = self.receiver().connection_id;
@@ -535,7 +550,7 @@ impl DirectRtpFixture {
         self.execution.poll_other_inputs(cx)
     }
 
-    pub(crate) fn submit_udp(&mut self, handoff: Handoff, mut accept: impl FnMut(&[u8])) {
+    pub(crate) fn stage_udp(&mut self, handoff: Handoff) {
         assert!(self.authorizes(handoff));
         let execution = &mut self.execution;
         execution.dispatch_staged_media(self.receiver);
@@ -547,6 +562,11 @@ impl DirectRtpFixture {
             .resolve_mut(self.receiver)
             .unwrap()
             .drain_network(&mut egress);
+    }
+
+    pub(crate) fn submit_udp(&mut self, handoff: Handoff, mut accept: impl FnMut(&[u8])) {
+        self.stage_udp(handoff);
+        let execution = &mut self.execution;
         let submission = execution.udp_send_batch.submit(
             |pending| {
                 ShardExecution::authorize_media_handoff(
@@ -566,16 +586,9 @@ impl DirectRtpFixture {
         execution.resolve_media_submissions(submission.handoffs);
     }
 
-    pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
-        assert!(self.authorizes(handoff));
+    pub(crate) fn assert_udp_refused(&mut self, handoff: Handoff) {
         let execution = &mut self.execution;
-        execution.dispatch_staged_media(self.receiver);
-        let mut egress = ShardNetworkEgress {
-            udp: &mut execution.udp_send_batch,
-        };
         let owner = execution.registry.resolve_mut(self.receiver).unwrap();
-        owner.drain_network(&mut egress);
-        let change = self.grants.replace(self.publication, &Default::default());
         assert!(
             owner.handoff_pending(handoff.id),
             "the carrier has not observed the revoke yet"
@@ -592,7 +605,13 @@ impl DirectRtpFixture {
         );
         assert_eq!(submission.handoffs.as_slice(), &[(handoff, false)]);
         execution.resolve_media_submissions(submission.handoffs);
-        execution.apply_fabric_interests(&FabricInterests {
+    }
+
+    pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
+        self.stage_udp(handoff);
+        let change = self.grants.replace(self.publication, &Default::default());
+        self.assert_udp_refused(handoff);
+        self.execution.apply_fabric_interests(&FabricInterests {
             publication: self.publication,
             revoke: change.closed,
             cutoff: None,

@@ -661,6 +661,26 @@ struct Authority {
 }
 
 #[derive(Debug)]
+pub(crate) struct WritePermit {
+    pub authority: Match,
+    pub parent: Option<pulsebeam_link::BindingCutoff>,
+    pub expires: Option<std::time::Instant>,
+}
+
+impl WritePermit {
+    pub(crate) fn is_live(&self) -> bool {
+        self.authority.is_live()
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(pulsebeam_link::BindingCutoff::is_live)
+            && self
+                .expires
+                .is_none_or(|deadline| Instant::now().into_std() < deadline)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct InstallReport {
     pub authority: Match,
     pub state: InstallState,
