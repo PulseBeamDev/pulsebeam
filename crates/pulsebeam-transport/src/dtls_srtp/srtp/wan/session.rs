@@ -97,7 +97,7 @@ impl Session {
                 config.role,
                 config.local,
                 config.peer,
-                pulsebeam_dtls::FABRIC_WAN_BOOTSTRAP_BYTES,
+                super::BOOTSTRAP_BYTES,
                 now,
             )?,
             limits: config.limits,
@@ -303,13 +303,9 @@ impl Session {
         self.enforce_feedback_deadline(self.now)?;
         self.dtls.handle_timeout(self.now)?;
         self.drain(send)?;
-        if let Some(input) = input {
-            match self.dtls.handle_packet(input) {
-                // A rejected record must not displace a valid path lease.
-                Err(pulsebeam_dtls::Error::DatagramBudget) => return Ok(()),
-                Err(error) => return Err(error.into()),
-                Ok(()) => self.drain(send)?,
-            }
+        if let Some(input) = input.filter(|packet| packet.len() <= super::BOOTSTRAP_BYTES) {
+            self.dtls.handle_packet(input)?;
+            self.drain(send)?;
         }
         if std::mem::take(&mut self.accept_pending)
             && matches!(
@@ -344,6 +340,9 @@ impl Session {
         for _ in 0..MAX_OUTPUTS {
             match self.dtls.poll_output(&mut self.buffer)? {
                 Output::Datagram(wire) => {
+                    if wire.len() > super::BOOTSTRAP_BYTES {
+                        return Err(Error::Incompatible);
+                    }
                     if send(self.binding.peer, wire) == SocketOutcome::Mtu
                         && let Some(path) = &mut self.path
                     {

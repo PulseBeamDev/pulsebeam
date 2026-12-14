@@ -3944,7 +3944,6 @@ version = "0.3.2"
 dependencies = [
  "aws-lc-rs",
  "dimpl",
- "pulsebeam-cc",
  "thiserror 2.0.20",
 ]
 

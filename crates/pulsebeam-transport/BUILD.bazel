@@ -105,6 +105,7 @@ _CORE_PACKET = "//crates/pulsebeam-core:pulsebeam-core-portable"
 filegroup(name = "packet_source", srcs = ["//crates/pulsebeam-core:src/packet.rs"])
 
 _TRANSPORT_DEPS = all_crate_deps(normal = True) + [
+    "//crates/pulsebeam-dtls",
     _CORE_PACKET,
     "//crates/pulsebeam-cc:pulsebeam-cc",
     "//crates/pulsebeam-feedback:pulsebeam-feedback",
@@ -118,7 +119,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _TRANSPORT_DEPS + ["//crates/pulsebeam-dtls:pulsebeam-dtls"],
+    deps = _TRANSPORT_DEPS,
 )
 
 rust_library(
@@ -132,7 +133,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _TRANSPORT_DEPS + ["//crates/pulsebeam-dtls:test_utils"],
+    deps = _TRANSPORT_DEPS,
 )
 
 rust_test(
@@ -146,7 +147,7 @@ rust_test(
     aliases = aliases(normal = True, normal_dev = True),
     deps = all_crate_deps(normal = True, normal_dev = True) + [
         _CORE_PACKET,
-        "//crates/pulsebeam-dtls:test_utils",
+        "//crates/pulsebeam-dtls",
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
     ],

@@ -22,7 +22,8 @@ use super::{
     SrtpProfile, decrypt_rtp,
 };
 
-pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_dtls::FABRIC_WAN_DATAGRAM_BYTES;
+pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES as usize;
+const BOOTSTRAP_BYTES: usize = 1200;
 const RTP_TAG_BYTES: usize = 16;
 const RTCP_TRAILER_BYTES: usize = 20;
 
@@ -256,7 +257,7 @@ impl Protector {
         if matches!(packet, [0x82, 204, ..]) {
             MAX_DATAGRAM_BYTES
         } else {
-            pulsebeam_dtls::FABRIC_WAN_BOOTSTRAP_BYTES
+            BOOTSTRAP_BYTES
         }
     }
 

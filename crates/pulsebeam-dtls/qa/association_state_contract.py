@@ -30,7 +30,7 @@ COVERS = (
 FLAGS = ("--harness", HARNESS, "--exact", "-Z", "unstable-options", "--unwind", "7")
 DOMAIN = (
     "all six-step traces of typed local Association poll inputs and local discard from fresh state, "
-    "for datagrams, negotiated SRTP, and exact Fabric WAN profile policy; "
+    "for negotiated SRTP and exact Fabric WAN profile policy; "
     "two symbolic profile classes and two opaque exporter labels"
 )
 
@@ -105,7 +105,7 @@ def main():
         shutil.copyfile(args.leaf, leaf)
         require(sha256(leaf) == leaf_sha, "staged output fold differs from shipping source")
         if bypass_pin:
-            gate = "self.peer_verified\n            && self.handshake_complete"
+            gate = "self.peer_verified && self.handshake_complete"
             text = leaf.read_text()
             require(text.count(gate) == 1, "could not identify the readiness pin gate for the control")
             leaf.write_text(text.replace(gate, "self.handshake_complete"))

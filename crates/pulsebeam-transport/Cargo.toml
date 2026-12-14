@@ -13,7 +13,7 @@ publish = false
 workspace = true
 
 [features]
-test-utils = ["pulsebeam-dtls/test-utils"]
+test-utils = []
 
 [dependencies]
 pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
@@ -32,4 +32,3 @@ bolero = "=0.13.7"
 bolero-libfuzzer = "=0.13.2"
 pulsebeam-rtc = { path = "../pulsebeam-rtc" }
 str0m.workspace = true
-pulsebeam-dtls = { path = "../pulsebeam-dtls", features = ["test-utils"] }

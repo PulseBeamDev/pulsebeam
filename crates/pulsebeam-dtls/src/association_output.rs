@@ -1,6 +1,5 @@
 #[derive(Clone, Copy)]
 pub(super) enum ExportPolicy<P> {
-    Disabled,
     Negotiated,
     Exact(P),
 }
@@ -49,10 +48,8 @@ struct Open<M, P> {
 }
 
 impl<M, P> Open<M, P> {
-    fn ready(&self, policy: ExportPolicy<P>) -> bool {
-        self.peer_verified
-            && self.handshake_complete
-            && (matches!(policy, ExportPolicy::Disabled) || self.profile.is_some())
+    fn ready(&self) -> bool {
+        self.peer_verified && self.handshake_complete && self.profile.is_some()
     }
 }
 
@@ -70,15 +67,13 @@ impl<M, P: Copy + PartialEq> AssociationOutput<M, P> {
     }
 
     pub(super) fn is_connected(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|open| open.ready(self.policy))
+        self.open.as_ref().is_some_and(Open::ready)
     }
 
     pub(super) fn negotiated_srtp_profile(&self) -> Option<P> {
         self.open
             .as_ref()
-            .filter(|open| open.ready(self.policy))
+            .filter(|open| open.ready())
             .and_then(|open| open.profile)
     }
 
@@ -93,7 +88,7 @@ impl<M, P: Copy + PartialEq> AssociationOutput<M, P> {
         let Some(open) = &mut self.open else {
             return Ok(Effect::Closed);
         };
-        let was_connected = open.ready(self.policy);
+        let was_connected = open.ready();
         // Connected is emitted by the transition poll. Drain its exporter on
         // the next poll, before pulling another event from the engine.
         if was_connected
@@ -126,22 +121,20 @@ impl<M, P: Copy + PartialEq> AssociationOutput<M, P> {
             EngineResult::PeerPin { matched: false } => return Err(Rejection::PeerMismatch),
             EngineResult::HandshakeComplete => open.handshake_complete = true,
             EngineResult::SrtpExport(material, profile) => {
-                if !matches!(policy, ExportPolicy::Disabled) {
-                    if let ExportPolicy::Exact(required) = policy
-                        && profile != required
-                    {
-                        return Err(Rejection::WrongSrtpProfile);
-                    }
-                    if open.profile.is_some() {
-                        return Err(Rejection::UnsupportedOutput);
-                    }
-                    open.profile = Some(profile);
-                    open.pending = Some(material);
+                if let ExportPolicy::Exact(required) = policy
+                    && profile != required
+                {
+                    return Err(Rejection::WrongSrtpProfile);
                 }
+                if open.profile.is_some() {
+                    return Err(Rejection::UnsupportedOutput);
+                }
+                open.profile = Some(profile);
+                open.pending = Some(material);
             }
             EngineResult::CloseNotify => return Ok(Effect::Closed),
         }
-        Ok(if !was_connected && open.ready(policy) {
+        Ok(if !was_connected && open.ready() {
             Effect::Connected
         } else {
             Effect::Progress

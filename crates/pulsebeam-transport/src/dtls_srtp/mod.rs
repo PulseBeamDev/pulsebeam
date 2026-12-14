@@ -338,7 +338,7 @@ pub enum NetworkEnvelope {
 impl NetworkEnvelope {
     fn secure_body_limit(&self) -> Option<usize> {
         match self {
-            Self::Udp { .. } => Some(pulsebeam_dtls::IPV6_MIN_MTU_UDP_PAYLOAD_BYTES),
+            Self::Udp { .. } => Some(usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)),
             Self::IceTcp { .. } => Some(usize::from(u16::MAX)),
         }
     }

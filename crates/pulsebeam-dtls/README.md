@@ -1,106 +1,28 @@
 # PulseBeam DTLS
 
-Native, caller-driven DTLS using **dimpl 0.9.0 and AWS-LC**. The default
-association provides pinned DTLS 1.3 datagrams. An explicit DTLS-SRTP profile
-supports WebRTC protection through the same authenticated engine. No sockets,
-runtime, CID migration, provider selection or shared-PSK API are included.
+Use `Association::dtls_srtp` for WebRTC and Lite endpoints. Use `Association::fabric_wan` for a managed peer. Both require a certificate pin and an authenticated SRTP exporter. The caller supplies time, I/O and the selected peer path.
 
 ## Authenticate a peer
 
-Generate a `LocalIdentity`, publish its `fingerprint()` through your authenticated
-control plane, and obtain the expected peer's `Fingerprint` through that same
-trusted provisioning. Bind each pin to the intended node and role. Pins are
-public but their distribution must be authenticated. No public CA is required.
+Generate a `LocalIdentity` or import a DER certificate and matching P-256 PKCS#8 key with `LocalIdentity::from_der`. Distribute the SHA-256 `fingerprint()` of the entire DER leaf certificate through authenticated provisioning. Bind the expected remote pin to the intended peer and role. Never derive it from an untrusted handshake.
 
-```rust
-use std::time::Instant;
-use pulsebeam_dtls::{Association, Error, Fingerprint, LocalIdentity, Role};
+The endpoint constructor accepts `SrtpVersion::Auto`, `Dtls12` or `Dtls13`. Auto supports both DTLS 1.2 and 1.3. Managed peers require DTLS 1.3 and the `AEAD_AES_256_GCM` SRTP profile.
 
-// Call after authenticated provisioning supplies the expected peer pin.
-fn connect(
-    local: &LocalIdentity,
-    expected_peer: Fingerprint,
-    mtu: usize,
-    now: Instant,
-) -> Result<Association, Error> {
-    Association::new(Role::Client, local, expected_peer, mtu, now)
-}
-```
+`Output::Connected` requires handshake completion, a matching pin and an acceptable SRTP export. A pin mismatch closes the association. Drain the next `Output::KeyingMaterial` before installing protection. Never log that material. [Transport](../pulsebeam-transport/README.md#select-a-transport-profile) owns replay, packet protection and path qualification.
 
-Both roles check the provisioned SHA-256 fingerprint of the peer's entire DER
-leaf certificate. `Output::Connected` and application sends/receives are gated
-on both handshake completion and the matching pin. A mismatch destroys the
-association. Reuse the local identity to keep its pin stable across associations;
-traffic state is independent. Identity generation uses AWS-LC-backed ECDSA P-256.
-Generated identities are in-memory. `LocalIdentity::from_der` also imports a
-caller-owned DER certificate and matching P-256 PKCS#8 private key. The caller
-owns secure persistence and must supply a matching pair; the wrapper does not
-store keys externally or expose a private-key accessor.
+## Drive the association
 
-## Select the DTLS-SRTP profile
+1. Call `handle_timeout(now)` with monotonic time. Drain `poll_output(buffer)` until `Output::Timeout(at)` and schedule that deadline. Stop on `Closed` or a fatal protocol error.
+2. For an incoming datagram, advance time and drain first, then call `handle_packet` and drain again. Send each `Datagram` on the selected path. Continue polling after `Progress`.
+3. For WebRTC SCTP, pass authenticated `ApplicationData` to the association owner. Send with `send_application_data` and drain again. The caller must bound the application payload. The configured MTU is not an application fragmentation service.
+4. To request a graceful close, call `shutdown()` and drain. `close()` discards state immediately. Neither operation proves peer notification.
 
-`Association::new` remains DTLS 1.3-only and never exports SRTP keys.
-`Association::dtls_srtp` selects `SrtpVersion::Auto`, `Dtls12` or `Dtls13` for
-WebRTC. Auto prefers DTLS 1.3 with DTLS 1.2 compatibility. Its
-`Output::KeyingMaterial(material, profile)` is released only after both the
-handshake and expected certificate pin are verified. It is a purpose-specific
-DTLS-SRTP exporter, not a general TLS exporter API.
-
-The [transport DTLS-SRTP profile](../pulsebeam-transport/README.md#select-a-transport-profile)
-owns ICE-selected paths and SRTP/SRTCP protection. This crate owns neither ICE,
-SDP negotiation, SRTP packet state nor an SCTP association.
-
-## Drive datagrams and time
-
-After every operation, drain `poll_output(buffer)` until `Output::Timeout(at)`:
-
-- `Datagram(bytes)`: send to the association's selected peer path.
-- `ApplicationData(bytes)`: deliver one authenticated application datagram.
-- `Connected`: the authenticated association is ready for application traffic.
-- `KeyingMaterial(material, profile)`: install authenticated SRTP keys; emitted
-  only by the explicit DTLS-SRTP profile. Never log the material.
-- `Progress`: continue polling; there is no application-visible payload.
-- `BufferTooSmall { needed }`: enlarge the caller buffer and retry polling.
-- `Timeout(at)`: schedule the next wake-up.
-- `Closed`: stop polling and discard the association.
-
-For a UDP arrival, first call `handle_timeout(now)` and drain output, then call
-`handle_packet(datagram)` and drain again. For a timer, call
-`handle_timeout(now)` and drain. Time must be monotonic. Application sends use
-`send_application_data(payload)` followed by draining. Do not interleave engine
-operations before draining to `Timeout`; dimpl requires that boundary for
-consistent state. Borrowed output is valid only until its caller buffer is reused.
-During the handshake, that buffer must fit the peer's DER certificate: dimpl
-0.9.0 asserts on an undersized certificate-output buffer rather than returning
-`BufferTooSmall`. This can abort the process before pin verification. Other
-buffered packet/application outputs can be resized and retried.
-
-Supply only datagrams from the selected path. Reconnect with a fresh association
-after an address change. The wrapper does not discover, validate or migrate UDP
-paths. The higher layer owns path MTU selection, application payload sizing and
-any application fragmentation. The constructor forwards its caller-provided
-`mtu` to dimpl for handshake fragmentation and record packing. This is not an
-application-size limit: dimpl does not split application data to fit the MTU and
-can emit a larger datagram if given a larger application record. Size payloads
-appropriately before sending. The wrapper adds no payload cap or size-based
-inbound discard; dimpl's protocol errors propagate normally. Empty application
-datagrams are supported. Queued receive/transmit records are bounded by dimpl's
-configured queues; this is not a total pre-authentication memory qualification.
-
-Protocol errors are fatal and discard the engine. Pre-authentication send and
-backwards-time errors leave it intact. `close()` immediately discards
-local state; it does not guarantee peer notification. `notify_close()` instead
-queues close-notify for the caller to drain before discarding state; this is not
-a delivery guarantee. There is no raw DTLS traffic-key API. Dimpl manages retransmissions, replay
-handling and automatic KeyUpdate using its default key-use limit; manual
-KeyUpdate is not exposed. This crate is not a production-security or high-rate
-performance qualification of the upstream engine.
+Keep the output buffer large enough for the peer certificate. Resize and retry on `BufferTooSmall`. Consume borrowed bytes before reusing the buffer. A backwards clock or premature local send does not destroy the association.
 
 ## Contributor checks
 
 From the repository root:
 
 ```sh
-./bazel build //crates/pulsebeam-dtls:pulsebeam-dtls
-./bazel test //crates/pulsebeam-dtls:unit_tests //crates/pulsebeam-dtls:format //crates/pulsebeam-dtls:clippy
+./bazel test //crates/pulsebeam-dtls:unit_tests //crates/pulsebeam-dtls:format //crates/pulsebeam-dtls:clippy //crates/pulsebeam-dtls:association_state_proof
 ```

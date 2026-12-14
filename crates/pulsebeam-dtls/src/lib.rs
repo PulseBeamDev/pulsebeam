@@ -1,8 +1,8 @@
-//! Caller-driven, mutually pinned DTLS datagram and DTLS-SRTP profiles.
+//! Caller-driven, mutually pinned DTLS-SRTP for RTC endpoints and managed peers.
 //!
 //! Feed only the selected peer path. Drain [`Association::poll_output`] through
-//! [`Output::Timeout`] after each operation. Address changes require a new
-//! association. Certificate pins must come from authenticated provisioning.
+//! [`Output::Timeout`] after each operation. Certificate pins must come from
+//! authenticated provisioning.
 #![forbid(unsafe_code)]
 
 use std::{fmt, time::Instant};
@@ -28,8 +28,6 @@ pub enum SrtpVersion {
 
 #[derive(Clone, Copy)]
 enum Profile {
-    Datagrams,
-    SingleRecordDatagrams,
     DtlsSrtp(SrtpVersion),
     FabricWan,
 }
@@ -37,25 +35,10 @@ enum Profile {
 impl Profile {
     fn export_policy(self) -> ExportPolicy<SrtpProfile> {
         match self {
-            Self::Datagrams | Self::SingleRecordDatagrams => ExportPolicy::Disabled,
             Self::DtlsSrtp(_) => ExportPolicy::Negotiated,
             Self::FabricWan => ExportPolicy::Exact(SrtpProfile::AEAD_AES_256_GCM),
         }
     }
-}
-
-/// Pinned DTLS 1.3 AES-128-GCM profile: five header bytes (no CID), one
-/// inner content-type byte and a sixteen-byte tag. Dimpl 0.9.0 adds no padding.
-pub const SINGLE_RECORD_OVERHEAD: usize = 5 + 1 + 16;
-/// Complete UDP payload at the IPv6 minimum MTU, before any extra path overhead.
-pub const IPV6_MIN_MTU_UDP_PAYLOAD_BYTES: usize = 1_280 - 40 - 8;
-pub const FABRIC_WAN_DATAGRAM_BYTES: usize = IPV6_MIN_MTU_UDP_PAYLOAD_BYTES;
-pub const FABRIC_WAN_BOOTSTRAP_BYTES: usize = 1200;
-
-struct SingleRecordState {
-    mtu: usize,
-    drained: bool,
-    expected: Option<usize>,
 }
 
 /// Public SHA-256 fingerprint of the entire DER leaf certificate.
@@ -148,12 +131,6 @@ pub enum Error {
     TimeWentBackwards,
     #[error("unsupported DTLS output event")]
     UnsupportedOutput,
-    #[error("datagram exceeds the configured single-record budget")]
-    DatagramBudget,
-    #[error("drain DTLS output before sending another application record")]
-    DrainRequired,
-    #[error("datagram violates the single-record profile")]
-    DatagramShape,
     #[error("the Fabric WAN association did not negotiate AES-256-GCM SRTP")]
     WanSrtpProfile,
     #[error("association is closed")]
@@ -166,7 +143,7 @@ pub enum Output<'a> {
     ApplicationData(&'a [u8]),
     /// The handshake and the expected certificate pin have both been verified.
     Connected,
-    /// Authenticated DTLS-SRTP exporter output. Never emitted by the datagram profile.
+    /// Authenticated DTLS-SRTP exporter output.
     KeyingMaterial(KeyingMaterial, SrtpProfile),
     Timeout(Instant),
     BufferTooSmall {
@@ -200,7 +177,7 @@ impl fmt::Debug for Output<'_> {
     }
 }
 
-/// One mutually pinned association, with an explicit datagram or SRTP profile.
+/// One mutually pinned DTLS-SRTP association.
 ///
 /// A protocol error, pin mismatch or premature inbound application data destroys
 /// the engine. Local readiness/time errors do not destroy it. Dropping
@@ -209,9 +186,6 @@ pub struct Association {
     inner: Option<Dtls>,
     expected_peer: Fingerprint,
     output: AssociationOutput<KeyingMaterial, SrtpProfile>,
-    profile: Profile,
-    single_record: Option<SingleRecordState>,
-    wan_application_wire_bytes: Option<usize>,
     now: Instant,
 }
 
@@ -240,8 +214,7 @@ fn config(
         .max_queue_rx(32)
         .max_queue_tx(32);
     match profile {
-        Profile::Datagrams => builder = builder.dtls12_cipher_suites(&[]),
-        Profile::SingleRecordDatagrams | Profile::FabricWan => {
+        Profile::FabricWan => {
             builder = builder
                 .dtls12_cipher_suites(&[])
                 .dtls13_cipher_suites(&[dimpl::crypto::Dtls13CipherSuite::AES_128_GCM_SHA256]);
@@ -262,46 +235,6 @@ fn config(
 }
 
 impl Association {
-    /// Forward the caller-selected MTU to dimpl for packetization.
-    /// Application sizing and fragmentation remain the caller's responsibility.
-    pub fn new(
-        role: Role,
-        local: &LocalIdentity,
-        expected_peer: Fingerprint,
-        mtu: usize,
-        now: Instant,
-    ) -> Result<Self, Error> {
-        Self::with_profile(
-            role,
-            local,
-            expected_peer,
-            mtu,
-            now,
-            None,
-            Profile::Datagrams,
-        )
-    }
-
-    /// Explicitly provisioned DTLS 1.3 profile for one application record per
-    /// protected datagram. Unlike `new`, this enforces the application budget.
-    pub fn single_record_datagrams(
-        role: Role,
-        local: &LocalIdentity,
-        expected_peer: Fingerprint,
-        mtu: usize,
-        now: Instant,
-    ) -> Result<Self, Error> {
-        Self::with_profile(
-            role,
-            local,
-            expected_peer,
-            mtu,
-            now,
-            None,
-            Profile::SingleRecordDatagrams,
-        )
-    }
-
     /// WebRTC-compatible DTLS-SRTP with a purpose-specific authenticated exporter.
     pub fn dtls_srtp(
         role: Role,
@@ -322,9 +255,7 @@ impl Association {
         )
     }
 
-    /// Provision the dedicated Fabric WAN profile. Ordinary DTLS output stays
-    /// within the bootstrap MTU; single application records can carry probes
-    /// up to the WAN envelope. Route and probe authority are caller-owned.
+    /// Require DTLS 1.3 and the managed peer SRTP exporter profile.
     pub fn fabric_wan(
         role: Role,
         local: &LocalIdentity,
@@ -332,9 +263,6 @@ impl Association {
         bootstrap_mtu: usize,
         now: Instant,
     ) -> Result<Self, Error> {
-        if bootstrap_mtu > FABRIC_WAN_BOOTSTRAP_BYTES {
-            return Err(Error::DatagramBudget);
-        }
         Self::with_profile(
             role,
             local,
@@ -343,48 +271,6 @@ impl Association {
             now,
             None,
             Profile::FabricWan,
-        )
-    }
-
-    /// Exercise automatic key rotation with real cryptography and a reduced
-    /// record-use limit. Production construction retains the upstream default.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn with_test_key_limit(
-        role: Role,
-        local: &LocalIdentity,
-        expected_peer: Fingerprint,
-        mtu: usize,
-        now: Instant,
-        limit: u64,
-    ) -> Result<Self, Error> {
-        Self::with_profile(
-            role,
-            local,
-            expected_peer,
-            mtu,
-            now,
-            Some(limit),
-            Profile::Datagrams,
-        )
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn single_record_with_test_key_limit(
-        role: Role,
-        local: &LocalIdentity,
-        expected_peer: Fingerprint,
-        mtu: usize,
-        now: Instant,
-        limit: u64,
-    ) -> Result<Self, Error> {
-        Self::with_profile(
-            role,
-            local,
-            expected_peer,
-            mtu,
-            now,
-            Some(limit),
-            Profile::SingleRecordDatagrams,
         )
     }
 
@@ -397,26 +283,12 @@ impl Association {
         key_limit: Option<u64>,
         profile: Profile,
     ) -> Result<Self, Error> {
-        let wan = matches!(profile, Profile::FabricWan);
-        let single_record = if wan || matches!(profile, Profile::SingleRecordDatagrams) {
-            if mtu <= SINGLE_RECORD_OVERHEAD || mtu > usize::from(u16::MAX) {
-                return Err(Error::DatagramBudget);
-            }
-            Some(SingleRecordState {
-                mtu,
-                drained: false,
-                expected: None,
-            })
-        } else {
-            None
-        };
         // Only static certificate credentials are copied, never live traffic state.
         let config = config(mtu, key_limit, profile)?;
         let mut inner = match profile {
-            Profile::Datagrams
-            | Profile::SingleRecordDatagrams
-            | Profile::FabricWan
-            | Profile::DtlsSrtp(SrtpVersion::Dtls13) => Dtls::new_13(config, local.0.clone(), now),
+            Profile::FabricWan | Profile::DtlsSrtp(SrtpVersion::Dtls13) => {
+                Dtls::new_13(config, local.0.clone(), now)
+            }
             Profile::DtlsSrtp(SrtpVersion::Dtls12) => Dtls::new_12(config, local.0.clone(), now),
             Profile::DtlsSrtp(SrtpVersion::Auto) => Dtls::new_auto(config, local.0.clone(), now),
         };
@@ -425,9 +297,6 @@ impl Association {
             inner: Some(inner),
             expected_peer,
             output: AssociationOutput::new(profile.export_policy()),
-            profile,
-            single_record,
-            wan_application_wire_bytes: None,
             now,
         })
     }
@@ -446,27 +315,12 @@ impl Association {
 
     /// Queue a graceful close-notify, then drain output. `close` remains immediate.
     pub fn shutdown(&mut self) -> Result<(), Error> {
-        self.note_input();
         let result = self.inner.as_mut().ok_or(Error::Closed)?.close();
         self.protocol_result(result)
     }
 
     /// Feed a UDP payload from the selected peer after advancing time and draining.
     pub fn handle_packet(&mut self, datagram: &[u8]) -> Result<(), Error> {
-        if let Some(state) = &self.single_record {
-            let wan = matches!(self.profile, Profile::FabricWan);
-            if wan && !state.drained {
-                return Err(Error::DrainRequired);
-            }
-            if datagram.len() > state.mtu
-                && (!wan
-                    || datagram.len() > FABRIC_WAN_DATAGRAM_BYTES
-                    || Dtls::single_unified_record_len(datagram).is_none())
-            {
-                return Err(Error::DatagramBudget);
-            }
-        }
-        self.note_input();
         let result = self
             .inner
             .as_mut()
@@ -480,7 +334,6 @@ impl Association {
         if now < self.now {
             return Err(Error::TimeWentBackwards);
         }
-        self.note_input();
         let result = self
             .inner
             .as_mut()
@@ -490,54 +343,13 @@ impl Association {
         self.protocol_result(result)
     }
 
-    fn note_input(&mut self) {
-        if let Some(state) = &mut self.single_record {
-            state.drained = false;
-        }
-        self.wan_application_wire_bytes = None;
-    }
-
-    /// Queue one application datagram without splitting. The single-record
-    /// profile also enforces its protected byte limit before queueing.
+    /// Queue a WebRTC application record after pin and exporter verification.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.send_application_record(data, false)
-    }
-
-    /// Queue the dedicated full-envelope probe, not ordinary control data.
-    pub fn send_fabric_wan_probe(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.inner.is_none() {
-            return Err(Error::Closed);
-        }
-        if !matches!(self.profile, Profile::FabricWan)
-            || data.len() != FABRIC_WAN_DATAGRAM_BYTES - SINGLE_RECORD_OVERHEAD
-        {
-            return Err(Error::DatagramBudget);
-        }
-        self.send_application_record(data, true)
-    }
-
-    fn send_application_record(&mut self, data: &[u8], full_probe: bool) -> Result<(), Error> {
         if self.inner.is_none() {
             return Err(Error::Closed);
         }
         if !self.is_connected() {
             return Err(Error::NotConnected);
-        }
-        if let Some(state) = &mut self.single_record {
-            let wire = data.len().saturating_add(SINGLE_RECORD_OVERHEAD);
-            let limit = if full_probe {
-                FABRIC_WAN_DATAGRAM_BYTES
-            } else {
-                state.mtu
-            };
-            if wire > limit {
-                return Err(Error::DatagramBudget);
-            }
-            if !state.drained {
-                return Err(Error::DrainRequired);
-            }
-            state.drained = false;
-            state.expected = Some(wire);
         }
         let result = self
             .inner
@@ -548,14 +360,7 @@ impl Association {
         self.protocol_result(result)
     }
 
-    /// The exact DTLS datagram length for the immediately preceding Fabric WAN
-    /// application output. A later poll clears this observation.
-    pub fn last_wan_application_wire_bytes(&self) -> Option<usize> {
-        self.wan_application_wire_bytes
-    }
-
     pub fn poll_output<'a>(&mut self, buffer: &'a mut [u8]) -> Result<Output<'a>, Error> {
-        self.wan_application_wire_bytes = None;
         let Some(inner) = self.inner.as_mut() else {
             return Ok(Output::Closed);
         };
@@ -581,49 +386,9 @@ impl Association {
             })
         });
         Ok(match effect {
-            Ok(Effect::Deliver(Delivery::Datagram(bytes))) => {
-                if let Some(state) = &mut self.single_record {
-                    let records = inner.last_output_application_records();
-                    let wan_application =
-                        matches!(self.profile, Profile::FabricWan) && records != 0;
-                    let limit = if wan_application {
-                        FABRIC_WAN_DATAGRAM_BYTES
-                    } else {
-                        state.mtu
-                    };
-                    if bytes.len() > limit
-                        || (wan_application && Dtls::single_unified_record_len(bytes).is_none())
-                        || (records != 0
-                            && (records != 1 || state.expected.take() != Some(bytes.len())))
-                    {
-                        self.close();
-                        return Err(Error::DatagramShape);
-                    }
-                }
-                Output::Datagram(bytes)
-            }
-            Ok(Effect::Deliver(Delivery::Application(bytes))) => {
-                let record = inner.last_input_application_datagram_len();
-                if matches!(self.profile, Profile::FabricWan) {
-                    let expected = bytes.len().saturating_add(SINGLE_RECORD_OVERHEAD);
-                    if record != Some(expected) {
-                        self.close();
-                        return Err(Error::DatagramShape);
-                    }
-                    self.wan_application_wire_bytes = record;
-                }
-                Output::ApplicationData(bytes)
-            }
-            Ok(Effect::Deliver(Delivery::Timeout(at))) => {
-                if let Some(state) = &mut self.single_record {
-                    if state.expected.is_some() {
-                        self.close();
-                        return Err(Error::DatagramShape);
-                    }
-                    state.drained = true;
-                }
-                Output::Timeout(at)
-            }
+            Ok(Effect::Deliver(Delivery::Datagram(bytes))) => Output::Datagram(bytes),
+            Ok(Effect::Deliver(Delivery::Application(bytes))) => Output::ApplicationData(bytes),
+            Ok(Effect::Deliver(Delivery::Timeout(at))) => Output::Timeout(at),
             Ok(Effect::Deliver(Delivery::BufferTooSmall { needed })) => {
                 Output::BufferTooSmall { needed }
             }
@@ -646,20 +411,9 @@ impl Association {
         })
     }
 
-    /// Application records in the immediately preceding `Output::Datagram`.
-    /// This local provenance excludes handshake, ACK and KeyUpdate records.
-    /// Read before polling or mutating the association again.
-    pub fn last_output_application_records(&self) -> usize {
-        self.inner
-            .as_ref()
-            .map_or(0, Dtls::last_output_application_records)
-    }
-
     /// Immediately discard local association state, without a peer-close guarantee.
     pub fn close(&mut self) {
         self.inner = None;
-        self.single_record = None;
-        self.wan_application_wire_bytes = None;
         self.output.close();
     }
 

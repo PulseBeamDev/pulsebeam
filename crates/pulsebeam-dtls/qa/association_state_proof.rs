@@ -8,7 +8,6 @@ use association_output::{
 // These are opaque local result discriminants and payload labels, not crypto.
 #[derive(Clone, Copy, Eq, PartialEq, kani::Arbitrary)]
 enum Policy {
-    Datagrams,
     Srtp,
     FabricWan,
 }
@@ -77,7 +76,6 @@ fn observe(state: &mut AssociationOutput<bool, bool>, op: Op) -> (bool, Observed
 fn association_poll_authority() {
     let policy: Policy = kani::any();
     let mut shipped = AssociationOutput::new(match policy {
-        Policy::Datagrams => ExportPolicy::Disabled,
         Policy::Srtp => ExportPolicy::Negotiated,
         Policy::FabricWan => ExportPolicy::Exact(true),
     });
@@ -103,8 +101,7 @@ fn association_poll_authority() {
 
     for _ in 0..6 {
         let op: Op = kani::any();
-        let ready =
-            !terminal && pin && handshake && (policy == Policy::Datagrams || offer.is_some());
+        let ready = !terminal && pin && handshake && offer.is_some();
         let waiting = offer.is_some() && !exported;
         let mut expected_consumed = false;
         let (consumed, actual) = if op == Op::Discard {
@@ -158,9 +155,7 @@ fn association_poll_authority() {
                         Observed::Delivered(op)
                     }
                     _ => {
-                        if let Op::Negotiated { material, aes256 } = op
-                            && policy != Policy::Datagrams
-                        {
+                        if let Op::Negotiated { material, aes256 } = op {
                             offer = Some((material, aes256));
                             early_offer = !pin && !handshake && actual == Observed::Progress;
                         }
@@ -168,11 +163,7 @@ fn association_poll_authority() {
                             op == Op::Handshake && ready && actual == Observed::Progress;
                         pin |= op == Op::PinMatch;
                         handshake |= op == Op::Handshake;
-                        if !ready
-                            && pin
-                            && handshake
-                            && (policy == Policy::Datagrams || offer.is_some())
-                        {
+                        if !ready && pin && handshake && offer.is_some() {
                             Observed::Connected
                         } else {
                             Observed::Progress
@@ -189,8 +180,7 @@ fn association_poll_authority() {
             consistent &= seen_connected && !seen_export;
             seen_export = true;
         }
-        let ready =
-            !terminal && pin && handshake && (policy == Policy::Datagrams || offer.is_some());
+        let ready = !terminal && pin && handshake && offer.is_some();
         let profile = offer.filter(|_| ready).map(|(_, profile)| profile);
         consistent &= consumed == expected_consumed
             && actual == expected
