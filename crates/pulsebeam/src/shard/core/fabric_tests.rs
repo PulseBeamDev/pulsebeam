@@ -57,25 +57,27 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     )
     .unwrap();
     let child = LiveNetworkChild {
-        ingress: FabricIngress {
-            association,
-            key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
-            purpose: pulsebeam_link::FabricPurpose::Live,
-        },
         destination,
-        publication,
-        incarnation: std::num::NonZeroU64::MIN,
-        sequence_anchor: 0,
-        emission: Emission::new(Profile::Opus, &[]).unwrap(),
-        window,
+        input: crate::route::fabric::LiveInput {
+            ingress: FabricIngress {
+                association,
+                key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
+                purpose: pulsebeam_link::FabricPurpose::Live,
+            },
+            publication,
+            incarnation: std::num::NonZeroU64::MIN,
+            sequence_anchor: 0,
+            emission: Emission::new(Profile::Opus, &[]).unwrap(),
+            window,
+        },
     };
     let mut control = crate::fabric::Control::new();
     let mut launched = control.capture_publication_actor();
     let import = crate::fabric::Import::new(
         &control,
         publication,
-        child.emission,
-        child.incarnation,
+        child.input.emission,
+        child.input.incarnation,
         None,
     )
     .unwrap();
@@ -123,21 +125,27 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let mut installed = writer.stage_live_network_child(2, child, lifetime());
     let repair_ingress = FabricIngress {
         purpose: pulsebeam_link::FabricPurpose::RepairOnly,
-        ..child.ingress
+        ..child.input.ingress
     };
     let mut wrong_purpose = writer.stage_live_network_child(
         2,
         LiveNetworkChild {
-            ingress: repair_ingress,
-            ..child
+            destination: child.destination,
+            input: crate::route::fabric::LiveInput {
+                ingress: repair_ingress,
+                ..child.input
+            },
         },
         lifetime(),
     );
     let mut conflicting = writer.stage_live_network_child(
         2,
         LiveNetworkChild {
-            incarnation: std::num::NonZeroU64::new(2).unwrap(),
-            ..child
+            destination: child.destination,
+            input: crate::route::fabric::LiveInput {
+                incarnation: std::num::NonZeroU64::new(2).unwrap(),
+                ..child.input
+            },
         },
         lifetime(),
     );
@@ -178,7 +186,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             crate::fabric::Parent {
                 ingress: FabricIngress {
                     key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-                    ..child.ingress
+                    ..child.input.ingress
                 },
                 expires: now + std::time::Duration::from_millis(50),
                 window,
@@ -196,7 +204,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         quality: pulsebeam_clock::domain::Quality::Degraded,
     };
     let timing =
-        crate::route::fabric::WindowTiming::new(position, child.emission, capture).unwrap();
+        crate::route::fabric::WindowTiming::new(position, child.input.emission, capture).unwrap();
     assert_eq!(timing.capture_for(position, &packet()), Some(capture));
     assert_eq!(timing.capture_for(1, &packet()), None);
     assert_eq!(
@@ -211,7 +219,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         assert_eq!(
             execution
                 .runtime
-                .observe_network_media(destination, child.ingress, now, &wrong),
+                .observe_network_media(destination, child.input.ingress, now, &wrong),
             refused
         );
     }
@@ -219,7 +227,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .observe_network_media(destination, child.ingress, now, &first),
+            .observe_network_media(destination, child.input.ingress, now, &first),
         Ok(None)
     );
     assert_eq!(
@@ -241,12 +249,15 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         pulsebeam_core::fabric::wan::Window::new(Profile::Opus, next_start, 0, next_ssrc, 0)
             .unwrap();
     let next = LiveNetworkChild {
-        ingress: FabricIngress {
-            key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
-            ..child.ingress
+        destination: child.destination,
+        input: crate::route::fabric::LiveInput {
+            ingress: FabricIngress {
+                key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
+                ..child.input.ingress
+            },
+            window: next_window,
+            ..child.input
         },
-        window: next_window,
-        ..child
     };
     let next_image = |position, sequence| {
         received(
@@ -269,7 +280,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .observe_network_media(destination, next.ingress, now, &incoming),
+            .observe_network_media(destination, next.input.ingress, now, &incoming),
         refused
     );
     writer.publish().unwrap();
@@ -278,7 +289,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .observe_network_media(destination, next.ingress, now, &incoming),
+            .observe_network_media(destination, next.input.ingress, now, &incoming),
         Ok(None)
     );
     publisher.publish(incoming);
@@ -289,13 +300,13 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(
         execution
             .runtime
-            .observe_network_media(destination, next.ingress, now, &following),
+            .observe_network_media(destination, next.input.ingress, now, &following),
         Ok(None)
     );
     assert_eq!(
         execution
             .runtime
-            .observe_network_media(destination, child.ingress, now, &image()),
+            .observe_network_media(destination, child.input.ingress, now, &image()),
         refused
     );
     publisher.publish(image());

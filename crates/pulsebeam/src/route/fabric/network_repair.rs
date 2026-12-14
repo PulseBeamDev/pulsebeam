@@ -29,8 +29,8 @@ pub(crate) struct MediaRepairChild {
 
 impl MediaRepairChild {
     pub(crate) fn valid(self) -> bool {
-        let live = self.parent.window;
-        self.parent.ingress.purpose == pulsebeam_link::FabricPurpose::Live
+        let live = self.parent.input.window;
+        self.parent.input.ingress.purpose == pulsebeam_link::FabricPurpose::Live
             && uses_private_repair(live.profile())
             && live.contains(self.position)
             && live.repair_window(self.position, self.window.ssrc()).ok() == Some(self.window)
@@ -38,7 +38,7 @@ impl MediaRepairChild {
 
     pub(crate) fn ingress(self) -> FabricIngress {
         FabricIngress {
-            association: self.parent.ingress.association,
+            association: self.parent.input.ingress.association,
             key: pulsebeam_link::NodeRouteKey::from_bytes(self.window.ssrc().get().to_be_bytes()),
             purpose: pulsebeam_link::FabricPurpose::RepairOnly,
         }

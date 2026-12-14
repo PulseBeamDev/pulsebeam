@@ -12,7 +12,7 @@ use crate::{
     },
     link::wan_host::{self, ChildInstall, Commands, ReceiveCommand},
     route::fabric::{
-        LiveNetworkChild,
+        LiveInput, LiveNetworkChild,
         network_repair::{MAX_REPAIR_LIFETIME, MediaRepairChild},
     },
 };
@@ -109,7 +109,8 @@ struct LiveInstallation {
     publication: crate::fabric::Import,
     rtx: Option<NonZeroU32>,
     canonical_ingress: NetworkId,
-    children: Vec<LiveNetworkChild>,
+    input: LiveInput,
+    addresses: Vec<NodeRouteAddress>,
     path: ReceivePath,
     regional: Option<RegionalReceive>,
     evidence: Option<RelayEvidence>,
@@ -137,14 +138,14 @@ impl RoutedInput<'_> {
     pub(in crate::control) fn transit(
         &self,
         source: WanSourceWindow,
-    ) -> Option<(LiveNetworkChild, Instant, Lineage)> {
+    ) -> Option<(LiveInput, Instant, Lineage)> {
         if !self.live.matches_offer(source) {
             return None;
         }
         self.forwarding()
     }
 
-    fn forwarding(&self) -> Option<(LiveNetworkChild, Instant, Lineage)> {
+    fn forwarding(&self) -> Option<(LiveInput, Instant, Lineage)> {
         if self.live.path.protected() {
             return None;
         }
@@ -160,14 +161,10 @@ struct RegionalReceive {
 
 impl Receive {
     // The host publishes one image, using its first live destination's cutoff.
-    fn publication_input(&self) -> Option<(LiveNetworkChild, BindingCutoff)> {
+    fn publication_input(&self) -> Option<(LiveInput, BindingCutoff)> {
         let live = self.live.as_ref()?;
         let (_, tx) = self.bindings.iter().find(|(_, tx)| tx.is_live())?;
-        let input = live
-            .children
-            .iter()
-            .find(|child| crate::link::delivery_tag(child.destination) == tx.delivery_tag())?;
-        Some((*input, tx.cutoff()?))
+        Some((live.input, tx.cutoff()?))
     }
 
     fn can_sample_projection(&self, now: Instant) -> bool {
@@ -199,10 +196,10 @@ impl Receive {
                     if let Some(live) = &self.live
                         && let Some(evidence) = live.evidence
                         && now < self.expires()
-                        && self.bindings.len() == live.children.len()
+                        && self.bindings.len() == live.addresses.len()
                         && self.bindings.iter().all(|(_, tx)| tx.is_live())
                     {
-                        evidence.record("relay_installed", live.children.len());
+                        evidence.record("relay_installed", live.addresses.len());
                     }
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -464,7 +461,7 @@ impl Links {
 
     pub(in crate::control) fn routed_wan_lineage(
         &self,
-        input: LiveNetworkChild,
+        input: LiveInput,
         now: Instant,
     ) -> Option<Lineage> {
         let route = self.routed_input(input.ingress.association, input.window, now)?;
@@ -477,7 +474,7 @@ impl Links {
         upstream: NetworkId,
         source: WanSourceWindow,
         now: Instant,
-    ) -> Option<(LiveNetworkChild, Instant)> {
+    ) -> Option<(LiveInput, Instant)> {
         self.wan
             .get(&upstream)?
             .receives
@@ -502,7 +499,7 @@ impl Links {
     pub(in crate::control) fn stage_wan_relay_transport(
         &mut self,
         peer: NetworkId,
-        input: LiveNetworkChild,
+        input: LiveInput,
         ack: WanLiveRouteAck,
         expires: Instant,
         renewable: bool,
@@ -786,23 +783,23 @@ impl Links {
             }
         };
         let bindings = self.bind_wan_locals(&addresses)?;
+        let input = LiveInput {
+            ingress: FabricIngress {
+                association: network,
+                key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
+                purpose: pulsebeam_link::FabricPurpose::Live,
+            },
+            publication: publisher.publication,
+            incarnation: publisher.incarnation,
+            sequence_anchor: source.sequence_anchor,
+            emission: publisher.emission,
+            window,
+        };
         let built = addresses
             .iter()
             .zip(&bindings)
             .map(|(&destination, (_, tx))| {
-                let child = LiveNetworkChild {
-                    ingress: FabricIngress {
-                        association: network,
-                        key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                        purpose: pulsebeam_link::FabricPurpose::Live,
-                    },
-                    destination,
-                    publication: publisher.publication,
-                    incarnation: publisher.incarnation,
-                    sequence_anchor: source.sequence_anchor,
-                    emission: publisher.emission,
-                    window,
-                };
+                let child = LiveNetworkChild { input, destination };
                 let cutoff = tx.cutoff().ok_or(BindError::Closed)?;
                 Ok(ChildInstall {
                     child,
@@ -824,7 +821,6 @@ impl Links {
                 return Err(error);
             }
         };
-        let live_children = children.iter().map(|install| install.child).collect();
         let (report, installed) = oneshot::channel();
         let Some(peer) = self.wan.get_mut(&network) else {
             unbind(&mut self.control, bindings);
@@ -834,11 +830,10 @@ impl Links {
             activity: wan_host::ReceiveActivity::new(path.protected()),
             warming,
         });
-        let deadline = Some(pulsebeam_link::wan::LiveDeadline::new(expires.into_std()));
+        let deadline = pulsebeam_link::wan::LiveDeadline::new(expires.into_std());
         if let Err(error) = peer.commands.try_send(ReceiveCommand::Live {
-            expires,
             deadline: deadline.clone(),
-            publication: Some(peer.commands.import(publication.clone())),
+            publication: peer.commands.import(publication.clone()),
             timing: source.window_timing(),
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
             rtx,
@@ -852,7 +847,7 @@ impl Links {
             ssrc,
             Receive {
                 expires,
-                deadline,
+                deadline: Some(deadline),
                 bindings,
                 window,
                 pending: Some(installed),
@@ -862,7 +857,8 @@ impl Links {
                     rtx,
                     path,
                     canonical_ingress,
-                    children: live_children,
+                    input,
+                    addresses,
                     regional,
                     projection: target_demand::ProjectionTx::default(),
                     evidence: self.node.map(|local| RelayEvidence {
@@ -926,13 +922,9 @@ impl Links {
                         && receive.pending.is_none()
                         && now < receive.expires()
                         && live.canonical_ingress == canonical
-                        && receive.bindings.len() == live.children.len()
+                        && receive.bindings.len() == live.addresses.len()
                         && receive.bindings.iter().all(|(_, tx)| tx.is_live())
-                        && live
-                            .children
-                            .iter()
-                            .map(|child| child.destination)
-                            .eq(addresses.iter().copied())
+                        && live.addresses == addresses
                         && live.source.same_window(source)
                         && live.source.origin == source.origin
                         && (!regional.warming || observed))
@@ -973,7 +965,7 @@ impl Links {
         peer: NetworkId,
         now: Instant,
         expires: Instant,
-        mut keep: impl FnMut(WanSourceWindow, bool, NetworkId, &[LiveNetworkChild]) -> bool,
+        mut keep: impl FnMut(WanSourceWindow, bool, NetworkId, &[NodeRouteAddress]) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
             return;
@@ -986,13 +978,13 @@ impl Links {
                 return true;
             }
             if now < expires.min(receive.expires())
-                && receive.bindings.len() == live.children.len()
+                && receive.bindings.len() == live.addresses.len()
                 && receive.bindings.iter().all(|(_, tx)| tx.is_live())
                 && keep(
                     live.source,
                     live.rtx.is_some(),
                     live.canonical_ingress,
-                    &live.children,
+                    &live.addresses,
                 )
                 && if receive.pending.is_some() {
                     expires >= receive.expires()
@@ -1031,12 +1023,8 @@ impl Links {
                     && receive.live.as_ref().is_some_and(|live| {
                         live.path.routed()
                             && live.rtx.is_some() == ordered
-                            && receive.bindings.len() == live.children.len()
-                            && live
-                                .children
-                                .iter()
-                                .map(|child| child.destination)
-                                .eq(addresses.iter().copied())
+                            && receive.bindings.len() == live.addresses.len()
+                            && live.addresses == addresses
                             && addresses.iter().all(|&address| {
                                 self.allows_live_scope(
                                     live.canonical_ingress,
@@ -1068,14 +1056,14 @@ impl Links {
             && receive.window == window
             && now < receive.expires()
             && receive.pending.is_none()
-            && receive.bindings.len() == live.children.len()
+            && receive.bindings.len() == live.addresses.len()
             && receive.bindings.iter().all(|(_, tx)| tx.is_live())
-            && live.children.iter().all(|child| {
+            && live.addresses.iter().all(|&address| {
                 self.allows_live_scope(
                     live.canonical_ingress,
                     live.source.room,
                     live.source.publisher.publication,
-                    child.destination,
+                    address,
                 )
             }))
         .then_some(RoutedInput { receive, live })
@@ -1089,9 +1077,9 @@ impl Links {
         self.wan_repair_parent_deadline(parent, now)?;
         let receive = self
             .wan
-            .get(&parent.ingress.association)?
+            .get(&parent.input.ingress.association)?
             .receives
-            .get(&parent.window.ssrc())?;
+            .get(&parent.input.window.ssrc())?;
         let live = receive.live.as_ref()?;
         live.path.protected().then_some(live.source)
     }
@@ -1108,10 +1096,12 @@ impl Links {
             return None;
         }
         let live = route.live;
-        live.children
-            .iter()
-            .copied()
-            .find(|child| child.destination == destination)
+        live.addresses
+            .contains(&destination)
+            .then_some(LiveNetworkChild {
+                input: live.input,
+                destination,
+            })
     }
 
     pub(in crate::control) fn protected_wan_last_media(
@@ -1257,13 +1247,13 @@ impl Links {
                 let live = receive.live.as_ref()?;
                 (!live.path.routed()
                     && receive.pending.is_none()
-                    && receive.bindings.len() == live.children.len()
-                    && live.children.iter().all(|child| {
+                    && receive.bindings.len() == live.addresses.len()
+                    && live.addresses.iter().all(|&address| {
                         self.allows_live_scope(
                             live.canonical_ingress,
                             live.source.room,
                             live.source.publisher.publication,
-                            child.destination,
+                            address,
                         )
                     }))
                 .then_some(live.source.ack(receive.window, live.rtx))
@@ -1278,20 +1268,21 @@ impl Links {
         parent: LiveNetworkChild,
         now: Instant,
     ) -> Option<Instant> {
-        let window = parent.window;
+        let window = parent.input.window;
         let receive = self
             .wan
-            .get(&parent.ingress.association)?
+            .get(&parent.input.ingress.association)?
             .receives
             .get(&window.ssrc())?;
         let live = receive.live.as_ref()?;
         (now < receive.expires()
             && receive.pending.is_none()
-            && live.children.contains(&parent)
+            && live.input == parent.input
+            && live.addresses.contains(&parent.destination)
             && self.allows_live_scope(
                 live.canonical_ingress,
                 live.source.room,
-                parent.publication,
+                parent.input.publication,
                 parent.destination,
             )
             && receive.bindings.iter().any(|(_, tx)| {
@@ -1312,7 +1303,7 @@ impl Links {
         ) -> oneshot::Receiver<Option<MediaRepairChild>>,
     ) -> Result<MediaRepairChild, BindError> {
         self.reap();
-        let live = parent.window;
+        let live = parent.input.window;
         if !crate::route::fabric::network_repair::uses_private_repair(live.profile())
             || !live.contains(position)
         {
@@ -1331,7 +1322,7 @@ impl Links {
         }
         let peer = self
             .wan
-            .get_mut(&parent.ingress.association)
+            .get_mut(&parent.input.ingress.association)
             .ok_or(BindError::Closed)?;
         if peer.receives.len() >= RECEIVE_LIMIT {
             return Err(BindError::Capacity);
@@ -1366,7 +1357,7 @@ impl Links {
             receipt: stage_child(child, cutoff),
         };
         let (report, installed) = oneshot::channel();
-        let Some(peer) = self.wan.get_mut(&parent.ingress.association) else {
+        let Some(peer) = self.wan.get_mut(&parent.input.ingress.association) else {
             unbind(&mut self.control, bindings);
             return Err(BindError::Closed);
         };
@@ -1399,7 +1390,7 @@ impl Links {
     ) -> Poll<Option<Window>> {
         let Some(receive) = self
             .wan
-            .get(&child.parent.ingress.association)
+            .get(&child.parent.input.ingress.association)
             .and_then(|peer| peer.receives.get(&child.window.ssrc()))
             .filter(|receive| {
                 receive.repair == Some(child)
@@ -1423,7 +1414,7 @@ impl Links {
     }
 
     pub(in crate::control) fn cancel_wan_media_repair(&mut self, child: MediaRepairChild) {
-        let Some(peer) = self.wan.get_mut(&child.parent.ingress.association) else {
+        let Some(peer) = self.wan.get_mut(&child.parent.input.ingress.association) else {
             return;
         };
         let label = child.window.ssrc();

@@ -28,12 +28,16 @@ pub(crate) struct RtpSourceEncoding {
     pub payload_type: crate::media::Pt,
 }
 
-/// One destination of a live receive route. Association and full key are
-/// supplied by Link; the remaining identity comes from the installed plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LiveNetworkChild {
-    pub ingress: pulsebeam_link::FabricIngress,
+    pub input: LiveInput,
     pub destination: NodeRouteAddress,
+}
+
+/// Authenticated receive coordinates, independent of local delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveInput {
+    pub ingress: pulsebeam_link::FabricIngress,
     pub publication: PublicationKey,
     pub incarnation: NonZeroU64,
     pub sequence_anchor: u64,
@@ -41,7 +45,7 @@ pub(crate) struct LiveNetworkChild {
     pub window: pulsebeam_core::fabric::wan::Window,
 }
 
-impl LiveNetworkChild {
+impl LiveInput {
     pub(crate) fn valid_window(self) -> bool {
         self.ingress.purpose == pulsebeam_link::FabricPurpose::Live
             && self.window.profile() == self.emission.profile()

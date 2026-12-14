@@ -24,7 +24,7 @@ use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 use crate::{
     fabric::InputDomain,
     route::fabric::{
-        LiveNetworkChild,
+        LiveInput, LiveNetworkChild,
         local::{MAX_BRANCHES, OwnedPacket},
         network_repair::MediaRepairChild,
     },
@@ -119,11 +119,11 @@ impl ReceiveActivity {
 }
 
 struct LiveReceive {
-    publication: Option<installation::BoundImport>,
+    publication: installation::BoundImport,
     window: Staged<Window>,
     last_pli: Option<Instant>,
     domain: InputDomain,
-    deadline: Option<wan::LiveDeadline>,
+    deadline: wan::LiveDeadline,
     activity: Option<ReceiveActivity>,
     timing: Option<crate::route::fabric::WindowTiming>,
     destinations: Vec<Destination>,
@@ -172,9 +172,7 @@ impl ReceiveRepair {
 
 impl LiveReceive {
     fn expires(&self) -> std::time::Instant {
-        self.deadline
-            .as_ref()
-            .map_or_else(|| self.window.spec().expires, wan::LiveDeadline::expires)
+        self.deadline.expires()
     }
 }
 
@@ -283,29 +281,27 @@ impl WanHost {
     fn stage_live_receive(
         &mut self,
         now: Instant,
-        expires: Instant,
-        deadline: Option<wan::LiveDeadline>,
+        deadline: wan::LiveDeadline,
         timing: Option<crate::route::fabric::WindowTiming>,
         destinations: Vec<Destination>,
+        publication: installation::BoundImport,
         activity: Option<ReceiveActivity>,
     ) -> Result<LiveReceive, Error> {
-        let first = destinations.first().ok_or(Error::Binding)?.child;
+        let first = destinations.first().ok_or(Error::Binding)?.child.input;
         let window = first.window;
+        let source = publication.owner.publisher().source();
         let protected = activity.as_ref().is_some_and(|activity| activity.protected);
         if (protected
             && (window.profile() != pulsebeam_core::fabric::Profile::H264
                 || !first.emission.carries_video_dd()))
             || !first.valid_window()
+            || first.ingress.association != self.id
+            || source.publication() != first.publication
+            || source.emission() != first.emission
             || destinations.len() > MAX_BRANCHES
             || destinations.iter().enumerate().any(|(i, destination)| {
                 let child = destination.child;
-                child.ingress != first.ingress
-                    || child.ingress.association != self.id
-                    || child.window != window
-                    || child.incarnation != first.incarnation
-                    || child.publication != first.publication
-                    || child.emission != first.emission
-                    || child.sequence_anchor != first.sequence_anchor
+                child.input != first
                     || destination.tx.delivery_tag() != delivery_tag(child.destination)
                     || !destination.tx.is_live()
                     || self.receive_tx_in_use(&destination.tx)
@@ -323,17 +319,17 @@ impl WanHost {
             start: window.start(),
             ssrc: window.ssrc(),
             purpose: Purpose::Live,
-            expires: expires.into_std(),
+            expires: deadline.expires(),
         };
         let staged = self.driver.stage_with_deadline(
             now.into_std(),
             self.binding(),
             spec,
             window,
-            deadline.clone(),
+            Some(deadline.clone()),
         )?;
         Ok(LiveReceive {
-            publication: None,
+            publication,
             window: staged,
             last_pli: None,
             domain: if protected {
@@ -365,7 +361,7 @@ impl WanHost {
         }
         let live = self
             .receives
-            .get(&child.parent.window.ssrc())
+            .get(&child.parent.input.window.ssrc())
             .filter(|live| child.expires.into_std() <= live.expires())
             .ok_or(Error::Binding)?;
         let primary = live.window;
@@ -376,7 +372,7 @@ impl WanHost {
             .and_then(|destination| destination.tx.cutoff())
             .ok_or(Error::Binding)?;
         let spec = WindowSpec {
-            authority: child.parent.incarnation,
+            authority: child.parent.input.incarnation,
             direction: Direction::Receive,
             start: child.window.start(),
             ssrc: child.window.ssrc(),
@@ -525,14 +521,14 @@ impl WanHost {
 
     fn feedback_route(
         receives: &mut BTreeMap<NonZeroU32, LiveReceive>,
-        input: LiveNetworkChild,
+        input: LiveInput,
         binding: pulsebeam_link::BindingId,
     ) -> Option<&mut LiveReceive> {
         let window = input.window;
         receives.get_mut(&window.ssrc()).filter(|route| {
             route.window.descriptor() == window
                 && route.destinations.iter().any(|destination| {
-                    destination.child == input
+                    destination.child.input == input
                         && destination.tx.is_live()
                         && destination
                             .tx
@@ -949,7 +945,7 @@ impl WanHost {
                     .timing
                     .and_then(|timing| timing.capture_for(image.position, &packet));
                 let mut complete = true;
-                let mut publication = route.publication.as_ref();
+                let mut publication = Some(&route.publication);
                 for destination in &route.destinations {
                     complete &= destination
                         .tx
@@ -959,11 +955,11 @@ impl WanHost {
                             if !image.repaired
                                 && let Some(owner) = publication
                             {
-                                owner.activate(destination.child, &cutoff, true);
+                                owner.activate(destination.child.input, &cutoff, true);
                             }
                             handoff(
                                 &destination.tx,
-                                destination.child.ingress,
+                                destination.child.input.ingress,
                                 route,
                                 cutoff,
                                 capture,
@@ -995,7 +991,7 @@ impl WanHost {
                         parent,
                         repair.parent.clone(),
                         None,
-                        parent.publication.as_ref(),
+                        Some(&parent.publication),
                     );
                 }
             }

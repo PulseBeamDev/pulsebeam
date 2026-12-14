@@ -767,10 +767,10 @@ impl ShardRuntime {
         let subscribers = &track.subscriptions;
         if !binding.cutoff.is_live()
             || !binding.source.is_live()
-            || binding.source.publication() != child.publication
-            || binding.source.emission() != child.emission
-            || !child.valid_window()
-            || self.publication_id(target) != Some(child.publication)
+            || binding.source.publication() != child.input.publication
+            || binding.source.emission() != child.input.emission
+            || !child.input.valid_window()
+            || self.publication_id(target) != Some(child.input.publication)
             || (!plan.wan_transit && !subscribers.iter().any(|entry| entry.subscriber.is_live()))
             || subscribers.len() > MAX_BRANCHES
         {
@@ -778,7 +778,7 @@ impl ShardRuntime {
         }
         if self.fabric_sources.values().any(|source| {
             matches!(&source.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|bound| bound.spec.ingress == child.ingress && bound.spec != child))
+                if children.iter().any(|bound| bound.spec.input.ingress == child.input.ingress && bound.spec != child))
         }) {
             return None;
         }
@@ -786,12 +786,12 @@ impl ShardRuntime {
         let plan = track.plan.as_ref()?;
         if track.origin.is_some()
             || track.publisher.is_some()
-            || !fabric_profile_fits(track.id.kind(), child.emission)
+            || !fabric_profile_fits(track.id.kind(), child.input.emission)
         {
             return None;
         }
         let media_gaps =
-            crate::route::fabric::network_repair::uses_private_repair(child.window.profile())
+            crate::route::fabric::network_repair::uses_private_repair(child.input.window.profile())
                 .then(Default::default);
         if let Some(source) = track.media.fabric() {
             let source = self.fabric_sources.get_mut(&source)?;
@@ -805,8 +805,8 @@ impl ShardRuntime {
             else {
                 return None;
             };
-            if *incarnation != child.incarnation
-                || *emission != child.emission
+            if *incarnation != child.input.incarnation
+                || *emission != child.input.emission
                 || children
                     .iter()
                     .filter(|entry| entry.binding.cutoff.is_live())
@@ -833,7 +833,7 @@ impl ShardRuntime {
             if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
                 return None;
             }
-            let fanout = SourceFanout::new(child.emission);
+            let fanout = SourceFanout::new(child.input.emission);
             let source = FabricSourceHandle::allocate()?;
             self.fabric_sources.insert(
                 source,
@@ -841,8 +841,8 @@ impl ShardRuntime {
                     track: target,
                     encoding: None,
                     ingress: FabricIngress::Network {
-                        incarnation: child.incarnation,
-                        emission: child.emission,
+                        incarnation: child.input.incarnation,
+                        emission: child.input.emission,
                         children: vec![NetworkChild {
                             ingress: NonZeroU64::MIN,
                             spec: child,
@@ -961,7 +961,7 @@ impl ShardRuntime {
         let index = media_repairs.iter().position(|repair| {
             repair.child.ingress() == ingress
                 && repair.child.parent.destination == address
-                && repair.child.parent.window == original.window
+                && repair.child.parent.input.window == original.window
                 && repair.child.position == image.position
                 && original.expires <= repair.child.expires
                 && image.live(now)
@@ -971,7 +971,7 @@ impl ShardRuntime {
                         && parent.binding.cutoff.id() == original.cutoff.id()
                 })
         })?;
-        Some(media_repairs.swap_remove(index).child.parent.ingress)
+        Some(media_repairs.swap_remove(index).child.parent.input.ingress)
     }
 
     pub(super) fn observe_network_media(
@@ -996,8 +996,8 @@ impl ShardRuntime {
             .iter_mut()
             .find(|child| {
                 child.spec.destination == address
-                    && child.spec.ingress == ingress
-                    && child.spec.window == parent.window
+                    && child.spec.input.ingress == ingress
+                    && child.spec.input.window == parent.window
                     && child.binding.cutoff.id() == parent.cutoff.id()
             })
             .ok_or(Rejection::Binding)?;

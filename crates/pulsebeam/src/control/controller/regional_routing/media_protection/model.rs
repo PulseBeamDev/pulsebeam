@@ -245,17 +245,19 @@ impl Fixture {
     fn interest(&self, leg: &Input<()>) -> MediaInterest {
         MediaInterest {
             parent: LiveNetworkChild {
-                ingress: FabricIngress {
-                    association: leg.hop.upstream.network,
-                    key: NodeRouteKey::from_bytes(leg.ack.window.ssrc().get().to_be_bytes()),
-                    purpose: FabricPurpose::Live,
-                },
                 destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
-                publication: leg.ack.publication,
-                incarnation: leg.ack.incarnation,
-                sequence_anchor: leg.ack.sequence_anchor,
-                emission: leg.source.publisher.emission,
-                window: leg.ack.window,
+                input: crate::route::fabric::LiveInput {
+                    ingress: FabricIngress {
+                        association: leg.hop.upstream.network,
+                        key: NodeRouteKey::from_bytes(leg.ack.window.ssrc().get().to_be_bytes()),
+                        purpose: FabricPurpose::Live,
+                    },
+                    publication: leg.ack.publication,
+                    incarnation: leg.ack.incarnation,
+                    sequence_anchor: leg.ack.sequence_anchor,
+                    emission: leg.source.publisher.emission,
+                    window: leg.ack.window,
+                },
             },
             branch: NonZeroU64::MIN,
             position: leg.ack.sequence_anchor,

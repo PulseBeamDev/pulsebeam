@@ -3,7 +3,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     control::controller::ownership::observations::EndpointFact, entity::EndpointKey,
-    route::fabric::LiveNetworkChild,
+    route::fabric::LiveInput,
 };
 
 use super::wan_source::WanSourceWindow;
@@ -31,6 +31,6 @@ impl Advertisement {
 
 pub(in crate::control) struct Export {
     pub(in crate::control) source: WanSourceWindow,
-    pub(in crate::control) input: LiveNetworkChild,
+    pub(in crate::control) input: LiveInput,
     pub(in crate::control) expires: Instant,
 }

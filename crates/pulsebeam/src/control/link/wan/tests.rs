@@ -315,14 +315,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         &[WanLiveRouteAck {
             room,
             publication,
-            incarnation: child.incarnation,
+            incarnation: child.input.incarnation,
             sequence_anchor: 0,
             offer_cut: None,
             rtx: Some(alias),
             window: live_window
         }]
     );
-    assert_eq!(child.window, live_window);
+    assert_eq!(child.input.window, live_window);
     assert_eq!(live_window.start(), start);
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);
@@ -394,7 +394,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
     assert!(
         matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
-        if image.parent().is_some_and(|p| p.ingress == child.ingress && p.window == live_window)
+        if image.parent().is_some_and(|p| p.ingress == child.input.ingress && p.window == live_window)
             && image.position == start && image.image.same_content(&packet))
     );
 
@@ -402,7 +402,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     // it. Request it on the exact live parent without a shard repair writer.
     links.wan[&peer]
         .commands
-        .upstream(child, live_cutoff.clone())
+        .upstream(child.input, live_cutoff.clone())
         .request(start, deadline, &send_cutoff);
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
@@ -414,7 +414,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         panic!("media expected");
     };
     assert_eq!(repaired.position, start);
-    assert_eq!(repaired.parent().unwrap().ingress, child.ingress);
+    assert_eq!(repaired.parent().unwrap().ingress, child.input.ingress);
     assert_eq!(repaired.parent().unwrap().window, live_window);
     assert!(repaired.image.same_content(&packet));
 
@@ -435,13 +435,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let now = Instant::now();
     assert!(matches!(
-        links.stage_wan_relay_transport(peer, child, relay_ack, deadline, false, now),
+        links.stage_wan_relay_transport(peer, child.input, relay_ack, deadline, false, now),
         Err(BindError::Closed)
     ));
     assert!(matches!(
         links.stage_wan_relay_transport(
             sender_peer,
-            child,
+            child.input,
             WanLiveRouteAck {
                 sequence_anchor: 1,
                 ..relay_ack
@@ -453,7 +453,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         Err(BindError::Closed)
     ));
     let (_, mut relay_pending, relay_source) = links
-        .stage_wan_relay_transport(sender_peer, child, relay_ack, deadline, false, now)
+        .stage_wan_relay_transport(sender_peer, child.input, relay_ack, deadline, false, now)
         .unwrap();
     let relay_tx = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
@@ -488,7 +488,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         assert_eq!(current, source);
         assert!(repair);
         assert_eq!(ingress, peer);
-        assert_eq!(children, [child]);
+        assert_eq!(children, [child.destination]);
         false
     });
     assert!(!live_cutoff.is_live());
@@ -596,7 +596,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             links
                 .routed_input(peer, routed_window, now)
                 .and_then(|input| input.transit(routed_source)),
-            Some((routed_child, routed_expires, path))
+            Some((routed_child.input, routed_expires, path))
         );
     }
     assert!(

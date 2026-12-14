@@ -297,7 +297,7 @@ impl Peer {
         now: Instant,
     ) -> bool {
         if let Some(assoc) = &mut self.association
-            && assoc.network == interest.parent.ingress.association
+            && assoc.network == interest.parent.input.ingress.association
             && assoc.lane.is_ready()
             && assoc.media_receives.enqueue(interest, now)
         {

@@ -2281,7 +2281,7 @@ impl ControllerActor {
                     if let Some(peer) = self
                         .provisioned_peers
                         .iter_mut()
-                        .find(|peer| peer.matches_network(request.parent.ingress.association))
+                        .find(|peer| peer.matches_network(request.parent.input.ingress.association))
                         && peer.request_media_repair(request, now)
                     {
                         break;

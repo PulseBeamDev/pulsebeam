@@ -22,7 +22,7 @@ use crate::{
     },
     id::ShardId,
     link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, WanTx},
-    route::fabric::LiveNetworkChild,
+    route::fabric::LiveInput,
     shard_update::PublisherAnchor,
 };
 
@@ -44,7 +44,7 @@ enum Parent {
         regional: Option<RegionalGrant>,
     },
     Transit {
-        input: LiveNetworkChild,
+        input: LiveInput,
         stream: Option<NonZeroU64>,
     },
 }
@@ -79,7 +79,7 @@ impl SendPermit<'_> {
 
 enum Candidate<'a> {
     Publisher(SendPermit<'a>, ShardId),
-    Transit(LiveNetworkChild, WanLiveRouteAck, Option<NonZeroU64>),
+    Transit(LiveInput, WanLiveRouteAck, Option<NonZeroU64>),
 }
 
 impl Candidate<'_> {
@@ -129,7 +129,7 @@ impl<'a> Plan<'a> {
 
     pub(in crate::control::controller) fn transit(
         &mut self,
-        input: LiveNetworkChild,
+        input: LiveInput,
         ack: WanLiveRouteAck,
         stream: Option<NonZeroU64>,
         expires: Instant,
@@ -176,7 +176,7 @@ impl Sends {
         stream: NonZeroU64,
         now: Instant,
         interval: Duration,
-    ) -> Option<(LiveNetworkChild, Instant)> {
+    ) -> Option<(LiveInput, Instant)> {
         let entry = self.entries.get_mut(&ack.window.ssrc())?;
         let Parent::Transit {
             input,

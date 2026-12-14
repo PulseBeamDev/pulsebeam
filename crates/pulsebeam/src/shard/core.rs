@@ -642,7 +642,7 @@ impl ShardExecution {
         child: crate::route::fabric::LiveNetworkChild,
         lifetime: crate::link::wan_host::LiveBinding,
     ) -> Option<crate::route::fabric::LiveNetworkChild> {
-        let track = self.runtime.track_handle(child.publication)?;
+        let track = self.runtime.track_handle(child.input.publication)?;
         if !self.runtime.fabric_subscribers(track).all(|member| {
             self.registry
                 .resolve_mut(member)
@@ -651,7 +651,7 @@ impl ShardExecution {
             return None;
         }
         let installed = self.runtime.install_live_network_child(child, lifetime)?;
-        self.wake_installed_fabric_receivers(track, child.publication);
+        self.wake_installed_fabric_receivers(track, child.input.publication);
         Some(installed)
     }
 

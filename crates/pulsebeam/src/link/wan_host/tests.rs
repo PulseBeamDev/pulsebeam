@@ -546,17 +546,20 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         .unwrap();
     let cutoff = tx.cutoff().unwrap();
     let child = LiveNetworkChild {
-        ingress: pulsebeam_link::FabricIngress {
-            association: right.id,
-            key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-            purpose: pulsebeam_link::FabricPurpose::Live,
-        },
         destination: address,
-        publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
-        incarnation: NonZeroU64::MIN,
-        sequence_anchor: 0,
-        emission: Emission::new(Profile::H264, &[]).unwrap(),
-        window,
+        input: crate::route::fabric::LiveInput {
+            ingress: pulsebeam_link::FabricIngress {
+                association: right.id,
+                key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
+                purpose: pulsebeam_link::FabricPurpose::Live,
+            },
+            publication: ConnectionId::from_bytes([7; 16])
+                .fixture_publication(TrackKind::Video, "wan"),
+            incarnation: NonZeroU64::MIN,
+            sequence_anchor: 0,
+            emission: Emission::new(Profile::H264, &[]).unwrap(),
+            window,
+        },
     };
     let mut now = Instant::now();
     let expires = now.checked_add(Duration::from_secs(2)).unwrap();
@@ -582,9 +585,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut spawned = fabric.capture_publication_actor();
     let owner = crate::fabric::Import::new(
         &fabric,
-        child.publication,
-        child.emission,
-        child.incarnation,
+        child.input.publication,
+        child.input.emission,
+        child.input.incarnation,
         None,
     )
     .unwrap();
@@ -597,7 +600,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             .try_install(
                 &owner.publisher().source(),
                 &sink,
-                crate::route::fabric::subscriber::Subscriber::new(connection, child.publication),
+                crate::route::fabric::subscriber::Subscriber::new(
+                    connection,
+                    child.input.publication,
+                ),
             )
             .unwrap()
     };
@@ -605,9 +611,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     right.install(
         now,
         ReceiveCommand::Live {
-            expires,
-            publication: Some(commands.import(owner.clone())),
-            deadline: None,
+            publication: commands.import(owner.clone()),
+            deadline: wan::LiveDeadline::new(expires.into_std()),
             timing: None,
             activity: Some(activity.clone()),
             rtx: None,
@@ -627,7 +632,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         },
     );
     let spec = WindowSpec {
-        authority: child.incarnation,
+        authority: child.input.incarnation,
         direction: Direction::Send,
         start,
         ssrc,
@@ -745,7 +750,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
 
         assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
             if image.position == position
-                && image.parent().is_some_and(|p| p.ingress == child.ingress && p.window == window && p.cutoff.id() == cutoff.id())
+                && image.parent().is_some_and(|p| p.ingress == child.input.ingress && p.window == window && p.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
                 && image.image.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len)));
     }
@@ -853,12 +858,15 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
     let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
     let next_child = LiveNetworkChild {
-        ingress: pulsebeam_link::FabricIngress {
-            key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
-            ..child.ingress
+        destination: child.destination,
+        input: crate::route::fabric::LiveInput {
+            ingress: pulsebeam_link::FabricIngress {
+                key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
+                ..child.input.ingress
+            },
+            window: next_window,
+            ..child.input
         },
-        window: next_window,
-        ..child
     };
     let (_, tx) = control
         .bind_send(LinkDestination {
@@ -872,9 +880,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     right.install(
         now,
         ReceiveCommand::Live {
-            expires,
-            publication: Some(commands.import(owner.clone())),
-            deadline: None,
+            publication: commands.import(owner.clone()),
+            deadline: wan::LiveDeadline::new(expires.into_std()),
             timing: None,
             activity: None,
             rtx: None,
@@ -991,26 +998,27 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             .unwrap();
         let parent = tx.cutoff().unwrap();
         let child = LiveNetworkChild {
-            ingress: pulsebeam_link::FabricIngress {
-                association: right.id,
-                key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                purpose: pulsebeam_link::FabricPurpose::Live,
-            },
             destination: address,
-            publication,
-            incarnation: NonZeroU64::MIN,
-            sequence_anchor: start,
-            emission,
-            window,
+            input: crate::route::fabric::LiveInput {
+                ingress: pulsebeam_link::FabricIngress {
+                    association: right.id,
+                    key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
+                    purpose: pulsebeam_link::FabricPurpose::Live,
+                },
+                publication,
+                incarnation: NonZeroU64::MIN,
+                sequence_anchor: start,
+                emission,
+                window,
+            },
         };
         let (installed, receipt) = oneshot::channel();
         let (report, mut active) = oneshot::channel();
         right.install(
             now,
             ReceiveCommand::Live {
-                expires,
-                publication: Some(inbound.import(owner.clone())),
-                deadline: None,
+                publication: inbound.import(owner.clone()),
+                deadline: wan::LiveDeadline::new(expires.into_std()),
                 timing: None,
                 activity: None,
                 rtx: None,
@@ -1022,7 +1030,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         right.poll(now).unwrap();
         assert_eq!(active.try_recv().unwrap().unwrap(), window);
         let spec = WindowSpec {
-            authority: child.incarnation,
+            authority: child.input.incarnation,
             direction: Direction::Send,
             start,
             ssrc,
@@ -1049,7 +1057,9 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                     ..spec
                 },
                 SendPolicy::Fixed,
-                Some(SendParent::transit(inbound.upstream(child, parent.clone()))),
+                Some(SendParent::transit(
+                    inbound.upstream(child.input, parent.clone()),
+                )),
             )
             .unwrap();
         onward.poll(now).unwrap();

@@ -321,8 +321,8 @@ impl Routing {
             .alternate_repair_parent(links, &plan, interest, now)?;
         #[cfg(feature = "sim")]
         crate::sim_metrics::wan_repair::selected_independent_repair(
-            interest.parent.ingress.association,
-            parent.ingress.association,
+            interest.parent.input.ingress.association,
+            parent.input.ingress.association,
             interest.position,
         );
         Some(crate::route::fabric::network_repair::MediaInterest { parent, ..interest })

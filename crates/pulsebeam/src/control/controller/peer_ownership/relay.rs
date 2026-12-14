@@ -116,7 +116,7 @@ pub(super) fn reconcile_wan_receives(
         peer,
         now,
         expires,
-        |installed, repair, canonical, children| {
+        |installed, repair, canonical, addresses| {
             if let Some(index) =
                 desired
                     .iter()
@@ -127,10 +127,7 @@ pub(super) fn reconcile_wan_receives(
                             && source.origin == installed.origin
                             && source.lineage == installed.lineage
                             && repair == *ordered
-                            && children
-                                .iter()
-                                .map(|child| child.destination)
-                                .eq(destinations.iter().copied())
+                            && addresses == destinations.as_slice()
                     })
             {
                 let (source, _, _, _, _) = desired.swap_remove(index);
