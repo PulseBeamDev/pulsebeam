@@ -2260,10 +2260,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
         }
     }
     let channel = channel.unwrap();
-    assert_eq!(
-        stock.native_sctp_dtls_parameters(),
-        (Some(0xfefc), Some(0x1302))
-    );
+    stock.assert_native_sctp_dtls13();
     let mut now = stock.at();
     let (mut rtc, mut native, data) = stock.into_native_data_endpoint();
     let mut client = bind_capped_fixture_udp(native.remote).await;

@@ -15,7 +15,7 @@ CASES = {
         "event_backpressure_retires_unread_dtls_outputs",
     ),
     "dtls::tests": (
-        "automatic_dtls_prefers_13_aes_256_gcm_and_aead_srtp",
+        "automatic_dtls_negotiates_13_and_protects_aead_srtp",
         "automatic_dtls_falls_back_to_12_within_the_handshake",
     ),
     "tests": (

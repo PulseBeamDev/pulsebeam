@@ -6,13 +6,14 @@
   const { PacketEvent } = pulsebeam;
   const peers = new Set();
   const originalFetch = globalThis.fetch;
-  let requests = 0;
+  const requests = [];
   globalThis.fetch = function (input, ...args) {
     const url = new URL(
       input instanceof Request ? input.url : input,
       location.href,
     );
-    if (url.origin === new URL("__ENDPOINT__").origin) requests++;
+    if (url.origin === new URL("__ENDPOINT__").origin)
+      requests.push(args[0]?.method ?? input.method ?? "GET");
     return originalFetch.call(this, input, ...args);
   };
   const setLocalDescription = RTCPeerConnection.prototype.setLocalDescription;
@@ -96,7 +97,12 @@
   let packetTask;
   let exchanged = false;
   const exchange = async () => {
-    const before = requests;
+    const before = requests.length;
+    const [peer] = peers;
+    if (peers.size !== 1 || peer.connectionState !== "connected")
+      throw new Error(
+        `expected one connected WebRTC session before allocation: peers=${peers.size} HTTP=${requests}`,
+      );
     const tx = agent.data("radar").publishPackets({
       refreshable: true,
       requireCaptureTime: true,
@@ -139,8 +145,14 @@
         throw new Error("opaque packet was not submitted");
     }
     await Promise.all([tx.close(), rx.close()]);
-    if (peers.size !== 1 || before !== requests)
-      throw new Error("opaque allocation changed the WebRTC session");
+    if (
+      peers.size !== 1 ||
+      peer.connectionState !== "connected" ||
+      before !== requests.length
+    )
+      throw new Error(
+        `opaque allocation changed the WebRTC session: peers=${peers.size} state=${peer.connectionState} HTTP=${requests.slice(before)}`,
+      );
     decodedFrame = false;
     heard = false;
     video.requestVideoFrameCallback(() => (decodedFrame = true));

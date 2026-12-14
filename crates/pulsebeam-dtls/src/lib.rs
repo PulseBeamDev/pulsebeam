@@ -198,6 +198,28 @@ impl fmt::Debug for Association {
     }
 }
 
+fn provider() -> Result<dimpl::crypto::CryptoProvider, dimpl::Error> {
+    use dimpl::crypto::{Dtls13CipherSuite as Suite, SupportedDtls13CipherSuite};
+    use std::sync::LazyLock;
+
+    // Config filters the provider's list without reordering it.
+    static SUITES: LazyLock<Option<[&dyn SupportedDtls13CipherSuite; 3]>> = LazyLock::new(|| {
+        let suites = dimpl::crypto::aws_lc_rs::default_provider().dtls13_cipher_suites;
+        let find = |id| suites.iter().copied().find(|suite| suite.suite() == id);
+        Some([
+            find(Suite::AES_256_GCM_SHA384)?,
+            find(Suite::AES_128_GCM_SHA256)?,
+            find(Suite::CHACHA20_POLY1305_SHA256)?,
+        ])
+    });
+    Ok(dimpl::crypto::CryptoProvider {
+        dtls13_cipher_suites: SUITES
+            .as_ref()
+            .ok_or(dimpl::ConfigError::NoCipherSuitesAfterFiltering)?,
+        ..dimpl::crypto::aws_lc_rs::default_provider()
+    })
+}
+
 #[allow(
     clippy::disallowed_types,
     reason = "dimpl requires Arc<Config>; this is immutable, cold-path configuration, not shared packet state."
@@ -208,26 +230,21 @@ fn config(
     profile: Profile,
 ) -> Result<std::sync::Arc<Config>, dimpl::Error> {
     let mut builder = Config::builder()
-        .with_crypto_provider(dimpl::crypto::aws_lc_rs::default_provider())
+        .with_crypto_provider(provider()?)
         .require_client_certificate(true)
         .mtu(mtu)
         .max_queue_rx(32)
         .max_queue_tx(32);
-    match profile {
-        Profile::FabricWan => {
-            builder = builder
-                .dtls12_cipher_suites(&[])
-                .dtls13_cipher_suites(&[dimpl::crypto::Dtls13CipherSuite::AES_128_GCM_SHA256]);
-        }
-        Profile::DtlsSrtp(_) => {
-            use dimpl::crypto::Dtls13CipherSuite as Suite;
-            builder = builder.use_server_cookie(false).dtls13_cipher_suites(&[
-                Suite::AES_256_GCM_SHA384,
-                Suite::AES_128_GCM_SHA256,
-                Suite::CHACHA20_POLY1305_SHA256,
-            ]);
-        }
-    }
+    builder = match profile {
+        Profile::FabricWan => builder
+            .dtls12_cipher_suites(&[])
+            .srtp_profiles(&[SrtpProfile::AEAD_AES_256_GCM]),
+        Profile::DtlsSrtp(_) => builder.use_server_cookie(false).srtp_profiles(&[
+            SrtpProfile::AEAD_AES_256_GCM,
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AES128_CM_SHA1_80,
+        ]),
+    };
     if let Some(limit) = key_limit {
         builder = builder.aead_encryption_limit(limit);
     }

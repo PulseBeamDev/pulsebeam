@@ -571,6 +571,10 @@ impl WanHost {
                 break;
             };
             match receiver.try_recv() {
+                #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
+                Ok(Command::CheckLease(receipt)) => {
+                    let _ = receipt.send(self.lease.is_some());
+                }
                 Ok(Command::Receive(command)) => self.install(now, command),
                 Ok(Command::Send(install)) => self.install_send(now, *install),
                 Ok(Command::Warm(install)) => {

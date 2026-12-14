@@ -188,10 +188,7 @@ fn local_and_remote_channels_preserve_messages_and_close() {
             "{direction} protected UDP peak during bundled or fragmented writes: {cap}"
         );
     }
-    assert_eq!(
-        fixture.native_sctp_dtls_parameters(),
-        (Some(0xfefc), Some(0x1302))
-    );
+    fixture.assert_native_sctp_dtls13();
 
     fixture
         .connection

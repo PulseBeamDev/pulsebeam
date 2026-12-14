@@ -199,6 +199,8 @@ pub(crate) struct ChildInstall<T> {
 }
 
 pub(crate) enum Command {
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
+    CheckLease(oneshot::Sender<bool>),
     Receive(ReceiveCommand),
     Send(Box<super::egress::Install>),
     Warm(super::warm::Install),

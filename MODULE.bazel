@@ -246,15 +246,5 @@ crate.annotation(
 # Cargo's custom tokio_unstable cfg is applied by .bazelrc, but crate-universe
 # does not include cfg-gated edges in its generated platform selects.
 crate.annotation(crate = "tokio", deps = ["@crates//tracing"], repositories = ["crates"])
-# Apply the endpoint's configured DTLS 1.3 cipher order.
-crate.annotation(
-    crate = "dimpl",
-    version = "=0.9.0",
-    repositories = ["crates"],
-    patches = [
-        "//tools:patches/dimpl-dtls13-cipher-order.patch",
-    ],
-    patch_args = ["-p1"],
-)
 use_repo(crate, "crates")
 

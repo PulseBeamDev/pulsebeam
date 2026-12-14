@@ -1478,14 +1478,16 @@ impl<M> PeerFixture<M> {
         std::mem::take(&mut self.udp_srtcp_peaks)
     }
 
-    pub fn native_sctp_dtls_parameters(&mut self) -> (Option<i32>, Option<i32>) {
+    pub fn assert_native_sctp_dtls13(&mut self) {
         let info = self
             .session
             .sctp_dtls_status(self.peer)
             .expect("native peer")
             .expect("native SCTP is bound to DTLS");
         assert!(info.connected && info.has_remote_certificate);
-        (info.tls_version, info.cipher_suite)
+        assert_eq!(info.tls_version, Some(0xfefc));
+        // libwebrtc orders its allowed suites according to the host's crypto support.
+        assert!(matches!(info.cipher_suite, Some(0x1301..=0x1303)));
     }
 
     pub fn installed_answer_fid(&self, mid: &str) -> [u32; 2] {

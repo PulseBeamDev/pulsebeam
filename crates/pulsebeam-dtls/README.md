@@ -8,6 +8,8 @@ Generate a `LocalIdentity` or import a DER certificate and matching P-256 PKCS#8
 
 The endpoint constructor accepts `SrtpVersion::Auto`, `Dtls12` or `Dtls13`. Auto supports both DTLS 1.2 and 1.3. Managed peers require DTLS 1.3 and the `AEAD_AES_256_GCM` SRTP profile.
 
+The local DTLS 1.3 client offers AES-256-GCM, AES-128-GCM and ChaCha20-Poly1305 in that order. The server accepts the client's first supported suite. This choice protects DTLS records and does not select the SRTP profile.
+
 `Output::Connected` requires handshake completion, a matching pin and an acceptable SRTP export. A pin mismatch closes the association. Drain the next `Output::KeyingMaterial` before installing protection. Never log that material. [Transport](../pulsebeam-transport/README.md#select-a-transport-profile) owns replay, packet protection and path qualification.
 
 ## Drive the association

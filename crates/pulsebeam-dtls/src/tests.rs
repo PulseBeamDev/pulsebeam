@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use super::*;
+use dimpl::crypto::Dtls13CipherSuite;
 
 fn test_start() -> Instant {
     Instant::now()
@@ -86,6 +87,12 @@ fn dtls_srtp_exports_only_after_mutual_pinned_authentication() -> Result<(), Err
                 .expect("authenticated server exporter");
             assert_eq!(&*client_keys, &*server_keys);
             assert_eq!(client_profile, server_profile);
+            if version == SrtpVersion::Dtls13 {
+                assert_eq!(
+                    server_trace.selected,
+                    Some(Dtls13CipherSuite::AES_256_GCM_SHA384)
+                );
+            }
             assert_eq!(client.negotiated_srtp_profile(), Some(client_profile));
             assert_eq!(
                 client.protocol_version(),
@@ -116,20 +123,36 @@ fn dtls_srtp_exports_only_after_mutual_pinned_authentication() -> Result<(), Err
 }
 
 #[test]
-fn endpoint_dtls13_offers_aes256_first_without_removing_other_suites() -> Result<(), Error> {
+fn dtls13_cipher_preference_is_independent_of_srtp_profile_policy() -> Result<(), Error> {
     use dimpl::crypto::Dtls13CipherSuite as Suite;
 
     let endpoint = config(1200, None, Profile::DtlsSrtp(SrtpVersion::Dtls13))?;
+    let peer = config(1200, None, Profile::FabricWan)?;
+    for cfg in [&endpoint, &peer] {
+        assert_eq!(
+            cfg.dtls13_cipher_suites()
+                .map(dimpl::crypto::SupportedDtls13CipherSuite::suite)
+                .collect::<Vec<_>>(),
+            [
+                Suite::AES_256_GCM_SHA384,
+                Suite::AES_128_GCM_SHA256,
+                Suite::CHACHA20_POLY1305_SHA256,
+            ]
+        );
+    }
+    assert_eq!(endpoint.srtp_profiles(), Some(SrtpProfile::ALL));
     assert_eq!(
-        endpoint
-            .dtls13_cipher_suites()
-            .map(dimpl::crypto::SupportedDtls13CipherSuite::suite)
-            .collect::<Vec<_>>(),
-        [
-            Suite::AES_256_GCM_SHA384,
-            Suite::AES_128_GCM_SHA256,
-            Suite::CHACHA20_POLY1305_SHA256
-        ]
+        peer.srtp_profiles(),
+        Some([SrtpProfile::AEAD_AES_256_GCM].as_slice())
+    );
+    assert!(peer.dtls12_cipher_suites().next().is_none());
+    assert!(
+        Config::builder()
+            .with_crypto_provider(provider()?)
+            .dtls12_cipher_suites(&[])
+            .dtls13_cipher_suites(&[Suite::AES_128_CCM_SHA256])
+            .build()
+            .is_err()
     );
     Ok(())
 }
@@ -140,8 +163,6 @@ fn endpoint_dtls13_offers_aes256_first_without_removing_other_suites() -> Result
     reason = "dimpl requires Arc<Config> for the deliberately AES-128-only test peer."
 )]
 fn endpoint_dtls13_accepts_an_aes128_only_peer_in_either_role() -> Result<(), Error> {
-    use dimpl::crypto::Dtls13CipherSuite;
-
     let client_identity = LocalIdentity::generate()?;
     let server_identity = LocalIdentity::generate()?;
     let aes128_only = std::sync::Arc::new(
@@ -229,6 +250,7 @@ fn imported_identity_preserves_the_public_pin_and_rejects_invalid_keys() -> Resu
 #[derive(Default)]
 struct Trace {
     packets: Vec<Vec<u8>>,
+    selected: Option<Dtls13CipherSuite>,
     application: Vec<Vec<u8>>,
     connected: usize,
     material: Option<(KeyingMaterial, SrtpProfile)>,
@@ -239,7 +261,20 @@ fn drain(association: &mut Association, trace: &mut Trace) -> Result<(), Error> 
     let mut buffer = vec![0; 4096];
     for _ in 0..128 {
         match association.poll_output(&mut buffer)? {
-            Output::Datagram(bytes) => trace.packets.push(bytes.to_vec()),
+            Output::Datagram(bytes) => {
+                // Plaintext ServerHello: record and handshake headers, version, random, session ID.
+                if bytes.first() == Some(&22) && bytes.get(13) == Some(&2) {
+                    let body = bytes.get(13 + 12 + 2 + 32..).unwrap();
+                    let (&len, rest) = body.split_first().unwrap();
+                    let suite = rest
+                        .get(usize::from(len)..)
+                        .unwrap()
+                        .first_chunk::<2>()
+                        .unwrap();
+                    trace.selected = Some(Dtls13CipherSuite::from_u16(u16::from_be_bytes(*suite)));
+                }
+                trace.packets.push(bytes.to_vec());
+            }
             Output::ApplicationData(bytes) => trace.application.push(bytes.to_vec()),
             Output::Connected => trace.connected += 1,
             Output::KeyingMaterial(material, profile) => {
@@ -411,18 +446,84 @@ fn endpoint_retransmits_and_delivers_application_data_across_key_updates() -> Re
     Ok(())
 }
 
-fn drain_legacy(peer: &mut Dtls, packets: &mut Vec<Vec<u8>>) {
+fn drain_peer(peer: &mut Dtls, trace: &mut Trace) {
     let mut buffer = vec![0; 4096];
     for _ in 0..128 {
         match peer.poll_output(&mut buffer) {
-            dimpl::Output::Packet(bytes) => packets.push(bytes.to_vec()),
+            dimpl::Output::Packet(bytes) => trace.packets.push(bytes.to_vec()),
             dimpl::Output::Timeout(_) | dimpl::Output::CloseNotify => return,
-            dimpl::Output::Connected => panic!("legacy peer negotiated a fallback"),
+            dimpl::Output::Connected => trace.connected += 1,
+            dimpl::Output::KeyingMaterial(material, profile) => {
+                trace.material = Some((material, profile));
+            }
             dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
             _ => {}
         }
     }
-    panic!("legacy output did not quiesce");
+    panic!("peer output did not quiesce");
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_types,
+    reason = "The independent dimpl peer takes an immutable Arc<Config>."
+)]
+fn peer_accepts_client_cipher_order_but_never_opens_without_export() -> Result<(), Error> {
+    for profile in [SrtpProfile::AEAD_AES_256_GCM, SrtpProfile::AEAD_AES_128_GCM] {
+        let now = test_start();
+        let local = LocalIdentity::generate()?;
+        let remote = LocalIdentity::generate()?;
+        let mut server =
+            Association::fabric_wan(Role::Server, &local, remote.fingerprint(), 1200, now)?;
+        let config = Config::builder()
+            .with_crypto_provider(dimpl::crypto::aws_lc_rs::default_provider())
+            .mtu(1200)
+            .srtp_profiles(&[profile])
+            .build()?;
+        assert_eq!(
+            config.dtls13_cipher_suites().next().unwrap().suite(),
+            Dtls13CipherSuite::AES_128_GCM_SHA256
+        );
+        let mut client = Dtls::new_13(std::sync::Arc::new(config), remote.0, now);
+        client.set_active(true);
+        let (mut raw, mut managed) = (Trace::default(), Trace::default());
+        client.handle_timeout(now)?;
+        server.handle_timeout(now)?;
+        for _ in 0..16 {
+            drain_peer(&mut client, &mut raw);
+            for packet in std::mem::take(&mut raw.packets) {
+                server.handle_packet(&packet)?;
+                drain(&mut server, &mut managed)?;
+            }
+            if managed.packets.is_empty() {
+                break;
+            }
+            for packet in std::mem::take(&mut managed.packets) {
+                client.handle_packet(&packet)?;
+            }
+        }
+        assert_eq!(
+            managed.selected,
+            Some(Dtls13CipherSuite::AES_128_GCM_SHA256)
+        );
+        assert_eq!(raw.connected, 1);
+        if profile == SrtpProfile::AEAD_AES_256_GCM {
+            assert_eq!(managed.connected, 1);
+            let (keys, exported) = managed.material.unwrap();
+            assert_eq!(exported, profile);
+            assert_eq!(&*keys, &*raw.material.unwrap().0);
+        } else {
+            assert!(raw.material.is_none() && managed.material.is_none());
+            assert_eq!(managed.connected, 0);
+            assert!(!server.is_connected());
+            assert_eq!(server.negotiated_srtp_profile(), None);
+            assert!(matches!(
+                server.send_application_data(b"no exporter"),
+                Err(Error::NotConnected)
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -451,7 +552,7 @@ fn a_real_dtls12_peer_cannot_negotiate_a_fallback() -> Result<(), Error> {
     let mut server_trace = Trace::default();
     let mut attempted = false;
     let mut terminated = false;
-    let mut legacy_packets = Vec::new();
+    let mut legacy_trace = Trace::default();
     'simulation: for step in 0..64 {
         let now = origin + Duration::from_secs(step);
         if server.handle_timeout(now).is_err() || legacy.handle_timeout(now).is_err() {
@@ -459,8 +560,8 @@ fn a_real_dtls12_peer_cannot_negotiate_a_fallback() -> Result<(), Error> {
             break;
         }
         drain(&mut server, &mut server_trace)?;
-        drain_legacy(&mut legacy, &mut legacy_packets);
-        for packet in std::mem::take(&mut legacy_packets) {
+        drain_peer(&mut legacy, &mut legacy_trace);
+        for packet in std::mem::take(&mut legacy_trace.packets) {
             attempted = true;
             match server.handle_packet(&packet) {
                 Ok(()) => drain(&mut server, &mut server_trace)?,
@@ -476,11 +577,12 @@ fn a_real_dtls12_peer_cannot_negotiate_a_fallback() -> Result<(), Error> {
                 terminated = true;
                 break 'simulation;
             }
-            drain_legacy(&mut legacy, &mut legacy_packets);
+            drain_peer(&mut legacy, &mut legacy_trace);
         }
         assert!(!server.is_connected());
     }
     assert!(attempted && terminated);
+    assert_eq!(legacy_trace.connected, 0);
     assert!(!server.is_connected());
     assert_eq!(server_trace.connected, 0);
     assert!(server_trace.application.is_empty());

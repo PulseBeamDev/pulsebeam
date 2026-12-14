@@ -14,6 +14,14 @@ use crate::{
     },
 };
 
+impl Commands {
+    pub(crate) fn check_lease(&self) -> Result<oneshot::Receiver<bool>, pulsebeam_link::BindError> {
+        let (check, receipt) = oneshot::channel();
+        self.try_send(Command::CheckLease(check))?;
+        Ok(receipt)
+    }
+}
+
 async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>)> {
     ready_pair_with_windows(2).await
 }

@@ -74,6 +74,8 @@ pulsebeam-proto = { package = "pulsebeam-proto", version = "0.3.2", path = "crat
 
 
 [patch.crates-io]
+# Share SRTP profile selection with str0m through one upstream source.
+dimpl = { git = "https://github.com/algesten/dimpl.git", rev = "2123bfa6de582d7612471633aff530ffc1f17c51" }
 # The published derive crate pins an indexmap older than the workspace supports.
 bolero-generator-derive = { git = "https://github.com/camshaft/bolero.git", rev = "968b6b3510acbc22123e035278b1665e671a4c21" }
 

@@ -297,7 +297,6 @@ mod tests {
         client_material: Option<KeyingMaterial>,
         server_material: Option<KeyingMaterial>,
         profile: SrtpProfile,
-        server_packets: Vec<Vec<u8>>,
         now: Instant,
     }
 
@@ -339,7 +338,6 @@ mod tests {
         let mut client_material = None;
         let mut server_material = None;
         let mut profile = None;
-        let mut server_packets = Vec::new();
 
         for _ in 0..400 {
             let mut progress = false;
@@ -351,7 +349,6 @@ mod tests {
             }
             while let Some(packet) = server.poll_packet() {
                 progress = true;
-                server_packets.push(packet.clone());
                 client
                     .handle_packet(&packet, now)
                     .expect("client handles server DTLS");
@@ -380,7 +377,6 @@ mod tests {
                     client_material,
                     server_material,
                     profile: profile.expect("negotiated SRTP profile"),
-                    server_packets,
                     now,
                 };
             }
@@ -403,26 +399,6 @@ mod tests {
             }
         }
         panic!("DTLS peers did not connect")
-    }
-
-    fn server_hello_cipher_suite(packets: &[Vec<u8>]) -> Option<u16> {
-        packets.iter().find_map(|packet| {
-            let mut record = packet.as_slice();
-            while record.len() >= 13 {
-                let record_len = usize::from(u16::from_be_bytes([record[11], record[12]]));
-                let payload = record.get(13..13usize.checked_add(record_len)?)?;
-                if record[0] == 22 && payload.first() == Some(&2) && payload.len() >= 47 {
-                    let session_id_len = usize::from(*payload.get(46)?);
-                    let cipher_start = 47usize.checked_add(session_id_len)?;
-                    return Some(u16::from_be_bytes([
-                        *payload.get(cipher_start)?,
-                        *payload.get(cipher_start.checked_add(1)?)?,
-                    ]));
-                }
-                record = record.get(13usize.checked_add(record_len)?..)?;
-            }
-            None
-        })
     }
 
     fn assert_protected_traffic(pair: &mut ConnectedPair) {
@@ -483,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_dtls_prefers_13_aes_256_gcm_and_aead_srtp() {
+    fn automatic_dtls_negotiates_13_and_protects_aead_srtp() {
         let mut pair = connect(DtlsVersion::Dtls13);
         assert_eq!(
             pair.client.protocol_version(),
@@ -492,10 +468,6 @@ mod tests {
         assert_eq!(
             pair.server.protocol_version(),
             Some(ProtocolVersion::DTLS1_3)
-        );
-        assert_eq!(
-            server_hello_cipher_suite(&pair.server_packets),
-            Some(0x1302)
         );
         assert!(matches!(
             pair.profile,

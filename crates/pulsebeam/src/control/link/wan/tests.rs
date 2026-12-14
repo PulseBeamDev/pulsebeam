@@ -143,6 +143,16 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             .unwrap(),
         Some(frame)
     );
+    pulsebeam_runtime::time::timeout(timeout, async {
+        for id in [sender_peer, peer] {
+            let host = &links.wan[&id].commands;
+            while !host.check_lease().unwrap().await.unwrap() {
+                pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
     let now = Instant::now();
     let room = ProjectRoomKey {
         project: ProjectId::from_bytes([1; 16]),
