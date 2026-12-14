@@ -308,14 +308,15 @@ impl WanSourceWindow {
             4 => Quality::Recovering,
             _ => return None,
         };
-        Some(crate::route::fabric::WindowTiming {
-            position: self.sequence_anchor,
-            capture: pulsebeam_clock::deadline::Timing {
+        crate::route::fabric::WindowTiming::new(
+            self.sequence_anchor,
+            self.publisher.emission,
+            pulsebeam_clock::deadline::Timing {
                 instant: pulsebeam_clock::time::GlobalInstant::from_nanos(point.global_ns),
                 absolute_uncertainty_ns: point.uncertainty_ns.map(u64::from),
                 quality,
             },
-        })
+        )
     }
 
     pub(in crate::control) fn record_timing_quality(self) {

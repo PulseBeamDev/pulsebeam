@@ -127,13 +127,14 @@ impl RtpIngress {
         {
             return None;
         }
-        let mut permitted = ArrayVec::<_, 2>::new();
-        if facts.dependency_descriptor {
-            permitted.push(ExtensionKind::DependencyDescriptor);
-        }
-        if facts.capture_time {
-            permitted.push(ExtensionKind::AbsoluteCaptureTime);
-        }
+        let emission = crate::route::fabric::local::Emission::opaque(facts)?;
+        let permitted: ArrayVec<_, 2> = [
+            ExtensionKind::DependencyDescriptor,
+            ExtensionKind::AbsoluteCaptureTime,
+        ]
+        .into_iter()
+        .filter(|&kind| emission.includes(kind))
+        .collect();
         let mut ingress = Self::bind_whole(
             Profile::Opaque,
             binding,
@@ -143,10 +144,13 @@ impl RtpIngress {
             Self::local_limits()?,
         )
         .ok()?;
+        if ingress.emission.wire_profile() != emission.wire_profile() {
+            return None;
+        }
         ingress.binding.capture_clock_ssrc = Some(binding.primary_ssrc);
         ingress.refreshable = facts.refreshable;
         ingress.requires_descriptor = facts.require_descriptor;
-        ingress.emission = ingress.emission.with_opaque(facts)?;
+        ingress.emission = emission;
         Some(ingress)
     }
 

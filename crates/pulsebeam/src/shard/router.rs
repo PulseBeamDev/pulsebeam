@@ -1943,7 +1943,7 @@ impl ShardRuntime {
         {
             return false;
         }
-        let Some(rate) = crate::route::fabric::capture_rate(identity.profile()) else {
+        let Some(rate) = bound.fanout.emission().capture_rate() else {
             return false;
         };
         let clock = reference.and_then(|(now, reference)| {

@@ -1889,14 +1889,7 @@ impl ShardExecution {
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
             let owner = self.registry.resolve_mut(publisher)?;
-            let emission = Emission::new(
-                pulsebeam_core::fabric::Profile::Opaque,
-                &[
-                    pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor,
-                    pulsebeam_core::fabric::ExtensionKind::AbsoluteCaptureTime,
-                ],
-            )?
-            .with_opaque(facts)?;
+            let emission = Emission::opaque(facts)?;
             let (signal, inbox) = if facts.refreshable || facts.require_descriptor {
                 let wake = self.fabric_wakes.register(owner.connection_id)?;
                 Some(crate::fabric::RefreshInbox::channel(

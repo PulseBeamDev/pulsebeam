@@ -160,27 +160,19 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         .into()
     };
     let image = || received(packet(), window, position, binding.clone());
-    let timing = crate::route::fabric::WindowTiming {
-        position,
-        capture: pulsebeam_clock::deadline::Timing {
-            instant: pulsebeam_clock::time::GlobalInstant::from_nanos(0),
-            absolute_uncertainty_ns: None,
-            quality: pulsebeam_clock::domain::Quality::Degraded,
-        },
+    let capture = pulsebeam_clock::deadline::Timing {
+        instant: pulsebeam_clock::time::GlobalInstant::from_nanos(0),
+        absolute_uncertainty_ns: None,
+        quality: pulsebeam_clock::domain::Quality::Degraded,
     };
-    assert_eq!(
-        timing.capture_for(position, &packet()),
-        Some(timing.capture)
-    );
+    let timing =
+        crate::route::fabric::WindowTiming::new(position, child.emission, capture).unwrap();
+    assert_eq!(timing.capture_for(position, &packet()), Some(capture));
     assert_eq!(timing.capture_for(1, &packet()), None);
-    let inconsistent = crate::route::fabric::WindowTiming {
-        capture: pulsebeam_clock::deadline::Timing {
-            instant: pulsebeam_clock::time::GlobalInstant::from_nanos(1_000_000_000),
-            ..timing.capture
-        },
-        ..timing
-    };
-    assert_eq!(inconsistent.capture_for(position, &packet()), None);
+    assert_eq!(
+        timing.capture_for(position, &packet().with_position(0x7fff, 1)),
+        None
+    );
     let wrong = received(packet(), window, 1, binding.clone());
     let unrelated = received(packet(), window, position, adjacent.clone());
     assert_eq!(

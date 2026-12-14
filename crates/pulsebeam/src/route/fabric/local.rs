@@ -109,24 +109,31 @@ impl Emission {
         })
     }
 
-    pub(crate) fn with_opaque(mut self, facts: pulsebeam_proto::state::DataTrack) -> Option<Self> {
-        if self.profile != Profile::Opaque
-            || !matches!(facts.clock_rate, 48_000 | 90_000)
-            || facts.require_descriptor && !self.includes(ExtensionKind::DependencyDescriptor)
-            || facts.require_capture_time && !self.includes(ExtensionKind::AbsoluteCaptureTime)
+    pub(crate) fn opaque(facts: pulsebeam_proto::state::DataTrack) -> Option<Self> {
+        if !matches!(facts.clock_rate, 48_000 | 90_000)
+            || facts.require_descriptor && !facts.dependency_descriptor
+            || facts.require_capture_time && !facts.capture_time
         {
             return None;
         }
-        self.selectable = facts.require_descriptor;
-        self.clock_rate = facts.clock_rate;
-        self.require_capture_time = facts.require_capture_time;
+        let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
+        if facts.dependency_descriptor {
+            extensions.push(ExtensionKind::DependencyDescriptor);
+        }
+        if facts.capture_time {
+            extensions.push(ExtensionKind::AbsoluteCaptureTime);
+        }
+        let mut emission = Self::new(Profile::Opaque, &extensions)?;
+        emission.selectable = facts.require_descriptor;
+        emission.clock_rate = facts.clock_rate;
+        emission.require_capture_time = facts.require_capture_time;
         if let Some(bytes) = facts.portable_bytes {
-            self.portable_bytes = Some(pulsebeam_proto::state::channel_limit(bytes)?);
+            emission.portable_bytes = Some(pulsebeam_proto::state::channel_limit(bytes)?);
         }
         if facts.low_delay {
-            self.service = pulsebeam_core::fabric::PacketService::LowDelay;
+            emission.service = pulsebeam_core::fabric::PacketService::LowDelay;
         }
-        Some(self)
+        Some(emission)
     }
 
     pub(crate) const fn profile(self) -> Profile {
@@ -190,10 +197,28 @@ impl Emission {
     }
 
     pub(crate) fn accepts(self, packet: &OwnedPacket) -> bool {
-        packet.header().profile == self.profile
-            && packet
-                .extensions()
-                .all(|ext| self.mask & bit(ext.kind) != 0)
+        if packet.header().profile != self.profile {
+            return false;
+        }
+        let mut descriptor = false;
+        let mut capture = None;
+        for ext in packet.extensions() {
+            if !self.includes(ext.kind) {
+                return false;
+            }
+            match ext.kind {
+                ExtensionKind::DependencyDescriptor => descriptor = true,
+                ExtensionKind::AbsoluteCaptureTime => capture = Some(ext.value.len()),
+                _ => {}
+            }
+        }
+        self.check_packet(
+            self.profile == Profile::Opaque && self.selectable,
+            packet.payload().len(),
+            descriptor,
+            capture,
+        )
+        .is_ok()
     }
 
     pub(crate) fn fits(self, receiver: Self) -> bool {

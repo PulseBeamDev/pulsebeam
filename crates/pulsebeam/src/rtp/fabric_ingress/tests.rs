@@ -132,6 +132,16 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         ..binding
     };
     let described = RtpIngress::bind_opaque(opaque, facts).unwrap();
+    assert!(
+        RtpIngress::bind_opaque(
+            pulsebeam_rtc::RtpReceiveBinding {
+                receive_extensions: &endpoint.receive_extensions[..1],
+                ..opaque
+            },
+            facts
+        )
+        .is_none()
+    );
     assert_eq!(
         described.emission().service,
         pulsebeam_core::fabric::PacketService::Normal
@@ -178,6 +188,46 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
     for (payload, expected) in [(exact.as_slice(), true), (over.as_slice(), false)] {
         let extensions = [(12, dd), (10, &[9; 16][..])];
         let result = portable.normalize_test(wire(payload, false), extensions);
+        let image = pulsebeam_core::fabric::OwnedPacket::new(
+            pulsebeam_core::fabric::Header {
+                profile: Profile::Opaque,
+                sequence: 3,
+                timestamp: 48_000,
+                marker: true,
+            },
+            &[
+                Extension {
+                    kind: ExtensionKind::DependencyDescriptor,
+                    value: dd,
+                },
+                Extension {
+                    kind: ExtensionKind::AbsoluteCaptureTime,
+                    value: &[9; 16],
+                },
+            ],
+            payload.into(),
+        )
+        .unwrap();
+        assert_eq!(portable.emission().accepts(&image), expected);
+        assert!(described.emission().accepts(&image));
+        let capture = pulsebeam_clock::deadline::Timing {
+            instant: pulsebeam_clock::time::GlobalInstant::from_nanos(1_000_000_000),
+            absolute_uncertainty_ns: None,
+            quality: pulsebeam_clock::domain::Quality::Degraded,
+        };
+        for rate in [48_000, 90_000] {
+            let emission =
+                crate::route::fabric::local::Emission::opaque(pulsebeam_proto::state::DataTrack {
+                    clock_rate: rate,
+                    ..facts
+                })
+                .unwrap();
+            let timing = crate::route::fabric::WindowTiming::new(3, emission, capture).unwrap();
+            assert_eq!(
+                timing.capture_for(3, &image),
+                (rate == 48_000).then_some(capture)
+            );
+        }
         if expected {
             assert!(result.unwrap().is_some());
         } else {

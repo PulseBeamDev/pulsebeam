@@ -207,10 +207,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         [(FIRST_RESOURCE, publication, true)]
     );
     let (fabric, actor, driver) = fabric::Control::fixture(publication);
-    let emission = Emission::new(Profile::Opaque, &[ExtensionKind::DependencyDescriptor])
-        .unwrap()
-        .with_opaque(facts)
-        .unwrap();
+    let emission = Emission::opaque(facts).unwrap();
     let publisher = actor.publisher(emission, None, None).unwrap();
     let mut service = ManagedService::without_socket(driver);
     let mut turn = || {

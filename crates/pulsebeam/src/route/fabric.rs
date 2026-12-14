@@ -53,27 +53,39 @@ pub(crate) struct LiveNetworkChild {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WindowTiming {
     pub position: u64,
-    pub capture: pulsebeam_clock::deadline::Timing,
+    timestamp: u32,
+    capture: pulsebeam_clock::deadline::Timing,
 }
 
-pub(crate) fn capture_rate(
-    profile: pulsebeam_core::fabric::Profile,
-) -> Option<pulsebeam_clock::time::ClockRate> {
-    if profile == pulsebeam_core::fabric::Profile::Data {
-        return None;
+impl local::Emission {
+    pub(crate) fn capture_rate(self) -> Option<pulsebeam_clock::time::ClockRate> {
+        if self.profile() == pulsebeam_core::fabric::Profile::Data {
+            return None;
+        }
+        pulsebeam_clock::time::ClockRate::new(self.clock_rate)
     }
-    pulsebeam_clock::time::ClockRate::new(profile.clock_rate())
 }
 
 impl WindowTiming {
+    pub(crate) fn new(
+        position: u64,
+        emission: local::Emission,
+        capture: pulsebeam_clock::deadline::Timing,
+    ) -> Option<Self> {
+        let timestamp = emission.capture_rate()?.timestamp(capture.instant).ok()?.0;
+        Some(Self {
+            position,
+            timestamp,
+            capture,
+        })
+    }
+
     pub(crate) fn capture_for(
         self,
         position: u64,
         packet: &local::OwnedPacket,
     ) -> Option<pulsebeam_clock::deadline::Timing> {
-        let rate = capture_rate(packet.header().profile)?;
-        (self.position == position
-            && rate.timestamp(self.capture.instant).ok()?.0 == packet.header().timestamp)
+        (self.position == position && self.timestamp == packet.header().timestamp)
             .then_some(self.capture)
     }
 }
