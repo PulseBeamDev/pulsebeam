@@ -371,10 +371,7 @@ impl Entry {
                         },
                         tx,
                     };
-                    let change = PublisherSendChange::Install {
-                        route: route.clone(),
-                        lifetime: self.cutoff.clone(),
-                    };
+                    let change = PublisherSendChange::Install(route.clone());
                     let Some(receipt) = actor.stage_publisher_send(change) else {
                         return false;
                     };

@@ -24,16 +24,7 @@ fn offer_live_network(
     if !tx.accepts_live(now, packet) {
         return None;
     }
-    Some(work.enqueue(now, admissions, || {
-        tx.try_send_projected(
-            now,
-            work.expires_at(),
-            packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
-            packet.position,
-            packet.image.clone(),
-            omitted,
-        )
-    }))
+    Some(work.enqueue(now, admissions, || tx.send_live(now, packet, omitted)))
 }
 
 #[derive(Default)]

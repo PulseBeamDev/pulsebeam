@@ -712,7 +712,26 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         std::sync::Arc::from(&b"arbitrary bytes"[..]),
     )
     .unwrap();
-    assert!(replacement_tx.try_send(Instant::now(), deadline, start, opaque.clone()));
+    let (_, origin, driver) =
+        crate::fabric::Control::fixture(replacement_source.publisher.publication);
+    let publisher = origin
+        .create_publisher(
+            replacement_source.publisher.emission,
+            Some(replacement_source.publisher.incarnation),
+            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut outgoing = ManagedService::without_socket(driver);
+    let (install, mut receipt) = oneshot::channel();
+    let primary = crate::fabric::Packet::local(opaque.clone(), start, Instant::now());
+    assert!(!replacement_tx.accepts_live(Instant::now(), &primary));
+    publisher.source().export(replacement_tx, install);
+    crate::fabric::turn(&mut outgoing);
+    assert!(receipt.try_recv().unwrap());
+    publisher.publish(primary.into());
+    crate::fabric::turn(&mut outgoing);
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
             .await

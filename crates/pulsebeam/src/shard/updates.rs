@@ -146,9 +146,7 @@ impl ShardUpdateApplication {
             }
 
             for update in delta.publisher_sends.drain(..) {
-                let _ = update
-                    .result
-                    .send(execution.update_publisher_send(update.change));
+                execution.update_publisher_send(update);
             }
             for update in delta.fabric_relays.drain(..) {
                 let _ = update

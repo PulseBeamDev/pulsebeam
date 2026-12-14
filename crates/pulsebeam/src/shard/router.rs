@@ -197,7 +197,6 @@ impl FabricIngress {
 
 struct PublisherHop {
     route: CompiledPublisherSend,
-    lifetime: pulsebeam_link::BindingCutoff,
     admissions: LiveAdmissions,
     demand: crate::route::fabric::target_demand::Demand,
     projection: crate::route::fabric::relay::SendProjection,
@@ -206,7 +205,7 @@ struct PublisherHop {
 
 impl Drop for PublisherHop {
     fn drop(&mut self) {
-        self.lifetime.fence();
+        self.route.tx.retire_publisher();
     }
 }
 
@@ -1745,11 +1744,10 @@ impl ShardRuntime {
         track: TrackHandle,
         publisher: ParticipantHandle,
         route: CompiledPublisherSend,
-        lifetime: pulsebeam_link::BindingCutoff,
         now: Instant,
     ) -> bool {
         if let Some(source) = self.fabric_source_for_track(track) {
-            return self.install_publisher_send(source, route, lifetime, now);
+            return self.register_publisher_send(source, route, now);
         }
         let Some(source) = self.install_source(
             track,
@@ -1761,25 +1759,44 @@ impl ShardRuntime {
         ) else {
             return false;
         };
-        if self.install_publisher_send(source, route, lifetime, now) {
+        if self.register_publisher_send(source, route, now) {
             return true;
         }
         self.retire_fabric_source(source);
         false
     }
 
-    pub(super) fn install_publisher_send(
+    pub(super) fn install_media_export(
         &mut self,
         source: FabricSourceHandle,
         route: CompiledPublisherSend,
-        lifetime: pulsebeam_link::BindingCutoff,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        if route.shard != self.shard_id
-            || now >= route.tx.expires()
-            || !route.tx.is_live()
-            || !lifetime.is_live()
+        now: Instant,
+        result: pulsebeam_runtime::sync::oneshot::Sender<bool>,
+    ) {
+        let tx = route.tx.clone();
+        if let Some(origin) = self.direct_source(source)
+            && self.register_publisher_send(source, route, now)
         {
+            if !origin.emission().carries_video_dd() {
+                origin.export(tx, result);
+                return;
+            }
+            if tx.bind_publisher(&origin) && result.send(true).is_ok() {
+                return;
+            }
+            tx.retire_publisher();
+        } else {
+            let _ = result.send(false);
+        }
+    }
+
+    fn register_publisher_send(
+        &mut self,
+        source: FabricSourceHandle,
+        route: CompiledPublisherSend,
+        now: Instant,
+    ) -> bool {
+        if route.shard != self.shard_id || now >= route.tx.expires() || !route.tx.is_live() {
             return false;
         }
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
@@ -1801,29 +1818,20 @@ impl ShardRuntime {
             return false;
         }
         publisher_sends.retain(|hop| hop.route.tx.is_live() && now < hop.route.tx.expires());
-        if !lifetime.is_live() {
-            return false;
-        }
-        if let Some(hop) = publisher_sends
-            .iter_mut()
-            .find(|hop| hop.route.next == route.next)
+        if publisher_sends.len() >= MAX_BRANCHES
+            || publisher_sends
+                .iter()
+                .any(|hop| hop.route.next == route.next || hop.route.tx == route.tx)
         {
-            if hop.route.tx != route.tx {
-                return false;
-            }
-            hop.route = route;
-        } else if publisher_sends.len() < MAX_BRANCHES {
-            publisher_sends.push(PublisherHop {
-                route,
-                lifetime,
-                admissions: LiveAdmissions::default(),
-                demand: crate::route::fabric::target_demand::Demand::default(),
-                projection: crate::route::fabric::relay::SendProjection::default(),
-                base_projection: crate::route::fabric::relay::BaseProjection::default(),
-            });
-        } else {
             return false;
         }
+        publisher_sends.push(PublisherHop {
+            route,
+            admissions: LiveAdmissions::default(),
+            demand: crate::route::fabric::target_demand::Demand::default(),
+            projection: crate::route::fabric::relay::SendProjection::default(),
+            base_projection: crate::route::fabric::relay::BaseProjection::default(),
+        });
         true
     }
 
@@ -1845,9 +1853,7 @@ impl ShardRuntime {
         };
         publisher_sends
             .iter_mut()
-            .find(|hop| {
-                hop.route.matches(route) && hop.lifetime.is_live() && hop.route.tx.is_live()
-            })
+            .find(|hop| hop.route.matches(route) && hop.route.tx.is_live())
             .is_some_and(|hop| {
                 hop.demand.apply(
                     now,
@@ -2010,7 +2016,9 @@ impl ShardRuntime {
             media.timing = timing;
         }
         if let Some(actor) = &bound.direct_publisher {
-            if publisher_sends.is_empty() && destinations.is_empty() {
+            if destinations.is_empty()
+                && (publisher_sends.is_empty() || !actor.emission().carries_video_dd())
+            {
                 actor.publish(packet);
                 return Ok(None);
             }
@@ -2171,6 +2179,9 @@ impl ShardRuntime {
                 });
                 report.record(outcome);
             }
+            if !bound.fanout.emission().carries_video_dd() {
+                return;
+            }
             for hop in publisher_sends {
                 if hop.route.tx.is_protected_base() {
                     hop.base_projection.offer(
@@ -2295,11 +2306,10 @@ impl ShardRuntime {
         else {
             return false;
         };
-        publisher_sends.iter().any(|hop| {
-            hop.route.publisher == anchor
-                && hop.lifetime.is_live()
-                && hop.route.tx.matches_refresh(pli, now)
-        }) && refresh.request(now, request)
+        publisher_sends
+            .iter()
+            .any(|hop| hop.route.publisher == anchor && hop.route.tx.matches_refresh(pli, now))
+            && refresh.request(now, request)
     }
 
     pub(super) fn request_fabric_refresh(
@@ -2337,9 +2347,9 @@ impl ShardRuntime {
         else {
             return false;
         };
-        publisher_sends.iter().any(|hop| {
-            hop.lifetime.is_live() && hop.route.tx.is_live() && now < hop.route.tx.expires()
-        })
+        publisher_sends
+            .iter()
+            .any(|hop| hop.route.tx.is_live() && now < hop.route.tx.expires())
     }
 
     pub(super) fn publisher_refresh_deadline(

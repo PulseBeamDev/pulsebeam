@@ -122,10 +122,7 @@ impl CompiledPublisherSend {
 
 #[derive(Debug)]
 pub(crate) enum PublisherSendChange {
-    Install {
-        route: CompiledPublisherSend,
-        lifetime: pulsebeam_link::BindingCutoff,
-    },
+    Install(CompiledPublisherSend),
     Retire(CompiledPublisherSend),
     Demand(CompiledPublisherSend, target_demand::VersionedUpdate),
 }
@@ -133,7 +130,7 @@ pub(crate) enum PublisherSendChange {
 impl PublisherSendChange {
     pub(crate) fn route(&self) -> &CompiledPublisherSend {
         match self {
-            Self::Install { route, .. } | Self::Retire(route) | Self::Demand(route, _) => route,
+            Self::Install(route) | Self::Retire(route) | Self::Demand(route, _) => route,
         }
     }
 }

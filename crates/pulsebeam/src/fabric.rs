@@ -27,11 +27,13 @@ use pulsebeam_core::{
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
 use pulsebeam_runtime::{
     rt::{ManagedIo, Service},
+    sync::oneshot,
     time::Instant,
 };
 
 use crate::{
     entity::{ConnectionId, PublicationKey},
+    link::wan_host::WanTx,
     route::fabric::{
         local::{DD_REORDER_WAIT, Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         subscriber::Subscriber as Grant,
@@ -260,10 +262,10 @@ impl Control {
         }));
         lifecycle
             .queue
-            .try_send(Change::Install {
+            .try_send(Change::Install(Installed::Endpoint {
                 authority: authority.clone(),
                 out: sink.out.clone(),
-            })
+            }))
             .ok()?;
         Some(authority)
     }
@@ -327,6 +329,35 @@ impl Source {
 
     pub(crate) fn is_live(&self) -> bool {
         self.0.gate.is_live() && self.0.scope.gate.is_live()
+    }
+
+    pub(crate) fn authorized(&self) -> bool {
+        self.is_live()
+            && !self
+                .0
+                .expiry
+                .is_some_and(|expiry| expiry.is_expired_at(crate::clock::unix_now()))
+    }
+
+    pub(crate) fn request_sweep(&self) {
+        if let Some(lifecycle) = self.0.lifecycle.upgrade() {
+            lifecycle.request_sweep();
+        }
+    }
+
+    pub(crate) fn export(&self, tx: WanTx, result: oneshot::Sender<bool>) {
+        let Some(lifecycle) = self.0.lifecycle.upgrade() else {
+            let _ = result.send(false);
+            return;
+        };
+        let branch = LinkBranch {
+            source: self.clone(),
+            tx,
+            result: Some(result),
+        };
+        let _ = lifecycle
+            .queue
+            .try_send(Change::Install(Installed::Link(Box::new(branch))));
     }
 }
 
@@ -464,11 +495,15 @@ impl Publisher {
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_live()
             && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
-            && self.source.emission().accepts(&packet.image)
+            && self.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self.ingress.try_send(Ingress { slot, packet });
         }
+    }
+
+    pub(crate) fn emission(&self) -> Emission {
+        self.source.emission()
     }
 
     pub(crate) fn source(&self) -> Source {
@@ -976,18 +1011,90 @@ impl LifecycleSender {
 }
 
 enum Change {
-    Install {
-        authority: Match,
-        out: Sender<Delivery>,
-    },
+    Install(Installed),
     RetireSource(SourceKey),
     RetireMatch(Match),
     Sweep,
 }
 
-struct Installed {
-    authority: Match,
-    out: Sender<Delivery>,
+struct LinkBranch {
+    source: Source,
+    tx: WanTx,
+    result: Option<oneshot::Sender<bool>>,
+}
+
+impl Drop for LinkBranch {
+    fn drop(&mut self) {
+        self.tx.cutoff().fence();
+        if let Some(result) = self.result.take() {
+            let _ = result.send(false);
+        }
+    }
+}
+
+enum Installed {
+    Endpoint {
+        authority: Match,
+        out: Sender<Delivery>,
+    },
+    Link(Box<LinkBranch>),
+}
+
+impl Installed {
+    fn source(&self) -> &Source {
+        match self {
+            Self::Endpoint { authority, .. } => authority.source(),
+            Self::Link(branch) => &branch.source,
+        }
+    }
+
+    fn receiver(&self) -> Option<ReceiverKey> {
+        match self {
+            Self::Endpoint { authority, .. } => Some(authority.0.receiver),
+            Self::Link(_) => None,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Endpoint { authority, .. } => authority.is_live(),
+            Self::Link(branch) => branch.tx.is_live() && Instant::now() < branch.tx.expires(),
+        }
+    }
+
+    fn pending(&self) -> bool {
+        match self {
+            Self::Endpoint { authority, .. } => {
+                authority.owners_live() && authority.install_state() == InstallState::Pending
+            }
+            Self::Link(_) => self.is_live(),
+        }
+    }
+
+    fn refuse(&self) {
+        if let Self::Endpoint { authority, .. } = self {
+            authority.finish_install(InstallState::Refused);
+        }
+    }
+
+    fn activate(&mut self) -> bool {
+        match self {
+            Self::Endpoint { authority, .. } => {
+                if !authority.finish_install(InstallState::Installed) {
+                    return false;
+                }
+                authority.request_refresh();
+                true
+            }
+            Self::Link(branch) => {
+                branch.tx.bind_publisher(&branch.source)
+                    && branch
+                        .result
+                        .take()
+                        .is_some_and(|report| report.send(true).is_ok())
+            }
+        }
+    }
 }
 
 #[allow(
@@ -1013,15 +1120,22 @@ impl Fanout {
         {
             *budget = budget.saturating_sub(1);
             self.through = ordinal;
-            if !route.authority.is_live() {
+            let (authority, out) = match route {
+                Installed::Endpoint { authority, out } => (authority, out),
+                Installed::Link(branch) => {
+                    branch.tx.send_live(Instant::now(), &self.packet, None);
+                    continue;
+                }
+            };
+            if !authority.is_live() {
                 continue;
             }
             if self.gap {
-                route.authority.request_refresh();
+                authority.request_refresh();
                 self.gap = false;
             }
-            let _queued = route.out.try_send(Delivery {
-                authority: route.authority.clone(),
+            let _queued = out.try_send(Delivery {
+                authority: authority.clone(),
                 packet: self.packet.clone(),
                 projected: self.projected,
                 dd: self.dd.clone(),
@@ -1055,7 +1169,9 @@ impl Publication {
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
         if let Some(route) = self.matches.remove(&ordinal) {
-            self.receivers.remove(&route.authority.0.receiver);
+            if let Some(key) = route.receiver() {
+                self.receivers.remove(&key);
+            }
             *branches = branches.saturating_sub(1);
         }
     }
@@ -1098,7 +1214,7 @@ pub(crate) struct Driver {
 impl Driver {
     fn change(&mut self, change: Change) {
         match change {
-            Change::Install { authority, out } => self.install(authority, out),
+            Change::Install(route) => self.install(route),
             Change::RetireSource(source) => self.retire_source(source),
             Change::RetireMatch(authority) => {
                 if let Some(publication) = self.sources.get_mut(&authority.0.source.0.key)
@@ -1106,7 +1222,7 @@ impl Driver {
                     && publication
                         .matches
                         .get(&ordinal)
-                        .is_some_and(|route| route.authority.id() == authority.id())
+                        .is_some_and(|route| matches!(route, Installed::Endpoint { authority: held, .. } if held.id() == authority.id()))
                 {
                     publication.remove(ordinal, &mut self.branches);
                 }
@@ -1121,53 +1237,47 @@ impl Driver {
         }
     }
 
-    fn install(&mut self, authority: Match, out: Sender<Delivery>) {
-        if !authority.owners_live() {
-            authority.finish_install(InstallState::Refused);
+    fn install(&mut self, route: Installed) {
+        if !route.pending() {
+            route.refuse();
             return;
         }
-        if authority.install_state() != InstallState::Pending {
-            return;
-        }
-        let source = &authority.0.source;
+        let source = route.source();
         let publication = self
             .sources
             .entry(source.0.key)
             .or_insert_with(|| Publication::new(source.clone()));
-        let receiver = authority.0.receiver;
-        if let Some(&ordinal) = publication.receivers.get(&receiver) {
+        let receiver = route.receiver();
+        if let Some(&ordinal) = receiver
+            .as_ref()
+            .and_then(|key| publication.receivers.get(key))
+        {
             if publication
                 .matches
                 .get(&ordinal)
-                .is_some_and(|route| route.authority.is_live())
+                .is_some_and(Installed::is_live)
             {
-                authority.finish_install(InstallState::Refused);
+                route.refuse();
                 return;
             }
             publication.remove(ordinal, &mut self.branches);
         }
         if self.branches >= MAX_BRANCHES {
-            // A dropped sink can close without sending us a retirement.
             self.dirty.store(true, Ordering::Release);
-            authority.finish_install(InstallState::Refused);
+            route.refuse();
             return;
         }
         let Some(ordinal) = self.frontier.checked_add(1) else {
-            authority.finish_install(InstallState::Refused);
+            route.refuse();
             return;
         };
-        publication.receivers.insert(receiver, ordinal);
-        publication.matches.insert(
-            ordinal,
-            Installed {
-                authority: authority.clone(),
-                out,
-            },
-        );
+        if let Some(key) = receiver {
+            publication.receivers.insert(key, ordinal);
+        }
+        let installed = publication.matches.entry(ordinal).or_insert(route);
         self.branches = self.branches.saturating_add(1);
-        if authority.finish_install(InstallState::Installed) {
+        if installed.activate() {
             self.frontier = ordinal;
-            authority.request_refresh();
         } else {
             publication.remove(ordinal, &mut self.branches);
         }
@@ -1204,7 +1314,7 @@ impl Driver {
                 .range((Excluded(through), Included(end)))
                 .next()
             {
-                if !route.authority.is_live() {
+                if !route.is_live() {
                     publication.remove(ordinal, &mut self.branches);
                 }
                 if ordinal < end {
@@ -1415,8 +1525,8 @@ impl Drop for Driver {
     fn drop(&mut self) {
         self.scope.gate.close();
         while let Ok(change) = self.changes.try_recv() {
-            if let Change::Install { authority, .. } = change {
-                authority.finish_install(InstallState::Refused);
+            if let Change::Install(route) = change {
+                route.refuse();
             }
         }
     }

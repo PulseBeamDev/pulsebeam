@@ -351,7 +351,12 @@ impl Links {
             shard,
             wan_host::FeedbackOwner::Publisher(source.publisher),
         )?;
-        self.stage_wan_send(peer, expected, acknowledged, spec, policy, None)
+        let parent = source
+            .publisher
+            .data_publisher()
+            .is_none()
+            .then(|| wan_host::SendParent::Publisher(Default::default()));
+        self.stage_wan_send(peer, expected, acknowledged, spec, policy, parent)
     }
 
     pub(in crate::control) fn is_wan_peer(&self, peer: NetworkId) -> bool {

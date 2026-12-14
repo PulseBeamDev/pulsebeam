@@ -27,6 +27,13 @@ use pulsebeam_runtime::net::ReceiveTime;
 use pulsebeam_runtime::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
 

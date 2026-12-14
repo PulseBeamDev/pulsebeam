@@ -2158,7 +2158,8 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let incarnation = execution.runtime.fabric_incarnation(source).unwrap();
     let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
-    let (_fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
+    let (mut fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
+    let tx = fixture.publisher(peer, &tx);
     let now = Instant::now();
     let position = window.start();
     let lifetime = tx.cutoff();
@@ -2192,7 +2193,18 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let runtime = &mut execution.runtime;
     let never = |_| panic!("unauthorized or throttled refresh reached publisher");
     assert!(!runtime.request_publisher_pli(source, route.publisher, &request, now, never));
-    assert!(runtime.install_publisher_send(source, route.clone(), lifetime.clone(), now));
+    let mut control = crate::fabric::Control::new();
+    let mut launched = control.capture_publication_actor();
+    runtime.fabric = Some(control);
+    runtime.attach_direct_publisher(source, None, None).unwrap();
+    let mut driver =
+        pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+    let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
+    runtime.install_media_export(source, route.clone(), now, reply);
+    assert!(receipt.try_recv().is_err());
+    assert!(!runtime.request_publisher_pli(source, route.publisher, &request, now, never));
+    crate::fabric::turn(&mut driver);
+    assert!(receipt.try_recv().unwrap());
     let refresh = |ssrc| {
         assert_eq!(ssrc, 123);
         true

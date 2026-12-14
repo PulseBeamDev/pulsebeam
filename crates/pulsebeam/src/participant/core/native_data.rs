@@ -214,12 +214,7 @@ impl NativeData {
     }
 }
 
-pub(super) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(super) use crate::clock::unix_now;
 
 pub(super) fn execution_bytes(label: &str) -> usize {
     // Prepay full B-tree node backing, including sparse-node slack, for every index.

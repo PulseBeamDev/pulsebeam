@@ -169,7 +169,9 @@ fn encodings_share_one_actor_but_retire_independently() {
 fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(h264(), None, None).unwrap();
+    let publisher = actor
+        .publisher(Emission::new(Profile::H264, &[]).unwrap(), None, None)
+        .unwrap();
     let source = publisher.source();
     let mut branches = (0..=FANOUT_BATCH)
         .map(|_| {
@@ -180,9 +182,25 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
             (authority, sink, subscriber)
         })
         .collect::<Vec<_>>();
+    let window =
+        pulsebeam_core::fabric::wan::Window::new(Profile::H264, 0, 0, std::num::NonZeroU32::MIN, 0)
+            .unwrap();
+    let (mut wire, peer, tx) =
+        crate::link::wan_host::SendFixture::new(window, Instant::now() + MAX_AGE);
+    let install = |tx| {
+        let (result, receipt) = oneshot::channel();
+        source.export(tx, result);
+        receipt
+    };
+    let tx = wire.publisher(peer, &tx);
+    let mut installed = install(tx.clone());
     publisher.publish(packet(1, None));
     publisher.publish(packet(2, None));
     turn(&mut service);
+    assert!(installed.try_recv().unwrap());
+    tx.retire_publisher();
+    let replacement = wire.publisher(peer, &tx);
+    let mut replaced = install(replacement.clone());
     let ((old, sink, subscriber), visited) = branches.split_last_mut().unwrap();
     for (_, _, visited) in &mut *visited {
         assert_eq!(visited.try_receive().unwrap().packet.position, 1);
@@ -194,7 +212,9 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
         .unwrap();
     turn(&mut service);
     assert_eq!(successor.install_state(), InstallState::Installed);
+    assert!(replaced.try_recv().unwrap());
     turn(&mut service);
+    assert!(wire.take().is_none());
     assert!(subscriber.try_receive().is_none());
     for (_, _, visited) in visited {
         assert_eq!(visited.try_receive().unwrap().packet.position, 2);
@@ -206,6 +226,10 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
     assert_eq!(delivery.packet.position, 3);
+    assert_eq!(wire.take(), Some((3, None)));
+    assert!(wire.take().is_none());
+    drop(publisher);
+    assert!(!replacement.is_live());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

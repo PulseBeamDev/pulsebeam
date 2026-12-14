@@ -369,10 +369,6 @@ impl LiveWork {
         self.arrival
     }
 
-    pub(crate) fn expires_at(self) -> Instant {
-        self.expires_at
-    }
-
     pub(crate) fn enqueue(
         self,
         now: Instant,

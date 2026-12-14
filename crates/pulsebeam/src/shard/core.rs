@@ -990,22 +990,23 @@ impl ShardExecution {
 
     pub(super) fn update_publisher_send(
         &mut self,
-        change: crate::route::fabric::PublisherSendChange,
-    ) -> bool {
+        update: crate::shard_update::UpdatePublisherSend,
+    ) {
         use crate::route::fabric::PublisherSendChange;
-        match change {
-            PublisherSendChange::Install { route, lifetime } => {
+        let crate::shard_update::UpdatePublisherSend { change, result } = update;
+        let now = Instant::now();
+        let accepted = match change {
+            PublisherSendChange::Install(route) => {
                 let identity = route.publisher;
-                let now = Instant::now();
                 if let Some(data) = identity.data_publisher() {
-                    let Some((publisher, track, _)) = self.data_publisher(data) else {
-                        return false;
-                    };
                     #[cfg(feature = "sim")]
-                    let cutoff = lifetime.clone();
-                    let installed = self
-                        .runtime
-                        .install_data_export(track, publisher, route, lifetime, now);
+                    let cutoff = route.tx.cutoff();
+                    let installed =
+                        self.data_publisher(data)
+                            .is_some_and(|(publisher, track, _)| {
+                                self.runtime
+                                    .install_data_export(track, publisher, route, now)
+                            });
                     #[cfg(feature = "sim")]
                     if installed {
                         crate::sim_metrics::record_wan_data_send(
@@ -1014,27 +1015,28 @@ impl ShardExecution {
                             cutoff,
                         );
                     }
-                    return installed;
+                    installed
+                } else if let Some((publisher, source)) = self.rtp_publisher_source(identity)
+                    && self.fabric_publisher_authorized(publisher, source)
+                {
+                    self.runtime
+                        .install_media_export(source, route, now, result);
+                    return;
+                } else {
+                    false
                 }
-                let Some((publisher, source)) = self.rtp_publisher_source(identity) else {
-                    return false;
-                };
-                self.fabric_publisher_authorized(publisher, source)
-                    && self
-                        .runtime
-                        .install_publisher_send(source, route, lifetime, now)
             }
             PublisherSendChange::Retire(route) => self.runtime.retire_publisher_send(&route),
-            PublisherSendChange::Demand(route, demand) => {
-                let Some((publisher, source)) = self.rtp_publisher_source(route.publisher) else {
-                    return false;
-                };
-                self.fabric_publisher_authorized(publisher, source)
-                    && self
-                        .runtime
-                        .apply_publisher_demand(Instant::now(), source, &route, demand)
-            }
-        }
+            PublisherSendChange::Demand(route, demand) => self
+                .rtp_publisher_source(route.publisher)
+                .is_some_and(|(publisher, source)| {
+                    self.fabric_publisher_authorized(publisher, source)
+                        && self
+                            .runtime
+                            .apply_publisher_demand(now, source, &route, demand)
+                }),
+        };
+        let _ = result.send(accepted);
     }
 
     fn authorized_data_publisher_source(

@@ -148,11 +148,18 @@ impl Active {
     fn is_live(&self) -> bool {
         self.cutoff.is_live() && self.parent.as_ref().is_none_or(ParentGate::is_live)
     }
+
+    fn ready(&self) -> bool {
+        self.is_live() && self.parent.as_ref().is_none_or(ParentGate::bound)
+    }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
         self.cutoff.fence();
+        if let Some(parent) = &self.parent {
+            parent.release_publisher();
+        }
     }
 }
 
@@ -214,8 +221,18 @@ impl ParentSend {
     }
 }
 
+// The socket stages the window first. Its one publisher binding is filled
+// by the source owner, then only read, including on blocked write retries.
+#[derive(Clone, Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "single assignment per staged publisher window"
+)]
+pub(crate) struct PublisherGate(std::sync::Arc<std::sync::OnceLock<crate::fabric::Source>>);
+
 #[derive(Clone)]
 pub(crate) enum SendParent {
+    Publisher(PublisherGate),
     Transit {
         cutoff: BindingCutoff,
         window: Window,
@@ -227,14 +244,28 @@ pub(crate) enum SendParent {
 
 #[derive(Clone)]
 enum ParentGate {
+    Publisher(PublisherGate),
     Local(BindingCutoff),
     Repair(ParentSend),
     Warm(super::warm::Fence),
 }
 
 impl ParentGate {
+    fn bound(&self) -> bool {
+        !matches!(self, Self::Publisher(gate) if gate.0.get().is_none())
+    }
+
+    fn release_publisher(&self) {
+        if let Self::Publisher(gate) = self
+            && let Some(source) = gate.0.get()
+        {
+            source.request_sweep();
+        }
+    }
+
     fn is_live(&self) -> bool {
         match self {
+            Self::Publisher(gate) => gate.0.get().is_none_or(crate::fabric::Source::authorized),
             Self::Local(cutoff) => cutoff.is_live(),
             Self::Repair(parent) => parent.cutoff.is_live(),
             Self::Warm(fence) => fence.is_live(),
@@ -243,7 +274,7 @@ impl ParentGate {
 
     fn limit(&self, expires: std::time::Instant) -> std::time::Instant {
         match self {
-            Self::Local(_) | Self::Repair(_) => expires,
+            Self::Local(_) | Self::Repair(_) | Self::Publisher(_) => expires,
             Self::Warm(fence) => expires.min(fence.expires()),
         }
     }
@@ -252,6 +283,7 @@ impl ParentGate {
 impl SendParent {
     fn gate(&self) -> ParentGate {
         match self {
+            Self::Publisher(gate) => ParentGate::Publisher(gate.clone()),
             Self::Transit { cutoff, .. } => ParentGate::Local(cutoff.clone()),
             Self::Repair(parent) => ParentGate::Repair(parent.clone()),
             Self::Warm(fence, _) => ParentGate::Warm(fence.clone()),
@@ -423,6 +455,13 @@ impl SendFixture {
         (Self { links, receiver }, peer, tx)
     }
 
+    pub(crate) fn publisher(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
+        WanTx {
+            parent: Some(ParentGate::Publisher(PublisherGate::default())),
+            ..self.replacement(peer, previous)
+        }
+    }
+
     pub(crate) fn replacement(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
         WanTx {
             cutoff: self.links.reserve_wan_send(peer).unwrap(),
@@ -477,7 +516,25 @@ impl WanTx {
         self.class == Class::Protected
     }
 
-    #[cfg(test)]
+    pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source) -> bool {
+        let Some(ParentGate::Publisher(gate)) = &self.parent else {
+            return false;
+        };
+        self.purpose == Purpose::Live
+            && self.window.profile() == source.profile()
+            && self.window.emission() == source.emission().wire_profile().1
+            && self.is_live()
+            && source.authorized()
+            && gate.0.set(source.clone()).is_ok()
+    }
+
+    pub(crate) fn retire_publisher(&self) {
+        self.cutoff.fence();
+        if let Some(parent) = &self.parent {
+            parent.release_publisher();
+        }
+    }
+
     pub(crate) fn cutoff(&self) -> BindingCutoff {
         self.cutoff.clone()
     }
@@ -486,6 +543,7 @@ impl WanTx {
         self.cutoff.id() == scope.binding
             && self.window == scope.window
             && self.is_live()
+            && self.parent.as_ref().is_none_or(ParentGate::bound)
             && now < scope.deadline.min(self.expires())
     }
 
@@ -576,6 +634,7 @@ impl WanTx {
             && packet.live(now)
             && match (&self.parent, packet.parent()) {
                 (None, None) => true,
+                (Some(ParentGate::Publisher(gate)), None) => gate.0.get().is_some(),
                 (Some(ParentGate::Local(cutoff)), Some(parent)) => {
                     cutoff.id() == parent.cutoff.id()
                 }
@@ -583,7 +642,26 @@ impl WanTx {
             }
     }
 
-    pub(crate) fn try_send_projected(
+    pub(crate) fn send_live(
+        &self,
+        now: Instant,
+        packet: &crate::fabric::Packet,
+        omitted: Option<OmissionRun>,
+    ) -> bool {
+        self.accepts_live(now, packet)
+            && packet.live_deadline().is_some_and(|deadline| {
+                self.try_send_projected(
+                    now,
+                    deadline,
+                    packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
+                    packet.position,
+                    packet.image.clone(),
+                    omitted,
+                )
+            })
+    }
+
+    pub(super) fn try_send_projected(
         &self,
         now: Instant,
         deadline: Instant,
@@ -818,7 +896,7 @@ impl Egress {
                 .routes
                 .values()
                 .filter(|active| {
-                    active.is_live()
+                    active.ready()
                         && now.into_std() < active.expires()
                         && active.route.spec().purpose == Purpose::Live
                         && active.route.descriptor().profile()
@@ -929,7 +1007,7 @@ impl Egress {
         let active = self.routes.get(&scope.window.ssrc())?;
         (active.cutoff.id() == scope.binding
             && active.route.descriptor() == scope.window
-            && active.is_live())
+            && active.ready())
         .then_some(active)
     }
 
@@ -1063,7 +1141,7 @@ impl WanHost {
                 .egress
                 .routes
                 .get(&window.ssrc())
-                .filter(|active| active.route == primary && active.is_live())
+                .filter(|active| active.route == primary && active.ready())
             else {
                 continue;
             };
@@ -1173,7 +1251,7 @@ impl WanHost {
             return;
         }
         let allowed_parent = match (spec.purpose, &parent) {
-            (Purpose::Live, None) => true,
+            (Purpose::Live, None | Some(SendParent::Publisher(_))) => true,
             (
                 Purpose::Live,
                 Some(SendParent::Transit {
@@ -1411,7 +1489,7 @@ impl WanHost {
                 .fold(Lanes::<bool>::default(), |mut live, active| {
                     let class = active.class;
                     if Class::PRIORITY.contains(&class)
-                        && active.is_live()
+                        && active.ready()
                         && now.into_std() < active.expires()
                     {
                         live[class] = true;
