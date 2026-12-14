@@ -282,7 +282,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     }
     assert_eq!(
         Instant::now().saturating_duration_since(start),
-        DD_REORDER_WAIT
+        REORDER_WAIT
     );
     let released = stable.try_receive().unwrap();
     assert_eq!(released.packet.position, 65_539);
@@ -393,7 +393,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     turn(&mut service);
     let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _late_match = install(&late_sink);
-    pulsebeam_runtime::time::sleep(DD_REORDER_WAIT).await;
+    pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
     turn(&mut service);
     assert_eq!(
         stable.try_receive().unwrap().packet.position,

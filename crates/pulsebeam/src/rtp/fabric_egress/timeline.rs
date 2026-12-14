@@ -107,6 +107,9 @@ impl<B: Copy + Eq> Timeline<B> {
                 primary,
                 sender_report,
             } => (primary.unwrap_or(self.initial_sequence), sender_report),
+            // Reserve one internal cycle so even a wire seed of zero has
+            // room for an eligible primary that arrives after its suffix.
+            Progress::Sctp if self.epoch.is_none() => (self.initial_sequence | (1 << 16), None),
             Progress::Sctp => (self.sequence_high, None),
         };
         let mut next = *self;
@@ -139,6 +142,15 @@ impl<B: Copy + Eq> Timeline<B> {
                     continuous.map_or(floor, |time| time.max(floor)),
                     now,
                 )
+            }
+            None if !cut && matches!(progress, Progress::Sctp) => {
+                let mut epoch = start_epoch(source, input, reference, self.timestamp_high, now);
+                let reserve = input
+                    .sequence
+                    .min(u64::from(self.replay_positions.saturating_sub(1)));
+                epoch.input_sequence = input.sequence.saturating_sub(reserve);
+                epoch.output_sequence = reference.saturating_sub(reserve);
+                epoch
             }
             None if !cut => {
                 start_epoch(source, input, self.sequence_high, self.timestamp_high, now)

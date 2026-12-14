@@ -29,6 +29,17 @@ fn gaps_and_late_primary_keep_the_same_time_offset() {
         assert_eq!((out.anchor_timestamp, out.wallclock), (1500, at));
         timeline = next;
     }
+
+    let initial = Timeline::new(0, 1500, 90_000, 64).unwrap();
+    let (suffix, timeline) = initial
+        .prepare(1, input(1, 100), at, Progress::Sctp, false)
+        .unwrap();
+    let (prefix, _) = timeline
+        .prepare(1, input(0, 100), at, Progress::Sctp, false)
+        .unwrap();
+    assert_eq!(prefix.sequence, u64::from(u16::MAX));
+    assert_eq!(prefix.sequence + 1, suffix.sequence);
+    assert_eq!(prefix.timestamp, suffix.timestamp);
 }
 
 #[test]

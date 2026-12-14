@@ -51,7 +51,6 @@ struct FrameReservation {
 pub(crate) const MAX_BRANCHES: usize = 64;
 const QUEUE_PACKETS: usize = 32;
 pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
-pub(crate) const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
 const DD_REORDER_POSITIONS: u64 = 16;
 
 /// Fixed at source installation. `extensions` describes the full possible
@@ -921,7 +920,7 @@ impl SourceFanout {
                 && !omitted
                 && !padding_only
                 && high.saturating_sub(next) < DD_REORDER_POSITIONS
-                && now.saturating_duration_since(arrival) < DD_REORDER_WAIT
+                && now.saturating_duration_since(arrival) < crate::fabric::REORDER_WAIT
             {
                 break;
             }

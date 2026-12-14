@@ -35,7 +35,7 @@ use crate::{
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
     route::fabric::{
-        local::{DD_REORDER_WAIT, Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
+        local::{Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         relay::{BaseProjection, SendProjection},
         subscriber::Subscriber as Grant,
         target_demand::{Demand, VersionedUpdate},
@@ -52,6 +52,7 @@ use history::{History, Measurement};
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
 // keep the final ingress slot available to the packet that fills a hole.
 const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
+pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
 // The RTC edge can hold one packet outside the inbox for deferred admission.
@@ -1237,7 +1238,8 @@ impl Publication {
 
     fn has_gap_before(&self, packet: &Packet) -> bool {
         self.history
-            .has_gap_before(packet, self.source.0.initial_sequence)
+            .expected(packet, self.source.0.initial_sequence)
+            .is_some_and(|next| packet.omission_start() > next)
     }
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
@@ -1470,7 +1472,7 @@ impl Driver {
             // Give reordered primaries a chance before advancing DD context.
             // Only continuous whole-stream matches can fill a settled hole.
             if publication.has_gap_before(&packet) {
-                let Some(deadline) = packet.deadline(DD_REORDER_WAIT) else {
+                let Some(deadline) = packet.deadline(REORDER_WAIT) else {
                     return;
                 };
                 // A full window can still accept its missing head. Only
@@ -1514,7 +1516,7 @@ impl Driver {
             &packet,
             &mut frontier,
             !publication.matches.is_empty(),
-            publication.source.0.refresh.as_ref(),
+            &publication.source.0,
         ) else {
             #[cfg(feature = "sim")]
             crate::sim_metrics::wan_repair::actor_offer(&packet, 0);

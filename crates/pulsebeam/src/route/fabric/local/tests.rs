@@ -926,7 +926,7 @@ fn wan_omission_carrier_bridges_only_the_proven_gap() {
             .1;
         assert_eq!(report.enqueued, usize::from(expected));
         take(&mut fanout, now, expected.then_some((103, 101)));
-        let after_wait = now + DD_REORDER_WAIT;
+        let after_wait = now + crate::fabric::REORDER_WAIT;
         assert_eq!(
             fanout
                 .offer_bound_network(after_wait, after_wait, 103, fallback, carrier, None)
@@ -994,7 +994,7 @@ fn protected_h264_whole_branch_compacts_only_uncommitted_proven_positions() {
         .offer_bound_network(now, now, 106, standby, partial.clone(), OmissionRun::new(1))
         .unwrap();
     assert_eq!(take(&mut fanout, now), None);
-    let after_wait = now + DD_REORDER_WAIT;
+    let after_wait = now + crate::fabric::REORDER_WAIT;
     fanout
         .offer_bound_network(after_wait, after_wait, 106, primary, partial, None)
         .unwrap();
@@ -1067,7 +1067,7 @@ fn ordered_filter_compacts_only_qualified_omissions() {
     // Advance past an unknown, not deliberately omitted, position.
     let packet = dd_test_packet(&mut writer, 104, 104, true, false);
     fanout.offer(now, now, 104, packet.clone()).unwrap();
-    let later = now + DD_REORDER_WAIT;
+    let later = now + crate::fabric::REORDER_WAIT;
     fanout.offer(later, now, 104, packet).unwrap();
     take(&mut fanout, later, (104, 103));
 }
@@ -1342,7 +1342,7 @@ fn filtered_only_fanout_qualifies_reordered_dd_in_source_order() {
         .offer(now, now, 104, dd_switch_packet(&mut writer, 104, 14, false))
         .unwrap();
     assert_eq!(held.enqueued, 0);
-    let later = now + DD_REORDER_WAIT;
+    let later = now + crate::fabric::REORDER_WAIT;
     let recovered = fanout
         .offer(
             later,

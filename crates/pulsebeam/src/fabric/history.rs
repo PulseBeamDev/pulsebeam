@@ -296,7 +296,7 @@ impl History {
         })
     }
 
-    pub(super) fn has_gap_before(&self, packet: &Packet, initial: Option<u16>) -> bool {
+    pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
         self.seen
             .highest()
             .map(|high| high.saturating_add(1))
@@ -307,7 +307,6 @@ impl History {
                     packet.position.saturating_sub(*first) <= super::REORDER_PACKETS as u64
                 })
             })
-            .is_some_and(|next| packet.omission_start() > next)
     }
 
     /// Err means no forwarding, including evidence-only late observations.
@@ -316,7 +315,7 @@ impl History {
         packet: &Packet,
         frontier: &mut u64,
         export_proof: bool,
-        feedback: Option<&RefreshSignal>,
+        origin: &super::Origin,
     ) -> Result<(u64, Option<Dd>, bool), ()> {
         let position = packet.position;
         let high = self.seen.highest();
@@ -336,12 +335,15 @@ impl History {
         // A whole-stream repair fills the original output hole. Never let a
         // later omission, replacement or new match change that reservation.
         if late {
-            let range = packet.parent().and_then(|parent| {
-                self.repairs.iter().find(|range| {
-                    range.missing.contains(&position)
-                        && range.parents.contains(&parent.cutoff.id())
-                        && parent.expires <= range.expires
-                })
+            let range = self.repairs.iter().find(|range| {
+                range.missing.contains(&position)
+                    && match packet.parent() {
+                        Some(parent) => {
+                            range.parents.contains(&parent.cutoff.id())
+                                && parent.expires <= range.expires
+                        }
+                        None => range.parents.is_empty() && packet.arrival < range.expires,
+                    }
             });
             if packet.parent().is_some() && range.is_none() {
                 return Err(());
@@ -364,18 +366,23 @@ impl History {
         }
         // Both arms may carry the same preceding primary. A duplicate can
         // establish its own parent, but never a second delivery.
-        if let Some(last) = high
-            && position >= last
-            && let Some(parent) = packet.parent()
-        {
+        if let Some(parent) = packet.parent() {
             let id = parent.cutoff.id();
             if !self.parents.contains(&id) {
                 let _ = self.parents.try_push(id);
             }
-            let start = last.saturating_add(1);
-            if start < position {
-                let end = packet.omission_start().max(start);
-                if start < end && parent.window.contains(start) {
+        }
+        if let Some(start) = self.expected(packet, origin.initial_sequence)
+            && start < position
+        {
+            let end = packet.omission_start().max(start);
+            if start < end {
+                let expires = match packet.parent() {
+                    Some(parent) if parent.window.contains(start) => Some(parent.expires),
+                    None if origin.initial_sequence.is_some() => packet.live_deadline(),
+                    _ => None,
+                };
+                if let Some(expires) = expires {
                     if self.repairs.len() == super::REORDER_PACKETS {
                         self.repairs.pop_front();
                     }
@@ -384,9 +391,11 @@ impl History {
                         frontier: *frontier,
                         parents: self.parents.clone(),
                         omitted: self.omitted,
-                        expires: parent.expires,
+                        expires,
                     });
                 }
+            }
+            if end < position {
                 self.omitted = self
                     .omitted
                     .checked_add(position.saturating_sub(end))
@@ -404,7 +413,7 @@ impl History {
             self.parents.push(parent.cutoff.id());
         }
         let projected = position.checked_sub(self.omitted).ok_or(())?;
-        let proof = self.descriptor(packet, raw, export_proof, feedback)?;
+        let proof = self.descriptor(packet, raw, export_proof, origin.refresh.as_ref())?;
         Ok((projected, proof, false))
     }
 

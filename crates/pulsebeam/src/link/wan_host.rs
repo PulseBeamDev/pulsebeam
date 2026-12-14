@@ -143,7 +143,9 @@ impl ReceiveRepair {
             alias,
             bounds: None,
             schedule: NackSchedule::new(Timing {
-                reorder: std::time::Duration::from_millis(12),
+                // Let the publication's reorder interval settle before
+                // asking the live writer to replay an in-flight primary.
+                reorder: crate::fabric::REORDER_WAIT,
                 retry: std::time::Duration::from_millis(60),
                 attempts: 4,
             }),

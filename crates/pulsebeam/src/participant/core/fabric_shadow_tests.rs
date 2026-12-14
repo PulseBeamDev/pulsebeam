@@ -3984,7 +3984,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 flush_direct_video(&mut tx, &mut path, seq).await;
                 path.drive_fabric();
                 if picture == 21 && index == 0 {
-                    tx.clock.monotonic += crate::route::fabric::local::DD_REORDER_WAIT;
+                    tx.clock.monotonic += crate::fabric::REORDER_WAIT;
                     pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
                     path.drive_fabric();
                 }
