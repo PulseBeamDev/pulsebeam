@@ -3,7 +3,7 @@ pub use pulsebeam_core::packet::RtpPacket as RtpDataPacket;
 use pulsebeam_core::rtp_wire::{BareRtp, RTP_HEADER_BYTES};
 use std::time::Instant;
 
-use crate::{DataChannelInstallation, DataMessage, RtcConnection, WriteError};
+use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, WriteError};
 
 /// A primary RTP scope on one installed unordered, zero-retransmit channel.
 /// It does not confer publication or subscription authority.
@@ -31,7 +31,10 @@ impl RtcConnection {
     ) -> Option<RtpDataChannel> {
         self.sctp
             .as_ref()
-            .is_some_and(|sctp| sctp.primary(installation) == Some(wire))
+            .is_some_and(|sctp| {
+                sctp.primary(installation)
+                    .is_some_and(|(_, installed)| installed == wire)
+            })
             .then_some(RtpDataChannel { installation, wire })
     }
 
@@ -43,9 +46,8 @@ impl RtcConnection {
         message: &'a DataMessage,
     ) -> Option<RtpDataPacket<'a>> {
         if installation != binding.installation
-            || self
-                .bind_rtp_data_channel(installation, binding.wire)
-                .is_none()
+            || self.sctp.as_ref()?.primary(installation)
+                != Some((RtpDirection::Receive, binding.wire))
         {
             return None;
         }
@@ -67,8 +69,10 @@ impl RtcConnection {
         payload: &[u8],
     ) -> Result<(), WriteError> {
         if self
-            .bind_rtp_data_channel(binding.installation, binding.wire)
-            .is_none()
+            .sctp
+            .as_ref()
+            .and_then(|sctp| sctp.primary(binding.installation))
+            != Some((RtpDirection::Send, binding.wire))
         {
             return Err(WriteError::InvalidState);
         }

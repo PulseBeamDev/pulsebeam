@@ -272,20 +272,47 @@ impl RtpProfile {
         Ok(())
     }
 
-    pub fn sctp_opaque(id: u32, direction: Direction) -> Self {
+    pub fn sctp_opaque(id: u32, direction: Direction, clock_rate: OpaqueClock) -> Self {
+        use RtpHeaderExtensionType::{
+            RtpHeaderExtensionAbsoluteCaptureTime as Act,
+            RtpHeaderExtensionWebRtcDependencyDescriptor as Dd,
+        };
         Self {
             id,
             direction,
-            format: PayloadFormat::Opaque {
-                clock_rate: Default::default(),
-            },
+            format: PayloadFormat::Opaque { clock_rate },
             payload_type: crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
             rtx_payload_type: None,
-            header_extensions: Vec::new(),
-            extension_form: ExtensionForm::OneByte,
+            header_extensions: vec![
+                RtpHeaderExtensionParameters {
+                    id: 1,
+                    uri: Dd.as_str().into(),
+                },
+                RtpHeaderExtensionParameters {
+                    id: 2,
+                    uri: Act.as_str().into(),
+                },
+            ],
+            extension_form: ExtensionForm::TwoByte,
             rtcp_mode: RtcpMode::Compound,
-            feedback: Vec::new(),
+            feedback: vec![RtcpFeedback::NackPli.as_str().into()],
         }
+    }
+
+    /// Each negotiated channel owns its own RTP namespace, outside SDP.
+    pub fn sctp_templates(after: usize) -> Result<Vec<Self>, InvalidProfile> {
+        let mut profiles = Vec::with_capacity(4);
+        for clock in [OpaqueClock::Khz90, OpaqueClock::Khz48] {
+            for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
+                let id = after
+                    .checked_add(profiles.len())
+                    .filter(|&i| i < MAX_RTP_PROFILES)
+                    .ok_or(InvalidProfile)?;
+                let id = u32::try_from(id.saturating_add(1)).map_err(|_| InvalidProfile)?;
+                profiles.push(Self::sctp_opaque(id, direction, clock));
+            }
+        }
+        Ok(profiles)
     }
 
     pub fn same_envelope(&self, other: &Self) -> bool {
@@ -409,9 +436,11 @@ impl RtpProfile {
 
     fn validate_for(&self, carrier: ResourceCarrier) -> Result<(), InvalidProfile> {
         let data = matches!(self.format, PayloadFormat::Opaque { .. });
-        if carrier == ResourceCarrier::Web && data {
+        if carrier == ResourceCarrier::Web
+            && let PayloadFormat::Opaque { clock_rate } = self.format
+        {
             return (self.id != 0
-                && self.same_envelope(&Self::sctp_opaque(self.id, self.direction)))
+                && Self::sctp_opaque(self.id, self.direction, clock_rate).same_envelope(self))
             .then_some(())
             .ok_or(InvalidProfile);
         }
@@ -538,14 +567,19 @@ impl ProfileTable {
         {
             return Err(InvalidProfile);
         }
+        let mut channels = Vec::new();
         let mut client_to_edge = Namespace::default();
         let mut edge_to_client = Namespace::default();
         for profile in &profiles {
             profile.validate_for(carrier)?;
             if carrier == ResourceCarrier::Web
-                && matches!(profile.format, PayloadFormat::Opaque { .. })
+                && let PayloadFormat::Opaque { clock_rate } = profile.format
             {
-                // SCTP payload types are separate from the PeerConnection RTP namespace.
+                let key = (profile.direction, clock_rate);
+                if channels.contains(&key) {
+                    return Err(InvalidProfile);
+                }
+                channels.push(key);
                 continue;
             }
             let namespace = match profile.direction {
@@ -612,11 +646,15 @@ impl WebResourceBootstrap {
             .ok_or(InvalidProfile)
     }
 
-    pub fn select_topic(&self, direction: Direction) -> Result<&RtpProfile, InvalidProfile> {
-        let expected = RtpProfile::sctp_opaque(1, direction);
+    pub fn select_sctp(
+        &self,
+        direction: Direction,
+        clock: OpaqueClock,
+    ) -> Result<&RtpProfile, InvalidProfile> {
+        let expected = RtpProfile::sctp_opaque(1, direction, clock);
         self.profiles
             .iter()
-            .find(|profile| profile.same_envelope(&expected))
+            .find(|profile| expected.same_envelope(profile))
             .ok_or(InvalidProfile)
     }
 

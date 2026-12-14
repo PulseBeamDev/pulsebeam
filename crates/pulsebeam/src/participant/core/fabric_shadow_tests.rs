@@ -459,7 +459,7 @@ fn endpoint_pair_at(
     let channel = data_stream.map(|stream| {
         changes.add_channel_with_config(str0m::channel::ChannelConfig {
             label: "fabric-test".into(),
-            protocol: "pulsebeam.data.v1".into(),
+            protocol: "".into(),
             negotiated: Some(stream.get()),
             ordered: false,
             reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
@@ -1040,12 +1040,9 @@ fn fabric_native_control(
     config: &mut ConnectionConfig,
     now: u64,
 ) -> crate::control::native::fixture::NativeControl {
-    use pulsebeam_proto::native_lite::{Direction, RtpProfile};
+    use pulsebeam_proto::native_lite::RtpProfile;
     let mut control = fabric_native_control_with_capabilities(config, now, None);
-    control.web_profiles(vec![
-        RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
-        RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
-    ]);
+    control.web_profiles(RtpProfile::sctp_templates(0).unwrap());
     control
 }
 

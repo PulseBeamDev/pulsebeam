@@ -180,7 +180,7 @@ impl StateProtocolHandler {
             return Ok(false);
         };
         let (resource, revision) = (intent.resource, intent.revision);
-        let (installed_web, installed_byte, installed_lite) = match lite.carrier {
+        let (installed_web, installed_sctp, installed_lite) = match lite.carrier {
             ResourceCarrier::Web => (
                 self.model.control_rtp_parameters(resource).cloned(),
                 self.model.control_sctp_parameters(resource).copied(),
@@ -233,7 +233,7 @@ impl StateProtocolHandler {
                             )
                         }
                         (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {
-                            crate::control::rtp::web::resolve_bytes(
+                            crate::control::rtp::web::resolve_sctp(
                                 profile,
                                 intent,
                                 Some(attached),
@@ -251,8 +251,8 @@ impl StateProtocolHandler {
                         (ResourceCarrier::Web, Some(current), Some(named), None)
                             if current.get() == named =>
                         {
-                            if let Some(installed) = &installed_byte {
-                                crate::control::rtp::web::resolve_bytes(
+                            if let Some(installed) = &installed_sctp {
+                                crate::control::rtp::web::resolve_sctp(
                                     profile,
                                     intent,
                                     None,

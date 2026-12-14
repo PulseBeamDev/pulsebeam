@@ -192,6 +192,13 @@ fn receiver(
             Some(wire::track::Kind::Data(data)),
             Some(wire::track_binding::Transport::Sctp(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
+            if parameters.clock_rate != data.clock_rate {
+                return Err(wire::FailureCode::Incompatible);
+            }
+            let parameters = parameters
+                .instance
+                .as_ref()
+                .ok_or(wire::FailureCode::InvalidConfiguration)?;
             let incarnation = match source.fabric_data_source() {
                 Some(source) if web => Some(source),
                 None if data.clock_rate == 90_000 && !data.require_descriptor => None,
@@ -337,6 +344,13 @@ pub(crate) fn publication(
             else {
                 return Err(wire::FailureCode::Unsupported);
             };
+            if parameters.clock_rate != 90_000 {
+                return Err(wire::FailureCode::Incompatible);
+            }
+            let parameters = parameters
+                .instance
+                .as_ref()
+                .ok_or(wire::FailureCode::InvalidConfiguration)?;
             if parameters.rtp_scope().is_none() {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }

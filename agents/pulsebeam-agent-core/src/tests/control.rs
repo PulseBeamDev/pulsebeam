@@ -2,7 +2,7 @@ use super::*;
 use core::num::{NonZeroU16, NonZeroU64};
 use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
 use pulsebeam_proto::{
-    native_lite::{Direction, RtpProfile, WebResourceBootstrap},
+    native_lite::{RtpProfile, WebResourceBootstrap},
     state::{
         self,
         datagram::{self, MAX_CONTROL_BYTES, Request},
@@ -27,10 +27,7 @@ pub(crate) fn bootstrap() -> WebResourceBootstrap {
     WebResourceBootstrap {
         generation: NonZeroU64::MIN,
         media_packet_bytes: NonZeroU16::new(1200).unwrap(),
-        profiles: vec![
-            RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
-            RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
-        ],
+        profiles: RtpProfile::sctp_templates(0).unwrap(),
     }
 }
 

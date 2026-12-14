@@ -770,15 +770,14 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
                 track_id: label.to_owned(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
                     opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Ordered)),
-                    binding: Some(wire::TrackBinding {
-                        transport: Some(wire::track_binding::Transport::Sctp(
-                            wire::SctpRtpInstance {
-                                stream_id: 2,
-                                primary: 1,
-                                rtcp_sender: 99,
-                            },
-                        )),
-                    }),
+                    binding: Some(
+                        wire::SctpRtpInstance {
+                            stream_id: 2,
+                            primary: 1,
+                            rtcp_sender: 99,
+                        }
+                        .track_binding(90_000),
+                    ),
                 })),
             },
         )),
@@ -793,7 +792,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
         primary: 3,
         rtcp_sender: 99,
     };
-    let sctp = wire::track_binding::Transport::Sctp(parameters);
+    let sctp = parameters.track_binding(90_000).transport.unwrap();
     let spec = |delivery: wire::DataDelivery, transport| {
         let mut spec = publication("events", true);
         let Some(wire::resource_spec::Declaration::Publication(publication)) =

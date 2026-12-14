@@ -266,7 +266,13 @@ fn validate_video(options: &VideoReceiveOptions) -> Result {
 fn validate_binding(binding: Option<&TrackBinding>, kind: TrackKind, publication: bool) -> Result {
     match binding.and_then(|b| b.transport.as_ref()) {
         Some(track_binding::Transport::Sctp(sctp))
-            if kind == TrackKind::Data && sctp.rtp_scope().is_some() =>
+            if kind == TrackKind::Data
+                && matches!(sctp.clock_rate, 48_000 | 90_000)
+                && sctp
+                    .instance
+                    .as_ref()
+                    .and_then(SctpRtpInstance::rtp_scope)
+                    .is_some() =>
         {
             Ok(())
         }

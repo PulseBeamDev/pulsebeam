@@ -20,13 +20,14 @@ fn publication() -> ResourceSpec {
             track_id: String::from("cursor"),
             kind: Some(publication_spec::Kind::Data(DataPublication {
                 opaque: Some(crate::state::OpaqueOptions::topic(DataDelivery::Lossy)),
-                binding: Some(TrackBinding {
-                    transport: Some(track_binding::Transport::Sctp(SctpRtpInstance {
+                binding: Some(
+                    SctpRtpInstance {
                         stream_id: 2,
                         primary: 1,
                         rtcp_sender: 99,
-                    })),
-                }),
+                    }
+                    .track_binding(90_000),
+                ),
             })),
         })),
     }
@@ -44,9 +45,7 @@ fn sctp_coordinates_are_independent_of_topic_delivery() {
             panic!("DATA fixture")
         };
         data.opaque = Some(crate::state::OpaqueOptions::topic(delivery));
-        data.binding = Some(TrackBinding {
-            transport: Some(track_binding::Transport::Sctp(parameters)),
-        });
+        data.binding = Some(parameters.track_binding(90_000));
         spec
     }
     let fmt = SctpRtpInstance {
@@ -457,7 +456,7 @@ fn immutable_declarations_use_codec_defaults_without_reassociating_sources() {
     else {
         panic!("sctp")
     };
-    sctp.stream_id = 3;
+    sctp.instance.as_mut().unwrap().stream_id = 3;
     assert!(!validation::declarations_equivalent(data, &moved));
 }
 

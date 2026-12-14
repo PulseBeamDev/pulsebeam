@@ -340,8 +340,6 @@ pub(crate) trait Host {
 #[derive(Debug)]
 pub(crate) enum PublicCommand {
     #[cfg(test)]
-    ReplaceDesired(DesiredState),
-    #[cfg(test)]
     SetConnected(bool),
     SetLogLevel(agent_core::LogLevel),
 }
@@ -972,8 +970,6 @@ impl<H: Host> Actor<H> {
             }
             Message::Public(command) => match command {
                 #[cfg(test)]
-                PublicCommand::ReplaceDesired(desired) => self.replace_desired(desired),
-                #[cfg(test)]
                 PublicCommand::SetConnected(connected) => self.set_connected(connected),
                 PublicCommand::SetLogLevel(level) => {
                     self.driver.set_log_level(level);
@@ -1491,7 +1487,7 @@ mod tests {
         use agent_core::{DataChannelEvent, HttpEffect, HttpEvent, HttpHeader, HttpResponse};
         use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
         use pulsebeam_proto::{
-            native_lite::{Direction, RtpProfile},
+            native_lite::RtpProfile,
             state::{self as wire, datagram},
         };
 
@@ -1540,10 +1536,7 @@ mod tests {
                         "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
                         "profile": "pulsebeam.media.v1", "rtp_capabilities": {},
                         "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer",
-                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": [
-                            RtpProfile::sctp_opaque(1, Direction::ClientToEdge),
-                            RtpProfile::sctp_opaque(2, Direction::EdgeToClient),
-                        ] }
+                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": RtpProfile::sctp_templates(0).unwrap() }
                     }))
                     .unwrap(),
                 },
@@ -2000,13 +1993,11 @@ mod tests {
             connected: true,
             ..DesiredState::default()
         };
-        actor.process(Message::Public(PublicCommand::ReplaceDesired(
-            desired.clone(),
-        )));
+        actor.replace_desired(desired.clone());
         desired.revision = 1;
         assert_eq!(actor.driver.snapshot().desired_revision, 1);
 
-        actor.process(Message::Public(PublicCommand::ReplaceDesired(desired)));
+        actor.replace_desired(desired);
         assert_eq!(actor.driver.snapshot().desired_revision, 2);
     }
 

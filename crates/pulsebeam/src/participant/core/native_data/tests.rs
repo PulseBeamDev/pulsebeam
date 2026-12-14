@@ -306,15 +306,14 @@ fn declaration() -> wire::ResourceSpec {
                 track_id: "camera-updates".into(),
                 kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
                     opaque: Some(wire::OpaqueOptions::topic(wire::DataDelivery::Latest)),
-                    binding: Some(wire::TrackBinding {
-                        transport: Some(wire::track_binding::Transport::Sctp(
-                            wire::SctpRtpInstance {
-                                stream_id: 2,
-                                primary: 1,
-                                rtcp_sender: 99,
-                            },
-                        )),
-                    }),
+                    binding: Some(
+                        wire::SctpRtpInstance {
+                            stream_id: 2,
+                            primary: 1,
+                            rtcp_sender: 99,
+                        }
+                        .track_binding(90_000),
+                    ),
                 })),
             },
         )),
@@ -339,7 +338,7 @@ fn retain_publication(
     };
     let installation = participant
         .transport
-        .install_fabric_data(parameters)
+        .install_fabric_data(pulsebeam_rtc::RtpDirection::Receive, parameters)
         .unwrap();
     let meta = track::TrackMeta {
         room: participant.scope.joined_room().unwrap(),
@@ -392,9 +391,7 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
         rtcp_sender: 99,
     };
     data.opaque = Some(wire::OpaqueOptions::topic(wire::DataDelivery::Latest));
-    data.binding = Some(wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::Sctp(parameters)),
-    });
+    data.binding = Some(parameters.track_binding(90_000));
 
     participant.change(1, 1, Some(spec), &mut sink);
     let pending = participant
@@ -411,7 +408,11 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
 
     participant.native_data_opened(
         ChannelId::from_value(2),
-        crate::participant::transport::fabric_data_config(parameters).unwrap(),
+        crate::participant::transport::fabric_data_config(
+            pulsebeam_rtc::RtpDirection::Receive,
+            parameters,
+        )
+        .unwrap(),
         &mut sink,
     );
     assert!(sink.fabric_publications.is_empty());
@@ -678,7 +679,11 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     let parameters = participant.native_data.publications[&resource(1)].parameters;
     participant.native_data_opened(
         channel,
-        crate::participant::transport::fabric_data_config(parameters).unwrap(),
+        crate::participant::transport::fabric_data_config(
+            pulsebeam_rtc::RtpDirection::Receive,
+            parameters,
+        )
+        .unwrap(),
         &mut sink,
     );
     let pending = participant

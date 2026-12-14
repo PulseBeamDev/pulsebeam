@@ -666,15 +666,12 @@ fn resource() -> Resource {
 }
 
 fn binding(stream: u32) -> wire::TrackBinding {
-    wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::Sctp(
-            wire::SctpRtpInstance {
-                stream_id: stream,
-                primary: stream,
-                rtcp_sender: 99,
-            },
-        )),
+    wire::SctpRtpInstance {
+        stream_id: stream,
+        primary: stream,
+        rtcp_sender: 99,
     }
+    .track_binding(90_000)
 }
 
 fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {
@@ -697,7 +694,11 @@ fn spec(enabled: bool, stream: u32) -> wire::ResourceSpec {
 
 #[test]
 fn replacement_waits_for_cutoff_and_releases_its_memory() {
-    let mut client = authorized(vec![RtpProfile::sctp_opaque(3, Direction::ClientToEdge)]);
+    let mut client = authorized(vec![RtpProfile::sctp_opaque(
+        3,
+        Direction::ClientToEdge,
+        pulsebeam_proto::native_lite::OpaqueClock::Khz90,
+    )]);
     let now = Duration::ZERO;
     let session_bytes = client.session().unwrap().encoded_len();
     client.stage(resource(), Some(spec(true, 3))).unwrap();

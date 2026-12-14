@@ -441,9 +441,11 @@ impl Connection {
             parameters,
             enabled,
         } = plan;
-        let Some(channel) =
-            super::super::transport::fabric_data_config(parameters).and_then(|config| config.id)
-        else {
+        let Some(channel) = super::super::transport::fabric_data_config(
+            pulsebeam_rtc::RtpDirection::Receive,
+            parameters,
+        )
+        .and_then(|config| config.id) else {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         };
@@ -470,7 +472,10 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         }
-        let installation = match self.transport.install_fabric_data(parameters) {
+        let installation = match self
+            .transport
+            .install_fabric_data(pulsebeam_rtc::RtpDirection::Receive, parameters)
+        {
             Ok(installation) => installation,
             Err(code) => {
                 self.complete_native_preparation(work, Err(code.into()));
@@ -538,12 +543,15 @@ impl Connection {
         ) {
             return;
         }
-        let expected =
-            super::super::transport::fabric_data_config(publication.parameters).filter(|_| {
-                self.transport
-                    .bind_rtp_data(publication.installation, publication.parameters)
-                    .is_some()
-            });
+        let expected = super::super::transport::fabric_data_config(
+            pulsebeam_rtc::RtpDirection::Receive,
+            publication.parameters,
+        )
+        .filter(|_| {
+            self.transport
+                .bind_rtp_data(publication.installation, publication.parameters)
+                .is_some()
+        });
         if Some(config) != expected {
             if publication.admitted {
                 self.native_data_closed(channel, events);

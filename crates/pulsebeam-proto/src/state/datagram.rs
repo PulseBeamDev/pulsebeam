@@ -179,7 +179,7 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
                     }
                     (Some(Action::Subscription(value)), Some(Attachment::Sctp(instance))) => {
                         value.binding_id.is_none()
-                            && value.settings.is_some_and(|settings| settings.receive.is_none())
+                            && value.settings.is_some_and(|settings| matches!(settings.receive, None | Some(resource_settings::Receive::Video(_))))
                             && instance.rtp_scope().is_some()
                     }
                     (_, Some(Attachment::Sctp(_))) => false,

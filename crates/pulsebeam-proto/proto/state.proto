@@ -423,8 +423,14 @@ message VideoReceiveOptions {
 message TrackBinding {
   oneof transport {
     RtpParameters rtp = 1;
-    SctpRtpInstance sctp = 2;
+    SctpRtpParameters sctp = 2;
   }
+}
+
+// Installed binding, expanded locally from the profile and cold attachment.
+message SctpRtpParameters {
+  uint32 clock_rate = 1;
+  SctpRtpInstance instance = 2;
 }
 
 // One negotiated unordered payload channel. Stream 1 carries resource control.

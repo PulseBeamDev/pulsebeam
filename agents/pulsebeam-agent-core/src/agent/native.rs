@@ -92,7 +92,7 @@ impl PayloadChannel {
     }
 
     fn binding(&self) -> state::TrackBinding {
-        self.instance.track_binding()
+        self.instance.track_binding(90_000)
     }
 }
 

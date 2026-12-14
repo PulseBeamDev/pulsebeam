@@ -200,7 +200,7 @@ impl DataChannelFraming {
     fn packet_bytes(self) -> Option<usize> {
         match self {
             Self::Messages => None,
-            Self::Primary(wire) => Some(wire.wire_budget()),
+            Self::Primary(_, wire) => Some(wire.wire_budget()),
             Self::Resource(wire) => Some(wire.wire_budget()),
         }
     }
@@ -208,7 +208,8 @@ impl DataChannelFraming {
     fn accepts(self, message: &Message) -> bool {
         match self {
             Self::Messages => !message.payload.is_empty(),
-            Self::Primary(wire) => {
+            Self::Primary(crate::RtpDirection::Send, _) => false,
+            Self::Primary(crate::RtpDirection::Receive, wire) => {
                 message.ppid == BINARY_PPID && wire.parse(&message.payload).is_ok()
             }
             Self::Resource(wire) => {
@@ -670,6 +671,10 @@ impl Association {
 
     fn validate_channel_config(&self, config: &DataChannelConfig) -> Result<(), WriteError> {
         if (!self.allow_dcep && !config.negotiated)
+            || matches!(config.framing, DataChannelFraming::Primary(..))
+                && config
+                    .id
+                    .is_none_or(|id| !(2..u16::MAX).contains(&id.value()))
             || config.framing.packet_bytes().is_some_and(|bytes| {
                 !config.negotiated
                     || config.id.is_none_or(|id| id.value() == 0)
@@ -691,7 +696,10 @@ impl Association {
         Ok(())
     }
 
-    pub(crate) fn primary(&self, installation: DataChannelInstallation) -> Option<crate::BareRtp> {
+    pub(crate) fn primary(
+        &self,
+        installation: DataChannelInstallation,
+    ) -> Option<(crate::RtpDirection, crate::BareRtp)> {
         let DataChannelInstallationState::Open { .. } = self.installation_state(installation)?
         else {
             return None;
@@ -701,7 +709,7 @@ impl Association {
             .config
             .framing
         {
-            DataChannelFraming::Primary(wire) => Some(wire),
+            DataChannelFraming::Primary(direction, wire) => Some((direction, wire)),
             _ => None,
         }
     }
@@ -739,7 +747,10 @@ impl Association {
             let payload_bytes = match &message {
                 DataMessage::Text(bytes) | DataMessage::Binary(bytes) => bytes.len(),
             };
-            if entry.config.framing.packet_bytes().is_some()
+            if matches!(
+                entry.config.framing,
+                DataChannelFraming::Primary(crate::RtpDirection::Receive, _)
+            ) || entry.config.framing.packet_bytes().is_some()
                 && !matches!(&message, DataMessage::Binary(bytes) if !bytes.is_empty())
             {
                 return Err(WriteError::InvalidState);
@@ -2963,7 +2974,10 @@ mod tests {
         control.id = Some(signal);
         left.open(now, data.clone()).unwrap();
         let wire = crate::BareRtp::new(7, 102, u16::try_from(LIMIT).unwrap()).unwrap();
-        data.framing = DataChannelFraming::Primary(wire);
+        data.framing = DataChannelFraming::Primary(crate::RtpDirection::Receive, wire);
+        data.id = Some(DataChannelId::from_value(1));
+        assert!(right.install(now, data.clone()).is_err());
+        data.id = Some(stream);
         let installation = right.install(now, data).unwrap();
         left.open(now, control.clone()).unwrap();
         right.open(now, control).unwrap();
@@ -2979,7 +2993,10 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert_eq!(right.primary(installation), Some(wire));
+        assert_eq!(
+            right.primary(installation),
+            Some((crate::RtpDirection::Receive, wire))
+        );
         let mut packet = Vec::with_capacity(LIMIT);
         assert!(wire.write(1, 2, true, &vec![1; wire.payload_budget()], &mut packet));
         let legal = Bytes::from(packet);

@@ -584,11 +584,18 @@ pub enum PlayoutDelayError {
     NotExactlyRepresentable,
 }
 
+/// Direction of the primary stream relative to this end of the association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RtpDirection {
+    Send,
+    Receive,
+}
+
 /// Framing checked at completion, before an application event is queued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataChannelFraming {
     Messages,
-    Primary(crate::BareRtp),
+    Primary(RtpDirection, crate::BareRtp),
     Resource(crate::SctpResourceRtp),
 }
 

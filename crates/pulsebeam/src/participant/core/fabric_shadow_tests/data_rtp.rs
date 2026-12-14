@@ -37,12 +37,21 @@ impl Endpoint {
                 DataChannelConfig {
                     id: Some(DataChannelId::from_value(sid.get())),
                     label: "fabric-test".into(),
-                    protocol: "pulsebeam.data.v1".into(),
+                    protocol: "".into(),
                     ordered: false,
                     reliability: DataReliability::MaxRetransmits(0),
                     priority: DataChannelPriority::MEDIUM,
                     negotiated: true,
-                    framing: pulsebeam_rtc::DataChannelFraming::Primary(wire),
+                    framing: pulsebeam_rtc::DataChannelFraming::Primary(
+                        match direction {
+                            str0m::media::Direction::SendOnly => {
+                                pulsebeam_rtc::RtpDirection::Receive
+                            }
+                            str0m::media::Direction::RecvOnly => pulsebeam_rtc::RtpDirection::Send,
+                            _ => panic!("unidirectional RTP"),
+                        },
+                        wire,
+                    ),
                 },
             )
             .unwrap();
@@ -159,6 +168,11 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let mut projection = Projection::new(Timeline::new(u16::MAX, 1_500, 90_000, 64).unwrap());
     let incoming = tx.connect(input);
     let outgoing = rx.connect(output);
+    assert_eq!(
+        tx.rtc
+            .send_rtp_data(tx.at(), incoming, 1, 2, true, b"wrong direction"),
+        Err(WriteError::InvalidState)
+    );
     let publication = PublicationKey::Data(PublicationId::mint());
     let (control, actor, driver) = fabric::Control::fixture(publication);
     let mut fabric = ManagedService::without_socket(driver);

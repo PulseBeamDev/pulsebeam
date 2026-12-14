@@ -49,12 +49,13 @@ fn fabric_wire(
 }
 
 pub(super) fn fabric_data_config(
+    direction: pulsebeam_rtc::RtpDirection,
     parameters: pulsebeam_proto::state::SctpRtpInstance,
 ) -> Option<pulsebeam_rtc::DataChannelConfig> {
     let stream = u16::try_from(parameters.stream_id).ok()?;
     Some(pulsebeam_rtc::DataChannelConfig {
-        protocol: "pulsebeam.data.v1".into(),
-        framing: pulsebeam_rtc::DataChannelFraming::Primary(fabric_wire(parameters)?),
+        protocol: "".into(),
+        framing: pulsebeam_rtc::DataChannelFraming::Primary(direction, fabric_wire(parameters)?),
         id: Some(ChannelId::from_value(stream)),
         label: "".into(),
         negotiated: true,
@@ -654,10 +655,12 @@ impl RtcDriver {
 
     pub(super) fn install_fabric_data(
         &mut self,
+        direction: pulsebeam_rtc::RtpDirection,
         parameters: pulsebeam_proto::state::SctpRtpInstance,
     ) -> Result<pulsebeam_rtc::DataChannelInstallation, super::policy::ExecutionFailureKind> {
         use super::policy::ExecutionFailureKind;
-        let config = fabric_data_config(parameters).ok_or(ExecutionFailureKind::Invalid)?;
+        let config =
+            fabric_data_config(direction, parameters).ok_or(ExecutionFailureKind::Invalid)?;
         self.install_data_channel(config)
             .map_err(|reason| match reason {
                 pulsebeam_rtc::WriteError::WouldBlock => ExecutionFailureKind::Capacity,

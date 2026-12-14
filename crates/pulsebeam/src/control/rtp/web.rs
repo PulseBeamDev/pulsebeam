@@ -82,11 +82,11 @@ pub(crate) fn resolve_media(
     })
 }
 
-pub(crate) fn resolve_bytes(
+pub(crate) fn resolve_sctp(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
     attachment: Option<&wire::SctpRtpInstance>,
-    installed: Option<&wire::SctpRtpInstance>,
+    installed: Option<&wire::SctpRtpParameters>,
 ) -> Result<wire::ResourceSpec, wire::FailureCode> {
     use wire::{
         FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
@@ -98,12 +98,22 @@ pub(crate) fn resolve_bytes(
         Action::Subscription(value) => (Direction::EdgeToClient, value.settings),
         Action::Retire(_) | Action::Selector(_) => return Err(Invalid),
     };
-    if !profile.same_envelope(&RtpProfile::sctp_opaque(profile.id, direction)) {
+    let PayloadFormat::Opaque { clock_rate } = profile.format else {
+        return Err(Invalid);
+    };
+    if profile.direction != direction {
         return Err(Invalid);
     }
-    let parameters = attachment.xor(installed).ok_or(Invalid)?;
-    parameters.rtp_scope().ok_or(Invalid)?;
-    let binding = Some(parameters.track_binding());
+    let clock_rate = u32::from(clock_rate);
+    let instance = match (attachment, installed) {
+        (Some(instance), None) => *instance,
+        (None, Some(binding)) if binding.clock_rate == clock_rate => {
+            binding.instance.ok_or(Invalid)?
+        }
+        _ => return Err(Invalid),
+    };
+    instance.rtp_scope().ok_or(Invalid)?;
+    let binding = Some(instance.track_binding(clock_rate));
     let declaration = match action {
         Action::Publication(publication) => Declaration::Publication(wire::PublicationSpec {
             track_id: publication.name.clone(),
@@ -198,13 +208,7 @@ pub(crate) fn bootstrap(
         profile.id = u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?;
         profiles.push(profile);
     }
-    for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
-        if profiles.len() == MAX_RTP_PROFILES {
-            return Err(InvalidProfile);
-        }
-        let id = u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?;
-        profiles.push(RtpProfile::sctp_opaque(id, direction));
-    }
+    profiles.extend(RtpProfile::sctp_templates(profiles.len())?);
     let bootstrap = WebResourceBootstrap {
         generation,
         media_packet_bytes,

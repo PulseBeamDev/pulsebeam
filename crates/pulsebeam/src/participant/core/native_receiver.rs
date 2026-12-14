@@ -576,7 +576,7 @@ impl Connection {
         let opened = match &mut transport {
             ReceiveTransport::Sctp { binding, .. } => self
                 .transport
-                .install_fabric_data(binding.parameters)
+                .install_fabric_data(pulsebeam_rtc::RtpDirection::Send, binding.parameters)
                 .map(|installation| (false, Some(installation))),
             ReceiveTransport::Rtp(rtp) => rtp
                 .install(
@@ -679,10 +679,11 @@ impl Connection {
     ) -> Result<ReceiveTransport, ExecutionFailureKind> {
         match plan {
             ReceivePlan::FabricData(fabric) => {
-                let Some(channel) =
-                    crate::participant::transport::fabric_data_config(fabric.parameters)
-                        .and_then(|config| config.id)
-                else {
+                let Some(channel) = crate::participant::transport::fabric_data_config(
+                    pulsebeam_rtc::RtpDirection::Send,
+                    fabric.parameters,
+                )
+                .and_then(|config| config.id) else {
                     return Err(ExecutionFailureKind::Invalid);
                 };
                 if self.native_data.channels.contains_key(&channel)
@@ -735,14 +736,17 @@ impl Connection {
             return;
         };
         let channel = *channel;
-        let expected = crate::participant::transport::fabric_data_config(binding.parameters)
-            .filter(|_| {
-                receiver.installation.is_some_and(|installation| {
-                    self.transport
-                        .bind_rtp_data(installation, binding.parameters)
-                        .is_some()
-                })
-            });
+        let expected = crate::participant::transport::fabric_data_config(
+            pulsebeam_rtc::RtpDirection::Send,
+            binding.parameters,
+        )
+        .filter(|_| {
+            receiver.installation.is_some_and(|installation| {
+                self.transport
+                    .bind_rtp_data(installation, binding.parameters)
+                    .is_some()
+            })
+        });
         if Some(config) != expected {
             if receiver.preparation.is_some() {
                 self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);

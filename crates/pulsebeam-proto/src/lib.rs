@@ -76,14 +76,17 @@ pub mod state {
         pub fn from_track(binding: &TrackBinding) -> Option<Self> {
             use track_binding::Transport;
             match binding.transport.as_ref()? {
-                Transport::Sctp(parameters) => Some(*parameters),
+                Transport::Sctp(parameters) => parameters.instance,
                 _ => None,
             }
         }
 
-        pub fn track_binding(self) -> TrackBinding {
+        pub fn track_binding(self, clock_rate: u32) -> TrackBinding {
             TrackBinding {
-                transport: Some(track_binding::Transport::Sctp(self)),
+                transport: Some(track_binding::Transport::Sctp(SctpRtpParameters {
+                    clock_rate,
+                    instance: Some(self),
+                })),
             }
         }
     }

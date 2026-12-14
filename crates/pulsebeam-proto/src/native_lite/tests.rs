@@ -232,6 +232,52 @@ fn applied_profiles_hold_direction_carrier_format_and_packet_budget() {
 }
 
 #[test]
+fn channel_templates_are_scoped_by_direction_and_clock_not_sdp_payload_type() {
+    use crate::state::{RtcpFeedback, RtpHeaderExtensionType};
+    let mut sdp = media(1, Direction::ClientToEdge);
+    sdp.payload_type = crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE;
+    let mut browser = WebResourceBootstrap {
+        generation: 1_u64.try_into().unwrap(),
+        media_packet_bytes: 1216_u16.try_into().unwrap(),
+        profiles: vec![sdp],
+    };
+    browser
+        .profiles
+        .extend(RtpProfile::sctp_templates(1).unwrap());
+    assert!(browser.applied_profiles().is_ok());
+    for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
+        for clock in [OpaqueClock::Khz48, OpaqueClock::Khz90] {
+            let profile = browser.select_sctp(direction, clock).unwrap();
+            assert_eq!(profile.direction, direction);
+            assert_eq!(profile.format, PayloadFormat::Opaque { clock_rate: clock });
+            assert_eq!(profile.rtx_payload_type, None);
+            assert_eq!(profile.feedback, [RtcpFeedback::NackPli.as_str()]);
+            assert_eq!(profile.extension_form, ExtensionForm::TwoByte);
+            for ext in [
+                RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor,
+                RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime,
+            ] {
+                assert!(
+                    profile
+                        .header_extensions
+                        .iter()
+                        .any(|mapping| mapping.uri == ext.as_str())
+                );
+            }
+        }
+    }
+    let channel = browser.profiles[1].clone();
+    browser.profiles[1].header_extensions[0] = channel.header_extensions[1].clone();
+    assert!(browser.applied_profiles().is_err());
+    browser.profiles[1] = channel.clone();
+    browser.profiles[1].feedback.push(CCFB.into());
+    assert!(browser.applied_profiles().is_err());
+    browser.profiles[1] = channel.clone();
+    browser.profiles.push(RtpProfile { id: 6, ..channel });
+    assert!(browser.applied_profiles().is_err());
+}
+
+#[test]
 fn exact_profiles_round_trip_without_reinterpreting_direction()
 -> Result<(), Box<dyn std::error::Error>> {
     let upload = media(17, Direction::ClientToEdge);

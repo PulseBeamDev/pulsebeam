@@ -88,14 +88,19 @@ fn intent(
         }
         Some(Transport::Sctp(parameters)) if data => {
             let profile = bootstrap
-                .select_topic(direction)
+                .select_sctp(
+                    direction,
+                    parameters
+                        .clock_rate
+                        .try_into()
+                        .map_err(|_| invalid.clone())?,
+                )
                 .map_err(|_| invalid.clone())?;
-            parameters.rtp_scope().ok_or_else(|| invalid.clone())?;
+            let instance = parameters.instance.ok_or_else(|| invalid.clone())?;
+            instance.rtp_scope().ok_or_else(|| invalid.clone())?;
             (
                 profile.id,
-                binding_id
-                    .is_none()
-                    .then_some(Attachment::Sctp(*parameters)),
+                binding_id.is_none().then_some(Attachment::Sctp(instance)),
                 opaque,
             )
         }

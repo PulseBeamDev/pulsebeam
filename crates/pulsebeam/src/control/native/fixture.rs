@@ -77,15 +77,12 @@ pub(crate) fn audio_receiver_parameters() -> (wire::RtpParameters, wire::Resourc
 }
 
 pub(crate) fn sctp_binding(stream: u32) -> wire::TrackBinding {
-    wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::Sctp(
-            wire::SctpRtpInstance {
-                stream_id: stream,
-                primary: 3,
-                rtcp_sender: 99,
-            },
-        )),
+    wire::SctpRtpInstance {
+        stream_id: stream,
+        primary: 3,
+        rtcp_sender: 99,
     }
+    .track_binding(90_000)
 }
 
 pub(crate) fn execution_handoff(
