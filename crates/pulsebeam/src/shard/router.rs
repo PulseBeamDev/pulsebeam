@@ -198,9 +198,6 @@ impl FabricIngress {
 struct PublisherHop {
     route: CompiledPublisherSend,
     admissions: LiveAdmissions,
-    demand: crate::route::fabric::target_demand::Demand,
-    projection: crate::route::fabric::relay::SendProjection,
-    base_projection: crate::route::fabric::relay::BaseProjection,
 }
 
 impl Drop for PublisherHop {
@@ -1777,14 +1774,7 @@ impl ShardRuntime {
         if let Some(origin) = self.direct_source(source)
             && self.register_publisher_send(source, route, now)
         {
-            if !origin.emission().carries_video_dd() {
-                origin.export(tx, result);
-                return;
-            }
-            if tx.bind_publisher(&origin) && result.send(true).is_ok() {
-                return;
-            }
-            tx.retire_publisher();
+            origin.export(tx, result);
         } else {
             let _ = result.send(false);
         }
@@ -1828,40 +1818,8 @@ impl ShardRuntime {
         publisher_sends.push(PublisherHop {
             route,
             admissions: LiveAdmissions::default(),
-            demand: crate::route::fabric::target_demand::Demand::default(),
-            projection: crate::route::fabric::relay::SendProjection::default(),
-            base_projection: crate::route::fabric::relay::BaseProjection::default(),
         });
         true
-    }
-
-    pub(super) fn apply_publisher_demand(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        source: FabricSourceHandle,
-        route: &CompiledPublisherSend,
-        update: crate::route::fabric::target_demand::VersionedUpdate,
-    ) -> bool {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Publisher {
-            publisher_sends, ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        publisher_sends
-            .iter_mut()
-            .find(|hop| hop.route.matches(route) && hop.route.tx.is_live())
-            .is_some_and(|hop| {
-                hop.demand.apply(
-                    now,
-                    hop.route.tx.expires(),
-                    update.generation,
-                    update.update,
-                )
-            })
     }
 
     pub(super) fn retire_publisher_send(&mut self, route: &CompiledPublisherSend) -> bool {
@@ -1973,7 +1931,6 @@ impl ShardRuntime {
             .ok_or(Rejection::Binding)?;
         let FabricIngress::Publisher {
             participant,
-            publisher_sends,
             destinations,
             ..
         } = &bound.ingress
@@ -2016,9 +1973,7 @@ impl ShardRuntime {
             media.timing = timing;
         }
         if let Some(actor) = &bound.direct_publisher {
-            if destinations.is_empty()
-                && (publisher_sends.is_empty() || !actor.emission().carries_video_dd())
-            {
+            if destinations.is_empty() {
                 actor.publish(packet);
                 return Ok(None);
             }
@@ -2126,7 +2081,7 @@ impl ShardRuntime {
         ) else {
             return;
         };
-        let Ok(mut report) = bound
+        let Ok(_) = bound
             .fanout
             .offer(now, packet.arrival, packet.position, image)
         else {
@@ -2136,14 +2091,9 @@ impl ShardRuntime {
             return;
         };
         for hop in publisher_sends {
-            hop.projection.offer(
-                now,
-                &hop.route.tx,
-                &mut hop.admissions,
-                hop.demand.live(now),
-                &frozen,
-                &mut report,
-            );
+            frozen.work.enqueue(now, &mut hop.admissions, || {
+                hop.route.tx.send_live(now, frozen.packet, None)
+            });
         }
     }
 
@@ -2153,15 +2103,10 @@ impl ShardRuntime {
         sequence: u64,
         report: &mut Offers,
     ) {
-        let FabricIngress::Publisher {
-            destinations,
-            publisher_sends,
-            ..
-        } = &mut bound.ingress
-        else {
+        let FabricIngress::Publisher { destinations, .. } = &mut bound.ingress else {
             return;
         };
-        if (!destinations.is_empty() || !publisher_sends.is_empty())
+        if !destinations.is_empty()
             && let Some(frozen) = bound.fanout.transit(sequence)
         {
             for destination in destinations {
@@ -2178,29 +2123,6 @@ impl ShardRuntime {
                     })
                 });
                 report.record(outcome);
-            }
-            if !bound.fanout.emission().carries_video_dd() {
-                return;
-            }
-            for hop in publisher_sends {
-                if hop.route.tx.is_protected_base() {
-                    hop.base_projection.offer(
-                        now,
-                        &hop.route.tx,
-                        &mut hop.admissions,
-                        &frozen,
-                        report,
-                    );
-                    continue;
-                }
-                hop.projection.offer(
-                    now,
-                    &hop.route.tx,
-                    &mut hop.admissions,
-                    hop.demand.live(now),
-                    &frozen,
-                    report,
-                );
             }
         }
     }

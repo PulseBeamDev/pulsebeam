@@ -228,7 +228,7 @@ impl ParentSend {
     clippy::disallowed_types,
     reason = "single assignment per staged publisher window"
 )]
-pub(crate) struct PublisherGate(std::sync::Arc<std::sync::OnceLock<crate::fabric::Source>>);
+pub(crate) struct PublisherGate(std::sync::Arc<std::sync::OnceLock<(crate::fabric::Source, u64)>>);
 
 #[derive(Clone)]
 pub(crate) enum SendParent {
@@ -257,7 +257,7 @@ impl ParentGate {
 
     fn release_publisher(&self) {
         if let Self::Publisher(gate) = self
-            && let Some(source) = gate.0.get()
+            && let Some((source, _)) = gate.0.get()
         {
             source.request_sweep();
         }
@@ -265,7 +265,7 @@ impl ParentGate {
 
     fn is_live(&self) -> bool {
         match self {
-            Self::Publisher(gate) => gate.0.get().is_none_or(crate::fabric::Source::authorized),
+            Self::Publisher(gate) => gate.0.get().is_none_or(|(source, _)| source.authorized()),
             Self::Local(cutoff) => cutoff.is_live(),
             Self::Repair(parent) => parent.cutoff.is_live(),
             Self::Warm(fence) => fence.is_live(),
@@ -516,7 +516,19 @@ impl WanTx {
         self.class == Class::Protected
     }
 
-    pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source) -> bool {
+    pub(crate) fn update_demand(
+        &self,
+        update: crate::route::fabric::target_demand::VersionedUpdate,
+    ) {
+        if let Some(ParentGate::Publisher(gate)) = &self.parent
+            && let Some((source, ordinal)) = gate.0.get()
+            && self.is_live()
+        {
+            source.update_demand(*ordinal, update);
+        }
+    }
+
+    pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source, ordinal: u64) -> bool {
         let Some(ParentGate::Publisher(gate)) = &self.parent else {
             return false;
         };
@@ -525,7 +537,7 @@ impl WanTx {
             && self.window.emission() == source.emission().wire_profile().1
             && self.is_live()
             && source.authorized()
-            && gate.0.set(source.clone()).is_ok()
+            && gate.0.set((source.clone(), ordinal)).is_ok()
     }
 
     pub(crate) fn retire_publisher(&self) {

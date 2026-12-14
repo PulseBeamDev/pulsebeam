@@ -111,26 +111,16 @@ pub(crate) struct CompiledPublisherSend {
     pub tx: crate::link::wan_host::WanTx,
 }
 
-impl CompiledPublisherSend {
-    pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.next == other.next
-            && self.shard == other.shard
-            && self.publisher == other.publisher
-            && self.tx == other.tx
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum PublisherSendChange {
     Install(CompiledPublisherSend),
     Retire(CompiledPublisherSend),
-    Demand(CompiledPublisherSend, target_demand::VersionedUpdate),
 }
 
 impl PublisherSendChange {
     pub(crate) fn route(&self) -> &CompiledPublisherSend {
         match self {
-            Self::Install(route) | Self::Retire(route) | Self::Demand(route, _) => route,
+            Self::Install(route) | Self::Retire(route) => route,
         }
     }
 }

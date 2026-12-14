@@ -62,25 +62,22 @@ impl BaseProjection {
             .and_then(|len| OmissionRun::new(u8::try_from(len).ok()?))
     }
 
-    pub(crate) fn offer(
+    pub(crate) fn send(
         &mut self,
         now: Instant,
         tx: &WanTx,
-        admissions: &mut LiveAdmissions,
-        transit: &Transit<'_>,
-        report: &mut Offers,
+        packet: &SharedPacket,
+        proof: &PeerProof,
     ) {
-        let position = transit.packet.position;
-        if !tx.accepts_live(now, transit.packet) {
+        if !tx.accepts_live(now, packet) {
             return;
         }
-        let omitted = self.observe(position, transit.proof);
-        let image = &transit.packet.image;
-        tracing::trace!(target: "pulsebeam_protection", position, timestamp = image.header().timestamp, packet = ?transit.proof, ?omitted, "protected publisher classification");
-        if !transit.proof.is_base() {
+        let position = packet.position;
+        let omitted = self.observe(position, proof);
+        if !proof.is_base() {
             return;
         }
-
+        let image = &packet.image;
         #[cfg(feature = "sim")]
         if image.header().marker {
             crate::sim_metrics::wan_repair::select_protected_base(
@@ -89,11 +86,7 @@ impl BaseProjection {
             );
         }
         let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
-        if let Some(result) =
-            offer_live_network(admissions, tx, transit.work, transit.packet, omitted, now)
-        {
-            report.record(result);
-        }
+        tx.send_live(now, packet, omitted);
     }
 }
 
@@ -107,7 +100,6 @@ pub(crate) struct SendProjection {
 }
 
 struct PendingExclusion {
-    work: LiveWork,
     packet: SharedPacket,
     proof: PeerProof,
 }
@@ -128,18 +120,48 @@ impl SendProjection {
         transit: &Transit<'_>,
         report: &mut Offers,
     ) {
-        let position = transit.work.sequence();
-        if !tx.accepts_live(now, transit.packet) {
-            return;
+        let omitted = self.project(
+            now,
+            tx,
+            requested,
+            transit.packet,
+            transit.proof,
+            |packet, run| {
+                let Some(work) = transit.work.for_packet(packet) else {
+                    return false;
+                };
+                let Some(result) = offer_live_network(admissions, tx, work, packet, run, now)
+                else {
+                    return false;
+                };
+                report.record(result);
+                result == super::LiveOffer::Enqueued
+            },
+        );
+        report.omitted = report.omitted.saturating_add(omitted);
+    }
+
+    pub(crate) fn project(
+        &mut self,
+        now: Instant,
+        tx: &WanTx,
+        requested: Option<Projection>,
+        packet: &SharedPacket,
+        proof: &PeerProof,
+        mut emit: impl FnMut(&SharedPacket, Option<OmissionRun>) -> bool,
+    ) -> usize {
+        let position = packet.position;
+        if !tx.accepts_live(now, packet) {
+            return 0;
         }
         let fresh = self.through.is_none_or(|previous| position > previous);
         if !fresh
             && self
                 .pending
                 .iter()
-                .any(|pending| pending.work.sequence() == position)
+                .any(|pending| pending.packet.position == position)
         {
-            return;
+            return 0;
         }
         let continues = fresh
             && self.through.and_then(|last| last.checked_add(1)) == Some(position)
@@ -148,7 +170,7 @@ impl SendProjection {
                 .iter()
                 .all(|pending| pending.packet.live(now) && excludes(requested, &pending.proof));
         if !continues && fresh {
-            self.flush(now, tx, admissions, report);
+            self.flush(&mut emit);
         }
         if fresh {
             self.through = Some(position);
@@ -156,51 +178,37 @@ impl SendProjection {
 
         // An omission must be proved by a later packet in this same window.
         if fresh
-            && excludes(requested, transit.proof)
+            && excludes(requested, proof)
             && position.checked_add(1).is_some_and(|next| tx.covers(next))
             && self.pending.len() < usize::from(OmissionRun::MAX)
         {
             self.pending.push(PendingExclusion {
-                work: transit.work,
-                packet: transit.packet.clone(),
-                proof: transit.proof.clone(),
+                packet: packet.clone(),
+                proof: proof.clone(),
             });
-            return;
+            return 0;
         }
         if continues
             && let Some(run) = u8::try_from(self.pending.len())
                 .ok()
                 .and_then(OmissionRun::new)
-            && tx.accommodates_omission(position, &transit.packet.image, run)
-            && let Some(result @ super::LiveOffer::Enqueued) =
-                offer_live_network(admissions, tx, transit.work, transit.packet, Some(run), now)
+            && tx.accommodates_omission(position, &packet.image, run)
+            && emit(packet, Some(run))
         {
-            report.omitted = report.omitted.saturating_add(self.pending.len());
+            let omitted = self.pending.len();
             self.pending.clear();
-            report.record(result);
-            return;
+            return omitted;
         }
         if fresh {
-            self.flush(now, tx, admissions, report);
+            self.flush(&mut emit);
         }
-        if let Some(result) =
-            offer_live_network(admissions, tx, transit.work, transit.packet, None, now)
-        {
-            report.record(result);
-        }
+        emit(packet, None);
+        0
     }
 
-    fn flush(
-        &mut self,
-        now: Instant,
-        tx: &WanTx,
-        admissions: &mut LiveAdmissions,
-        report: &mut Offers,
-    ) {
-        for PendingExclusion { work, packet, .. } in self.pending.drain(..) {
-            if let Some(result) = offer_live_network(admissions, tx, work, &packet, None, now) {
-                report.record(result);
-            }
+    fn flush(&mut self, emit: &mut impl FnMut(&SharedPacket, Option<OmissionRun>) -> bool) {
+        for pending in self.pending.drain(..) {
+            emit(&pending.packet, None);
         }
     }
 }

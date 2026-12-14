@@ -361,6 +361,10 @@ impl LiveWork {
         })
     }
 
+    pub(super) fn for_packet(self, packet: &Packet) -> Option<Self> {
+        Self::new(self.high, packet)
+    }
+
     pub(crate) fn sequence(self) -> u64 {
         self.sequence
     }

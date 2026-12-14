@@ -1027,14 +1027,6 @@ impl ShardExecution {
                 }
             }
             PublisherSendChange::Retire(route) => self.runtime.retire_publisher_send(&route),
-            PublisherSendChange::Demand(route, demand) => self
-                .rtp_publisher_source(route.publisher)
-                .is_some_and(|(publisher, source)| {
-                    self.fabric_publisher_authorized(publisher, source)
-                        && self
-                            .runtime
-                            .apply_publisher_demand(now, source, &route, demand)
-                }),
         };
         let _ = result.send(accepted);
     }

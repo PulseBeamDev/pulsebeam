@@ -6,8 +6,8 @@ from pathlib import Path
 
 TRANSFORMS = {
     "fanout": ("src/fabric.rs",
-               ".range((Excluded(self.through), Included(self.frontier)))\n            .take(*budget)",
-               ".range((Excluded(self.through), Included(self.frontier)))\n            .take((*budget).min(1))"),
+               ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take(*budget)",
+               ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take((*budget).min(1))"),
     "materialization": ("src/control/controller.rs",
                         "let observation = match rtc_install {\n            Some(mut receipt) => InstallObservation::Rtc {",
                         "let observation = match rtc_install {\n"

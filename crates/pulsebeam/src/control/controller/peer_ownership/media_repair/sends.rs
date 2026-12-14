@@ -14,7 +14,7 @@ const MAX_REQUESTS: usize = 4096;
 
 type RequestKey = (NonZeroU32, NonZeroU64, NonZeroU64);
 pub(in crate::control::controller) enum Source {
-    Publisher(Box<crate::route::fabric::CompiledPublisherSend>),
+    Publisher(crate::link::wan_host::WanTx),
     Relay(Box<crate::route::fabric::CompiledLiveRelay>),
     Warm,
 }
@@ -36,9 +36,7 @@ impl Grant {
         demand: super::super::target_demand::Demand,
         now: Instant,
     ) {
-        use crate::route::fabric::{
-            LiveRelayChange, PublisherSendChange, target_demand::VersionedUpdate,
-        };
+        use crate::route::fabric::{LiveRelayChange, target_demand::VersionedUpdate};
         if self.parent.window.profile() != pulsebeam_core::fabric::Profile::Vp9 {
             return;
         }
@@ -50,9 +48,7 @@ impl Grant {
             update,
         };
         match self.path {
-            Source::Publisher(route) => {
-                let _ = actor.stage_publisher_send(PublisherSendChange::Demand(*route, update));
-            }
+            Source::Publisher(tx) => tx.update_demand(update),
             Source::Relay(route) => {
                 let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(*route, update));
             }

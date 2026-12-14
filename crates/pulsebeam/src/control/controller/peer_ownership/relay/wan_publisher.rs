@@ -117,7 +117,7 @@ impl PublisherSends {
             return None;
         }
         Some(Grant {
-            path: Source::Publisher(Box::new(route.clone())),
+            path: Source::Publisher(route.tx.clone()),
             parent: ParentSend {
                 cutoff: entry.cutoff.clone(),
                 window,

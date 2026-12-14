@@ -41,7 +41,18 @@ impl PeerProof {
         let Some((dd, FrameStatus::Resolved(number))) = evidence else {
             return Self::Unknown;
         };
-        let mut proof = || frames.proof(*number, dd.structure_origin);
+        Self::classify(profile, context, dd, *number, || {
+            frames.proof(*number, dd.structure_origin)
+        })
+    }
+
+    fn classify(
+        profile: Profile,
+        context: &SourceContext,
+        dd: &Qualified,
+        number: u64,
+        proof: impl FnOnce() -> Option<FrameProof>,
+    ) -> Self {
         if profile == Profile::H264 {
             let descriptor = &dd.descriptor;
             if descriptor.spatial_id() != 0 {
@@ -56,7 +67,7 @@ impl PeerProof {
             {
                 return proof().map_or(Self::Unknown, Self::Enhancement);
             }
-        } else if let Some(targets) = ProjectionEvidence::new(dd, FrameStatus::Resolved(*number))
+        } else if let Some(targets) = ProjectionEvidence::new(dd, FrameStatus::Resolved(number))
             && let Some(proof) = proof()
         {
             return Self::Targets(targets, proof);
@@ -279,6 +290,12 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn peer_proof(&self, profile: Profile, dd: &Dd) -> PeerProof {
+        PeerProof::classify(profile, &self.context, &dd.qualified, dd.frame, || {
+            Some(dd.proof.clone())
+        })
+    }
+
     pub(super) fn has_gap_before(&self, packet: &Packet) -> bool {
         self.seen
             .highest()

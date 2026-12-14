@@ -36,7 +36,9 @@ use crate::{
     link::wan_host::WanTx,
     route::fabric::{
         local::{DD_REORDER_WAIT, Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
+        relay::{BaseProjection, SendProjection},
         subscriber::Subscriber as Grant,
+        target_demand::{Demand, VersionedUpdate},
     },
 };
 
@@ -345,13 +347,29 @@ impl Source {
         }
     }
 
+    pub(crate) fn update_demand(&self, ordinal: u64, update: VersionedUpdate) {
+        if let Some(lifecycle) = self.0.lifecycle.upgrade() {
+            let _ = lifecycle
+                .queue
+                .try_send(Change::Demand(self.0.key, ordinal, update));
+        }
+    }
+
     pub(crate) fn export(&self, tx: WanTx, result: oneshot::Sender<bool>) {
         let Some(lifecycle) = self.0.lifecycle.upgrade() else {
             let _ = result.send(false);
             return;
         };
+        let projection = if tx.is_protected_base() {
+            LinkProjection::Base(BaseProjection::default())
+        } else if self.profile() == Profile::Vp9 {
+            LinkProjection::Selected(Demand::default(), SendProjection::default())
+        } else {
+            LinkProjection::Whole
+        };
         let branch = LinkBranch {
             source: self.clone(),
+            projection,
             tx,
             result: Some(result),
         };
@@ -1012,15 +1030,45 @@ impl LifecycleSender {
 
 enum Change {
     Install(Installed),
+    Demand(SourceKey, u64, VersionedUpdate),
     RetireSource(SourceKey),
     RetireMatch(Match),
     Sweep,
 }
 
+enum LinkProjection {
+    Whole,
+    Base(BaseProjection),
+    Selected(Demand, SendProjection),
+}
+
 struct LinkBranch {
     source: Source,
+    projection: LinkProjection,
     tx: WanTx,
     result: Option<oneshot::Sender<bool>>,
+}
+
+impl LinkBranch {
+    fn send(&mut self, now: Instant, packet: &SharedPacket, proof: &PeerProof) {
+        let tx = &self.tx;
+        match &mut self.projection {
+            LinkProjection::Whole => {
+                tx.send_live(now, packet, None);
+            }
+            LinkProjection::Base(base) => base.send(now, tx, packet, proof),
+            LinkProjection::Selected(demand, projection) => {
+                projection.project(
+                    now,
+                    tx,
+                    demand.live(now),
+                    packet,
+                    proof,
+                    |image, omitted| tx.send_live(now, image, omitted),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for LinkBranch {
@@ -1077,7 +1125,7 @@ impl Installed {
         }
     }
 
-    fn activate(&mut self) -> bool {
+    fn activate(&mut self, ordinal: u64) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
                 if !authority.finish_install(InstallState::Installed) {
@@ -1087,7 +1135,7 @@ impl Installed {
                 true
             }
             Self::Link(branch) => {
-                branch.tx.bind_publisher(&branch.source)
+                branch.tx.bind_publisher(&branch.source, ordinal)
                     && branch
                         .result
                         .take()
@@ -1106,16 +1154,17 @@ struct Fanout {
     packet: SharedPacket,
     projected: u64,
     dd: Option<Arc<Dd>>,
+    peer: Option<PeerProof>,
     frontier: u64,
     through: u64,
     gap: bool,
 }
 
 impl Fanout {
-    fn advance(&mut self, publication: &Publication, budget: &mut usize) -> bool {
+    fn advance(&mut self, publication: &mut Publication, budget: &mut usize) -> bool {
         for (&ordinal, route) in publication
             .matches
-            .range((Excluded(self.through), Included(self.frontier)))
+            .range_mut((Excluded(self.through), Included(self.frontier)))
             .take(*budget)
         {
             *budget = budget.saturating_sub(1);
@@ -1123,7 +1172,14 @@ impl Fanout {
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out } => (authority, out),
                 Installed::Link(branch) => {
-                    branch.tx.send_live(Instant::now(), &self.packet, None);
+                    let proof = self.peer.get_or_insert_with(|| {
+                        self.dd.as_ref().map_or(PeerProof::Unknown, |dd| {
+                            publication
+                                .history
+                                .peer_proof(publication.source.profile(), dd)
+                        })
+                    });
+                    branch.send(Instant::now(), &self.packet, proof);
                     continue;
                 }
             };
@@ -1215,6 +1271,15 @@ impl Driver {
     fn change(&mut self, change: Change) {
         match change {
             Change::Install(route) => self.install(route),
+            Change::Demand(source, ordinal, update) => {
+                if let Some(Installed::Link(branch)) = self.sources.get_mut(&source)
+                    .and_then(|publication| publication.matches.get_mut(&ordinal))
+                    && let LinkProjection::Selected(demand, _) = &mut branch.projection
+                    && branch.tx.is_live()
+                {
+                    demand.apply(Instant::now(), branch.tx.expires(), update.generation, update.update);
+                }
+            }
             Change::RetireSource(source) => self.retire_source(source),
             Change::RetireMatch(authority) => {
                 if let Some(publication) = self.sources.get_mut(&authority.0.source.0.key)
@@ -1276,9 +1341,8 @@ impl Driver {
         }
         let installed = publication.matches.entry(ordinal).or_insert(route);
         self.branches = self.branches.saturating_add(1);
-        if installed.activate() {
-            self.frontier = ordinal;
-        } else {
+        self.frontier = ordinal;
+        if !installed.activate(ordinal) {
             publication.remove(ordinal, &mut self.branches);
         }
     }
@@ -1447,6 +1511,7 @@ impl Driver {
             packet,
             projected,
             dd: dd.map(Arc::new),
+            peer: None,
             frontier,
             through: 0,
             gap,
@@ -1457,11 +1522,15 @@ impl Driver {
         let Some(fanout) = self.fanout.as_mut() else {
             return true;
         };
-        if self.sources.get(&fanout.source).is_some_and(|publication| {
-            publication.source.is_live()
-                && fanout.packet.live(Instant::now())
-                && !fanout.advance(publication, budget)
-        }) {
+        if self
+            .sources
+            .get_mut(&fanout.source)
+            .is_some_and(|publication| {
+                publication.source.is_live()
+                    && fanout.packet.live(Instant::now())
+                    && !fanout.advance(publication, budget)
+            })
+        {
             return false;
         }
         self.fanout = None;
