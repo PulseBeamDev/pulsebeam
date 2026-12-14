@@ -100,6 +100,7 @@ struct Receive {
 
 struct LiveInstallation {
     source: WanSourceWindow,
+    publication: Option<crate::fabric::Import>,
     rtx: Option<NonZeroU32>,
     canonical_ingress: NetworkId,
     children: Vec<LiveNetworkChild>,
@@ -759,6 +760,33 @@ impl Links {
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;
+        let publication = if window.profile() == fabric::Profile::Opus {
+            let existing = self
+                .wan
+                .values()
+                .flat_map(|peer| peer.receives.values())
+                .filter(|receive| {
+                    now < receive.expires() && receive.bindings.iter().any(|(_, tx)| tx.is_live())
+                })
+                .filter_map(|receive| receive.live.as_ref())
+                .find(|live| {
+                    live.source.room == source.room
+                        && live.source.origin == source.origin
+                        && live.source.publisher == publisher
+                        && (source.origin.is_some() || live.canonical_ingress == canonical_ingress)
+                });
+            Some(match existing {
+                Some(live) => live.publication.clone().ok_or(BindError::Closed)?,
+                None => {
+                    let worker = addresses.first().ok_or(BindError::Closed)?.shard().index();
+                    let control = self.publications.get(worker).ok_or(BindError::Closed)?;
+                    crate::fabric::Import::new(control, publisher.publication, publisher.emission)
+                        .ok_or(BindError::Capacity)?
+                }
+            })
+        } else {
+            None
+        };
         let bindings = self.bind_wan_locals(&addresses)?;
         let commands = &self.wan.get(&network).ok_or(BindError::Closed)?.commands;
         let built = addresses
@@ -784,7 +812,14 @@ impl Links {
                 Ok(ChildInstall {
                     child,
                     tx: tx.clone(),
-                    receipt: stage_child(child, commands.live_binding(window, cutoff)),
+                    receipt: stage_child(
+                        child,
+                        commands.live_binding(
+                            window,
+                            cutoff,
+                            publication.as_ref().map(|owner| owner.publisher().source()),
+                        ),
+                    ),
                 })
             })
             .collect::<Result<Vec<_>, BindError>>();
@@ -809,6 +844,7 @@ impl Links {
         if let Err(error) = peer.commands.try_send(ReceiveCommand::Live {
             expires,
             deadline: deadline.clone(),
+            publication: publication.clone(),
             timing: source.window_timing(),
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
             rtx,
@@ -828,6 +864,7 @@ impl Links {
                 pending: Some(installed),
                 live: Some(LiveInstallation {
                     source,
+                    publication,
                     rtx,
                     path,
                     canonical_ingress,

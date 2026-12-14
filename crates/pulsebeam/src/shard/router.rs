@@ -156,7 +156,6 @@ enum FabricIngress {
         children: Vec<NetworkChild>,
         media_repairs: Vec<NetworkMediaRepair>,
         last_ingress: NonZeroU64,
-        members: Vec<ParticipantHandle>,
         wan_transit: bool,
         relays: LiveRelays,
     },
@@ -174,20 +173,17 @@ impl FabricIngress {
         }
     }
 
-    fn retain_members(&mut self, authorized: impl Fn(ParticipantHandle) -> bool) {
-        match self {
-            Self::Network {
-                members, children, ..
-            } => {
-                let before = members.len();
-                members.retain(|member| authorized(*member));
-                if before != members.len() && members.is_empty() {
-                    for child in children {
-                        child.binding.cutoff.fence();
-                    }
-                }
+    fn fence_unused_import(&self, empty: bool) {
+        if empty
+            && let Self::Network {
+                children,
+                wan_transit: false,
+                ..
+            } = self
+        {
+            for child in children {
+                child.binding.cutoff.fence();
             }
-            Self::Publisher { .. } | Self::Shard { .. } => {}
         }
     }
 
@@ -430,6 +426,33 @@ impl ShardRuntime {
             .into_iter()
             .flat_map(|track| track.subscriptions.iter())
             .map(|entry| entry.destination)
+    }
+
+    pub(super) fn imported_source(&self, track: TrackHandle) -> Option<&crate::fabric::Source> {
+        let source = self.fabric_source_for_track(track)?;
+        let FabricIngress::Network { children, .. } = &self.fabric_sources.get(&source)?.ingress
+        else {
+            return None;
+        };
+        children
+            .iter()
+            .find(|child| child.binding.cutoff.is_live())?
+            .binding
+            .source
+            .as_ref()
+    }
+
+    pub(super) fn fabric_grants(
+        &self,
+        track: TrackHandle,
+        destination: ParticipantHandle,
+    ) -> impl Iterator<Item = &Subscriber> {
+        self.tracks
+            .get(track)
+            .into_iter()
+            .flat_map(|track| &track.subscriptions)
+            .filter(move |entry| entry.destination == destination && entry.subscriber.is_live())
+            .map(|entry| &entry.subscriber)
     }
 
     pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
@@ -779,7 +802,8 @@ impl ShardRuntime {
                         && window.ssrc().get().to_be_bytes() == child.ingress.key.to_bytes()
                 },
             )
-            || (subscribers.is_empty() && !(plan.wan_transit && child.window.is_some()))
+            || (!subscribers.iter().any(|entry| entry.subscriber.is_live())
+                && !(plan.wan_transit && child.window.is_some()))
             || subscribers.len() > MAX_BRANCHES
         {
             return None;
@@ -811,7 +835,6 @@ impl ShardRuntime {
                 sequence_anchor,
                 children,
                 last_ingress,
-                members,
                 ..
             } = &mut source.ingress
             else {
@@ -825,9 +848,16 @@ impl ShardRuntime {
                 || children
                     .iter()
                     .any(|member| member.spec.window.is_some() != child.window.is_some())
-                || members.len() != destinations().count()
-                || !destinations().all(|member| members.contains(&member))
-                || (child.window.is_none() || !child.emission.supports_wan_video_projection())
+                || children
+                    .iter()
+                    .filter(|entry| entry.binding.cutoff.is_live())
+                    .any(|entry| match (&entry.binding.source, &binding.source) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !a.same_installation(b),
+                        _ => true,
+                    })
+                || binding.source.is_none()
+                    && (child.window.is_none() || !child.emission.supports_wan_video_projection())
                     && !destinations().all(|member| source.fanout.branch_for(member).is_some())
             {
                 return None;
@@ -852,7 +882,7 @@ impl ShardRuntime {
                 return None;
             }
             let mut fanout = SourceFanout::new(child.emission);
-            for interest in subscribers.clone() {
+            for interest in subscribers.clone().filter(|_| binding.source.is_none()) {
                 fanout.install_subscriber(
                     interest.destination,
                     child.emission,
@@ -878,7 +908,6 @@ impl ShardRuntime {
                         }],
                         media_repairs: Vec::new(),
                         last_ingress: NonZeroU64::MIN,
-                        members: destinations().collect(),
                         wan_transit: plan.wan_transit,
                         relays: LiveRelays::default(),
                     },
@@ -900,6 +929,19 @@ impl ShardRuntime {
         let source = self.tracks.get(target)?.media.fabric()?;
         let bound = self.fabric_sources.get(&source)?;
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
+    }
+
+    #[cfg(feature = "sim")]
+    pub(super) fn transit_source(&self, source: FabricSourceHandle) -> bool {
+        self.fabric_sources.get(&source).is_some_and(|bound| {
+            matches!(
+                &bound.ingress,
+                FabricIngress::Network {
+                    wan_transit: true,
+                    ..
+                }
+            )
+        })
     }
 
     pub(super) fn is_windowed_network_fabric_source(&self, source: FabricSourceHandle) -> bool {
@@ -1009,8 +1051,6 @@ impl ShardRuntime {
         let FabricIngress::Network {
             children,
             media_repairs,
-            members,
-            wan_transit,
             ..
         } = &mut source.ingress
         else {
@@ -1020,7 +1060,6 @@ impl ShardRuntime {
             || source.fanout.has_media_position(child.position)
             || !lifetime.is_live()
             || now >= child.expires
-            || (members.is_empty() && !*wan_transit)
             || !children
                 .iter()
                 .any(|parent| parent.spec == child.parent && parent.binding.cutoff.is_live())
@@ -1125,7 +1164,6 @@ impl ShardRuntime {
             .ok_or(Rejection::Binding)?;
         let FabricIngress::Network {
             children,
-            members,
             wan_transit,
             media_repairs,
             relays,
@@ -1143,15 +1181,15 @@ impl ShardRuntime {
             })
             .ok_or(Rejection::Binding)?;
         let input = child.spec;
-        if members.is_empty() && !(*wan_transit && input.window.is_some()) {
-            return Err(Rejection::Binding);
-        }
         let parent = image.parent().ok_or(Rejection::Binding)?;
         if input.window != Some(parent.window)
             || child.binding.cutoff.id() != parent.cutoff.id()
             || !image.live(now)
         {
             return Err(Rejection::Binding);
+        }
+        if child.binding.source.is_some() && !*wan_transit {
+            return Ok(Offers::default());
         }
         let admission = bound.fanout.offer_import(now, child.ingress, image);
         let (sequence, mut report) = match admission {
@@ -1257,9 +1295,11 @@ impl ShardRuntime {
                 }
                 return false;
             }
-            source
-                .ingress
-                .retain_members(|destination| destination != participant);
+            source.ingress.fence_unused_import(
+                self.tracks
+                    .get(source.track)
+                    .is_none_or(|track| track.subscriptions.is_empty()),
+            );
             source
                 .fanout
                 .retain_destinations(|destination| destination != participant);
@@ -1302,7 +1342,7 @@ impl ShardRuntime {
     pub(super) fn change_fabric_interests(
         &mut self,
         track: TrackHandle,
-        revoke: &[ParticipantHandle],
+        revoke: &[(ParticipantHandle, crate::route::fabric::subscriber::Target)],
         subscribe: &[(ParticipantHandle, Subscriber)],
         generation: u64,
     ) {
@@ -1311,20 +1351,19 @@ impl ShardRuntime {
         };
         bound
             .subscriptions
-            .retain(|entry| !revoke.contains(&entry.destination));
+            .retain(|entry| !revoke.contains(&(entry.destination, entry.subscriber.target())));
+        let revoked = |destination| revoke.iter().any(|(removed, _)| *removed == destination);
         // Fence revoked branches even when the same connection subscribes again in this turn.
         for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
             if let Some(source) = self.fabric_sources.get_mut(&key) {
                 self.subscriber_bindings
-                    .unbind_source(key, &source.fanout, |destination| {
-                        revoke.contains(&destination)
-                    });
+                    .unbind_source(key, &source.fanout, revoked);
                 source
                     .ingress
-                    .retain_members(|destination| !revoke.contains(&destination));
+                    .fence_unused_import(bound.subscriptions.is_empty());
                 source
                     .fanout
-                    .retain_destinations(|destination| !revoke.contains(&destination));
+                    .retain_destinations(|destination| !revoked(destination));
             }
         }
         for (destination, subscriber) in subscribe {
@@ -1332,7 +1371,7 @@ impl ShardRuntime {
                 || bound
                     .subscriptions
                     .iter()
-                    .any(|entry| entry.destination == *destination)
+                    .any(|entry| entry.subscriber.target() == subscriber.target())
             {
                 continue;
             }
@@ -1356,38 +1395,29 @@ impl ShardRuntime {
             };
             if let FabricIngress::Network {
                 wan_transit,
-                members,
                 children,
                 emission,
                 ..
             } = &mut source.ingress
             {
-                if plan.is_some() {
+                if plan.is_some() && children.iter().all(|child| child.binding.source.is_none()) {
                     for interest in &track.subscriptions {
-                        let member = interest.destination;
                         if interest.subscriber.is_live()
-                            && !members.contains(&member)
-                            && source
-                                .fanout
-                                .install_subscriber(
-                                    member,
-                                    *emission,
-                                    None,
-                                    interest.subscriber.clone(),
-                                )
-                                .is_some()
+                            && source.fanout.branch_for(interest.destination).is_none()
                         {
-                            members.push(member);
+                            let _ = source.fanout.install_subscriber(
+                                interest.destination,
+                                *emission,
+                                None,
+                                interest.subscriber.clone(),
+                            );
                         }
                     }
                 }
-                let permitted = plan.is_some_and(|plan| plan.wan_transit);
-                if *wan_transit && !permitted && members.is_empty() {
-                    for child in children {
-                        child.binding.cutoff.fence();
-                    }
-                }
-                *wan_transit = permitted;
+                *wan_transit = plan.is_some_and(|plan| plan.wan_transit);
+                source
+                    .ingress
+                    .fence_unused_import(track.subscriptions.is_empty());
             }
             if let FabricIngress::Publisher { destinations, .. } = &mut source.ingress {
                 destinations.retain(|destination| {
@@ -1757,7 +1787,9 @@ impl ShardRuntime {
                     subscriptions_through,
                     ..
                 } => since > *subscriptions_through,
-                FabricIngress::Network { members, .. } => !members.contains(&destination),
+                FabricIngress::Network { children, .. } => {
+                    children.iter().any(|child| child.binding.source.is_some())
+                }
                 FabricIngress::Publisher { .. } => false,
             }
         {

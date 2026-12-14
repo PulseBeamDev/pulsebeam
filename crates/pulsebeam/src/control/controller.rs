@@ -759,10 +759,12 @@ impl ControllerActor {
         links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
         ports: Vec<pulsebeam_link::PortId>,
         writers: Vec<pulsebeam_link::LinkTx<crate::shard::worker::ShardFrame>>,
+        publications: Vec<crate::fabric::Control>,
         origin: pulsebeam_runtime::time::Instant,
     ) {
         let mut links = super::link::Links::new(links, ports, origin);
         links.set_wan_writers(writers);
+        links.publications = publications;
         self.links = Some(links);
     }
 

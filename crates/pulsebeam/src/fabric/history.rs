@@ -96,11 +96,19 @@ pub(crate) struct Measurement {
     pub(crate) sample: DecodeTargetSample,
 }
 
+struct RepairRange {
+    missing: std::ops::Range<u64>,
+    frontier: u64,
+    parent: pulsebeam_link::BindingId,
+    expires: pulsebeam_runtime::time::Instant,
+}
+
 /// The forwarding frontier never rewinds. The bounded ledger distinguishes
 /// new late observations from same-position replays without retaining images.
 #[derive(Default)]
 pub(super) struct History {
     seen: Receipts<64>,
+    repairs: std::collections::VecDeque<RepairRange>,
     context: SourceContext,
     frames: Frames,
     pending: Measurement,
@@ -117,19 +125,55 @@ impl History {
     pub(super) fn observe(
         &mut self,
         packet: &Packet,
+        frontier: &mut u64,
         export_proof: bool,
         feedback: Option<&RefreshSignal>,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
-        let late = self.seen.highest().is_some_and(|high| position <= high);
-        if !self.seen.record(position) {
-            return Err(());
-        }
+        let high = self.seen.highest();
+        let late = high.is_some_and(|high| position <= high);
         let raw = packet
             .image
             .extensions()
             .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
             .map(|ext| ext.value);
+        // A whole-stream repair may fill an already projected hole, never rewind
+        // descriptor evidence or make a replacement eligible for old media.
+        if let Some(parent) = packet.parent()
+            && raw.is_none()
+        {
+            if late && parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly {
+                let range = self
+                    .repairs
+                    .iter()
+                    .find(|range| {
+                        range.missing.contains(&position)
+                            && range.parent == parent.cutoff.id()
+                            && parent.expires <= range.expires
+                    })
+                    .ok_or(())?;
+                *frontier = (*frontier).min(range.frontier);
+                return self.seen.record(position).then_some(None).ok_or(());
+            }
+            if let Some(start) = high.and_then(|high| high.checked_add(1))
+                && start < position
+                && parent.omitted.is_none()
+                && parent.window.contains(start)
+            {
+                if self.repairs.len() == super::REORDER_PACKETS {
+                    self.repairs.pop_front();
+                }
+                self.repairs.push_back(RepairRange {
+                    missing: start..position,
+                    frontier: *frontier,
+                    parent: parent.cutoff.id(),
+                    expires: parent.expires,
+                });
+            }
+        }
+        if !self.seen.record(position) {
+            return Err(());
+        }
         if late {
             if let Ok(Some(qualified)) = self.context.qualify(position, raw) {
                 self.frames.observe_late(position, &qualified);

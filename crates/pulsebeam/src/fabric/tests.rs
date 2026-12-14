@@ -321,13 +321,22 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         0,
     )
     .unwrap();
-    let imported = |position, cutoff, age: std::time::Duration| {
+    let association = link.reserve_network_id().unwrap();
+    use pulsebeam_link::FabricPurpose::{Live, RepairOnly};
+    let imported = |position, cutoff, age: std::time::Duration, purpose| {
         let local = packet(position, None);
         Packet::imported(
             local.image.clone(),
             local.position,
             local.arrival,
             Parent {
+                ingress: pulsebeam_link::FabricIngress {
+                    association,
+                    key: pulsebeam_link::NodeRouteKey::from_bytes(
+                        window.ssrc().get().to_be_bytes(),
+                    ),
+                    purpose,
+                },
                 window,
                 cutoff,
                 expires: local.arrival + age,
@@ -338,13 +347,13 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         .into()
     };
     let (binding, first) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE));
+    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE, Live));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     link.unbind(binding);
     let (_, next) = link.bind_send(destination()).unwrap();
     let parent = next.cutoff().unwrap();
-    publisher.publish(imported(head, parent.clone(), MAX_AGE));
+    publisher.publish(imported(head, parent.clone(), MAX_AGE, Live));
     turn(&mut service);
     assert_eq!(
         stable.try_receive().unwrap().packet.position,
@@ -353,16 +362,47 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     assert!(stable.try_receive().is_none());
 
     let short = std::time::Duration::from_millis(1);
-    publisher.publish(imported(head + 2, parent.clone(), short));
+    publisher.publish(imported(head + 2, parent.clone(), short, Live));
     turn(&mut service);
     pulsebeam_runtime::time::sleep(short).await;
-    publisher.publish(imported(head + 1, parent, MAX_AGE));
+    publisher.publish(imported(head + 1, parent.clone(), MAX_AGE, Live));
     turn(&mut service);
     assert_eq!(
         stable.try_receive().unwrap().packet.position,
         u64::from(head + 1)
     );
     assert!(stable.try_receive().is_none());
+
+    publisher.publish(imported(head + 3, parent.clone(), MAX_AGE, Live));
+    turn(&mut service);
+    let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _late_match = install(&late_sink);
+    pulsebeam_runtime::time::sleep(DD_REORDER_WAIT).await;
+    turn(&mut service);
+    assert_eq!(
+        stable.try_receive().unwrap().packet.position,
+        u64::from(head + 3)
+    );
+
+    let (_, unrelated) = link.bind_send(destination()).unwrap();
+    publisher.publish(imported(
+        head + 2,
+        unrelated.cutoff().unwrap(),
+        short,
+        RepairOnly,
+    ));
+    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE, RepairOnly));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    publisher.publish(imported(head + 2, parent.clone(), short, RepairOnly));
+    publisher.publish(imported(head + 2, parent, short, Live));
+    turn(&mut service);
+    assert_eq!(
+        stable.try_receive().unwrap().packet.position,
+        u64::from(head + 2)
+    );
+    assert!(stable.try_receive().is_none());
+    assert!(late.try_receive().is_none());
 }
 
 #[test]

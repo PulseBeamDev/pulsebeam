@@ -150,6 +150,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             position,
             now,
             crate::fabric::Parent {
+                ingress: child.ingress,
                 expires: now + std::time::Duration::from_millis(50),
                 window,
                 cutoff,

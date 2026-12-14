@@ -205,10 +205,7 @@ pub(crate) enum ShardFrame {
     Fabric(crate::route::fabric::ShardOffer),
     FabricRefresh(crate::route::fabric::ShardBinding),
     WanFeedback(Box<crate::link::wan_host::FeedbackRequest>),
-    FabricWanImage {
-        ingress: pulsebeam_link::FabricIngress,
-        image: crate::fabric::SharedPacket,
-    },
+    FabricWanImage(crate::fabric::SharedPacket),
 }
 
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
@@ -312,7 +309,7 @@ pub(crate) fn send_link_frame(
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
-        ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => return false,
+        ShardFrame::FabricWanImage(_) | ShardFrame::WanFeedback(_) => return false,
         ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
@@ -343,7 +340,7 @@ pub(super) fn bind_received_frame(
                 && binding.destination.shard() != shard
                 && received.tag == shard_tag(shard)
         }
-        ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => false,
+        ShardFrame::FabricWanImage(_) | ShardFrame::WanFeedback(_) => false,
         ShardFrame::Ingress { .. } => true,
     }
 }
@@ -640,11 +637,11 @@ impl ShardWorker {
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
         for mut received in self.frame_batch.drain(..) {
             match received.packet {
-                ShardFrame::FabricWanImage { ingress, image } => {
+                ShardFrame::FabricWanImage(image) => {
                     if let Some(address) = crate::link::delivery_address(received.tag)
                         .filter(|address| address.shard() == self.router.shard_id)
                     {
-                        self.core.on_network_fabric(address, ingress, now, image);
+                        self.core.on_network_fabric(address, now, image);
                     }
                     continue;
                 }

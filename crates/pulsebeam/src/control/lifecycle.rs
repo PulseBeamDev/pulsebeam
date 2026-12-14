@@ -272,6 +272,13 @@ impl DesiredTrackState {
     fn direct_rtp(&self, receiver: BoundParticipantLocation) -> bool {
         is_direct_rtp(&self.track, self.origin, receiver)
     }
+
+    fn receiver_grants(&self, location: BoundParticipantLocation) -> bool {
+        location.native_rtc
+            && (self.direct_rtp(location)
+                || (self.origin.is_none() && matches!(self.track, Track::Audio(_))))
+    }
+
     fn direct_whep_locations(&self) -> impl Iterator<Item = BoundParticipantLocation> + '_ {
         self.bindings
             .iter()
@@ -1696,7 +1703,7 @@ impl TrackLifecycle {
                 .iter()
                 .filter_map(|id| desired.locations.get(id))
             {
-                if !location.native_rtc || !desired.direct_rtp(*location) {
+                if !desired.receiver_grants(*location) {
                     current.insert(location.connection.into());
                 }
             }
@@ -1749,9 +1756,10 @@ impl TrackLifecycle {
             .filter(move |(connection, _)| {
                 let subscriber = Subscriber::Connection(*connection);
                 desired.bindings.contains(&subscriber)
-                    && desired.locations.get(&subscriber).is_some_and(|location| {
-                        location.native_rtc && desired.direct_rtp(*location)
-                    })
+                    && desired
+                        .locations
+                        .get(&subscriber)
+                        .is_some_and(|location| desired.receiver_grants(*location))
             })
             .map(|(connection, reference)| Target {
                 connection,

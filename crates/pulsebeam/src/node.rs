@@ -882,6 +882,7 @@ impl NodeBuilder {
         };
 
         let mut view_writers = Vec::with_capacity(shard_count);
+        let mut publications = Vec::with_capacity(shard_count);
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -919,6 +920,7 @@ impl NodeBuilder {
                 shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER)?,
             );
 
+            publications.push(fabric.clone());
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let udp_sock = udp_sock.activate()?;
@@ -982,7 +984,7 @@ impl NodeBuilder {
         if let Some(peer) = self.sim_ownership_peer.as_ref() {
             controller.set_sim_ownership_peer(peer.clone());
         }
-        controller.set_links(links, frame_ports, frame_txs, clock_origin);
+        controller.set_links(links, frame_ports, frame_txs, publications, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }

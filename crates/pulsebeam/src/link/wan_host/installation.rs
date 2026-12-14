@@ -46,8 +46,10 @@ impl Commands {
         &self,
         window: Window,
         cutoff: pulsebeam_link::BindingCutoff,
+        source: Option<crate::fabric::Source>,
     ) -> LiveBinding {
         LiveBinding {
+            source,
             cutoff,
             feedback: crate::route::fabric::network_repair::supports_media_refresh(
                 window.profile(),
@@ -130,6 +132,7 @@ impl RepairUpstream {
 }
 
 pub(crate) struct LiveBinding {
+    pub source: Option<crate::fabric::Source>,
     pub cutoff: pulsebeam_link::BindingCutoff,
     feedback: Option<pulsebeam_queue::Sender<Command>>,
 }
@@ -147,6 +150,7 @@ impl LiveBinding {
     #[cfg(test)]
     pub(crate) fn without_refresh(cutoff: pulsebeam_link::BindingCutoff) -> Self {
         Self {
+            source: None,
             cutoff,
             feedback: None,
         }
@@ -223,6 +227,7 @@ impl From<ReceiveCommand> for Command {
 
 pub(crate) enum ReceiveCommand {
     Live {
+        publication: Option<crate::fabric::Import>,
         expires: Instant,
         deadline: Option<wan::LiveDeadline>,
         timing: Option<crate::route::fabric::WindowTiming>,
@@ -403,6 +408,7 @@ impl WanHost {
         }
         let (result, report) = match command {
             ReceiveCommand::Live {
+                publication,
                 expires,
                 deadline,
                 timing,
@@ -420,6 +426,7 @@ impl WanHost {
                 let result = self
                     .stage_live_receive(now, expires, deadline, timing, destinations, activity)
                     .map(|mut route| {
+                        route.publication = publication;
                         route.repair = rtx.map(super::ReceiveRepair::new);
                         Route::Live(Box::new(route), receipts)
                     });

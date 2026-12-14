@@ -104,8 +104,8 @@ async fn prove_regional_lanes() {
     };
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], vec![], origin);
-    router.set_links(router_links, vec![port], vec![], origin);
+    edge.set_links(link_control(origin), vec![], vec![], vec![], origin);
+    router.set_links(router_links, vec![port], vec![], vec![], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -237,8 +237,7 @@ async fn prove_regional_lanes() {
     assert_eq!(mailbox.try_recv_batch(&mut received, 1), 1);
     assert!(matches!(
         received.pop().unwrap().packet,
-        ShardFrame::FabricWanImage { ingress, image } if ingress.association == expected_ingress
-            && image.parent().is_some_and(|p| p.window == window) && image.position == window.start() && image.image.same_content(&packet)
+        ShardFrame::FabricWanImage(image) if image.parent().is_some_and(|p| p.ingress.association == expected_ingress && p.window == window) && image.position == window.start() && image.image.same_content(&packet)
     ));
 
     assert!(edge_control.is_ready() && router_control.is_ready());

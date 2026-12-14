@@ -361,8 +361,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut frames = Vec::new();
     assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image }
-        if ingress == child.ingress && image.parent().is_some_and(|p| p.window == live_window)
+        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
+        if image.parent().is_some_and(|p| p.ingress == child.ingress && p.window == live_window)
             && image.position == start && image.image.same_content(&packet))
     );
 
@@ -402,20 +402,20 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         loop {
             assert!(mailbox.readable().await);
             mailbox.try_recv_batch(&mut frames, 1);
-            let ShardFrame::FabricWanImage { ingress, image } = frames.pop().unwrap().packet else {
+            let ShardFrame::FabricWanImage(image) = frames.pop().unwrap().packet else {
                 panic!("media expected");
             };
             if image.position == start + 1 {
-                break (ingress, image);
+                break image;
             }
             assert_eq!(image.position, start + 2);
         }
     })
     .await
     .unwrap();
-    assert_eq!(repaired.0, child.ingress);
-    assert_eq!(repaired.1.parent().unwrap().window, live_window);
-    assert!(repaired.1.image.same_content(&expected));
+    assert_eq!(repaired.parent().unwrap().ingress, child.ingress);
+    assert_eq!(repaired.parent().unwrap().window, live_window);
+    assert!(repaired.image.same_content(&expected));
 
     assert!(live_cutoff.is_live());
 
@@ -681,7 +681,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(mailbox.try_recv_batch(&mut frames, 2), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
+        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
         if image.parent().is_some_and(|p| p.window == replacement_window) && image.position == start)
     );
     links.close_peer(peer);

@@ -121,6 +121,7 @@ impl ReceiveActivity {
 }
 
 struct LiveReceive {
+    publication: Option<crate::fabric::Import>,
     window: Staged<Window>,
     projection_selected: bool,
     last_pli: Option<Instant>,
@@ -338,6 +339,7 @@ impl WanHost {
             deadline.clone(),
         )?;
         Ok(LiveReceive {
+            publication: None,
             window: staged,
             projection_selected: protected,
             last_pli: None,
@@ -943,8 +945,14 @@ impl WanHost {
         let deadline = Instant::from_std(image.expires);
         let expiry = deadline.saturating_duration_since(self.origin);
         let expires = LinkTime::from_nanos(u64::try_from(expiry.as_nanos()).unwrap_or(u64::MAX));
-        let handoff = |tx: &LinkTx<ShardFrame>, ingress, window, cutoff, capture| {
+        let handoff = |tx: &LinkTx<ShardFrame>,
+                       ingress,
+                       window,
+                       cutoff,
+                       capture,
+                       publication: Option<&crate::fabric::Import>| {
             let parent = crate::fabric::Parent {
+                ingress,
                 window,
                 cutoff,
                 expires: deadline,
@@ -953,15 +961,12 @@ impl WanHost {
             };
             let primary =
                 crate::fabric::Packet::imported(packet.clone(), image.position, arrival, parent);
-            tx.try_send_received(
-                ShardFrame::FabricWanImage {
-                    ingress,
-                    image: primary.into(),
-                },
-                observed,
-                expires,
-            )
-            .is_ok()
+            let primary: crate::fabric::SharedPacket = primary.into();
+            if let Some(publication) = publication {
+                publication.publisher().publish(primary.clone());
+            }
+            tx.try_send_received(ShardFrame::FabricWanImage(primary), observed, expires)
+                .is_ok()
         };
         match spec.purpose {
             Purpose::Live => {
@@ -1007,16 +1012,22 @@ impl WanHost {
                     .timing
                     .and_then(|timing| timing.capture_for(image.position, &packet));
                 let mut complete = true;
+                let mut publication = route.publication.as_ref();
                 for destination in &route.destinations {
-                    complete &= destination.tx.cutoff().is_some_and(|cutoff| {
-                        handoff(
-                            &destination.tx,
-                            destination.child.ingress,
-                            image.route.descriptor(),
-                            cutoff,
-                            capture,
-                        )
-                    });
+                    complete &= destination
+                        .tx
+                        .cutoff()
+                        .filter(pulsebeam_link::BindingCutoff::is_live)
+                        .is_some_and(|cutoff| {
+                            handoff(
+                                &destination.tx,
+                                destination.child.ingress,
+                                image.route.descriptor(),
+                                cutoff,
+                                capture,
+                                publication.take(),
+                            )
+                        });
                 }
                 if complete {
                     if let Some(activity) = &route.activity {
@@ -1041,6 +1052,9 @@ impl WanHost {
                     repair.primary,
                     repair.parent.clone(),
                     None,
+                    self.receives
+                        .get(&repair.primary.ssrc())
+                        .and_then(|route| route.publication.as_ref()),
                 );
             }
             Purpose::Rtx(_) => (), // The transport resolves RTX into its primary window.

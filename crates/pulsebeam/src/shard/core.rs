@@ -244,13 +244,13 @@ impl ShardCore {
     pub(super) fn on_network_fabric(
         &mut self,
         address: crate::route::NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
         now: Instant,
         packet: crate::fabric::SharedPacket,
     ) {
         let Some(parent) = packet.parent() else {
             return;
         };
+        let ingress = parent.ingress;
         let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
         let ingress = if repair {
             let Some(live) = self
@@ -267,8 +267,6 @@ impl ShardCore {
         let arrival = packet.arrival;
         let profile = packet.image.header().profile;
         let data = profile == pulsebeam_core::fabric::Profile::Data;
-        #[cfg(feature = "sim")]
-        let wan_protected_bytes = packet.image.wan_received_bytes();
         let position = packet.position;
         #[cfg(feature = "sim")]
         let timestamp = packet.image.header().timestamp;
@@ -303,17 +301,10 @@ impl ShardCore {
                     );
                 }
                 #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::Opus && report.enqueued != 0 {
-                    crate::sim_metrics::record_routing_counter("fabric_network_opus_receive");
-                    if let Some(bytes) = wan_protected_bytes {
-                        crate::sim_metrics::record_wan_opus_wire_bytes(usize::from(bytes.get()));
-                    }
-                }
-                #[cfg(feature = "sim")]
-                if matches!(
-                    profile,
-                    pulsebeam_core::fabric::Profile::Opus | pulsebeam_core::fabric::Profile::Vp9
-                ) {
+                if profile == pulsebeam_core::fabric::Profile::Vp9
+                    || (profile == pulsebeam_core::fabric::Profile::Opus
+                        && self.execution.runtime.transit_source(source))
+                {
                     crate::sim_metrics::wan_repair::admitted(
                         profile,
                         ingress.association,
@@ -1540,7 +1531,7 @@ impl ShardExecution {
                 if let Some(track) = track
                     && self.runtime.fabric_grant_matches(track, destination, grant)
                 {
-                    revoke.push(destination);
+                    revoke.push((destination, grant.target()));
                 }
             }
         }
@@ -1559,8 +1550,10 @@ impl ShardExecution {
             })
             .collect();
         let previous = self.has_planned_subscribers(track);
-        for &destination in &revoke {
-            self.retire_rtp_subscription(track, destination);
+        for &(destination, target) in &revoke {
+            if target.receiver.is_none() {
+                self.retire_rtp_subscription(track, destination);
+            }
         }
         self.runtime
             .change_fabric_interests(track, &revoke, &subscribe, generation);
@@ -1616,6 +1609,26 @@ impl ShardExecution {
         publication: crate::entity::PublicationKey,
         destination: ParticipantHandle,
     ) {
+        if let Some(source) = self.runtime.imported_source(track) {
+            if let Some(control) = &self.runtime.fabric
+                && let Some(receiver) = self.registry.resolve_mut(destination)
+            {
+                let mut installed = false;
+                for grant in self.runtime.fabric_grants(track, destination) {
+                    installed |= receiver.install_direct_rtp(
+                        control,
+                        source,
+                        None,
+                        grant.clone(),
+                        &self.fabric_wakes,
+                    );
+                }
+                if installed {
+                    self.registry.wake_rtc(destination);
+                }
+            }
+            return;
+        }
         let whole_profile = self
             .runtime
             .fabric_source_for_track(track)
@@ -2125,6 +2138,12 @@ impl ShardExecution {
         let Some((track, mid, primary, profile)) = receiver.local_rtp_receiver(reference) else {
             return;
         };
+        if self.runtime.imported_source(track).is_some()
+            && let Some(publication) = self.runtime.publication_id(track)
+        {
+            self.bind_fabric_rtp_receiver(track, publication, destination);
+            return;
+        }
         self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, true);
     }
 
@@ -3099,7 +3118,7 @@ impl ShardExecution {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
-            ShardFrame::FabricWanImage { .. } | ShardFrame::WanFeedback(_) => {}
+            ShardFrame::FabricWanImage(_) | ShardFrame::WanFeedback(_) => {}
         }
     }
 

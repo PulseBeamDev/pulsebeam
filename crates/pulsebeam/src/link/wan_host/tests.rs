@@ -611,6 +611,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         now,
         ReceiveCommand::Live {
             expires,
+            publication: None,
             deadline: None,
             timing: None,
             activity: Some(activity.clone()),
@@ -711,10 +712,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             assert_eq!(copy.tag, delivery_tag(sibling.destination));
             assert_eq!(copy.received_at, frame.received_at);
             assert!(frame.received_at.wall.is_some());
-            let (
-                ShardFrame::FabricWanImage { image: first, .. },
-                ShardFrame::FabricWanImage { image: second, .. },
-            ) = (&frame.packet, &copy.packet)
+            let (ShardFrame::FabricWanImage(first), ShardFrame::FabricWanImage(second)) =
+                (&frame.packet, &copy.packet)
             else {
                 panic!("expected a single authenticated image on both destinations")
             };
@@ -740,13 +739,11 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
         assert_eq!(right.socket.counters().received_bytes - received, expected);
 
-        assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { ingress, image }
-            if ingress == child.ingress && image.position == position
-                && image.parent().is_some_and(|p| p.window == window && p.cutoff.id() == cutoff.id())
+        assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
+            if image.position == position
+                && image.parent().is_some_and(|p| p.ingress == child.ingress && p.window == window && p.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
-                && image.image.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len))
-        );
+                && image.image.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len)));
     }
     assert!(activity.observed());
     let oversize = packet(0x18003, 1205).unwrap();
@@ -840,9 +837,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut frames = Vec::new();
     assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
     assert!(matches!(frames.pop().unwrap().packet,
-        ShardFrame::FabricWanImage { ingress, image }
-        if ingress == repair.ingress() && image.position == position
-        && image.parent().is_some_and(|p| p.window == window && p.cutoff.id() == cutoff.id() && p.expires == repair.expires)
+        ShardFrame::FabricWanImage(image)
+        if image.position == position
+            && image.parent().is_some_and(|p| p.ingress == repair.ingress() && p.window == window && p.cutoff.id() == cutoff.id() && p.expires == repair.expires)
         && image.image.same_content(&original)));
     left.driver.retire(repair_send);
     repair_cutoff.fence();
@@ -872,6 +869,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         now,
         ReceiveCommand::Live {
             expires,
+            publication: None,
             deadline: None,
             timing: None,
             activity: None,
@@ -928,10 +926,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     .await
     .unwrap();
     for ((_, wanted, position, _), frame) in positions.into_iter().zip(frames) {
-        assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { image, .. }
-            if image.parent().is_some_and(|p| p.window == wanted) && image.position == position)
-        );
+        assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
+            if image.parent().is_some_and(|p| p.window == wanted) && image.position == position));
     }
     let queued_old = left
         .prepare(now, sender, start + 4, &packet(0x18004, 16).unwrap())
@@ -991,6 +987,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         now,
         ReceiveCommand::Live {
             expires,
+            publication: None,
             deadline: None,
             timing: None,
             activity: None,
@@ -1071,7 +1068,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         assert_eq!(rx.try_recv_batch(&mut frames, 2), usize::from(selected));
         if selected {
             assert!(
-                matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
+                matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage(image)
                 if image.position == position && image.parent().is_some_and(|p| p.omitted == Some(run)) && image.image.same_content(&packet)
                     && image.image.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
             );

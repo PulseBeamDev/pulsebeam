@@ -297,6 +297,14 @@ impl std::fmt::Debug for Source {
 }
 
 impl Source {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "exact identity check at lifecycle admission"
+    )]
+    pub(crate) fn same_installation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     #[cfg(test)]
     pub(crate) fn available_ingress(&self) -> usize {
         self.0.scope.available.load(Ordering::Relaxed)
@@ -327,6 +335,34 @@ pub(crate) struct PublicationActor {
     publication: PublicationKey,
     ingress: Sender<Ingress>,
     lifecycle: Arc<LifecycleSender>,
+}
+
+/// Adjacent windows share the publication lifetime, never a packet's parent.
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "one owner shared by concurrent receive windows"
+)]
+pub(crate) struct Import(Arc<(PublicationActor, Publisher)>);
+
+impl Import {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "shared only at window installation"
+    )]
+    pub(crate) fn new(
+        control: &Control,
+        publication: PublicationKey,
+        emission: Emission,
+    ) -> Option<Self> {
+        let actor = control.publication_actor(publication)?;
+        let publisher = actor.publisher(emission, None, None)?;
+        Some(Self(Arc::new((actor, publisher))))
+    }
+
+    pub(crate) fn publisher(&self) -> &Publisher {
+        &self.0.1
+    }
 }
 
 impl PublicationActor {
@@ -537,6 +573,7 @@ pub(crate) struct Packet {
 
 #[derive(Debug)]
 pub(crate) struct Parent {
+    pub ingress: pulsebeam_link::FabricIngress,
     pub window: pulsebeam_core::fabric::wan::Window,
     pub cutoff: pulsebeam_link::BindingCutoff,
     pub expires: Instant,
@@ -741,12 +778,8 @@ impl Match {
         self.0.source.0.expiry
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "exact identity check at lifecycle admission"
-    )]
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
-        Arc::ptr_eq(&self.0.source.0, &source.0) && self.0.grant.same_grant(grant)
+        self.0.source.same_installation(source) && self.0.grant.same_grant(grant)
     }
 
     pub(crate) fn profile(&self) -> Profile {
@@ -951,11 +984,15 @@ impl Fanout {
                 route.authority.request_refresh();
                 self.gap = false;
             }
-            let _ = route.out.try_send(Delivery {
+            let _queued = route.out.try_send(Delivery {
                 authority: route.authority.clone(),
                 packet: self.packet.clone(),
                 dd: self.dd.clone(),
             });
+            #[cfg(feature = "sim")]
+            if _queued.is_ok() {
+                crate::sim_metrics::wan_repair::actor_offer(&self.packet, 1);
+            }
         }
         *budget > 0 || self.through == self.frontier
     }
@@ -1190,7 +1227,7 @@ impl Driver {
             .sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
-        let frontier = if released {
+        let mut frontier = if released {
             observed
         } else {
             // An arrival that fills a hole inherits the frontier of the packet
@@ -1198,6 +1235,8 @@ impl Driver {
             let coordinate = (key, packet.position);
             let next = self.held.range(coordinate..=(key, u64::MAX)).next();
             if next.is_some_and(|(pending, _)| *pending == coordinate) {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
                 return;
             }
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
@@ -1242,14 +1281,16 @@ impl Driver {
                 frontier
             }
         };
-        // A settled hole cannot be repaired by a later primary. Neither
-        // reordering within the window nor pressure alone warrants refresh.
+        // Only a timed release, not queue pressure, warrants refresh.
         let gap = released && publication.history.has_gap_before(packet.position);
         let Ok(dd) = publication.history.observe(
             &packet,
+            &mut frontier,
             !publication.matches.is_empty(),
             publication.source.0.refresh.as_ref(),
         ) else {
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
             return;
         };
         if publication.matches.is_empty() {

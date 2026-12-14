@@ -330,6 +330,26 @@ pub(crate) fn vp9_rtc_enqueued(position: u64, timestamp: u32) {
     });
 }
 
+pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
+    let Some(ingress) = packet.parent().map(|parent| parent.ingress) else {
+        return;
+    };
+    let profile = packet.image.header().profile;
+    if profile == Profile::Opus && enqueued != 0 {
+        super::record_routing_counter("fabric_network_opus_receive");
+        if let Some(bytes) = packet.image.wan_received_bytes() {
+            super::record_wan_opus_wire_bytes(usize::from(bytes.get()));
+        }
+    }
+    admitted(
+        profile,
+        ingress.association,
+        packet.position,
+        ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly,
+        enqueued,
+    );
+}
+
 pub(crate) fn admitted(
     profile: Profile,
     association: NetworkId,
