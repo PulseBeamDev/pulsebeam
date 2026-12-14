@@ -1081,6 +1081,7 @@ fn wan_rtp_admission_matrix_distinguishes_whole_stream_and_dd() {
         (Profile::Vp8, true, false),
         (Profile::Vp9, false, true),
         (Profile::Av1, true, true),
+        (Profile::Opaque, true, true),
         (Profile::Data, false, false),
     ] {
         assert_eq!(

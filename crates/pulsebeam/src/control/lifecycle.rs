@@ -491,7 +491,7 @@ impl TrackLifecycle {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
             TrackKind::Data => {
-                emission.profile() == Profile::Opaque
+                matches!(track, Track::Data(data) if Emission::opaque(data.facts) == Some(emission))
                     && source.direct.as_ref().is_some_and(|direct| {
                         direct.data_incarnation() == track.fabric_data_source()
                             && direct.data_incarnation().is_none_or(|id| id == incarnation)
@@ -516,7 +516,7 @@ impl TrackLifecycle {
             return None;
         }
         let sources = self.local_rtp_sources.entry(identity).or_default();
-        if (track.kind() == TrackKind::Audio && !sources.is_empty())
+        if (track.kind() != TrackKind::Video && !sources.is_empty())
             || sources.iter().any(|source| {
                 source.encoding.primary == encoding.primary || source.incarnation == incarnation
             })
@@ -918,33 +918,27 @@ impl TrackLifecycle {
     ) -> Option<(ShardId, crate::shard_update::PublisherAnchor)> {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
-        let (incarnation, emission) = match track {
-            Track::Data(data) => (data.fabric_source?, Emission::opaque(data.facts)?),
-            Track::Audio(_) | Track::Video(_) => {
-                let [source] = self
-                    .local_rtp_sources
-                    .get(&TrackAncestry::from_track(track))?
-                    .as_slice()
-                else {
-                    return None;
-                };
-                if !source.emission.supports_wan_rtp()
-                    || source.emission.profile().is_video() != matches!(track, Track::Video(_))
-                {
-                    return None;
-                }
-                (source.incarnation, source.emission)
-            }
-        };
+        let source = self.local_network_source(track)?;
         Some((
             shard,
             crate::shard_update::PublisherAnchor {
                 publication,
                 connection: track.meta().connection_id,
-                incarnation,
-                emission,
+                incarnation: source.incarnation,
+                emission: source.emission,
             },
         ))
+    }
+
+    pub(super) fn local_network_source(&self, track: &Track) -> Option<&LocalRtpSource> {
+        let [source] = self
+            .local_rtp_sources
+            .get(&TrackAncestry::from_track(track))?
+            .as_slice()
+        else {
+            return None;
+        };
+        source.emission.supports_wan_rtp().then_some(source)
     }
 
     pub(crate) fn source_by_address<'a>(

@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     control::controller::ControllerActor,
-    entity::{
-        ConnectionId, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId, TrackKind,
-    },
+    entity::{ConnectionId, ProjectId, ProjectRoomKey, PublicationKey, RoomId},
     id::ShardId,
     shard_update::PublisherInterest,
 };
@@ -23,9 +21,8 @@ pub(in crate::control::controller) const BATCH: usize = 3;
 pub(in crate::control::controller) struct Assertion {
     project: ProjectId,
     room: RoomId,
-    publication: PublicationId,
+    publication: PublicationKey,
     connection: ConnectionId,
-    video: bool,
     expires_ms: u64,
 }
 
@@ -44,18 +41,12 @@ impl Assertion {
         wall: SystemTime,
         limit_ms: u64,
     ) -> Option<Self> {
-        let video = match track.id().kind() {
-            TrackKind::Video => true,
-            TrackKind::Audio => false,
-            TrackKind::Data => return None,
-        };
         let source = track.meta();
         Some(Self {
             project: source.room.project,
             room: source.room.room,
-            publication: source.id.publication_id(),
+            publication: source.id,
             connection: source.connection_id,
-            video,
             expires_ms: actor.direct_media_interest_expiry(track, wall, limit_ms)?,
         })
     }
@@ -75,14 +66,7 @@ impl Assertion {
                 project: self.project,
                 room: self.room,
             },
-            PublicationKey::new(
-                if self.video {
-                    TrackKind::Video
-                } else {
-                    TrackKind::Audio
-                },
-                self.publication,
-            ),
+            self.publication,
             &actor.core.registry,
         )?;
         (publisher.connection == self.connection).then_some((

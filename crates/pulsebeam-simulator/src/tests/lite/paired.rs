@@ -200,6 +200,96 @@ impl Pair {
     }
 }
 
+pub(in crate::tests) async fn peer_audio(
+    local: std::net::IpAddr,
+    [source_edge, viewer_edge]: [crate::tests::lite_media::whole_video::Endpoint; 2],
+    publisher: &str,
+    viewer: &str,
+) -> Result<()> {
+    let mut publishing = DesiredState {
+        revision: 2,
+        connected: true,
+        ..Default::default()
+    };
+    let mut reading = publishing.clone();
+    let (publication, subscription) = packet_client::packet_track(
+        &mut publishing,
+        &mut reading,
+        TrackSelector {
+            room: "stage".into(),
+            participant_id: "video-publisher".into(),
+            track_id: "delta".into(),
+        },
+        OpaqueClock::Khz48,
+        OpaqueRequirements {
+            service: OpaqueService::LowDelay,
+            ..Default::default()
+        },
+    );
+    let mut tx = join_at(
+        source_edge.placement,
+        local,
+        publisher,
+        "video/h264",
+        Forwarding::Whole,
+        publishing,
+    )
+    .await?;
+    let (source, id, _) = installed(&mut tx, &publication).await?;
+    ensure!(tx.bootstrap_peer == Some(source_edge.edge));
+    let send = async {
+        let start = Instant::now();
+        for index in 0.. {
+            if let Ok(result) = timeout_at(start + CADENCE * index, drive(&mut tx)).await {
+                result?;
+            }
+            submit(&mut tx, source, audio_packet(index, true)).await?;
+        }
+        Ok(())
+    };
+    let receive = async {
+        let mut rx = join_at(
+            viewer_edge.placement,
+            local,
+            viewer,
+            "video/h264",
+            Forwarding::Whole,
+            reading,
+        )
+        .await?;
+        let (sink, selected, _) =
+            installed_within(&mut rx, &subscription, Duration::from_secs(6)).await?;
+        ensure!(rx.bootstrap_peer == Some(viewer_edge.edge) && selected == id);
+        let mut previous: Option<(u32, u64, u32)> = None;
+        loop {
+            let event = next(&mut rx).await?;
+            let Some(primary) = rx.bindings()?.primary(&event) else {
+                continue;
+            };
+            ensure!(primary.scope == sink);
+            let packet = primary.packet;
+            let block = Samples::decode(&packet.payload).context("invalid sample block")?;
+            if let Some((index, position, timestamp)) = previous {
+                ensure!(
+                    packet.position == position + 1
+                        && packet.header.timestamp == timestamp.wrapping_add(960)
+                );
+                ensure!(block == samples(index + 1));
+                return leave(&mut rx).await;
+            }
+            let index = (0..500)
+                .find(|&i| samples(i) == block)
+                .context("unsubmitted sample block")?;
+            previous = Some((index, packet.position, packet.header.timestamp));
+        }
+    };
+    pulsebeam_runtime::select! {
+        result = send => return result,
+        result = timeout(Duration::from_secs(8), receive) => result.context("opaque peer audio")??,
+    }
+    leave(&mut tx).await
+}
+
 pub(in crate::tests) async fn audio(
     address: SocketAddr,
     publisher: &str,

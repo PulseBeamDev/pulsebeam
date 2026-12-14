@@ -162,12 +162,12 @@ impl Emission {
 
     pub(crate) fn supports_wan_rtp(self) -> bool {
         match self.profile {
-            Profile::Opus | Profile::H264 => true,
+            Profile::Opus | Profile::H264 | Profile::Opaque => true,
             // WAN source metadata carries the extension set, not the AV1 DD guarantee.
             Profile::Av1 => !self.selectable,
             Profile::Vp8 => !self.carries_video_dd(),
             Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data | Profile::Opaque => false,
+            Profile::Data => false,
         }
     }
 

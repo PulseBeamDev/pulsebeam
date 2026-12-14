@@ -785,13 +785,18 @@ impl ShardExecution {
         }
     }
 
-    fn data_publisher(
+    fn sctp_publisher(
         &mut self,
         identity: crate::shard_update::PublisherAnchor,
     ) -> Option<(crate::fabric::Source, u64)> {
+        if identity.emission.profile() != pulsebeam_core::fabric::Profile::Opaque {
+            return None;
+        }
         let publisher = self.registry.resolve_connection(identity.connection)?;
         let track = self.runtime.track_handle(identity.publication)?;
-        if self.runtime.source_origin(track) != Some(publisher) {
+        if self.runtime.fabric_source_for_track(track).is_some()
+            || self.runtime.source_origin(track) != Some(publisher)
+        {
             return None;
         }
         self.registry
@@ -912,9 +917,9 @@ impl ShardExecution {
         publisher: crate::shard_update::PublisherAnchor,
         now: Instant,
     ) -> Option<crate::shard_update::PublisherPosition> {
-        if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Opaque {
+        if let Some((_, sequence)) = self.sctp_publisher(publisher) {
             return Some(crate::shard_update::PublisherPosition {
-                sequence: self.data_publisher(publisher)?.1,
+                sequence,
                 timing: None,
                 ladder: None,
             });
@@ -966,17 +971,12 @@ impl ShardExecution {
         let accepted = match change {
             PublisherSendChange::Install(route) => {
                 let identity = route.publisher;
-                if identity.emission.profile() == pulsebeam_core::fabric::Profile::Opaque {
-                    if route.shard == self.shard_id
-                        && let Some((source, _)) = self.data_publisher(identity)
-                    {
-                        source.export(route.tx, result);
-                        return;
-                    }
-                    false
-                } else if let Some((publisher, source)) = self.rtp_publisher_source(identity)
-                    && self.fabric_publisher_authorized(publisher, source)
+                if route.shard == self.shard_id
+                    && let Some((source, _)) = self.sctp_publisher(identity)
                 {
+                    source.export(route.tx, result);
+                    return;
+                } else if let Some((_, source)) = self.authorized_rtp_publisher_source(identity) {
                     self.runtime
                         .install_media_export(source, route, now, result);
                     return;

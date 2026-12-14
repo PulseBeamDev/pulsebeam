@@ -179,30 +179,36 @@ fn provisioned_av1_warm_whole_with_dd_decodes_over_wan() -> anyhow::Result<()> {
 
 #[test]
 fn provisioned_wan_h264_whole_preserves_encoded_units() -> anyhow::Result<()> {
-    prove_provisioned_lite_video(LiteVideoCase::Whole(Capture::H264))
+    prove_provisioned_lite(LiteCase::Whole(Capture::H264))
 }
 
 #[test]
 fn provisioned_wan_vp8_whole_preserves_encoded_units() -> anyhow::Result<()> {
-    prove_provisioned_lite_video(LiteVideoCase::Whole(Capture::Vp8))
+    prove_provisioned_lite(LiteCase::Whole(Capture::Vp8))
 }
 
 #[test]
 fn provisioned_wan_av1_whole_preserves_encoded_units() -> anyhow::Result<()> {
-    prove_provisioned_lite_video(LiteVideoCase::Whole(Capture::Av1))
+    prove_provisioned_lite(LiteCase::Whole(Capture::Av1))
 }
 
 #[test]
 fn provisioned_wan_h264_temporal_targets_change_native_decode_cadence() -> anyhow::Result<()> {
-    prove_provisioned_lite_video(LiteVideoCase::Projected(Graph::H264Temporal))
+    prove_provisioned_lite(LiteCase::Projected(Graph::H264Temporal))
 }
 
-enum LiteVideoCase {
+#[test]
+fn provisioned_wan_opaque_audio_preserves_samples() -> anyhow::Result<()> {
+    prove_provisioned_lite(LiteCase::OpaqueAudio)
+}
+
+enum LiteCase {
+    OpaqueAudio,
     Whole(Capture),
     Projected(Graph),
 }
 
-fn prove_provisioned_lite_video(case: LiteVideoCase) -> anyhow::Result<()> {
+fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     use crate::tests::lite_media::{
         dd_video::prove_projected_video,
         whole_video::{Endpoint, prove_whole_video},
@@ -244,7 +250,16 @@ fn prove_provisioned_lite_video(case: LiteVideoCase) -> anyhow::Result<()> {
     });
     sim.start(client, async move {
         match case {
-            LiteVideoCase::Whole(capture) => {
+            LiteCase::OpaqueAudio => {
+                Box::pin(crate::tests::lite::paired::peer_audio(
+                    client,
+                    endpoints,
+                    &publish.token,
+                    &receive.token,
+                ))
+                .await?;
+            }
+            LiteCase::Whole(capture) => {
                 Box::pin(prove_whole_video(
                     capture,
                     client,
@@ -254,7 +269,7 @@ fn prove_provisioned_lite_video(case: LiteVideoCase) -> anyhow::Result<()> {
                 ))
                 .await?;
             }
-            LiteVideoCase::Projected(graph) => {
+            LiteCase::Projected(graph) => {
                 Box::pin(prove_projected_video(
                     graph,
                     client,
@@ -268,7 +283,7 @@ fn prove_provisioned_lite_video(case: LiteVideoCase) -> anyhow::Result<()> {
         Ok(())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("two-node video: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("two-node Lite: {error:#}"))
 }
 
 fn provisioned_video_pair(
