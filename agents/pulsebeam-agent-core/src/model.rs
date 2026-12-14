@@ -92,6 +92,23 @@ pub struct DesiredState {
     pub audio: AudioSubscription,
     pub rtp_sources: Vec<RtpSource>,
     pub topics: TopicRegistrations,
+    pub opaque_publications: Vec<OpaquePublication>,
+    pub opaque_subscriptions: Vec<OpaqueSubscription>,
+}
+
+/// A Data publication without a message layer. The label has no codec semantics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpaquePublication {
+    pub label: String,
+    pub clock: pulsebeam_proto::native_lite::OpaqueClock,
+    pub requirements: pulsebeam_proto::native_lite::OpaqueRequirements,
+}
+
+/// Receive packet payloads without assuming a topic or interpreting the label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaqueSubscription {
+    pub source: TrackSelector,
+    pub decode_target: Option<u32>,
 }
 
 /// Out-of-band source facts for a pinned RTP subscription without discovery.
@@ -547,6 +564,36 @@ impl DesiredState {
             }
         }
         self.topics.validate()?;
+        let mut labels: BTreeSet<_> = self
+            .topics
+            .publishers
+            .iter()
+            .map(|item| &item.topic)
+            .collect();
+        for publication in &self.opaque_publications {
+            validate_track_id(&publication.label)?;
+            if !labels.insert(&publication.label) {
+                return Err(ValidationError::Duplicate {
+                    field: "data publication",
+                    value: publication.label.clone(),
+                });
+            }
+        }
+        let mut receivers = BTreeSet::new();
+        for sub in &self.opaque_subscriptions {
+            sub.source.validate()?;
+            if sub.decode_target.is_some_and(|target| target >= 32) {
+                return Err(ValidationError::Identifier {
+                    field: "decode target",
+                });
+            }
+            if !receivers.insert(&sub.source) {
+                return Err(ValidationError::Duplicate {
+                    field: "opaque subscription",
+                    value: sub.source.track_id.clone(),
+                });
+            }
+        }
         Ok(())
     }
 }

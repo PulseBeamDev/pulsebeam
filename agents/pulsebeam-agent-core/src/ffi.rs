@@ -822,6 +822,8 @@ impl DesiredState {
             video: self.video.into_iter().map(Into::into).collect(),
             audio: self.audio.into(),
             rtp_sources: self.rtp_sources,
+            opaque_publications: Vec::new(),
+            opaque_subscriptions: Vec::new(),
             topics: model::TopicRegistrations {
                 publishers: self.topic_publishers.into_iter().map(Into::into).collect(),
                 subscribers: self.topic_subscribers.into_iter().map(Into::into).collect(),

@@ -8,9 +8,10 @@ use std::{net::SocketAddr, num::NonZeroU64, time::Instant};
 
 pub use pulsebeam_agent_core::{
     Agent, AgentCommand, AgentConfig, AgentError, ConnectionId, ConnectionState, DataDelivery,
-    Effect, Generation, HostEvent, HttpEffect, HttpEvent, HttpMethod, HttpRequest, HttpResponse,
-    LiteEffect, LiteEvent, ResourceCommand, ResourceResult, TimerEffect, TimerEvent, TrackOwner,
-    TrackSpec, assembly, jitter, media, message, resource_control,
+    DesiredState, Effect, Generation, HostEvent, HttpEffect, HttpEvent, HttpMethod, HttpRequest,
+    HttpResponse, LiteEffect, LiteEvent, LiteResource, OpaquePublication, OpaqueSubscription,
+    ResourceCommand, ResourceResult, TimerEffect, TimerEvent, TrackOwner, TrackSelector, TrackSpec,
+    assembly, jitter, media, message, resource_control,
 };
 pub use pulsebeam_core::h264;
 pub use pulsebeam_proto::native_lite;

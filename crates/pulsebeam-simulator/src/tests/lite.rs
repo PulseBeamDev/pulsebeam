@@ -513,12 +513,74 @@ pub(super) async fn mixed_opus_exchange(
     client.leave(&Placement).await
 }
 
+async fn raw_tracks(
+    tx: &mut Client,
+    publishing: &mut DesiredState,
+    rx: &mut Client,
+    reading: &mut DesiredState,
+) -> Result<()> {
+    let generations = (tx.generation()?, rx.generation()?);
+    let tracks = ["Radar", "radar"].map(|label| {
+        packet_client::packet_track(
+            publishing,
+            reading,
+            TrackSelector {
+                room: "stage".into(),
+                participant_id: "alice".into(),
+                track_id: label.into(),
+            },
+        )
+    });
+    replace(tx, publishing).await?;
+    replace(rx, reading).await?;
+    let mut first = None;
+    for ((publisher, subscriber), byte) in tracks.into_iter().zip([0xff, 0x81]) {
+        let (source, id, _) = installed(tx, &publisher).await?;
+        let (sink, selected, _) = installed(rx, &subscriber).await?;
+        ensure!(selected == id);
+        let (_, binding) = tx
+            .bindings()?
+            .live_target(&publisher)
+            .context("raw publication")?;
+        let pt = binding.rtp.codec.payload_type;
+        if let Some((other, shared)) = first.replace((source, pt)) {
+            ensure!(other != source && shared == pt && tx.bindings()?.authorizes(other));
+        }
+        let sender = tx.bindings_mut()?.sender(source);
+        let budget = sender.payload_budget(&[]).context("opaque packet budget")?;
+        ensure!(budget > usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES));
+        let packet = RtpPayload {
+            timestamp: 0x87654321,
+            marker: false,
+            payload: vec![byte; budget].into(),
+            extensions: vec![],
+        };
+        sender.submit(Instant::now().into(), packet.clone())?;
+        let receive = async {
+            loop {
+                let event = next(rx).await?;
+                if let Some(input) = rx.bindings()?.primary(&event) {
+                    ensure!(
+                        input.scope == sink
+                            && input.packet.payload == packet.payload
+                            && !input.packet.header.marker
+                    );
+                    return anyhow::Ok(());
+                }
+            }
+        };
+        pulsebeam_runtime::select! {result=drive(tx)=>return result,result=timeout(Duration::from_secs(1),receive)=>result.context("opaque packet did not arrive")??}
+    }
+    ensure!(generations == (tx.generation()?, rx.generation()?));
+    Ok(())
+}
+
 pub(super) async fn opus_exchange(
     address: SocketAddr,
     publisher: &str,
     viewer: &str,
 ) -> Result<()> {
-    let (mut tx, _, source, publication) = voice(address, publisher, false).await?;
+    let (mut tx, mut publishing, source, publication) = voice(address, publisher, false).await?;
     let mut intent = DesiredState {
         revision: 2,
         connected: true,
@@ -529,7 +591,7 @@ pub(super) async fn opus_exchange(
         participant_id: "alice".into(),
         track_id: "voice".into(),
     });
-    let mut rx = join(address, viewer, intent).await?;
+    let mut rx = join(address, viewer, intent.clone()).await?;
     let (sink, received_id, ssrc) = installed(
         &mut rx,
         &LiteResource::AudioSubscription(publication.clone()),
@@ -662,6 +724,7 @@ pub(super) async fn opus_exchange(
         result = timeout(Duration::from_secs(3), receive) => result,
     };
     result.with_context(|| format!("Opus: received {index}, released {released}, refused {refused}, sender clock {anchor:?}"))??;
+    raw_tracks(&mut tx, &mut publishing, &mut rx, &mut intent).await?;
     tx.leave(&Placement).await?;
     rx.leave(&Placement).await?;
     Ok(())

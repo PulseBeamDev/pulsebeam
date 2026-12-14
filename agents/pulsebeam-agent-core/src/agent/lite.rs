@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pulsebeam_proto::{
-    native_lite::{Direction, PayloadFormat, ProfileTable},
+    native_lite::{Direction, OpaqueClock, OpaqueService, PayloadFormat, ProfileTable},
     state::{self as wire, track::Kind, validation::formats_equivalent},
 };
 
@@ -37,6 +37,12 @@ pub(crate) struct LiteTarget {
     opaque: Option<wire::OpaqueOptions>,
 }
 
+#[derive(Default)]
+struct LitePlan {
+    targets: Vec<LiteTarget>,
+    unsupported: BTreeMap<LiteResource, TrackIntent>,
+}
+
 impl LiteTarget {
     pub(crate) fn owner(&self) -> Option<TrackOwner> {
         self.owner
@@ -44,6 +50,10 @@ impl LiteTarget {
 
     pub fn direction(&self) -> Direction {
         self.target.direction()
+    }
+
+    pub(crate) fn addresses(&self, intent: &TrackIntent) -> bool {
+        self.owner.is_none() && self.target == *intent
     }
 
     pub fn profile_id(&self) -> u32 {
@@ -225,6 +235,9 @@ impl Agent {
         {
             names.insert((selector, wire::TrackKind::Data));
         }
+        for sub in &self.desired.opaque_subscriptions {
+            names.insert((sub.source.clone(), wire::TrackKind::Data));
+        }
         names
             .into_iter()
             .map(|(selector, kind)| selector.address(kind))
@@ -287,8 +300,8 @@ impl Agent {
             control.open_catalog(room, now)?;
         }
         control.reconcile_lookups(self.lite_lookups(), now)?;
-        let targets = self.lite_targets(room, participant, profiles, control);
-        control.reconcile_targets(generation, targets, now)
+        let plan = self.lite_targets(room, participant, profiles, control);
+        control.reconcile_targets(generation, plan.targets, plan.unsupported, now)
     }
 
     fn lite_targets(
@@ -297,9 +310,10 @@ impl Agent {
         participant: &str,
         profiles: &ProfileTable,
         control: &ResourceControl,
-    ) -> Vec<LiteTarget> {
+    ) -> LitePlan {
+        let mut plan = LitePlan::default();
         if !self.desired.connected || self.snapshot.desired_room.as_deref() != Some(room) {
-            return Vec::new();
+            return plan;
         }
         let profile = |direction, matches: &dyn Fn(&PayloadFormat) -> bool| {
             profiles
@@ -307,23 +321,13 @@ impl Agent {
                 .find(|p| matches(&p.format))
                 .map(|p| p.id)
         };
-        let topic_profile = |direction| {
-            profile(direction, &|format| {
-                matches!(
-                    format,
-                    PayloadFormat::Opaque {
-                        clock_rate: pulsebeam_proto::native_lite::OpaqueClock::Khz90
-                    }
-                )
-            })
-        };
         let receive_profile = |codec: &wire::CodecFormat| {
             profile(
                 Direction::EdgeToClient,
                 &|format| matches!(format, PayloadFormat::Media { codec: other } if formats_equivalent(codec, other)),
             )
         };
-        let mut targets = Vec::new();
+        let targets = &mut plan.targets;
         for desired in &self.desired.publications {
             let requirement = self.resources.publication_video_codec(&desired.track_id);
             let mut candidates = profiles.for_direction(Direction::ClientToEdge).filter(|p| {
@@ -357,16 +361,32 @@ impl Agent {
                     .media_publication_owner(desired.kind, &desired.track_id),
             ));
         }
-        if let Some(id) = topic_profile(Direction::ClientToEdge) {
-            for desired in &self.desired.topics.publishers {
+        let topics = self.desired.topics.publishers.iter().map(|topic| {
+            (
+                &topic.topic,
+                OpaqueClock::Khz90,
+                wire::OpaqueOptions::topic(topic.mode.delivery()),
+            )
+        });
+        let raw = self
+            .desired
+            .opaque_publications
+            .iter()
+            .map(|item| (&item.label, item.clock, item.requirements.into()));
+        for (label, clock, options) in topics.chain(raw) {
+            let key = LiteResource::DataPublication(label.clone());
+            if let Some(id) = opaque_profile(profiles, Direction::ClientToEdge, clock, options) {
                 targets.push(publication(
-                    LiteResource::DataPublication(desired.topic.clone()),
-                    &desired.topic,
+                    key,
+                    label,
                     id,
                     true,
-                    Some(desired.mode),
-                    self.resources.data_publication_owner(&desired.topic),
+                    Some(options),
+                    self.resources.data_publication_owner(label),
                 ));
+            } else {
+                plan.unsupported
+                    .insert(key, TrackIntent::Publish(label.clone()));
             }
         }
 
@@ -441,32 +461,92 @@ impl Agent {
                 ));
             }
         }
-        if let Some(id) = topic_profile(Direction::EdgeToClient) {
-            for (selector, demand) in self.desired.topics.source_demand(&self.resources) {
-                if let Some((track, mode)) = control
-                    .sources
-                    .resolved(&selector.address(wire::TrackKind::Data))
-                    .and_then(|track| {
-                        let Some(Kind::Data(data)) = &track.kind else {
-                            return None;
-                        };
-                        Some((track, demand.mode(data)?))
+        // Raw and message consumers of one source share the same installed leg.
+        let mut readers: BTreeMap<_, _> = self
+            .desired
+            .topics
+            .source_demand(&self.resources)
+            .into_iter()
+            .map(|(key, demand)| (key, (demand, None)))
+            .collect();
+        for sub in &self.desired.opaque_subscriptions {
+            readers.entry(sub.source.clone()).or_default().1 = Some(sub);
+        }
+        for (selector, (demand, raw)) in readers {
+            let Some(track) = control
+                .sources
+                .resolved(&selector.address(wire::TrackKind::Data))
+            else {
+                continue;
+            };
+            let Some(Kind::Data(data)) = &track.kind else {
+                continue;
+            };
+            let mode = demand.mode(data);
+            if (raw.is_none() && mode.is_none())
+                || (track.room_id == room && track.participant_id == participant)
+            {
+                continue;
+            }
+            let key = LiteResource::DataSubscription(selector);
+            let options = wire::OpaqueOptions {
+                require_descriptor: data.require_descriptor,
+                require_capture_time: data.require_capture_time,
+                ..Default::default()
+            };
+            let target = raw.and_then(|sub| sub.decode_target);
+            if let Ok(clock) = data.clock_rate.try_into()
+                && (target.is_none() || data.require_descriptor)
+                && let Some(id) = opaque_profile(profiles, Direction::EdgeToClient, clock, options)
+            {
+                let receive = target.map(|target| {
+                    wire::resource_settings::Receive::Video(wire::VideoReceiveOptions {
+                        decode_target: Some(target),
+                        ..Default::default()
                     })
-                    && !(track.room_id == room && track.participant_id == participant)
-                {
-                    targets.push(subscription(
-                        LiteResource::DataSubscription(selector),
-                        track.publication_id.clone(),
-                        track.room_id.clone(),
-                        id,
-                        None,
-                        Some(mode),
-                    ));
-                }
+                });
+                targets.push(subscription(
+                    key,
+                    track.publication_id.clone(),
+                    track.room_id.clone(),
+                    id,
+                    receive,
+                    mode,
+                ));
+            } else {
+                plan.unsupported.insert(
+                    key,
+                    TrackIntent::Subscribe {
+                        room: track.room_id.clone(),
+                        publication_id: track.publication_id.clone(),
+                    },
+                );
             }
         }
-        targets
+        plan
     }
+}
+
+fn opaque_profile(
+    profiles: &ProfileTable,
+    direction: Direction,
+    clock: OpaqueClock,
+    options: wire::OpaqueOptions,
+) -> Option<u32> {
+    profiles
+        .for_direction(direction)
+        .find(|profile| {
+            matches!(profile.format, PayloadFormat::Opaque { clock_rate } if clock_rate == clock)
+                && options
+                    .admit(
+                        clock,
+                        &profile.header_extensions,
+                        &profile.feedback,
+                        OpaqueService::LowDelay,
+                    )
+                    .is_ok()
+        })
+        .map(|profile| profile.id)
 }
 
 fn media_format(track: &wire::Track, kind: MediaKind) -> Option<&wire::CodecFormat> {
@@ -503,7 +583,7 @@ fn publication(
     name: &str,
     profile_id: u32,
     enabled: bool,
-    mode: Option<DataDelivery>,
+    opaque: Option<wire::OpaqueOptions>,
     owner: Option<TrackOwner>,
 ) -> LiteTarget {
     LiteTarget {
@@ -516,7 +596,7 @@ fn publication(
             enabled: Some(enabled),
             receive: None,
         },
-        opaque: mode.map(|mode| wire::OpaqueOptions::topic(mode.delivery())),
+        opaque,
     }
 }
 

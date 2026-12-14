@@ -18,8 +18,8 @@ use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{Direction, ExtensionForm, InvalidProfile},
     state::{
-        ControlLive, ControlResult, LiteRtpInstance, control_result::Outcome,
-        datagram::MAX_CONTROL_BYTES,
+        ControlLive, ControlResult, DataTrack, LiteRtpInstance, control_result::Outcome,
+        datagram::MAX_CONTROL_BYTES, track::Kind,
     },
 };
 use pulsebeam_rtc::{
@@ -138,6 +138,7 @@ struct SendLeg<'a> {
     instance: &'a LiteRtpInstance,
     scope: MediaScope,
     next: &'a mut u64,
+    facts: Option<&'a DataTrack>,
 }
 
 pub use pulsebeam_rtc::{
@@ -145,11 +146,29 @@ pub use pulsebeam_rtc::{
     RtpPayload, SenderReport, WriteError,
 };
 
-fn has_metadata(instance: &LiteRtpInstance, extensions: &[RtpExtension]) -> bool {
-    !instance.require_descriptor
-        || extensions.iter().any(|extension| {
-            extension.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI && !extension.value.is_empty()
-        })
+fn data_facts(live: &ControlLive) -> Option<&DataTrack> {
+    match live.track.as_ref()?.kind.as_ref()? {
+        Kind::Data(facts) => Some(facts),
+        _ => None,
+    }
+}
+
+fn has_metadata(
+    instance: &LiteRtpInstance,
+    facts: Option<&DataTrack>,
+    extensions: &[RtpExtension],
+) -> bool {
+    let described =
+        instance.require_descriptor || facts.is_some_and(|data| data.require_descriptor);
+    (!described
+        || extensions
+            .iter()
+            .any(|ext| ext.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI && !ext.value.is_empty()))
+        && (!facts.is_some_and(|data| data.require_capture_time)
+            || extensions.iter().any(|ext| {
+                ext.uri.as_ref() == pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI
+                    && pulsebeam_core::rtp_wire::valid_absolute_capture_time(&ext.value)
+            }))
 }
 
 /// One normalized primary. The immutable bytes can be shared with independent consumers.
@@ -209,7 +228,7 @@ impl<'a> Sender<'a> {
 
     pub fn payload_budget(&self, extensions: &[RtpExtension]) -> Option<usize> {
         let installed = self.installed.as_ref()?;
-        if !has_metadata(installed.instance, extensions) {
+        if !has_metadata(installed.instance, installed.facts, extensions) {
             return None;
         }
         installed
@@ -234,6 +253,7 @@ impl<'a> Sender<'a> {
             instance,
             scope,
             next,
+            facts,
         }) = self.installed
         else {
             return Err(RejectedRtp {
@@ -241,7 +261,7 @@ impl<'a> Sender<'a> {
                 packet,
             });
         };
-        if !has_metadata(instance, &packet.extensions) {
+        if !has_metadata(instance, facts, &packet.extensions) {
             return Err(RejectedRtp {
                 reason: WriteError::InvalidRtp,
                 packet,
@@ -532,6 +552,7 @@ impl Bindings {
     /// rather than continuing with a carrier that could not be retired.
     pub fn apply(&mut self, change: BindingChange) -> Result<(), Error> {
         match change {
+            BindingChange::Unsupported(_) => Err(InvalidProfile.into()),
             BindingChange::Prepare(preparation) => {
                 self.check_generation(preparation.generation())?;
                 let resource = preparation.resource();
@@ -692,6 +713,13 @@ impl Bindings {
                 if installed.live.is_some() || result.revision != 1 {
                     return Ok(false);
                 }
+                if installed.rtp.kind == pulsebeam_rtc::MediaKind::Data
+                    && data_facts(live).is_none_or(|facts| {
+                        facts.clock_rate != installed.rtp.codec.parameters.clock_rate
+                    })
+                {
+                    return Err(InvalidProfile.into());
+                }
                 self.session
                     .rtc
                     .set_rtp_encoding_active(installed.instance.primary, true)?;
@@ -743,12 +771,18 @@ impl Bindings {
         };
         let (resource, live) =
             self.report_leg(packet.header.ssrc, Direction::EdgeToClient, packet.arrival)?;
-        (mid.as_ref() == live.rtp.mid && packet.header.payload_type == live.rtp.codec.payload_type)
-            .then_some(Primary {
-                resource,
-                scope: live.scope,
-                packet,
-            })
+        (mid.as_ref() == live.rtp.mid
+            && packet.header.payload_type == live.rtp.codec.payload_type
+            && has_metadata(
+                live.instance,
+                data_facts(live.admission),
+                &packet.extensions,
+            ))
+        .then_some(Primary {
+            resource,
+            scope: live.scope,
+            packet,
+        })
     }
 
     fn report_leg(
@@ -821,6 +855,7 @@ impl Bindings {
                         instance: &installed.instance,
                         scope,
                         next: &mut installed.next,
+                        facts: data_facts(&installed.live.as_ref()?.control),
                     })
                 }
                 _ => None,

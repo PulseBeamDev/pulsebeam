@@ -1569,7 +1569,9 @@ let resource = crate::native_state::Resource::ByteReception(selector);
         let intent_changed = self.desired.publications != desired.publications
             || video_changed
             || self.desired.audio != desired.audio
-            || self.desired.rtp_sources != desired.rtp_sources;
+            || self.desired.rtp_sources != desired.rtp_sources
+            || self.desired.opaque_publications != desired.opaque_publications
+            || self.desired.opaque_subscriptions != desired.opaque_subscriptions;
         let topics_changed = self.desired.topics != desired.topics;
         let previous_video_count = self.desired.video.len();
         self.desired = desired;

@@ -81,6 +81,7 @@ pub struct RtpIngress {
     profile: Profile,
     identity: Option<MediaIdentity<crate::fabric::SharedPacket>>,
     requires_descriptor: bool,
+    refreshable: bool,
     emission: crate::route::fabric::local::Emission,
 }
 
@@ -142,7 +143,7 @@ impl RtpIngress {
         )
         .ok()?;
         ingress.binding.capture_clock_ssrc = Some(binding.primary_ssrc);
-        ingress.binding.codec.feedback.pli = facts.refreshable;
+        ingress.refreshable = facts.refreshable;
         ingress.requires_descriptor = facts.require_descriptor;
         ingress.emission = ingress.emission.with_opaque(facts)?;
         Some(ingress)
@@ -304,6 +305,7 @@ impl RtpIngress {
             .ok_or(BindError::Extensions)?;
         let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
+            refreshable: binding.codec.feedback.pli,
             binding,
             selected,
             profile,
@@ -336,7 +338,7 @@ impl RtpIngress {
     }
 
     pub(crate) fn refreshable(&self) -> bool {
-        self.binding.codec.feedback.pli
+        self.refreshable
     }
 
     pub(crate) const fn primary_ssrc(&self) -> u32 {

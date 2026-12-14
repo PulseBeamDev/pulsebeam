@@ -69,6 +69,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             installed: Some(SendLeg {
                 rtp: &binding,
                 instance: &instance,
+                facts: None,
                 scope,
                 next: &mut next,
             }),

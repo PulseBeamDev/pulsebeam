@@ -182,7 +182,21 @@ fn live(resource: u64, publication_id: &str) -> ControlResult {
         outcome: Some(Outcome::Live(ControlLive {
             publication_id: publication_id.into(),
             binding_id: 77,
-            ..Default::default()
+            track: Some(wire::Track {
+                publication_id: publication_id.into(),
+                room_id: "room".into(),
+                participant_id: if publication_id == "pub_bob" {
+                    "bob"
+                } else {
+                    "alice"
+                }
+                .into(),
+                track_id: "bytes".into(),
+                kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+                    wire::DataDelivery::Ordered,
+                ))),
+            }),
+            activity: None,
         })),
     }
 }

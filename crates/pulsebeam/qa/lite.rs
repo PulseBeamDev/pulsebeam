@@ -367,6 +367,7 @@ impl Client {
                     .as_str()
                     .into(),
                 pulsebeam_agent_lite::media::descriptor::WEBRTC_URI.into(),
+                wire::RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.into(),
             ],
             rtcp_modes: vec![
                 wire::RtcpMode::Compound.as_str().into(),
@@ -376,11 +377,16 @@ impl Client {
         let directional = DirectionCapabilities {
             rtp,
             extension_forms: vec![ExtensionForm::Mixed, ExtensionForm::OneByte],
-            opaque: vec![OpaqueCapability {
-                clock_rate: Default::default(),
+            opaque: [
+                pulsebeam_proto::native_lite::OpaqueClock::Khz90,
+                pulsebeam_proto::native_lite::OpaqueClock::Khz48,
+            ]
+            .map(|clock_rate| OpaqueCapability {
+                clock_rate,
                 rtx_supported: true,
-                feedback: vec!["ack ccfb".into(), "nack".into()],
-            }],
+                feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
+            })
+            .into(),
         };
         let capabilities = DirectionalCapabilities {
             client_to_edge: directional.clone(),
@@ -472,7 +478,9 @@ impl Client {
                 BindingChange::Prepare(_) => {
                     self.prepare_change(change)?;
                 }
-                BindingChange::Retire { .. } => self.bindings_mut()?.apply(change)?,
+                BindingChange::Retire { .. } | BindingChange::Unsupported(_) => {
+                    self.bindings_mut()?.apply(change)?;
+                }
             }
         }
         Ok(())

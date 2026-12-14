@@ -46,6 +46,8 @@ impl Preparation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingChange {
     Prepare(Preparation),
+    /// Local refusal. No carrier work is needed and an existing exact leg is unchanged.
+    Unsupported(LiteResource),
     /// Fence the exact local instance, including pending preparation, before
     /// offering further control payloads. The edge cutoff result is separate.
     Retire {
@@ -89,6 +91,7 @@ impl ResourceControl {
         &mut self,
         generation: u64,
         targets: Vec<LiteTarget>,
+        unsupported: BTreeMap<LiteResource, super::TrackIntent>,
         now: Duration,
     ) -> Result<Vec<BindingChange>, Error> {
         self.budget_for(generation).ok_or(Error::Generation)?;
@@ -105,6 +108,13 @@ impl ResourceControl {
             let Some(managed) = resource.managed.as_mut().filter(|_| !resource.retiring) else {
                 continue;
             };
+            if unsupported
+                .get(&managed.target.resource)
+                .is_some_and(|intent| managed.target.addresses(intent))
+                && !managed.fenced
+            {
+                continue;
+            }
             let next = wanted.get(&managed.target.resource);
             if !next.is_some_and(|target| {
                 *target == managed.target || !managed.fenced && managed.target.keeps_binding(target)
@@ -197,6 +207,7 @@ impl ResourceControl {
             });
             changes.push(BindingChange::Prepare(preparation));
         }
+        changes.extend(unsupported.into_keys().map(BindingChange::Unsupported));
         Ok(changes)
     }
 

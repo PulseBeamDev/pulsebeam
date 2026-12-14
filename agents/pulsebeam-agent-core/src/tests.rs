@@ -321,8 +321,7 @@ fn desired(revision: u64) -> DesiredState {
             pinned: vec!["audio-track".to_string()],
             selected: Vec::new(),
         },
-        rtp_sources: Vec::new(),
-        topics: TopicRegistrations::default(),
+        ..Default::default()
     }
 }
 

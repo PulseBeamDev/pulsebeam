@@ -137,6 +137,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         pulsebeam_core::fabric::PacketService::Normal
     );
     assert!(!described.refreshable());
+    assert_eq!(&described.binding.codec, opaque.primary_codec);
     let timed = RtpIngress::bind_opaque(
         opaque,
         pulsebeam_proto::state::DataTrack {

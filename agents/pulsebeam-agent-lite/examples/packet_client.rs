@@ -8,7 +8,8 @@ use std::{
 };
 
 use pulsebeam_agent_lite::{
-    ClientSession, ConnectionId, Generation, LiteEvent,
+    ClientSession, ConnectionId, DesiredState, Generation, LiteEvent, LiteResource,
+    OpaquePublication, OpaqueSubscription, TrackSelector,
     assembly::{Assembler, Discontinuity},
     bindings::{
         self, Bindings, MediaScope, Primary, RejectedRtp, RtpExtension, RtpPacket, RtpPayload,
@@ -93,6 +94,28 @@ impl<S> Leg<S> {
         control.disconnect(self.generation.get());
         self.bindings.disconnect()
     }
+}
+
+/// Agree on labels in the application. Submit the resulting desired states to
+/// the respective agents and look up each scope with Bindings::live_target.
+pub fn packet_track(
+    publisher: &mut DesiredState,
+    reader: &mut DesiredState,
+    source: TrackSelector,
+) -> (LiteResource, LiteResource) {
+    let label = source.track_id.clone();
+    publisher.opaque_publications.push(OpaquePublication {
+        label: label.clone(),
+        ..Default::default()
+    });
+    reader.opaque_subscriptions.push(OpaqueSubscription {
+        source: source.clone(),
+        decode_target: None,
+    });
+    (
+        LiteResource::DataPublication(label),
+        LiteResource::DataSubscription(source),
+    )
 }
 
 /// The caller maps sampling time. Only the destination owns the new RTP identity.

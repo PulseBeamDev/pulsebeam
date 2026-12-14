@@ -217,7 +217,70 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     assert!(
         agent
             .lite_targets("predecessor", "me", &profiles, &control)
+            .targets
             .is_empty()
+    );
+}
+
+#[test]
+fn unsupported_opaque_change_keeps_the_exact_binding_and_allows_a_sibling() {
+    let mut agent = agent();
+    let profiles = profiles();
+    let mut control = control(1);
+    let mut request = DesiredState {
+        revision: 2,
+        connected: true,
+        opaque_publications: vec![crate::OpaquePublication {
+            label: "signal".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut reconcile = |desired| {
+        agent
+            .command(AgentCommand::ReplaceDesired(desired))
+            .unwrap();
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+    };
+    let initial = reconcile(request.clone());
+    let [BindingChange::Prepare(first)] = initial.as_slice() else {
+        panic!("expected a cold publication")
+    };
+    request.revision += 1;
+    request.opaque_publications[0].requirements.capture_time = true;
+    request.opaque_publications.push(crate::OpaquePublication {
+        label: "Signal".into(),
+        ..Default::default()
+    });
+    let changed = reconcile(request.clone());
+    assert!(
+        matches!(changed.as_slice(), [BindingChange::Prepare(other), BindingChange::Unsupported(key)]
+            if key == first.target() && other.resource() != first.resource() && other.profile_id() == first.profile_id())
+    );
+    request.revision += 1;
+    request.opaque_publications[0].requirements.capture_time = false;
+    assert!(reconcile(request).is_empty());
+    control
+        .binding_prepared(
+            first,
+            wire::LiteRtpInstance {
+                primary: 42,
+                mid: "raw".into(),
+                cname: "me".into(),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    let packet = control.poll(NOW).unwrap().unwrap();
+    let declare = datagram::decode_resource_request(&packet.payload, BUDGET)
+        .unwrap()
+        .intent
+        .unwrap();
+    assert!(
+        matches!(declare.action, Some(Action::Publication(value)) if value.opaque == Some(wire::OpaqueOptions::default()))
     );
 }
 
@@ -249,7 +312,7 @@ fn raw_video_resolves_only_an_unambiguous_send_format() {
             codec: wire::CodecFormat::stock(mime).unwrap(),
         };
         let agreed = ProfileTable::new(vec![receive.clone(), send.clone()]).unwrap();
-        let targets = agent.lite_targets(ROOM, "me", &agreed, &control);
+        let targets = agent.lite_targets(ROOM, "me", &agreed, &control).targets;
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].profile_id(), send.id);
     }
@@ -259,6 +322,7 @@ fn raw_video_resolves_only_an_unambiguous_send_format() {
     assert!(
         agent
             .lite_targets(ROOM, "me", &ambiguous, &control)
+            .targets
             .is_empty()
     );
 }
@@ -418,6 +482,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
         .unwrap();
     let [voice]: [LiteTarget; 1] = agent
         .lite_targets(ROOM, "me", &profiles, &control)
+        .targets
         .try_into()
         .unwrap();
     assert_eq!(voice.profile_id(), 3);
@@ -455,6 +520,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     ));
     let [_, subscribed]: [LiteTarget; 2] = agent
         .lite_targets(ROOM, "me", &profiles, &control)
+        .targets
         .try_into()
         .unwrap();
     let Some(Action::Subscription(subscribe)) = subscribed.intent(8, 2, Some(8)).action else {
@@ -466,7 +532,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     assert_eq!(subscribed.receive_mode, Some(DataDelivery::Unreliable));
     control.authorize_session(1, None, None, NOW).unwrap();
     assert_eq!(
-        agent.lite_targets(ROOM, "me", &profiles, &control),
+        agent.lite_targets(ROOM, "me", &profiles, &control).targets,
         vec![voice.clone()]
     );
     control
@@ -474,7 +540,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
         .unwrap();
     assert!(control.receive(1, &answer, NOW).is_none());
     assert_eq!(
-        agent.lite_targets(ROOM, "me", &profiles, &control),
+        agent.lite_targets(ROOM, "me", &profiles, &control).targets,
         vec![voice.clone()]
     );
 
@@ -492,7 +558,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
         .unwrap();
     assert!(control.receive(1, &answer, NOW).is_none());
     assert_eq!(
-        agent.lite_targets(ROOM, "me", &profiles, &control),
+        agent.lite_targets(ROOM, "me", &profiles, &control).targets,
         vec![voice]
     );
 }
