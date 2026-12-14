@@ -198,6 +198,18 @@ impl fmt::Debug for Association {
     }
 }
 
+// Use the same OS entropy boundary as ICE. AWS-LC's internal RNG bypasses
+// the simulator's process-isolated draws, including for retransmit jitter.
+#[derive(Debug)]
+struct OsRandom;
+
+impl dimpl::crypto::SecureRandom for OsRandom {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), dimpl::CryptoError> {
+        getrandom::fill(bytes)
+            .map_err(|_| dimpl::CryptoError::OperationFailed(dimpl::CryptoOperation::FillRandom))
+    }
+}
+
 fn provider() -> Result<dimpl::crypto::CryptoProvider, dimpl::Error> {
     use dimpl::crypto::{Dtls13CipherSuite as Suite, SupportedDtls13CipherSuite};
     use std::sync::LazyLock;
@@ -213,6 +225,7 @@ fn provider() -> Result<dimpl::crypto::CryptoProvider, dimpl::Error> {
         ])
     });
     Ok(dimpl::crypto::CryptoProvider {
+        secure_random: &OsRandom,
         dtls13_cipher_suites: SUITES
             .as_ref()
             .ok_or(dimpl::ConfigError::NoCipherSuitesAfterFiltering)?,
