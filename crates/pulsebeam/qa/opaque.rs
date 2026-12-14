@@ -23,6 +23,7 @@ const TIMESTAMP: u32 = 0x87654321;
 pub struct Exchange {
     source: LiteResource,
     sink: LiteResource,
+    pending: bool,
     requested: bool,
     sent: u8,
     origin: Option<u32>,
@@ -55,6 +56,7 @@ impl Exchange {
         Self {
             source: LiteResource::DataPublication(label),
             sink: LiteResource::DataSubscription(source),
+            pending: false,
             requested: false,
             sent: 0,
             origin: None,
@@ -65,31 +67,20 @@ impl Exchange {
         self.sent == 3
     }
 
-    pub fn observe(
-        &mut self,
-        bindings: &mut Bindings,
-        at: std::time::Instant,
-        event: &Event,
-    ) -> Result<bool> {
-        if let Some(Feedback::Refresh(scope)) = bindings.feedback(event)
+    pub fn observe(&mut self, bindings: &Bindings, event: &Event) -> Result<bool> {
+        if self.sent == 0
+            && let Some(Feedback::Refresh(scope)) = bindings.feedback(event)
             && bindings
                 .live_target(&self.source)
                 .is_some_and(|(_, live)| live.scope == scope)
         {
-            self.requested = true;
+            self.pending = true;
         }
-        let (Some((_, tx)), Some((_, rx))) = (
-            bindings.live_target(&self.source),
-            bindings.live_target(&self.sink),
-        ) else {
-            return Ok(false);
-        };
-        let (tx, rx) = (tx.scope, rx.scope);
-        let response = bindings
-            .primary(event)
-            .filter(|primary| primary.scope == rx);
-        let echoed = response.is_some();
-        if let Some(primary) = response {
+        if let Some(primary) = bindings.primary(event)
+            && bindings
+                .live_target(&self.sink)
+                .is_some_and(|(_, live)| live.scope == primary.scope)
+        {
             let packet = primary.packet;
             ensure!((1..=2).contains(&self.sent) && packet.header.marker);
             let origin = *self.origin.get_or_insert(packet.header.timestamp);
@@ -99,27 +90,45 @@ impl Exchange {
             ensure!(packet.extensions.iter().any(
                 |ext| ext.uri.as_ref() == ABS_CAPTURE_TIME_URI && ext.value.as_ref() == CAPTURE
             ));
+            self.pending = true;
+            return Ok(true);
         }
-        if echoed || (self.requested && self.sent == 0) {
-            if self.sent == 0 {
-                bindings.request_refresh(rx)?;
+        Ok(false)
+    }
+
+    pub fn submit(&mut self, bindings: &mut Bindings, at: std::time::Instant) -> Result<()> {
+        if !self.pending {
+            return Ok(());
+        }
+        let (Some((_, tx)), Some((_, rx))) = (
+            bindings.live_target(&self.source),
+            bindings.live_target(&self.sink),
+        ) else {
+            return Ok(());
+        };
+        let (tx, rx) = (tx.scope, rx.scope);
+        if !self.requested {
+            bindings.request_refresh(rx)?;
+            self.requested = true;
+        }
+        let packet = RtpPayload {
+            timestamp: TIMESTAMP.wrapping_add(u32::from(self.sent).wrapping_mul(1800)),
+            marker: true,
+            payload: vec![0xff, self.sent, 0x80, 7].into(),
+            extensions: vec![RtpExtension {
+                uri: ABS_CAPTURE_TIME_URI.into(),
+                value: CAPTURE.to_vec().into(),
+            }],
+        };
+        match bindings.sender(tx).submit(at, packet) {
+            Ok(()) => {
+                self.pending = false;
+                self.sent = self.sent.saturating_add(1);
             }
-            let packet = RtpPayload {
-                timestamp: TIMESTAMP.wrapping_add(u32::from(self.sent).wrapping_mul(1800)),
-                marker: true,
-                payload: vec![0xff, self.sent, 0x80, 7].into(),
-                extensions: vec![RtpExtension {
-                    uri: ABS_CAPTURE_TIME_URI.into(),
-                    value: CAPTURE.to_vec().into(),
-                }],
-            };
-            bindings
-                .sender(tx)
-                .submit(at, packet)
-                .map_err(|err| err.reason)?;
-            self.sent = self.sent.saturating_add(1);
+            Err(err) if err.reason == pulsebeam_agent_lite::bindings::WriteError::WouldBlock => {}
+            Err(err) => return Err(err.reason.into()),
         }
-        Ok(echoed)
+        Ok(())
     }
 }
 
@@ -147,8 +156,13 @@ pub async fn exchange(
     lite.command(AgentCommand::ReplaceDesired(desired))?;
     lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
     loop {
-        let turn = lite.turn(Instant::now(), |bindings, at, event, update| {
-            if let Err(error) = opaque.observe(bindings, at, &event) {
+        let now = Instant::now();
+        opaque.submit(lite.bindings_mut()?, now.into())?;
+        let turn = lite.turn(now, |bindings, at, event, update| {
+            if let Err(error) = opaque
+                .observe(bindings, &event)
+                .and_then(|_| opaque.submit(bindings, at))
+            {
                 return Some(Err(error));
             }
             update.map(Ok)

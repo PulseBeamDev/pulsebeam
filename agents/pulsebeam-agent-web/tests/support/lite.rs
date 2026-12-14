@@ -276,7 +276,9 @@ async fn drive(
         JoinCheck::Ordinary,
     )
     .await?;
-    client.command(AgentCommand::ReplaceDesired(intent()))?;
+    let mut desired = intent();
+    let mut opaque = lite_fixture::opaque::Exchange::install(&mut desired, ROOM, BROWSER);
+    client.command(AgentCommand::ReplaceDesired(desired))?;
     client.lifecycle(&http, JoinCheck::Ordinary, false).await?;
     let video =
         pulsebeam_testdata::quality_corpus_video(QualityVideoSource::Zero, QualityVideoLayer::P180);
@@ -314,6 +316,7 @@ async fn drive(
         let elapsed = client.control_time(now);
         got.release(now.into(), elapsed)?;
         let bindings = client.bindings_mut()?;
+        opaque.submit(bindings, now.into())?;
         if now >= next_sample {
             next_sample = now
                 .checked_add(Duration::from_millis(20))
@@ -401,6 +404,11 @@ async fn drive(
             }
         }
         let turn = client.turn(now, |bindings, at, event, update| {
+            match opaque.observe(bindings, &event) {
+                Ok(true) => return update.map(Ok),
+                Ok(false) => {}
+                Err(error) => return Some(Err(error.into())),
+            }
             if let Some(input) = bindings.primary(&event)
                 && let Err(error) = got.push(bindings, at, origin, input)
             {
@@ -425,7 +433,7 @@ async fn drive(
             }
         }
     }
-    if !got.complete() {
+    if !got.complete() || !opaque.complete() {
         return Err("browser finished without the Lite round trip".into());
     }
     client.leave(&http).await?;

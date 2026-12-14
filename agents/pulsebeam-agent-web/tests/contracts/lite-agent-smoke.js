@@ -3,7 +3,18 @@
     pulsebeam;
   const { attachMedia } = await import("/sdk/dist/internal/react.js");
   const room = "lite-browser-smoke";
+  const { PacketEvent } = pulsebeam;
   const peers = new Set();
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = function (input, ...args) {
+    const url = new URL(
+      input instanceof Request ? input.url : input,
+      location.href,
+    );
+    if (url.origin === new URL("__ENDPOINT__").origin) requests++;
+    return originalFetch.call(this, input, ...args);
+  };
   const setLocalDescription = RTCPeerConnection.prototype.setLocalDescription;
   RTCPeerConnection.prototype.setLocalDescription = function (...args) {
     peers.add(this);
@@ -82,6 +93,59 @@
     fail("audio attachment"),
     fail("audio playback"),
   );
+  let packetTask;
+  let exchanged = false;
+  const exchange = async () => {
+    const before = requests;
+    const tx = agent.data("radar").publishPackets({
+      refreshable: true,
+      requireCaptureTime: true,
+    });
+    const rx = native.data("Radar").subscribePackets();
+    const next = async (handle, type) => {
+      for (;;) {
+        const event = await handle.next();
+        if (!event) throw new Error("packet handle closed");
+        if (type.instanceOf(event)) return event.inner;
+      }
+    };
+    for (const handle of [tx, rx]) {
+      const ready = await next(handle, PacketEvent.Ready);
+      if (
+        ready.clockRate !== 90000 ||
+        !ready.refreshable ||
+        !ready.requireCaptureTime
+      )
+        throw new Error("wrong opaque profile");
+    }
+    rx.requestRefresh();
+    await next(tx, PacketEvent.Refresh);
+    let origin;
+    for (let index = 0; index < 3; index++) {
+      const { packet } = await next(rx, PacketEvent.Primary);
+      origin ??= packet.timestamp;
+      if (
+        !packet.marker ||
+        (packet.timestamp - origin) >>> 0 !== index * 1800 ||
+        packet.payload.join() !== `255,${index},128,7` ||
+        packet.captureTime?.join() !== "232,254,111,128,0,0,0,1"
+      )
+        throw new Error("opaque bytes or sampling metadata changed");
+      if (index === 2) break;
+      const payload = Uint8Array.of(254, index + 1, 128, 7);
+      const rejected = tx.submit({ ...packet, payload });
+      payload.fill(0);
+      if (rejected || !(await next(tx, PacketEvent.Write)).accepted)
+        throw new Error("opaque packet was not submitted");
+    }
+    await Promise.all([tx.close(), rx.close()]);
+    if (peers.size !== 1 || before !== requests)
+      throw new Error("opaque allocation changed the WebRTC session");
+    decodedFrame = false;
+    heard = false;
+    video.requestVideoFrameCallback(() => (decodedFrame = true));
+    exchanged = true;
+  };
   let decodedFrame = false;
   let receivedData = false;
   let heard = false;
@@ -117,10 +181,13 @@
         nextData = Date.now() + 200;
         await outgoing.send(Uint8Array.of(255, 0, 7));
       }
+      if (failure) throw failure;
       if (receivedData && decodedFrame && heard) {
-        await receive;
-        if (failure) throw failure;
-        return true;
+        if (exchanged) {
+          await Promise.all([receive, packetTask]);
+          return true;
+        }
+        packetTask ??= exchange().catch(fail("opaque exchange"));
       }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
@@ -142,9 +209,10 @@
       }
     }
     throw new Error(
-      `Lite browser proof missing: data=${receivedData} video=${decodedFrame} audio=${heard}; error=${failure}; rtp=${JSON.stringify(rtp)}`,
+      `Lite browser proof missing: opaque=${exchanged} data=${receivedData} video=${decodedFrame} audio=${heard}; error=${failure}; rtp=${JSON.stringify(rtp)}`,
     );
   } finally {
+    globalThis.fetch = originalFetch;
     RTCPeerConnection.prototype.setLocalDescription = setLocalDescription;
     clearInterval(painting);
     outgoingVideo.stop();
