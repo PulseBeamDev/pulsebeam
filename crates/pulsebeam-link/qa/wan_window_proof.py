@@ -16,7 +16,7 @@ WITNESSES = {
     "transport": (
         "dtls_srtp::srtp::wan::session::tests::live_deadline_renewal_keeps_window_without_extending_prepared_packets",
         "dtls_srtp::srtp::wan::tests::queued_ciphertext_is_fenced_by_mtu_path_lease_and_window_retirement",
-        "dtls_srtp::srtp::wan::tests::mutually_pinned_dtls_drives_a_directional_lease_and_protected_media",
+        "dtls_srtp::srtp::wan::session::tests::authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path",
     ),
 }
 

@@ -43,6 +43,7 @@ fn session(role: Role, local: &LocalIdentity, peer: &LocalIdentity, now: Instant
 struct Wire {
     frames: VecDeque<(bool, Vec<u8>)>,
     drop_accept: bool,
+    drop_offer: bool,
     probes: [usize; 2],
 }
 
@@ -51,12 +52,18 @@ impl Wire {
         move |destination, bytes| {
             assert_eq!(destination, binding(!server).peer);
             if bytes.len() == super::super::MAX_DATAGRAM_BYTES {
+                assert_eq!(bytes.len(), 1280 - 40 - 8);
                 let count = &mut self.probes[usize::from(server)];
                 *count = count.checked_add(1).unwrap();
             } else {
                 assert!(bytes.len() <= 1200);
             }
-            if !(server && bytes.len() == 28 && std::mem::take(&mut self.drop_accept)) {
+            let drop = match bytes {
+                [0x80, 204, ..] if !server => std::mem::take(&mut self.drop_offer),
+                [0x81, 204, ..] if server => std::mem::take(&mut self.drop_accept),
+                _ => false,
+            };
+            if !drop {
                 self.frames.push_back((server, bytes.to_vec()));
             }
             SocketOutcome::Accepted { bytes: bytes.len() }
@@ -97,10 +104,36 @@ fn authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path() 
     let mut server = session(Role::Server, &server_id, &client_id, start);
     let mut wire = Wire {
         drop_accept: true,
+        drop_offer: true,
         ..Wire::default()
     };
     client.tick(start, &mut wire.send(false)).unwrap();
     server.tick(start, &mut wire.send(true)).unwrap();
+    wire.deliver(start, &mut client, &mut server);
+    assert!(!wire.drop_offer && wire.drop_accept);
+    assert!(!client.control_ready() && !server.control_ready());
+    let start = start + RETRY;
+    client.tick(start, &mut wire.send(false)).unwrap();
+    let (_, offer) = wire.frames.front().unwrap();
+    assert_eq!(offer.len(), 44);
+    let wrong = Binding {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..binding(false)
+    };
+    assert!(
+        !server
+            .receive(start, wrong, offer, &mut |_, _| panic!("wrong path"))
+            .unwrap()
+    );
+    let mut corrupt = offer.clone();
+    corrupt[12] ^= 1;
+    assert!(
+        server
+            .receive(start, binding(false), &corrupt, &mut |_, _| panic!(
+                "bad tag"
+            ))
+            .is_err()
+    );
     wire.deliver(start, &mut client, &mut server);
     assert!(!wire.drop_accept);
     assert!(server.control_ready());
@@ -914,6 +947,25 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
         Err(Error::Window)
     ));
     let next = windows[1];
+    let now = now.checked_add(Duration::from_millis(20)).unwrap();
+    let mut full = rtp(next.spec().ssrc.get(), 2).to_vec();
+    full.resize(1200, 0x61);
+    let prepared = client.prepare_media(now, next, 0x20002, &full).unwrap();
+    assert!(matches!(
+        client.submit_media(now, prepared, &mut |_, payload| {
+            assert_eq!(
+                server
+                    .open_media(now, binding(false), payload)
+                    .unwrap()
+                    .plaintext,
+                full
+            );
+            SocketOutcome::Accepted {
+                bytes: payload.len(),
+            }
+        }),
+        Submission::Accepted { bytes: 1216 }
+    ));
     let queued = client
         .prepare_media(now, next, 0x20001, &rtp(next.spec().ssrc.get(), 1))
         .unwrap();
@@ -946,8 +998,6 @@ fn mixed_real_dtls_peers_never_activate_the_other_carrier_or_timing_revision() {
 }
 
 fn reject_incompatible_peer(role: Role, revision_zero: bool) {
-    use crate::wire;
-
     let now = Instant::now();
     let wan_id = LocalIdentity::generate().unwrap();
     let legacy_id = LocalIdentity::generate().unwrap();
@@ -979,12 +1029,7 @@ fn reject_incompatible_peer(role: Role, revision_zero: bool) {
         let mut buffer = [0; 4096];
         match legacy.poll_output(&mut buffer).unwrap() {
             Output::Datagram(bytes) => to_wan.push_back(bytes.to_vec()),
-            Output::ApplicationData(bytes) => {
-                assert!(wire::decode_for(bytes, true).is_err());
-                assert_eq!(Capability::decode(bytes), Some(Capability::Offer));
-                rejected_offer = true;
-                incompatible_control_pending = revision_zero;
-            }
+            Output::ApplicationData(_) => panic!("capability sent over DTLS"),
             Output::Timeout(_) => {
                 if incompatible_control_pending && legacy.is_connected() {
                     incompatible_control_pending = false;
@@ -997,7 +1042,13 @@ fn reject_incompatible_peer(role: Role, revision_zero: bool) {
                     continue;
                 }
                 if let Some(packet) = to_legacy.pop_front() {
-                    legacy.handle_packet(&packet).unwrap();
+                    if matches!(packet.as_slice(), [0x80, 204, ..]) {
+                        assert_eq!(packet.len(), 44);
+                        rejected_offer = true;
+                        incompatible_control_pending = revision_zero;
+                    } else {
+                        legacy.handle_packet(&packet).unwrap();
+                    }
                 } else if let Some(packet) = to_wan.pop_front() {
                     let incoming =
                         wan.receive(now, binding(wan_is_client), &packet, &mut |_, bytes| {

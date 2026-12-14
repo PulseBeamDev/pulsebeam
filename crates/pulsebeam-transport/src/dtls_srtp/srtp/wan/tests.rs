@@ -331,17 +331,17 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
 fn control_and_reports_share_indexes_but_not_replay_windows() {
     use app::App;
     let (mut tx, mut rx) = peers();
-    let mut plaintext = Vec::new();
+    let mut out = [0; 24];
     let reply = App::Reply(NonZeroU64::MIN);
     for wrong in [SSRC, tx.remote.control, tx.local.reporter] {
-        reply.encode(wrong, &mut plaintext).unwrap();
-        assert_eq!(tx.seal_rtcp(&plaintext), Err(Error::Binding));
-        let sealed = tx.crypto.protect_rtcp(&plaintext, None).unwrap();
+        let plaintext = reply.encode(wrong, &mut out).unwrap();
+        assert_eq!(tx.seal_rtcp(plaintext), Err(Error::Binding));
+        let sealed = tx.crypto.protect_rtcp(plaintext, None).unwrap();
         assert_eq!(rx.open_rtcp(&sealed), Err(Error::Binding));
     }
-    reply.encode(tx.local.control, &mut plaintext).unwrap();
+    let plaintext = reply.encode(tx.local.control, &mut out).unwrap();
     let index = tx.crypto.test_rtcp_packets();
-    let control = tx.seal_rtcp(&plaintext).unwrap();
+    let control = tx.seal_rtcp(plaintext).unwrap();
     let feedback = pulsebeam_core::rtcp::ccfb::encode(
         tx.local.reporter.get(),
         SSRC.get(),
@@ -352,18 +352,18 @@ fn control_and_reports_share_indexes_but_not_replay_windows() {
     )
     .unwrap();
     let mut mixed = feedback.clone();
-    mixed.extend(&plaintext);
+    mixed.extend(plaintext);
     assert_eq!(tx.seal_rtcp(&mixed), Err(Error::Binding));
     let late = tx.seal_rtcp(&feedback).unwrap();
     for _ in 0..130 {
-        let sealed = tx.seal_rtcp(&plaintext).unwrap();
+        let sealed = tx.seal_rtcp(plaintext).unwrap();
         rx.open_rtcp(&sealed).unwrap();
     }
     assert_eq!(rx.open_rtcp(&late), Ok((feedback.clone(), index + 1)));
     assert_eq!(rx.open_rtcp(&late), Err(SrtpError::Replay.into()));
     assert_eq!(rx.open_rtcp(&control), Err(SrtpError::Replay.into()));
     tx.crypto.tx_rtcp_packets = super::super::srtcp_tx::MAX_SRTCP_PACKETS;
-    assert_eq!(tx.seal_rtcp(&plaintext), Err(SrtpError::OutputFull.into()));
+    assert_eq!(tx.seal_rtcp(plaintext), Err(SrtpError::OutputFull.into()));
     assert_eq!(tx.seal_rtcp(&feedback), Err(SrtpError::OutputFull.into()));
 }
 
@@ -559,156 +559,6 @@ fn queued_ciphertext_is_fenced_by_mtu_path_lease_and_window_retirement() {
     assert!(matches!(
         tx.submit(&mut path, now + Duration::from_secs(1), stale, blocked),
         Submission::Dropped(Dropped::Stale)
-    ));
-}
-
-#[cfg(feature = "datagram")]
-#[test]
-fn mutually_pinned_dtls_drives_a_directional_lease_and_protected_media() {
-    use crate::fabric_wan::Capability;
-    use pulsebeam_dtls::{Association, LocalIdentity, Output};
-
-    struct Peer {
-        association: Association,
-        role: Role,
-        protector: Option<Protector>,
-        control: Vec<(Vec<u8>, usize)>,
-    }
-
-    impl Peer {
-        fn drain(&mut self) -> Vec<Vec<u8>> {
-            let mut output = Vec::new();
-            let mut buffer = [0; 4096];
-            for _ in 0..64 {
-                match self.association.poll_output(&mut buffer).unwrap() {
-                    Output::Datagram(bytes) => output.push(bytes.to_vec()),
-                    Output::ApplicationData(bytes) => self.control.push((
-                        bytes.to_vec(),
-                        self.association.last_wan_application_wire_bytes().unwrap(),
-                    )),
-                    Output::KeyingMaterial(material, profile) => {
-                        assert!(self.protector.is_none());
-                        self.protector = Some(
-                            Protector::from_dtls_exporter(material, profile, self.role, LIMITS)
-                                .unwrap(),
-                        );
-                    }
-                    Output::Progress | Output::Connected => {}
-                    Output::Timeout(_) => return output,
-                    _ => panic!("WAN DTLS emitted unexpected output"),
-                }
-            }
-            panic!("DTLS did not drain")
-        }
-
-        fn receive(&mut self, wire: &[u8]) -> Vec<Vec<u8>> {
-            self.association.handle_packet(wire).unwrap();
-            self.drain()
-        }
-
-        fn send_capability(&mut self, peer: &mut Peer, capability: Capability) {
-            self.association
-                .send_application_data(&capability.encode())
-                .unwrap();
-            for bytes in self.drain() {
-                assert!(peer.receive(&bytes).is_empty());
-            }
-            let (app, wire) = peer.control.pop().unwrap();
-            assert_eq!((Capability::decode(&app), wire), (Some(capability), 28));
-        }
-    }
-
-    let now = Instant::now();
-    let alice = LocalIdentity::generate().unwrap();
-    let bob = LocalIdentity::generate().unwrap();
-    let mut client = Peer {
-        association: Association::fabric_wan(Role::Client, &alice, bob.fingerprint(), 1200, now)
-            .unwrap(),
-        role: Role::Client,
-        protector: None,
-        control: Vec::new(),
-    };
-    let mut server = Peer {
-        association: Association::fabric_wan(Role::Server, &bob, alice.fingerprint(), 1200, now)
-            .unwrap(),
-        role: Role::Server,
-        protector: None,
-        control: Vec::new(),
-    };
-    client.association.handle_timeout(now).unwrap();
-    server.association.handle_timeout(now).unwrap();
-    let mut packets = client.drain();
-    let mut reverse = server.drain();
-    for _ in 0..16 {
-        if packets.is_empty() && reverse.is_empty() {
-            break;
-        }
-        for bytes in std::mem::take(&mut packets) {
-            assert!(bytes.len() <= 1200);
-            reverse.extend(server.receive(&bytes));
-        }
-        for bytes in std::mem::take(&mut reverse) {
-            assert!(bytes.len() <= 1200);
-            packets.extend(client.receive(&bytes));
-        }
-    }
-    assert!(packets.is_empty() && reverse.is_empty());
-    client.send_capability(&mut server, Capability::Offer);
-    server.send_capability(&mut client, Capability::Accept);
-
-    let mut outgoing_path = path(now);
-    let mut reverse_path = Path::after_accept(outgoing_path.binding(), Role::Server, now);
-    let probe = outgoing_path.begin_probe(now).unwrap();
-    client
-        .association
-        .send_fabric_wan_probe(&probe.encode())
-        .unwrap();
-    let mut probe_wire = client.drain();
-    assert_eq!(probe_wire.len(), 1);
-    let probe_wire = probe_wire.pop().unwrap();
-    assert_eq!(40 + 8 + probe_wire.len(), 1280);
-    assert!(!outgoing_path.probe_submitted(now, probe, probe_wire.len() + 1));
-    assert!(outgoing_path.probe_submitted(now, probe, probe_wire.len()));
-    assert!(server.receive(&probe_wire).is_empty());
-    let (app, wire) = server.control.pop().unwrap();
-    assert_eq!(wire, probe_wire.len());
-    assert!(
-        reverse_path
-            .receive(now, reverse_path.binding(), &app, wire + 1)
-            .is_none()
-    );
-    let receipt = reverse_path
-        .receive(now, reverse_path.binding(), &app, wire)
-        .unwrap();
-    server
-        .association
-        .send_application_data(&receipt.encode())
-        .unwrap();
-    let mut receipt_wire = server.drain();
-    assert_eq!(receipt_wire.len(), 1);
-    assert!(client.receive(&receipt_wire.pop().unwrap()).is_empty());
-    let (app, wire) = client.control.pop().unwrap();
-    outgoing_path.receive(now, outgoing_path.binding(), &app, wire);
-    assert!(outgoing_path.lease(now).is_some());
-    assert_eq!(reverse_path.lease(now), None);
-
-    let mut tx = client.protector.unwrap();
-    let mut rx = server.protector.unwrap();
-    tx.install(Direction::Send, SSRC, UPPER).unwrap();
-    rx.install(Direction::Receive, SSRC, UPPER).unwrap();
-    let expires = now + Duration::from_secs(1);
-    let plaintext = rtp(0xffff, SSRC, 1200);
-    let pending = tx
-        .prepare_rtp(&outgoing_path, now, expires, &plaintext)
-        .unwrap();
-    assert!(matches!(
-        tx.submit(&mut outgoing_path, now, pending, |_, payload| {
-            assert_eq!(rx.open_rtp(payload), Ok(plaintext));
-            SocketOutcome::Accepted {
-                bytes: payload.len(),
-            }
-        }),
-        Submission::Accepted { bytes: 1216 }
     ));
 }
 

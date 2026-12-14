@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_dtls::{Association, Output, SINGLE_RECORD_OVERHEAD};
+use pulsebeam_dtls::{Association, Output};
 pub use pulsebeam_dtls::{Fingerprint, LocalIdentity, Role};
 pub use pulsebeam_feedback::Ecn;
 
@@ -18,9 +18,10 @@ pub use routes::{LiveDeadline, Opened, Purpose, RepairRequest, Rtx, WindowSpec, 
 
 use super::{
     Limits, Protector,
-    app::owner_control,
+    app::{App, owner_control},
     handoff::SocketOutcome,
     path::{Binding, Lease, Path, Probe, Receipt},
+    write::{self, Dropped, Handoff},
 };
 
 const RETRY: Duration = Duration::from_millis(100);
@@ -49,8 +50,6 @@ impl From<pulsebeam_dtls::Error> for Error {
 
 #[derive(Clone, Copy)]
 enum Emission {
-    Offer,
-    Accept,
     Receipt,
     Owner,
     Probe(Probe),
@@ -176,7 +175,7 @@ impl Session {
         result
     }
 
-    /// Feed DTLS on the explicitly staged path. Other paths do not get to
+    /// Feed DTLS or protected APP on the staged path. Other paths do not get to
     /// authenticate control or move the local protocol clock.
     pub fn receive(
         &mut self,
@@ -189,8 +188,45 @@ impl Session {
             return Ok(false);
         }
         self.advance(now)?;
-        let result = self.run(Some(wire), send);
+        let input = if matches!(wire, [0x80..=0xbf, 204, ..]) {
+            self.receive_app(wire)?;
+            None
+        } else {
+            Some(wire)
+        };
+        let result = self.run(input, send);
         self.finish(result).map(|()| true)
+    }
+
+    fn receive_app(&mut self, wire: &[u8]) -> Result<(), Error> {
+        let protector = self.protector.as_mut().ok_or(Error::Control)?;
+        let (plain, _) = protector.open_rtcp(wire).map_err(Error::Protection)?;
+        let app = App::parse(&plain, protector.remote.control).ok_or(Error::Control)?;
+        match (self.role, app) {
+            (Role::Server, App::Capability(Capability::Offer)) => self.accept_pending = true,
+            (Role::Client, App::Capability(Capability::Accept)) if self.offer_attempted => {
+                self.confirm();
+            }
+            _ => return Err(Error::Control),
+        }
+        Ok(())
+    }
+
+    fn send_app(&mut self, app: App<'_>, send: &mut Send<'_>) -> Result<Handoff<()>, Error> {
+        let protector = self.protector.as_mut().ok_or(Error::Control)?;
+        let plain = app
+            .encode(protector.local.control, &mut self.buffer)
+            .map_err(|error| Error::Protection(error.into()))?;
+        let wire = protector.seal_rtcp(plain).map_err(Error::Protection)?;
+        let outcome = send(self.binding.peer, &wire);
+        let size = wire.len();
+        if outcome == SocketOutcome::Mtu
+            && let Some(path) = &mut self.path
+        {
+            path.fail_mtu(self.now, self.binding);
+        }
+        protector.crypto.reclaim(wire);
+        Ok(write::finish((), size, outcome))
     }
 
     /// Send one bounded ownership frame on the selected association. This
@@ -231,6 +267,13 @@ impl Session {
             return Err(Error::Time);
         }
         self.now = now;
+        if self
+            .capability_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.close();
+            return Err(Error::Incompatible);
+        }
         Ok(())
     }
 
@@ -257,12 +300,6 @@ impl Session {
 
     fn run(&mut self, input: Option<&[u8]>, send: &mut Send<'_>) -> Result<(), Error> {
         self.enforce_feedback_deadline(self.now)?;
-        if self
-            .capability_deadline
-            .is_some_and(|deadline| self.now >= deadline)
-        {
-            return Err(Error::Incompatible);
-        }
         self.dtls.handle_timeout(self.now)?;
         self.drain(None, send)?;
         if let Some(input) = input {
@@ -273,16 +310,20 @@ impl Session {
                 Ok(()) => self.drain(None, send)?,
             }
         }
-        if std::mem::take(&mut self.accept_pending) {
-            self.dtls
-                .send_application_data(&Capability::Accept.encode())?;
-            self.drain(Some(Emission::Accept), send)?;
+        if std::mem::take(&mut self.accept_pending)
+            && matches!(
+                self.send_app(App::Capability(Capability::Accept), send)?,
+                Handoff::Accepted(_) | Handoff::Dropped(Dropped::Uncertain)
+            )
+        {
+            self.confirm();
         }
         if self.offer_at.is_some_and(|at| self.now >= at) {
             self.offer_at = Some(self.now.checked_add(RETRY).ok_or(Error::Time)?);
-            self.dtls
-                .send_application_data(&Capability::Offer.encode())?;
-            self.drain(Some(Emission::Offer), send)?;
+            self.offer_attempted |= matches!(
+                self.send_app(App::Capability(Capability::Offer), send)?,
+                Handoff::Accepted(_) | Handoff::Dropped(Dropped::Uncertain)
+            );
         }
         if let Some(receipt) = self.receipt.take() {
             self.dtls.send_application_data(&receipt.encode())?;
@@ -318,20 +359,6 @@ impl Session {
                     }
                     if let Some(purpose) = purpose {
                         match purpose {
-                            Emission::Offer => {
-                                // A later authenticated answer can resolve an ambiguous local submit.
-                                self.offer_attempted |= matches!(outcome, SocketOutcome::Accepted { bytes } if bytes == size)
-                                    || matches!(outcome, SocketOutcome::Unknown);
-                            }
-                            // A client must receive this answer and prove the full envelope
-                            // before the server can get a directional lease of its own.
-                            Emission::Accept => {
-                                if matches!(outcome,SocketOutcome::Accepted{bytes} if bytes==size)
-                                    || matches!(outcome, SocketOutcome::Unknown)
-                                {
-                                    self.confirm();
-                                }
-                            }
                             Emission::Probe(probe) => {
                                 if let (Some(path), SocketOutcome::Accepted { bytes }) =
                                     (&mut self.path, outcome)
@@ -356,19 +383,7 @@ impl Session {
                         .dtls
                         .last_wan_application_wire_bytes()
                         .ok_or(Error::Incompatible)?;
-                    let capability = Capability::decode(bytes);
-                    if let Some(capability) = capability {
-                        if self.protector.is_none() || wire != 6 + SINGLE_RECORD_OVERHEAD {
-                            return Err(Error::Incompatible);
-                        }
-                        match (self.role, capability) {
-                            (Role::Server, Capability::Offer) => self.accept_pending = true,
-                            (Role::Client, Capability::Accept) if self.offer_attempted => {
-                                self.confirm();
-                            }
-                            _ => return Err(Error::Incompatible),
-                        }
-                    } else if owner_control(bytes) {
+                    if owner_control(bytes) {
                         // An owner datagram can overtake the accept. It cannot establish agreement.
                         if self.path.is_some()
                             && self.incoming_owner.is_none()

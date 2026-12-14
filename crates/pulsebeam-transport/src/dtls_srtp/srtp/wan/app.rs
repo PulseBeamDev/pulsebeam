@@ -24,7 +24,7 @@ pub enum App<'a> {
 }
 
 impl<'a> App<'a> {
-    pub fn encode(self, sender: NonZeroU32, out: &mut Vec<u8>) -> Result<(), SrtpError> {
+    pub fn encode(self, sender: NonZeroU32, out: &mut [u8]) -> Result<&[u8], SrtpError> {
         let id;
         let capability;
         let (kind, payload): (u8, &[u8]) = match self {
@@ -56,16 +56,21 @@ impl<'a> App<'a> {
         let words =
             u16::try_from((size / 4).saturating_sub(1)).map_err(|_| SrtpError::OutputTooLarge)?;
         let length = u16::try_from(len).map_err(|_| SrtpError::OutputTooLarge)?;
-        out.clear();
-        out.extend([0x80 | kind, 204]);
-        out.extend(words.to_be_bytes());
-        out.extend(sender.get().to_be_bytes());
-        out.extend(NAME);
-        out.extend(length.to_be_bytes());
-        out.extend([0, 0]);
-        out.extend(payload);
-        out.resize(size, 0);
-        Ok(())
+        let out = out.get_mut(..size).ok_or(SrtpError::OutputFull)?;
+        let (header, body) = out
+            .split_first_chunk_mut::<HEADER>()
+            .ok_or(SrtpError::OutputFull)?;
+        let [w, x] = words.to_be_bytes();
+        let [a, b, c, d] = sender.get().to_be_bytes();
+        let [p, q, r, s] = *NAME;
+        let [h, l] = length.to_be_bytes();
+        *header = [0x80 | kind, 204, w, x, a, b, c, d, p, q, r, s, h, l, 0, 0];
+        let (data, fill) = body
+            .split_at_mut_checked(payload.len())
+            .ok_or(SrtpError::OutputFull)?;
+        data.copy_from_slice(payload);
+        fill.fill(0);
+        Ok(out)
     }
 
     pub fn parse(plaintext: &'a [u8], sender: NonZeroU32) -> Option<Self> {
@@ -118,7 +123,7 @@ mod tests {
     fn exact_app_images_reject_cross_subtypes_lengths_and_fill() {
         let sender = NonZeroU32::MIN;
         let id = NonZeroU64::MIN;
-        let mut bytes = Vec::new();
+        let mut out = [0xff; FULL];
         let mut owner = [1; 1025];
         owner[1] = 2;
         for (value, kind, len) in [
@@ -129,7 +134,7 @@ mod tests {
             (App::Owner(&[1, 3]), 4, 2),
             (App::Owner(&owner[..1024]), 4, 1024),
         ] {
-            value.encode(sender, &mut bytes).unwrap();
+            let mut bytes = value.encode(sender, &mut out).unwrap().to_vec();
             assert_eq!(bytes.len(), 16 + usize::from(len).next_multiple_of(4));
             assert_eq!(&bytes[..2], &[0x80 | kind, 204]);
             assert_eq!(&bytes[4..12], b"\0\0\0\x01PBFB");
@@ -162,7 +167,7 @@ mod tests {
             }
         }
         for invalid in [&owner[..], &[1], &[0, 3]] {
-            assert!(App::Owner(invalid).encode(sender, &mut bytes).is_err());
+            assert!(App::Owner(invalid).encode(sender, &mut out).is_err());
         }
     }
 }

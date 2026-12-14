@@ -542,15 +542,15 @@ where
         if binding != self.binding {
             return Ok(None);
         }
-        match classify(bytes, false) {
-            PacketKind::Dtls => {
+        match (classify(bytes, false), bytes.get(1)) {
+            (PacketKind::Dtls, _) | (PacketKind::RtpRtcp, Some(204)) => {
                 let result = self.session.receive(now, binding, bytes, send);
                 self.sync_control();
                 result?;
                 Ok(None)
             }
             // RFC 5761 excludes RTP PTs that overlap RTCP with marker set.
-            PacketKind::RtpRtcp if matches!(bytes.get(1), Some(192..=223)) => {
+            (PacketKind::RtpRtcp, Some(192..=223)) => {
                 let result = self.session.receive_feedback(now, binding, bytes);
                 self.sync_control();
                 let requests: Vec<_> = result?
@@ -564,7 +564,7 @@ where
                     .collect();
                 Ok((!requests.is_empty()).then_some(Ingress::Repair(requests)))
             }
-            PacketKind::RtpRtcp => {
+            (PacketKind::RtpRtcp, _) => {
                 let opened = self.session.open_media_with_ecn(now, binding, bytes, ecn)?;
                 let route = self
                     .windows
