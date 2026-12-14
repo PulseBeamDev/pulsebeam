@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 use pulsebeam_core::packet::RtcpCompound;
 
-pub mod app;
+mod app;
 mod feedback;
 pub mod handoff;
 mod index;
@@ -229,7 +229,9 @@ impl Protector {
 
     #[cfg(test)]
     fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        check_wire_len(sealed.len())?;
+        if sealed.len() > MAX_DATAGRAM_BYTES {
+            return Err(SrtpError::OutputTooLarge.into());
+        }
         self.open_parsed_rtp(sealed, &rtp_header(sealed, RTP_TAG_BYTES)?)
     }
 
@@ -249,18 +251,28 @@ impl Protector {
             })
     }
 
+    fn rtcp_limit(packet: &[u8]) -> usize {
+        if matches!(packet, [0x82, 204, ..]) {
+            MAX_DATAGRAM_BYTES
+        } else {
+            pulsebeam_dtls::FABRIC_WAN_BOOTSTRAP_BYTES
+        }
+    }
+
     fn seal_rtcp(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         self.local.check_compound(plaintext)?;
         let layout = self
             .crypto
             .rtcp_layout(plaintext.len())?
-            .check_limit(Some(MAX_DATAGRAM_BYTES))?;
+            .check_limit(Some(Self::rtcp_limit(plaintext)))?;
         self.crypto.reserve_output(layout)?;
         Ok(self.crypto.seal_rtcp(plaintext)?)
     }
 
     fn open_rtcp(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {
-        check_wire_len(sealed.len())?;
+        if sealed.len() > Self::rtcp_limit(sealed) {
+            return Err(SrtpError::OutputTooLarge.into());
+        }
         if sealed.len() < 8 + RTCP_TRAILER_BYTES {
             return Err(SrtpError::InvalidPacket.into());
         }
@@ -354,12 +366,6 @@ fn rtp_header(packet: &[u8], trailer: usize) -> Result<RtpHeaderFacts<'_>, SrtpE
         return Err(SrtpError::InvalidPacket);
     }
     RtpHeaderFacts::parse(body).map_err(|_| SrtpError::InvalidPacket)
-}
-
-fn check_wire_len(bytes: usize) -> Result<(), SrtpError> {
-    (bytes <= MAX_DATAGRAM_BYTES)
-        .then_some(())
-        .ok_or(SrtpError::OutputTooLarge)
 }
 
 #[cfg(test)]

@@ -380,12 +380,12 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
     )
     .unwrap();
     // SRTCP has a 16-byte tag plus a four-byte index, not the RTP trailer.
-    let cap = 1212;
-    let index_offset = 1228;
+    let cap = 1180;
+    let index_offset = 1196;
     assert_eq!(plaintext.len(), cap);
     let sealed = tx.seal_rtcp(&plaintext).unwrap();
     assert_eq!(sealed.len(), plaintext.len() + 20);
-    assert_eq!(40 + 8 + sealed.len(), 1280);
+    assert_eq!(sealed.len(), 1200);
     let mut oversize = sealed.clone();
     oversize.push(0);
     assert_eq!(
@@ -424,13 +424,19 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
 }
 
 fn qualify(path: &mut Path, now: Instant) {
-    let probe = path.begin_probe(now).unwrap();
-    assert!(path.probe_submitted(now, probe, MAX_DATAGRAM_BYTES));
-    let mut response = [0; 13];
-    response.copy_from_slice(&probe.encode()[..13]);
-    response[2] = 2;
-    path.receive(now, path.binding(), &response, 35);
-    assert!(path.lease(now).is_some());
+    let mut challenge = None;
+    path.probe(now, |id| {
+        challenge = Some(id);
+        Ok(write::finish(
+            (),
+            MAX_DATAGRAM_BYTES,
+            SocketOutcome::Accepted {
+                bytes: MAX_DATAGRAM_BYTES,
+            },
+        ))
+    })
+    .unwrap();
+    assert!(path.reply(now, challenge.unwrap()));
 }
 
 fn path(now: Instant) -> Path {

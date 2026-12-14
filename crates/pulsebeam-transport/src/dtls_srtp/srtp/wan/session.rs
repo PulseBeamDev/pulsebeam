@@ -20,7 +20,7 @@ use super::{
     Limits, Protector,
     app::{App, owner_control},
     handoff::SocketOutcome,
-    path::{Binding, Lease, Path, Probe, Receipt},
+    path::{Binding, Lease, Path},
     write::{self, Dropped, Handoff},
 };
 
@@ -50,9 +50,7 @@ impl From<pulsebeam_dtls::Error> for Error {
 
 #[derive(Clone, Copy)]
 enum Emission {
-    Receipt,
     Owner,
-    Probe(Probe),
 }
 
 type Send<'a> = dyn FnMut(SocketAddr, &[u8]) -> SocketOutcome + 'a;
@@ -82,7 +80,6 @@ pub struct Session {
     offer_at: Option<Instant>,
     offer_attempted: bool,
     accept_pending: bool,
-    receipt: Option<Receipt>,
     incoming_owner: Option<Box<[u8]>>,
     owner_submission: Option<SocketOutcome>,
     buffer: Vec<u8>,
@@ -122,7 +119,6 @@ impl Session {
             offer_at: None,
             offer_attempted: false,
             accept_pending: false,
-            receipt: None,
             incoming_owner: None,
             owner_submission: None,
             buffer: vec![0; POLL_BYTES],
@@ -189,7 +185,7 @@ impl Session {
         }
         self.advance(now)?;
         let input = if matches!(wire, [0x80..=0xbf, 204, ..]) {
-            self.receive_app(wire)?;
+            self.receive_app(wire, send)?;
             None
         } else {
             Some(wire)
@@ -198,7 +194,7 @@ impl Session {
         self.finish(result).map(|()| true)
     }
 
-    fn receive_app(&mut self, wire: &[u8]) -> Result<(), Error> {
+    fn receive_app(&mut self, wire: &[u8], send: &mut Send<'_>) -> Result<(), Error> {
         let protector = self.protector.as_mut().ok_or(Error::Control)?;
         let (plain, _) = protector.open_rtcp(wire).map_err(Error::Protection)?;
         let app = App::parse(&plain, protector.remote.control).ok_or(Error::Control)?;
@@ -207,6 +203,22 @@ impl Session {
             (Role::Client, App::Capability(Capability::Accept)) if self.offer_attempted => {
                 self.confirm();
             }
+            (_, App::Challenge(id)) => {
+                let path = self.path.as_mut().ok_or(Error::Control)?;
+                if !path.challenge(self.now, id, wire.len()) {
+                    return Err(Error::Control);
+                }
+                self.send_app(App::Reply(id), send)?;
+            }
+            (_, App::Reply(id)) => {
+                if !self
+                    .path
+                    .as_mut()
+                    .is_some_and(|path| path.reply(self.now, id))
+                {
+                    return Err(Error::Control);
+                }
+            }
             _ => return Err(Error::Control),
         }
         Ok(())
@@ -214,19 +226,15 @@ impl Session {
 
     fn send_app(&mut self, app: App<'_>, send: &mut Send<'_>) -> Result<Handoff<()>, Error> {
         let protector = self.protector.as_mut().ok_or(Error::Control)?;
-        let plain = app
-            .encode(protector.local.control, &mut self.buffer)
-            .map_err(|error| Error::Protection(error.into()))?;
-        let wire = protector.seal_rtcp(plain).map_err(Error::Protection)?;
-        let outcome = send(self.binding.peer, &wire);
-        let size = wire.len();
-        if outcome == SocketOutcome::Mtu
+        let result = protector
+            .send_app(app, &mut self.buffer, self.binding.peer, send)
+            .map_err(Error::Protection)?;
+        if matches!(result, Handoff::Dropped(Dropped::Mtu))
             && let Some(path) = &mut self.path
         {
             path.fail_mtu(self.now, self.binding);
         }
-        protector.crypto.reclaim(wire);
-        Ok(write::finish((), size, outcome))
+        Ok(result)
     }
 
     /// Send one bounded ownership frame on the selected association. This
@@ -325,17 +333,16 @@ impl Session {
                 Handoff::Accepted(_) | Handoff::Dropped(Dropped::Uncertain)
             );
         }
-        if let Some(receipt) = self.receipt.take() {
-            self.dtls.send_application_data(&receipt.encode())?;
-            self.drain(Some(Emission::Receipt), send)?;
-        }
-        if let Some(probe) = self
-            .path
-            .as_mut()
-            .and_then(|path| path.begin_probe(self.now))
-        {
-            self.dtls.send_fabric_wan_probe(&probe.encode())?;
-            self.drain(Some(Emission::Probe(probe)), send)?;
+        if let (Some(path), Some(protector)) = (&mut self.path, &mut self.protector) {
+            path.probe(self.now, |id| {
+                protector.send_app(
+                    App::Challenge(id),
+                    &mut self.buffer,
+                    self.binding.peer,
+                    send,
+                )
+            })
+            .map_err(Error::Protection)?;
         }
         Ok(())
     }
@@ -357,25 +364,13 @@ impl Session {
                     {
                         path.fail_mtu(self.now, self.binding);
                     }
-                    if let Some(purpose) = purpose {
-                        match purpose {
-                            Emission::Probe(probe) => {
-                                if let (Some(path), SocketOutcome::Accepted { bytes }) =
-                                    (&mut self.path, outcome)
-                                {
-                                    path.probe_submitted(self.now, probe, bytes);
-                                }
+                    if purpose.is_some() {
+                        self.owner_submission = Some(match outcome {
+                            SocketOutcome::Accepted { bytes } if bytes != size => {
+                                SocketOutcome::Unknown
                             }
-                            Emission::Receipt => {}
-                            Emission::Owner => {
-                                self.owner_submission = Some(match outcome {
-                                    SocketOutcome::Accepted { bytes } if bytes != size => {
-                                        SocketOutcome::Unknown
-                                    }
-                                    _ => outcome,
-                                });
-                            }
-                        }
+                            _ => outcome,
+                        });
                     }
                 }
                 Output::ApplicationData(bytes) => {
@@ -391,10 +386,6 @@ impl Session {
                         {
                             self.incoming_owner = Some(bytes.into());
                         }
-                    } else if let Some(path) = &mut self.path {
-                        self.receipt = path
-                            .receive(self.now, self.binding, bytes, wire)
-                            .or(self.receipt);
                     } else {
                         return Err(Error::Incompatible);
                     }
@@ -437,6 +428,22 @@ impl Session {
         }
         self.capability_deadline = None;
         self.offer_at = None;
+    }
+}
+
+impl Protector {
+    fn send_app(
+        &mut self,
+        app: App<'_>,
+        buffer: &mut [u8],
+        peer: SocketAddr,
+        send: &mut Send<'_>,
+    ) -> Result<Handoff<()>, super::Error> {
+        let plain = app.encode(self.local.control, buffer)?;
+        let wire = self.seal_rtcp(plain)?;
+        let result = write::finish((), wire.len(), send(peer, &wire));
+        self.crypto.reclaim(wire);
+        Ok(result)
     }
 }
 

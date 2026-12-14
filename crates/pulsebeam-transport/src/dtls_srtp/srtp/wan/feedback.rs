@@ -2,9 +2,9 @@ use std::num::NonZeroU32;
 
 use pulsebeam_core::{packet::RtcpPacket, rtcp::ccfb};
 
-use super::{MAX_DATAGRAM_BYTES, RTCP_TRAILER_BYTES, SEQUENCE_HALF, SrtpError};
+use super::{RTCP_TRAILER_BYTES, SEQUENCE_HALF, SrtpError};
 
-const MAX_PLAINTEXT_BYTES: usize = MAX_DATAGRAM_BYTES - RTCP_TRAILER_BYTES;
+const MAX_PLAINTEXT_BYTES: usize = pulsebeam_dtls::FABRIC_WAN_BOOTSTRAP_BYTES - RTCP_TRAILER_BYTES;
 pub const MAX_METRICS: usize = (MAX_PLAINTEXT_BYTES - ccfb::SINGLE_BLOCK_OVERHEAD) / 4 * 2;
 
 /// A managed report covers exactly one nonempty half-range window.

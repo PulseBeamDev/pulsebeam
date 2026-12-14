@@ -6,16 +6,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_dtls::{Role, SINGLE_RECORD_OVERHEAD};
-
-use super::MAX_DATAGRAM_BYTES;
+use super::{
+    Error, MAX_DATAGRAM_BYTES,
+    write::{Dropped, Handoff},
+};
+use pulsebeam_dtls::Role;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const LIFETIME: Duration = Duration::from_secs(6);
-const PREFIX_BYTES: usize = 13;
-const RECEIPT_WIRE_BYTES: usize = PREFIX_BYTES + SINGLE_RECORD_OVERHEAD;
-const PROBE_BYTES: usize = MAX_DATAGRAM_BYTES - SINGLE_RECORD_OVERHEAD;
-const ENVELOPE: [u8; 2] = 0x04c0_u16.to_be_bytes();
 
 /// Local identity only. Epoch and generation are never taken from peer bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,79 +29,6 @@ pub struct Lease {
     witness: NonZeroU64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Probe {
-    binding: Binding,
-    id: NonZeroU64,
-}
-
-impl Probe {
-    pub fn encode(self) -> [u8; PROBE_BYTES] {
-        let mut output = [0; PROBE_BYTES];
-        let (prefix_out, _) = output.split_at_mut(PREFIX_BYTES);
-        prefix_out.copy_from_slice(&prefix(1, self.id));
-        output
-    }
-
-    pub const fn binding(self) -> Binding {
-        self.binding
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Receipt {
-    binding: Binding,
-    id: NonZeroU64,
-}
-
-impl Receipt {
-    pub fn encode(self) -> [u8; PREFIX_BYTES] {
-        prefix(2, self.id)
-    }
-
-    pub const fn binding(self) -> Binding {
-        self.binding
-    }
-}
-
-fn prefix(kind: u8, id: NonZeroU64) -> [u8; PREFIX_BYTES] {
-    let [a, b, c, d, e, f, g, h] = id.get().to_be_bytes();
-    let [hi, lo] = ENVELOPE;
-    [3, 2, kind, a, b, c, d, e, f, g, h, hi, lo]
-}
-
-enum Control {
-    Probe(NonZeroU64),
-    Receipt(NonZeroU64),
-}
-
-impl Control {
-    fn decode(bytes: &[u8], sealed_len: usize) -> Option<Self> {
-        let [3, 2, kind, a, b, c, d, e, f, g, h, hi, lo, fill @ ..] = bytes else {
-            return None;
-        };
-        if [*hi, *lo] != ENVELOPE {
-            return None;
-        }
-        let id = NonZeroU64::new(u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]))?;
-        match (*kind, sealed_len) {
-            (1, MAX_DATAGRAM_BYTES)
-                if bytes.len() == PROBE_BYTES && fill.iter().all(|byte| *byte == 0) =>
-            {
-                Some(Self::Probe(id))
-            }
-            (2, RECEIPT_WIRE_BYTES) if fill.is_empty() => Some(Self::Receipt(id)),
-            _ => None,
-        }
-    }
-}
-
-struct Challenge {
-    probe: Probe,
-    deadline: Instant,
-    sent: bool,
-}
-
 struct Qualified {
     lease: Lease,
     expires: Instant,
@@ -115,7 +40,7 @@ pub struct Path {
     now: Instant,
     next_id: Option<NonZeroU64>,
     next_probe: Instant,
-    challenge: Option<Challenge>,
+    challenge: Option<NonZeroU64>,
     qualified: Option<Qualified>,
     peer_probe: Option<NonZeroU64>,
     peer_ready: bool,
@@ -179,87 +104,61 @@ impl Path {
         }
     }
 
-    pub fn begin_probe(&mut self, now: Instant) -> Option<Probe> {
-        if !self.advance(now)
-            || now < self.next_probe
-            || self.challenge.is_some()
-            || (self.role == Role::Server && !self.peer_ready)
-        {
-            return None;
+    /// Rate-limit every attempt, but arm the reply only for a complete submission.
+    pub(super) fn probe(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(NonZeroU64) -> Result<Handoff<()>, Error>,
+    ) -> Result<(), Error> {
+        if !self.advance(now) || self.next_probe_at().is_none_or(|at| at > now) {
+            return Ok(());
         }
-        let probe = Probe {
-            binding: self.binding,
-            id: self.next_id?,
-        };
-        let deadline = now.checked_add(INTERVAL)?;
-        self.next_id = probe.id.checked_add(1);
-        self.next_probe = deadline;
-        self.challenge = Some(Challenge {
-            probe,
-            deadline,
-            sent: false,
-        });
-        Some(probe)
+        let id = self.next_id.ok_or(Error::Exhausted)?;
+        self.next_id = id.checked_add(1);
+        self.next_probe = now.checked_add(INTERVAL).ok_or(Error::Exhausted)?;
+        match send(id)? {
+            Handoff::Accepted(write) if write.bytes() == MAX_DATAGRAM_BYTES => {
+                self.challenge = Some(id);
+            }
+            Handoff::Dropped(Dropped::Mtu) => self.fail_mtu(now, self.binding),
+            _ => {}
+        }
+        Ok(())
     }
 
-    /// Only a complete socket handoff makes the challenge eligible for a receipt.
-    pub fn probe_submitted(&mut self, now: Instant, probe: Probe, bytes: usize) -> bool {
-        if probe.binding != self.binding || !self.advance(now) || bytes != MAX_DATAGRAM_BYTES {
+    pub(super) fn challenge(&mut self, now: Instant, id: NonZeroU64, wire_len: usize) -> bool {
+        if wire_len != MAX_DATAGRAM_BYTES
+            || !self.advance(now)
+            || self.peer_probe.is_some_and(|latest| id <= latest)
+        {
             return false;
         }
-        let Some(challenge) = self
-            .challenge
-            .as_mut()
-            .filter(|c| c.probe == probe && !c.sent)
-        else {
+        self.peer_probe = Some(id);
+        self.peer_ready = true;
+        if now < self.next_receipt {
+            return false;
+        }
+        let Some(next) = now.checked_add(INTERVAL) else {
             return false;
         };
-        challenge.sent = true;
+        self.next_receipt = next;
         true
     }
 
-    /// The owner supplies exact ingress provenance from the selected authenticated
-    /// DTLS association and its latest single-record application output.
-    pub fn receive(
-        &mut self,
-        now: Instant,
-        binding: Binding,
-        plaintext: &[u8],
-        sealed_len: usize,
-    ) -> Option<Receipt> {
-        if self.binding != binding || !self.advance(now) {
-            return None;
+    pub(super) fn reply(&mut self, now: Instant, id: NonZeroU64) -> bool {
+        if !self.advance(now) || self.challenge != Some(id) {
+            return false;
         }
-        match Control::decode(plaintext, sealed_len)? {
-            Control::Probe(id) => {
-                if self
-                    .peer_probe
-                    .is_some_and(|highest| id < highest || (id == highest && !self.peer_ready))
-                {
-                    return None;
-                }
-                self.peer_probe = Some(id);
-                self.peer_ready = true;
-                if now < self.next_receipt {
-                    return None;
-                }
-                self.next_receipt = now.checked_add(INTERVAL)?;
-                Some(Receipt { binding, id })
-            }
-            Control::Receipt(id) => {
-                let challenge = self.challenge.as_ref()?;
-                if challenge.sent && id == challenge.probe.id {
-                    let expires = now.checked_add(LIFETIME)?;
-                    let lease = self.lease(now).unwrap_or(Lease {
-                        binding,
-                        witness: id,
-                    });
-                    self.qualified = Some(Qualified { lease, expires });
-                    self.challenge = None;
-                }
-                None
-            }
-        }
+        let Some(expires) = now.checked_add(LIFETIME) else {
+            return false;
+        };
+        let lease = self.lease(now).unwrap_or(Lease {
+            binding: self.binding,
+            witness: id,
+        });
+        self.qualified = Some(Qualified { lease, expires });
+        self.challenge = None;
+        true
     }
 
     pub(super) fn advance(&mut self, now: Instant) -> bool {
@@ -267,11 +166,7 @@ impl Path {
             return false;
         }
         self.now = now;
-        if self
-            .challenge
-            .as_ref()
-            .is_some_and(|challenge| now >= challenge.deadline)
-        {
+        if now >= self.next_probe {
             self.challenge = None;
         }
         if self

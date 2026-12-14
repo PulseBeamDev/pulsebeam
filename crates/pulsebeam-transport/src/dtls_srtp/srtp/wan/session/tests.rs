@@ -52,6 +52,7 @@ impl Wire {
         move |destination, bytes| {
             assert_eq!(destination, binding(!server).peer);
             if bytes.len() == super::super::MAX_DATAGRAM_BYTES {
+                assert_eq!(&bytes[..2], &[0x82, 204]);
                 assert_eq!(bytes.len(), 1280 - 40 - 8);
                 let count = &mut self.probes[usize::from(server)];
                 *count = count.checked_add(1).unwrap();
