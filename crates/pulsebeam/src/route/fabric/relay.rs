@@ -1,9 +1,10 @@
 use pulsebeam_core::{dd::evidence::ProjectionEvidence, fabric::wan::OmissionRun};
 use pulsebeam_runtime::time::Instant;
 
-use super::local::{BasePacket, LiveWork, MAX_BRANCHES, Offers, OwnedPacket, Transit};
+use super::local::{BasePacket, LiveWork, MAX_BRANCHES, Offers, Transit};
 use super::target_demand::Projection;
 use super::{CompiledLiveRelay, LiveAdmissions, LiveNetworkChild, LiveNextHop};
+use crate::fabric::SharedPacket;
 use crate::{link::wan_host::WanTx, route::NodeRouteAddress};
 
 /// Branch admission belongs to the downstream key, not to a particular input path.
@@ -12,20 +13,25 @@ pub(crate) struct LiveRelays {
     branches: Vec<Branch>,
 }
 
-pub(crate) fn offer_live_network(
+fn offer_live_network(
     admissions: &mut LiveAdmissions,
     tx: &WanTx,
-    expires_at: Instant,
-    transit: &Transit<'_>,
+    work: LiveWork,
+    packet: &SharedPacket,
+    omitted: Option<OmissionRun>,
     now: Instant,
 ) -> Option<super::LiveOffer> {
-    let sequence = transit.work.sequence();
-    let deadline = expires_at.min(transit.work.expires_at());
-    if deadline <= now || !tx.covers(sequence) {
+    if !tx.accepts_live(now, packet) {
         return None;
     }
-    Some(transit.work.enqueue(now, admissions, || {
-        tx.try_send(now, deadline, sequence, transit.packet.clone().into_owned())
+    Some(work.enqueue(now, admissions, || {
+        tx.try_send_projected(
+            now,
+            work.expires_at(),
+            packet.position,
+            packet.image.clone(),
+            omitted,
+        )
     }))
 }
 
@@ -65,37 +71,30 @@ impl BaseProjection {
         transit: &Transit<'_>,
         report: &mut Offers,
     ) {
-        let position = transit.work.sequence();
-        if !tx.covers(position) {
+        let position = transit.packet.position;
+        if !tx.accepts_live(now, transit.packet) {
             return;
         }
         let omitted = self.observe(position, transit.h264_base);
-        tracing::trace!(target: "pulsebeam_protection", position, timestamp = transit.packet.header().timestamp, packet = ?transit.h264_base, ?omitted, "protected publisher classification");
+        let image = &transit.packet.image;
+        tracing::trace!(target: "pulsebeam_protection", position, timestamp = image.header().timestamp, packet = ?transit.h264_base, ?omitted, "protected publisher classification");
         if transit.h264_base != BasePacket::Base {
             return;
         }
-        let deadline = tx.expires().min(transit.work.expires_at());
-        if now >= deadline {
-            return;
-        }
+
         #[cfg(feature = "sim")]
-        if transit.packet.header().marker {
+        if image.header().marker {
             crate::sim_metrics::wan_repair::select_protected_base(
                 position,
-                transit.packet.header().timestamp,
+                image.header().timestamp,
             );
         }
-        let omitted =
-            omitted.filter(|&run| tx.accommodates_omission(position, &transit.packet, run));
-        report.record(transit.work.enqueue(now, admissions, || {
-            tx.try_send_projected(
-                now,
-                deadline,
-                position,
-                transit.packet.clone().into_owned(),
-                omitted,
-            )
-        }));
+        let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
+        if let Some(result) =
+            offer_live_network(admissions, tx, transit.work, transit.packet, omitted, now)
+        {
+            report.record(result);
+        }
     }
 }
 
@@ -130,7 +129,7 @@ pub(crate) struct SendProjection {
 
 struct PendingExclusion {
     work: LiveWork,
-    packet: OwnedPacket,
+    packet: SharedPacket,
     proof: ProjectionEvidence,
 }
 
@@ -152,8 +151,7 @@ impl SendProjection {
         report: &mut Offers,
     ) {
         let position = transit.work.sequence();
-        let expires = tx.expires();
-        if now >= expires || !tx.is_live() || !tx.covers(position) {
+        if !tx.accepts_live(now, transit.packet) {
             return;
         }
         let fresh = self.through.is_none_or(|previous| position > previous);
@@ -167,9 +165,10 @@ impl SendProjection {
         }
         let continues = fresh
             && self.through.and_then(|last| last.checked_add(1)) == Some(position)
-            && self.pending.iter().all(|pending| {
-                now < pending.work.expires_at() && excludes(requested, pending.proof)
-            });
+            && self
+                .pending
+                .iter()
+                .all(|pending| pending.packet.live(now) && excludes(requested, pending.proof));
         if !continues && fresh {
             self.flush(now, tx, admissions, report);
         }
@@ -179,17 +178,15 @@ impl SendProjection {
         let exclusion = transit
             .projection
             .filter(|&proof| excludes(requested, proof));
-        let deadline = expires.min(transit.work.expires_at());
         // An omission must be proved by a later packet in this same window.
         if fresh
             && let Some(proof) = exclusion
             && position.checked_add(1).is_some_and(|next| tx.covers(next))
-            && deadline > now
             && self.pending.len() < usize::from(OmissionRun::MAX)
         {
             self.pending.push(PendingExclusion {
                 work: transit.work,
-                packet: transit.packet.clone().into_owned(),
+                packet: transit.packet.clone(),
                 proof,
             });
             return;
@@ -198,29 +195,21 @@ impl SendProjection {
             && let Some(run) = u8::try_from(self.pending.len())
                 .ok()
                 .and_then(OmissionRun::new)
-            && deadline > now
-            && tx.accommodates_omission(position, &transit.packet, run)
+            && tx.accommodates_omission(position, &transit.packet.image, run)
+            && let Some(result @ super::LiveOffer::Enqueued) =
+                offer_live_network(admissions, tx, transit.work, transit.packet, Some(run), now)
         {
-            let result = transit.work.enqueue(now, admissions, || {
-                tx.try_send_projected(
-                    now,
-                    deadline,
-                    position,
-                    transit.packet.clone().into_owned(),
-                    Some(run),
-                )
-            });
-            if result == super::LiveOffer::Enqueued {
-                report.omitted = report.omitted.saturating_add(self.pending.len());
-                self.pending.clear();
-                report.record(result);
-                return;
-            }
+            report.omitted = report.omitted.saturating_add(self.pending.len());
+            self.pending.clear();
+            report.record(result);
+            return;
         }
         if fresh {
             self.flush(now, tx, admissions, report);
         }
-        if let Some(result) = offer_live_network(admissions, tx, expires, transit, now) {
+        if let Some(result) =
+            offer_live_network(admissions, tx, transit.work, transit.packet, None, now)
+        {
             report.record(result);
         }
     }
@@ -233,11 +222,8 @@ impl SendProjection {
         report: &mut Offers,
     ) {
         for PendingExclusion { work, packet, .. } in self.pending.drain(..) {
-            let deadline = tx.expires().min(work.expires_at());
-            if now < deadline {
-                report.record(work.enqueue(now, admissions, || {
-                    tx.try_send(now, deadline, work.sequence(), packet)
-                }));
+            if let Some(result) = offer_live_network(admissions, tx, work, &packet, None, now) {
+                report.record(result);
             }
         }
     }
@@ -504,8 +490,9 @@ impl LiveRelays {
             } else if let Some(outcome) = offer_live_network(
                 &mut branch.admissions,
                 &path.tx,
-                path.tx.expires(),
-                &frozen,
+                frozen.work,
+                frozen.packet,
+                None,
                 now,
             ) {
                 report.record(outcome);

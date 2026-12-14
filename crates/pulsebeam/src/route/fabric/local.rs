@@ -457,7 +457,7 @@ impl LiveWork {
 pub(crate) struct Transit<'a> {
     pub(crate) interests_through: Option<u64>,
     pub work: LiveWork,
-    pub packet: PacketView<'a>,
+    pub packet: &'a SharedPacket,
     pub(crate) projection: Option<ProjectionEvidence>,
     pub(crate) h264_base: BasePacket,
     pub ready_at: Option<std::time::Instant>,
@@ -1178,7 +1178,7 @@ impl SourceFanout {
         Some(Transit {
             interests_through: frozen.interests_through,
             work: LiveWork::new(self.high?, &frozen.packet)?,
-            packet: frozen.packet.image.as_view(),
+            packet: &frozen.packet,
             projection: frozen.projection,
             h264_base: frozen.h264_base,
             ready_at: frozen.ready_at,

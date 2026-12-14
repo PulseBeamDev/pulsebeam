@@ -2166,7 +2166,7 @@ impl ShardRuntime {
                         arrival: frozen.work.arrival(),
                         ready_at: frozen.ready_at,
                         sequence: frozen.work.sequence(),
-                        packet: frozen.packet.clone().into_owned(),
+                        packet: frozen.packet.image.clone(),
                     })
                 });
                 report.record(outcome);

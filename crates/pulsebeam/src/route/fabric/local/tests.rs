@@ -738,6 +738,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
     let requested = demand(90);
     let mut projection = SendProjection::default();
     let mut admissions = LiveAdmissions::default();
+    let held: std::sync::Arc<[u8]> = vec![1; 100].into();
     let mut offer = |position, excluded: bool, length, requested| {
         let packet = FabricPacket::new(
             Header {
@@ -750,15 +751,19 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
                 kind: dd,
                 value: &[0xc0, 0, 0],
             }],
-            vec![1; length].into(),
+            if position == 103 {
+                held.clone()
+            } else {
+                vec![1; length].into()
+            },
         )
         .unwrap();
-        let packet = Packet::local(packet, position, now);
+        let packet: SharedPacket = Packet::local(packet, position, now).into();
         let work = LiveWork::new(position, &packet).unwrap();
         let transit = Transit {
             interests_through: None,
             work,
-            packet: packet.image.as_view(),
+            packet: &packet,
             projection: excluded.then_some(proof),
             h264_base: BasePacket::Unknown,
             ready_at: None,
@@ -777,7 +782,9 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
 
     offer(103, true, 100, requested);
     assert_eq!(offer(105, false, 100, requested).omitted, 0);
-    assert_eq!(fixture.take(), Some((103, None)));
+    let (position, omitted, packet) = fixture.take_packet().unwrap();
+    assert_eq!((position, omitted), (103, None));
+    assert!(std::sync::Arc::ptr_eq(&held, &packet.shared_payload()));
     assert_eq!(fixture.take(), Some((105, None)));
 
     offer(106, true, 100, requested);

@@ -407,11 +407,16 @@ impl SendFixture {
     }
 
     pub(crate) fn take(&mut self) -> Option<(u64, Option<OmissionRun>)> {
+        self.take_packet()
+            .map(|(position, omitted, _)| (position, omitted))
+    }
+
+    pub(crate) fn take_packet(&mut self) -> Option<(u64, Option<OmissionRun>, OwnedPacket)> {
         let media = self.receiver.try_recv().ok()?;
         let MediaMode::Live(omitted) = media.mode else {
             return None;
         };
-        Some((media.position, omitted))
+        Some((media.position, omitted, media.packet))
     }
 }
 
@@ -535,6 +540,21 @@ impl WanTx {
         packet: OwnedPacket,
     ) -> bool {
         self.try_send_projected(now, deadline, position, packet, None)
+    }
+
+    pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
+        self.purpose == Purpose::Live
+            && self.is_live()
+            && now < self.expires()
+            && self.covers(packet.position)
+            && packet.live(now)
+            && match (&self.parent, packet.parent()) {
+                (None, None) => true,
+                (Some(ParentGate::Local(cutoff)), Some(parent)) => {
+                    cutoff.id() == parent.cutoff.id()
+                }
+                _ => false,
+            }
     }
 
     pub(crate) fn try_send_projected(
