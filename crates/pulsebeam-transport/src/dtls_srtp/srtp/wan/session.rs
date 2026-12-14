@@ -19,6 +19,7 @@ pub use routes::{LiveDeadline, Opened, Purpose, RepairRequest, Rtx, WindowSpec, 
 
 use super::{
     Limits, Protector,
+    app::owner_control,
     handoff::SocketOutcome,
     path::{Binding, Lease, Path, Probe, Receipt},
 };
@@ -27,7 +28,6 @@ const RETRY: Duration = Duration::from_millis(100);
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTPUTS: usize = 64;
 const POLL_BYTES: usize = 16 * 1024;
-const OWNER_CONTROL_BYTES: usize = 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -429,10 +429,6 @@ impl Session {
         self.capability_deadline = None;
         self.offer_at = None;
     }
-}
-
-fn owner_control(bytes: &[u8]) -> bool {
-    bytes.len() <= OWNER_CONTROL_BYTES && matches!(bytes, [1, _, ..])
 }
 
 #[cfg(test)]
