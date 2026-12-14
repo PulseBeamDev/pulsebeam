@@ -2146,13 +2146,13 @@ impl Connection {
             };
             let format = sender.codec.and_then(crate::control::sdp::codec_format);
             if kind == TrackKind::Audio {
-                let mut track = track::new_audio(mid, meta);
+                let mut track = track::new_audio(meta);
                 if let Track::Audio(audio) = &mut track.1 {
                     audio.format = format;
                 }
                 track
             } else {
-                let mut track = track::new_video(mid, meta, self.transport.incoming_layers(mid));
+                let mut track = track::new_video(meta, self.transport.incoming_layers(mid));
                 if let Track::Video(video) = &mut track.1 {
                     video.format = format;
                 }

@@ -119,8 +119,7 @@ pub(super) fn check(
     participant
         .downstream
         .update_bitrate(Instant::now(), crate::bitrate::Bitrate::from(2_000_000));
-    let (mut tx, mut video) =
-        track::new_video(Mid::from("camera"), meta, vec![SimulcastLayer::new("q")]);
+    let (mut tx, mut video) = track::new_video(meta, vec![SimulcastLayer::new("q")]);
     let first = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(resource_spec::Declaration::Subscription(subscription)) = &first.declaration else {
         unreachable!()

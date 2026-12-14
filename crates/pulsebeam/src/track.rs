@@ -301,7 +301,6 @@ pub enum SelectionPolicy {
 /// the whole node shares through `StreamStats`.
 #[derive(Debug)]
 pub struct UpstreamTrackLayer {
-    pub mid: Mid,
     pub rid: Option<Rid>,
     pub encoding: SourceEncoding,
     pub quality: LayerQuality,
@@ -311,7 +310,7 @@ pub struct UpstreamTrackLayer {
 
 impl PartialEq for UpstreamTrackLayer {
     fn eq(&self, other: &Self) -> bool {
-        self.mid == other.mid && self.rid == other.rid && self.encoding == other.encoding
+        self.rid == other.rid && self.encoding == other.encoding
     }
 }
 
@@ -1312,7 +1311,7 @@ impl Display for TrackLayer {
 }
 
 /// Construct a new audio track sender and its corresponding layer descriptor.
-pub fn new_audio(mid: Mid, meta: TrackMeta) -> (UpstreamTrack, Track) {
+pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
     debug_assert_eq!(meta.id.kind(), TrackKind::Audio);
     let bitrate = 64_000;
     let stream_state = StreamStats::new(true, bitrate, 0);
@@ -1322,7 +1321,6 @@ pub fn new_audio(mid: Mid, meta: TrackMeta) -> (UpstreamTrack, Track) {
     let sender = UpstreamTrack {
         meta: meta.clone(),
         monitor: TrackMonitor::new(vec![UpstreamTrackLayer {
-            mid,
             rid: None,
             encoding: SourceEncoding::Rid(None),
             quality: LayerQuality::Low,
@@ -1334,25 +1332,8 @@ pub fn new_audio(mid: Mid, meta: TrackMeta) -> (UpstreamTrack, Track) {
     (sender, Track::audio(meta, None))
 }
 
-/// Construct a new video track sender and its per-layer descriptors.
-///
-/// # Arguments
-///
-/// * `mid` - The Media Identifier associated with this video stream.
-/// * `meta` - Metadata describing the track. `meta.kind` **must** be `Video`.
-/// * `layers` - A vector of configurations defining the simulcast layers.
-///
-/// # Layer Quality Mapping
-///
-/// `LayerQuality` is derived from each layer's rid string
-/// (`pulsebeam_core::simulcast::LayerQuality::from_rid`), never from vector position —
-/// `"f"` → High, `"h"` → Medium, `"q"` → Low, anything else defaults to Low.
-///
-/// ### Sorting Post-Processing
-/// After initialization, both the internal `UpstreamTrack` and `Track` layers are
-/// **sorted in descending order** by their `LayerQuality` enum fields (`High -> Medium -> Low`),
-/// regardless of the order `layers` was supplied in.
-pub fn new_video(mid: Mid, meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (UpstreamTrack, Track) {
+/// Order layers by RID-derived quality, not declaration order.
+pub fn new_video(meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (UpstreamTrack, Track) {
     debug_assert_eq!(meta.id.kind(), TrackKind::Video);
     let simulcast_rids: Vec<Option<Rid>> = if layers.is_empty() {
         vec![None]
@@ -1361,7 +1342,6 @@ pub fn new_video(mid: Mid, meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (Ups
     };
 
     new_layered_encodings(
-        mid,
         meta,
         None,
         simulcast_rids
@@ -1372,13 +1352,11 @@ pub fn new_video(mid: Mid, meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (Ups
 }
 
 pub(crate) fn new_layered_ssrcs(
-    mid: Mid,
     meta: TrackMeta,
     encodings: Vec<(Ssrc, Option<Rid>)>,
     opaque: Option<pulsebeam_proto::state::DataTrack>,
 ) -> (UpstreamTrack, Track) {
     new_layered_encodings(
-        mid,
         meta,
         opaque,
         encodings
@@ -1389,7 +1367,6 @@ pub(crate) fn new_layered_ssrcs(
 }
 
 fn new_layered_encodings(
-    mid: Mid,
     meta: TrackMeta,
     opaque: Option<pulsebeam_proto::state::DataTrack>,
     encodings: Vec<(SourceEncoding, Option<Rid>)>,
@@ -1406,7 +1383,6 @@ fn new_layered_encodings(
         let monitor = StreamMonitor::new(meta.id.kind(), stream_id, stream_state);
 
         senders.push(UpstreamTrackLayer {
-            mid,
             rid,
             encoding,
             quality,
@@ -1478,7 +1454,7 @@ pub mod test_utils {
             id: publication_id,
             origin: participant_id,
         };
-        crate::track::new_video(mid, meta, layers)
+        crate::track::new_video(meta, layers)
     }
 
     pub fn make_audio_track(
@@ -1496,7 +1472,7 @@ pub mod test_utils {
             id: publication_id,
             origin: participant_id,
         };
-        crate::track::new_audio(mid, meta)
+        crate::track::new_audio(meta)
     }
 }
 
@@ -1586,7 +1562,6 @@ mod dd_tests {
     fn layer() -> UpstreamTrackLayer {
         let state = StreamStats::new(true, 500_000, 360);
         UpstreamTrackLayer {
-            mid: Mid::from("0"),
             rid: None,
             encoding: SourceEncoding::Rid(None),
             quality: LayerQuality::High,
@@ -1913,7 +1888,6 @@ mod simulcast_pause_tests {
     fn a_layer_dropped_while_siblings_send_is_paused() {
         let (upstream, start) = track();
         let (mut upstream, _) = new_layered_ssrcs(
-            Mid::from("v"),
             upstream.meta,
             [1_u32, 2, 3].map(|ssrc| (ssrc.into(), None)).to_vec(),
             None,

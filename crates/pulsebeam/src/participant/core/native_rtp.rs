@@ -447,8 +447,8 @@ impl Connection {
             self.upstream
                 .insert_managed_track(|| {
                     let (mut upstream, mut track) = match monitored {
-                        Some(encodings) => track::new_layered_ssrcs(mid, meta, encodings, opaque),
-                        None => track::new_audio(mid, meta),
+                        Some(encodings) => track::new_layered_ssrcs(meta, encodings, opaque),
+                        None => track::new_audio(meta),
                     };
                     match &mut track {
                         Track::Audio(audio) => audio.format = format,
