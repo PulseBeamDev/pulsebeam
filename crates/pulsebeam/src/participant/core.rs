@@ -1313,7 +1313,11 @@ impl Connection {
             let Some(wake) = wakes.register(self.connection_id) else {
                 return false;
             };
-            let (sink, subscriber) = control.subscriber(self.connection_id, Some(wake.clone()));
+            let Some((sink, subscriber)) =
+                control.subscriber(self.connection_id, Some(wake.clone()))
+            else {
+                return false;
+            };
             self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
         }
         let Some(inbox) = &mut self.direct_rtp else {

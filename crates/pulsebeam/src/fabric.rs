@@ -62,6 +62,7 @@ const FANOUT_BATCH: usize = 16;
 const SWEEP_BATCH: usize = 8;
 
 type SourceKey = NonZeroU64;
+type ReceiverKey = (NonZeroU64, Option<u64>);
 
 #[derive(Default)]
 #[allow(
@@ -187,6 +188,7 @@ impl Control {
             packets,
             changes,
             sources: BTreeMap::new(),
+            branches: 0,
             held: BTreeMap::new(),
             sweep: None,
             fanout: None,
@@ -207,15 +209,16 @@ impl Control {
         &self,
         connection: ConnectionId,
         install_wake: Option<Waker>,
-    ) -> (Sink, Subscriber) {
+    ) -> Option<(Sink, Subscriber)> {
         let (out, inbox) = pulsebeam_queue::bounded(SINK_RING);
         let sink = Sink {
+            key: self.fabric.allocate()?,
             connection,
             install_wake,
             gate: Arc::new(Gate::new(self.fabric.clone())),
             out,
         };
-        (sink.clone(), Subscriber { sink, inbox })
+        Some((sink.clone(), Subscriber { sink, inbox }))
     }
 
     /// Control resolves the grant to these exact capabilities. `None` refuses
@@ -242,6 +245,7 @@ impl Control {
             id: fabric.allocate()?,
             source: source.clone(),
             sink: sink.gate.clone(),
+            receiver: (sink.key, grant.target().receiver),
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
             install_wake: sink.install_wake.clone(),
@@ -489,6 +493,7 @@ pub(crate) struct Packet {
     reason = "a stable inbox capability with one consuming owner"
 )]
 pub(crate) struct Sink {
+    key: NonZeroU64,
     connection: ConnectionId,
     install_wake: Option<Waker>,
     gate: Arc<Gate>,
@@ -543,6 +548,7 @@ struct Authority {
     id: NonZeroU64,
     source: Source,
     sink: Arc<Gate>,
+    receiver: ReceiverKey,
     grant: Grant,
     state: AtomicU8,
     install_wake: Option<Waker>,
@@ -647,10 +653,7 @@ impl Match {
         if previous == InstallState::Installed as u8
             && let Some(lifecycle) = self.0.lifecycle.upgrade()
         {
-            lifecycle.retire(Change::RetireMatch {
-                source: self.0.source.0.key,
-                id: self.id(),
-            });
+            lifecycle.retire(Change::RetireMatch(self.clone()));
         }
     }
 
@@ -676,15 +679,6 @@ impl Match {
             wake.wake_by_ref();
         }
         true
-    }
-
-    #[allow(
-        clippy::disallowed_types,
-        reason = "the retained gate is the sink identity"
-    )]
-    fn same_receiver(&self, other: &Match) -> bool {
-        Arc::ptr_eq(&self.0.sink, &other.0.sink)
-            && self.0.grant.target().receiver == other.0.grant.target().receiver
     }
 }
 
@@ -779,17 +773,13 @@ enum Change {
         out: Sender<Delivery>,
     },
     RetireSource(SourceKey),
-    RetireMatch {
-        source: SourceKey,
-        id: NonZeroU64,
-    },
+    RetireMatch(Match),
     Sweep,
 }
 
 struct Installed {
     authority: Match,
     out: Sender<Delivery>,
-    ordinal: NonZeroU64,
 }
 
 #[allow(
@@ -801,43 +791,42 @@ struct Fanout {
     packet: Arc<Packet>,
     dd: Option<Arc<Dd>>,
     frontier: u64,
-    through: Option<NonZeroU64>,
+    through: u64,
     gap: bool,
 }
 
 impl Fanout {
     fn advance(&mut self, publication: &Publication, budget: &mut usize) -> bool {
-        let start = self.through.map_or(std::ops::Bound::Unbounded, Excluded);
-        for (&key, route) in publication
+        for (&ordinal, route) in publication
             .matches
-            .range((start, std::ops::Bound::Unbounded))
+            .range((Excluded(self.through), Included(self.frontier)))
+            .take(*budget)
         {
-            let Some(remaining) = budget.checked_sub(1) else {
-                return false;
-            };
-            *budget = remaining;
-            self.through = Some(key);
-            if route.ordinal.get() <= self.frontier && route.authority.is_live() {
-                if self.gap {
-                    route.authority.request_refresh();
-                    self.gap = false;
-                }
-                let _ = route.out.try_send(Delivery {
-                    authority: route.authority.clone(),
-                    packet: self.packet.clone(),
-                    dd: self.dd.clone(),
-                });
+            *budget = budget.saturating_sub(1);
+            self.through = ordinal;
+            if !route.authority.is_live() {
+                continue;
             }
+            if self.gap {
+                route.authority.request_refresh();
+                self.gap = false;
+            }
+            let _ = route.out.try_send(Delivery {
+                authority: route.authority.clone(),
+                packet: self.packet.clone(),
+                dd: self.dd.clone(),
+            });
         }
-        true
+        *budget > 0 || self.through == self.frontier
     }
 }
 
 struct Publication {
     source: Source,
     history: History,
-    // Visit in match allocation order, independent of sink addresses.
-    matches: BTreeMap<NonZeroU64, Installed>,
+    // The lifecycle index names an exact install, never a second delivery path.
+    receivers: BTreeMap<ReceiverKey, u64>,
+    matches: BTreeMap<u64, Installed>,
     frontier: u64,
 }
 
@@ -846,14 +835,24 @@ impl Publication {
         Self {
             source,
             history: History::default(),
+            receivers: BTreeMap::new(),
             matches: BTreeMap::new(),
             frontier: 0,
         }
     }
 
-    fn retain_live_matches(&mut self) {
-        self.matches.retain(|_, route| route.authority.is_live());
+    fn remove(&mut self, ordinal: u64, branches: &mut usize) {
+        if let Some(route) = self.matches.remove(&ordinal) {
+            self.receivers.remove(&route.authority.0.receiver);
+            *branches = branches.saturating_sub(1);
+        }
     }
+}
+
+struct Sweep {
+    next: std::ops::Bound<SourceKey>,
+    end: SourceKey,
+    routes: Option<(u64, u64)>,
 }
 
 struct Held {
@@ -867,7 +866,8 @@ pub(crate) struct Driver {
     held: BTreeMap<(SourceKey, u64), Held>,
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
-    sweep: Option<(Option<SourceKey>, SourceKey)>,
+    branches: usize,
+    sweep: Option<Sweep>,
     fanout: Option<Fanout>,
     #[allow(
         clippy::disallowed_types,
@@ -885,15 +885,25 @@ impl Driver {
     fn change(&mut self, change: Change) {
         match change {
             Change::Install { authority, out } => self.install(authority, out),
-            Change::RetireSource(source) => {
-                self.sources.remove(&source);
-            }
-            Change::RetireMatch { source, id } => {
-                if let Some(publication) = self.sources.get_mut(&source) {
-                    publication.matches.remove(&id);
+            Change::RetireSource(source) => self.retire_source(source),
+            Change::RetireMatch(authority) => {
+                if let Some(publication) = self.sources.get_mut(&authority.0.source.0.key)
+                    && let Some(&ordinal) = publication.receivers.get(&authority.0.receiver)
+                    && publication
+                        .matches
+                        .get(&ordinal)
+                        .is_some_and(|route| route.authority.id() == authority.id())
+                {
+                    publication.remove(ordinal, &mut self.branches);
                 }
             }
             Change::Sweep => {}
+        }
+    }
+
+    fn retire_source(&mut self, source: SourceKey) {
+        if let Some(publication) = self.sources.remove(&source) {
+            self.branches = self.branches.saturating_sub(publication.matches.len());
         }
     }
 
@@ -905,77 +915,89 @@ impl Driver {
         if authority.install_state() != InstallState::Pending {
             return;
         }
-        if self
-            .sources
-            .values()
-            .flat_map(|source| source.matches.values())
-            .filter(|route| route.authority.is_live())
-            .nth(MAX_BRANCHES.saturating_sub(1))
-            .is_some()
-        {
-            authority.finish_install(InstallState::Refused);
-            return;
-        }
         let source = &authority.0.source;
         let publication = self
             .sources
             .entry(source.0.key)
             .or_insert_with(|| Publication::new(source.clone()));
-        publication.retain_live_matches();
-        let key = authority.id();
-        if publication.matches.len() >= MAX_BRANCHES
-            || publication
+        let receiver = authority.0.receiver;
+        if let Some(&ordinal) = publication.receivers.get(&receiver) {
+            if publication
                 .matches
-                .values()
-                .any(|route| route.authority.same_receiver(&authority))
-        {
-            authority.finish_install(InstallState::Refused);
-        } else if let Some(ordinal) = publication
-            .frontier
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-        {
-            publication.matches.insert(
-                key,
-                Installed {
-                    authority: authority.clone(),
-                    out,
-                    ordinal,
-                },
-            );
-            if authority.finish_install(InstallState::Installed) {
-                publication.frontier = ordinal.get();
-                authority.request_refresh();
-            } else {
-                publication.matches.remove(&key);
+                .get(&ordinal)
+                .is_some_and(|route| route.authority.is_live())
+            {
+                authority.finish_install(InstallState::Refused);
+                return;
             }
-        } else {
+            publication.remove(ordinal, &mut self.branches);
+        }
+        if self.branches >= MAX_BRANCHES {
+            // A dropped sink can close without sending us a retirement.
+            self.dirty.store(true, Ordering::Release);
             authority.finish_install(InstallState::Refused);
+            return;
+        }
+        let Some(ordinal) = publication.frontier.checked_add(1) else {
+            authority.finish_install(InstallState::Refused);
+            return;
+        };
+        publication.receivers.insert(receiver, ordinal);
+        publication.matches.insert(
+            ordinal,
+            Installed {
+                authority: authority.clone(),
+                out,
+            },
+        );
+        self.branches = self.branches.saturating_add(1);
+        if authority.finish_install(InstallState::Installed) {
+            publication.frontier = ordinal;
+            authority.request_refresh();
+        } else {
+            publication.remove(ordinal, &mut self.branches);
         }
     }
 
     fn sweep(&mut self) {
         if self.sweep.is_none() && self.dirty.swap(false, Ordering::AcqRel) {
-            self.sweep = self.sources.last_key_value().map(|(&end, _)| (None, end));
+            self.sweep = self.sources.last_key_value().map(|(&end, _)| Sweep {
+                next: std::ops::Bound::Unbounded,
+                end,
+                routes: None,
+            });
         }
         for _ in 0..SWEEP_BATCH {
-            let Some((through, end)) = self.sweep else {
-                break;
-            };
-            let bounds = (
-                through.map_or(std::ops::Bound::Unbounded, Excluded),
-                Included(end),
-            );
-            let Some((&key, publication)) = self.sources.range_mut(bounds).next() else {
+            let Some(cursor) = &mut self.sweep else { break };
+            let Some((&key, publication)) = self
+                .sources
+                .range_mut((cursor.next, Included(cursor.end)))
+                .next()
+            else {
                 self.sweep = None;
                 break;
             };
-            if publication.source.is_live() {
-                publication.retain_live_matches();
-            } else {
-                self.sources.remove(&key);
+            let (through, end) = cursor
+                .routes
+                .take()
+                .filter(|_| cursor.next == Included(key))
+                .unwrap_or((0, publication.frontier));
+            cursor.next = Excluded(key);
+            if !publication.source.is_live() {
+                self.retire_source(key);
+            } else if let Some((&ordinal, route)) = publication
+                .matches
+                .range((Excluded(through), Included(end)))
+                .next()
+            {
+                if !route.authority.is_live() {
+                    publication.remove(ordinal, &mut self.branches);
+                }
+                if ordinal < end {
+                    cursor.next = Included(key);
+                    cursor.routes = Some((ordinal, end));
+                }
             }
-            self.sweep = (key < end).then_some((Some(key), end));
         }
     }
 
@@ -1085,7 +1107,6 @@ impl Driver {
         // A settled hole cannot be repaired by a later primary. Neither
         // reordering within the window nor pressure alone warrants refresh.
         let gap = released.is_some() && publication.history.has_gap_before(packet.position);
-        publication.retain_live_matches();
         let Ok(dd) = publication
             .history
             .observe(&packet, !publication.matches.is_empty())
@@ -1100,7 +1121,7 @@ impl Driver {
             packet: Arc::new(packet),
             dd: dd.map(Arc::new),
             frontier,
-            through: None,
+            through: 0,
             gap,
         });
     }

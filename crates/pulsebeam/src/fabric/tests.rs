@@ -51,8 +51,8 @@ fn turn(service: &mut ManagedService<Driver>) {
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let (slow_sink, mut slow) = control.subscriber(ConnectionId::new(), None);
-    let (fast_sink, mut fast) = control.subscriber(ConnectionId::new(), None);
+    let (slow_sink, mut slow) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let (fast_sink, mut fast) = control.subscriber(ConnectionId::new(), None).unwrap();
     let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
     control
@@ -75,9 +75,20 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let shared = fast.try_receive().unwrap().packet;
     // The consumer can hold one more deferred head outside this prefetch and ring.
     let last = 32;
+    let signal = Arc::new(Signal(AtomicBool::new(false)));
+    let waker = Waker::from(signal.clone());
     for position in 2..=last {
         publisher.publish(packet(position, None));
-        turn(&mut service);
+        signal.0.store(false, Ordering::Relaxed);
+        assert!(
+            pin!(&mut service)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(
+            !signal.0.load(Ordering::Relaxed),
+            "a full sink is not runnable work"
+        );
         assert_eq!(
             fast.try_receive().unwrap().packet.position,
             u64::from(position)
@@ -93,7 +104,7 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     }
     assert!(slow.try_receive().is_none());
 
-    let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None);
+    let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
     control
         .try_install(&source, &late_sink, grant(&source, &late_sink))
         .unwrap();
@@ -120,7 +131,7 @@ fn encodings_share_one_actor_but_retire_independently() {
     let high = actor.publisher(Profile::H264, None, None).unwrap();
     assert!(spawned.try_recv().is_err());
 
-    let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
     let low_source = low.source();
     let high_source = high.source();
     let low_match = control
@@ -166,7 +177,7 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let source = publisher.source();
     let mut branches = (0..=FANOUT_BATCH)
         .map(|_| {
-            let (sink, subscriber) = control.subscriber(ConnectionId::new(), None);
+            let (sink, subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
             let authority = control
                 .try_install(&source, &sink, grant(&source, &sink))
                 .unwrap();
@@ -206,8 +217,8 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
             .try_install(&source, sink, grant(&source, sink))
             .unwrap()
     };
-    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None);
-    let (other, mut replaced) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let (other, mut replaced) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _live = install(&sink);
     let old = install(&other);
 
@@ -291,7 +302,7 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone());
     let publisher = actor.publisher(Profile::H264, None, Some(signal)).unwrap();
     let source = publisher.source();
-    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
     assert!(
         control
             .try_install(&source, &sink, Grant::new(sink.connection, publication()))
@@ -382,7 +393,7 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
         arrival: Instant::now(),
     };
     let source = publisher.source();
-    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
     let authority = control
         .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
@@ -403,40 +414,97 @@ fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
 }
 
 #[test]
-fn lifecycle_full_refuses_installs_but_retires_the_source() {
+fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity() {
     let (control, actor, mut driver) = Control::fixture(publication());
     let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
-    let (sink, _subscriber) = control.subscriber(ConnectionId::new(), None);
-    let grant = grant(&source, &sink);
-    let installed = control.try_install(&source, &sink, grant.clone()).unwrap();
-    let install = driver.changes.try_recv().unwrap();
-    driver.change(install);
-    assert!(installed.is_live());
-    for _ in 0..LIFECYCLE_RING.get() {
-        assert!(control.try_install(&source, &sink, grant.clone()).is_some());
+    let sibling = actor.publisher(Profile::H264, None, None).unwrap();
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let install = |source: &Source, sink: &Sink| {
+        control
+            .try_install(source, sink, grant(source, sink))
+            .unwrap()
+    };
+    let mut live = Vec::new();
+    for _ in 0..MAX_BRANCHES - 1 {
+        let (target, inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+        live.push((install(&source, &target), inbox));
     }
-    assert!(control.try_install(&source, &sink, grant).is_none());
-    drop(publisher);
-    assert!(!installed.is_live());
+    let last = install(&source, &sink);
+    let overflow = install(&sibling.source(), &sink);
+    while let Ok(change) = driver.changes.try_recv() {
+        driver.change(change);
+    }
+    assert!(last.is_live());
+    assert_eq!(driver.branches, 64);
+    assert_eq!(overflow.install_state(), InstallState::Refused);
+    for _ in 0..=MAX_BRANCHES {
+        driver.sweep();
+        if driver.sweep.is_none() {
+            break;
+        }
+    }
+    assert!(driver.sweep.is_none());
+    assert!(!actor.lifecycle.dirty.load(Ordering::Acquire));
+    assert_eq!(driver.branches, MAX_BRANCHES);
+    for _ in 0..LIFECYCLE_RING.get() {
+        install(&source, &sink);
+    }
+    assert!(
+        control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .is_none()
+    );
+    for (authority, _) in &live {
+        authority.revoke();
+        assert!(!authority.is_live());
+    }
     assert!(actor.lifecycle.dirty.load(Ordering::Acquire));
+    publisher.publish(packet(1, None));
+    let input = driver.packets.try_recv().unwrap();
+    driver.forward(input, Instant::now(), None);
+    for visited in (FANOUT_BATCH..=MAX_BRANCHES).step_by(FANOUT_BATCH) {
+        let mut budget = FANOUT_BATCH;
+        assert!(subscriber.try_receive().is_none());
+        assert_eq!(driver.drain_fanout(&mut budget), visited == MAX_BRANCHES);
+        assert_eq!(budget, 0);
+    }
+    assert_eq!(subscriber.try_receive().unwrap().authority.id(), last.id());
     driver.sweep();
-    assert!(driver.sources.is_empty());
+    assert_eq!(driver.branches, MAX_BRANCHES - SWEEP_BATCH);
+    drop(publisher);
+    assert!(!last.is_live());
+    for _ in 0..=MAX_BRANCHES {
+        driver.sweep();
+        if driver.sweep.is_none() && !actor.lifecycle.dirty.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    assert!(driver.sweep.is_none());
+    assert!(!driver.sources.contains_key(&source.0.key));
+    assert_eq!(driver.branches, 0);
+    while let Ok(change) = driver.changes.try_recv() {
+        driver.change(change);
+    }
+    let fresh = install(&sibling.source(), &sink);
+    let mut service = ManagedService::without_socket(driver);
+    turn(&mut service);
+    assert!(fresh.is_live());
+}
+
+struct Signal(AtomicBool);
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[test]
 fn one_delivery_wakes_a_parked_subscriber() {
-    struct Signal(AtomicBool);
-    impl Wake for Signal {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
     let publisher = actor.publisher(Profile::H264, None, None).unwrap();
-    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None).unwrap();
     control
         .try_install(
             &publisher.source(),
@@ -463,7 +531,7 @@ fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
     let publisher = actor.publisher(Profile::H264, None, None).unwrap();
-    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
+    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None).unwrap();
     control
         .try_install(
             &publisher.source(),
