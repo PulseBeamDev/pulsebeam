@@ -345,19 +345,19 @@ impl History {
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
-    ) -> Result<(u64, Option<Dd>, bool), ()> {
+    ) -> Result<(Option<u64>, Option<Dd>, bool), ()> {
         let (dd, fills_hole) =
             self.input(packet.domain())
                 .observe(packet, frontier, export_proof, origin)?;
-        let projected =
-            if packet.parent().is_some() && packet.image.header().profile == Profile::H264 {
-                self.playout
-                    .get_or_insert_default()
-                    .admit(packet, dd.as_ref(), frontier, fills_hole)
-                    .ok_or(())?
-            } else {
-                packet.position
-            };
+        let projected = if packet.parent().is_some()
+            && packet.image.header().profile == Profile::H264
+        {
+            self.playout
+                .get_or_insert_default()
+                .admit(packet, dd.as_ref(), frontier, fills_hole)
+        } else {
+            Some(packet.position)
+        };
         Ok((projected, dd, fills_hole))
     }
 }

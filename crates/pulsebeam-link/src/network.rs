@@ -64,7 +64,7 @@ impl<P> LinkControl<P> {
         })
     }
 
-    pub fn reserve_wan_send(&mut self, peer: NetworkId) -> Result<BindingCutoff, BindError> {
+    pub fn reserve_wan_binding(&mut self, peer: NetworkId) -> Result<BindingCutoff, BindError> {
         if peer.owner != self.owner {
             return Err(BindError::Closed);
         }

@@ -184,7 +184,7 @@ impl Fixture {
         RoutePlan::new(self.permit(source), primary, standby)
     }
 
-    fn input(&self, permit: Permit<'_>, hop: Hop) -> Input<()> {
+    fn input(&self, permit: Permit<'_>, hop: Hop) -> Input {
         let source = permit.source;
         let label = u32::try_from(self.index(&hop)).unwrap() + 1;
         let ack = WanLiveRouteAck {
@@ -203,7 +203,7 @@ impl Fixture {
             )
             .unwrap(),
         };
-        Input::new(permit, hop, ack, ())
+        Input::new(permit, hop, ack)
     }
 
     fn legs(&self, state: State) -> ReceiveLegs {
@@ -219,7 +219,7 @@ impl Fixture {
         }
     }
 
-    fn fresh(&self, state: State, leg: &Input<()>) -> bool {
+    fn fresh(&self, state: State, leg: &Input) -> bool {
         let installed_media = state
             .arms
             .get(self.index(&leg.hop))
@@ -242,7 +242,7 @@ impl Fixture {
         })
     }
 
-    fn interest(&self, leg: &Input<()>) -> MediaInterest {
+    fn interest(&self, leg: &Input) -> MediaInterest {
         MediaInterest {
             parent: LiveNetworkChild {
                 destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
@@ -272,13 +272,13 @@ struct Effects<'a> {
 }
 
 impl ReceiveEffects for Effects<'_> {
-    fn retain(&mut self, leg: &mut Input<()>, _: Permit<'_>) -> bool {
+    fn retain(&mut self, leg: &mut Input, _: Permit<'_>) -> bool {
         self.arms
             .get(self.fixture.index(&leg.hop))
             .is_some_and(Option::is_some)
     }
 
-    fn stage(&mut self, permit: Permit<'_>, hop: Hop, _: NetworkId) -> Option<Input<()>> {
+    fn stage(&mut self, permit: Permit<'_>, hop: Hop, _: NetworkId) -> Option<Input> {
         let source = self
             .fixture
             .sources
@@ -297,7 +297,7 @@ impl ReceiveEffects for Effects<'_> {
         Some(self.fixture.input(permit, hop))
     }
 
-    fn retire(&mut self, leg: Input<()>) {
+    fn retire(&mut self, leg: Input) {
         assert!(
             self.arms
                 .get_mut(self.fixture.index(&leg.hop))

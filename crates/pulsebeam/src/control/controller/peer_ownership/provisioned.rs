@@ -804,11 +804,8 @@ impl Association {
         let regional = actor
             .regional_routing
             .as_ref()
-            .map_or([None, None], |routing| {
-                routing.media_repair_grants(actor, self.network, demand, now)
-            });
-        let mut grants = std::iter::once(direct).chain(regional).flatten();
-        let (Some(grant), None) = (grants.next(), grants.next()) else {
+            .and_then(|routing| routing.media_repair_grant(actor, self.network, demand, now));
+        let Some(grant) = direct.xor(regional) else {
             return;
         };
         self.media_repairs.demand(demand, grant, now);

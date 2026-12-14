@@ -120,8 +120,7 @@ struct Active {
     protection: Option<Envelope>,
     deadline: Option<wan::LiveDeadline>,
     cutoff: BindingCutoff,
-    parent: Option<ParentGate>,
-    warm_feedback: Option<(Window, pulsebeam_queue::Sender<Command>)>,
+    parent: Option<SendParent>,
     rtx: Option<ActiveRtx>,
     history: Option<BTreeMap<u64, Sent>>,
 }
@@ -150,11 +149,11 @@ impl Active {
     }
 
     fn is_live(&self) -> bool {
-        self.cutoff.is_live() && self.parent.as_ref().is_none_or(ParentGate::is_live)
+        self.cutoff.is_live() && self.parent.as_ref().is_none_or(SendParent::is_live)
     }
 
     fn ready(&self) -> bool {
-        self.is_live() && self.parent.as_ref().is_none_or(ParentGate::bound)
+        self.is_live() && self.parent.as_ref().is_none_or(SendParent::bound)
     }
 }
 
@@ -240,20 +239,13 @@ struct Export {
     upstream: Option<super::installation::Upstream>,
 }
 
+#[derive(Clone)]
 pub(crate) enum SendParent {
     Publisher(PublisherGate),
     Repair(ParentSend),
-    Warm(super::warm::Fence, pulsebeam_queue::Sender<Command>),
 }
 
-#[derive(Clone)]
-enum ParentGate {
-    Publisher(PublisherGate),
-    Repair(ParentSend),
-    Warm(super::warm::Fence),
-}
-
-impl ParentGate {
+impl SendParent {
     fn upstream(&self) -> Option<&super::installation::Upstream> {
         let Self::Publisher(gate) = self else {
             return None;
@@ -299,19 +291,14 @@ impl ParentGate {
                         .is_none_or(|(source, _)| source.authorized())
             }
             Self::Repair(parent) => parent.cutoff.is_live(),
-            Self::Warm(fence) => fence.is_live(),
         }
     }
 
     fn limit(&self, expires: std::time::Instant) -> std::time::Instant {
-        match self {
-            Self::Repair(_) | Self::Publisher(_) => expires,
-            Self::Warm(fence) => expires.min(fence.expires()),
-        }
+        self.upstream()
+            .map_or(expires, |parent| expires.min(parent.deadline.expires()))
     }
-}
 
-impl SendParent {
     pub(crate) fn transit(upstream: super::installation::Upstream) -> Self {
         Self::Publisher(PublisherGate(
             Export {
@@ -320,14 +307,6 @@ impl SendParent {
             }
             .into(),
         ))
-    }
-
-    fn gate(&self) -> ParentGate {
-        match self {
-            Self::Publisher(gate) => ParentGate::Publisher(gate.clone()),
-            Self::Repair(parent) => ParentGate::Repair(parent.clone()),
-            Self::Warm(fence, _) => ParentGate::Warm(fence.clone()),
-        }
     }
 }
 
@@ -383,7 +362,7 @@ pub(crate) struct Install {
 #[derive(Clone)]
 pub(crate) struct WanTx {
     cutoff: BindingCutoff,
-    parent: Option<ParentGate>,
+    parent: Option<SendParent>,
     window: Window,
     purpose: Purpose,
     expires: Instant,
@@ -430,7 +409,7 @@ impl SendFixture {
         let peer = links.reserve_network_id().unwrap();
         let (sender, receiver) = pulsebeam_queue::bounded(capacity);
         let tx = WanTx {
-            cutoff: links.reserve_wan_send(peer).unwrap(),
+            cutoff: links.reserve_wan_binding(peer).unwrap(),
             parent: None,
             window,
             purpose: Purpose::Live,
@@ -444,8 +423,8 @@ impl SendFixture {
 
     pub(crate) fn publisher(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
         WanTx {
-            parent: Some(ParentGate::Publisher(PublisherGate::default())),
-            cutoff: self.links.reserve_wan_send(peer).unwrap(),
+            parent: Some(SendParent::Publisher(PublisherGate::default())),
+            cutoff: self.links.reserve_wan_binding(peer).unwrap(),
             ..previous.clone()
         }
     }
@@ -490,13 +469,7 @@ impl WanTx {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.cutoff.is_live() && self.parent.as_ref().is_none_or(ParentGate::is_live)
-    }
-
-    pub(super) fn has_warm_parent(&self, exact: &super::warm::Fence) -> bool {
-        self.is_protected_base()
-            && self.is_live()
-            && matches!(&self.parent, Some(ParentGate::Warm(fence)) if fence.matches(exact))
+        self.cutoff.is_live() && self.parent.as_ref().is_none_or(SendParent::is_live)
     }
 
     pub(crate) fn is_protected_base(&self) -> bool {
@@ -518,7 +491,7 @@ impl WanTx {
         &self,
         update: crate::route::fabric::target_demand::VersionedUpdate,
     ) -> bool {
-        let Some(ParentGate::Publisher(gate)) = &self.parent else {
+        let Some(SendParent::Publisher(gate)) = &self.parent else {
             return false;
         };
         self.is_live()
@@ -529,7 +502,7 @@ impl WanTx {
     }
 
     pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source, ordinal: u64) -> bool {
-        let Some(ParentGate::Publisher(gate)) = &self.parent else {
+        let Some(SendParent::Publisher(gate)) = &self.parent else {
             return false;
         };
         self.purpose == Purpose::Live
@@ -558,25 +531,18 @@ impl WanTx {
         self.cutoff.clone()
     }
 
-    fn matches_feedback(&self, scope: Scope, now: Instant) -> bool {
+    #[cfg(test)]
+    pub(crate) fn request_refresh(&self, request: RefreshRequest, now: Instant) -> bool {
+        let scope = request.scope;
         self.cutoff.id() == scope.binding
             && self.window == scope.window
             && self.is_live()
-            && self.parent.as_ref().is_none_or(ParentGate::bound)
+            && self.parent.as_ref().is_none_or(SendParent::bound)
             && now < scope.deadline.min(self.expires())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request_refresh(&self, request: RefreshRequest, now: Instant) -> bool {
-        self.matches_refresh(&request, now)
             && self
                 .parent
                 .as_ref()
                 .is_some_and(|gate| gate.request_refresh(request))
-    }
-
-    pub(crate) fn matches_refresh(&self, request: &RefreshRequest, now: Instant) -> bool {
-        self.matches_feedback(request.scope, now)
     }
 
     pub(crate) fn covers(&self, position: u64) -> bool {
@@ -606,7 +572,7 @@ impl WanTx {
             && packet.live(now)
             && match (&self.parent, packet.parent()) {
                 (None, None) => true,
-                (Some(ParentGate::Publisher(gate)), input) => {
+                (Some(SendParent::Publisher(gate)), input) => {
                     gate.0.installed.get().is_some()
                         && match (&gate.0.upstream, input) {
                             (None, None) => true,
@@ -764,7 +730,7 @@ impl Commands {
         );
         let tx = WanTx {
             cutoff: cutoff.clone(),
-            parent: parent.as_ref().map(SendParent::gate),
+            parent: parent.clone(),
             window,
             purpose: spec.purpose,
             expires: Instant::from_std(spec.expires),
@@ -871,7 +837,7 @@ impl Egress {
                             == pulsebeam_core::fabric::Profile::Vp9
                 })
                 .filter(|active| {
-                    let Some(source) = active.parent.as_ref().and_then(ParentGate::source) else {
+                    let Some(source) = active.parent.as_ref().and_then(SendParent::source) else {
                         return true;
                     };
                     let publication = source.publication();
@@ -981,7 +947,7 @@ impl Egress {
 
     fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
         let active = self.scoped_route(scope)?;
-        if let Some(ParentGate::Repair(parent)) = &active.parent {
+        if let Some(SendParent::Repair(parent)) = &active.parent {
             let primary = self.scoped_route(Scope {
                 binding: parent.cutoff.id(),
                 window: parent.window,
@@ -1159,12 +1125,7 @@ impl WanHost {
                 upstream.refresh(deadline, crate::fabric::RefreshDemand::Peer(refresh));
                 continue;
             }
-            if let Some((window, sender)) = &active.warm_feedback {
-                let _ = sender.try_send(Command::Pli(Box::new(super::installation::Pli::Warm {
-                    window: *window,
-                    downstream: refresh,
-                })));
-            } else if let Some(parent) = &active.parent {
+            if let Some(parent) = &active.parent {
                 parent.request_refresh(refresh);
             }
         }
@@ -1197,6 +1158,8 @@ impl WanHost {
                 gate.0.upstream.as_ref().is_none_or(|upstream| {
                     let input = upstream.input.window;
                     upstream.cutoff.is_live()
+                        && now.into_std() < upstream.deadline.expires()
+                        && spec.expires <= upstream.deadline.expires()
                         && upstream.input.incarnation == spec.authority
                         && upstream.input.emission.service == acknowledged.service
                         && Window::new(
@@ -1209,22 +1172,6 @@ impl WanHost {
                         .ok()
                             == Some(window)
                 })
-            }
-            (Purpose::Live, Some(SendParent::Warm(fence, _))) => {
-                protected_wire_bps.is_some()
-                    && fence.is_live()
-                    && now.into_std() < fence.expires()
-                    && spec.expires <= fence.expires()
-                    && spec.authority == fence.authority
-                    && Window::new(
-                        fence.window.profile(),
-                        fence.window.start(),
-                        fence.window.forms(),
-                        window.ssrc(),
-                        fence.window.emission(),
-                    )
-                    .ok()
-                        == Some(window)
             }
             (Purpose::Repair { position }, Some(SendParent::Repair(parent))) => {
                 let scope = Scope {
@@ -1356,17 +1303,7 @@ impl WanHost {
                 protection,
                 deadline,
                 cutoff,
-                parent: parent.as_ref().map(SendParent::gate),
-                warm_feedback: match parent {
-                    Some(SendParent::Warm(fence, sender))
-                        if crate::route::fabric::network_repair::supports_media_refresh(
-                            window.profile(),
-                        ) =>
-                    {
-                        Some((fence.window, sender))
-                    }
-                    _ => None,
-                },
+                parent,
                 history: (rtx.is_some()
                     || crate::route::fabric::network_repair::uses_private_repair(window.profile()))
                 .then(BTreeMap::new),

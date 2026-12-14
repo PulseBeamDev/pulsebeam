@@ -142,8 +142,10 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
                        deadline: Instant,
                        repeat: Option<&WanTx>| {
         let window = window(label);
-        let cutoff =
-            repeat.map_or_else(|| control.reserve_wan_send(host.id).unwrap(), WanTx::cutoff);
+        let cutoff = repeat.map_or_else(
+            || control.reserve_wan_binding(host.id).unwrap(),
+            WanTx::cutoff,
+        );
         let live = cutoff.is_live();
         let mut pending = commands
             .install_send(
@@ -299,7 +301,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
 async fn warm_receive_relays_authenticated_media_without_installing_a_shard_route() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
 
-    let (mut left, mut right, _control) = ready_pair().await.unwrap();
+    let (mut left, mut right, mut control) = ready_pair().await.unwrap();
     let (mut onward, mut terminal, mut onward_control) = ready_pair().await.unwrap();
     let (outbound, outbound_commands, outbound_media) = command_channel(onward.id);
     onward.commands = Some(outbound_commands);
@@ -316,21 +318,58 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     let dd = ExtensionKind::DependencyDescriptor;
     let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
     let authority = NonZeroU64::MIN;
-    let warm = commands
-        .stage_warm_receive(window, authority, expires)
-        .unwrap();
-    assert_eq!(warm.installed(now), None);
+    let stage = |commands: &Commands, control: &mut LinkControl<ShardFrame>, window: Window| {
+        let mut fabric = crate::fabric::Control::new();
+        let mut spawned = fabric.capture_publication_actor();
+        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
+        let emission = Emission::new(Profile::H264, &[dd]).unwrap();
+        let owner =
+            crate::fabric::Import::new(&fabric, publication, emission, authority, None).unwrap();
+        let actor =
+            pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+        let input = LiveInput {
+            ingress: pulsebeam_link::FabricIngress {
+                association: commands.peer(),
+                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                purpose: pulsebeam_link::FabricPurpose::Live,
+            },
+            publication,
+            emission,
+            incarnation: authority,
+            window,
+            sequence_anchor: start,
+        };
+        let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
+        let deadline = wan::LiveDeadline::new(expires.into_std());
+        let activity = ReceiveActivity::new(true);
+        let (report, receipt) = oneshot::channel();
+        commands
+            .try_send(ReceiveCommand::Live {
+                publication: commands.import(owner.clone()),
+                deadline: deadline.clone(),
+                timing: None,
+                activity: Some(activity.clone()),
+                rtx: None,
+                target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
+                report,
+            })
+            .unwrap();
+        (receipt, activity, actor, owner, input, cutoff, deadline)
+    };
+    let (mut active, warm, mut actor, owner, input, inbound, lease) =
+        stage(&commands, &mut control, window);
+    assert!(matches!(
+        active.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     right.poll(now).unwrap();
-    assert_eq!(warm.installed(now), Some(window));
-    assert_eq!(warm.last_media_at(now), None);
-    assert!(right.receives.is_empty());
-
-    let duplicate = commands
-        .stage_warm_receive(window, authority, expires)
-        .unwrap();
+    assert_eq!(active.try_recv().unwrap().unwrap(), window);
+    assert_eq!(warm.last_observed(), None);
+    let (mut duplicate, _, _actor, _owner, _, rejected, _) = stage(&commands, &mut control, window);
     right.poll(now).unwrap();
-    assert_eq!(duplicate.installed(now), None);
-    assert_eq!(warm.installed(now), Some(window));
+    assert!(duplicate.try_recv().unwrap().is_err());
+    assert!(!rejected.is_live());
+    assert!(inbound.is_live());
 
     let spec = WindowSpec {
         authority,
@@ -349,13 +388,12 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         dd.bit(),
     )
     .unwrap();
-    let downstream_receive = terminal_commands
-        .stage_warm_receive(downstream, authority, expires)
-        .unwrap();
+    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _) =
+        stage(&terminal_commands, &mut onward_control, downstream);
     terminal.poll(now).unwrap();
-    assert_eq!(downstream_receive.installed(now), Some(downstream));
-    assert_eq!(downstream_receive.last_media_at(now), None);
-    let cutoff = onward_control.reserve_wan_send(onward.id).unwrap();
+    assert_eq!(receipt.try_recv().unwrap().unwrap(), downstream);
+    assert_eq!(downstream_receive.last_observed(), None);
+    let cutoff = onward_control.reserve_wan_binding(onward.id).unwrap();
     let mut pending = outbound
         .install_send(
             cutoff,
@@ -368,15 +406,21 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             SendPolicy::Protected {
                 wire_bps: NonZeroU64::new(1_000_000).unwrap(),
             },
-            Some(warm.send_parent()),
+            Some(SendParent::transit(commands.upstream(
+                input,
+                inbound.clone(),
+                lease.clone(),
+            ))),
         )
         .unwrap();
     onward.poll(now).unwrap();
     let std::task::Poll::Ready(Some(output)) = pending.poll() else {
         panic!("warm transit reservation required")
     };
-    commands.forward_warm(&warm, output.clone()).unwrap();
-    right.poll(now).unwrap();
+    let (result, mut installed) = oneshot::channel();
+    owner.publisher().source().export(output.clone(), result);
+    crate::fabric::turn(&mut actor);
+    assert!(installed.try_recv().unwrap());
 
     let sender = left
         .driver
@@ -412,7 +456,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             )
             .is_some()
     );
-    assert_eq!(downstream_receive.last_media_at(now), None);
+    assert_eq!(downstream_receive.last_observed(), None);
     let prepared = left.prepare(now, sender, position, &packet).unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, prepared).await,
@@ -423,8 +467,8 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .unwrap()
         .unwrap();
     right.poll(now).unwrap();
-    assert_eq!(warm.last_media_at(now), Some(now));
-    assert!(right.receives.is_empty());
+    assert_eq!(warm.last_observed(), Some(now));
+    crate::fabric::turn(&mut actor);
     let parent = ParentSend {
         cutoff: output.cutoff(),
         window: downstream,
@@ -435,7 +479,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             let at = Instant::now();
             onward.poll(at).unwrap();
             terminal.poll(at).unwrap();
-            if downstream_receive.last_media_at(at).is_some() {
+            if downstream_receive.observed() {
                 break;
             }
             pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
@@ -443,10 +487,9 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     })
     .await
     .unwrap();
-    assert!(terminal.receives.is_empty());
 
     now = Instant::now();
-    let primary = terminal.warm[&downstream_label].window;
+    let primary = terminal.receives[&downstream_label].window;
     let send_pli = |host: &mut WanHost, at: Instant| {
         assert!(
             host.driver
@@ -471,7 +514,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     };
     receive_pli(&mut onward, &mut right).await;
     right.poll(now).unwrap();
-    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
+    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
     let (cached, deadline) = onward.egress.emitted(now, &parent, position).unwrap();
     assert!(cached.same_content(&packet));
@@ -482,31 +525,32 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             .is_none()
     );
     let other = ParentSend {
-        cutoff: onward_control.reserve_wan_send(onward.id).unwrap(),
+        cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
         window: downstream,
     };
     assert!(onward.egress.emitted(now, &other, position).is_none());
     assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
     assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 
-    assert!(warm.renew(now, expires + Duration::from_secs(1)));
-    assert_eq!(warm.installed(expires), Some(window));
+    let renewed = expires + Duration::from_secs(1);
+    assert!(lease.renew(now.into_std(), renewed.into_std()));
+    assert!(output.renew(now, renewed));
+    assert_eq!(output.expires(), renewed);
     send_pli(&mut terminal, now);
     receive_pli(&mut onward, &mut right).await;
     right.poll(now + Duration::from_millis(1)).unwrap();
-    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
+    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
     let later = now + crate::track::KEYFRAME_DEBOUNCE;
     send_pli(&mut terminal, now);
     receive_pli(&mut onward, &mut right).await;
     output.cutoff().fence();
     right.poll(later).unwrap();
-    assert_eq!(right.warm[&ssrc].last_pli, Some(now));
-    drop(warm);
+    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
+    inbound.fence();
     assert!(onward.egress.emitted(now, &parent, position).is_none());
     assert!(!output.is_live());
     right.poll(expires).unwrap();
-    assert!(!right.warm.contains_key(&ssrc));
     assert!(right.receives.is_empty());
 }
 
@@ -616,7 +660,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             timing: None,
             activity: Some(activity.clone()),
             rtx: None,
-            children: vec![
+            target: LiveTarget::Local(vec![
                 ChildInstall {
                     child: sibling,
                     tx: other_tx.clone(),
@@ -627,7 +671,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
                     tx: tx.clone(),
                     receipt,
                 },
-            ],
+            ]),
             report,
         },
     );
@@ -885,11 +929,11 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             timing: None,
             activity: None,
             rtx: None,
-            children: vec![ChildInstall {
+            target: LiveTarget::Local(vec![ChildInstall {
                 child: next_child,
                 tx,
                 receipt,
-            }],
+            }]),
             report,
         },
     );
@@ -1022,7 +1066,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 timing: None,
                 activity: None,
                 rtx: None,
-                children: vec![ChildInstall { child, tx, receipt }],
+                target: LiveTarget::Local(vec![ChildInstall { child, tx, receipt }]),
                 report,
             },
         );
@@ -1046,7 +1090,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             .unwrap();
         let downstream =
             Window::new(Profile::Vp9, start, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
-        let cutoff = output.reserve_wan_send(onward.id).unwrap();
+        let cutoff = output.reserve_wan_binding(onward.id).unwrap();
         let mut pending = outbound
             .install_send(
                 cutoff.clone(),
@@ -1057,9 +1101,11 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                     ..spec
                 },
                 SendPolicy::Fixed,
-                Some(SendParent::transit(
-                    inbound.upstream(child.input, parent.clone()),
-                )),
+                Some(SendParent::transit(inbound.upstream(
+                    child.input,
+                    parent.clone(),
+                    wan::LiveDeadline::new(expires.into_std()),
+                ))),
             )
             .unwrap();
         onward.poll(now).unwrap();

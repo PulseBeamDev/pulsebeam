@@ -328,19 +328,17 @@ impl Routing {
         Some(crate::route::fabric::network_repair::MediaInterest { parent, ..interest })
     }
 
-    pub(super) fn media_repair_grants(
+    pub(super) fn media_repair_grant(
         &self,
         actor: &ControllerActor,
         peer: NetworkId,
         demand: super::peer_ownership::media_repair::Demand,
         now: Instant,
-    ) -> [Option<super::peer_ownership::media_repair::Grant>; 2] {
-        [
+    ) -> Option<super::peer_ownership::media_repair::Grant> {
+        demand.grant(
             self.media_sends
-                .live_output(actor, peer, demand.live, demand.source, now)
-                .and_then(|tx| demand.grant(tx)),
-            self.protected_transit.media_repair_grant(peer, demand, now),
-        ]
+                .live_output(actor, peer, demand.live, demand.source, now)?,
+        )
     }
 
     pub(super) fn target_output(
@@ -561,7 +559,6 @@ impl Routing {
                         && let Some(lease) = self
                             .media_branches
                             .receive(&self.tree, self.local, edge, request, now, wall_now)
-                        && lease.protection.is_none()
                     {
                         let label = lease.ack.window.ssrc();
                         if self.media_sends.retired(edge.network, label)
@@ -648,14 +645,16 @@ impl Routing {
             self.protected_base_stream_bps.is_some(),
         );
         self.media_owner.stage(actor, now, wall_now);
-        let (updates, outputs) =
+        let (updates, mut outputs) =
             self.media_receives
                 .step(actor, plans, self.local, &self.protected_receivers, now);
-        let protected_updates = actor
-            .links
-            .as_mut()
-            .map(|links| self.protected_transit.step(links, protected_plans, now))
-            .unwrap_or_default();
+        let protected_updates = self.protected_transit.step(
+            actor,
+            protected_plans,
+            &self.media_sends,
+            &mut outputs,
+            now,
+        );
         let receiver_updates = self.protected_receivers.step(
             actor,
             &self.media_receives,

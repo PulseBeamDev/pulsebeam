@@ -188,11 +188,11 @@ fn foreign_control_handles_are_rejected() {
     ));
     let foreign = first.reserve_network_id().unwrap();
     assert!(matches!(
-        second.reserve_wan_send(foreign),
+        second.reserve_wan_binding(foreign),
         Err(BindError::Closed)
     ));
     let peer = second.reserve_network_id().unwrap();
-    let send = second.reserve_wan_send(peer).unwrap();
+    let send = second.reserve_wan_binding(peer).unwrap();
     second.close_network(foreign);
     assert!(send.is_live());
     second.close_network(peer);

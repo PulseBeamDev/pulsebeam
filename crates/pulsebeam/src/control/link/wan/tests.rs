@@ -402,7 +402,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     // it. Request it on the exact live parent without a shard repair writer.
     links.wan[&peer]
         .commands
-        .upstream(child.input, live_cutoff.clone())
+        .upstream(
+            child.input,
+            live_cutoff.clone(),
+            pulsebeam_link::wan::LiveDeadline::new(deadline.into_std()),
+        )
         .request(start, deadline, &send_cutoff);
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
@@ -435,7 +439,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let now = Instant::now();
     assert!(matches!(
-        links.stage_wan_relay_transport(peer, child.input, relay_ack, deadline, false, now),
+        links.stage_wan_relay_transport(
+            peer,
+            child.input,
+            relay_ack,
+            deadline,
+            wan_host::SendPolicy::Fixed,
+            now
+        ),
         Err(BindError::Closed)
     ));
     assert!(matches!(
@@ -447,13 +458,20 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
                 ..relay_ack
             },
             deadline,
-            false,
+            wan_host::SendPolicy::Fixed,
             now
         ),
         Err(BindError::Closed)
     ));
     let (_, mut relay_pending, relay_source) = links
-        .stage_wan_relay_transport(sender_peer, child.input, relay_ack, deadline, false, now)
+        .stage_wan_relay_transport(
+            sender_peer,
+            child.input,
+            relay_ack,
+            deadline,
+            wan_host::SendPolicy::Fixed,
+            now,
+        )
         .unwrap();
     let relay_tx = pulsebeam_runtime::time::timeout(timeout, async {
         loop {

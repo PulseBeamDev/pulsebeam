@@ -21,7 +21,7 @@ use crate::{
         link::wan::PublisherSendSpec,
     },
     id::ShardId,
-    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, WanTx},
+    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, SendPolicy, WanTx},
     route::fabric::LiveInput,
     shard_update::PublisherAnchor,
 };
@@ -46,6 +46,7 @@ enum Parent {
     Transit {
         input: LiveInput,
         stream: Option<NonZeroU64>,
+        protected_wire_bps: Option<NonZeroU64>,
     },
 }
 
@@ -79,16 +80,25 @@ impl SendPermit<'_> {
 
 enum Candidate<'a> {
     Publisher(SendPermit<'a>, ShardId),
-    Transit(LiveInput, WanLiveRouteAck, Option<NonZeroU64>),
+    Transit(
+        LiveInput,
+        WanLiveRouteAck,
+        Option<NonZeroU64>,
+        Option<NonZeroU64>,
+    ),
 }
 
 impl Candidate<'_> {
     fn route(&self) -> Route {
         match *self {
             Self::Publisher(send, shard) => send.route(shard),
-            Self::Transit(input, ack, stream) => Route {
+            Self::Transit(input, ack, stream, protected_wire_bps) => Route {
                 ack,
-                parent: Parent::Transit { input, stream },
+                parent: Parent::Transit {
+                    input,
+                    stream,
+                    protected_wire_bps,
+                },
             },
         }
     }
@@ -132,11 +142,15 @@ impl<'a> Plan<'a> {
         input: LiveInput,
         ack: WanLiveRouteAck,
         stream: Option<NonZeroU64>,
+        protected_wire_bps: Option<NonZeroU64>,
         expires: Instant,
     ) {
         self.desired.insert(
             ack.window.ssrc(),
-            (Candidate::Transit(input, ack, stream), expires),
+            (
+                Candidate::Transit(input, ack, stream, protected_wire_bps),
+                expires,
+            ),
         );
     }
 }
@@ -181,6 +195,7 @@ impl Sends {
         let Parent::Transit {
             input,
             stream: Some(installed),
+            protected_wire_bps: None,
         } = entry.route.parent
         else {
             return None;
@@ -245,7 +260,7 @@ impl Sends {
                         && export.source.same_window(*source)
                         && export.source.matches_ack(ack)
                 }) {
-                    plan.transit(export.input, ack, None, expires.min(export.expires));
+                    plan.transit(export.input, ack, None, None, expires.min(export.expires));
                 } else {
                     plan.publisher(
                         actor,
@@ -312,8 +327,20 @@ impl Sends {
                     )
                     .map(|(cutoff, pending)| (cutoff, pending, None)),
                 Candidate::Publisher(..) => continue,
-                Candidate::Transit(input, ack, stream) => links
-                    .stage_wan_relay_transport(peer, input, ack, expires, stream.is_some(), now)
+                Candidate::Transit(input, ack, stream, protected_wire_bps) => links
+                    .stage_wan_relay_transport(
+                        peer,
+                        input,
+                        ack,
+                        expires,
+                        match (stream, protected_wire_bps) {
+                            (Some(_), Some(wire_bps)) => SendPolicy::Protected { wire_bps },
+                            (Some(_), None) => SendPolicy::Renewable,
+                            (None, None) => SendPolicy::Fixed,
+                            (None, Some(_)) => continue,
+                        },
+                        now,
+                    )
                     .map(|(cutoff, pending, source)| (cutoff, pending, Some(source))),
             };
             if let Ok((cutoff, pending, source)) = staged {

@@ -54,11 +54,13 @@ impl Commands {
         &self,
         input: LiveInput,
         cutoff: pulsebeam_link::BindingCutoff,
+        deadline: wan::LiveDeadline,
     ) -> Upstream {
         Upstream {
             sender: self.sender.clone(),
             input,
             cutoff,
+            deadline,
         }
     }
 
@@ -84,6 +86,7 @@ impl Drop for Commands {
 pub(crate) struct Upstream {
     sender: pulsebeam_queue::Sender<Command>,
     pub(super) input: LiveInput,
+    pub(super) deadline: wan::LiveDeadline,
     pub(super) cutoff: pulsebeam_link::BindingCutoff,
 }
 
@@ -95,7 +98,7 @@ impl Upstream {
             )
             && self
                 .sender
-                .try_send(Command::Pli(Box::new(Pli::Live {
+                .try_send(Command::Pli(Box::new(Pli {
                     input: self.input,
                     binding: self.cutoff.id(),
                     expires,
@@ -138,6 +141,7 @@ impl BoundImport {
         &self,
         input: LiveInput,
         cutoff: &pulsebeam_link::BindingCutoff,
+        deadline: &wan::LiveDeadline,
         observed: bool,
     ) {
         let (Some(port), Some(sender)) = (self.owner.refresh(), &self.sender) else {
@@ -155,6 +159,7 @@ impl BoundImport {
                         sender: sender.clone(),
                         input,
                         cutoff: cutoff.clone(),
+                        deadline: deadline.clone(),
                     }))
                 } else {
                     current.clone()
@@ -202,17 +207,11 @@ impl std::fmt::Debug for LiveBinding {
     }
 }
 
-pub(crate) enum Pli {
-    Live {
-        input: LiveInput,
-        binding: pulsebeam_link::BindingId,
-        expires: Instant,
-        downstream: RefreshDemand,
-    },
-    Warm {
-        window: Window,
-        downstream: RefreshRequest,
-    },
+pub(crate) struct Pli {
+    pub(super) input: LiveInput,
+    pub(super) binding: pulsebeam_link::BindingId,
+    pub(super) expires: Instant,
+    pub(super) downstream: RefreshDemand,
 }
 
 pub(crate) struct UpstreamMiss {
@@ -234,8 +233,6 @@ pub(crate) enum Command {
     CheckLease(oneshot::Sender<bool>),
     Receive(ReceiveCommand),
     Send(Box<super::egress::Install>),
-    Warm(super::warm::Install),
-    ForwardWarm(Box<super::warm::Forward>),
     NackUpstream(Box<UpstreamMiss>),
     Pli(Box<Pli>),
 }
@@ -246,6 +243,43 @@ impl From<ReceiveCommand> for Command {
     }
 }
 
+pub(crate) enum LiveTarget {
+    Local(Vec<ChildInstall<LiveNetworkChild>>),
+    Transit(Box<LiveInput>, pulsebeam_link::BindingCutoff),
+}
+
+impl LiveTarget {
+    fn prepare(self) -> Result<(Vec<Destination>, Receipts<LiveNetworkChild>), Error> {
+        match self {
+            Self::Transit(input, cutoff) => Ok((
+                vec![Destination {
+                    input: *input,
+                    cutoff,
+                    observer: None,
+                }],
+                Vec::new(),
+            )),
+            Self::Local(children) => children
+                .into_iter()
+                .map(|ChildInstall { child, tx, receipt }| {
+                    if tx.delivery_tag() != delivery_tag(child.destination) {
+                        return Err(Error::Binding);
+                    }
+                    let cutoff = tx.cutoff().ok_or(Error::Binding)?;
+                    Ok((
+                        Destination {
+                            input: child.input,
+                            cutoff,
+                            observer: Some(tx),
+                        },
+                        (child, receipt),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(crate) enum ReceiveCommand {
     Live {
         publication: BoundImport,
@@ -253,7 +287,7 @@ pub(crate) enum ReceiveCommand {
         timing: Option<crate::route::fabric::WindowTiming>,
         activity: Option<ReceiveActivity>,
         rtx: Option<NonZeroU32>,
-        children: Vec<ChildInstall<LiveNetworkChild>>,
+        target: LiveTarget,
         report: Report,
     },
     MediaRepair {
@@ -272,7 +306,14 @@ impl ReceiveCommand {
             }
         };
         match self {
-            Self::Live { children, .. } => children
+            Self::Live {
+                target: LiveTarget::Transit(_, cutoff),
+                ..
+            } => vec![cutoff.clone()],
+            Self::Live {
+                target: LiveTarget::Local(children),
+                ..
+            } => children
                 .iter()
                 .filter_map(|child| cutoff(&child.tx))
                 .collect(),
@@ -288,7 +329,14 @@ impl ReceiveCommand {
 
     fn window(&self) -> Option<Window> {
         match self {
-            Self::Live { children, .. } => Some(children.first()?.child.input.window),
+            Self::Live {
+                target: LiveTarget::Transit(input, _),
+                ..
+            } => Some(input.window),
+            Self::Live {
+                target: LiveTarget::Local(children),
+                ..
+            } => Some(children.first()?.child.input.window),
             Self::MediaRepair { install, .. } => Some(install.child.window),
         }
     }
@@ -327,7 +375,7 @@ impl Route {
             Self::Live(route, _) => route
                 .destinations
                 .iter()
-                .any(|destination| destination.tx == *tx),
+                .any(|destination| destination.observer.as_ref() == Some(tx)),
             Self::Repair(repair) => repair.route.tx == *tx,
         }
     }
@@ -417,7 +465,6 @@ impl WanHost {
         if self.pending.contains_key(&ssrc)
             || self.receives.contains_key(&ssrc)
             || self.repairs.contains_key(&ssrc)
-            || self.warm.contains_key(&ssrc)
         {
             reject(command.report(), Error::Binding);
             return;
@@ -433,21 +480,21 @@ impl WanHost {
                 timing,
                 activity,
                 rtx,
-                children,
+                target,
                 report,
             } => {
-                let (destinations, receipts) = children
-                    .into_iter()
-                    .map(|ChildInstall { child, tx, receipt }| {
-                        (Destination { child, tx }, (child, receipt))
-                    })
-                    .unzip();
-                let result = self
-                    .stage_live_receive(now, deadline, timing, destinations, publication, activity)
-                    .map(|mut route| {
-                        route.repair = rtx.map(super::ReceiveRepair::new);
-                        Route::Live(Box::new(route), receipts)
-                    });
+                let result = target.prepare().and_then(|(destinations, receipts)| {
+                    let mut route = self.stage_live_receive(
+                        now,
+                        deadline,
+                        timing,
+                        destinations,
+                        publication,
+                        activity,
+                    )?;
+                    route.repair = rtx.map(super::ReceiveRepair::new);
+                    Ok(Route::Live(Box::new(route), receipts))
+                });
                 (result, report)
             }
             ReceiveCommand::MediaRepair { install, report } => {
@@ -487,7 +534,7 @@ impl WanHost {
             route
                 .destinations
                 .iter()
-                .any(|destination| destination.tx == *tx)
+                .any(|destination| destination.observer.as_ref() == Some(tx))
         }) || self.repairs.values().any(|route| route.tx == *tx)
             || self.pending.values().any(|pending| pending.route.uses(tx))
     }
@@ -523,7 +570,7 @@ impl WanHost {
             Route::Live(route, _) => route
                 .destinations
                 .iter()
-                .all(|destination| destination.tx.is_live()),
+                .all(|destination| destination.cutoff.is_live()),
             Route::Repair(repair) => {
                 let route = &repair.route;
                 route.tx.is_live() && route.parent.is_live()
@@ -565,11 +612,13 @@ impl WanHost {
             self.driver.retire(ticket);
         } else if let Some(route) = self.receives.get(&ssrc)
             && let Some(destination) = route.destinations.first()
-            && let Some(cutoff) = destination.tx.cutoff()
         {
-            route
-                .publication
-                .activate(destination.child.input, &cutoff, false);
+            route.publication.activate(
+                destination.input,
+                &destination.cutoff,
+                &route.deadline,
+                false,
+            );
         }
     }
 }

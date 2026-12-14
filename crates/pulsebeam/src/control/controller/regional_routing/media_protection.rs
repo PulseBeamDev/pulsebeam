@@ -1,12 +1,11 @@
 use std::{
     collections::BTreeMap,
     num::{NonZeroU32, NonZeroU64},
-    task::Poll,
     time::Duration,
 };
 
 use arrayvec::ArrayVec;
-use pulsebeam_link::{BindingCutoff, NetworkId};
+use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
 
@@ -14,17 +13,13 @@ use crate::{
     control::{
         controller::{
             ControllerActor,
-            peer_ownership::{
-                media_repair,
-                relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
-            },
+            peer_ownership::relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
         },
         link::{
             Links as MediaLinks,
             wan::{ReceivePath, WanLiveReceiveSpec},
         },
     },
-    link::wan_host::{ParentSend, PendingTx, WanTx, WarmReceive},
     route::NodeRouteAddress,
 };
 
@@ -90,60 +85,23 @@ struct Relay {
     downstream: Edge,
     child: WanLiveRouteAck,
     input: Input,
-    output: Option<Output>,
 }
 
-struct Output {
-    cutoff: BindingCutoff,
-    phase: OutputPhase,
-}
-
-enum OutputPhase {
-    Pending(PendingTx),
-    Attached(WanTx),
-}
-
-struct Input<T = WarmReceive> {
+struct Input {
     source: WanSourceWindow,
     descriptor: Track,
     hop: Hop,
     ack: WanLiveRouteAck,
-    receive: T,
     renewal: Renewal,
 }
 
 impl Input {
-    fn stage(links: &mut MediaLinks, permit: Permit<'_>, hop: Hop) -> Option<Self> {
-        let (ack, receive) = links
-            .stage_protected_wan_receive(
-                hop.upstream.network,
-                hop.upstream.link.member,
-                permit.source,
-                permit.expires,
-            )
-            .ok()?;
-        Some(Self::new(permit, hop, ack, receive))
-    }
-
-    fn refresh(&self, permit: Permit<'_>, now: Instant) -> Option<bool> {
-        if now >= permit.expires || !self.receive.available(now) {
-            return None;
-        }
-        if self.receive.installed(now) != Some(self.ack.window) {
-            return Some(false);
-        }
-        self.receive.renew(now, permit.expires).then_some(true)
-    }
-}
-
-impl<T> Input<T> {
-    fn new(permit: Permit<'_>, hop: Hop, ack: WanLiveRouteAck, receive: T) -> Self {
+    fn new(permit: Permit<'_>, hop: Hop, ack: WanLiveRouteAck) -> Self {
         Self {
             source: permit.source,
             descriptor: permit.descriptor.clone(),
             hop,
             ack,
-            receive,
             renewal: Renewal::default(),
         }
     }
@@ -186,44 +144,17 @@ impl<T> Input<T> {
 }
 
 impl Transit {
-    pub(super) fn media_repair_grant(
-        &self,
-        peer: NetworkId,
-        demand: media_repair::Demand,
-        now: Instant,
-    ) -> Option<media_repair::Grant> {
-        let leg = self.legs.values().find(|leg| {
-            leg.downstream.network == peer
-                && leg.child.incarnation == demand.source
-                && demand.matches_parent(leg.child.window)
-        })?;
-        let output = leg.output.as_ref()?;
-        let OutputPhase::Attached(tx) = &output.phase else {
-            return None;
-        };
-        let expires = tx.expires();
-        if now >= expires
-            || !tx.is_live()
-            || !output.cutoff.is_live()
-            || leg.input.receive.installed(now) != Some(leg.input.ack.window)
-        {
-            return None;
-        }
-        Some(media_repair::Grant {
-            parent: ParentSend {
-                cutoff: output.cutoff.clone(),
-                window: leg.child.window,
-            },
-            expires,
-        })
-    }
-
     pub(super) fn step(
         &mut self,
-        links: &mut MediaLinks,
+        actor: &mut ControllerActor,
         plans: Vec<TransitPlan<'_>>,
+        sends: &media_branch::BranchSends,
+        outputs: &mut media_branch::Outputs<'_>,
         now: Instant,
     ) -> Vec<Update> {
+        if actor.links.is_none() {
+            return Vec::new();
+        }
         let mut next = BTreeMap::new();
         let mut updates = Vec::new();
         for TransitPlan {
@@ -234,6 +165,9 @@ impl Transit {
         {
             let permit = Permit::from(lease);
             let key = (lease.downstream.link.member, lease.ack.window.ssrc());
+            if sends.retired(lease.downstream.network, key.1) {
+                continue;
+            }
             let old = self.legs.remove(&key);
             let mut leg = match old {
                 Some(old)
@@ -244,89 +178,71 @@ impl Transit {
                     old
                 }
                 old => {
-                    if let Some(old) = old {
-                        old.retire(links, now, &mut updates);
+                    if let Some(old) = old
+                        && let Some(links) = actor.links.as_mut()
+                    {
+                        old.input.retire_routed(links, now, &mut updates);
                     }
-                    let Some(input) = Input::stage(links, permit, hop) else {
+                    let upstream = hop.upstream.network;
+                    let Some(input) =
+                        Input::stage_routed(actor, permit, hop, upstream, Vec::new(), now)
+                    else {
                         continue;
                     };
                     Relay {
                         downstream: lease.downstream,
                         child: lease.ack,
                         input,
-                        output: None,
                     }
                 }
             };
-            if leg
-                .advance(links, permit, &visited, now, &mut updates)
-                .is_some()
-            {
+            let Some(links) = actor.links.as_ref() else {
+                continue;
+            };
+            let keep = match leg.input.refresh_routed(links, &[], permit.expires, now) {
+                None => false,
+                Some(false) => true,
+                Some(true) => {
+                    let peer = leg.downstream.network;
+                    let Some(input) = links.protected_transit_input(
+                        leg.input.hop.upstream.network,
+                        leg.input.ack,
+                        now,
+                    ) else {
+                        if let Some(links) = actor.links.as_mut() {
+                            leg.input.retire_routed(links, now, &mut updates);
+                        }
+                        continue;
+                    };
+                    outputs.entry(peer).or_default().transit(
+                        input,
+                        leg.child,
+                        Some(leg.downstream.link.stream),
+                        Some(leg.input.hop.path.wire_bps()),
+                        permit.expires,
+                    );
+                    sends
+                        .live_output(actor, peer, key.1, leg.child.incarnation, now)
+                        .is_none_or(|_| {
+                            leg.input
+                                .announce(permit, &visited, now, &mut updates)
+                                .is_some()
+                        })
+                }
+            };
+            if keep {
                 next.insert(key, leg);
-            } else {
-                leg.retire(links, now, &mut updates);
+            } else if let Some(links) = actor.links.as_mut() {
+                leg.input.retire_routed(links, now, &mut updates);
             }
         }
+        let Some(links) = actor.links.as_mut() else {
+            return updates;
+        };
         for (_, old) in std::mem::replace(&mut self.legs, next) {
-            old.retire(links, now, &mut updates);
+            old.input.retire_routed(links, now, &mut updates);
         }
         updates
-    }
-}
-
-impl Relay {
-    fn advance(
-        &mut self,
-        links: &mut MediaLinks,
-        permit: Permit<'_>,
-        visited: &[Member],
-        now: Instant,
-        updates: &mut Vec<Update>,
-    ) -> Option<()> {
-        if !self.input.refresh(permit, now)? {
-            return Some(());
-        }
-        if self.output.is_none() {
-            let (cutoff, pending) = links
-                .stage_protected_wan_transit(
-                    self.downstream.network,
-                    &self.input.receive,
-                    self.child,
-                    self.input.hop.path.wire_bps(),
-                    permit.expires,
-                    now,
-                )
-                .ok()?;
-            self.output = Some(Output {
-                cutoff,
-                phase: OutputPhase::Pending(pending),
-            });
-        }
-        let output = self.output.as_mut()?;
-        if let OutputPhase::Pending(pending) = &mut output.phase {
-            match pending.poll() {
-                Poll::Pending => return Some(()),
-                Poll::Ready(Some(tx)) => {
-                    links
-                        .forward_protected_wan_receive(&self.input.receive, tx.clone())
-                        .ok()?;
-                    output.phase = OutputPhase::Attached(tx);
-                }
-                Poll::Ready(None) => return None,
-            }
-        }
-        let OutputPhase::Attached(tx) = &output.phase else {
-            return None;
-        };
-        tx.renew(now, permit.expires).then_some(())?;
-        self.input.announce(permit, visited, now, updates)
-    }
-
-    fn retire(mut self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
-        if let Some(output) = self.output {
-            links.retire_wan_send(&output.cutoff);
-        }
-        self.input.renewal.withdraw(updates, now);
     }
 }
 
@@ -396,7 +312,7 @@ impl<'a> RoutePlan<'a> {
         Self { permit, hops }
     }
 
-    fn allows(&self, leg: &Input<()>, now: Instant) -> bool {
+    fn allows(&self, leg: &Input, now: Instant) -> bool {
         now < self.permit.expires && self.hops.iter().any(|hop| leg.matches(self.permit, hop))
     }
 }
@@ -447,10 +363,10 @@ pub(super) struct Receivers {
 
 struct ReceiveLegs {
     canonical: NetworkId,
-    legs: ArrayVec<Input<()>, 2>,
+    legs: ArrayVec<Input, 2>,
 }
 
-impl Input<()> {
+impl Input {
     fn stage_routed(
         actor: &mut ControllerActor,
         permit: Permit<'_>,
@@ -467,13 +383,13 @@ impl Input<()> {
                 source,
                 addresses,
                 canonical_ingress: canonical,
-                path: ReceivePath::Protected(hop.upstream.link.member),
+                path: ReceivePath::Protected(hop.upstream.link),
                 ordered: false,
                 expires: permit.expires,
             },
         )?;
         let ack = source.ack(window, None);
-        Some(Self::new(permit, hop, ack, ()))
+        Some(Self::new(permit, hop, ack))
     }
 
     fn refresh_routed(
@@ -516,9 +432,9 @@ fn media_is_fresh(last_installed_media: Option<Instant>, now: Instant) -> bool {
 // Effects belong to the routed WAN owner. Reconciliation consumes its results,
 // not inferred liveness from a route advertisement or a staged receive.
 trait ReceiveEffects {
-    fn retain(&mut self, leg: &mut Input<()>, permit: Permit<'_>) -> bool;
-    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>>;
-    fn retire(&mut self, leg: Input<()>);
+    fn retain(&mut self, leg: &mut Input, permit: Permit<'_>) -> bool;
+    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input>;
+    fn retire(&mut self, leg: Input);
 }
 
 struct RoutedReceiveEffects<'a> {
@@ -530,7 +446,7 @@ struct RoutedReceiveEffects<'a> {
 }
 
 impl ReceiveEffects for RoutedReceiveEffects<'_> {
-    fn retain(&mut self, leg: &mut Input<()>, permit: Permit<'_>) -> bool {
+    fn retain(&mut self, leg: &mut Input, permit: Permit<'_>) -> bool {
         match self
             .actor
             .links
@@ -545,7 +461,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
         }
     }
 
-    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>> {
+    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input> {
         Input::stage_routed(
             self.actor,
             permit,
@@ -556,7 +472,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
         )
     }
 
-    fn retire(&mut self, leg: Input<()>) {
+    fn retire(&mut self, leg: Input) {
         if let Some(links) = self.actor.links.as_mut() {
             leg.retire_routed(links, self.now, self.updates);
         }
@@ -604,7 +520,7 @@ impl ReceiveLegs {
         &self,
         plan: &RoutePlan<'_>,
         now: Instant,
-        fresh: impl Fn(&Input<()>) -> bool,
+        fresh: impl Fn(&Input) -> bool,
     ) -> usize {
         plan.hops
             .iter()
@@ -622,7 +538,7 @@ impl ReceiveLegs {
         &self,
         source: WanSourceWindow,
         edge: Edge,
-        fresh: impl Fn(&Input<()>) -> bool,
+        fresh: impl Fn(&Input) -> bool,
     ) -> bool {
         self.legs
             .iter()
@@ -634,7 +550,7 @@ impl ReceiveLegs {
         plan: &RoutePlan<'_>,
         relay: Member,
         now: Instant,
-        fresh: impl Fn(&Input<()>) -> bool,
+        fresh: impl Fn(&Input) -> bool,
     ) -> Option<Edge> {
         let [primary, standby] = plan.hops.as_slice() else {
             return None;
@@ -650,15 +566,15 @@ impl ReceiveLegs {
         plan: &RoutePlan<'_>,
         interest: crate::route::fabric::network_repair::MediaInterest,
         now: Instant,
-        fresh: impl Fn(&Input<()>) -> bool,
-    ) -> Option<&Input<()>> {
+        fresh: impl Fn(&Input) -> bool,
+    ) -> Option<&Input> {
         if now >= interest.expires || self.fresh_count(plan, now, fresh) != 2 {
             return None;
         }
         let [left, right] = self.legs.as_slice() else {
             return None;
         };
-        let matches = |leg: &Input<()>| {
+        let matches = |leg: &Input| {
             leg.hop.upstream.network == interest.parent.input.ingress.association
                 && leg.ack.window == interest.parent.input.window
         };
@@ -674,11 +590,11 @@ impl ReceiveLegs {
             .then_some(other)
     }
 
-    fn retire(self, retire: impl FnMut(Input<()>)) {
+    fn retire(self, retire: impl FnMut(Input)) {
         self.legs.into_iter().for_each(retire);
     }
 
-    fn retire_relay(&mut self, relay: Member, mut retire: impl FnMut(Input<()>)) {
+    fn retire_relay(&mut self, relay: Member, mut retire: impl FnMut(Input)) {
         for index in (0..self.legs.len()).rev() {
             if self
                 .legs

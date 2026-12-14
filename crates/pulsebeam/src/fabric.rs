@@ -386,7 +386,7 @@ impl Source {
             let _ = result.send(false);
             return;
         };
-        let projection = if tx.is_protected_base() {
+        let projection = if tx.is_protected_base() && tx.upstream_binding().is_none() {
             LinkProjection::Base
         } else if self.profile() == Profile::Vp9 {
             LinkProjection::Selected(Demand::default(), SendProjection::default())
@@ -1290,7 +1290,7 @@ impl Installed {
 struct Fanout {
     source: SourceKey,
     packet: SharedPacket,
-    projected: u64,
+    projected: Option<u64>,
     fills_hole: bool,
     dd: Option<Arc<Dd>>,
     peer: Option<PeerProof>,
@@ -1326,6 +1326,9 @@ impl Fanout {
                     continue;
                 }
             };
+            let Some(projected) = self.projected else {
+                continue;
+            };
             if !authority.is_live() {
                 continue;
             }
@@ -1336,7 +1339,7 @@ impl Fanout {
             let _queued = out.try_send(Delivery {
                 authority: authority.clone(),
                 packet: self.packet.clone(),
-                projected: self.projected,
+                projected,
                 fills_hole: self.fills_hole,
                 dd: self.dd.clone(),
             });
