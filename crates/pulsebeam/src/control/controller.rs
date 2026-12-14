@@ -3156,7 +3156,11 @@ impl ControllerActor {
                 incarnation: ack.incarnation,
                 generation,
                 projection,
-                ttl_ms: if projection.is_some() { 600 } else { 0 },
+                ttl_ms: if projection.is_some() {
+                    crate::route::fabric::target_demand::LEASE_MS
+                } else {
+                    0
+                },
             };
             let deadline = now
                 .checked_add(Duration::from_millis(150))

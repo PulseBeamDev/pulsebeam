@@ -10,7 +10,7 @@ use pulsebeam_runtime::{
     time::{Duration, Instant},
 };
 
-use crate::route::fabric::target_demand::Projection;
+use crate::route::fabric::target_demand::{LEASE_MS, Projection};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 const SAMPLE_LIFETIME: Duration = Duration::from_millis(350);
@@ -21,8 +21,8 @@ type Receipt = oneshot::Receiver<Option<Projection>>;
 pub(super) struct ProjectionTx {
     next: Option<Instant>,
     generation: u64,
-    last_budget: u64,
-    targeted_since: Option<NonZeroU64>,
+    // A share may arrive one refresh behind. Never extend its originating lease.
+    budget_until: [Option<Instant>; 2],
     sample: Option<Sample>,
 }
 
@@ -53,19 +53,11 @@ impl ProjectionTx {
             .is_some_and(|sample| !sample.attempted && sample.receipt.is_none())
     }
 
-    pub(super) fn accepts_budget(&mut self, generation: NonZeroU64) -> bool {
-        let generation = generation.get();
-        if self
-            .targeted_since
-            .is_none_or(|since| generation < since.get())
-            || generation <= self.last_budget
-            || generation > self.generation
-            || self.generation.saturating_sub(generation) > 1
-        {
-            return false;
-        }
-        self.last_budget = generation;
-        true
+    pub(super) fn take_budget(&mut self, generation: NonZeroU64, now: Instant) -> Option<Instant> {
+        let age = usize::try_from(self.generation.checked_sub(generation.get())?).ok()?;
+        let until = self.budget_until.get(age).copied().flatten()?;
+        self.budget_until.get_mut(age..)?.fill(None);
+        (now < until).then_some(until)
     }
 
     pub(super) fn step(
@@ -76,7 +68,7 @@ impl ProjectionTx {
     ) {
         if let Some(expired) = self.sample.as_mut().filter(|sample| now >= sample.expires) {
             expired.attempted = true;
-            if !self.send_update(Some(Projection::Whole), &mut send) {
+            if !self.send_update(now, Some(Projection::Whole), &mut send) {
                 return;
             }
             self.sample = None;
@@ -93,7 +85,7 @@ impl ProjectionTx {
             let projection = pending.projection;
             // Backpressure retries on the regular ownership turn.
             pending.attempted = true;
-            if self.send_update(projection, &mut send) {
+            if self.send_update(now, projection, &mut send) {
                 self.sample = None;
             }
             return;
@@ -114,13 +106,10 @@ impl ProjectionTx {
 
     fn send_update(
         &mut self,
+        now: Instant,
         projection: Option<Projection>,
         send: impl FnOnce(NonZeroU64, Option<Projection>) -> bool,
     ) -> bool {
-        let targeting = matches!(projection, Some(Projection::Targets { .. }));
-        if !targeting && self.targeted_since.is_none() {
-            return true;
-        }
         let Some(generation) = self.generation.checked_add(1).and_then(NonZeroU64::new) else {
             return false;
         };
@@ -128,7 +117,14 @@ impl ProjectionTx {
             return false;
         }
         self.generation = generation.get();
-        self.targeted_since = targeting.then_some(self.targeted_since.unwrap_or(generation));
+        self.budget_until = if matches!(projection, Some(Projection::Targets { .. })) {
+            [
+                now.checked_add(Duration::from_millis(u64::from(LEASE_MS))),
+                self.budget_until[0],
+            ]
+        } else {
+            [None; 2]
+        };
         true
     }
 }
@@ -170,22 +166,39 @@ mod tests {
         sample(&mut tx, 1, union);
         sample(&mut tx, 2, union);
         sample(&mut tx, 3, base);
-        assert!(!tx.accepts_budget(budget(1)), "two samples behind");
-        assert!(tx.accepts_budget(budget(2)), "one sample behind");
-        assert!(!tx.accepts_budget(budget(2)), "replayed feedback");
-        assert!(tx.accepts_budget(budget(3)));
+        let now = origin + SAMPLE_INTERVAL * 2;
+        assert_eq!(tx.take_budget(budget(1), now), None, "two samples behind");
+        assert_eq!(
+            tx.take_budget(budget(2), now),
+            Some(origin + SAMPLE_INTERVAL + Duration::from_millis(u64::from(LEASE_MS)))
+        );
+        assert_eq!(tx.take_budget(budget(2), now), None, "replayed feedback");
+        assert!(tx.take_budget(budget(3), now).is_some());
         sample(&mut tx, 4, None);
-        assert!(!tx.accepts_budget(budget(3)), "demand withdrawn");
         sample(&mut tx, 5, base);
-        assert!(!tx.accepts_budget(budget(4)), "preceding targeting run");
-        assert!(tx.accepts_budget(budget(5)));
+        let now = origin + SAMPLE_INTERVAL * 4;
+        assert_eq!(tx.take_budget(budget(4), now), None, "demand withdrawn");
+        sample(&mut tx, 6, Some(Projection::Whole));
+        assert_eq!(
+            tx.take_budget(budget(5), now + SAMPLE_INTERVAL),
+            None,
+            "preceding targeting run"
+        );
+        sample(&mut tx, 7, base);
+        assert!(
+            tx.take_budget(budget(7), origin + SAMPLE_INTERVAL * 6)
+                .is_some()
+        );
+        sample(&mut tx, 8, base);
+        let expired = origin + SAMPLE_INTERVAL * 7 + Duration::from_millis(u64::from(LEASE_MS));
+        assert_eq!(tx.take_budget(budget(8), expired), None, "late reply");
     }
 
     #[test]
     fn completed_sample_wakes_early_but_backpressure_does_not_spin() {
         let now = Instant::now();
         let mut tx = ProjectionTx {
-            targeted_since: Some(NonZeroU64::MIN),
+            budget_until: [Some(now + SAMPLE_LIFETIME), None],
             generation: 1,
             ..Default::default()
         };
@@ -214,6 +227,6 @@ mod tests {
             },
         );
         assert!(tx.sample.is_none());
-        assert!(tx.targeted_since.is_none());
+        assert_eq!(tx.budget_until, [None; 2]);
     }
 }

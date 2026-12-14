@@ -3,6 +3,7 @@ use std::num::NonZeroU64;
 use pulsebeam_core::dd::evidence::{DecodeTarget, ProjectionContext, TargetSet};
 use pulsebeam_runtime::time::{Duration, Instant};
 
+pub(crate) const LEASE_MS: u16 = 600;
 pub(crate) const MAX_LEASE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +133,15 @@ impl Demand {
         true
     }
 
+    pub(crate) fn upstream(&self, now: Instant) -> Option<Projection> {
+        // Only an explicit withdrawal removes a branch from the union. Without
+        // a current lease we cannot prove that dropping a layer is safe.
+        if self.generation.is_some() && self.current.is_none() {
+            return None;
+        }
+        Some(self.live(now).unwrap_or(Projection::Whole))
+    }
+
     pub(crate) fn live(&self, now: Instant) -> Option<Projection> {
         let (projection, expires) = self.current?;
         (now < expires).then_some(projection)
@@ -219,6 +229,10 @@ mod tests {
         assert!(!demand.apply(refresh, route_expires, next, Update::Withdraw));
         assert_eq!(demand.live(refresh), Some(base));
         assert_eq!(demand.live(refresh + MAX_LEASE), None);
+        assert_eq!(
+            demand.upstream(refresh + MAX_LEASE),
+            Some(Projection::Whole)
+        );
     }
 
     #[test]
@@ -248,6 +262,7 @@ mod tests {
         ));
         assert!(!demand.apply(lease_expires, route_expires, generation(2), renewed));
         assert_eq!(demand.live(lease_expires), None);
+        assert_eq!(demand.upstream(lease_expires), None);
         assert!(!demand.apply(
             route_expires,
             route_expires,

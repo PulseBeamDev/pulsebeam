@@ -1130,25 +1130,18 @@ impl Links {
     ) -> Option<(WanLiveRouteAck, pulsebeam_link::BindingCutoff, Instant)> {
         let peer = self.wan.get_mut(&network)?;
         let receive = peer.receives.get_mut(&label)?;
-        let expires = receive.expires();
-        if now >= expires
-            || receive.pending.is_some()
-            || receive.bindings.is_empty()
-            || !receive
-                .bindings
-                .iter()
-                .all(|(_, endpoint)| endpoint.is_live())
-        {
+        if !receive.can_sample_projection(now) {
             return None;
         }
+        let expires = receive.expires();
         let (_, cutoff) = receive.publication_input()?;
         let live = receive.live.as_mut()?;
         if live.source.publisher.incarnation != incarnation
             || !live.publication.refresh()?.owns(&cutoff)
-            || !live.projection.accepts_budget(generation)
         {
             return None;
         }
+        let expires = expires.min(live.projection.take_budget(generation, now)?);
         Some((live.source.ack(receive.window, live.rtx), cutoff, expires))
     }
 

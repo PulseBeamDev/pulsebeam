@@ -1383,12 +1383,12 @@ impl Publication {
                     if branch.tx.upstream_binding() != Some(parent) {
                         return None;
                     }
-                    Some(match &branch.projection {
+                    match &branch.projection {
                         LinkProjection::Selected(demand, projection) => demand
-                            .live(now)
-                            .map_or(Projection::Whole, |request| projection.upstream(request)),
-                        _ => Projection::Whole,
-                    })
+                            .upstream(now)
+                            .map(|request| projection.upstream(request)),
+                        _ => Some(Projection::Whole),
+                    }
                 }
             })
             .reduce(Projection::union)
