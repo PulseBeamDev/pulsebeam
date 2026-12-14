@@ -166,13 +166,12 @@ pub(super) fn whole(delivery: &Delivery, dependency_descriptors: bool) -> Option
         None
     };
     let image = delivery.packet.image.as_view();
-    let position = delivery.packet.position;
     Some(OutputEvidence {
         mode: Mode::Whole,
         entry: false,
         reset_after: None,
         dd,
-        output_position: position,
+        output_position: delivery.projected,
         marker: image.header().marker,
         ingress: None,
         capture: None,
@@ -248,7 +247,11 @@ impl Inbox {
             let grant = binding.authority.grant();
             grant.publication() == publication
                 && grant.target().receiver == receiver
-                && binding.selected.as_ref().map(|selector| selector.encoding) == encoding
+                && binding
+                    .selected
+                    .as_ref()
+                    .and_then(|selector| selector.encoding)
+                    == encoding
         })
     }
 
@@ -262,11 +265,14 @@ impl Inbox {
             binding.output.key() == output
                 && binding.authority.grant().publication() == publication
                 && binding.authority.is_live_at(unix_now)
-                && binding.selected.as_ref().is_none_or(|selection| {
-                    let encoding = selection.encoding;
-                    selector == crate::track::SourceEncoding::Rid(None)
-                        || selector.matches(encoding.primary, encoding.rid)
-                })
+                && binding
+                    .selected
+                    .as_ref()
+                    .and_then(|selection| selection.encoding)
+                    .is_none_or(|encoding| {
+                        selector == crate::track::SourceEncoding::Rid(None)
+                            || selector.matches(encoding.primary, encoding.rid)
+                    })
         });
         let binding = matches.next()?;
         matches.next().is_none().then_some(&binding.authority)
@@ -391,6 +397,16 @@ impl Inbox {
                     self.picture_deadline()
                         .map_or(arrival, |due| arrival.min(due)),
                 );
+            }
+            if delivery.packet.parent().is_some()
+                && let Some(dd) = &delivery.dd
+                && let Some(facts) = crate::route::fabric::local::dd_structure(
+                    delivery.authority.profile(),
+                    &dd.qualified,
+                )
+                && facts.temporal_only == Some(true)
+            {
+                owner.observe_temporal_structure(delivery.authority.grant().publication(), facts);
             }
             if let Some(selector) = &mut binding.selected {
                 selected::deliver(

@@ -975,15 +975,17 @@ fn exercise_direct_data_match(
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.publisher().source(),
-        None,
+        crate::participant::DirectInput::Link,
         grant.clone(),
         &wakes,
     ));
-    assert!(
-        shard
-            .receiver()
-            .install_direct_rtp(&fabric, &source, None, grant.clone(), &wakes,)
-    );
+    assert!(shard.receiver().install_direct_rtp(
+        &fabric,
+        &source,
+        crate::participant::DirectInput::Link,
+        grant.clone(),
+        &wakes
+    ));
     assert_eq!(shard.receiver().take_direct_install_reports().count(), 0);
     turn();
     let report = shard
@@ -3991,11 +3993,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                         path.receiver().direct_selected_target(
                             mid.into(),
                             publication,
-                            crate::route::fabric::RtpSourceEncoding {
+                            Some(crate::route::fabric::RtpSourceEncoding {
                                 primary: tx_ssrc.into(),
                                 payload_type: tx_pt.into(),
                                 rid: None
-                            }
+                            })
                         ),
                         Some(0)
                     );

@@ -282,6 +282,11 @@ pub struct Connection {
     pub(crate) scope: entity::ConnectionScope,
 }
 
+pub(crate) enum DirectInput {
+    Local(Option<crate::route::fabric::RtpSourceEncoding>),
+    Link,
+}
+
 impl Connection {
     pub fn new(mut cfg: ConnectionConfig, _shard_id: ShardId, udp_gso_size: usize) -> Self {
         let rtc = cfg.rtc;
@@ -1177,7 +1182,7 @@ impl Connection {
         &mut self,
         control: &crate::fabric::Control,
         source: &crate::fabric::Source,
-        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        input: DirectInput,
         grant: crate::route::fabric::subscriber::Subscriber,
         wakes: &pulsebeam_runtime::rt::EndpointWakes<crate::entity::ConnectionId>,
     ) -> bool {
@@ -1188,48 +1193,60 @@ impl Connection {
             return false;
         }
         let emission = source.emission();
+        let (selected_encoding, projected_link) = match input {
+            DirectInput::Local(encoding) => (encoding, false),
+            DirectInput::Link => (None, emission.selects_dd_encoding()),
+        };
         let publication = grant.publication();
         let receiver = grant.target().receiver;
         use super::direct_rtp::{Output, Selector};
-        let (output, dependency_descriptors) = if let Some(writer) =
-            self.direct_native_data_output(&grant, source)
-        {
-            let Some(timeline) = self.output_timeline(emission.clock_rate) else {
-                return false;
-            };
-            let mut projection = Box::new(crate::rtp::fabric_egress::Projection::new(timeline));
-            let described = selected_encoding.is_some();
-            if described {
-                projection.require_descriptors(self.initial_output_frame());
-            }
-            (Output::Sctp { writer, projection }, described)
-        } else {
-            let endpoint = if receiver.is_some() {
-                self.direct_native_rtp_output(&grant, emission.profile())
+        let (output, dependency_descriptors, selected) =
+            if let Some(writer) = self.direct_native_data_output(&grant, source) {
+                let Some(timeline) = self.output_timeline(emission.clock_rate) else {
+                    return false;
+                };
+                let mut projection = Box::new(crate::rtp::fabric_egress::Projection::new(timeline));
+                let described = emission.selects_dd_encoding();
+                if described {
+                    projection.require_descriptors(self.initial_output_frame());
+                }
+                (Output::Sctp { writer, projection }, described, described)
             } else {
-                self.whep_rtp_output(publication, emission.profile())
+                let endpoint = if receiver.is_some() {
+                    self.direct_native_rtp_output(&grant, emission.profile())
+                } else {
+                    self.whep_rtp_output(publication, emission.profile())
+                };
+                let Some((mid, primary)) = endpoint else {
+                    return false;
+                };
+                let selected = selected_encoding.is_some()
+                    || projected_link
+                        && (emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+                            || self.requests_decode_target(mid));
+                if !self.bind_rtp_output(mid, primary, emission, selected, true) {
+                    return false;
+                }
+                let Some(installed) = self.media_egress.get(&mid) else {
+                    return false;
+                };
+                let Some(sender) = installed.leg.sender() else {
+                    return false;
+                };
+                (
+                    Output::Media {
+                        mid,
+                        sender,
+                        parents: Default::default(),
+                    },
+                    // A Link can carry only the protected base. Whole H.264
+                    // cannot advertise a dependency graph for absent layers.
+                    emission.carries_video_dd()
+                        && installed.leg.has_dependency_descriptors()
+                        && !projected_link,
+                    selected,
+                )
             };
-            let Some((mid, primary)) = endpoint else {
-                return false;
-            };
-            if !self.bind_rtp_output(mid, primary, emission, selected_encoding.is_some(), true) {
-                return false;
-            }
-            let Some(installed) = self.media_egress.get(&mid) else {
-                return false;
-            };
-            let Some(sender) = installed.leg.sender() else {
-                return false;
-            };
-            (
-                Output::Media {
-                    mid,
-                    sender,
-                    parents: Default::default(),
-                },
-                emission.carries_video_dd() && installed.leg.has_dependency_descriptors(),
-            )
-        };
         if let Some(binding) = self
             .direct_rtp
             .as_ref()
@@ -1272,7 +1289,7 @@ impl Connection {
             authority,
             output,
             dependency_descriptors,
-            selected: selected_encoding.map(Selector::new),
+            selected: selected.then(|| Selector::new(selected_encoding)),
             reported: false,
         });
         true
@@ -1396,12 +1413,11 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ) -> Option<u8> {
-        let (source, target) = self.downstream.video.selected_source(output, publication)?;
-        (source.matches(encoding.primary, encoding.rid)
-            && self.direct_selected_allows(output, publication, encoding, target, false))
-        .then_some(target)
+        let (_, target) = self.downstream.video.selected_source(output, publication)?;
+        self.direct_selected_allows(output, publication, encoding, target, false)
+            .then_some(target)
     }
 
     pub(super) fn direct_sender(
@@ -1427,13 +1443,13 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         target: u8,
         active: bool,
     ) -> bool {
         self.downstream.video.allows_source_encoding(
             output,
-            (publication, Some(encoding), target),
+            (publication, encoding, target),
             true,
             active,
         )
@@ -1458,12 +1474,12 @@ impl Connection {
         &mut self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         target: u8,
     ) {
         self.downstream
             .video
-            .note_source_admission(output, publication, Some(encoding), target);
+            .note_source_admission(output, publication, encoding, target);
     }
 
     pub(crate) fn queue_bound_fabric_rtp(

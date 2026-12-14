@@ -1156,12 +1156,10 @@ impl Connection {
 
     pub(crate) fn observe_temporal_structure(
         &self,
-        track: TrackHandle,
         publication: PublicationKey,
         facts: crate::rtp::normalize::StreamFacts,
     ) {
         if let Some(source) = self.native_receivers.sources.get(publication.as_bytes())
-            && source.handle == Some(track)
             && !source.retired
             && let Some(video) = source.track.as_video()
         {

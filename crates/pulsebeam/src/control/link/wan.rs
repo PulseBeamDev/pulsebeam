@@ -760,15 +760,10 @@ impl Links {
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;
-        let publication = if matches!(
+        let publication = if !matches!(
             window.profile(),
-            fabric::Profile::Opus
-                | fabric::Profile::H264
-                | fabric::Profile::Vp8
-                | fabric::Profile::Av1
-                | fabric::Profile::Opaque
-        ) && !publisher.emission.selects_dd_encoding()
-        {
+            fabric::Profile::Data | fabric::Profile::Vp9
+        ) {
             let existing = self
                 .wan
                 .values()

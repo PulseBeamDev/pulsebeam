@@ -96,10 +96,14 @@ pub(crate) struct Measurement {
     pub(crate) sample: DecodeTargetSample,
 }
 
+// A primary and a protected path can each overlap their successor.
+type Parents = arrayvec::ArrayVec<pulsebeam_link::BindingId, 4>;
+
 struct RepairRange {
     missing: std::ops::Range<u64>,
     frontier: u64,
-    parent: pulsebeam_link::BindingId,
+    parents: Parents,
+    omitted: u64,
     expires: pulsebeam_runtime::time::Instant,
 }
 
@@ -108,6 +112,8 @@ struct RepairRange {
 #[derive(Default)]
 pub(super) struct History {
     seen: Receipts<64>,
+    omitted: u64,
+    parents: Parents,
     repairs: std::collections::VecDeque<RepairRange>,
     context: SourceContext,
     frames: Frames,
@@ -115,10 +121,10 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn has_gap_before(&self, position: u64) -> bool {
+    pub(super) fn has_gap_before(&self, packet: &Packet) -> bool {
         self.seen
             .highest()
-            .is_some_and(|high| position.saturating_sub(high) > 1)
+            .is_some_and(|high| packet.omission_start() > high.saturating_add(1))
     }
 
     /// Err means no forwarding, including evidence-only late observations.
@@ -128,7 +134,7 @@ impl History {
         frontier: &mut u64,
         export_proof: bool,
         feedback: Option<&RefreshSignal>,
-    ) -> Result<Option<Dd>, ()> {
+    ) -> Result<(u64, Option<Dd>), ()> {
         let position = packet.position;
         let high = self.seen.highest();
         let late = high.is_some_and(|high| position <= high);
@@ -137,37 +143,60 @@ impl History {
             .extensions()
             .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
             .map(|ext| ext.value);
-        // A whole-stream repair may fill an already projected hole, never rewind
-        // descriptor evidence or make a replacement eligible for old media.
-        if let Some(parent) = packet.parent()
-            && raw.is_none()
+        // A whole-stream repair fills the original output hole. Never let a
+        // later omission, replacement or new match change that reservation.
+        if late
+            && let Some(parent) = packet.parent()
+            && parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly
         {
-            if late && parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly {
-                let range = self
-                    .repairs
-                    .iter()
-                    .find(|range| {
-                        range.missing.contains(&position)
-                            && range.parent == parent.cutoff.id()
-                            && parent.expires <= range.expires
-                    })
-                    .ok_or(())?;
-                *frontier = (*frontier).min(range.frontier);
-                return self.seen.record(position).then_some(None).ok_or(());
+            let range = self
+                .repairs
+                .iter()
+                .find(|range| {
+                    range.missing.contains(&position)
+                        && range.parents.contains(&parent.cutoff.id())
+                        && parent.expires <= range.expires
+                })
+                .ok_or(())?;
+            *frontier = (*frontier).min(range.frontier);
+            let projected = position.checked_sub(range.omitted).ok_or(())?;
+            return self
+                .seen
+                .record(position)
+                .then_some((projected, None))
+                .ok_or(());
+        }
+        // Both arms may carry the same preceding primary. A duplicate can
+        // establish its own parent, but never a second delivery.
+        if let Some(last) = high
+            && position >= last
+            && let Some(parent) = packet.parent()
+        {
+            let id = parent.cutoff.id();
+            if !self.parents.contains(&id) {
+                let _ = self.parents.try_push(id);
             }
-            if let Some(start) = high.and_then(|high| high.checked_add(1))
-                && start < position
-                && parent.omitted.is_none()
-                && parent.window.contains(start)
-            {
-                if self.repairs.len() == super::REORDER_PACKETS {
-                    self.repairs.pop_front();
+            let start = last.saturating_add(1);
+            if start < position {
+                let end = packet.omission_start().max(start);
+                if start < end && parent.window.contains(start) {
+                    if self.repairs.len() == super::REORDER_PACKETS {
+                        self.repairs.pop_front();
+                    }
+                    self.repairs.push_back(RepairRange {
+                        missing: start..end,
+                        frontier: *frontier,
+                        parents: self.parents.clone(),
+                        omitted: self.omitted,
+                        expires: parent.expires,
+                    });
                 }
-                self.repairs.push_back(RepairRange {
-                    missing: start..position,
-                    frontier: *frontier,
-                    parent: parent.cutoff.id(),
-                    expires: parent.expires,
+                self.omitted = self
+                    .omitted
+                    .checked_add(position.saturating_sub(end))
+                    .ok_or(())?;
+                self.context.bridge_context_neutral_before(position, |gap| {
+                    packet.omission_start() <= gap.start
                 });
             }
         }
@@ -180,6 +209,23 @@ impl History {
             }
             return Err(());
         }
+        self.parents.clear();
+        if let Some(parent) = packet.parent() {
+            self.parents.push(parent.cutoff.id());
+        }
+        let projected = position.checked_sub(self.omitted).ok_or(())?;
+        let proof = self.descriptor(packet, raw, export_proof, feedback)?;
+        Ok((projected, proof))
+    }
+
+    fn descriptor(
+        &mut self,
+        packet: &Packet,
+        raw: Option<&[u8]>,
+        export_proof: bool,
+        feedback: Option<&RefreshSignal>,
+    ) -> Result<Option<Dd>, ()> {
+        let position = packet.position;
         let Ok(qualified) = self.context.observe(position, raw) else {
             // Malformed metadata cannot establish or preserve context.
             let _ = self.context.observe(position, None);

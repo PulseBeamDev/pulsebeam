@@ -376,6 +376,22 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         u64::from(head + 3)
     );
 
+    // A later authenticated omission changes future positions, not the hole.
+    let mut next = imported(head + 6, parent.clone(), MAX_AGE, Live);
+    Arc::get_mut(&mut next)
+        .unwrap()
+        .parent
+        .as_mut()
+        .unwrap()
+        .omitted = pulsebeam_core::fabric::wan::OmissionRun::new(2);
+    publisher.publish(next);
+    turn(&mut service);
+    for inbox in [&mut stable, &mut late] {
+        let next = inbox.try_receive().unwrap();
+        assert_eq!(next.packet.position, u64::from(head + 6));
+        assert_eq!(next.projected, u64::from(head + 4));
+    }
+
     let (_, unrelated) = link.bind_send(destination()).unwrap();
     publisher.publish(imported(
         head + 2,
@@ -389,10 +405,9 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     publisher.publish(imported(head + 2, parent.clone(), short, RepairOnly));
     publisher.publish(imported(head + 2, parent, short, Live));
     turn(&mut service);
-    assert_eq!(
-        stable.try_receive().unwrap().packet.position,
-        u64::from(head + 2)
-    );
+    let repair = stable.try_receive().unwrap();
+    assert_eq!(repair.packet.position, u64::from(head + 2));
+    assert_eq!(repair.projected, repair.packet.position);
     assert!(stable.try_receive().is_none());
     assert!(late.try_receive().is_none());
 }

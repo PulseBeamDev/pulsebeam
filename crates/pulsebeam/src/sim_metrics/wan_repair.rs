@@ -335,6 +335,14 @@ pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
         return;
     };
     let profile = packet.image.header().profile;
+    if profile == Profile::H264 && ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly {
+        admitted_protected_repair(
+            ingress.association,
+            packet.position,
+            packet.image.header().timestamp,
+            enqueued,
+        );
+    }
     if profile == Profile::Opus && enqueued != 0 {
         super::record_routing_counter("fabric_network_opus_receive");
         if let Some(bytes) = packet.image.wan_received_bytes() {

@@ -268,8 +268,6 @@ impl ShardCore {
         let profile = packet.image.header().profile;
         let data = profile == pulsebeam_core::fabric::Profile::Data;
         let position = packet.position;
-        #[cfg(feature = "sim")]
-        let timestamp = packet.image.header().timestamp;
         let omitted = parent.omitted;
         let capture = parent.capture;
         let result = self
@@ -313,15 +311,6 @@ impl ShardCore {
                         report.enqueued,
                     );
                 }
-                #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::H264 && repair {
-                    crate::sim_metrics::wan_repair::admitted_protected_repair(
-                        ingress.association,
-                        position,
-                        timestamp,
-                        report.enqueued,
-                    );
-                }
                 if let Some(interest) = self
                     .execution
                     .runtime
@@ -336,7 +325,7 @@ impl ShardCore {
                 {
                     for member in self.execution.runtime.fabric_subscribers(track) {
                         if let Some(receiver) = self.execution.registry.resolve_mut(member) {
-                            receiver.observe_temporal_structure(track, publication, facts);
+                            receiver.observe_temporal_structure(publication, facts);
                         }
                     }
                 }
@@ -1258,7 +1247,7 @@ impl ShardExecution {
                     owner.install_direct_rtp(
                         fabric,
                         source,
-                        *selected_encoding,
+                        crate::participant::DirectInput::Local(*selected_encoding),
                         grant.clone(),
                         &self.fabric_wakes,
                     )
@@ -1620,7 +1609,7 @@ impl ShardExecution {
                     installed |= receiver.install_direct_rtp(
                         control,
                         source,
-                        None,
+                        crate::participant::DirectInput::Link,
                         grant.clone(),
                         &self.fabric_wakes,
                     );

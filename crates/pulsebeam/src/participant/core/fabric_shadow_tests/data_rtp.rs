@@ -228,14 +228,20 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         .pop()
         .unwrap();
     let wakes = pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
-    assert!(owner.install_direct_rtp(&fabric, &publisher.source(), Some(encoding), grant, &wakes));
+    assert!(owner.install_direct_rtp(
+        &fabric,
+        &publisher.source(),
+        crate::participant::DirectInput::Local(Some(encoding)),
+        grant,
+        &wakes
+    ));
     turn();
     assert_eq!(owner.take_direct_install_reports().count(), 1);
     assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_some());
     owner.update_downstream_allocations(peer.clock.monotonic);
     let output = VideoOutput::Sctp(DataChannelId::from_value(sid.get()));
     assert_eq!(
-        owner.direct_selected_target(output, publication, encoding),
+        owner.direct_selected_target(output, publication, Some(encoding)),
         Some(0)
     );
     for (sequence, raw, marker) in [

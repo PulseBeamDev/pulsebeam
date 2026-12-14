@@ -627,6 +627,13 @@ impl Packet {
         }
     }
 
+    fn omission_start(&self) -> u64 {
+        self.parent()
+            .and_then(|parent| parent.omitted)
+            .and_then(|run| run.positions(self.position))
+            .map_or(self.position, |range| range.start)
+    }
+
     pub(crate) fn parent(&self) -> Option<&Parent> {
         self.parent.as_ref()
     }
@@ -886,6 +893,7 @@ impl Match {
 pub(crate) struct Delivery {
     pub authority: Match,
     pub packet: SharedPacket,
+    pub projected: u64,
     pub dd: Option<Arc<Dd>>,
 }
 
@@ -986,6 +994,7 @@ struct Installed {
 struct Fanout {
     source: SourceKey,
     packet: SharedPacket,
+    projected: u64,
     dd: Option<Arc<Dd>>,
     frontier: u64,
     through: u64,
@@ -1011,6 +1020,7 @@ impl Fanout {
             let _queued = route.out.try_send(Delivery {
                 authority: route.authority.clone(),
                 packet: self.packet.clone(),
+                projected: self.projected,
                 dd: self.dd.clone(),
             });
             #[cfg(feature = "sim")]
@@ -1205,12 +1215,11 @@ impl Driver {
     fn next_held(&self, now: Instant) -> Option<(Instant, SourceKey)> {
         self.held
             .iter()
-            .map(|(&(key, position), held)| {
+            .map(|(&(key, _), held)| {
                 let blocked = held.ingress.slot.source.is_live()
-                    && self
-                        .sources
-                        .get(&key)
-                        .is_some_and(|publication| publication.history.has_gap_before(position));
+                    && self.sources.get(&key).is_some_and(|publication| {
+                        publication.history.has_gap_before(&held.ingress.packet)
+                    });
                 (if blocked { held.deadline } else { now }, key)
             })
             .min()
@@ -1266,7 +1275,7 @@ impl Driver {
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Advancing history makes earlier positions evidence-only. Give
             // reordered primaries the same chance with or without descriptors.
-            if publication.history.has_gap_before(packet.position) {
+            if publication.history.has_gap_before(&packet) {
                 let Some(deadline) = packet.deadline(DD_REORDER_WAIT) else {
                     return;
                 };
@@ -1306,8 +1315,8 @@ impl Driver {
             }
         };
         // Only a timed release, not queue pressure, warrants refresh.
-        let gap = released && publication.history.has_gap_before(packet.position);
-        let Ok(dd) = publication.history.observe(
+        let gap = released && publication.history.has_gap_before(&packet);
+        let Ok((projected, dd)) = publication.history.observe(
             &packet,
             &mut frontier,
             !publication.matches.is_empty(),
@@ -1323,6 +1332,7 @@ impl Driver {
         self.fanout = Some(Fanout {
             source: publication.source.0.key,
             packet,
+            projected,
             dd: dd.map(Arc::new),
             frontier,
             through: 0,

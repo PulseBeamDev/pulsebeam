@@ -17,7 +17,8 @@ use crate::{
 use super::{Match, Output, VideoOutput, admit_channel, scope};
 
 pub(in crate::participant) struct Selector {
-    pub(super) encoding: RtpSourceEncoding,
+    // A Link source already identifies one encoding across its SSRC windows.
+    pub(super) encoding: Option<RtpSourceEncoding>,
     active: Option<Selection>,
 }
 
@@ -29,7 +30,7 @@ struct Selection {
 }
 
 impl Selector {
-    pub(in crate::participant) fn new(encoding: RtpSourceEncoding) -> Self {
+    pub(in crate::participant) fn new(encoding: Option<RtpSourceEncoding>) -> Self {
         Self {
             encoding,
             active: None,
@@ -138,10 +139,10 @@ impl Picture {
                 |_| true,
             ) {
                 Decision::Entered if index == 0 => {
-                    projected.push((index, position.checked_sub(selection.omitted)?));
+                    projected.push((index, packet.projected.checked_sub(selection.omitted)?));
                 }
                 Decision::Admitted if index > 0 => {
-                    projected.push((index, position.checked_sub(selection.omitted)?));
+                    projected.push((index, packet.projected.checked_sub(selection.omitted)?));
                 }
                 Decision::Omitted if index > 0 => {
                     selection.omitted = selection.omitted.checked_add(1)?;
@@ -252,7 +253,7 @@ pub(super) fn deliver(
         };
         let packet = &delivery.packet;
         let image = packet.image.as_view();
-        let Some(position) = packet.position.checked_sub(active.omitted) else {
+        let Some(position) = delivery.projected.checked_sub(active.omitted) else {
             return;
         };
         let marker = active.final_spatial.map_or_else(
