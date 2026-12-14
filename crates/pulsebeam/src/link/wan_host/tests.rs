@@ -607,11 +607,36 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let (ready, other_receipt) = oneshot::channel();
     ready.send(Some(sibling)).unwrap();
     let activity = ReceiveActivity::default();
+    let (commands, inbox, _media) = command_channel(right.id);
+    right.commands = Some(inbox);
+    let mut fabric = crate::fabric::Control::new();
+    let mut spawned = fabric.capture_publication_actor();
+    let owner = crate::fabric::Import::new(
+        &fabric,
+        child.publication,
+        child.emission,
+        child.incarnation,
+    )
+    .unwrap();
+    let mut actor =
+        pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+    let connection = ConnectionId::new();
+    let (sink, _subscriber) = fabric.subscriber(connection, None).unwrap();
+    let subscribe = || {
+        fabric
+            .try_install(
+                &owner.publisher().source(),
+                &sink,
+                crate::route::fabric::subscriber::Subscriber::new(connection, child.publication),
+            )
+            .unwrap()
+    };
+    let viewer = subscribe();
     right.install(
         now,
         ReceiveCommand::Live {
             expires,
-            publication: None,
+            publication: Some(commands.import(owner.clone())),
             deadline: None,
             timing: None,
             activity: Some(activity.clone()),
@@ -683,6 +708,15 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     installed.send(Some(child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
+    crate::fabric::turn(&mut actor);
+    assert!(viewer.is_live());
+    viewer.revoke();
+    right.poll(now).unwrap();
+    assert_eq!(right.receives[&ssrc].last_pli, None);
+    let replacement = subscribe();
+    crate::fabric::turn(&mut actor);
+    right.poll(now).unwrap();
+    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
     for (delta, sequence, payload, sealed_len) in
         [(1, 0x18001, 1203, 1231), (2, 0x18002, 1204, 1232)]
     {
@@ -869,7 +903,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         now,
         ReceiveCommand::Live {
             expires,
-            publication: None,
+            publication: Some(commands.import(owner.clone())),
             deadline: None,
             timing: None,
             activity: None,
@@ -929,6 +963,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert!(matches!(frame.packet, ShardFrame::FabricWanImage(image)
             if image.parent().is_some_and(|p| p.window == wanted) && image.position == position));
     }
+    assert!(replacement.request_refresh());
+    right.poll(now).unwrap();
+    assert_eq!(right.receives[&next_ssrc].last_pli, Some(now));
     let queued_old = left
         .prepare(now, sender, start + 4, &packet(0x18004, 16).unwrap())
         .unwrap();

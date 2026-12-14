@@ -188,7 +188,7 @@ impl History {
         let frame = qualified.as_ref().map_or(FrameStatus::Unresolved, |dd| {
             self.frames.observe(position, dd)
         });
-        if let Some(feedback) = feedback
+        if let Some(RefreshSignal::Endpoint(feedback)) = feedback
             && let Some(out) = &feedback.measurements
         {
             let resolved = qualified

@@ -364,13 +364,21 @@ impl Import {
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
             None,
-            None,
+            crate::route::fabric::network_repair::supports_media_refresh(emission.profile())
+                .then(|| RefreshSignal::Link(Default::default())),
         )?;
         Some(Self(Arc::new((actor, publisher))))
     }
 
     pub(crate) fn publisher(&self) -> &Publisher {
         &self.0.1
+    }
+
+    pub(crate) fn refresh(&self) -> Option<&crate::link::wan_host::RefreshPort> {
+        match &self.publisher().source.0.refresh {
+            Some(RefreshSignal::Link(port)) => Some(port),
+            _ => None,
+        }
     }
 }
 
@@ -473,11 +481,16 @@ impl Drop for Publisher {
     }
 }
 
+pub(crate) enum RefreshSignal {
+    Endpoint(EndpointSignal),
+    Link(crate::link::wan_host::RefreshPort),
+}
+
 #[allow(
     clippy::disallowed_types,
     reason = "the signal must not own its inbox through the pending match"
 )]
-pub(crate) struct RefreshSignal {
+pub(crate) struct EndpointSignal {
     pending: Option<Weak<ArcSwapOption<Authority>>>,
     measurements: Option<Sender<Measurement>>,
     wake: Waker,
@@ -531,11 +544,11 @@ impl RefreshInbox {
             .unzip();
         let inbox = refresh.then(|| Arc::new(ArcSwapOption::empty()));
         (
-            RefreshSignal {
+            RefreshSignal::Endpoint(EndpointSignal {
                 pending: inbox.as_ref().map(Arc::downgrade),
                 wake,
                 measurements,
-            },
+            }),
             Self {
                 inbox,
                 measurements: reports,
@@ -749,8 +762,10 @@ impl std::fmt::Debug for Match {
 
 impl Match {
     pub(crate) fn request_refresh(&self) -> bool {
-        let Some(refresh) = &self.0.source.0.refresh else {
-            return false;
+        let refresh = match &self.0.source.0.refresh {
+            Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
+            Some(RefreshSignal::Link(port)) => return port.request(self),
+            None => return false,
         };
         let Some(slot) = refresh.pending.as_ref().and_then(Weak::upgrade) else {
             return false;

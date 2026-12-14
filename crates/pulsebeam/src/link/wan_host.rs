@@ -42,7 +42,7 @@ pub(crate) use egress::{
     Feedback, FeedbackOwner, FeedbackRequest, FeedbackTarget, ParentSend, PendingTx,
     RefreshRequest, RepairRequest, SendAck, SendParent, SendPolicy, WanTx,
 };
-pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand};
+pub(crate) use installation::{ChildInstall, Commands, LiveBinding, ReceiveCommand, RefreshPort};
 use installation::{Command, Pending};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
 pub(crate) use warm::{CachedPacket as WarmRepairPacket, Fence as WarmFence, WarmReceive};
@@ -121,7 +121,7 @@ impl ReceiveActivity {
 }
 
 struct LiveReceive {
-    publication: Option<crate::fabric::Import>,
+    publication: Option<installation::BoundImport>,
     window: Staged<Window>,
     projection_selected: bool,
     last_pli: Option<Instant>,
@@ -950,7 +950,7 @@ impl WanHost {
                        window,
                        cutoff,
                        capture,
-                       publication: Option<&crate::fabric::Import>| {
+                       publication: Option<&installation::BoundImport>| {
             let parent = crate::fabric::Parent {
                 ingress,
                 window,
@@ -963,7 +963,7 @@ impl WanHost {
                 crate::fabric::Packet::imported(packet.clone(), image.position, arrival, parent);
             let primary: crate::fabric::SharedPacket = primary.into();
             if let Some(publication) = publication {
-                publication.publisher().publish(primary.clone());
+                publication.owner.publisher().publish(primary.clone());
             }
             tx.try_send_received(ShardFrame::FabricWanImage(primary), observed, expires)
                 .is_ok()
@@ -1019,6 +1019,11 @@ impl WanHost {
                         .cutoff()
                         .filter(pulsebeam_link::BindingCutoff::is_live)
                         .is_some_and(|cutoff| {
+                            if !image.repaired
+                                && let Some(owner) = publication
+                            {
+                                owner.activate(destination.child, &cutoff, true);
+                            }
                             handoff(
                                 &destination.tx,
                                 destination.child.ingress,

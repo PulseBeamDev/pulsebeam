@@ -42,6 +42,13 @@ impl Commands {
         self.peer
     }
 
+    pub(crate) fn import(&self, owner: crate::fabric::Import) -> BoundImport {
+        BoundImport {
+            sender: owner.refresh().map(|_| self.sender.clone()),
+            owner,
+        }
+    }
+
     pub(crate) fn live_binding(
         &self,
         window: Window,
@@ -131,6 +138,93 @@ impl RepairUpstream {
     }
 }
 
+pub(crate) struct BoundImport {
+    pub(super) owner: crate::fabric::Import,
+    sender: Option<pulsebeam_queue::Sender<Command>>,
+}
+
+impl BoundImport {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "publish an immutable feedback capability only on window changes"
+    )]
+    pub(super) fn activate(
+        &self,
+        input: LiveNetworkChild,
+        cutoff: &pulsebeam_link::BindingCutoff,
+        observed: bool,
+    ) {
+        let (Some(port), Some(sender)) = (self.owner.refresh(), &self.sender) else {
+            return;
+        };
+        // A prearmed window must carry a primary before taking over from a live parent.
+        let replaces = |current: &RepairUpstream| {
+            !current.cutoff.is_live()
+                || (observed
+                    && current
+                        .input
+                        .window
+                        .zip(input.window)
+                        .is_some_and(|(a, b)| a.start() < b.start()))
+        };
+        if port.0.load().as_deref().is_none_or(replaces) {
+            port.0.rcu(|current| {
+                if cutoff.is_live() && current.as_deref().is_none_or(replaces) {
+                    Some(std::sync::Arc::new(RepairUpstream {
+                        sender: sender.clone(),
+                        input,
+                        cutoff: cutoff.clone(),
+                    }))
+                } else {
+                    current.clone()
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RefreshPort(arc_swap::ArcSwapOption<RepairUpstream>);
+
+impl RefreshPort {
+    pub(crate) fn request(&self, viewer: &crate::fabric::Match) -> bool {
+        let target = self.0.load();
+        let Some(target) = target.as_ref() else {
+            return false;
+        };
+        let Some(expires) =
+            Instant::now().checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        else {
+            return false;
+        };
+        viewer.is_live()
+            && target.cutoff.is_live()
+            && target
+                .sender
+                .try_send(Command::Pli(Box::new(Pli::Live {
+                    input: target.input,
+                    binding: target.cutoff.id(),
+                    expires,
+                    downstream: Some(RefreshDemand::Viewer(viewer.clone())),
+                })))
+                .is_ok()
+    }
+}
+
+pub(crate) enum RefreshDemand {
+    Peer(RefreshRequest),
+    Viewer(crate::fabric::Match),
+}
+
+impl RefreshDemand {
+    pub(super) fn live_at(&self, now: Instant) -> bool {
+        match self {
+            Self::Peer(request) => request.live_at(now),
+            Self::Viewer(viewer) => viewer.is_live(),
+        }
+    }
+}
+
 pub(crate) struct LiveBinding {
     pub source: Option<crate::fabric::Source>,
     pub cutoff: pulsebeam_link::BindingCutoff,
@@ -169,7 +263,7 @@ impl LiveBinding {
                 input,
                 binding: self.cutoff.id(),
                 expires,
-                downstream,
+                downstream: downstream.map(RefreshDemand::Peer),
             })));
         }
     }
@@ -180,7 +274,7 @@ pub(crate) enum Pli {
         input: LiveNetworkChild,
         binding: pulsebeam_link::BindingId,
         expires: Instant,
-        downstream: Option<RefreshRequest>,
+        downstream: Option<RefreshDemand>,
     },
     Warm {
         window: Window,
@@ -227,7 +321,7 @@ impl From<ReceiveCommand> for Command {
 
 pub(crate) enum ReceiveCommand {
     Live {
-        publication: Option<crate::fabric::Import>,
+        publication: Option<BoundImport>,
         expires: Instant,
         deadline: Option<wan::LiveDeadline>,
         timing: Option<crate::route::fabric::WindowTiming>,
@@ -545,6 +639,12 @@ impl WanHost {
             self.receives.remove(&ssrc);
             self.repairs.remove(&ssrc);
             self.driver.retire(ticket);
+        } else if let Some(route) = self.receives.get(&ssrc)
+            && let Some(publication) = &route.publication
+            && let Some(destination) = route.destinations.first()
+            && let Some(cutoff) = destination.tx.cutoff()
+        {
+            publication.activate(destination.child, &cutoff, false);
         }
     }
 }

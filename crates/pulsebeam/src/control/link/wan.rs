@@ -763,6 +763,7 @@ impl Links {
         let publication = if matches!(
             window.profile(),
             fabric::Profile::Opus
+                | fabric::Profile::H264
                 | fabric::Profile::Vp8
                 | fabric::Profile::Av1
                 | fabric::Profile::Opaque
@@ -856,7 +857,7 @@ impl Links {
         if let Err(error) = peer.commands.try_send(ReceiveCommand::Live {
             expires,
             deadline: deadline.clone(),
-            publication: publication.clone(),
+            publication: publication.clone().map(|owner| peer.commands.import(owner)),
             timing: source.window_timing(),
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
             rtx,
