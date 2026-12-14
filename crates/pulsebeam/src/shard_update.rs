@@ -215,29 +215,6 @@ pub(crate) struct PublisherAnchor {
     pub emission: crate::route::fabric::local::Emission,
 }
 
-impl PublisherAnchor {
-    pub(crate) fn data_publisher(self) -> Option<crate::route::fabric::DataPublisher> {
-        (self.emission == crate::route::fabric::local::Emission::DATA).then_some(
-            crate::route::fabric::DataPublisher {
-                publication: self.publication,
-                connection: self.connection,
-                incarnation: self.incarnation,
-            },
-        )
-    }
-}
-
-impl From<crate::route::fabric::DataPublisher> for PublisherAnchor {
-    fn from(publisher: crate::route::fabric::DataPublisher) -> Self {
-        Self {
-            publication: publisher.publication,
-            connection: publisher.connection,
-            incarnation: publisher.incarnation,
-            emission: crate::route::fabric::local::Emission::DATA,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PublisherPosition {
     pub sequence: u64,

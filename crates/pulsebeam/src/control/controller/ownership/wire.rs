@@ -927,14 +927,8 @@ mod tests {
         let publisher = owner.publications[0]
             .data_publisher(owner.claim.connection())
             .unwrap();
-        let window = WanSourceWindow::from_sample(
-            endpoint.room,
-            PublisherAnchor {
-                emission: Emission::opaque(opaque).unwrap(),
-                ..publisher.into()
-            },
-            u64::from(u32::MAX) + 7,
-        );
+        let window =
+            WanSourceWindow::from_sample(endpoint.room, publisher, u64::from(u32::MAX) + 7);
         let bytes = encode(
             NonZeroU64::MIN,
             authority(),

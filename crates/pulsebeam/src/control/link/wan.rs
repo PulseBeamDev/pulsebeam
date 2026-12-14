@@ -100,7 +100,7 @@ struct Receive {
 
 struct LiveInstallation {
     source: WanSourceWindow,
-    publication: Option<crate::fabric::Import>,
+    publication: crate::fabric::Import,
     rtx: Option<NonZeroU32>,
     canonical_ingress: NetworkId,
     children: Vec<LiveNetworkChild>,
@@ -351,11 +351,7 @@ impl Links {
             shard,
             wan_host::FeedbackOwner::Publisher(source.publisher),
         )?;
-        let parent = source
-            .publisher
-            .data_publisher()
-            .is_none()
-            .then(|| wan_host::SendParent::Publisher(Default::default()));
+        let parent = Some(wan_host::SendParent::Publisher(Default::default()));
         self.stage_wan_send(peer, expected, acknowledged, spec, policy, parent)
     }
 
@@ -701,7 +697,7 @@ impl Links {
             || addresses.is_empty()
             || addresses.len() > crate::route::fabric::local::MAX_BRANCHES
             || !self.is_wan_peer(canonical_ingress)
-            || (ordered && publisher.emission.profile() != fabric::Profile::Data)
+            || (ordered && publisher.emission.profile() != fabric::Profile::Opaque)
             || addresses.iter().enumerate().any(|(i, &address)| {
                 !self.allows_live_scope(
                     canonical_ingress,
@@ -753,7 +749,7 @@ impl Links {
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;
-        let publication = if window.profile() != fabric::Profile::Data {
+        let publication = {
             let existing = self
                 .wan
                 .values()
@@ -768,8 +764,8 @@ impl Links {
                         && live.source.publisher == publisher
                         && (source.origin.is_some() || live.canonical_ingress == canonical_ingress)
                 });
-            Some(match existing {
-                Some(live) => live.publication.clone().ok_or(BindError::Closed)?,
+            match existing {
+                Some(live) => live.publication.clone(),
                 None => {
                     let worker = addresses.first().ok_or(BindError::Closed)?.shard().index();
                     let control = self.publications.get(worker).ok_or(BindError::Closed)?;
@@ -778,12 +774,13 @@ impl Links {
                         publisher.publication,
                         publisher.emission,
                         publisher.incarnation,
+                        // A zero anchor can precede the first submission. A
+                        // later sample is a high-water mark, not an origin.
+                        (source.sequence_anchor == 0).then_some(0),
                     )
                     .ok_or(BindError::Capacity)?
                 }
-            })
-        } else {
-            None
+            }
         };
         let bindings = self.bind_wan_locals(&addresses)?;
         let commands = &self.wan.get(&network).ok_or(BindError::Closed)?.commands;
@@ -813,7 +810,7 @@ impl Links {
                         commands.live_binding(
                             window,
                             cutoff,
-                            publication.as_ref().map(|owner| owner.publisher().source()),
+                            Some(publication.publisher().source()),
                         ),
                     ),
                 })
@@ -840,7 +837,7 @@ impl Links {
         if let Err(error) = peer.commands.try_send(ReceiveCommand::Live {
             expires,
             deadline: deadline.clone(),
-            publication: publication.clone().map(|owner| peer.commands.import(owner)),
+            publication: Some(peer.commands.import(publication.clone())),
             timing: source.window_timing(),
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
             rtx,
@@ -1345,7 +1342,9 @@ impl Links {
     ) -> Result<MediaRepairChild, BindError> {
         self.reap();
         let live = parent.window;
-        if live.profile() == fabric::Profile::Data || !live.contains(position) {
+        if !crate::route::fabric::network_repair::uses_private_repair(live.profile())
+            || !live.contains(position)
+        {
             return Err(BindError::UnsupportedProfile);
         }
         let expires = self

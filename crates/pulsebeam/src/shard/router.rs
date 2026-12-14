@@ -3,7 +3,7 @@ use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::media::Mid;
 use crate::route::fabric::local::{
-    Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection, SourceFanout,
+    Emission, FabricBranchHandle, MAX_BRANCHES, Offers, Rejection, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, ShardBinding,
@@ -126,7 +126,7 @@ struct NetworkChild {
     ingress: NonZeroU64,
     spec: LiveNetworkChild,
     binding: crate::link::wan_host::LiveBinding,
-    media_gaps: crate::route::fabric::network_repair::MediaGaps,
+    media_gaps: Option<crate::route::fabric::network_repair::MediaGaps>,
 }
 
 impl Drop for NetworkChild {
@@ -197,7 +197,6 @@ impl FabricIngress {
 
 struct PublisherHop {
     route: CompiledPublisherSend,
-    admissions: LiveAdmissions,
 }
 
 impl Drop for PublisherHop {
@@ -820,6 +819,9 @@ impl ShardRuntime {
         {
             return None;
         }
+        let media_gaps =
+            crate::route::fabric::network_repair::uses_private_repair(child.window.profile())
+                .then(Default::default);
         if let Some(source) = track.media.fabric() {
             let source = self.fabric_sources.get_mut(&source)?;
             let FabricIngress::Network {
@@ -859,7 +861,7 @@ impl ShardRuntime {
                 ingress,
                 spec: child,
                 binding,
-                media_gaps: Default::default(),
+                media_gaps,
             });
             *last_ingress = ingress;
         } else {
@@ -888,7 +890,7 @@ impl ShardRuntime {
                             ingress: NonZeroU64::MIN,
                             spec: child,
                             binding,
-                            media_gaps: Default::default(),
+                            media_gaps,
                         }],
                         media_repairs: Vec::new(),
                         last_ingress: NonZeroU64::MIN,
@@ -1112,11 +1114,12 @@ impl ShardRuntime {
                 && child.spec.ingress == ingress
                 && child.binding.cutoff.is_live()
         })?;
-        let (position, expires) = path
-            .media_gaps
-            .observe(position, omitted, now, |candidate| {
-                bound.fanout.has_media_position(candidate)
-            })?;
+        let (position, expires) =
+            path.media_gaps
+                .as_mut()?
+                .observe(position, omitted, now, |candidate| {
+                    bound.fanout.has_media_position(candidate)
+                })?;
         Some(crate::route::fabric::network_repair::MediaInterest {
             parent: path.spec,
             branch: path.ingress,
@@ -1743,33 +1746,6 @@ impl ShardRuntime {
         Some(FabricLocalBranch { source, branch })
     }
 
-    pub(super) fn install_data_export(
-        &mut self,
-        track: TrackHandle,
-        publisher: ParticipantHandle,
-        route: CompiledPublisherSend,
-        now: Instant,
-    ) -> bool {
-        if let Some(source) = self.fabric_source_for_track(track) {
-            return self.register_publisher_send(source, route, now);
-        }
-        let Some(source) = self.install_source(
-            track,
-            publisher,
-            Emission::DATA,
-            false,
-            None,
-            route.publisher.incarnation,
-        ) else {
-            return false;
-        };
-        if self.register_publisher_send(source, route, now) {
-            return true;
-        }
-        self.retire_fabric_source(source);
-        false
-    }
-
     pub(super) fn install_media_export(
         &mut self,
         source: FabricSourceHandle,
@@ -1822,10 +1798,7 @@ impl ShardRuntime {
         {
             return false;
         }
-        publisher_sends.push(PublisherHop {
-            route,
-            admissions: LiveAdmissions::default(),
-        });
+        publisher_sends.push(PublisherHop { route });
         true
     }
 
@@ -1842,9 +1815,6 @@ impl ShardRuntime {
             } = &mut bound.ingress
         {
             publisher_sends.retain(|hop| hop.route.tx != route.tx);
-            if publisher_sends.is_empty() && bound.fanout.emission() == Emission::DATA {
-                self.retire_fabric_source(source);
-            }
         }
         true
     }
@@ -2017,7 +1987,7 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
         arrival: pulsebeam_runtime::time::Instant,
         sequence: u64,
-        packet: OwnedPacket,
+        packet: crate::route::fabric::local::OwnedPacket,
     ) -> Result<Offers, Rejection> {
         let bound = self
             .fabric_sources
@@ -2032,76 +2002,6 @@ impl ShardRuntime {
         let mut report = bound.fanout.offer(now, arrival, sequence, packet)?;
         Self::forward_publisher_branches(bound, now, sequence, &mut report);
         Ok(report)
-    }
-
-    pub(super) fn data_export(
-        &self,
-        track: TrackHandle,
-        publisher: ParticipantHandle,
-    ) -> Option<FabricSourceHandle> {
-        let source = self.fabric_source_for_track(track)?;
-        let FabricIngress::Publisher {
-            participant,
-            publisher_sends,
-            ..
-        } = &self.fabric_sources.get(&source)?.ingress
-        else {
-            return None;
-        };
-        (*participant == publisher && !publisher_sends.is_empty()).then_some(source)
-    }
-
-    pub(super) fn relay_direct_data(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        packet: &crate::fabric::Packet,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return;
-        };
-        let FabricIngress::Publisher {
-            participant,
-            publisher_sends,
-            ..
-        } = &mut bound.ingress
-        else {
-            return;
-        };
-        if *participant != publisher
-            || bound.fanout.emission().profile() != pulsebeam_core::fabric::Profile::Data
-        {
-            return;
-        }
-        if publisher_sends.is_empty() {
-            return;
-        }
-        // Only the peer export still uses the legacy record profile.
-        let Ok(image) = OwnedPacket::new(
-            pulsebeam_core::fabric::Header {
-                profile: pulsebeam_core::fabric::Profile::Data,
-                ..packet.image.header()
-            },
-            &[],
-            packet.image.shared_payload(),
-        ) else {
-            return;
-        };
-        let Ok(_) = bound
-            .fanout
-            .offer(now, packet.arrival, packet.position, image)
-        else {
-            return;
-        };
-        let Some(frozen) = bound.fanout.transit(packet.position) else {
-            return;
-        };
-        for hop in publisher_sends {
-            frozen.work.enqueue(now, &mut hop.admissions, || {
-                hop.route.tx.send_live(now, frozen.packet, None)
-            });
-        }
     }
 
     fn forward_publisher_branches(

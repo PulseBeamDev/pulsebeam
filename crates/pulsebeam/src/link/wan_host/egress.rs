@@ -123,7 +123,7 @@ struct Active {
     parent: Option<ParentGate>,
     feedback: Option<FeedbackSink>,
     rtx: Option<ActiveRtx>,
-    history: BTreeMap<u64, Sent>,
+    history: Option<BTreeMap<u64, Sent>>,
 }
 
 struct Sent {
@@ -964,23 +964,24 @@ impl Egress {
         else {
             return;
         };
-        if active.rtx.is_none() && scope.window.profile() == pulsebeam_core::fabric::Profile::Data {
+
+        let Some(history) = &mut active.history else {
             return;
-        }
-        let std::collections::btree_map::Entry::Vacant(slot) = active.history.entry(position)
-        else {
+        };
+        let std::collections::btree_map::Entry::Vacant(slot) = history.entry(position) else {
             return;
         };
         slot.insert(sent);
         self.emitted.push_back((label, scope.binding, position));
         if self.emitted.len() > pulsebeam_core::rtp_window::Receipts::<64>::SPAN
             && let Some((label, binding, oldest)) = self.emitted.pop_front()
-            && let Some(route) = self
+            && let Some(history) = self
                 .routes
                 .get_mut(&label)
                 .filter(|route| route.cutoff.id() == binding)
+                .and_then(|route| route.history.as_mut())
         {
-            route.history.remove(&oldest);
+            history.remove(&oldest);
         }
     }
 
@@ -991,7 +992,7 @@ impl Egress {
         position: u64,
     ) -> Option<(&OwnedPacket, Instant)> {
         let primary = self.routes.get(&parent.window.ssrc())?;
-        let sent = primary.history.get(&position)?;
+        let sent = primary.history.as_ref()?.get(&position)?;
         self.route(
             now,
             Scope {
@@ -1089,7 +1090,11 @@ impl WanHost {
                     continue;
                 };
                 let position = request.position();
-                let Some(sent) = active.history.get(&position) else {
+                let Some(sent) = active
+                    .history
+                    .as_ref()
+                    .and_then(|history| history.get(&position))
+                else {
                     if let Some(upstream) = &rtx.upstream {
                         upstream.request(position, deadline, &active.cutoff);
                     }
@@ -1249,7 +1254,7 @@ impl WanHost {
             || (spec.purpose != Purpose::Live
                 && (acknowledged.feedback.is_some() || acknowledged.rtx.is_some()))
             || (acknowledged.rtx.is_some()
-                && window.profile() != pulsebeam_core::fabric::Profile::Data)
+                && window.profile() != pulsebeam_core::fabric::Profile::Opaque)
             || (acknowledged.feedback.is_some()
                 && !crate::route::fabric::network_repair::supports_media_refresh(window.profile()))
             || !cutoff.is_live()
@@ -1371,8 +1376,10 @@ impl WanHost {
                     }
                     _ => acknowledged.feedback.map(Box::new).map(FeedbackSink::Shard),
                 },
+                history: (rtx.is_some()
+                    || crate::route::fabric::network_repair::uses_private_repair(window.profile()))
+                .then(BTreeMap::new),
                 rtx,
-                history: BTreeMap::new(),
             },
         );
         let accepted = replay.is_none_or(|media| self.egress.enqueue(Class::Repair, media));

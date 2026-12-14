@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use super::worker::ShardEvent;
 use crate::entity::{ConnectionId, ParticipantId};
 use crate::keys::ParticipantHandle;
-use crate::keys::TrackHandle;
+
 #[cfg(test)]
 use crate::participant::event::FabricPublication;
 use crate::participant::event::ParticipantSink;
@@ -84,11 +84,7 @@ pub(super) enum QueuedPublication {
         publisher: ParticipantHandle,
         publication: FabricPublication,
     },
-    DirectDataRelay {
-        publisher: ParticipantHandle,
-        source: crate::shard::router::FabricSourceHandle,
-        packet: crate::fabric::SharedPacket,
-    },
+
     MediaExport {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
@@ -363,21 +359,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             publisher: self.key,
             publication,
         });
-    }
-
-    fn relay_direct_data(&mut self, track: TrackHandle, packet: &crate::fabric::SharedPacket) {
-        if let Some(source) = self
-            .runtime
-            .as_deref()
-            .and_then(|runtime| runtime.data_export(track, self.key))
-        {
-            self.pipeline
-                .push_packet(QueuedPublication::DirectDataRelay {
-                    publisher: self.key,
-                    source,
-                    packet: packet.clone(),
-                });
-        }
     }
 
     fn observe_fabric_sender_report(

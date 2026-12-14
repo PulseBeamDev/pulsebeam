@@ -919,7 +919,7 @@ impl TrackLifecycle {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let (incarnation, emission) = match track {
-            Track::Data(data) => (data.fabric_source?, Emission::DATA),
+            Track::Data(data) => (data.fabric_source?, Emission::opaque(data.facts)?),
             Track::Audio(_) | Track::Video(_) => {
                 let [source] = self
                     .local_rtp_sources

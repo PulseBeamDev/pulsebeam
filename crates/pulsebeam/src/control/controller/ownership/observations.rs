@@ -66,11 +66,12 @@ impl PublicationFact {
     pub(in crate::control) fn data_publisher(
         &self,
         connection: ConnectionId,
-    ) -> Option<crate::route::fabric::DataPublisher> {
-        if !matches!(self.descriptor.kind, Some(track::Kind::Data(_))) {
+    ) -> Option<crate::shard_update::PublisherAnchor> {
+        let Some(track::Kind::Data(data)) = self.descriptor.kind else {
             return None;
-        }
-        Some(crate::route::fabric::DataPublisher {
+        };
+        Some(crate::shard_update::PublisherAnchor {
+            emission: crate::route::fabric::local::Emission::opaque(data)?,
             publication: PublicationKey::Data(self.descriptor.publication_id.parse().ok()?),
             connection,
             incarnation: self.fabric_data_source?,

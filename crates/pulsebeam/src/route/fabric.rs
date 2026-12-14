@@ -28,13 +28,6 @@ pub(crate) struct RtpSourceEncoding {
     pub payload_type: crate::media::Pt,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DataPublisher {
-    pub publication: crate::entity::PublicationKey,
-    pub connection: crate::entity::ConnectionId,
-    pub incarnation: NonZeroU64,
-}
-
 /// One destination of a live receive route. Association and full key are
 /// supplied by Link; the remaining identity comes from the installed plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

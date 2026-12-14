@@ -410,16 +410,7 @@ impl WanSourceWindow {
     }
 
     pub(in crate::control) fn matches_data(self, facts: DataTrack) -> bool {
-        match self.publisher.emission.profile() {
-            Profile::Opaque => Emission::opaque(facts) == Some(self.publisher.emission),
-            Profile::Data => {
-                facts.topic_delivery.is_some()
-                    && facts.clock_rate == 90_000
-                    && !facts.require_descriptor
-                    && !facts.require_capture_time
-            }
-            _ => false,
-        }
+        Emission::opaque(facts) == Some(self.publisher.emission)
     }
 
     pub(in crate::control) fn matches_fact(
@@ -433,12 +424,8 @@ impl WanSourceWindow {
                 .publications
                 .iter()
                 .any(|fact| match self.publisher.emission.profile() {
-                    Profile::Data | Profile::Opaque => {
-                        matches!(fact.descriptor.kind, Some(track::Kind::Data(data)) if self.matches_data(data))
-                            && fact.data_publisher(self.publisher.connection).is_some_and(|data| {
-                                data.publication == self.publisher.publication
-                                    && data.incarnation == self.publisher.incarnation
-                            })
+                    Profile::Opaque => {
+                        fact.data_publisher(self.publisher.connection) == Some(self.publisher)
                     }
                     profile => {
                         self.publisher.emission.supports_wan_rtp()
@@ -524,7 +511,7 @@ impl WireWanSourceWindow {
             Emission::from_wire_profile(self.profile, self.extensions, MAJOR, REGISTRY_REVISION)?
         };
         let publication = match emission.profile() {
-            Profile::Data | Profile::Opaque => PublicationKey::Data(self.publication),
+            Profile::Opaque => PublicationKey::Data(self.publication),
             Profile::Opus => PublicationKey::Audio(self.publication),
             profile if emission.supports_wan_rtp() && profile.is_video() => {
                 PublicationKey::Video(self.publication)

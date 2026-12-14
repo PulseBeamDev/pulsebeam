@@ -105,7 +105,9 @@ async fn prove_regional_lanes() {
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
     edge.set_links(link_control(origin), vec![], vec![], vec![], origin);
-    router.set_links(router_links, vec![port], vec![], vec![], origin);
+    let mut fabric = crate::fabric::Control::new();
+    let mut imports = fabric.capture_publication_actor();
+    router.set_links(router_links, vec![port], vec![], vec![fabric], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -221,13 +223,27 @@ async fn prove_regional_lanes() {
     let (receiver, router_control) = open_media(router);
     let edge_task = task::spawn(edge_media.run(stop.child_token()));
     let router_task = task::spawn(router_media.run(stop.child_token()));
-    let (packet, expected_ingress, window) = send_data(
+    let (source, tx, window) = open_data(
         edge.links.as_mut().unwrap(),
         router.links.as_mut().unwrap(),
         [sender, receiver],
         room,
+        &mut imports,
     )
     .await;
+    let _import = imports.try_recv().unwrap();
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Opaque,
+            marker: true,
+            sequence: u32::try_from(window.start()).unwrap(),
+            timestamp: 1,
+        },
+        &[],
+        std::sync::Arc::<[u8]>::from(b"regional data delivery".as_slice()),
+    )
+    .unwrap();
+    let _export = source.export_fixture(tx, packet.clone()).unwrap();
     assert!(
         time::timeout(Duration::from_secs(2), mailbox.readable())
             .await
@@ -237,7 +253,7 @@ async fn prove_regional_lanes() {
     assert_eq!(mailbox.try_recv_batch(&mut received, 1), 1);
     assert!(matches!(
         received.pop().unwrap().packet,
-        ShardFrame::FabricWanImage(image) if image.parent().is_some_and(|p| p.ingress.association == expected_ingress && p.window == window) && image.position == window.start() && image.image.same_content(&packet)
+        ShardFrame::FabricWanImage(image) if image.parent().is_some_and(|p| p.ingress.association == receiver && p.window == window) && image.position == window.start() && image.image.same_content(&packet)
     ));
 
     assert!(edge_control.is_ready() && router_control.is_ready());
@@ -344,12 +360,13 @@ fn open_media(actor: &mut ControllerActor) -> (NetworkId, PeerControl) {
     (network, lane)
 }
 
-async fn send_data(
+async fn open_data(
     sender: &mut Links,
     receiver: &mut Links,
     [sender_peer, receiver_peer]: [NetworkId; 2],
     room: ProjectRoomKey,
-) -> (fabric::OwnedPacket, NetworkId, fabric::wan::Window) {
+    imports: &mut pulsebeam_queue::Receiver<crate::fabric::Driver>,
+) -> (WanSourceWindow, wan_host::WanTx, fabric::wan::Window) {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(5);
     let start = fabric::wan::Window::start_for(0x1_8000);
@@ -360,7 +377,7 @@ async fn send_data(
         publication,
         connection,
         incarnation: NonZeroU64::MIN,
-        emission: Emission::DATA,
+        emission: Emission::OPAQUE,
     };
     let (commit, receipt) = oneshot::channel();
     receiver.install_after(
@@ -409,6 +426,7 @@ async fn send_data(
                     return (window, *ack);
                 }
                 if !receiver.wan_receive_pending_for_test(receiver_peer) {
+                    drop(imports.try_recv().unwrap());
                     break;
                 }
                 time::sleep(Duration::from_millis(1)).await;
@@ -444,18 +462,5 @@ async fn send_data(
     })
     .await
     .expect("pinned WAN send window was not accepted");
-    let payload = b"regional data delivery";
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Data,
-            marker: true,
-            sequence: u32::try_from(start).unwrap(),
-            timestamp: 1,
-        },
-        &[],
-        std::sync::Arc::<[u8]>::from(payload.as_slice()),
-    )
-    .unwrap();
-    assert!(tx.try_send(Instant::now(), deadline, start, packet.clone()));
-    (packet, receiver_peer, window)
+    (source, tx, window)
 }

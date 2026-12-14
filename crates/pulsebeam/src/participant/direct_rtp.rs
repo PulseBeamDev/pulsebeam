@@ -398,6 +398,12 @@ impl Inbox {
                         .map_or(arrival, |due| arrival.min(due)),
                 );
             }
+            // An old primary may fill a whole-stream hole, but cannot
+            // re-enter selection against today's dependency context.
+            if delivery.fills_hole && (binding.selected.is_some() || binding.dependency_descriptors)
+            {
+                continue;
+            }
             if delivery.packet.parent().is_some()
                 && let Some(dd) = &delivery.dd
                 && let Some(facts) =

@@ -317,10 +317,10 @@ impl History {
         frontier: &mut u64,
         export_proof: bool,
         feedback: Option<&RefreshSignal>,
-    ) -> Result<(u64, Option<Dd>), ()> {
+    ) -> Result<(u64, Option<Dd>, bool), ()> {
         let position = packet.position;
         let high = self.seen.highest();
-        let late = high.is_some_and(|high| position <= high);
+        let late = high.is_some_and(|high| position < high);
         #[cfg(feature = "sim")]
         if packet.parent().is_some()
             && packet.image.header().profile == Profile::Vp9
@@ -335,26 +335,32 @@ impl History {
             .map(|ext| ext.value);
         // A whole-stream repair fills the original output hole. Never let a
         // later omission, replacement or new match change that reservation.
-        if late
-            && let Some(parent) = packet.parent()
-            && parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly
-        {
-            let range = self
-                .repairs
-                .iter()
-                .find(|range| {
+        if late {
+            let range = packet.parent().and_then(|parent| {
+                self.repairs.iter().find(|range| {
                     range.missing.contains(&position)
                         && range.parents.contains(&parent.cutoff.id())
                         && parent.expires <= range.expires
                 })
-                .ok_or(())?;
+            });
+            if packet.parent().is_some() && range.is_none() {
+                return Err(());
+            }
+            if !self.seen.record(position) {
+                return Err(());
+            }
+            if let Ok(Some(qualified)) = self.context.qualify(position, raw)
+                && matches!(
+                    self.frames.observe_late(position, &qualified),
+                    FrameStatus::Contradictory(_)
+                )
+            {
+                return Err(());
+            }
+            let range = range.ok_or(())?;
             *frontier = (*frontier).min(range.frontier);
             let projected = position.checked_sub(range.omitted).ok_or(())?;
-            return self
-                .seen
-                .record(position)
-                .then_some((projected, None))
-                .ok_or(());
+            return Ok((projected, None, true));
         }
         // Both arms may carry the same preceding primary. A duplicate can
         // establish its own parent, but never a second delivery.
@@ -393,19 +399,13 @@ impl History {
         if !self.seen.record(position) {
             return Err(());
         }
-        if late {
-            if let Ok(Some(qualified)) = self.context.qualify(position, raw) {
-                self.frames.observe_late(position, &qualified);
-            }
-            return Err(());
-        }
         self.parents.clear();
         if let Some(parent) = packet.parent() {
             self.parents.push(parent.cutoff.id());
         }
         let projected = position.checked_sub(self.omitted).ok_or(())?;
         let proof = self.descriptor(packet, raw, export_proof, feedback)?;
-        Ok((projected, proof))
+        Ok((projected, proof, false))
     }
 
     fn descriptor(

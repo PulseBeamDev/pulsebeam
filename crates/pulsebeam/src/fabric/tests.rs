@@ -426,10 +426,14 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     publisher.publish(imported(head + 2, parent.clone(), MAX_AGE, RepairOnly));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
-    publisher.publish(imported(head + 2, parent.clone(), short, RepairOnly));
-    publisher.publish(imported(head + 2, parent, short, Live));
+    // Live RTX normalizes to the primary window. A second repair path
+    // cannot deliver that position again.
+    publisher.publish(imported(head + 2, parent.clone(), short, Live));
     turn(&mut service);
     let repair = stable.try_receive().unwrap();
+    publisher.publish(imported(head + 2, parent, short, RepairOnly));
+    turn(&mut service);
+    assert!(repair.fills_hole);
     assert_eq!(repair.packet.position, u64::from(head + 2));
     assert_eq!(repair.projected, repair.packet.position);
     assert!(stable.try_receive().is_none());

@@ -70,7 +70,7 @@ impl WireWanLiveRouteAck {
             || self.rtx.is_some_and(|alias| {
                 alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
                     || alias == window.ssrc()
-                    || window.profile() != Profile::Data
+                    || window.profile() != Profile::Opaque
             })
         {
             return None;
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn ordered_alias_cannot_overlap_a_primary_or_another_alias() {
         let window =
-            |label| Window::new(Profile::Data, 0, 0, NonZeroU32::new(label).unwrap(), 0).unwrap();
+            |label| Window::new(Profile::Opaque, 0, 0, NonZeroU32::new(label).unwrap(), 0).unwrap();
         let ack = WanLiveRouteAck {
             room: ProjectRoomKey {
                 project: ProjectId::from_bytes([1; 16]),

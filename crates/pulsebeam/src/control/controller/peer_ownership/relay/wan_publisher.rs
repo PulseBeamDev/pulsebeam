@@ -382,6 +382,15 @@ impl Entry {
             Phase::Installing { route, receipt } => match receipt.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => true,
                 Ok(true) => {
+                    #[cfg(feature = "sim")]
+                    if route.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+                    {
+                        crate::sim_metrics::record_wan_data_send(
+                            route.publisher.publication.to_string(),
+                            crate::sim_metrics::WanDataWriter::Publisher,
+                            route.tx.cutoff(),
+                        );
+                    }
                     self.phase = Phase::Installed(route.clone());
                     true
                 }

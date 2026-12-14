@@ -588,6 +588,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         child.publication,
         child.emission,
         child.incarnation,
+        None,
     )
     .unwrap();
     let mut actor =

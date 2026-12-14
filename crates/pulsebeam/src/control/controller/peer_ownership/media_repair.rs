@@ -7,10 +7,7 @@ pub(in crate::control::controller) use sends::{Grant, Source};
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::fabric::{
-    Profile,
-    wan::{WINDOW_TUPLE_BYTES, Window},
-};
+use pulsebeam_core::fabric::wan::{WINDOW_TUPLE_BYTES, Window};
 
 const DEMAND: [u8; 2] = [1, 0x0c];
 const READY: [u8; 2] = [1, 0x0d];
@@ -66,7 +63,7 @@ impl Demand {
     }
 
     pub(in crate::control::controller) fn matches_parent(self, parent: Window) -> bool {
-        parent.profile() != Profile::Data
+        crate::route::fabric::network_repair::uses_private_repair(parent.profile())
             && parent.ssrc() == self.live
             && parent.contains(self.position)
     }
@@ -128,6 +125,7 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulsebeam_core::fabric::Profile;
 
     #[test]
     fn exact_media_repair_uses_the_approved_demand_and_ready_vectors() {
@@ -143,6 +141,8 @@ mod tests {
             request: NonZeroU64::new(4).unwrap(),
             position: 0x1ffff,
         };
+        let opaque = Window::new(Profile::Opaque, 0x18000, 0, demand.live, 0).unwrap();
+        assert!(!demand.matches_parent(opaque));
         let parent = Window::new(Profile::H264, 0x18000, 3, demand.live, 4).unwrap();
         let ready = Ready {
             demand,

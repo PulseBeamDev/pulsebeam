@@ -408,12 +408,13 @@ impl Import {
         publication: PublicationKey,
         emission: Emission,
         incarnation: NonZeroU64,
+        initial_sequence: Option<u16>,
     ) -> Option<Self> {
         let actor = control.publication_actor(publication)?;
         let publisher = actor.create_publisher(
             emission,
             (emission.profile() == Profile::Opaque).then_some(incarnation),
-            None,
+            initial_sequence,
             emission
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
@@ -955,6 +956,7 @@ pub(crate) struct Delivery {
     pub authority: Match,
     pub packet: SharedPacket,
     pub projected: u64,
+    pub fills_hole: bool,
     pub dd: Option<Arc<Dd>>,
 }
 
@@ -1158,6 +1160,7 @@ struct Fanout {
     source: SourceKey,
     packet: SharedPacket,
     projected: u64,
+    fills_hole: bool,
     dd: Option<Arc<Dd>>,
     peer: Option<PeerProof>,
     frontier: u64,
@@ -1177,6 +1180,9 @@ impl Fanout {
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out } => (authority, out),
                 Installed::Link(branch) => {
+                    if self.fills_hole && !matches!(branch.projection, LinkProjection::Whole) {
+                        continue;
+                    }
                     let proof = self.peer.get_or_insert_with(|| {
                         self.dd.as_ref().map_or(PeerProof::Unknown, |dd| {
                             publication
@@ -1199,6 +1205,7 @@ impl Fanout {
                 authority: authority.clone(),
                 packet: self.packet.clone(),
                 projected: self.projected,
+                fills_hole: self.fills_hole,
                 dd: self.dd.clone(),
             });
             #[cfg(feature = "sim")]
@@ -1460,8 +1467,8 @@ impl Driver {
                 return;
             }
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
-            // Advancing history makes earlier positions evidence-only. Give
-            // reordered primaries the same chance with or without descriptors.
+            // Give reordered primaries a chance before advancing DD context.
+            // Only continuous whole-stream matches can fill a settled hole.
             if publication.has_gap_before(&packet) {
                 let Some(deadline) = packet.deadline(DD_REORDER_WAIT) else {
                     return;
@@ -1503,7 +1510,7 @@ impl Driver {
         };
         // Only a timed release, not queue pressure, warrants refresh.
         let gap = released && publication.has_gap_before(&packet);
-        let Ok((projected, dd)) = publication.history.observe(
+        let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &packet,
             &mut frontier,
             !publication.matches.is_empty(),
@@ -1520,6 +1527,7 @@ impl Driver {
             source: publication.source.0.key,
             packet,
             projected,
+            fills_hole,
             dd: dd.map(Arc::new),
             peer: None,
             frontier,

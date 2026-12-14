@@ -17,6 +17,39 @@ use crate::{
 };
 
 use super::*;
+use pulsebeam_runtime::rt::ManagedService;
+
+impl WanSourceWindow {
+    pub(in crate::control) fn export_fixture(
+        self,
+        tx: wan_host::WanTx,
+        packet: OwnedPacket,
+    ) -> Option<(
+        crate::fabric::PublicationActor,
+        crate::fabric::Publisher,
+        ManagedService<crate::fabric::Driver>,
+    )> {
+        let (_, origin, driver) = crate::fabric::Control::fixture(self.publisher.publication);
+        let publisher = origin.create_publisher(
+            self.publisher.emission,
+            Some(self.publisher.incarnation),
+            None,
+            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
+            None,
+            None,
+        )?;
+        let mut outgoing = ManagedService::without_socket(driver);
+        let (install, mut receipt) = oneshot::channel();
+        let primary = crate::fabric::Packet::local(packet, self.window_start, Instant::now());
+        assert!(!tx.accepts_live(Instant::now(), &primary));
+        publisher.source().export(tx, install);
+        crate::fabric::turn(&mut outgoing);
+        assert!(matches!(receipt.try_recv(), Ok(true)));
+        publisher.publish(primary.into());
+        crate::fabric::turn(&mut outgoing);
+        Some((origin, publisher, outgoing))
+    }
+}
 
 impl Links {
     pub(in crate::control) fn wan_receive_pending_for_test(&self, peer: NetworkId) -> bool {
@@ -188,7 +221,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             publication,
             connection: receiver,
             incarnation: NonZeroU64::MIN,
-            emission: Emission::DATA,
+            emission: Emission::OPAQUE,
         },
         sequence_anchor: 0,
         window_start: start,
@@ -243,6 +276,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             Err(BindError::Closed)
         ));
     }
+    let mut fabric = crate::fabric::Control::new();
+    let mut spawned = fabric.capture_publication_actor();
+    links.publications.push(fabric.clone());
     let mut gate = None;
     let live_window = links
         .stage_wan_live_receive(now, spec(), |child, cutoff| {
@@ -253,6 +289,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .unwrap();
     pulsebeam_runtime::task::yield_now().await;
     assert!(links.wan_offers(peer).is_empty());
+    let _live_import = spawned.try_recv().unwrap();
     let (installed, child, live_cutoff) = gate.unwrap();
     installed.send(Some(child)).unwrap();
     let offers = pulsebeam_runtime::time::timeout(timeout, async {
@@ -334,7 +371,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert_eq!(tx.expires(), extended);
     let packet = OwnedPacket::new(
         Header {
-            profile: Profile::Data,
+            profile: Profile::Opaque,
             marker: true,
             sequence: 0x18000,
             timestamp: 0,
@@ -343,8 +380,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         vec![0; 64].into(),
     )
     .unwrap();
-    let sent_at = Instant::now();
-    assert!(tx.try_send(sent_at, deadline, start, packet.clone()));
+    let _first = source.export_fixture(tx.clone(), packet.clone()).unwrap();
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
             .await
@@ -474,6 +510,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             receipt
         })
         .unwrap();
+    let _routed_import = spawned.try_recv().unwrap();
     let (installed, routed_child, routed_cutoff) = gate.unwrap();
     links.reap();
     assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
@@ -566,14 +603,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     }
 
     use crate::route::fabric::subscriber::{Interests, Target};
-    use pulsebeam_runtime::rt::ManagedService;
 
-    let mut fabric = crate::fabric::Control::new();
-    let mut spawned = fabric.capture_publication_actor();
-    links.publications.push(fabric.clone());
     let mut replacement = spec();
     replacement.ordered = false;
-    replacement.source.publisher.emission = Emission::OPAQUE;
+
     replacement.source.publisher.publication =
         receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.source.publisher.incarnation = NonZeroU64::new(2).unwrap();
@@ -665,35 +698,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start + 1, old_packet));
     let opaque = OwnedPacket::new(
-        Header {
-            profile: Profile::Opaque,
-            ..packet.header()
-        },
+        packet.header(),
         &[],
         std::sync::Arc::from(&b"arbitrary bytes"[..]),
     )
     .unwrap();
-    let (_, origin, driver) =
-        crate::fabric::Control::fixture(replacement_source.publisher.publication);
-    let publisher = origin
-        .create_publisher(
-            replacement_source.publisher.emission,
-            Some(replacement_source.publisher.incarnation),
-            None,
-            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
-            None,
-            None,
-        )
+    let _replacement = replacement_source
+        .export_fixture(replacement_tx, opaque.clone())
         .unwrap();
-    let mut outgoing = ManagedService::without_socket(driver);
-    let (install, mut receipt) = oneshot::channel();
-    let primary = crate::fabric::Packet::local(opaque.clone(), start, Instant::now());
-    assert!(!replacement_tx.accepts_live(Instant::now(), &primary));
-    publisher.source().export(replacement_tx, install);
-    crate::fabric::turn(&mut outgoing);
-    assert!(receipt.try_recv().unwrap());
-    publisher.publish(primary.into());
-    crate::fabric::turn(&mut outgoing);
     assert!(
         pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
             .await

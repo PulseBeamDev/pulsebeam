@@ -787,18 +787,16 @@ impl ShardExecution {
 
     fn data_publisher(
         &mut self,
-        identity: crate::route::fabric::DataPublisher,
-    ) -> Option<(ParticipantHandle, crate::keys::TrackHandle, u64)> {
+        identity: crate::shard_update::PublisherAnchor,
+    ) -> Option<(crate::fabric::Source, u64)> {
         let publisher = self.registry.resolve_connection(identity.connection)?;
         let track = self.runtime.track_handle(identity.publication)?;
         if self.runtime.source_origin(track) != Some(publisher) {
             return None;
         }
-        let high = self
-            .registry
+        self.registry
             .resolve_mut(publisher)?
-            .direct_data_anchor(identity.publication, identity.incarnation)?;
-        Some((publisher, track, high))
+            .direct_data_anchor(identity)
     }
 
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
@@ -914,9 +912,9 @@ impl ShardExecution {
         publisher: crate::shard_update::PublisherAnchor,
         now: Instant,
     ) -> Option<crate::shard_update::PublisherPosition> {
-        if let Some(data) = publisher.data_publisher() {
+        if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Opaque {
             return Some(crate::shard_update::PublisherPosition {
-                sequence: self.data_publisher(data)?.2,
+                sequence: self.data_publisher(publisher)?.1,
                 timing: None,
                 ladder: None,
             });
@@ -968,24 +966,14 @@ impl ShardExecution {
         let accepted = match change {
             PublisherSendChange::Install(route) => {
                 let identity = route.publisher;
-                if let Some(data) = identity.data_publisher() {
-                    #[cfg(feature = "sim")]
-                    let cutoff = route.tx.cutoff();
-                    let installed =
-                        self.data_publisher(data)
-                            .is_some_and(|(publisher, track, _)| {
-                                self.runtime
-                                    .install_data_export(track, publisher, route, now)
-                            });
-                    #[cfg(feature = "sim")]
-                    if installed {
-                        crate::sim_metrics::record_wan_data_send(
-                            identity.publication.to_string(),
-                            crate::sim_metrics::WanDataWriter::Publisher,
-                            cutoff,
-                        );
+                if identity.emission.profile() == pulsebeam_core::fabric::Profile::Opaque {
+                    if route.shard == self.shard_id
+                        && let Some((source, _)) = self.data_publisher(identity)
+                    {
+                        source.export(route.tx, result);
+                        return;
                     }
-                    installed
+                    false
                 } else if let Some((publisher, source)) = self.rtp_publisher_source(identity)
                     && self.fabric_publisher_authorized(publisher, source)
                 {
@@ -1771,7 +1759,7 @@ impl ShardExecution {
                 binding.packet_budget(),
                 owner.authorization_expiry(),
             )?;
-            Some((actor, track, inbox))
+            Some((actor, inbox))
         });
         let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
             let mut sink =
@@ -1811,26 +1799,19 @@ impl ShardExecution {
         publisher: ParticipantHandle,
         source: FabricSourceHandle,
     ) -> bool {
-        let Some(publication) = self.runtime.local_fabric_publication(source, publisher) else {
-            return false;
-        };
-        if !self.fabric_io_authorized(publisher) {
+        if self
+            .runtime
+            .local_fabric_publication(source, publisher)
+            .is_none()
+            || !self.fabric_io_authorized(publisher)
+        {
             return false;
         }
-        let Some(emission) = self.runtime.fabric_emission(source) else {
-            return false;
-        };
-        if !self.registry.resolve_mut(publisher).is_some_and(|owner| {
-            if emission.profile() == pulsebeam_core::fabric::Profile::Data {
-                self.runtime
-                    .fabric_incarnation(source)
-                    .is_some_and(|incarnation| {
-                        owner.direct_data_anchor(publication, incarnation).is_some()
-                    })
-            } else {
-                owner.fabric_source_authorized(source)
-            }
-        }) {
+        if !self
+            .registry
+            .resolve_mut(publisher)
+            .is_some_and(|owner| owner.fabric_source_authorized(source))
+        {
             self.runtime.fence_local_fabric_source(source, publisher);
             return false;
         }
@@ -2563,17 +2544,7 @@ impl ShardExecution {
                     }
                     continue;
                 }
-                QueuedPublication::DirectDataRelay {
-                    publisher,
-                    source,
-                    packet,
-                } => {
-                    if self.fabric_publisher_authorized(publisher, source) {
-                        self.runtime
-                            .relay_direct_data(source, publisher, &packet, now);
-                    }
-                    continue;
-                }
+
                 #[cfg(test)]
                 QueuedPublication::Fabric {
                     publisher,

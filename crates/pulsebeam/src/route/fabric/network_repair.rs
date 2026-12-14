@@ -8,6 +8,12 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 pub(crate) const MAX_REPAIR_LIFETIME: Duration = Duration::from_secs(2);
 
+// Opaque windows negotiate live RTX or no repair. Never open a parallel
+// single-position repair window for them.
+pub(crate) const fn uses_private_repair(profile: Profile) -> bool {
+    !matches!(profile, Profile::Data | Profile::Opaque)
+}
+
 pub(crate) const fn supports_media_refresh(profile: Profile) -> bool {
     matches!(profile, Profile::H264 | Profile::Vp9)
 }
@@ -25,7 +31,7 @@ impl MediaRepairChild {
     pub(crate) fn valid(self) -> bool {
         let live = self.parent.window;
         self.parent.ingress.purpose == pulsebeam_link::FabricPurpose::Live
-            && live.profile() != Profile::Data
+            && uses_private_repair(live.profile())
             && live.contains(self.position)
             && live.repair_window(self.position, self.window.ssrc()).ok() == Some(self.window)
     }

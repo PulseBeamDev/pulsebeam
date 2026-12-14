@@ -75,7 +75,6 @@ impl NativeExecution {
 struct DirectDataSource {
     publisher: crate::fabric::Publisher,
     binding: pulsebeam_rtc::RtpDataChannel,
-    track: TrackHandle,
     high: Option<u64>,
     feedback: Option<crate::fabric::RefreshInbox>,
     layered: Option<Box<(track::UpstreamTrack, Track)>>,
@@ -83,12 +82,7 @@ struct DirectDataSource {
 }
 
 impl DirectDataSource {
-    fn publish(
-        &mut self,
-        packet: pulsebeam_rtc::ChannelPacket<'_>,
-        at: Instant,
-        events: &mut impl ParticipantSink,
-    ) {
+    fn publish(&mut self, packet: pulsebeam_rtc::ChannelPacket<'_>, at: Instant) {
         use pulsebeam_core::fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile};
         let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
         if let Some(value) = packet.descriptor {
@@ -132,9 +126,8 @@ impl DirectDataSource {
                 .monitor
                 .observe_primary(at, position, packet.payload.len());
         }
-        let packet = crate::fabric::Packet::local(image, position, at).into();
-        events.relay_direct_data(self.track, &packet);
-        self.publisher.publish(packet);
+        self.publisher
+            .publish(crate::fabric::Packet::local(image, position, at).into());
     }
 }
 
@@ -639,7 +632,6 @@ impl Connection {
         id: PublicationKey,
         source: Option<(
             crate::fabric::Publisher,
-            TrackHandle,
             Option<crate::fabric::RefreshInbox>,
         )>,
         events: &mut impl ParticipantSink,
@@ -660,7 +652,7 @@ impl Connection {
             self.drop_unpublished_native_data(work);
             return false;
         };
-        let Some((publisher, track, feedback)) = source else {
+        let Some((publisher, feedback)) = source else {
             self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
             return false;
         };
@@ -687,7 +679,6 @@ impl Connection {
                 .then(|| crate::fabric::FabricRefresh::new(publication.parameters.ssrc)),
             publisher,
             binding,
-            track,
             high: None,
         });
         let enabled = publication.enabled;
@@ -724,9 +715,8 @@ impl Connection {
 
     pub(crate) fn direct_data_anchor(
         &self,
-        publication_id: PublicationKey,
-        incarnation: NonZeroU64,
-    ) -> Option<u64> {
+        anchor: crate::shard_update::PublisherAnchor,
+    ) -> Option<(crate::fabric::Source, u64)> {
         if !self.fabric_io_authorized() {
             return None;
         }
@@ -735,15 +725,19 @@ impl Connection {
             .iter()
             .find_map(|(&reference, publication)| {
                 let source = publication.direct.as_ref()?;
-                (publication.meta.id == publication_id
-                    && source.publisher.source().data_incarnation() == Some(incarnation)
+                let actor = source.publisher.source();
+                (publication.meta.id == anchor.publication
+                    && actor.data_incarnation() == Some(anchor.incarnation)
+                    && actor.emission() == anchor.emission
+                    && publication.admitted
+                    && actor.authorized()
                     && !publication.retiring
                     && !self.native_callback_fenced(reference)
                     && self
                         .transport
                         .bind_rtp_data(publication.installation, publication.parameters)
                         .is_some())
-                .then_some(source.high.unwrap_or(0))
+                .then_some((actor, source.high.unwrap_or(0)))
             })
     }
 
@@ -800,7 +794,6 @@ impl Connection {
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
         message: &DataMessage,
-        events: &mut impl ParticipantSink,
     ) {
         let Some(&reference) = self.native_data.channels.get(&installation.channel()) else {
             self.receive_channel_feedback(installation, message);
@@ -835,7 +828,7 @@ impl Connection {
             {
                 return;
             }
-            source.publish(packet, Instant::now(), events);
+            source.publish(packet, Instant::now());
         }
     }
 

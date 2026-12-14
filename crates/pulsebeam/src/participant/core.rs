@@ -1996,7 +1996,7 @@ impl Connection {
                     }
                     return;
                 }
-                self.receive_direct_data(installation, &message, events);
+                self.receive_direct_data(installation, &message);
             }
             _ => {
                 // tracing::warn!("unhandled event: {e:?}");

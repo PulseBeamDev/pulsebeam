@@ -823,27 +823,29 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         data.facts.require_capture_time,
         options.require_capture_time
     );
-    let anchor = crate::route::fabric::DataPublisher {
+    let anchor = crate::shard_update::PublisherAnchor {
         publication: id,
+        emission: crate::route::fabric::local::Emission::opaque(data.facts).unwrap(),
         connection: track.meta().connection_id,
         incarnation: track.fabric_data_source().unwrap(),
     };
     assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(0));
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::route::fabric::DataPublisher {
+        shard.sample_data_publisher_anchor(crate::shard_update::PublisherAnchor {
             incarnation: NonZeroU64::MAX,
             ..anchor
         }),
         None
     );
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::route::fabric::DataPublisher {
+        shard.sample_data_publisher_anchor(crate::shard_update::PublisherAnchor {
             connection: crate::entity::ConnectionId::new(),
             ..anchor
         }),
         None
     );
-    let driver = captured.try_recv().unwrap();
+    let mut service =
+        pulsebeam_runtime::rt::ManagedService::without_socket(captured.try_recv().unwrap());
     prepare_fabric_test_subscription(
         &mut shard,
         &mut subscriber_control,
@@ -877,7 +879,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         &mut subscriber_control,
         &track,
         (&mut subscriber, subscriber_channel.unwrap(), reference),
-        (fabric, driver),
+        (fabric, &mut service),
         (source, sctp),
         |shard, sequence, bytes| {
             let mut wire = Vec::with_capacity(scope.wire_budget());
@@ -929,6 +931,8 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         .count();
     assert_eq!(requests, usize::from(options.refreshable));
     assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(65_537));
+    drop(service);
+    assert_eq!(shard.sample_data_publisher_anchor(anchor), None);
 }
 
 fn exercise_direct_data_match(
@@ -936,7 +940,10 @@ fn exercise_direct_data_match(
     subscriber_control: &mut crate::control::native::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, subscriber_channel, reference): (&mut Pair, str0m::channel::ChannelId, u64),
-    (fabric, driver): (crate::fabric::Control, crate::fabric::Driver),
+    (fabric, service): (
+        crate::fabric::Control,
+        &mut pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    ),
     (source, foreign): (
         crate::fabric::Source,
         pulsebeam_rtc::DataChannelInstallation,
@@ -954,9 +961,8 @@ fn exercise_direct_data_match(
     assert_ne!(foreign, local);
     // No packed receiving route or DATA control receipt is needed for install.
     use crate::route::fabric::subscriber::{Interests, Target};
-    use pulsebeam_runtime::rt::{EndpointWakes, ManagedService};
-    let mut service = ManagedService::without_socket(driver);
-    let mut turn = || crate::fabric::turn(&mut service);
+    use pulsebeam_runtime::rt::EndpointWakes;
+    let mut turn = || crate::fabric::turn(service);
     let mut interests = Interests::default();
     let target = Target {
         connection: shard.receiver().connection_id,
@@ -970,8 +976,8 @@ fn exercise_direct_data_match(
     } else {
         NonZeroU64::MIN
     };
-    let wrong =
-        crate::fabric::Import::new(&fabric, id, source.emission(), wrong_incarnation).unwrap();
+    let wrong = crate::fabric::Import::new(&fabric, id, source.emission(), wrong_incarnation, None)
+        .unwrap();
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.publisher().source(),

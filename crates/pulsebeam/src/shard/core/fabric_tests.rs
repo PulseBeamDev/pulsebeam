@@ -1035,7 +1035,7 @@ impl FabricRtpFixture {
 
     pub(crate) fn sample_data_publisher_anchor(
         &mut self,
-        publisher: crate::route::fabric::DataPublisher,
+        publisher: crate::shard_update::PublisherAnchor,
     ) -> Option<u64> {
         let shard = self.execution.shard_id;
         let (mut writer, reader) = crate::shard_update::new_shard_update(shard);
@@ -1048,7 +1048,7 @@ impl FabricRtpFixture {
                 "local topics must not reserve peer history"
             );
         }
-        let mut receipt = writer.stage_publisher_anchor(1, publisher.into());
+        let mut receipt = writer.stage_publisher_anchor(1, publisher);
         writer.publish().unwrap();
         let mut updates = crate::shard::updates::ShardUpdateApplication::new(shard, reader);
         assert_eq!(updates.apply(&mut self.execution, 1), 1);

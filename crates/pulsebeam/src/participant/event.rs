@@ -41,11 +41,7 @@ pub(crate) trait ParticipantSink {
 
     #[cfg(test)]
     fn publish_fabric_packet(&mut self, publication: FabricPublication);
-    fn relay_direct_data(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        packet: &crate::fabric::SharedPacket,
-    );
+
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
@@ -166,13 +162,6 @@ pub mod test_utils {
 
         fn publish_fabric_packet(&mut self, _publication: FabricPublication) {
             panic!("Fabric publications need a shard-owned sink");
-        }
-
-        fn relay_direct_data(
-            &mut self,
-            _track: crate::keys::TrackHandle,
-            _packet: &crate::fabric::SharedPacket,
-        ) {
         }
 
         fn publish_fabric_media(

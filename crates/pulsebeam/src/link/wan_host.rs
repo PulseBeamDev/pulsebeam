@@ -659,7 +659,7 @@ impl WanHost {
                 .schedule
                 .request(highest, miss.position, now.into_std(), expires);
             #[cfg(feature = "sim")]
-            if route.window.descriptor().profile() == pulsebeam_core::fabric::Profile::Data {
+            if route.window.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
                 crate::sim_metrics::record_wan_data_miss((id, route.window), miss.position);
             }
         }
@@ -731,7 +731,7 @@ impl WanHost {
                         continue;
                     };
                     let window = request.primary().descriptor();
-                    if window.profile() == pulsebeam_core::fabric::Profile::Data {
+                    if window.profile() == pulsebeam_core::fabric::Profile::Opaque {
                         crate::sim_metrics::record_wan_data_nack(
                             (self.socket.local_addr().ip(), binding.peer.ip()),
                             window,
@@ -796,7 +796,7 @@ impl WanHost {
             {
                 None
             }
-            Profile::Data if !repair && sim_metrics::drop_wan_live_data(edge, position) => None,
+            Profile::Opaque if !repair && sim_metrics::drop_wan_live_data(edge, position) => None,
             _ => Some(bytes),
         }
     }
@@ -912,7 +912,7 @@ impl WanHost {
             return;
         };
         #[cfg(feature = "sim")]
-        if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
+        if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
             && image.repaired
         {
             crate::sim_metrics::record_wan_data_rtx(
@@ -968,7 +968,7 @@ impl WanHost {
                     return;
                 };
                 #[cfg(feature = "sim")]
-                if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
+                if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
                     && !image.repaired
                 {
                     crate::sim_metrics::record_wan_live_data(
@@ -982,7 +982,7 @@ impl WanHost {
                     repair.observe(now.into_std(), image.position, image.expires);
                     // The link has accounted for this original. Only the Fabric handoff fails.
                     #[cfg(feature = "sim")]
-                    if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
+                    if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
                         && !image.repaired
                         && crate::sim_metrics::drop_wan_data_handoff(
                             (peer_ip, self.socket.local_addr().ip()),

@@ -273,7 +273,7 @@ impl Entry {
             Phase::Shard(route, receipt) => match receipt.try_recv() {
                 Ok(true) => {
                     #[cfg(feature = "sim")]
-                    if self.ack.window.profile() == pulsebeam_core::fabric::Profile::Data {
+                    if self.ack.window.profile() == pulsebeam_core::fabric::Profile::Opaque {
                         crate::sim_metrics::record_wan_data_send(
                             self.ack.publication.to_string(),
                             crate::sim_metrics::WanDataWriter::Relay,
