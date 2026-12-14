@@ -6,8 +6,7 @@ use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, Offers, Rejection, SourceFanout,
 };
 use crate::route::fabric::{
-    CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, ShardBinding, ShardOffer,
-    subscriber::Subscriber,
+    LiveAdmissions, LiveNetworkChild, ShardBinding, ShardOffer, subscriber::Subscriber,
 };
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
@@ -141,7 +140,6 @@ enum FabricIngress {
         incarnation: NonZeroU64,
         refresh: Option<FabricRefresh>,
         destinations: Vec<ShardFabricDestination>,
-        publisher_sends: Vec<PublisherHop>,
     },
     Shard {
         binding: ShardBinding,
@@ -180,16 +178,6 @@ impl FabricIngress {
             Self::Shard { binding, .. } => FabricOwner::Shard(*binding),
             Self::Network { .. } => FabricOwner::Network,
         }
-    }
-}
-
-struct PublisherHop {
-    route: CompiledPublisherSend,
-}
-
-impl Drop for PublisherHop {
-    fn drop(&mut self) {
-        self.route.tx.retire_publisher();
     }
 }
 
@@ -522,7 +510,6 @@ impl ShardRuntime {
                     participant: publisher,
                     incarnation,
                     destinations: Vec::new(),
-                    publisher_sends: Vec::new(),
                     refresh: refresh_ssrc.map(FabricRefresh::new),
                 },
                 fanout: SourceFanout::new(emission),
@@ -1558,79 +1545,6 @@ impl ShardRuntime {
         Some(FabricLocalBranch { source, branch })
     }
 
-    pub(super) fn install_media_export(
-        &mut self,
-        source: FabricSourceHandle,
-        route: CompiledPublisherSend,
-        now: Instant,
-        result: pulsebeam_runtime::sync::oneshot::Sender<bool>,
-    ) {
-        let tx = route.tx.clone();
-        if let Some(origin) = self.direct_source(source)
-            && self.register_publisher_send(source, route, now)
-        {
-            origin.export(tx, result);
-        } else {
-            let _ = result.send(false);
-        }
-    }
-
-    fn register_publisher_send(
-        &mut self,
-        source: FabricSourceHandle,
-        route: CompiledPublisherSend,
-        now: Instant,
-    ) -> bool {
-        if route.shard != self.shard_id || now >= route.tx.expires() || !route.tx.is_live() {
-            return false;
-        }
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Publisher {
-            incarnation,
-            publisher_sends,
-            ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        if *incarnation != route.publisher.incarnation
-            || self.tracks.get(bound.track).map(|track| track.id)
-                != Some(route.publisher.publication)
-            || bound.fanout.emission() != route.publisher.emission
-        {
-            return false;
-        }
-        publisher_sends.retain(|hop| hop.route.tx.is_live() && now < hop.route.tx.expires());
-        if publisher_sends.len() >= MAX_BRANCHES
-            || publisher_sends
-                .iter()
-                .any(|hop| hop.route.next == route.next || hop.route.tx == route.tx)
-        {
-            return false;
-        }
-        publisher_sends.push(PublisherHop { route });
-        true
-    }
-
-    pub(super) fn retire_publisher_send(&mut self, route: &CompiledPublisherSend) -> bool {
-        if route.shard != self.shard_id || route.tx.is_live() {
-            return false;
-        }
-        if let Some(source) = self
-            .track_handle(route.publisher.publication)
-            .and_then(|track| self.fabric_source_for_track(track))
-            && let Some(bound) = self.fabric_sources.get_mut(&source)
-            && let FabricIngress::Publisher {
-                publisher_sends, ..
-            } = &mut bound.ingress
-        {
-            publisher_sends.retain(|hop| hop.route.tx != route.tx);
-        }
-        true
-    }
-
     pub(super) fn bind_fabric_media_identity(
         &mut self,
         source: FabricSourceHandle,
@@ -1916,22 +1830,6 @@ impl ShardRuntime {
             return false;
         }
         refresh.request(now, |ssrc| request(*publisher, ssrc))
-    }
-
-    pub(super) fn has_live_publisher_path(
-        &self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        let Some(FabricIngress::Publisher {
-            publisher_sends, ..
-        }) = self.fabric_sources.get(&source).map(|bound| &bound.ingress)
-        else {
-            return false;
-        };
-        publisher_sends
-            .iter()
-            .any(|hop| hop.route.tx.is_live() && now < hop.route.tx.expires())
     }
 
     pub(super) fn publisher_refresh_deadline(

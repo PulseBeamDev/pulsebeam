@@ -283,6 +283,11 @@ pub(crate) struct Source(Arc<Origin>);
 
 struct Origin {
     key: SourceKey,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one independent count for refresh scheduling, never used for forwarding or authorization"
+    )]
+    exports: AtomicUsize,
     publication: PublicationKey,
     emission: Emission,
     data_incarnation: Option<NonZeroU64>,
@@ -368,6 +373,10 @@ impl Source {
                 .queue
                 .try_send(Change::Demand(self.0.key, ordinal, update));
         }
+    }
+
+    pub(crate) fn has_exports(&self) -> bool {
+        self.0.exports.load(Ordering::Relaxed) != 0
     }
 
     pub(crate) fn export(&self, tx: WanTx, result: oneshot::Sender<bool>) {
@@ -494,6 +503,7 @@ impl PublicationActor {
         Some(Publisher {
             source: Source(Arc::new(Origin {
                 key: scope.gate.fabric.allocate()?,
+                exports: AtomicUsize::new(0),
                 publication: self.publication,
                 emission,
                 data_incarnation,
@@ -1158,9 +1168,12 @@ impl LinkBranch {
 
 impl Drop for LinkBranch {
     fn drop(&mut self) {
-        self.tx.cutoff().fence();
         if let Some(result) = self.result.take() {
+            // A refused install never owned the writer. It may already be bound.
             let _ = result.send(false);
+        } else {
+            self.tx.cutoff().fence();
+            self.source.0.exports.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -1220,11 +1233,14 @@ impl Installed {
                 true
             }
             Self::Link(branch) => {
-                branch.tx.bind_publisher(&branch.source, ordinal)
-                    && branch
-                        .result
-                        .take()
-                        .is_some_and(|report| report.send(true).is_ok())
+                if !branch.tx.bind_publisher(&branch.source, ordinal) {
+                    return false;
+                }
+                let Some(report) = branch.result.take() else {
+                    return false;
+                };
+                branch.source.0.exports.fetch_add(1, Ordering::Relaxed);
+                report.send(true).is_ok()
             }
         }
     }

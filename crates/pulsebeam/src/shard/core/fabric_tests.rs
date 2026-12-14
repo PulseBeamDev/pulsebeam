@@ -2146,10 +2146,8 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
 fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     use std::num::NonZeroU32;
 
-    use crate::route::fabric::{CompiledPublisherSend, LiveNextHop};
     use crate::shard_update::PublisherAnchor;
     use pulsebeam_core::fabric::wan::Window;
-    use pulsebeam_link::NodeRouteKey;
     use pulsebeam_runtime::time::Duration;
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
@@ -2178,22 +2176,14 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let now = Instant::now();
     let position = window.start();
     let lifetime = tx.cutoff();
-    let route = CompiledPublisherSend {
-        publisher: PublisherAnchor {
-            publication,
-            connection,
-            incarnation,
-            emission,
-        },
-        shard,
-        next: LiveNextHop {
-            peer,
-            key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-        },
-        tx,
+    let identity = PublisherAnchor {
+        publication,
+        connection,
+        incarnation,
+        emission,
     };
     let parent = crate::link::wan_host::ParentSend {
-        cutoff: lifetime.clone(),
+        cutoff: lifetime,
         window,
     };
     assert!(
@@ -2206,7 +2196,7 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     );
     let request = parent.refresh(position, expires_at).unwrap();
     let runtime = &mut execution.runtime;
-    assert!(!route.tx.request_refresh(request.clone(), now));
+    assert!(!tx.request_refresh(request.clone(), now));
     let mut control = crate::fabric::Control::new();
     let mut launched = control.capture_publication_actor();
     runtime.fabric = Some(control);
@@ -2218,20 +2208,33 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let mut driver =
         pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
     let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
-    runtime.install_media_export(source, route.clone(), now, reply);
+    let origin = runtime.direct_source(source).unwrap();
+    execution.update_publisher_send(crate::shard_update::UpdatePublisherSend {
+        shard,
+        publisher: identity,
+        tx: tx.clone(),
+        result: reply,
+    });
+    let runtime = &mut execution.runtime;
+    assert!(!origin.has_exports());
     assert!(receipt.try_recv().is_err());
-    assert!(!route.tx.request_refresh(request.clone(), now));
+    assert!(!tx.request_refresh(request.clone(), now));
     crate::fabric::turn(&mut driver);
     assert!(receipt.try_recv().unwrap());
+    assert!(origin.has_exports());
+    let (duplicate, mut outcome) = pulsebeam_runtime::sync::oneshot::channel();
+    origin.export(tx.clone(), duplicate);
+    crate::fabric::turn(&mut driver);
+    assert!(!outcome.try_recv().unwrap());
     let refresh = |_, ssrc| {
         assert_eq!(ssrc, 123);
         true
     };
-    assert!(route.tx.request_refresh(request.clone(), now));
+    assert!(tx.request_refresh(request.clone(), now));
     assert!(inbox.take(0, || false));
     assert!(runtime.request_publisher_refresh(source, now, refresh));
     let retry = now + crate::track::KEYFRAME_DEBOUNCE;
-    assert!(route.tx.request_refresh(request.clone(), now));
+    assert!(tx.request_refresh(request.clone(), now));
     assert!(!inbox.take(0, || {
         runtime.publisher_refresh_deadline(source, retry - Duration::from_millis(1)) == Some(retry)
     }));
@@ -2239,10 +2242,12 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
         runtime.publisher_refresh_deadline(source, retry).is_some()
     }));
     assert!(runtime.request_publisher_refresh(source, retry, refresh));
-    assert!(route.tx.request_refresh(request.clone(), retry));
-    lifetime.fence();
+    assert!(tx.request_refresh(request.clone(), retry));
+    tx.retire_publisher();
+    crate::fabric::turn(&mut driver);
+    assert!(!origin.has_exports());
     assert!(!inbox.take(0, || false));
-    assert!(!route.tx.request_refresh(request, retry));
+    assert!(!tx.request_refresh(request, retry));
 }
 
 #[test]

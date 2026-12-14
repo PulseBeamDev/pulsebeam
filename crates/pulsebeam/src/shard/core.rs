@@ -794,7 +794,10 @@ impl ShardExecution {
                         .checked_add(crate::track::KEYFRAME_DEBOUNCE)
                         .unwrap_or(lease.expires);
                 }
-                let live_path = self.runtime.has_live_publisher_path(source, now);
+                let live_path = self
+                    .runtime
+                    .direct_source(source)
+                    .is_some_and(|origin| origin.has_exports());
                 if live_path && refreshed_live_path {
                     index = index.saturating_add(1);
                     continue;
@@ -870,28 +873,25 @@ impl ShardExecution {
         &mut self,
         update: crate::shard_update::UpdatePublisherSend,
     ) {
-        use crate::route::fabric::PublisherSendChange;
-        let crate::shard_update::UpdatePublisherSend { change, result } = update;
-        let now = Instant::now();
-        let accepted = match change {
-            PublisherSendChange::Install(route) => {
-                let identity = route.publisher;
-                if route.shard == self.shard_id
-                    && let Some((source, _)) = self.sctp_publisher(identity)
-                {
-                    source.export(route.tx, result);
-                    return;
-                } else if let Some((_, source)) = self.authorized_rtp_publisher_source(identity) {
-                    self.runtime
-                        .install_media_export(source, route, now, result);
-                    return;
-                } else {
-                    false
-                }
-            }
-            PublisherSendChange::Retire(route) => self.runtime.retire_publisher_send(&route),
-        };
-        let _ = result.send(accepted);
+        let crate::shard_update::UpdatePublisherSend {
+            shard,
+            publisher,
+            tx,
+            result,
+        } = update;
+        if shard == self.shard_id
+            && let Some(source) = self
+                .sctp_publisher(publisher)
+                .map(|(source, _)| source)
+                .or_else(|| {
+                    let (_, handle) = self.authorized_rtp_publisher_source(publisher)?;
+                    self.runtime.direct_source(handle)
+                })
+        {
+            source.export(tx, result);
+        } else {
+            let _ = result.send(false);
+        }
     }
 
     fn authorized_rtp_publisher_source(

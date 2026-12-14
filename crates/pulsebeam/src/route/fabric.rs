@@ -90,34 +90,6 @@ impl WindowTiming {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LiveNextHop {
-    pub peer: pulsebeam_link::NetworkId,
-    pub key: pulsebeam_link::NodeRouteKey,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CompiledPublisherSend {
-    pub publisher: crate::shard_update::PublisherAnchor,
-    pub shard: crate::id::ShardId,
-    pub next: LiveNextHop,
-    pub tx: crate::link::wan_host::WanTx,
-}
-
-#[derive(Debug)]
-pub(crate) enum PublisherSendChange {
-    Install(CompiledPublisherSend),
-    Retire(CompiledPublisherSend),
-}
-
-impl PublisherSendChange {
-    pub(crate) fn route(&self) -> &CompiledPublisherSend {
-        match self {
-            Self::Install(route) | Self::Retire(route) => route,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ShardOffer {
     pub binding: ShardBinding,

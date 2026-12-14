@@ -242,7 +242,9 @@ pub(crate) struct PublisherInterest {
 
 #[derive(Debug)]
 pub(crate) struct UpdatePublisherSend {
-    pub change: crate::route::fabric::PublisherSendChange,
+    pub shard: ShardId,
+    pub publisher: PublisherAnchor,
+    pub tx: crate::link::wan_host::WanTx,
     pub result: oneshot::Sender<bool>,
 }
 
@@ -321,7 +323,7 @@ impl ShardUpdate {
             && self
                 .publisher_sends
                 .iter()
-                .all(|update| update.change.route().shard == shard)
+                .all(|update| update.shard == shard)
     }
 }
 
@@ -380,22 +382,14 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_publisher_send(
-        &mut self,
-        generation: u64,
-        change: crate::route::fabric::PublisherSendChange,
-    ) -> oneshot::Receiver<bool> {
+    pub(crate) fn stage_publisher_send(&mut self, generation: u64, install: UpdatePublisherSend) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || change.route().shard != self.shard {
-            pulsebeam_runtime::fatal!("a DATA publisher send must target its shard generation");
+        if commit.generation != generation || install.shard != self.shard {
+            pulsebeam_runtime::fatal!("a publisher send must target its shard generation");
         }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .publisher_sends
-            .push(UpdatePublisherSend { change, result });
-        receipt
+        commit.publisher_sends.push(install);
     }
 
     pub(crate) fn stage_publisher_interest(

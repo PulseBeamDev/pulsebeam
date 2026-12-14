@@ -529,6 +529,7 @@ impl WanTx {
             && gate.0.installed.set((source.clone(), ordinal)).is_ok()
     }
 
+    #[cfg(test)]
     pub(crate) fn retire_publisher(&self) {
         self.cutoff.fence();
         if let Some(parent) = &self.parent {

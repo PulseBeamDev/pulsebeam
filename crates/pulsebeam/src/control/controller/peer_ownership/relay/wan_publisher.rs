@@ -4,7 +4,7 @@ use std::{
     task::Poll,
 };
 
-use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
+use pulsebeam_link::{BindingCutoff, NetworkId};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
@@ -14,8 +14,7 @@ use crate::{
         ownership::{ClaimRank, receipt::Authority},
     },
     id::ShardId,
-    link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
-    route::fabric::{CompiledPublisherSend, LiveNextHop, PublisherSendChange},
+    link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx, WanTx},
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -63,6 +62,7 @@ impl Permit {
 }
 
 struct Entry {
+    peer: NetworkId,
     permit: Permit,
     expires: Instant,
     cutoff: BindingCutoff,
@@ -72,10 +72,10 @@ struct Entry {
 enum Phase {
     Host(PendingTx),
     Installing {
-        route: CompiledPublisherSend,
+        tx: WanTx,
         receipt: oneshot::Receiver<bool>,
     },
-    Installed(CompiledPublisherSend),
+    Installed(WanTx),
 }
 
 impl PublisherSends {
@@ -102,22 +102,21 @@ impl PublisherSends {
     ) -> Option<super::super::media_repair::Grant> {
         use super::super::media_repair::Grant;
         let entry = self.entries.get(&label)?;
-        let Phase::Installed(route) = &entry.phase else {
+        let Phase::Installed(tx) = &entry.phase else {
             return None;
         };
         let window = entry.permit.send.ack.window;
         if entry.permit.send.protected_wire_bps.is_some()
-            || route.next.peer != peer
-            || route.publisher.incarnation != incarnation
+            || entry.peer != peer
+            || entry.permit.send.source.publisher.incarnation != incarnation
             || window.profile() == pulsebeam_core::fabric::Profile::Data
             || now >= entry.expires
-            || !entry.cutoff.is_live()
-            || !route.tx.is_live()
+            || !tx.is_live()
         {
             return None;
         }
         Some(Grant {
-            output: Some(route.tx.clone()),
+            output: Some(tx.clone()),
             parent: ParentSend {
                 cutoff: entry.cutoff.clone(),
                 window,
@@ -193,7 +192,8 @@ impl PublisherSends {
         }
         self.entries.retain(|ssrc, entry| {
             let retained = desired.remove(ssrc).is_some_and(|(permit, expires)| {
-                if !permit.same_route(entry.permit)
+                if entry.peer != peer
+                    || !permit.same_route(entry.permit)
                     || now >= expires.min(entry.expires)
                     || !entry.cutoff.is_live()
                 {
@@ -201,15 +201,13 @@ impl PublisherSends {
                 }
                 match admission {
                     Admission::Ready => {
-                        if !entry.advance(actor, peer) || !entry.renew(now, expires) {
+                        if !entry.advance(actor) || !entry.renew(now, expires) {
                             return false;
                         }
                         entry.permit = permit;
                         true
                     }
-                    Admission::RetainInstalled => {
-                        entry.retain_installed(peer, permit, now, expires)
-                    }
+                    Admission::RetainInstalled => entry.retain_installed(permit, now, expires),
                 }
             });
             if !retained {
@@ -250,6 +248,7 @@ impl PublisherSends {
                 self.entries.insert(
                     ssrc,
                     Entry {
+                        peer,
                         permit,
                         expires,
                         cutoff,
@@ -274,20 +273,11 @@ impl PublisherSends {
         let shard = ShardId::new(0);
         let window = send.ack.window;
         let cutoff = tx.cutoff();
-        let route = CompiledPublisherSend {
-            publisher: send.source.publisher,
-            shard,
-            next: LiveNextHop {
-                peer,
-                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-            },
-            tx,
-        };
         let (phase, installed) = if installing {
             let (sender, receipt) = oneshot::channel();
-            (Phase::Installing { route, receipt }, Some(sender))
+            (Phase::Installing { tx, receipt }, Some(sender))
         } else {
-            (Phase::Installed(route), None)
+            (Phase::Installed(tx), None)
         };
         assert!(self.used.insert(window.ssrc()));
         assert!(
@@ -295,6 +285,7 @@ impl PublisherSends {
                 .insert(
                     window.ssrc(),
                     Entry {
+                        peer,
                         permit: Permit { send, shard },
                         expires,
                         cutoff,
@@ -314,26 +305,19 @@ impl Drop for Entry {
 }
 
 impl Entry {
-    fn retain_installed(
-        &mut self,
-        peer: NetworkId,
-        permit: Permit,
-        now: Instant,
-        expires: Instant,
-    ) -> bool {
-        let Phase::Installed(route) = &self.phase else {
+    fn retain_installed(&mut self, permit: Permit, now: Instant, expires: Instant) -> bool {
+        let Phase::Installed(tx) = &self.phase else {
             return false;
         };
         if permit.send.regional.is_none()
             || permit.send.regional != self.permit.send.regional
-            || route.next.peer != peer
-            || !route.tx.is_live()
+            || !tx.is_live()
         {
             return false;
         }
-        let current = route.tx.expires();
+        let current = tx.expires();
         let limit = expires.min(self.expires).min(current);
-        if now >= limit || (limit < current && !route.tx.renew(now, limit)) {
+        if now >= limit || (limit < current && !tx.renew(now, limit)) {
             return false;
         }
         self.expires = limit;
@@ -343,8 +327,8 @@ impl Entry {
     fn renew(&mut self, now: Instant, expires: Instant) -> bool {
         match &self.phase {
             Phase::Host(_) => return expires >= self.expires,
-            Phase::Installing { route, .. } | Phase::Installed(route) => {
-                if !route.tx.renew(now, expires) {
+            Phase::Installing { tx, .. } | Phase::Installed(tx) => {
+                if !tx.renew(now, expires) {
                     return false;
                 }
             }
@@ -353,44 +337,37 @@ impl Entry {
         true
     }
 
-    fn advance(&mut self, actor: &mut ControllerActor, peer: NetworkId) -> bool {
+    fn advance(&mut self, actor: &mut ControllerActor) -> bool {
         match &mut self.phase {
             Phase::Host(pending) => match pending.poll() {
                 Poll::Pending => true,
                 Poll::Ready(None) => false,
                 Poll::Ready(Some(tx)) => {
-                    let route = CompiledPublisherSend {
-                        publisher: self.permit.send.source.publisher,
-                        shard: self.permit.shard,
-                        next: LiveNextHop {
-                            peer,
-                            key: NodeRouteKey::from_bytes(
-                                self.permit.send.ack.window.ssrc().get().to_be_bytes(),
-                            ),
-                        },
-                        tx,
-                    };
-                    let change = PublisherSendChange::Install(route.clone());
-                    let Some(receipt) = actor.stage_publisher_send(change) else {
+                    let Some(receipt) = actor.stage_publisher_send(
+                        self.permit.shard,
+                        self.permit.send.source.publisher,
+                        tx.clone(),
+                    ) else {
                         return false;
                     };
-                    self.phase = Phase::Installing { route, receipt };
+                    self.phase = Phase::Installing { tx, receipt };
                     true
                 }
             },
-            Phase::Installing { route, receipt } => match receipt.try_recv() {
+            Phase::Installing { tx, receipt } => match receipt.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => true,
                 Ok(true) => {
                     #[cfg(feature = "sim")]
-                    if route.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+                    if self.permit.send.source.publisher.emission.profile()
+                        == pulsebeam_core::fabric::Profile::Opaque
                     {
                         crate::sim_metrics::record_wan_data_send(
-                            route.publisher.publication.to_string(),
+                            self.permit.send.source.publisher.publication.to_string(),
                             crate::sim_metrics::WanDataWriter::Publisher,
-                            route.tx.cutoff(),
+                            tx.cutoff(),
                         );
                     }
-                    self.phase = Phase::Installed(route.clone());
+                    self.phase = Phase::Installed(tx.clone());
                     true
                 }
                 _ => false,
@@ -403,9 +380,6 @@ impl Entry {
         self.cutoff.fence();
         if let Some(links) = &mut actor.links {
             links.retire_wan_send(&self.cutoff);
-        }
-        if let Phase::Installed(route) | Phase::Installing { route, .. } = &self.phase {
-            let _ = actor.stage_publisher_send(PublisherSendChange::Retire(route.clone()));
         }
     }
 }
