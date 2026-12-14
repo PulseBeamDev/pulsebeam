@@ -5,7 +5,6 @@ use pulsebeam_core::{
 use slotmap::SlotMap;
 
 use super::*;
-use pulsebeam_core::fabric::wan::OmissionRun;
 
 fn emission() -> Emission {
     Emission::new(Profile::H264, &[]).unwrap()
@@ -246,14 +245,14 @@ fn protection_requires_qualified_h264_base_packets() {
     offer(&mut service, 101, false, true);
     install(&mut service, standby.protected(other, &second));
     offer(&mut service, 102, false, true);
-    assert_eq!(primary.take(), Some((100, None)));
+    assert_eq!(primary.take(), Some(100));
     assert_eq!(standby.take(), None);
     offer(&mut service, 103, false, false);
-    assert_eq!(standby.take(), Some((103, OmissionRun::new(2))));
+    assert_eq!(standby.take(), Some(101));
     offer(&mut service, 104, false, true);
     offer(&mut service, 105, false, false);
-    assert_eq!(standby.take(), Some((105, OmissionRun::new(1))));
-    assert_eq!(primary.take(), Some((103, OmissionRun::new(2))));
+    assert_eq!(standby.take(), Some(102));
+    assert_eq!(primary.take(), Some(101));
     assert_eq!(
         primary.take(),
         None,
@@ -264,13 +263,13 @@ fn protection_requires_qualified_h264_base_packets() {
     first.retire_publisher();
     install(&mut service, primary.protected(peer, &first));
     offer(&mut service, 107, false, false);
-    assert_eq!(primary.take(), Some((107, OmissionRun::new(1))));
-    assert_eq!(standby.take(), Some((107, OmissionRun::new(1))));
+    assert_eq!(primary.take(), Some(103));
+    assert_eq!(standby.take(), Some(103));
     publisher.publish(Packet::local(packet(108, b"no DD"), 108, now).into());
     turn(&mut service);
     offer(&mut service, 109, true, false);
-    assert_eq!(primary.take(), Some((109, None)));
-    assert_eq!(standby.take(), Some((109, None)));
+    assert_eq!(primary.take(), Some(105));
+    assert_eq!(standby.take(), Some(105));
 }
 
 #[test]
@@ -591,11 +590,9 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     };
     let mut frames = Frames::default();
     let status = frames.observe(91, &qualified);
-    let proof = PeerProof::resolve(
-        Profile::Vp9,
-        &SourceContext::default(),
-        &mut frames,
-        Some(&(qualified.clone(), status)),
+    let proof = PeerProof::Targets(
+        pulsebeam_core::dd::evidence::ProjectionEvidence::new(&qualified, status).unwrap(),
+        frames.proof(10, qualified.structure_origin).unwrap(),
     );
     let demand = |attachment| {
         Projection::targets(
@@ -643,7 +640,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
                 &PeerProof::Unknown
             },
             |packet, output| {
-                let sent = tx.send_live(now, packet, output, None);
+                let sent = tx.send_live(now, packet, output);
                 report.enqueued += usize::from(sent);
                 sent
             },
@@ -651,36 +648,36 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
         report
     };
     offer(91, false, 100, None);
-    assert_eq!(fixture.take(), Some((91, None)));
+    assert_eq!(fixture.take(), Some(91));
     offer(100, false, 100, requested);
     offer(101, true, 100, requested);
     offer(101, true, 100, requested);
-    assert_eq!(fixture.take(), Some((100, None)));
+    assert_eq!(fixture.take(), Some(100));
     assert_eq!(fixture.take(), None);
     assert_eq!(offer(102, false, 100, requested).omitted, 1);
-    assert_eq!(fixture.take(), Some((101, None)));
+    assert_eq!(fixture.take(), Some(101));
 
     offer(103, true, 100, requested);
     assert_eq!(offer(105, false, 100, requested).omitted, 0);
-    let (position, omitted, packet) = fixture.take_packet().unwrap();
-    assert_eq!((position, omitted), (102, None));
+    let (position, packet) = fixture.take_packet().unwrap();
+    assert_eq!(position, 102);
     assert!(std::sync::Arc::ptr_eq(&held, &packet.shared_payload()));
-    assert_eq!(fixture.take(), Some((104, None)));
+    assert_eq!(fixture.take(), Some(104));
 
     offer(106, true, 100, requested);
     assert_eq!(
         offer(107, false, MAX_GCM_RTP_BYTES - 20, requested).omitted,
         1
     );
-    let (position, omitted, packet) = fixture.take_packet().unwrap();
-    assert_eq!((position, omitted), (105, None));
+    let (position, packet) = fixture.take_packet().unwrap();
+    assert_eq!(position, 105);
     assert_eq!(packet.header().sequence, 105);
-    assert_eq!(Window::protected_len(&packet, None), Ok(1232));
+    assert_eq!(Window::protected_len(&packet), Ok(1232));
 
     offer(108, true, 100, requested);
     assert_eq!(offer(109, false, 100, None).omitted, 0);
-    assert_eq!(fixture.take(), Some((106, None)));
-    assert_eq!(fixture.take(), Some((107, None)));
+    assert_eq!(fixture.take(), Some(106));
+    assert_eq!(fixture.take(), Some(107));
     assert_eq!(fixture.take(), None);
 
     for position in 110..114 {
@@ -691,20 +688,20 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     assert_eq!(saturated.omitted, 0);
     assert_eq!(saturated.enqueued, 0);
     for position in 110..114 {
-        assert_eq!(fixture.take(), Some((position - 2, None)));
+        assert_eq!(fixture.take(), Some(position - 2));
     }
     offer(116, false, 100, requested);
-    assert_eq!(fixture.take(), Some((114, None)));
+    assert_eq!(fixture.take(), Some(114));
 
     offer(117, true, 100, requested);
     assert_eq!(offer(118, false, 100, demand(91)).omitted, 1);
-    assert_eq!(fixture.take(), Some((115, None)));
+    assert_eq!(fixture.take(), Some(115));
     assert_eq!(fixture.take(), None);
 
     offer(119, true, 100, demand(91));
     assert_eq!(offer(120, false, 100, demand(92)).omitted, 0);
-    assert_eq!(fixture.take(), Some((116, None)));
-    assert_eq!(fixture.take(), Some((117, None)));
+    assert_eq!(fixture.take(), Some(116));
+    assert_eq!(fixture.take(), Some(117));
 
     offer(121, true, 100, demand(91));
     qualified.descriptor.start_of_frame = false;
@@ -713,8 +710,8 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
         FrameStatus::Contradictory(10)
     );
     assert_eq!(offer(122, false, 100, demand(91)).omitted, 0);
-    assert_eq!(fixture.take(), Some((118, None)));
-    assert_eq!(fixture.take(), Some((119, None)));
+    assert_eq!(fixture.take(), Some(118));
+    assert_eq!(fixture.take(), Some(119));
 }
 
 #[test]

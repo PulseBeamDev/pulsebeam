@@ -4193,7 +4193,6 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                     expires,
                     capture: None,
                     domain: crate::fabric::InputDomain::Full,
-                    omitted: None,
                 },
             )
             .into(),

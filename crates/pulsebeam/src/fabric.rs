@@ -734,7 +734,6 @@ pub(crate) struct Parent {
     pub cutoff: pulsebeam_link::BindingCutoff,
     pub expires: Instant,
     pub capture: Option<pulsebeam_clock::deadline::Timing>,
-    pub omitted: Option<pulsebeam_core::fabric::wan::OmissionRun>,
 }
 
 impl Packet {
@@ -764,14 +763,6 @@ impl Packet {
     fn domain(&self) -> InputDomain {
         self.parent()
             .map_or(InputDomain::Full, |parent| parent.domain)
-    }
-
-    fn omission_start(&self) -> u64 {
-        self.parent()
-            .filter(|parent| parent.domain == InputDomain::Protected)
-            .and_then(|parent| parent.omitted)
-            .and_then(|run| run.positions(self.position))
-            .map_or(self.position, |range| range.start)
     }
 
     pub(crate) fn parent(&self) -> Option<&Parent> {
@@ -1118,7 +1109,7 @@ impl LinkBranch {
         let tx = &self.tx;
         match &mut self.projection {
             LinkProjection::Whole => {
-                let _sent = tx.send_live(now, packet, packet.position, None);
+                let _sent = tx.send_live(now, packet, packet.position);
                 #[cfg(feature = "sim")]
                 if _sent && let Some(parent) = packet.parent() {
                     crate::sim_metrics::wan_repair::admitted(
@@ -1131,24 +1122,21 @@ impl LinkBranch {
                 }
             }
             LinkProjection::Base => {
-                let PeerProof::Base(frame, omitted) = proof else {
+                let PeerProof::Base(frame, position) = proof else {
                     return;
                 };
                 if frame.is_contradicted() || !tx.accepts_live(now, packet) {
                     return;
                 }
-                let position = packet.position;
-                let image = &packet.image;
                 #[cfg(feature = "sim")]
-                if image.header().marker {
+                if packet.image.header().marker {
                     crate::sim_metrics::wan_repair::select_protected_base(
-                        position,
-                        position,
-                        image.header().timestamp,
+                        packet.position,
+                        *position,
+                        packet.image.header().timestamp,
                     );
                 }
-                let omitted = omitted.filter(|&run| tx.accommodates_omission(position, image, run));
-                tx.send_live(now, packet, position, omitted);
+                tx.send_live(now, packet, *position);
             }
             LinkProjection::Selected(demand, projection) => {
                 let _omitted = projection.project(
@@ -1157,7 +1145,7 @@ impl LinkBranch {
                     demand.live(now),
                     packet,
                     proof,
-                    |image, position| tx.send_live(now, image, position, None),
+                    |image, position| tx.send_live(now, image, position),
                 );
                 #[cfg(feature = "sim")]
                 if _omitted > 0 && packet.parent().is_some() {
@@ -1329,7 +1317,7 @@ impl Publication {
     fn has_gap_before(&self, packet: &Packet) -> bool {
         self.history
             .expected(packet, self.source.0.initial_sequence)
-            .is_some_and(|next| packet.omission_start() > next)
+            .is_some_and(|next| packet.position > next)
     }
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {

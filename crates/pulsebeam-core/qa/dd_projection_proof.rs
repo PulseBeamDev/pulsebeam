@@ -12,7 +12,6 @@ use pulsebeam_core::dd::{
     DecodeTargetIndication as Dti, DependencyDescriptorReader, DependencyDescriptorWriter,
     MAX_DD_LEN, RawDependencyDescriptor,
 };
-use pulsebeam_core::fabric::wan::OmissionRun;
 
 // Wire literals, not generated with the production reader/writer. The prior L1T1
 // lease occupies ID 0. L1T3 maps source IDs 0..=2 to output IDs 1..=3, with
@@ -40,17 +39,7 @@ struct Ingress {
 }
 
 impl Ingress {
-    fn observe(
-        &mut self,
-        seq: u64,
-        raw: &RawDependencyDescriptor,
-        omission: Option<OmissionRun>,
-    ) -> Option<Observation> {
-        self.context.bridge_context_neutral_before(seq, |gap| {
-            omission
-                .and_then(|run| run.positions(seq))
-                .is_some_and(|proof| proof.start <= gap.start)
-        });
+    fn observe(&mut self, seq: u64, raw: &RawDependencyDescriptor) -> Option<Observation> {
         let qualified = self.context.observe(seq, Some(&raw.0)).unwrap()?;
         let frame = self.frames.observe(seq, &qualified);
         Some(Observation(qualified, frame))
@@ -123,7 +112,7 @@ fn run(history: History) {
         mapper: OutputMapper::new(0xfffd),
     };
     let prior = TemporalDdSource::new(1).next(true).unwrap();
-    let prior = Ingress::default().observe(1, &prior, None).unwrap();
+    let prior = Ingress::default().observe(1, &prior).unwrap();
     egress.emit(packet(0, 200, Mode::Whole, true, Some(&prior)), Some(PRIOR));
 
     let mut branch = FilteredBranch::new(DecodeTarget::new(0).unwrap(), true);
@@ -150,8 +139,8 @@ fn run(history: History) {
             BASE_END,
         ),
     ] {
-        sender.observe(seq, raw, None).unwrap();
-        let received = receiver.observe(seq, raw, None).unwrap();
+        sender.observe(seq, raw).unwrap();
+        let received = receiver.observe(seq, raw).unwrap();
         assert_eq!(received.1, FrameStatus::Resolved(0));
         assert_eq!(
             branch.offer(seq, received.1, Some(&received.0), |stage| {
@@ -169,25 +158,25 @@ fn run(history: History) {
     }
 
     let top = temporal.next(false).unwrap();
-    let top = sender.observe(102, &top, None).unwrap();
+    let top = sender.observe(102, &top).unwrap();
     assert!(project(&top, &receiver, branch.requested_targets()));
-    let omit_one = OmissionRun::new(1).unwrap();
+    // The omitted top layer consumes no sequence on the projected hop.
 
     let middle_target = DecodeTarget::new(1).unwrap();
     branch.select(middle_target);
     assert_eq!(branch.requested_targets().mask(), 0b011);
     let middle = temporal.next(false).unwrap();
-    let sent = sender.observe(103, &middle, None).unwrap();
+    let sent = sender.observe(103, &middle).unwrap();
     assert!(!project(&sent, &receiver, branch.requested_targets()));
     if history != History::Loss {
-        let received = receiver.observe(103, &middle, Some(omit_one)).unwrap();
+        let received = receiver.observe(102, &middle).unwrap();
         assert_eq!(received.1, FrameStatus::Resolved(2));
         // The hop keeps this frame for the pending target. Both of its
         // dependencies point to frame 0, so a complete forwarded root allows
         // entry here, while a queued tail keeps the endpoint on target 0.
         if history == History::Forwarded {
             assert_eq!(
-                branch.offer(103, received.1, Some(&received.0), |stage| {
+                branch.offer(102, received.1, Some(&received.0), |stage| {
                     assert_eq!(stage, Enqueue::Enter);
                     egress.emit(
                         packet(1, 203, Mode::Filtered(1), true, Some(&received)),
@@ -198,30 +187,30 @@ fn run(history: History) {
             );
             assert_eq!(branch.selected_target(), middle_target);
             assert_eq!(branch.requested_targets().mask(), 0b010);
-            assert!(branch.confirm_forwarded(103));
+            assert!(branch.confirm_forwarded(102));
         } else {
             assert_eq!(
-                branch.offer(103, received.1, Some(&received.0), |_| panic!(
+                branch.offer(102, received.1, Some(&received.0), |_| panic!(
                     "endpoint omission"
                 )),
                 Decision::Omitted,
             );
-            assert!(!branch.confirm_forwarded(103));
+            assert!(!branch.confirm_forwarded(102));
         }
     }
     let top = temporal.next(false).unwrap();
-    let top = sender.observe(104, &top, None).unwrap();
+    let top = sender.observe(104, &top).unwrap();
     assert!(project(&top, &receiver, branch.requested_targets()));
 
     let base = temporal.next(false).unwrap();
-    let sent = sender.observe(105, &base, None).unwrap();
+    let sent = sender.observe(105, &base).unwrap();
     assert!(!project(&sent, &receiver, branch.requested_targets()));
-    let received = receiver.observe(105, &base, Some(omit_one));
+    let received = receiver.observe(103, &base);
     if history == History::Loss {
-        // The proof on 105 covers 104 only. It cannot make lost 103 neutral.
+        // Loss of projected position 102 remains visible after both exclusions.
         assert!(received.is_none());
         assert_eq!(
-            branch.offer(105, FrameStatus::Unresolved, None, |_| panic!(
+            branch.offer(103, FrameStatus::Unresolved, None, |_| panic!(
                 "unresolved DD"
             )),
             Decision::Suspended,
@@ -238,10 +227,10 @@ fn run(history: History) {
         );
         egress.emit(packet(1, 203, Mode::Whole, false, None), None);
         let delta = temporal.next(false).unwrap();
-        assert!(receiver.observe(106, &delta, None).is_none());
+        assert!(receiver.observe(104, &delta).is_none());
         egress.emit(packet(1, 204, Mode::Whole, false, None), None);
         let refresh = temporal.next(true).unwrap();
-        let refresh = receiver.observe(107, &refresh, None).unwrap();
+        let refresh = receiver.observe(105, &refresh).unwrap();
         assert_eq!(refresh.1, FrameStatus::Resolved(6));
         egress.emit(
             packet(1, 205, Mode::Whole, false, Some(&refresh)),
@@ -259,7 +248,7 @@ fn run(history: History) {
     };
     let mode = Mode::Filtered(active.index());
     assert_eq!(
-        branch.offer(105, received.1, Some(&received.0), |stage| {
+        branch.offer(103, received.1, Some(&received.0), |stage| {
             assert_eq!(stage, Enqueue::Continue);
             egress.emit(
                 packet(1, out, mode, false, Some(&received)),
@@ -269,21 +258,21 @@ fn run(history: History) {
         Decision::Admitted,
     );
     assert_eq!(branch.selected_target(), active);
-    assert!(branch.confirm_forwarded(105));
+    assert!(branch.confirm_forwarded(103));
     if history == History::QueuedTail {
         return;
     }
 
     let top = temporal.next(false).unwrap();
-    let top = sender.observe(106, &top, None).unwrap();
+    let top = sender.observe(106, &top).unwrap();
     assert!(project(&top, &receiver, branch.requested_targets()));
     let middle = temporal.next(false).unwrap();
-    let sent = sender.observe(107, &middle, None).unwrap();
+    let sent = sender.observe(107, &middle).unwrap();
     assert!(!project(&sent, &receiver, branch.requested_targets()));
-    let received = receiver.observe(107, &middle, Some(omit_one)).unwrap();
+    let received = receiver.observe(104, &middle).unwrap();
     assert_eq!(received.1, FrameStatus::Resolved(6));
     assert_eq!(
-        branch.offer(107, received.1, Some(&received.0), |stage| {
+        branch.offer(104, received.1, Some(&received.0), |stage| {
             assert_eq!(stage, Enqueue::Continue);
             egress.emit(
                 packet(1, 205, mode, false, Some(&received)),

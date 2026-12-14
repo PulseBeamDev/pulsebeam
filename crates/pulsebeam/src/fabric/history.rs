@@ -1,9 +1,6 @@
 use pulsebeam_core::{
     dd::evidence::{FrameProof, FrameStatus, Frames, ProjectionEvidence, Qualified, SourceContext},
-    fabric::{
-        ExtensionKind, Profile,
-        wan::{OmissionRun, Window},
-    },
+    fabric::{ExtensionKind, Profile, wan::Window},
     rtp_window::Receipts,
 };
 
@@ -29,33 +26,19 @@ pub(crate) fn observe_descriptor(
 pub(crate) enum PeerProof {
     #[default]
     Unknown,
-    Base(FrameProof, Option<OmissionRun>),
+    Base(FrameProof, u64),
     Enhancement(FrameProof),
     Attachment,
     Targets(ProjectionEvidence, FrameProof),
 }
 
 impl PeerProof {
-    #[cfg(test)]
-    pub(crate) fn resolve(
-        profile: Profile,
-        context: &SourceContext,
-        frames: &mut Frames,
-        evidence: Option<&(Qualified, FrameStatus)>,
-    ) -> Self {
-        let Some((dd, FrameStatus::Resolved(number))) = evidence else {
-            return Self::Unknown;
-        };
-        Self::classify(profile, context, dd, *number, || {
-            frames.proof(*number, dd.structure_origin)
-        })
-    }
-
     fn classify(
         profile: Profile,
         context: &SourceContext,
         dd: &Qualified,
         number: u64,
+        position: u64,
         proof: impl FnOnce() -> Option<FrameProof>,
     ) -> Self {
         if profile == Profile::H264 {
@@ -64,7 +47,7 @@ impl PeerProof {
                 return Self::Unknown;
             }
             if descriptor.temporal_id() == 0 {
-                return proof().map_or(Self::Unknown, |frame| Self::Base(frame, None));
+                return proof().map_or(Self::Unknown, |frame| Self::Base(frame, position));
             }
             if descriptor.attached_structure.is_none()
                 && descriptor.active_decode_targets.is_none()
@@ -86,6 +69,7 @@ impl PeerProof {
 #[derive(Default)]
 struct BaseProjection {
     through: Option<u64>,
+    positions: crate::rtp::fabric_egress::Compaction,
     pending: std::collections::VecDeque<FrameProof>,
 }
 
@@ -93,27 +77,38 @@ impl BaseProjection {
     // Both protection arms must agree even if one is installed mid-run or
     // refuses an earlier packet. Never project across a gap or SSRC window.
     fn observe(&mut self, position: u64, proof: &mut PeerProof) {
-        if self.through.and_then(|last| last.checked_add(1)) != Some(position)
-            || Window::start_for(position) == position
-        {
+        let new_window = self
+            .through
+            .is_none_or(|last| Window::start_for(last) != Window::start_for(position));
+        if new_window {
+            self.positions = Default::default();
+        }
+        if new_window || self.through.and_then(|last| last.checked_add(1)) != Some(position) {
             self.pending.clear();
         }
         self.through = Some(position);
         if let PeerProof::Enhancement(frame) = proof {
-            if self.pending.len() == usize::from(OmissionRun::MAX) {
+            if self.pending.len() == super::REORDER_PACKETS {
                 self.pending.pop_front();
             }
             self.pending.push_back(frame.clone());
             return;
         }
-        if let PeerProof::Base(_, omitted) = proof {
+        if let PeerProof::Base(_, output) = proof {
             let run = self
                 .pending
                 .iter()
                 .rev()
                 .take_while(|frame| !frame.is_contradicted())
                 .count();
-            *omitted = u8::try_from(run).ok().and_then(OmissionRun::new);
+            if let Some(next) = self.positions.skip(run)
+                && let Some(projected) = next.project(position)
+            {
+                self.positions = next;
+                *output = projected;
+            } else {
+                *proof = PeerProof::Unknown;
+            }
         }
         self.pending.clear();
     }
@@ -383,9 +378,14 @@ struct Input {
 impl Input {
     fn peer_proof(&mut self, profile: Profile, position: u64, dd: Option<&Dd>) -> PeerProof {
         let mut proof = dd.map_or(PeerProof::Unknown, |dd| {
-            PeerProof::classify(profile, &self.context, &dd.qualified, dd.frame, || {
-                Some(dd.proof.clone())
-            })
+            PeerProof::classify(
+                profile,
+                &self.context,
+                &dd.qualified,
+                dd.frame,
+                position,
+                || Some(dd.proof.clone()),
+            )
         });
         if profile == Profile::H264 {
             self.base.observe(position, &mut proof);
@@ -471,28 +471,20 @@ impl Input {
         if let Some(start) = self.expected(packet, origin.initial_sequence)
             && start < position
         {
-            let end = packet.omission_start().max(start);
-            if start < end {
-                let expires = match packet.parent() {
-                    Some(parent) if parent.window.contains(start) => Some(parent.expires),
-                    None if origin.initial_sequence.is_some() => packet.live_deadline(),
-                    _ => None,
-                };
-                if let Some(expires) = expires {
-                    if self.repairs.len() == super::REORDER_PACKETS {
-                        self.repairs.pop_front();
-                    }
-                    self.repairs.push_back(RepairRange {
-                        missing: start..end,
-                        frontier: *frontier,
-                        parents: self.parents.clone(),
-                        expires,
-                    });
+            let expires = match packet.parent() {
+                Some(parent) if parent.window.contains(start) => Some(parent.expires),
+                None if origin.initial_sequence.is_some() => packet.live_deadline(),
+                _ => None,
+            };
+            if let Some(expires) = expires {
+                if self.repairs.len() == super::REORDER_PACKETS {
+                    self.repairs.pop_front();
                 }
-            }
-            if end < position {
-                self.context.bridge_context_neutral_before(position, |gap| {
-                    packet.omission_start() <= gap.start
+                self.repairs.push_back(RepairRange {
+                    missing: start..position,
+                    frontier: *frontier,
+                    parents: self.parents.clone(),
+                    expires,
                 });
             }
         }

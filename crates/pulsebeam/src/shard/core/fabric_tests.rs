@@ -184,7 +184,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 window,
                 cutoff,
                 domain: crate::fabric::InputDomain::Full,
-                omitted: None,
                 capture: None,
             },
         )

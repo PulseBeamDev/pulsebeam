@@ -1020,7 +1020,7 @@ impl ShardRuntime {
         Ok(child
             .media_gaps
             .as_mut()
-            .and_then(|gaps| gaps.observe(image.position, parent.omitted, now))
+            .and_then(|gaps| gaps.observe(image.position, now))
             .map(
                 |(position, expires)| crate::route::fabric::network_repair::MediaInterest {
                     parent: child.spec,

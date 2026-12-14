@@ -276,14 +276,14 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     };
 
     ingest(&mut service, 100, 5, true, false);
-    assert_eq!(wire.take(), Some((100, None)));
+    assert_eq!(wire.take(), Some(100));
     assert_eq!(wire.take(), None);
     let low = viewer(100, 0);
     tx.update_demand(lease(1, low.union(viewer(100, 1))));
     ingest(&mut service, 101, 5, false, true);
     assert_eq!(
         wire.take(),
-        Some((101, None)),
+        Some(101),
         "the upper sibling still needs this frame"
     );
 
@@ -292,19 +292,19 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 102, 5, false, true);
     assert_eq!(wire.take(), None);
     ingest(&mut service, 103, 5, false, false);
-    assert_eq!(wire.take(), Some((102, None)));
+    assert_eq!(wire.take(), Some(102));
 
     ingest(&mut service, 104, 5, true, false);
     ingest(&mut service, 105, 5, false, true);
-    assert_eq!(wire.take(), Some((103, None)));
+    assert_eq!(wire.take(), Some(103));
     assert_eq!(wire.take(), None, "a repeated template preserves demand");
 
     ingest(&mut service, 106, 8, true, false);
     ingest(&mut service, 107, 8, false, true);
-    assert_eq!(wire.take(), Some((104, None)));
+    assert_eq!(wire.take(), Some(104));
     assert_eq!(
         wire.take(),
-        Some((105, None)),
+        Some(105),
         "old attachment cannot filter a new structure"
     );
 
@@ -319,7 +319,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 109, 8, false, true);
     assert_eq!(
         wire.take(),
-        Some((109, None)),
+        Some(109),
         "replacement starts without old demand or held packets"
     );
     replacement.update_demand(lease(1, changed));
@@ -329,7 +329,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     });
     replacement.update_demand(lease(1, changed));
     ingest(&mut service, 110, 8, false, true);
-    assert_eq!(wire.take(), Some((110, None)));
+    assert_eq!(wire.take(), Some(110));
     assert_eq!(wire.take(), None);
 }
 
@@ -394,7 +394,7 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
     assert_eq!(delivery.packet.position, 3);
-    assert_eq!(wire.take(), Some((3, None)));
+    assert_eq!(wire.take(), Some(3));
     assert!(wire.take().is_none());
     drop(publisher);
     assert!(!replacement.is_live());
@@ -526,7 +526,6 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
                 expires: local.arrival + age,
                 capture: None,
                 domain: crate::fabric::InputDomain::Full,
-                omitted: None,
             },
         )
         .into()
@@ -577,35 +576,26 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     // An equal position on the newly installed base is not the full path's
     // missing packet. It still establishes the protected DD context.
     let (_, base) = link.bind_send(destination()).unwrap();
-    let protected = |position, raw: &[u8], omitted| {
+    let protected = |position, raw: &[u8]| {
         let mut image = imported(position, base.cutoff().unwrap(), MAX_AGE, Live);
         let input = Arc::get_mut(&mut image).unwrap();
         input.image = packet(position, Some(raw)).image.clone();
         let protection = input.parent.as_mut().unwrap();
         protection.domain = InputDomain::Protected;
-        protection.omitted = omitted;
         image
     };
-    publisher.publish(protected(
-        head + 2,
-        &[0xc0, 0, 30, 0x80, 0, 0x3b, 0x40, 0],
-        None,
-    ));
-    publisher.publish(protected(head + 3, &[0xc0, 0, 31], None));
+    publisher.publish(protected(head + 2, &[0xc0, 0, 30, 0x80, 0, 0x3b, 0x40, 0]));
+    publisher.publish(protected(head + 3, &[0xc0, 0, 31]));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     assert!(late.try_receive().is_none());
 
-    // A later authenticated omission changes future positions, not the hole.
-    publisher.publish(protected(
-        head + 6,
-        &[0xc0, 0, 34],
-        pulsebeam_core::fabric::wan::OmissionRun::new(2),
-    ));
+    // The base sequence is compact even when the DD frame number jumps.
+    publisher.publish(protected(head + 4, &[0xc0, 0, 34]));
     turn(&mut service);
     for inbox in [&mut stable, &mut late] {
         let next = inbox.try_receive().unwrap();
-        assert_eq!(next.packet.position, u64::from(head + 6));
+        assert_eq!(next.packet.position, u64::from(head + 4));
         assert_eq!(next.projected, u64::from(head + 4));
         assert_eq!(
             next.dd.unwrap().qualified.structure_sequence,

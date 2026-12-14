@@ -36,6 +36,9 @@ impl Codec<u8> for TestCodec {
         let [0x80, 0x66, high, low, .., payload] = plaintext else {
             return Err(CodecError::Malformed);
         };
+        if *payload == 0 {
+            return Err(CodecError::Malformed);
+        }
         Ok((
             (window.start & !0xffff) | u64::from(u16::from_be_bytes([*high, *low])),
             *payload,
@@ -273,12 +276,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(tx.prepare(now, send, position, &42).is_err());
     tx.activate(now, send, window, spec, None).unwrap();
     assert!(tx.activate(now, send, window, spec, None).is_err());
-    let sealed = tx
-        .prepare_with(now, send, position, |codec, staged, dst| {
-            assert_eq!(staged, send);
-            codec.encode(staged.descriptor(), position, &42, dst)
-        })
-        .unwrap();
+    let sealed = tx.prepare(now, send, position, &42).unwrap();
     let mut attempted = None;
     let Submission::Retry(sealed) = tx.submit(now, sealed, &mut |destination, bytes| {
         attempted = Some((destination, bytes.to_vec()));
@@ -303,31 +301,13 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         SocketOutcome::Accepted { bytes: bytes.len() }
     };
     assert!(
-        rx.receive_with_decoder::<()>(
-            now,
-            rx.binding(),
-            &packet,
-            None,
-            &mut collect,
-            |_, _, _| panic!("inactive receive ticket")
-        )
-        .is_err()
+        rx.receive(now, rx.binding(), &packet, &mut collect)
+            .is_err()
     );
     rx.activate(now, receive, window, receive_spec, None)
         .unwrap();
     let Ingress::Media(opened) = rx
-        .receive_with_decoder(
-            now,
-            rx.binding(),
-            &packet,
-            None,
-            &mut collect,
-            |codec, staged, bytes| {
-                assert_eq!(staged, receive);
-                let (position, value) = codec.decode(staged.descriptor(), bytes)?;
-                Ok((position, (value, staged.spec().purpose)))
-            },
-        )
+        .receive(now, rx.binding(), &packet, &mut collect)
         .unwrap()
         .unwrap()
     else {
@@ -335,7 +315,8 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     };
     assert_eq!(opened.position, position);
     assert_eq!(opened.route, receive);
-    assert_eq!(opened.packet, (42, Purpose::Repair { position }));
+    assert_eq!(opened.packet, 42);
+    assert_eq!(opened.route.spec().purpose, Purpose::Repair { position });
     assert!(rx.retire(receive));
     assert!(
         rx.activate(now, receive, window, receive_spec, None)
@@ -483,22 +464,15 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));
 
-    let first = tx.prepare(now, send, window.start, &41).unwrap();
+    let first = tx.prepare(now, send, window.start, &0).unwrap();
     assert!(matches!(
         tx.submit(now, first, &mut capture(&mut wire)),
         Submission::Accepted { .. }
     ));
     let (_, primary) = wire.pop_front().unwrap();
     assert!(matches!(
-        rx.receive_with_decoder::<u8>(
-            now,
-            rx.binding(),
-            &primary,
-            None,
-            &mut capture(&mut wire),
-            |_, _, _| Err(CodecError::TooLarge),
-        ),
-        Err(Error::Codec(CodecError::TooLarge))
+        rx.receive(now, rx.binding(), &primary, &mut capture(&mut wire)),
+        Err(Error::Codec(CodecError::Malformed))
     ));
     let at = now + Duration::from_millis(10);
     rx.tick(at, &mut capture(&mut wire)).unwrap();

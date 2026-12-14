@@ -9,7 +9,7 @@ use std::{
 };
 
 use pulsebeam_core::{
-    fabric::wan::{OmissionRun, Window},
+    fabric::wan::Window,
     rtp_nack::{NackSchedule, Timing},
 };
 use pulsebeam_link::{
@@ -432,27 +432,6 @@ impl WanHost {
             .map_err(Error::from)
     }
 
-    fn prepare_projected(
-        &mut self,
-        now: Instant,
-        staged: Staged<Window>,
-        position: u64,
-        packet: &OwnedPacket,
-        omitted: Option<OmissionRun>,
-    ) -> Result<wan::Prepared, Error> {
-        let Some(omitted) = omitted else {
-            return self.prepare(now, staged, position, packet);
-        };
-        if staged.spec().purpose != Purpose::Live {
-            return Err(Error::Binding);
-        }
-        self.driver
-            .prepare_with(now.into_std(), staged, position, |codec, staged, dst| {
-                codec.encode_projected(staged.descriptor(), position, packet, omitted, dst)
-            })
-            .map_err(Error::from)
-    }
-
     pub(crate) fn poll(&mut self, now: Instant) -> Result<(), Error> {
         let socket = &mut self.socket;
         let result = self.driver.tick(now.into_std(), &mut |destination, bytes| {
@@ -673,23 +652,12 @@ impl WanHost {
         ecn: Option<wan::Ecn>,
     ) -> Result<(), Error> {
         let socket = &mut self.socket;
-        let receives = &self.receives;
-        let warm = &self.warm;
-        let received = self.driver.receive_with_decoder(
+        let received = self.driver.receive_with_ecn(
             now.into_std(),
             binding,
             bytes,
             ecn,
             &mut |destination, payload| send(socket, destination, payload, false),
-            |codec, ticket, plaintext| {
-                let selected = ticket.spec().purpose == Purpose::Live
-                    && (receives.get(&ticket.spec().ssrc).is_some_and(|route| {
-                        route.window == ticket && route.domain == InputDomain::Protected
-                    }) || warm
-                        .get(&ticket.spec().ssrc)
-                        .is_some_and(|route| route.window == ticket));
-                codec.decode_live(ticket.descriptor(), plaintext, selected)
-            },
         );
         self.sync_lease(now);
         match received {
@@ -873,7 +841,7 @@ impl WanHost {
 
     fn deliver(
         &mut self,
-        image: wan::Received<(OwnedPacket, Option<OmissionRun>), Window>,
+        image: wan::Received<OwnedPacket, Window>,
         observed: ReceiveTime,
         now: Instant,
     ) {
@@ -886,7 +854,7 @@ impl WanHost {
             warm.deliver(now, image);
             return;
         }
-        let (packet, omitted) = image.packet;
+        let packet = image.packet;
         let Some(arrival) = self.origin.checked_add(std::time::Duration::from_nanos(
             observed.monotonic.as_nanos(),
         )) else {
@@ -927,7 +895,6 @@ impl WanHost {
                 cutoff,
                 expires: deadline,
                 capture,
-                omitted,
             };
             let primary =
                 crate::fabric::Packet::imported(packet.clone(), image.position, arrival, parent);
@@ -976,7 +943,7 @@ impl WanHost {
                     }
                 }
                 if route.domain == InputDomain::Protected {
-                    tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, ?omitted, "protected viewer authenticated");
+                    tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, "protected viewer authenticated");
                 }
                 let capture = route
                     .timing

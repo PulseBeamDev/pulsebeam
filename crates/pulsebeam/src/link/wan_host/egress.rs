@@ -192,7 +192,7 @@ pub(super) struct Media {
 }
 
 enum MediaMode {
-    Live(Option<OmissionRun>),
+    Live,
     Rtx(Box<wan::Repair<Window>>),
 }
 
@@ -453,17 +453,16 @@ impl SendFixture {
         }
     }
 
-    pub(crate) fn take(&mut self) -> Option<(u64, Option<OmissionRun>)> {
-        self.take_packet()
-            .map(|(position, omitted, _)| (position, omitted))
+    pub(crate) fn take(&mut self) -> Option<u64> {
+        self.take_packet().map(|(position, _)| position)
     }
 
-    pub(crate) fn take_packet(&mut self) -> Option<(u64, Option<OmissionRun>, OwnedPacket)> {
+    pub(crate) fn take_packet(&mut self) -> Option<(u64, OwnedPacket)> {
         let media = self.receiver.try_recv().ok()?;
-        let MediaMode::Live(omitted) = media.mode else {
+        let MediaMode::Live = media.mode else {
             return None;
         };
-        Some((media.position, omitted, media.packet))
+        Some((media.position, media.packet))
     }
 }
 
@@ -570,15 +569,6 @@ impl WanTx {
         }
     }
 
-    pub(crate) fn accommodates_omission<P: AsRef<[u8]>, E: AsRef<[u8]>>(
-        &self,
-        position: u64,
-        packet: &pulsebeam_core::fabric::FabricPacket<P, E>,
-        run: OmissionRun,
-    ) -> bool {
-        self.purpose == Purpose::Live && self.window.accommodates_omission(position, packet, run)
-    }
-
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn try_send(
         &self,
@@ -587,7 +577,7 @@ impl WanTx {
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
-        self.try_send_projected(now, deadline, Some(deadline), position, packet, None)
+        self.enqueue_live(now, deadline, Some(deadline), position, packet)
     }
 
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
@@ -623,14 +613,13 @@ impl WanTx {
         now: Instant,
         packet: &crate::fabric::Packet,
         position: u64,
-        omitted: Option<OmissionRun>,
     ) -> bool {
         let Ok(sequence) = u32::try_from(position & u64::from(u32::MAX)) else {
             return false;
         };
         self.accepts_live(now, packet)
             && packet.live_deadline().is_some_and(|deadline| {
-                self.try_send_projected(
+                self.enqueue_live(
                     now,
                     deadline,
                     packet.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME),
@@ -639,26 +628,20 @@ impl WanTx {
                         .image
                         .clone()
                         .with_position(sequence, packet.image.header().timestamp),
-                    omitted,
                 )
             })
     }
 
-    pub(super) fn try_send_projected(
+    pub(super) fn enqueue_live(
         &self,
         now: Instant,
         deadline: Instant,
         repair_until: Option<Instant>,
         position: u64,
         packet: OwnedPacket,
-        omitted: Option<OmissionRun>,
     ) -> bool {
         let deadline = deadline.min(self.expires());
-        if deadline <= now
-            || !self.is_live()
-            || !self.covers(position)
-            || (omitted.is_some() && self.purpose != Purpose::Live)
-        {
+        if deadline <= now || !self.is_live() || !self.covers(position) {
             return false;
         }
         let queued = self
@@ -672,7 +655,7 @@ impl WanTx {
                 queued_at: now,
                 position,
                 packet,
-                mode: MediaMode::Live(omitted),
+                mode: MediaMode::Live,
                 repair_until: repair_until.filter(|_| self.purpose == Purpose::Live),
             })
             .is_ok();
@@ -902,11 +885,11 @@ impl Egress {
     }
 
     fn enqueue(&mut self, class: Class, media: Media) -> bool {
-        let (omitted, extra) = match media.mode {
-            MediaMode::Live(omitted) => (omitted, 0),
-            MediaMode::Rtx(_) => (None, size_of::<u16>()),
+        let extra = match media.mode {
+            MediaMode::Live => 0,
+            MediaMode::Rtx(_) => size_of::<u16>(),
         };
-        let Ok(bytes) = Window::protected_len(&media.packet, omitted) else {
+        let Ok(bytes) = Window::protected_len(&media.packet) else {
             return false;
         };
         self.queued.push(
@@ -1280,7 +1263,7 @@ impl WanHost {
                 queued_at: now,
                 position,
                 packet: image.clone(),
-                mode: MediaMode::Live(None),
+                mode: MediaMode::Live,
                 repair_until: None,
             })
         } else {
@@ -1454,9 +1437,7 @@ impl WanHost {
                 };
                 let ticket = route.route;
                 let prepared = match media.mode {
-                    MediaMode::Live(omitted) => {
-                        self.prepare_projected(now, ticket, media.position, &media.packet, omitted)
-                    }
+                    MediaMode::Live => self.prepare(now, ticket, media.position, &media.packet),
                     MediaMode::Rtx(request) => {
                         if request.primary() != ticket {
                             continue;

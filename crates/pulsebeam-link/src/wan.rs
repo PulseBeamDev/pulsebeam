@@ -474,18 +474,6 @@ where
     where
         C: Codec<P, Window = W>,
     {
-        self.prepare_with(now, staged, position, |codec, window, dst| {
-            codec.encode(window.descriptor(), position, packet, dst)
-        })
-    }
-
-    pub fn prepare_with(
-        &mut self,
-        now: Instant,
-        staged: Staged<W>,
-        position: u64,
-        encode: impl FnOnce(&C, Staged<W>, &mut [u8]) -> Result<usize, CodecError>,
-    ) -> Result<Prepared, Error> {
         let spec = staged.spec();
         if spec.direction != Direction::Send
             || self.windows.get(&(spec.direction, spec.ssrc)) != Some(&staged)
@@ -493,7 +481,9 @@ where
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
-        let written = encode(&self.codec, staged, &mut bytes)?;
+        let written = self
+            .codec
+            .encode(staged.descriptor(), position, packet, &mut bytes)?;
         let plaintext = bytes.get(..written).ok_or(CodecError::TooLarge)?;
         self.session
             .prepare_media(now, staged.route, position, plaintext)
@@ -548,22 +538,6 @@ where
     where
         C: Codec<P, Window = W>,
     {
-        self.receive_with_decoder(now, binding, bytes, ecn, send, |codec, window, bytes| {
-            codec.decode(window.descriptor(), bytes)
-        })
-    }
-
-    /// Select a decoder using the exact activated ticket, after authentication.
-    /// Hop metadata can be returned with the packet without becoming packet data.
-    pub fn receive_with_decoder<P>(
-        &mut self,
-        now: Instant,
-        binding: Binding,
-        bytes: &[u8],
-        ecn: Option<Ecn>,
-        send: &mut Send<'_>,
-        decode: impl FnOnce(&C, Staged<W>, &[u8]) -> Result<(u64, P), CodecError>,
-    ) -> Result<Option<Ingress<P, W>>, Error> {
         if binding != self.binding {
             return Ok(None);
         }
@@ -607,7 +581,8 @@ where
                     .copied()
                     .filter(|route| route.route == opened.window)
                     .ok_or(Error::Scope)?;
-                let (position, packet) = decode(&self.codec, route, &opened.plaintext)?;
+                let (position, packet) =
+                    self.codec.decode(route.descriptor(), &opened.plaintext)?;
                 if position != opened.position {
                     return Err(Error::Scope);
                 }

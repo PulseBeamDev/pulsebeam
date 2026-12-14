@@ -211,7 +211,7 @@ impl Playout {
             }
         } else {
             let start = previous?.checked_add(1)?;
-            let end = packet.omission_start().max(start);
+            let end = packet.position;
             if start < end {
                 output = next.checked_add(end.checked_sub(start)?)?;
                 let paired = prior.and_then(|old| {

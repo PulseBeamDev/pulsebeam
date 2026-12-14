@@ -400,8 +400,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         std::sync::Arc::<[u8]>::from([0x65, 1, 2, 3]),
     )
     .unwrap();
-    let omitted = OmissionRun::new(2);
-    let protected_len = Window::protected_len(&packet, omitted).unwrap();
+    let protected_len = Window::protected_len(&packet).unwrap();
     assert!(
         onward
             .protection_funding(
@@ -414,9 +413,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
             .is_some()
     );
     assert_eq!(downstream_receive.last_media_at(now), None);
-    let prepared = left
-        .prepare_projected(now, sender, position, &packet, omitted)
-        .unwrap();
+    let prepared = left.prepare(now, sender, position, &packet).unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, prepared).await,
         Submission::Accepted { .. }
@@ -695,7 +692,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     {
         let position = start | delta;
         let original = packet(sequence, payload).unwrap();
-        assert_eq!(Window::protected_len(&original, None), Ok(sealed_len));
+        assert_eq!(Window::protected_len(&original), Ok(sealed_len));
         assert!(sealed_len + 40 + 8 <= 1280);
         let prepared = left.prepare(now, sender, position, &original).unwrap();
         assert_eq!(prepared.wire_len(), sealed_len);
@@ -755,7 +752,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     assert!(activity.observed());
     let oversize = packet(0x18003, 1205).unwrap();
     assert_eq!(
-        Window::protected_len(&oversize, None),
+        Window::protected_len(&oversize),
         Err(pulsebeam_core::fabric::WireError::Oversize)
     );
     assert!(left.prepare(now, sender, start + 3, &oversize).is_err());
@@ -1037,7 +1034,7 @@ async fn selected_vp9_uses_the_full_plaintext_budget_without_hop_metadata() {
         vec![1; 1196].into(),
     )
     .unwrap();
-    assert_eq!(Window::protected_len(&packet, None), Ok(1232));
+    assert_eq!(Window::protected_len(&packet), Ok(1232));
     let prepared = left.prepare(now, sender, position, &packet).unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, prepared).await,

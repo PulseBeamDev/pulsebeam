@@ -5,16 +5,15 @@
 //! selects the profile, SSRC, aligned 32,768-position window and allowed RTP
 //! extensions. The header has V=2, P=0, CC=0, optional X, M, fixed profile PT,
 //! low sequence bits, timestamp and SSRC. Fields are big-endian. An RFC 8285 block
-//! uses ascending IDs 2–9 and minimum zero padding. A protected H264 base leg
-//! may append a hop-only omission run at ID 10. The full RTP plaintext is
-//! limited to 1,216 bytes before the 16-byte SRTP tag. No format sniffing.
+//! uses ascending IDs 2–9 and minimum zero padding. The projected sequence is
+//! the RTP sequence. Plaintext is at most 1,216 bytes before the 16-byte SRTP tag.
 //!
 //! Association authorization, SRTP, DATA record projection and DD context are
 //! caller-owned. The literal vectors in `wan/tests.rs` pin this layout.
 //!
 //! [rfc]: https://github.com/PulseBeamDev/pulsebeam/issues/275
 
-use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
     BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_GCM_RTP_BYTES, Profile,
@@ -31,7 +30,6 @@ pub const WINDOW_TUPLE_BYTES: usize = 17;
 pub const WINDOW_REVISION: u8 = 2;
 const RTX_PT_OFFSET: u8 = 8;
 const GCM_TAG_BYTES: usize = 16;
-const OMISSION_ID: u8 = 10;
 
 fn primary_budget(profile: Profile) -> usize {
     // DATA has one managed envelope across lanes, including the RTX OSN.
@@ -50,40 +48,6 @@ fn check_size(
     (len <= primary_budget(profile))
         .then_some(len)
         .ok_or(WireError::Oversize)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OmissionRun(NonZeroU8);
-
-impl OmissionRun {
-    pub const MAX: u8 = 16;
-
-    pub fn new(count: u8) -> Option<Self> {
-        NonZeroU8::new(count)
-            .filter(|count| count.get() <= Self::MAX)
-            .map(Self)
-    }
-
-    pub fn positions(self, carrier: u64) -> Option<std::ops::Range<u64>> {
-        Some(carrier.checked_sub(u64::from(self.0.get()))?..carrier)
-    }
-
-    fn fits(self, window: Window, carrier: u64) -> bool {
-        window.profile == Profile::H264
-            && window.emission & ExtensionKind::DependencyDescriptor.bit() != 0
-            && window.contains(carrier)
-            && self
-                .positions(carrier)
-                .is_some_and(|range| window.contains(range.start))
-    }
-
-    fn element(self, form: Form) -> ([u8; 3], usize) {
-        let count = self.0.get();
-        match form {
-            Form::One => ([OMISSION_ID << 4, count, 0], 2),
-            Form::Two => ([OMISSION_ID, 1, count], 3),
-        }
-    }
 }
 
 /// Immutable wire facts for one installed forward or repair window. The owner
@@ -255,23 +219,6 @@ impl Window {
 
     /// Decode one authenticated RTP plaintext under the exact window binding.
     pub fn decode(self, bytes: &[u8]) -> Result<(u64, BorrowedPacket<'_>), WireError> {
-        self.decode_inner(bytes, false)
-            .map(|(position, packet, _)| (position, packet))
-    }
-
-    /// Only for a forward window whose receiver explicitly selected projection.
-    pub fn decode_projected(
-        self,
-        bytes: &[u8],
-    ) -> Result<(u64, BorrowedPacket<'_>, Option<OmissionRun>), WireError> {
-        self.decode_inner(bytes, true)
-    }
-
-    fn decode_inner(
-        self,
-        bytes: &[u8],
-        allow_omission: bool,
-    ) -> Result<(u64, BorrowedPacket<'_>, Option<OmissionRun>), WireError> {
         if bytes.len() > primary_budget(self.profile) {
             return Err(WireError::Oversize);
         }
@@ -300,7 +247,7 @@ impl Window {
         if pt & 0x7f != self.payload_types()[0] {
             return Err(WireError::PayloadType);
         }
-        let (form, optional, omission, payload) = if *first == 0x90 {
+        let (form, optional, payload) = if *first == 0x90 {
             let [a, b, c, d, rest @ ..] = body else {
                 return Err(WireError::ExtensionLayout);
             };
@@ -309,13 +256,9 @@ impl Window {
             let (block, payload) = rest
                 .split_at_checked(block_len)
                 .ok_or(WireError::ExtensionLayout)?;
-            let (optional, omission) = self.optional_bytes(form, block, allow_omission)?;
-            if omission.is_some_and(|run| !run.fits(self, position)) {
-                return Err(WireError::Window);
-            }
-            (form, optional, omission, payload)
+            (form, self.optional_bytes(form, block)?, payload)
         } else {
-            (Form::One, &[][..], None, body)
+            (Form::One, &[][..], body)
         };
         Profile::validate_payload(payload.len())?;
         let protected = bytes.len().saturating_add(GCM_TAG_BYTES);
@@ -335,8 +278,19 @@ impl Window {
                 source_protected_bytes: None,
                 wan_received_bytes,
             },
-            omission,
         ))
+    }
+
+    /// Complete UDP payload size including the SRTP authentication tag.
+    pub fn protected_len<P: AsRef<[u8]>, E: AsRef<[u8]>>(
+        packet: &FabricPacket<P, E>,
+    ) -> Result<usize, WireError> {
+        Ok(check_size(
+            packet.header().profile,
+            packet.optional.as_ref().len(),
+            packet.payload().len(),
+        )?
+        .saturating_add(GCM_TAG_BYTES))
     }
 
     /// Serialize a primary RTP image. SRTP index ownership is separate.
@@ -344,64 +298,6 @@ impl Window {
         self,
         position: u64,
         packet: &FabricPacket<P, E>,
-        output: &mut [u8],
-    ) -> Result<usize, WireError> {
-        self.write_inner(position, packet, None, output)
-    }
-
-    /// Complete UDP payload size after the fixed SRTP authentication tag.
-    /// This does not replace the encoder's window and packet validation.
-    pub fn protected_len<P: AsRef<[u8]>, E: AsRef<[u8]>>(
-        packet: &FabricPacket<P, E>,
-        run: Option<OmissionRun>,
-    ) -> Result<usize, WireError> {
-        let optional_len = packet
-            .optional
-            .as_ref()
-            .len()
-            .saturating_add(run.map_or(0, |run| run.element(packet.form).1));
-        Ok(check_size(
-            packet.header().profile,
-            optional_len,
-            packet.payload().len(),
-        )?
-        .saturating_add(GCM_TAG_BYTES))
-    }
-
-    pub fn accommodates_omission<P: AsRef<[u8]>, E: AsRef<[u8]>>(
-        self,
-        position: u64,
-        packet: &FabricPacket<P, E>,
-        run: OmissionRun,
-    ) -> bool {
-        let optional = packet.optional.as_ref();
-        run.fits(self, position)
-            && !optional.is_empty()
-            && self.allows_form(packet.form)
-            && check_size(
-                self.profile,
-                optional.len().saturating_add(run.element(packet.form).1),
-                packet.payload().len(),
-            )
-            .is_ok()
-    }
-
-    /// Only for a forward window whose receiver explicitly selected projection.
-    pub fn write_projected<P: AsRef<[u8]>, E: AsRef<[u8]>>(
-        self,
-        position: u64,
-        packet: &FabricPacket<P, E>,
-        run: OmissionRun,
-        output: &mut [u8],
-    ) -> Result<usize, WireError> {
-        self.write_inner(position, packet, Some(run), output)
-    }
-
-    fn write_inner<P: AsRef<[u8]>, E: AsRef<[u8]>>(
-        self,
-        position: u64,
-        packet: &FabricPacket<P, E>,
-        run: Option<OmissionRun>,
         output: &mut [u8],
     ) -> Result<usize, WireError> {
         let header = packet.header();
@@ -415,14 +311,7 @@ impl Window {
         for ext in packet.extensions() {
             self.check_extension(ext.kind as u8, ext.value)?;
         }
-        let (element, element_len) = match run {
-            Some(run) if run.fits(self, position) && !optional.is_empty() => {
-                run.element(packet.form)
-            }
-            Some(_) => return Err(WireError::Window),
-            None => ([0; 3], 0),
-        };
-        let optional_len = optional.len().saturating_add(element_len);
+        let optional_len = optional.len();
         if optional_len > 0 && !self.allows_form(packet.form) {
             return Err(WireError::ExtensionLayout);
         }
@@ -462,13 +351,7 @@ impl Window {
             let (dst, pad) = body
                 .split_at_mut_checked(optional_len)
                 .ok_or(WireError::OutputTooSmall)?;
-            let (canonical, hop) = dst.split_at_mut(optional.len());
-            canonical.copy_from_slice(optional);
-            hop.copy_from_slice(
-                element
-                    .get(..element_len)
-                    .ok_or(WireError::ExtensionLayout)?,
-            );
+            dst.copy_from_slice(optional);
             pad.fill(0);
         }
         payload_out.copy_from_slice(payload);
@@ -484,39 +367,19 @@ impl Window {
             != 0
     }
 
-    fn optional_bytes(
-        self,
-        form: Form,
-        block: &[u8],
-        allow_omission: bool,
-    ) -> Result<(&[u8], Option<OmissionRun>), WireError> {
+    fn optional_bytes(self, form: Form, block: &[u8]) -> Result<&[u8], WireError> {
         if !self.allows_form(form) {
             return Err(WireError::ExtensionLayout);
         }
         let mut rest = block;
         let mut last = 1;
         let mut needs_two = false;
-        let mut omission = None;
-        let mut canonical_len = 0;
-        // Accepted canonical IDs strictly raise `last` in 2..=9, so there
-        // are at most eight canonical steps. A ninth step can only be ID 10,
-        // after which no element can follow. `rest` shrinks by a complete
-        // element each step; its only legal tail is minimal zero padding.
         while rest.first().is_some_and(|byte| *byte != 0) {
             let (id, value, next) = form.read_element(rest)?;
-            if id <= last || omission.is_some() {
+            if id <= last {
                 return Err(WireError::ExtensionLayout);
             }
-            if allow_omission && id == OMISSION_ID && last != 1 {
-                let [count] = value else {
-                    return Err(WireError::ExtensionLayout);
-                };
-                omission = Some(OmissionRun::new(*count).ok_or(WireError::ExtensionLayout)?);
-                rest = next;
-                continue;
-            }
             self.check_extension(id, value)?;
-            canonical_len = block.len().saturating_sub(next.len());
             needs_two |= value.len() > 16;
             last = id;
             rest = next;
@@ -528,10 +391,9 @@ impl Window {
         {
             return Err(WireError::ExtensionLayout);
         }
-        let canonical = block
-            .get(..canonical_len)
-            .ok_or(WireError::ExtensionLayout)?;
-        Ok((canonical, omission))
+        block
+            .get(..block.len().saturating_sub(rest.len()))
+            .ok_or(WireError::ExtensionLayout)
     }
 
     fn check_extension(self, id: u8, value: &[u8]) -> Result<(), WireError> {

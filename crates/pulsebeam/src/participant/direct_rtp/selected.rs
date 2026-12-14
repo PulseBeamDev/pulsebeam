@@ -585,7 +585,6 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                     cutoff: tx.cutoff().unwrap(),
                     expires: now + crate::route::fabric::local::MAX_AGE,
                     capture: None,
-                    omitted: None,
                 },
             )
             .into(),

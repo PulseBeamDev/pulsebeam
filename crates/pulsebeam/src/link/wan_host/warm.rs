@@ -141,33 +141,26 @@ impl Active {
         .then_some((self.window, &mut self.last_pli))
     }
 
-    pub(super) fn deliver(
-        &mut self,
-        now: Instant,
-        image: wan::Received<(OwnedPacket, Option<OmissionRun>), Window>,
-    ) {
+    pub(super) fn deliver(&mut self, now: Instant, image: wan::Received<OwnedPacket, Window>) {
         if self.live(now) {
             self.status.send_replace(Status::Active {
                 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
                 last_media_at: Some(now),
             });
-            let (packet, omitted) = image.packet;
-            tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, ?omitted, "protected relay authenticated");
+            let packet = image.packet;
+            tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, "protected relay authenticated");
             if let Some(output) = &self.output {
                 let expiry = Instant::from_std(image.expires);
                 let deadline = now
                     .checked_add(crate::route::fabric::local::MAX_AGE)
                     .map_or(expiry, |fresh| fresh.min(expiry));
-                let omitted = omitted
-                    .filter(|&run| output.accommodates_omission(image.position, &packet, run));
-                output.try_send_projected(
+                output.enqueue_live(
                     now,
                     deadline,
                     now.checked_add(MAX_REPAIR_LIFETIME)
                         .map(|limit| limit.min(expiry)),
                     image.position,
                     packet,
-                    omitted,
                 );
             }
         }
