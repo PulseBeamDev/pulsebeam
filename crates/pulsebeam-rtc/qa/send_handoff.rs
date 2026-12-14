@@ -102,7 +102,7 @@ fn accounting(rtc: &RtcConnection) -> Accounting {
         flight: rtc.commit.history.controller_inputs().bytes_in_flight,
         pacing_charge,
         next_twcc,
-        primary_index: rtc.rtp_egress_progress(MID, None).unwrap().0,
+        primary_index: rtc.rtp_egress_progress(MID, None).unwrap().primary,
         sender_packets: sender.transmitted_packets,
         sender_payload_bytes: sender.transmitted_payload_bytes,
     }

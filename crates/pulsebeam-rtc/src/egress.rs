@@ -515,9 +515,13 @@ impl MediaEgress {
         &self,
         mid: &str,
         primary: Option<u32>,
-    ) -> Option<(Option<u64>, Option<u64>)> {
+    ) -> Option<crate::RtpEgressProgress> {
         let sender = self.sender_description(mid, primary)?;
-        Some((sender.highest_sequence, sender.highest_sender_report))
+        Some(crate::RtpEgressProgress {
+            sender: sender.facts.id,
+            primary: sender.highest_sequence,
+            sender_report: sender.highest_sender_report,
+        })
     }
 
     pub(crate) fn plaintext_rtp_sizes(

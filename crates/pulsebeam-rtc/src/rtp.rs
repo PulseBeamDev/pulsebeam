@@ -88,6 +88,14 @@ impl BoundedRtp {
     };
 }
 
+/// Sender identity and transmitted high-water marks within this connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RtpEgressProgress {
+    pub sender: crate::SenderId,
+    pub primary: Option<u64>,
+    pub sender_report: Option<u64>,
+}
+
 /// Adapter-owned incarnation identity, never serialized into RTP or RTCP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaScope {

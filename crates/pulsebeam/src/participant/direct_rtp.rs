@@ -23,7 +23,7 @@ pub(super) struct Inbox {
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
     held: Option<Delivery>,
-    pictures: BTreeMap<Mid, selected::Picture>,
+    pictures: BTreeMap<pulsebeam_rtc::SenderId, selected::Picture>,
     wake: Waker,
 }
 
@@ -31,24 +31,17 @@ pub(super) struct Binding {
     pub(super) authority: Match,
     pub(super) output: Output,
     pub(super) reported: bool,
+    pub(super) dependency_descriptors: bool,
+    pub(super) selected: Option<Selector>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Output {
     Media {
         mid: Mid,
-        dependency_descriptors: bool,
-        selected: Option<Selector>,
+        sender: pulsebeam_rtc::SenderId,
     },
     Data(pulsebeam_rtc::RtpDataChannel),
-}
-
-impl Output {
-    fn encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {
-        match self {
-            Self::Media { selected, .. } => selected.as_ref().map(|selector| selector.encoding),
-            Self::Data(_) => None,
-        }
-    }
 }
 
 impl Inbox {
@@ -83,7 +76,7 @@ impl Inbox {
             let grant = binding.authority.grant();
             grant.publication() == publication
                 && grant.target().receiver == receiver
-                && binding.output.encoding() == encoding
+                && binding.selected.as_ref().map(|selector| selector.encoding) == encoding
         })
     }
 
@@ -109,13 +102,13 @@ impl Inbox {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
-        if let Output::Media { mid, .. } = &binding.output
+        if let Output::Media { sender, .. } = &binding.output
             && self
                 .pictures
-                .get(mid)
+                .get(sender)
                 .is_some_and(|picture| picture.authority == id)
         {
-            self.pictures.remove(mid);
+            self.pictures.remove(sender);
         }
         Some((scope(id), binding.output))
     }
@@ -158,21 +151,20 @@ impl Inbox {
                         .map_or(arrival, |due| arrival.min(due)),
                 );
             }
-            let (mid, dependency_descriptors, selected) = match &mut binding.output {
-                Output::Media {
-                    mid,
-                    dependency_descriptors,
-                    selected,
-                } => (*mid, *dependency_descriptors, selected),
+            let (mid, sender) = match binding.output {
+                Output::Media { mid, sender } if owner.direct_sender_installed(mid, sender) => {
+                    (mid, sender)
+                }
+                Output::Media { .. } => continue,
                 Output::Data(writer) => {
-                    owner.write_direct_rtp_data(*writer, &delivery.packet.image);
+                    owner.write_direct_rtp_data(writer, &delivery.packet.image);
                     continue;
                 }
             };
-            if let Some(selector) = selected {
+            if let Some(selector) = &mut binding.selected {
                 selected::deliver(
                     owner,
-                    (mid, &binding.authority),
+                    (mid, sender, &binding.authority),
                     selector,
                     &mut self.pictures,
                     delivery,
@@ -181,7 +173,7 @@ impl Inbox {
                 );
                 continue;
             }
-            let dd = if dependency_descriptors {
+            let dd = if binding.dependency_descriptors {
                 if delivery
                     .dd
                     .as_ref()

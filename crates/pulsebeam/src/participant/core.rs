@@ -1026,14 +1026,14 @@ impl Connection {
 
     pub(crate) fn attach_fabric_rtp_output(
         &mut self,
-        leg: SenderLeg,
+        mut leg: SenderLeg,
         source: SourceMetadata,
     ) -> bool {
         let output = leg.output();
         if !self.fabric_io_authorized()
             || self.media_egress.len() >= crate::route::fabric::local::MAX_BRANCHES
             || self.media_egress.contains_key(&output.mid)
-            || !self.transport.fabric_rtp_sender_is_fresh(output)
+            || self.transport.bind_fabric_sender(&mut leg).is_none()
         {
             return false;
         }
@@ -1126,8 +1126,9 @@ impl Connection {
         use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
         use pulsebeam_core::fabric::ExtensionKind;
         let profile = emission.profile();
-        if let Some(output) = self.media_egress.get(&mid) {
-            return output.leg.output().primary == Some(primary);
+        if let Some(output) = self.media_egress.get_mut(&mid) {
+            return output.leg.output().primary == Some(primary)
+                && self.transport.bind_fabric_sender(&mut output.leg).is_some();
         }
         let Some(form) = self.transport.local_rtp_output_form(mid, primary) else {
             return false;
@@ -1228,11 +1229,13 @@ impl Connection {
         let publication = grant.publication();
         let receiver = grant.target().receiver;
         use super::direct_rtp::{Output, Selector};
-        let output = if let Some(writer) = self.direct_native_data_output(&grant, source) {
+        let (output, dependency_descriptors) = if let Some(writer) =
+            self.direct_native_data_output(&grant, source)
+        {
             if selected_encoding.is_some() {
                 return false;
             }
-            Output::Data(writer)
+            (Output::Data(writer), false)
         } else {
             let endpoint = if receiver.is_some() {
                 self.direct_native_rtp_output(&grant, emission.profile())
@@ -1245,24 +1248,26 @@ impl Connection {
             if !self.bind_rtp_output(mid, primary, emission, selected_encoding.is_some(), true) {
                 return false;
             }
-            Output::Media {
-                mid,
-                selected: selected_encoding.map(Selector::new),
-                dependency_descriptors: emission.carries_video_dd()
-                    && self
-                        .media_egress
-                        .get(&mid)
-                        .is_some_and(|output| output.leg.has_dependency_descriptors()),
-            }
+            let Some(installed) = self.media_egress.get(&mid) else {
+                return false;
+            };
+            let Some(sender) = installed.leg.sender() else {
+                return false;
+            };
+            (
+                Output::Media { mid, sender },
+                emission.carries_video_dd() && installed.leg.has_dependency_descriptors(),
+            )
         };
-        if let Some(authority) = self
+        if let Some(binding) = self
             .direct_rtp
             .as_ref()
             .and_then(|inbox| inbox.binding(publication, receiver, selected_encoding))
-            .map(|binding| binding.authority.clone())
         {
             use crate::fabric::InstallState;
-            if authority.covers(source, &grant)
+            let authority = binding.authority.clone();
+            if binding.output == output
+                && authority.covers(source, &grant)
                 && matches!(
                     authority.install_state(),
                     InstallState::Installed | InstallState::Pending
@@ -1295,6 +1300,8 @@ impl Connection {
         inbox.install(super::direct_rtp::Binding {
             authority,
             output,
+            dependency_descriptors,
+            selected: selected_encoding.map(Selector::new),
             reported: false,
         });
         true
@@ -1396,6 +1403,16 @@ impl Connection {
         (source.matches(encoding.primary, encoding.rid)
             && self.direct_selected_allows(mid, publication, encoding, target, false))
         .then_some(target)
+    }
+
+    pub(super) fn direct_sender_installed(
+        &self,
+        mid: Mid,
+        sender: pulsebeam_rtc::SenderId,
+    ) -> bool {
+        self.media_egress
+            .get(&mid)
+            .is_some_and(|output| output.leg.sender() == Some(sender))
     }
 
     pub(super) fn direct_selected_active(

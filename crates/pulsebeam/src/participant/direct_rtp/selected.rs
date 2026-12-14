@@ -144,9 +144,9 @@ impl Picture {
 
 pub(super) fn deliver(
     owner: &mut Connection,
-    (mid, authority): (Mid, &Match),
+    (mid, sender, authority): (Mid, pulsebeam_rtc::SenderId, &Match),
     selector: &mut Selector,
-    pictures: &mut std::collections::BTreeMap<Mid, Picture>,
+    pictures: &mut std::collections::BTreeMap<pulsebeam_rtc::SenderId, Picture>,
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
@@ -178,7 +178,7 @@ pub(super) fn deliver(
                     || dd.is_some_and(|dd| dd.qualified.structure_origin != active.origin)
             })
     });
-    let picture = pictures.get_mut(&mid);
+    let picture = pictures.get_mut(&sender);
     let belongs = picture
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
@@ -186,13 +186,13 @@ pub(super) fn deliver(
         let Some(expires) = delivery.packet.live_deadline() else {
             return;
         };
-        pictures.insert(mid, Picture::start(delivery, expires));
+        pictures.insert(sender, Picture::start(delivery, expires));
     } else if belongs {
         let Some(entry) = picture else {
             return;
         };
         if desired.is_none() || !entry.push(delivery) {
-            pictures.remove(&mid);
+            pictures.remove(&sender);
             authority.request_refresh();
             return;
         }
@@ -257,10 +257,10 @@ pub(super) fn deliver(
         return;
     }
 
-    if !pictures.get(&mid).is_some_and(Picture::complete) {
+    if !pictures.get(&sender).is_some_and(Picture::complete) {
         return;
     }
-    let Some(entry) = pictures.remove(&mid) else {
+    let Some(entry) = pictures.remove(&sender) else {
         return;
     };
     let omitted = selector.active.as_ref().map_or(0, |active| active.omitted);

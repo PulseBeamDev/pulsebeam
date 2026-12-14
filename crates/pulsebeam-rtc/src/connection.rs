@@ -458,7 +458,7 @@ impl RtcConnection {
         &self,
         mid: &str,
         primary: Option<u32>,
-    ) -> Option<(Option<u64>, Option<u64>)> {
+    ) -> Option<crate::RtpEgressProgress> {
         self.egress.progress(mid, primary)
     }
 
@@ -2197,7 +2197,7 @@ mod tests {
                 .connection
                 .rtp_egress_progress(&mid, None)
                 .unwrap()
-                .0,
+                .primary,
             Some(100)
         );
         assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 1);
@@ -2220,7 +2220,7 @@ mod tests {
                 .connection
                 .rtp_egress_progress(&mid, None)
                 .unwrap()
-                .0,
+                .primary,
             Some(201)
         );
         assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 3);

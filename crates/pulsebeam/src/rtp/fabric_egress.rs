@@ -84,7 +84,7 @@ pub struct OutputLeg {
 }
 
 struct WriteLayout<'a> {
-    leg: OutputLeg,
+    output: timeline::Projected,
     scope: MediaScope,
     replace_queued: bool,
     dd: Option<&'a [u8]>,
@@ -96,11 +96,17 @@ struct WriteLayout<'a> {
 #[derive(Clone)]
 pub struct SenderLeg {
     output: OutputLeg,
+    sender: Option<pulsebeam_rtc::SenderId>,
     hints: EndpointHints,
+    answer_fid: Option<[u32; 2]>,
+    projection: Projection,
+}
+
+#[derive(Clone)]
+pub(crate) struct Projection {
     timeline: timeline::Timeline<MediaScope>,
     dd: Option<OutputMapper<MediaScope>>,
     dd_reset: Option<(MediaScope, u64)>,
-    answer_fid: Option<[u32; 2]>,
     strict_dd: bool,
 }
 
@@ -134,12 +140,10 @@ impl SenderLeg {
     ) -> Self {
         Self {
             output,
+            sender: None,
             hints,
-            timeline,
-            dd: None,
-            dd_reset: None,
             answer_fid: None,
-            strict_dd: false,
+            projection: Projection::new(timeline),
         }
     }
 
@@ -150,7 +154,7 @@ impl SenderLeg {
     }
 
     pub(crate) fn with_required_dd_evidence(mut self, initial_frame: u16) -> Self {
-        self.strict_dd = true;
+        self.projection.strict_dd = true;
         self.with_dependency_descriptors(initial_frame)
     }
 
@@ -158,13 +162,33 @@ impl SenderLeg {
         self.output
     }
 
+    pub(crate) fn bind_sender(
+        &mut self,
+        rtc: &pulsebeam_rtc::RtcConnection,
+    ) -> Option<pulsebeam_rtc::RtpEgressProgress> {
+        let OutputLeg { mid, primary, .. } = self.output;
+        let progress = rtc.rtp_egress_progress(mid.as_str(), primary)?;
+        match self.sender {
+            Some(id) if id != progress.sender => return None,
+            Some(_) => (),
+            None if progress.primary.is_some() || progress.sender_report.is_some() => return None,
+            None => self.sender = Some(progress.sender),
+        }
+        Some(progress)
+    }
+
+    pub(crate) fn sender(&self) -> Option<pulsebeam_rtc::SenderId> {
+        self.sender
+    }
+
     pub(crate) fn has_dependency_descriptors(&self) -> bool {
-        self.dd.is_some()
+        self.projection.dd.is_some()
     }
 
     pub fn with_dependency_descriptors(mut self, initial_frame: u16) -> Self {
         if self.hints.dependency.is_some() {
-            self.dd
+            self.projection
+                .dd
                 .get_or_insert_with(|| OutputMapper::new(initial_frame));
         }
         self
@@ -212,7 +236,7 @@ impl SenderLeg {
         source: SourceMetadata,
         packets: impl ExactSizeIterator<Item = EntryPacket<'p>>,
     ) -> Result<(), AdmissionError> {
-        if !self.strict_dd
+        if !self.projection.strict_dd
             || packets.len() == 0
             || packets.len() > pulsebeam_rtc::RtcConnection::MAX_RTP_ADMISSION_BATCH
         {
@@ -279,35 +303,19 @@ impl SenderLeg {
             pulsebeam_rtc::BoundedRtp,
         ) -> Result<(), pulsebeam_rtc::WriteError>,
     ) -> Result<(), AdmissionError> {
-        let OutputLeg { mid, primary, .. } = self.output;
-        let replace_queued = self.changes_epoch(scope);
-        let (primary, sender_report) =
-            rtc.rtp_egress_progress(mid.as_str(), primary)
-                .ok_or(AdmissionError::Rtc(
-                    pulsebeam_rtc::WriteError::UnknownStream,
-                ))?;
-        let (output, next) = self
-            .timeline
-            .prepare(
-                scope,
-                timeline::Input {
-                    sequence: evidence.output_position,
-                    timestamp: packet.header().timestamp,
-                },
-                at,
-                timeline::Transmitted {
-                    primary,
-                    sender_report,
-                },
-                replace_queued,
-            )
-            .map_err(AdmissionError::Timeline)?;
+        let pulsebeam_rtc::RtpEgressProgress {
+            primary,
+            sender_report,
+            ..
+        } = self.bind_sender(rtc).ok_or(AdmissionError::Rtc(
+            pulsebeam_rtc::WriteError::UnknownStream,
+        ))?;
         if self.answer_fid.is_some()
-            && !self.strict_dd
+            && !self.projection.strict_dd
             && (evidence.mode != Mode::Whole
                 || !matches!(packet.header().profile, Profile::H264 | Profile::Av1)
                 || packet.header().profile == Profile::H264
-                    && (self.dd.is_some()
+                    && (self.projection.dd.is_some()
                         || packet
                             .extensions()
                             .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor)))
@@ -315,7 +323,7 @@ impl SenderLeg {
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidRtp));
         }
         let leg = self.output;
-        if self.strict_dd
+        if self.projection.strict_dd
             && (evidence.dd.is_none()
                 || evidence.mode == Mode::Whole && packet.header().profile != Profile::Vp9)
         {
@@ -323,21 +331,85 @@ impl SenderLeg {
                 output::Rejected::Bootstrap,
             ));
         }
-        let mut enqueue = |dd: Option<&[u8]>| {
-            let (write, policy) = self.hints.materialize_rtp(
-                rtc,
-                WriteLayout {
-                    leg,
-                    scope: scope.with_provenance(evidence.ingress),
-                    replace_queued,
-                    dd,
-                    marker: evidence.marker,
+        self.projection.admit(
+            at,
+            scope,
+            timeline::Transmitted {
+                primary,
+                sender_report,
+            },
+            packet.header().timestamp,
+            evidence,
+            |layout| {
+                let (write, policy) = self
+                    .hints
+                    .materialize_rtp(rtc, layout, source, leg, packet)?;
+                offer_write(rtc, write, policy)
+            },
+        )
+    }
+
+    pub(crate) fn projected_epoch(&self) -> Option<MediaScope> {
+        self.projection.timeline.committed_source()
+    }
+
+    pub(crate) fn changes_epoch(&self, scope: MediaScope) -> bool {
+        self.projection.changes_epoch(scope)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wire_budget(&mut self, max_wire_bytes: usize) {
+        self.output.max_wire_bytes = max_wire_bytes;
+    }
+}
+
+impl Projection {
+    pub(crate) fn new(timeline: timeline::Timeline<MediaScope>) -> Self {
+        Self {
+            timeline,
+            dd: None,
+            dd_reset: None,
+            strict_dd: false,
+        }
+    }
+
+    fn changes_epoch(&self, scope: MediaScope) -> bool {
+        self.timeline
+            .committed_source()
+            .is_some_and(|previous| previous != scope)
+    }
+
+    fn admit(
+        &mut self,
+        at: std::time::Instant,
+        scope: MediaScope,
+        transmitted: timeline::Transmitted,
+        timestamp: u32,
+        evidence: OutputEvidence,
+        mut write: impl FnMut(WriteLayout<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
+    ) -> Result<(), AdmissionError> {
+        let replace_queued = self.changes_epoch(scope);
+        let (output, next) = self
+            .timeline
+            .prepare(
+                scope,
+                timeline::Input {
+                    sequence: evidence.output_position,
+                    timestamp,
                 },
-                source,
+                at,
+                transmitted,
+                replace_queued,
+            )
+            .map_err(AdmissionError::Timeline)?;
+        let mut enqueue = |dd: Option<&[u8]>| {
+            write(WriteLayout {
                 output,
-                packet,
-            )?;
-            offer_write(rtc, write, policy)
+                scope: scope.with_provenance(evidence.ingress),
+                replace_queued,
+                dd,
+                marker: evidence.marker,
+            })
         };
         if let Some(mapper) = &mut self.dd {
             let reset = evidence
@@ -420,20 +492,6 @@ impl SenderLeg {
         }
         self.timeline = next;
         Ok(())
-    }
-
-    pub(crate) fn projected_epoch(&self) -> Option<MediaScope> {
-        self.timeline.committed_source()
-    }
-
-    pub(crate) fn changes_epoch(&self, scope: MediaScope) -> bool {
-        self.projected_epoch()
-            .is_some_and(|previous| previous != scope)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_wire_budget(&mut self, max_wire_bytes: usize) {
-        self.output.max_wire_bytes = max_wire_bytes;
     }
 }
 
@@ -540,14 +598,14 @@ impl EndpointHints {
         &self,
         rtc: &pulsebeam_rtc::RtcConnection,
         WriteLayout {
-            leg,
+            output,
             scope,
             replace_queued,
             dd,
             marker,
         }: WriteLayout<'_>,
         source: SourceMetadata,
-        output: timeline::Projected,
+        leg: OutputLeg,
         packet: &FabricPacket<P, E>,
     ) -> Result<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp), pulsebeam_rtc::WriteError>
     {

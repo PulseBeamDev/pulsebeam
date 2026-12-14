@@ -133,7 +133,7 @@ fn admitted_cut_replaces_only_uncommitted_writes() {
             .connection
             .rtp_egress_progress(&mid, None)
             .unwrap()
-            .0,
+            .primary,
         Some(100)
     );
     let replacement = rtp_write(source, 104);
@@ -173,7 +173,7 @@ fn admitted_cut_replaces_only_uncommitted_writes() {
             .connection
             .rtp_egress_progress(&mid, None)
             .unwrap()
-            .0,
+            .primary,
         Some(104)
     );
     assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 2);
@@ -239,7 +239,7 @@ fn deferred_rejection_leaves_a_media_hole_without_breaking_transport_feedback() 
             .connection
             .rtp_egress_progress(&mid, None)
             .unwrap()
-            .0,
+            .primary,
         Some(99)
     );
 

@@ -7,7 +7,7 @@ use crate::{DataChannelInstallation, DataMessage, RtcConnection, WriteError};
 
 /// A primary RTP scope on one installed unordered, zero-retransmit channel.
 /// It does not confer publication or subscription authority.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RtpDataChannel {
     installation: DataChannelInstallation,
     wire: BareRtp,

@@ -37,7 +37,7 @@ pub use bootstrap::{
     CONTROL_MID, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream, UdpRtpParameters, UdpRtpRole,
 };
 pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel, RtpDataPacket};
-pub use id::DataChannelId;
+pub use id::{DataChannelId, SenderId};
 pub use io::*;
 pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;
@@ -47,9 +47,9 @@ pub use pulsebeam_core::rtp_wire::{
 };
 pub use pulsebeam_transport::dtls_srtp::init_ice_entropy;
 pub use rtp::{
-    AuthenticatedRtp, BoundedRtp, MediaScope, RtpClockAnchor, RtpExtension, RtpExtensionForm,
-    RtpHeader, RtpPacket, RtpPayload, RtpReceiveBinding, RtpReceiveCodec, RtpReceiveExtension,
-    RtpReceiveFeedback, RtpWrite, SenderReport, SenderReportTime,
+    AuthenticatedRtp, BoundedRtp, MediaScope, RtpClockAnchor, RtpEgressProgress, RtpExtension,
+    RtpExtensionForm, RtpHeader, RtpPacket, RtpPayload, RtpReceiveBinding, RtpReceiveCodec,
+    RtpReceiveExtension, RtpReceiveFeedback, RtpWrite, SenderReport, SenderReportTime,
 };
 pub use sctp::{DataChannelInstallation, DataChannelInstallationState};
 pub use session::{

@@ -3850,10 +3850,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         let mut writer = DependencyDescriptorWriter::new();
         // Warm the real allocator over its measured DD window before accepting a picture.
         let fragments = if temporal { 2 } else { 3 };
-        for picture in 0..21_u32 {
+        let mut last_sequence: Option<u16> = None;
+        for picture in 0..23_u32 {
             let refused = picture < 19;
-            let cutoff = picture == 20;
-            let first = 100 + picture * fragments;
+            let cutoff = picture == 22;
+            let first = 100 + picture * fragments + u32::from(picture >= 21);
             tx.clock.monotonic += Duration::from_millis(90);
             path.receiver()
                 .media_egress
@@ -3893,6 +3894,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 );
                 flush_direct_video(&mut tx, &mut path, seq).await;
                 path.drive_fabric();
+                if picture == 21 && index == 0 {
+                    tx.clock.monotonic += crate::route::fabric::local::DD_REORDER_WAIT;
+                    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+                    path.drive_fabric();
+                }
                 rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
                 assert!(path.origin.poll_refresh(tx.clock.monotonic));
                 let (owner, mut sink) = path.origin.with_sink();
@@ -3914,7 +3920,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     );
                 }
                 path.receiver().drain_direct_rtp(rx.clock.monotonic);
-                if refused || !cutoff && !marker {
+                if refused || picture == 19 && !marker {
                     assert_eq!(
                         path.receiver().media_egress[&mid].leg.projected_epoch(),
                         None
@@ -3944,6 +3950,14 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     [0xff, 0, first.to_le_bytes()[0] + fragment]
                 );
                 assert_eq!(packet.header.marker, fragment == 1);
+                if let Some(previous) = last_sequence.replace(packet.header.sequence_number) {
+                    let missing = u16::from(picture == 21 && fragment == 0);
+                    assert_eq!(
+                        packet.header.sequence_number.wrapping_sub(previous),
+                        1 + missing,
+                        "compress only observed target omissions, never a missing primary"
+                    );
+                }
                 let raw = packet
                     .header
                     .ext_vals

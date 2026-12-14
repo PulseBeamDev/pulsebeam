@@ -517,7 +517,7 @@ impl RtcDriver {
 
     #[cfg(test)]
     pub(super) fn fabric_primary_progress(&self, mid: Mid) -> Option<u64> {
-        self.rtc.rtp_egress_progress(mid.as_str(), None)?.0
+        self.rtc.rtp_egress_progress(mid.as_str(), None)?.primary
     }
 
     #[cfg(all(test, feature = "transport-conformance"))]
@@ -966,13 +966,11 @@ impl RtcDriver {
             .rtp_egress_extension_id(mid.as_str(), Some(primary), uri)
     }
 
-    pub(super) fn fabric_rtp_sender_is_fresh(
+    pub(super) fn bind_fabric_sender(
         &self,
-        output: crate::rtp::fabric_egress::OutputLeg,
-    ) -> bool {
-        self.rtc
-            .rtp_egress_progress(output.mid.as_str(), output.primary)
-            == Some((None, None))
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+    ) -> Option<pulsebeam_rtc::SenderId> {
+        leg.bind_sender(&self.rtc).map(|progress| progress.sender)
     }
 
     pub(super) fn retire_fabric_rtp_scope(&mut self, scope: pulsebeam_rtc::MediaScope) {
