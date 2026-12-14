@@ -185,15 +185,21 @@ impl Receiver {
             self.messages = None;
             return Some(());
         };
+        let gap_delay = match subscriber.mode {
+            crate::DataDelivery::Reliable => RECORD_LIFETIME,
+            crate::DataDelivery::Unreliable | crate::DataDelivery::Latest => {
+                Duration::from_millis(60)
+            }
+        };
         if self.messages.is_none() {
             self.messages = Some(Box::new(message::Receiver::new(
                 message::ByteStream::from_rtp(self.wire.primary())?,
                 crate::DataDelivery::Unreliable,
-                crate::jitter::Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024)?,
+                crate::jitter::Limits::for_rtp(gap_delay, 64, 128, 128 * 1024)?,
                 RECORD_LIFETIME,
             )));
         }
-        self.messages.as_mut()?.share(subscriber.mode);
+        self.messages.as_mut()?.share(subscriber.mode, gap_delay);
         Some(())
     }
 }

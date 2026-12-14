@@ -261,8 +261,9 @@ impl Receiver {
 
     /// Only supersede a missing prefix if every current reader wants latest.
     /// Reliable failure belongs to each reader, not to their shared channel.
-    pub(crate) fn share(&mut self, mode: DataDelivery) {
+    pub(crate) fn share(&mut self, mode: DataDelivery, gap_delay: Duration) {
         if self.mode.is_some() {
+            self.order.set_gap_delay(gap_delay);
             self.mode = Some(if mode == DataDelivery::Latest {
                 mode
             } else {

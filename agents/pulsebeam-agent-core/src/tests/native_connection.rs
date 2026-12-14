@@ -239,7 +239,10 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
     let (mut agent, control) = control::connected();
     let generation = control.generation;
     let owner = receive_data_owner(&mut agent, &subscriber);
-    let channel = control::data_channel(&control.subscribe(&mut agent, &subscriber, REMOTE_SOURCE));
+    let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+    let request = control.prepare_data(&mut agent);
+    control.install(&mut agent, &request, 1, track);
+    let channel = control::data_channel(&request);
     let message = |channel, payload| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -253,7 +256,6 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
         read(&mut agent).unwrap(),
         ResourceResult::Event { event: None }
     );
-    assert!(agent.next_effect_after_turn().is_none());
 
     let packet = |rtp, record, marker, data| {
         message(
@@ -266,8 +268,8 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
         read(&mut agent).unwrap(),
         ResourceResult::Event {
             event: Some(DataEvent::Message {
-                participant_id: subscriber.participant_id,
-                track_id: subscriber.topic,
+                participant_id: subscriber.participant_id.clone(),
+                track_id: subscriber.topic.clone(),
                 publication_id: REMOTE_SOURCE.into(),
                 delivery: crate::ffi::DataDelivery::Reliable,
                 sequence: 2,
@@ -277,30 +279,16 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
     );
     agent.handle(packet(21, 3, false, b"B")).unwrap();
     agent.handle(packet(23, 4, true, b"C")).unwrap();
-    let mut gap_timer = None;
-    while let Some(effect) = agent.next_effect_after_turn() {
-        match effect {
-            Effect::Timer(TimerEffect::Schedule { timer, after })
-                if after == Duration::from_millis(60) =>
-            {
-                gap_timer = Some(timer);
-            }
-            _ if data_timer(&effect) => (),
-            other => panic!("unexpected browser data effect {other:?}"),
-        }
-    }
+    let (timer, after) = next_data_wake(&mut agent);
+    assert_eq!(after, Duration::from_secs(2));
     assert_eq!(
         read(&mut agent).unwrap(),
         ResourceResult::Event { event: None }
     );
     agent
-        .handle_at(
-            HostEvent::Timer(TimerEvent::Fired {
-                timer: gap_timer.unwrap(),
-            }),
-            Duration::from_millis(60),
-        )
+        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
         .unwrap();
+    control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
     assert!(matches!(
         read(&mut agent),
         Err(AgentError::InvalidResource(TrackResourceError::ReceiveFailed(error)))

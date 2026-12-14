@@ -158,6 +158,11 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         }
     }
 
+    // Existing entries keep their absolute deadlines when readers change.
+    pub(crate) fn set_gap_delay(&mut self, delay: Duration) {
+        self.limits.delay = delay;
+    }
+
     pub fn usage(&self) -> Usage {
         self.queue.usage()
     }

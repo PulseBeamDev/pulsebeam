@@ -200,15 +200,17 @@ impl SourceDemand {
             .topic_delivery
             .filter(|_| self.inherit)
             .and_then(DataDelivery::from_delivery);
-        let mut modes = self.explicit.iter().copied().chain(inherited);
-        let first = modes.next()?;
-        // Different readers need the complete record and gap stream. Apply each
-        // reader's loss and supersession policy only after shared assembly.
-        Some(if modes.all(|mode| mode == first) {
-            first
-        } else {
-            DataDelivery::Unreliable
-        })
+        // Retain recoverable holes for any reliable reader. Supersede only
+        // when all readers want latest. Each reader still settles its own loss.
+        self.explicit
+            .iter()
+            .copied()
+            .chain(inherited)
+            .min_by_key(|mode| match mode {
+                DataDelivery::Reliable => 0,
+                DataDelivery::Unreliable => 1,
+                DataDelivery::Latest => 2,
+            })
     }
 }
 
