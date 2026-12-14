@@ -1076,7 +1076,13 @@ impl Association {
                         }
                         self.remote_wan = Some((deadline, wan));
                         self.awaiting_wan_refresh = false;
-                        self.refresh = now.checked_add(REFRESH).unwrap_or(now);
+                        // A pull started before a partition may complete with
+                        // less than a refresh interval left on its original cut.
+                        let remaining = deadline.saturating_duration_since(now);
+                        self.refresh = remaining
+                            .checked_div(2)
+                            .and_then(|half| now.checked_add(REFRESH.min(half)))
+                            .unwrap_or(now);
                         self.live_until = now.checked_add(LIVENESS).unwrap_or(now);
                     }
                 }
