@@ -137,7 +137,6 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
         assert_eq!(tx.crypto.protect_rtcp(&feedback, None), Ok(sealed.clone()));
         assert_eq!(rx.crypto.unprotect_rtcp(&sealed), Ok(feedback.clone()));
     }
-    #[cfg(feature = "datagram")]
     {
         use sha2::{Digest, Sha256};
         let ssrc = NonZeroU32::new(0x0506070b).unwrap();

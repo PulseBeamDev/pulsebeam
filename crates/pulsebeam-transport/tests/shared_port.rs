@@ -14,11 +14,16 @@ use pulsebeam_rtc::{
     RtcConnection, SdpOffer, TransmitTarget,
 };
 use pulsebeam_transport::{
-    Credential as SecretCredential, NetworkClass, PacketKind, Peer, PeerRole, ReceiveTime,
-    SendOutcome, Time, Transport, classify,
+    PacketKind, classify,
+    dtls_srtp::wan::{
+        Limits, MAX_DATAGRAM_BYTES,
+        handoff::SocketOutcome,
+        path::Binding,
+        session::{Config, LocalIdentity, Role, Session},
+    },
 };
-use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,10 +32,10 @@ fn socket() -> UdpSocket {
     socket.set_nonblocking(true).unwrap();
     socket
 }
-fn send(socket: &UdpSocket, destination: SocketAddr, payload: &[u8]) -> SendOutcome {
+fn send(socket: &UdpSocket, destination: SocketAddr, payload: &[u8]) -> SocketOutcome {
     match socket.send_to(payload, destination) {
-        Ok(bytes) => SendOutcome::Accepted { bytes },
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => SendOutcome::Rejected,
+        Ok(bytes) => SocketOutcome::Accepted { bytes },
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => SocketOutcome::WouldBlock,
         Err(error) => panic!("loopback send: {error}"),
     }
 }
@@ -44,53 +49,51 @@ fn receive(socket: &UdpSocket, mut on_packet: impl FnMut(SocketAddr, &[u8])) {
         }
     }
 }
-struct Pending {
-    remote: SocketAddr,
-    bytes: Vec<u8>,
-    observed: ReceiveTime,
-}
-fn queue(queue: &mut VecDeque<Pending>, remote: SocketAddr, bytes: &[u8], observed: ReceiveTime) {
-    assert!(
-        queue.len() < 64,
-        "per-peer input retention must stay bounded"
-    );
-    queue.push_back(Pending {
-        remote,
-        bytes: bytes.to_vec(),
-        observed,
-    });
-}
-fn input(transport: &mut Transport, pending: &mut VecDeque<Pending>) {
-    if transport.needs_progress() {
-        return;
-    }
-    if let Some(packet) = pending.pop_front() {
-        transport
-            .receive(packet.remote, &packet.bytes, packet.observed)
-            .unwrap();
+fn binding(peer: SocketAddr) -> Binding {
+    Binding {
+        peer,
+        epoch: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
     }
 }
-fn engines(server: SocketAddr, client: SocketAddr) -> (Transport, Transport) {
-    let a = SecretCredential::generate().unwrap();
-    let b = SecretCredential::generate().unwrap();
+
+fn engines(server: SocketAddr, client: SocketAddr, now: Instant) -> (Session, Session) {
+    let a = LocalIdentity::generate().unwrap();
+    let b = LocalIdentity::generate().unwrap();
+    let open = |peer, local: &LocalIdentity, remote: &LocalIdentity, role| {
+        Session::new(
+            Config {
+                binding: binding(peer),
+                local,
+                peer: remote.fingerprint(),
+                role,
+                limits: Limits {
+                    active_windows: 1,
+                    epoch_windows: 1,
+                },
+            },
+            now,
+        )
+        .unwrap()
+    };
     (
-        Transport::new(Peer {
-            endpoint: client,
-            credential: a.clone(),
-            expected_peer: b.fingerprint(),
-            role: PeerRole::Responder,
-            class: NetworkClass::Lan,
-        })
-        .unwrap(),
-        Transport::new(Peer {
-            endpoint: server,
-            credential: b,
-            expected_peer: a.fingerprint(),
-            role: PeerRole::Initiator,
-            class: NetworkClass::Lan,
-        })
-        .unwrap(),
+        open(client, &a, &b, Role::Server),
+        open(server, &b, &a, Role::Client),
     )
+}
+
+fn writer(
+    socket: &UdpSocket,
+    blocked: bool,
+) -> impl FnMut(SocketAddr, &[u8]) -> SocketOutcome + '_ {
+    move |remote, bytes| {
+        assert!(bytes.len() <= MAX_DATAGRAM_BYTES);
+        if blocked {
+            SocketOutcome::WouldBlock
+        } else {
+            send(socket, remote, bytes)
+        }
+    }
 }
 
 #[test]
@@ -104,16 +107,8 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
     let peer_addr = peer_socket.local_addr().unwrap();
     let rtc_addr = rtc_socket.local_addr().unwrap();
     let origin = Instant::now();
-    let (mut blocked_server, mut blocked_client) = engines(server_addr, blocked_addr);
-    let (mut peer_server, mut peer_client) = engines(server_addr, peer_addr);
-    for engine in [
-        &mut blocked_server,
-        &mut blocked_client,
-        &mut peer_server,
-        &mut peer_client,
-    ] {
-        engine.start(Time(0), origin).unwrap();
-    }
+    let (mut blocked_server, mut blocked_client) = engines(server_addr, blocked_addr, origin);
+    let (mut peer_server, mut peer_client) = engines(server_addr, peer_addr, origin);
 
     assert!(pulsebeam_rtc::init_ice_entropy());
     let mut rtc_peer = str0m::Rtc::builder().build(origin);
@@ -145,89 +140,28 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
     let mut rtc_connected = false;
     let mut rtc_peer_connected = false;
     let mut started = None;
-    let mut blocked_inputs = VecDeque::new();
-    let mut peer_inputs = VecDeque::new();
-    let mut blocked_client_inputs = VecDeque::new();
-    let mut peer_client_inputs = VecDeque::new();
     let mut fresh_delivered = 0;
-    let mut dtls_delivered = 0;
+    let mut control_delivered = 0;
     let mut rtc_delivered = 0;
-    let mut dtls_during_backpressure = false;
+    let mut control_during_backpressure = false;
     let mut rtc_during_backpressure = false;
-    let mut rejected = 0;
     let mut protocol_packets = [0usize; 4];
 
     for tick in 1u64..=5000 {
         let elapsed = Duration::from_millis(tick);
-        let now = Time::from_nanos(tick * 1_000_000);
         let at = origin + elapsed;
-        let observed = ReceiveTime {
-            monotonic: now,
-            wall: Some(SystemTime::UNIX_EPOCH + elapsed),
-        };
-        let blocked = started.is_some_and(|start| tick < start + 50);
-        for engine in [
-            &mut blocked_server,
-            &mut blocked_client,
-            &mut peer_server,
-            &mut peer_client,
-        ] {
-            engine
-                .poll(
-                    now,
-                    0,
-                    |_| panic!("zero-budget send"),
-                    |_| panic!("zero-budget receive"),
-                )
-                .unwrap();
-        }
+        let mut blocked = started.is_some_and(|start| tick < start + 50);
         blocked_server
-            .poll(
-                now,
-                16,
-                |datagram| {
-                    assert!(datagram.payload.len() <= 1200);
-                    if blocked {
-                        rejected += 1;
-                        SendOutcome::Rejected
-                    } else {
-                        send(&server_socket, datagram.destination, datagram.payload)
-                    }
-                },
-                |_| panic!("unsolicited reverse DTLS application"),
-            )
+            .tick(at, &mut writer(&server_socket, blocked))
             .unwrap();
         blocked_client
-            .poll(
-                now,
-                16,
-                |datagram| send(&blocked_socket, datagram.destination, datagram.payload),
-                |application| {
-                    assert_eq!(application.context, Some([1, 2, 3, 4]));
-                    assert_eq!(application.payload, b"fresh");
-                    fresh_delivered += 1;
-                },
-            )
+            .tick(at, &mut writer(&blocked_socket, false))
             .unwrap();
         peer_server
-            .poll(
-                now,
-                16,
-                |datagram| send(&server_socket, datagram.destination, datagram.payload),
-                |application| {
-                    assert_eq!(application.payload, b"dtls");
-                    dtls_delivered += 1;
-                    dtls_during_backpressure |= blocked;
-                },
-            )
+            .tick(at, &mut writer(&server_socket, false))
             .unwrap();
         peer_client
-            .poll(
-                now,
-                16,
-                |datagram| send(&peer_socket, datagram.destination, datagram.payload),
-                |_| panic!("unsolicited reverse DTLS application"),
-            )
+            .tick(at, &mut writer(&peer_socket, false))
             .unwrap();
 
         for _ in 0..16 {
@@ -238,7 +172,7 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                     };
                     assert_eq!(local, server_addr);
                     assert!(
-                        matches!(send(&server_socket, remote, &transmit.payload), SendOutcome::Accepted { bytes } if bytes == transmit.payload.len())
+                        matches!(send(&server_socket, remote, &transmit.payload), SocketOutcome::Accepted { bytes } if bytes == transmit.payload.len())
                     );
                 }
                 Output::Event(Event::Connected) => rtc_connected = true,
@@ -261,7 +195,7 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                     assert_eq!(transmit.source, rtc_addr);
                     assert_eq!(transmit.destination, server_addr);
                     assert!(
-                        matches!(send(&rtc_socket, transmit.destination, &transmit.contents), SendOutcome::Accepted { bytes } if bytes == transmit.contents.len())
+                        matches!(send(&rtc_socket, transmit.destination, &transmit.contents), SocketOutcome::Accepted { bytes } if bytes == transmit.contents.len())
                     );
                 }
                 str0m::Output::Event(str0m::Event::Connected) => rtc_peer_connected = true,
@@ -277,14 +211,20 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
             && rtc_peer_connected
             && [&blocked_server, &blocked_client, &peer_server, &peer_client]
                 .iter()
-                .all(|engine| engine.health().ready && !engine.needs_progress())
+                .all(|engine| engine.lease(at).is_some())
         {
-            blocked_server
-                .try_submit([1, 2, 3, 4], b"discard", Time(u64::MAX))
-                .unwrap();
-            peer_client
-                .try_submit([4; 4], b"dtls", Time(u64::MAX))
-                .unwrap();
+            assert_eq!(
+                blocked_server
+                    .send_control(at, b"\x01discard", &mut writer(&server_socket, true))
+                    .unwrap(),
+                None
+            );
+            assert!(
+                peer_client
+                    .send_control(at, b"\x01live", &mut writer(&peer_socket, false))
+                    .unwrap()
+                    .is_some()
+            );
             let writer = rtc_peer.writer(mid).unwrap();
             let params = *writer.payload_params().next().unwrap();
             let pt = writer.match_params(params).unwrap();
@@ -297,22 +237,44 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 )
                 .unwrap();
             started = Some(tick);
+            blocked = true;
         } else if started.is_some_and(|start| tick == start + 50) {
-            assert_eq!(blocked_server.health().sent, 0);
-            assert_eq!(blocked_server.health().staging.datagrams, 0);
-            blocked_server
-                .try_submit([1, 2, 3, 4], b"fresh", Time(u64::MAX))
-                .unwrap();
+            assert_eq!(fresh_delivered, 0);
+            assert!(
+                blocked_server
+                    .send_control(at, b"\x01fresh", &mut writer(&server_socket, false))
+                    .unwrap()
+                    .is_some()
+            );
         }
 
         receive(&server_socket, |remote, bytes| {
             let kind = classify(bytes, false);
-            if remote == blocked_addr && kind == PacketKind::Dtls {
-                protocol_packets[0] += 1;
-                queue(&mut blocked_inputs, remote, bytes, observed);
-            } else if remote == peer_addr && kind == PacketKind::Dtls {
-                protocol_packets[1] += 1;
-                queue(&mut peer_inputs, remote, bytes, observed);
+            if remote == blocked_addr || remote == peer_addr {
+                assert!(matches!(kind, PacketKind::Dtls | PacketKind::RtpRtcp));
+                let stalled = remote == blocked_addr;
+                protocol_packets[usize::from(!stalled)] += 1;
+                let engine = if stalled {
+                    &mut blocked_server
+                } else {
+                    &mut peer_server
+                };
+                assert!(
+                    engine
+                        .receive(
+                            at,
+                            binding(remote),
+                            bytes,
+                            &mut writer(&server_socket, stalled && blocked)
+                        )
+                        .unwrap()
+                );
+                if let Some(control) = engine.take_control() {
+                    assert!(!stalled);
+                    assert_eq!(control.as_ref(), b"\x01live");
+                    control_delivered += 1;
+                    control_during_backpressure |= blocked;
+                }
             } else if remote == rtc_addr
                 && matches!(
                     kind,
@@ -339,12 +301,23 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 panic!("wrong shared-port dispatch: {remote} {kind:?}");
             }
         });
-        receive(&blocked_socket, |remote, bytes| {
-            queue(&mut blocked_client_inputs, remote, bytes, observed);
-        });
-        receive(&peer_socket, |remote, bytes| {
-            queue(&mut peer_client_inputs, remote, bytes, observed);
-        });
+        for (socket, client) in [
+            (&blocked_socket, &mut blocked_client),
+            (&peer_socket, &mut peer_client),
+        ] {
+            receive(socket, |remote, bytes| {
+                assert!(
+                    client
+                        .receive(at, binding(remote), bytes, &mut writer(socket, false))
+                        .unwrap()
+                );
+                if let Some(control) = client.take_control() {
+                    assert_eq!(socket.local_addr().unwrap(), blocked_addr);
+                    assert_eq!(control.as_ref(), b"\x01fresh");
+                    fresh_delivered += 1;
+                }
+            });
+        }
         receive(&rtc_socket, |remote, bytes| {
             assert_eq!(remote, server_addr);
             rtc_peer
@@ -355,28 +328,16 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 ))
                 .unwrap();
         });
-        input(&mut blocked_server, &mut blocked_inputs);
-        input(&mut blocked_client, &mut blocked_client_inputs);
-        input(&mut peer_server, &mut peer_inputs);
-        input(&mut peer_client, &mut peer_client_inputs);
-        if fresh_delivered == 1
-            && dtls_delivered == 1
-            && rtc_delivered == 1
-            && blocked_server.health().bytes_in_flight == 0
-            && peer_client.health().bytes_in_flight == 0
-        {
-            assert!(rejected > 0);
+        if fresh_delivered == 1 && control_delivered == 1 && rtc_delivered == 1 {
             assert!(
-                dtls_during_backpressure && rtc_during_backpressure,
+                control_during_backpressure && rtc_during_backpressure,
                 "one blocked writer stalled other protocol owners"
             );
             assert!(protocol_packets.iter().all(|count| *count > 0));
-            assert_eq!(blocked_server.health().sent, 1);
-            assert_eq!(blocked_server.health().staging.datagrams, 0);
             return;
         }
     }
     panic!(
-        "bounded native shared-port smoke did not settle: after_block={fresh_delivered} DTLS={dtls_delivered} RTP={rtc_delivered} started={started:?}"
+        "bounded native shared-port smoke did not settle: after_block={fresh_delivered} SRTCP={control_delivered} RTP={rtc_delivered} started={started:?}"
     );
 }

@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 pulsebeam-queue = { path = "../pulsebeam-queue" }
-pulsebeam-transport = { path = "../pulsebeam-transport", default-features = false, features = ["dtls-srtp"] }
+pulsebeam-transport = { path = "../pulsebeam-transport" }
 
 [dev-dependencies]
 futures-lite.workspace = true

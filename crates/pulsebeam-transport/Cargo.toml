@@ -13,21 +13,18 @@ publish = false
 workspace = true
 
 [features]
-default = ["datagram"]
-datagram = ["dep:pulsebeam-core", "dep:pulsebeam-cc", "dep:pulsebeam-feedback"]
-dtls-srtp = ["dep:pulsebeam-core", "dep:is", "dep:str0m", "dep:str0m-proto", "dep:getrandom", "dep:pulsebeam-cc", "dep:pulsebeam-feedback"]
 test-utils = ["pulsebeam-dtls/test-utils"]
 
 [dependencies]
-pulsebeam-core = { path = "../pulsebeam-core", default-features = false, optional = true }
+pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 pulsebeam-dtls = { path = "../pulsebeam-dtls" }
-pulsebeam-cc = { path = "../pulsebeam-cc", optional = true }
-pulsebeam-feedback = { path = "../pulsebeam-feedback", optional = true }
+pulsebeam-cc = { path = "../pulsebeam-cc" }
+pulsebeam-feedback = { path = "../pulsebeam-feedback" }
 bytes.workspace = true
-is = { workspace = true, optional = true }
-str0m = { workspace = true, optional = true }
-str0m-proto = { workspace = true, optional = true }
-getrandom = { version = "0.4.2", optional = true }
+is = { workspace = true }
+str0m = { workspace = true }
+str0m-proto = { workspace = true }
+getrandom = "0.4.2"
 
 [dev-dependencies]
 sha2.workspace = true

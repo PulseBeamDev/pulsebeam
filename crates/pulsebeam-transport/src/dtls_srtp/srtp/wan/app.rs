@@ -4,8 +4,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use pulsebeam_core::packet::RtcpPacket;
 
+use super::capability::Capability;
 use super::{MAX_DATAGRAM_BYTES, RTCP_TRAILER_BYTES, SrtpError};
-use crate::fabric_wan::Capability;
 
 const NAME: &[u8; 4] = b"PBFB";
 const HEADER: usize = 16;

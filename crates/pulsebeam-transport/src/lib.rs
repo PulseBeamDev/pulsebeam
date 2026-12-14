@@ -1,28 +1,7 @@
 #![forbid(unsafe_code)]
-//! Caller-driven secure transports with explicit native datagram and DTLS-SRTP profiles.
+//! Caller-driven DTLS-SRTP for RTC endpoints and managed peer paths.
 
 mod demux;
-pub use demux::{PacketKind, classify};
-#[cfg(feature = "datagram")]
-mod datagram;
-#[cfg(feature = "datagram")]
-mod fabric_negotiation;
-#[cfg(feature = "datagram")]
-mod service;
-#[cfg(feature = "datagram")]
-mod wire;
-#[cfg(feature = "datagram")]
-pub use datagram::*;
-#[cfg(feature = "datagram")]
-pub use service::{Application, Datagram, Error, Health, SendOutcome, Staging, Transport};
-#[cfg(feature = "datagram")]
-pub use wire::{CONTROL_CONTEXT, CONTROL_FRAME_BYTES};
-#[cfg(feature = "dtls-srtp")]
 pub mod dtls_srtp;
-#[cfg(any(feature = "datagram", feature = "dtls-srtp"))]
-pub mod fabric_wan;
 
-#[cfg(all(test, feature = "datagram"))]
-mod tests;
-#[cfg(all(test, feature = "datagram"))]
-mod wire_tests;
+pub use demux::{PacketKind, classify};

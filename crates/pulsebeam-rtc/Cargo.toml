@@ -16,14 +16,14 @@ p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std
 pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 pulsebeam-cc = { path = "../pulsebeam-cc" }
 pulsebeam-feedback = { path = "../pulsebeam-feedback" }
-pulsebeam-transport = { path = "../pulsebeam-transport", default-features = false, features = ["dtls-srtp"] }
+pulsebeam-transport = { path = "../pulsebeam-transport" }
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs"] }
 sha2.workspace = true
 str0m.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-pulsebeam-transport = { path = "../pulsebeam-transport", default-features = false, features = ["dtls-srtp", "test-utils"] }
+pulsebeam-transport = { path = "../pulsebeam-transport", features = ["test-utils"] }
 criterion = "0.8.2"
 
 [[bench]]

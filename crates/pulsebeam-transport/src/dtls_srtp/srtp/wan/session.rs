@@ -10,7 +10,7 @@ use pulsebeam_dtls::{Association, Output};
 pub use pulsebeam_dtls::{Fingerprint, LocalIdentity, Role};
 pub use pulsebeam_feedback::Ecn;
 
-use crate::fabric_wan::Capability;
+use super::capability::Capability;
 
 mod history;
 pub use history::Feedback;

@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 use pulsebeam_core::packet::RtcpCompound;
 
 mod app;
+mod capability;
 mod feedback;
 pub mod handoff;
 mod index;
