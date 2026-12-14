@@ -314,82 +314,20 @@ struct RepairRange {
     expires: pulsebeam_runtime::time::Instant,
 }
 
+mod playout;
+
 #[derive(Default)]
 pub(super) struct History {
     full: Input,
-    protected: Option<Box<Protection>>,
-}
-
-#[derive(Default)]
-struct Protection {
-    base: Input,
-    playout: Playout,
-}
-
-// Only a hole actually exposed on this output can be filled, even if
-// both inputs independently observe the loss.
-#[derive(Default)]
-struct Playout {
-    before_overlap: Option<u64>,
-    offered: Receipts<64>,
-    omitted: u64,
-    holes: std::collections::VecDeque<OutputGap>,
-}
-
-struct OutputGap {
-    missing: std::ops::Range<u64>,
-    frontier: u64,
-    omitted: u64,
-}
-
-impl Playout {
-    fn admit(&mut self, packet: &Packet, frontier: &mut u64, late: bool) -> Option<u64> {
-        let position = packet.position;
-        if self.before_overlap.is_some_and(|last| position <= last) {
-            // Earlier reservations belong exclusively to the full input.
-            return (late && packet.domain() == InputDomain::Full).then_some(position);
-        }
-        let Some(last) = self.offered.highest().or(self.before_overlap) else {
-            self.offered.record(position);
-            return Some(position);
-        };
-        if position <= last {
-            if !late {
-                return None;
-            }
-            let gap = self
-                .holes
-                .iter()
-                .find(|gap| gap.missing.contains(&position))?;
-            *frontier = (*frontier).min(gap.frontier);
-            return self
-                .offered
-                .record(position)
-                .then_some(position.checked_sub(gap.omitted)?);
-        }
-        let start = last.checked_add(1)?;
-        let end = packet.omission_start().max(start);
-        if start < end {
-            if self.holes.len() == super::REORDER_PACKETS {
-                self.holes.pop_front();
-            }
-            self.holes.push_back(OutputGap {
-                missing: start..end,
-                frontier: *frontier,
-                omitted: self.omitted,
-            });
-        }
-        self.omitted = self.omitted.checked_add(position.checked_sub(end)?)?;
-        self.offered.record(position);
-        position.checked_sub(self.omitted)
-    }
+    protected: Option<Box<Input>>,
+    playout: Option<Box<playout::Playout>>,
 }
 
 impl History {
     pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
         let input = match packet.domain() {
             InputDomain::Full => &self.full,
-            InputDomain::Protected => &self.protected.as_ref()?.base,
+            InputDomain::Protected => self.protected.as_deref()?,
         };
         input.expected(packet, initial)
     }
@@ -397,14 +335,7 @@ impl History {
     fn input(&mut self, domain: InputDomain) -> &mut Input {
         match domain {
             InputDomain::Full => &mut self.full,
-            InputDomain::Protected => {
-                let protection = self.protected.get_or_insert_with(|| {
-                    let mut protection = Box::<Protection>::default();
-                    protection.playout.before_overlap = self.full.seen.highest();
-                    protection
-                });
-                &mut protection.base
-            }
+            InputDomain::Protected => self.protected.get_or_insert_default(),
         }
     }
 
@@ -423,13 +354,15 @@ impl History {
         let (dd, fills_hole) =
             self.input(packet.domain())
                 .observe(packet, frontier, export_proof, origin)?;
-        let projected = match &mut self.protected {
-            Some(protection) => protection
-                .playout
-                .admit(packet, frontier, fills_hole)
-                .ok_or(())?,
-            None => packet.position,
-        };
+        let projected =
+            if packet.parent().is_some() && packet.image.header().profile == Profile::H264 {
+                self.playout
+                    .get_or_insert_default()
+                    .admit(packet, dd.as_ref(), frontier, fills_hole)
+                    .ok_or(())?
+            } else {
+                packet.position
+            };
         Ok((projected, dd, fills_hole))
     }
 }

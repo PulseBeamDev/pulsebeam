@@ -558,7 +558,12 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     );
     assert!(stable.try_receive().is_none());
 
-    publisher.publish(imported(head + 3, parent.clone(), MAX_AGE, Live));
+    let mut high = imported(head + 3, parent.clone(), MAX_AGE, Live);
+    Arc::get_mut(&mut high).unwrap().image =
+        packet(head + 3, Some(&[0xc0, 0, 31, 0x80, 0, 0x3b, 0x40, 0]))
+            .image
+            .clone();
+    publisher.publish(high);
     turn(&mut service);
     let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _late_match = install(&late_sink);
@@ -583,10 +588,10 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     };
     publisher.publish(protected(
         head + 2,
-        &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0],
+        &[0xc0, 0, 30, 0x80, 0, 0x3b, 0x40, 0],
         None,
     ));
-    publisher.publish(protected(head + 3, &[0xc0, 0, 11], None));
+    publisher.publish(protected(head + 3, &[0xc0, 0, 31], None));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     assert!(late.try_receive().is_none());
@@ -594,7 +599,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     // A later authenticated omission changes future positions, not the hole.
     publisher.publish(protected(
         head + 6,
-        &[0xc0, 0, 14],
+        &[0xc0, 0, 34],
         pulsebeam_core::fabric::wan::OmissionRun::new(2),
     ));
     turn(&mut service);
