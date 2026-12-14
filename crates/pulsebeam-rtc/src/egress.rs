@@ -58,7 +58,10 @@ pub(crate) struct MediaEgress {
     runtime_bytes: usize,
     original_workspace: Vec<u8>,
     retained: BTreeMap<u64, BTreeMap<u16, RetainedPacket>>,
+    // Each retained position is in exactly one index. Evicting a payload
+    // transfers its existing expiry slot without extending the packet's life.
     retained_expiry: BTreeSet<(Instant, RetainedKey)>,
+    mapping_expiry: BTreeSet<(Instant, RetainedKey)>,
     retained_bytes: usize,
     retained_runtime_bytes: usize,
     repair_requests: BTreeMap<RepairRequest, RetainedKey>,
@@ -244,7 +247,7 @@ struct RetainedPacket {
     layout: MediaLayout,
     timestamp: u32,
     packet: Vec<u8>,
-    retained_at: Instant,
+    expires: Instant,
     last_repair_at: Option<Instant>,
     transport_bytes: usize,
 }
@@ -402,6 +405,7 @@ impl MediaEgress {
             runtime_bytes,
             retained: BTreeMap::new(),
             retained_expiry: BTreeSet::new(),
+            mapping_expiry: BTreeSet::new(),
             retained_bytes: 0,
             retained_runtime_bytes: 0,
             original_workspace: Vec::new(),
@@ -1371,7 +1375,10 @@ impl MediaEgress {
             sender,
             index: packet.index,
         };
-        if state.requested_repairs.contains_key(&key.index) {
+        if packet.packet.is_empty()
+            || at >= packet.expires
+            || state.requested_repairs.contains_key(&key.index)
+        {
             return;
         }
         let Some(id) = self.next_repair_request else {
@@ -1488,6 +1495,7 @@ impl MediaEgress {
         self.eligible.clear();
         self.retained.clear();
         self.retained_expiry.clear();
+        self.mapping_expiry.clear();
         self.retained_bytes = 0;
         self.runtime_bytes = self
             .runtime_bytes
@@ -1906,9 +1914,7 @@ impl MediaEgress {
     pub(crate) fn maintenance_deadline(&self, at: Instant) -> Option<Instant> {
         [
             (!self.retiring.is_empty()).then_some(at),
-            self.retained_expiry
-                .first()
-                .and_then(|(retained_at, _)| retained_at.checked_add(Duration::from_secs(3))),
+            self.first_expiry().map(|(expires, _)| expires),
             self.repair_requests
                 .first_key_value()
                 .filter(|(request, key)| self.requested_repair(**key) != Some(**request))
@@ -2150,6 +2156,39 @@ impl MediaEgress {
             .filter(|packet| packet.index == key.index)
     }
 
+    fn first_expiry(&self) -> Option<(Instant, RetainedKey)> {
+        self.retained_expiry
+            .first()
+            .into_iter()
+            .chain(self.mapping_expiry.first())
+            .min()
+            .copied()
+    }
+
+    fn release_payload(&mut self, key: RetainedKey) {
+        let Some(packet) = self
+            .retained
+            .get_mut(&key.sender)
+            .and_then(|packets| packets.get_mut(&wire_u16(key.index)))
+            .filter(|packet| packet.index == key.index)
+        else {
+            return;
+        };
+        if packet
+            .scope
+            .and_then(crate::MediaScope::source_position)
+            .is_none()
+        {
+            self.remove_retained(key);
+            return;
+        }
+        let released = std::mem::take(&mut packet.packet).capacity();
+        let wire = std::mem::take(&mut packet.transport_bytes);
+        self.retained_expiry.remove(&(packet.expires, key));
+        self.mapping_expiry.insert((packet.expires, key));
+        self.release_retained_charge(key, released, wire);
+    }
+
     fn remove_retained(&mut self, key: RetainedKey) {
         if self.retained_packet(key).is_none() {
             return;
@@ -2169,10 +2208,18 @@ impl MediaEgress {
             self.retained.remove(&key.sender);
             released = released.saturating_add(runtime::RETAINED_GROUP_BYTES);
         }
+        if packet.packet.is_empty() {
+            self.mapping_expiry.remove(&(packet.expires, key));
+        } else {
+            self.retained_expiry.remove(&(packet.expires, key));
+        }
+        self.release_retained_charge(key, released, packet.transport_bytes);
+    }
+
+    fn release_retained_charge(&mut self, key: RetainedKey, released: usize, wire: usize) {
         self.runtime_bytes = self.runtime_bytes.saturating_sub(released);
         self.retained_runtime_bytes = self.retained_runtime_bytes.saturating_sub(released);
-        self.retained_expiry.remove(&(packet.retained_at, key));
-        self.retained_bytes = self.retained_bytes.saturating_sub(packet.transport_bytes);
+        self.retained_bytes = self.retained_bytes.saturating_sub(wire);
         if let Some(request) = self.requested_repair(key) {
             self.finish_repair_request(request, key);
         }
@@ -2258,13 +2305,24 @@ impl MediaEgress {
         working: bool,
         layout: MediaLayout,
     ) -> bool {
-        if self
+        let Some(state) = self
             .senders
             .get(&sender)
-            .is_none_or(|s| s.facts.retransmission_payload_type.is_none())
-            || wire_len > self.max_retransmission_bytes
-            || RtpPacket::parse(packet).is_err()
-        {
+            .filter(|s| s.facts.retransmission_payload_type.is_some())
+        else {
+            return false;
+        };
+        if wire_len > self.max_retransmission_bytes || RtpPacket::parse(packet).is_err() {
+            return false;
+        }
+        let Some(limit) = at.checked_add(Duration::from_secs(3)) else {
+            return false;
+        };
+        let scope = state.media_scope;
+        let expires = scope
+            .and_then(crate::MediaScope::expires)
+            .map_or(limit, |deadline| deadline.min(limit));
+        if expires <= at {
             return false;
         }
         let Some(entry_bytes) = runtime::retained_entry_bytes(packet.capacity()) else {
@@ -2313,7 +2371,8 @@ impl MediaEgress {
                 .checked_sub(credit)
                 .and_then(|bytes| bytes.checked_add(charge))
                 .and_then(|bytes| bytes.checked_add(replacement_bytes));
-            if projected.is_some_and(|bytes| bytes <= self.max_runtime_bytes)
+            let funded = projected.is_some_and(|bytes| bytes <= self.max_runtime_bytes);
+            if funded
                 && wire_len
                     <= self
                         .max_retransmission_bytes
@@ -2341,10 +2400,16 @@ impl MediaEgress {
             if evictions == REPAIR_MAINTENANCE_BUDGET {
                 return false;
             }
-            let Some((_, oldest)) = self.retained_expiry.first().copied() else {
+            if !funded {
+                let Some((_, oldest)) = self.first_expiry() else {
+                    return false;
+                };
+                self.remove_retained(oldest);
+            } else if let Some(&(_, oldest)) = self.retained_expiry.first() {
+                self.release_payload(oldest);
+            } else {
                 return false;
-            };
-            self.remove_retained(oldest);
+            }
         }
         let Some((total, charge)) = reservation else {
             return false;
@@ -2353,10 +2418,6 @@ impl MediaEgress {
             self.original_workspace = buffer;
         }
         let key = RetainedKey { sender, index };
-        let scope = self
-            .senders
-            .get(&sender)
-            .and_then(|state| state.media_scope);
         self.retained.entry(sender).or_default().insert(
             sequence,
             RetainedPacket {
@@ -2365,12 +2426,12 @@ impl MediaEgress {
                 layout,
                 timestamp,
                 packet: std::mem::take(packet),
-                retained_at: at,
+                expires,
                 last_repair_at: None,
                 transport_bytes: wire_len,
             },
         );
-        self.retained_expiry.insert((at, key));
+        self.retained_expiry.insert((expires, key));
         self.retained_bytes = self.retained_bytes.saturating_add(wire_len);
         self.runtime_bytes = total;
         self.retained_runtime_bytes = self.retained_runtime_bytes.saturating_add(charge);
@@ -2380,10 +2441,10 @@ impl MediaEgress {
     fn expire_repair(&mut self, now: Instant) {
         // The remaining due expiry is a ready deadline, not an unbounded pump walk.
         for _ in 0..REPAIR_MAINTENANCE_BUDGET {
-            let Some((retained_at, key)) = self.retained_expiry.first().copied() else {
+            let Some((expires, key)) = self.first_expiry() else {
                 break;
             };
-            if now.saturating_duration_since(retained_at) < Duration::from_secs(3) {
+            if now < expires {
                 break;
             }
             self.remove_retained(key);
@@ -2424,7 +2485,7 @@ impl MediaEgress {
             self.remove_retained(key);
             return None;
         }
-        if at.saturating_duration_since(retained.retained_at) >= Duration::from_secs(3) {
+        if at >= retained.expires {
             self.finish_repair_request(request, key);
             return Some(PrepareResult::Blocked);
         }
@@ -3118,6 +3179,8 @@ mod tests {
                 owner
                     .retained_expiry
                     .len()
+                    .checked_add(owner.mapping_expiry.len())
+                    .unwrap()
                     .checked_mul(runtime::RETAINED_EXPIRY_BYTES)
                     .unwrap(),
             )
@@ -4031,6 +4094,25 @@ mod tests {
         assert_eq!(egress.retained_bytes, 64);
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
         egress.retain_original(2, 8, 0, packet(sibling, 8, 64), start, 64);
+        assert!(!egress.retained.contains_key(&1));
+        assert_eq!(egress.runtime_bytes, exact);
+        egress.senders.get_mut(&1).unwrap().media_scope = Some(original_scope);
+        egress.max_retransmission_bytes = 64;
+        egress.max_runtime_bytes = crate::ConnectionLimits::DEFAULT_MAX_SEND_RUNTIME_BYTES;
+        egress.retain_original(1, 9, 0, packet(ssrc, 9, 64), start, 64);
+        egress.senders.get_mut(&1).unwrap().media_scope = None;
+        egress.request_repair(start, ssrc, 9);
+        assert_eq!(egress.repair_requests.len(), 1);
+        egress.retain_original(2, 10, 0, packet(sibling, 10, 64), start, 64);
+        let mapping = &egress.retained[&1][&9];
+        assert_eq!(mapping.scope, Some(original_scope));
+        assert_eq!(mapping.packet.capacity(), 0);
+        assert_eq!(egress.retained_bytes, 64);
+        assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
+        assert!(egress.repair_requests.is_empty());
+        let deadline = original_scope.expires().unwrap();
+        assert_eq!(egress.maintenance_deadline(start), Some(deadline));
+        egress.expire_repair(deadline);
         assert!(!egress.retained.contains_key(&1));
         assert_eq!(egress.retained[&2].len(), 1);
         assert_eq!(egress.runtime_bytes, exact);
