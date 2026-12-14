@@ -617,6 +617,10 @@ impl Links {
         };
         Ok(wan_host::SendAck {
             window: ack.window,
+            service: match owner {
+                wan_host::FeedbackOwner::Publisher(anchor) => anchor.emission.service,
+                wan_host::FeedbackOwner::Transit(input) => input.emission.service,
+            },
             rtx: ack.rtx,
             feedback,
         })

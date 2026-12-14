@@ -342,6 +342,7 @@ pub(crate) struct FeedbackTarget {
 
 pub(crate) struct SendAck {
     pub window: Window,
+    pub service: PacketService,
     pub rtx: Option<NonZeroU32>,
     pub feedback: Option<FeedbackTarget>,
 }
@@ -350,6 +351,7 @@ impl From<Window> for SendAck {
     fn from(window: Window) -> Self {
         Self {
             window,
+            service: window.profile().default_service(),
             rtx: None,
             feedback: None,
         }
@@ -510,6 +512,12 @@ impl WanTx {
         self.purpose == Purpose::Live
             && self.window.profile() == source.profile()
             && self.window.emission() == source.emission().wire_profile().1
+            && self.class
+                == media_class(
+                    source.emission().service,
+                    self.purpose,
+                    self.is_protected_base(),
+                )
             && self.is_live()
             && source.authorized()
             && gate.0.set((source.clone(), ordinal)).is_ok()
@@ -714,7 +722,7 @@ impl Commands {
             _ => None,
         };
         let class = media_class(
-            window.profile().default_service(),
+            acknowledged.service,
             spec.purpose,
             protected_wire_bps.is_some(),
         );

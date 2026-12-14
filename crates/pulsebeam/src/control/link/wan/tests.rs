@@ -221,7 +221,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             publication,
             connection: receiver,
             incarnation: NonZeroU64::MIN,
-            emission: Emission::OPAQUE,
+            emission: Emission::opaque(pulsebeam_proto::state::DataTrack {
+                clock_rate: 48_000,
+                ..Default::default()
+            })
+            .unwrap(),
         },
         sequence_anchor: 0,
         window_start: start,
@@ -606,6 +610,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
 
     let mut replacement = spec();
     replacement.ordered = false;
+    replacement.source.publisher.emission.service = pulsebeam_core::fabric::PacketService::LowDelay;
 
     replacement.source.publisher.publication =
         receiver.fixture_publication(TrackKind::Data, "replacement");
