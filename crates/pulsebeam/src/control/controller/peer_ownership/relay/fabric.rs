@@ -67,7 +67,8 @@ impl WireWanLiveRouteAck {
     pub(in crate::control) fn decode(self) -> Option<WanLiveRouteAck> {
         let window = Window::from_tuple(self.window, self.extensions).ok()?;
         if window.ssrc().get() > pulsebeam_link::wan::MAX_MEDIA_SSRC
-            || self.rtx.is_some() != (window.profile() == Profile::Opaque)
+            || self.rtx.is_some()
+                == crate::route::fabric::network_repair::uses_private_repair(window.profile())
             || self.rtx.is_some_and(|alias| {
                 alias.get() > pulsebeam_link::wan::MAX_MEDIA_SSRC || alias == window.ssrc()
             })

@@ -1183,7 +1183,10 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             .install_send(
                 cutoff.clone(),
                 downstream,
-                downstream,
+                SendAck {
+                    rtx: Some(ssrc.saturating_add(20)),
+                    ..downstream.into()
+                },
                 WindowSpec {
                     ssrc: downstream.ssrc(),
                     ..spec
@@ -1228,14 +1231,14 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 kind: dd,
                 value: &[0xc0, 0, 0],
             }],
-            vec![1; 1196].into(),
+            vec![1; 1194].into(),
         )
         .unwrap();
-        assert_eq!(Window::protected_len(&packet), Ok(1232));
+        assert_eq!(Window::protected_len(&packet), Ok(1230));
         let prepared = left.prepare(now, sender, position, &packet).unwrap();
         assert!(matches!(
             submit_paced(&mut left, &mut now, prepared).await,
-            Submission::Accepted { bytes: 1232 }
+            Submission::Accepted { bytes: 1230 }
         ));
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
             .await
@@ -1254,7 +1257,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 .image
                 .wan_received_bytes()
                 .map(std::num::NonZeroU16::get),
-            Some(1232)
+            Some(1230)
         );
         crate::fabric::turn(&mut actor);
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), onward.egress.readable())
@@ -1282,7 +1285,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             assert_eq!(sent, 0);
             assert!(emitted.is_none());
         } else {
-            assert_eq!(sent, 1232);
+            assert_eq!(sent, 1230);
             assert!(
                 emitted
                     .unwrap()

@@ -641,7 +641,19 @@ impl WanHost {
         );
         self.sync_lease(now);
         match received {
-            Ok(Some(wan::Ingress::Media(image))) => self.deliver(image, observed, now),
+            Ok(Some(wan::Ingress::Media(image))) => {
+                #[cfg(feature = "sim")]
+                if crate::sim_metrics::wan_repair::active(binding.peer, self.socket.local_addr()) {
+                    crate::sim_metrics::wan_repair::authenticated(
+                        self.id,
+                        image.route.descriptor(),
+                        image.position,
+                        &image.packet,
+                        image.repaired.then_some(bytes),
+                    );
+                }
+                self.deliver(image, observed, now);
+            }
             Ok(Some(wan::Ingress::Feedback(requests))) => {
                 #[cfg(feature = "sim")]
                 for request in &requests {
@@ -688,6 +700,11 @@ impl WanHost {
         let Some(label) = NonZeroU32::new(u32::from_be_bytes([*a, *b, *c, *d])) else {
             return Some(bytes);
         };
+        let timestamp = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
+        let sequence = u16::from_be_bytes([*hi, *lo]);
+        if media_probe && wan_repair::drop_first_rtx(self.id, label, sequence, timestamp) {
+            return None;
+        }
         let route = self
             .receives
             .get(&label)
@@ -704,13 +721,19 @@ impl WanHost {
         if pt & 0x7f != window.payload_types()[0] {
             return Some(bytes);
         }
-        let Ok(position) = window.position(u16::from_be_bytes([*hi, *lo])) else {
+        let Ok(position) = window.position(sequence) else {
             return Some(bytes);
         };
         match window.profile() {
             Profile::Opus | Profile::Vp9 if media_probe => {
-                let timestamp = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
-                wan_repair::filter(self.id, bytes, ecn, window, position, timestamp, repair)
+                let Some(rtx) = self
+                    .receives
+                    .get(&label)
+                    .and_then(|live| live.repair.as_ref())
+                else {
+                    return Some(bytes);
+                };
+                wan_repair::filter(self.id, bytes, ecn, window, position, timestamp, rtx.alias)
             }
             Profile::H264
                 if protected_probe
@@ -719,7 +742,7 @@ impl WanHost {
                         self.id,
                         domain,
                         position,
-                        u32::from_be_bytes([*t0, *t1, *t2, *t3]),
+                        timestamp,
                         repair,
                     ) =>
             {
@@ -839,15 +862,6 @@ impl WanHost {
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
                 (self.id, image.route),
                 image.position,
-            );
-        }
-        #[cfg(feature = "sim")]
-        if crate::sim_metrics::wan_repair::active(self.binding().peer, self.socket.local_addr()) {
-            crate::sim_metrics::wan_repair::authenticated(
-                self.id,
-                image.route.descriptor(),
-                image.position,
-                &packet,
             );
         }
         let deadline = Instant::from_std(image.expires);

@@ -162,6 +162,7 @@ struct Probe {
 
 struct Target {
     association: NetworkId,
+    alias: NonZeroU32,
     held: Option<(Box<[u8]>, Option<Ecn>)>,
     repaired_packet: Option<OwnedPacket>,
     report: Report,
@@ -173,8 +174,8 @@ pub struct Report {
     pub live: NonZeroU32,
     pub live_wire_timestamp: u32,
     pub repaired_timestamp: Option<u32>,
-    pub dropped_repair: Option<NonZeroU32>,
-    pub opened_repair: Option<NonZeroU32>,
+    pub dropped_repair: Option<(NonZeroU32, u16)>,
+    pub opened_repair: Option<(NonZeroU32, u16)>,
     pub late_original_matches: Option<bool>,
     pub repair_offers: usize,
     pub late_original_offers: Option<usize>,
@@ -222,6 +223,32 @@ pub(crate) fn active(from: SocketAddr, to: SocketAddr) -> bool {
     })
 }
 
+pub(crate) fn drop_first_rtx(
+    association: NetworkId,
+    alias: NonZeroU32,
+    sequence: u16,
+    timestamp: u32,
+) -> bool {
+    PROBE.with_borrow_mut(|probe| {
+        let Some(target) = probe
+            .as_mut()
+            .filter(|probe| probe.lose_first_repair)
+            .and_then(|probe| probe.target.as_mut())
+        else {
+            return false;
+        };
+        if target.association != association
+            || target.alias != alias
+            || target.report.live_wire_timestamp != timestamp
+            || target.report.dropped_repair.is_some()
+        {
+            return false;
+        }
+        target.report.dropped_repair = Some((alias, sequence));
+        true
+    })
+}
+
 pub(crate) fn filter(
     association: NetworkId,
     bytes: Box<[u8]>,
@@ -229,7 +256,7 @@ pub(crate) fn filter(
     window: Window,
     position: u64,
     wire_timestamp: u32,
-    repair: bool,
+    alias: NonZeroU32,
 ) -> Option<Box<[u8]>> {
     let label = window.ssrc();
     PROBE.with_borrow_mut(|probe| {
@@ -239,9 +266,10 @@ pub(crate) fn filter(
         else {
             return Some(bytes);
         };
-        if !repair && probe.target.is_none() && probe.after.is_none_or(|after| position > after) {
+        if probe.target.is_none() && probe.after.is_none_or(|after| position > after) {
             probe.target = Some(Target {
                 association,
+                alias,
                 held: Some((bytes, ecn)),
                 repaired_packet: None,
                 report: Report {
@@ -261,15 +289,6 @@ pub(crate) fn filter(
             });
             return None;
         }
-        if repair
-            && probe.lose_first_repair
-            && let Some(target) = &mut probe.target
-            && target.association == association
-            && target.report.position == position
-            && *target.report.dropped_repair.get_or_insert(label) == label
-        {
-            return None;
-        }
         Some(bytes)
     })
 }
@@ -279,6 +298,7 @@ pub(crate) fn authenticated(
     window: Window,
     position: u64,
     packet: &OwnedPacket,
+    rtx: Option<&[u8]>,
 ) {
     PROBE.with_borrow_mut(|probe| {
         let Some(probe) = probe
@@ -293,22 +313,26 @@ pub(crate) fn authenticated(
         if target.association != association || target.report.position != position {
             return;
         }
-        if window.ssrc() == target.report.live {
+        if window.ssrc() != target.report.live {
+            return;
+        }
+        if let Some([_, _, hi, lo, _, _, _, _, a, b, c, d, ..]) = rtx {
+            let Some(alias) = NonZeroU32::new(u32::from_be_bytes([*a, *b, *c, *d])) else {
+                return;
+            };
+            if alias != target.alias {
+                return;
+            }
+            target.report.opened_repair = Some((alias, u16::from_be_bytes([*hi, *lo])));
+            target.report.repaired_timestamp = Some(packet.header().timestamp);
+            target.repaired_packet = Some(packet.clone());
+        } else {
             target.report.late_original_matches = Some(
                 target
                     .repaired_packet
                     .as_ref()
-                    .is_some_and(|repaired| repaired.same_content(packet)),
+                    .is_some_and(|image| image.same_content(packet)),
             );
-        } else if !probe.lose_first_repair
-            || target
-                .report
-                .dropped_repair
-                .is_some_and(|dropped| dropped != window.ssrc())
-        {
-            target.report.opened_repair = Some(window.ssrc());
-            target.report.repaired_timestamp = Some(packet.header().timestamp);
-            target.repaired_packet = Some(packet.clone());
         }
     });
 }
@@ -382,22 +406,12 @@ pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
             super::record_wan_opus_wire_bytes(usize::from(bytes.get()));
         }
     }
-    admitted(
-        profile,
-        ingress.association,
-        packet.position,
-        ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly,
-        enqueued,
-    );
+    admitted(packet, ingress.association, enqueued);
 }
 
-pub(crate) fn admitted(
-    profile: Profile,
-    association: NetworkId,
-    position: u64,
-    repair: bool,
-    enqueued: usize,
-) {
+pub(crate) fn admitted(packet: &crate::fabric::Packet, association: NetworkId, enqueued: usize) {
+    let profile = packet.image.header().profile;
+    let position = packet.position;
     PROBE.with_borrow_mut(|probe| {
         let Some(target) = probe
             .as_mut()
@@ -409,7 +423,11 @@ pub(crate) fn admitted(
         if target.association != association || target.report.position != position {
             return;
         }
-        if repair {
+        if target
+            .repaired_packet
+            .as_ref()
+            .is_some_and(|image| std::ptr::eq(image.payload(), packet.image.payload()))
+        {
             target.report.repair_admitted = true;
             target.report.repair_offers = target.report.repair_offers.saturating_add(enqueued);
         } else if target.report.late_original_matches.is_some() {

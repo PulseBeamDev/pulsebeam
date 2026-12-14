@@ -398,7 +398,7 @@ pub(in crate::tests) async fn receive(
             anyhow::ensure!(
                 report
                     .opened_repair
-                    .is_some_and(|label| label != report.live)
+                    .is_some_and(|(label, _)| label != report.live)
                     && report.repaired_timestamp == Some(report.live_wire_timestamp)
                     && report.late_original_matches == Some(true)
                     && report.repair_admitted,

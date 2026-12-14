@@ -678,9 +678,11 @@ impl Links {
             return Err(BindError::Closed);
         }
         let ssrc = peer.allocate_label()?;
-        let rtx = (publisher.emission.profile() == fabric::Profile::Opaque)
-            .then(|| peer.allocate_label())
-            .transpose()?;
+        let rtx = (!crate::route::fabric::network_repair::uses_private_repair(
+            publisher.emission.profile(),
+        ))
+        .then(|| peer.allocate_label())
+        .transpose()?;
         let window = source
             .window(ssrc)
             .map_err(|_| BindError::UnsupportedProfile)?;

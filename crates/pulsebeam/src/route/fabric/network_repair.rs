@@ -8,10 +8,9 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 pub(crate) const MAX_REPAIR_LIFETIME: Duration = Duration::from_secs(2);
 
-// Opaque windows negotiate live RTX or no repair. Never open a parallel
-// single-position repair window for them.
+// Only H.264 still has the protected pair's independent repair permits.
 pub(crate) const fn uses_private_repair(profile: Profile) -> bool {
-    !matches!(profile, Profile::Data | Profile::Opaque)
+    matches!(profile, Profile::H264)
 }
 
 pub(crate) const fn supports_media_refresh(profile: Profile) -> bool {

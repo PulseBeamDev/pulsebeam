@@ -1175,13 +1175,7 @@ impl LinkBranch {
                 let _sent = tx.send_live(now, packet, packet.position);
                 #[cfg(feature = "sim")]
                 if _sent && let Some(parent) = packet.parent() {
-                    crate::sim_metrics::wan_repair::admitted(
-                        packet.image.header().profile,
-                        parent.ingress.association,
-                        packet.position,
-                        parent.ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly,
-                        1,
-                    );
+                    crate::sim_metrics::wan_repair::admitted(packet, parent.ingress.association, 1);
                 }
             }
             LinkProjection::Base => {

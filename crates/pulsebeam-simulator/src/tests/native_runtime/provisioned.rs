@@ -158,7 +158,7 @@ fn fabric_wan_diamond_converges() -> anyhow::Result<()> {
 }
 
 #[test]
-fn provisioned_wan_opus_repairs_exact_position_on_fresh_window() -> anyhow::Result<()> {
+fn provisioned_wan_opus_repairs_exact_position_on_negotiated_rtx() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         3,
         &[(0, 1), (1, 2)],
@@ -2592,7 +2592,7 @@ async fn prove_wan_opus_repair(
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
                         let replacement = report.opened_repair.ok_or_else(|| anyhow::anyhow!("replacement repair did not authenticate"))?;
-                        anyhow::ensure!(replacement != first && replacement != report.live, "repair must use fresh SSRC: {report:?}");
+                        anyhow::ensure!(replacement.0 == first.0 && replacement.0 != report.live && replacement.1 > first.1, "repair must advance on its negotiated RTX SSRC: {report:?}");
                         anyhow::ensure!(report.late_original_matches == Some(true), "repair changed the source image: {report:?}");
                         anyhow::ensure!(
                             report.repaired_timestamp == Some(report.live_wire_timestamp),

@@ -95,7 +95,7 @@ EXECUTED_WITNESSES = {
     "cold-regional-vp9": COLD_VP9,
     "protected-regional-h264": PROTECTED_H264,
     "wan-opus-exact-repair": (
-        witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_repairs_exact_position_on_fresh_window", 1,
+        witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_repairs_exact_position_on_negotiated_rtx", 1,
                 source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo",
                 predicate="exact-source-position-repaired", grade="encoded", fault="delayed-original-and-first-repair-loss"),
     ),

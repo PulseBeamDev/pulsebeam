@@ -839,7 +839,7 @@ mod tests {
             incarnation: publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
-            rtx: None,
+            rtx: std::num::NonZeroU32::new(2),
             window: pulsebeam_core::fabric::wan::Window::new(
                 Profile::Opus,
                 source.window_start,

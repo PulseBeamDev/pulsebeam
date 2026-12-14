@@ -319,8 +319,10 @@ fn check_branch(
         incarnation: source.publisher.incarnation,
         sequence_anchor: source.sequence_anchor,
         offer_cut: None,
-        rtx: (source.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Opaque)
-            .then(|| NonZeroU32::new(3).unwrap()),
+        rtx: (!crate::route::fabric::network_repair::uses_private_repair(
+            source.publisher.emission.profile(),
+        ))
+        .then(|| NonZeroU32::new(3).unwrap()),
         window: Window::new(
             source.publisher.emission.profile(),
             source.window_start,
