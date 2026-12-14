@@ -441,46 +441,6 @@ impl WanHost {
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn stage_send(
-        &mut self,
-        now: Instant,
-        window: Window,
-        spec: WindowSpec,
-    ) -> Result<Staged<Window>, Error> {
-        self.stage_send_with_deadline(now, window, spec, None)
-    }
-
-    fn stage_send_with_deadline(
-        &mut self,
-        now: Instant,
-        window: Window,
-        spec: WindowSpec,
-        deadline: Option<wan::LiveDeadline>,
-    ) -> Result<Staged<Window>, Error> {
-        if spec.direction != Direction::Send {
-            return Err(Error::Binding);
-        }
-        self.driver
-            .stage_with_deadline(now.into_std(), self.binding(), spec, window, deadline)
-            .map_err(Error::from)
-    }
-
-    pub(crate) fn activate_send(
-        &mut self,
-        now: Instant,
-        staged: Staged<Window>,
-        ack: Window,
-        spec: WindowSpec,
-    ) -> Result<(), Error> {
-        if spec.direction != Direction::Send {
-            return Err(Error::Binding);
-        }
-        self.driver
-            .activate(now.into_std(), staged, ack, spec)
-            .map_err(Error::from)
-    }
-
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn submit(&mut self, now: Instant, prepared: wan::Prepared) -> Submission {
         self.submit_with_reserve(now, prepared, 0)
     }

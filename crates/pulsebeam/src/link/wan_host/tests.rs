@@ -420,8 +420,13 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     commands.forward_warm(&warm, output.clone()).unwrap();
     right.poll(now).unwrap();
 
-    let sender = left.stage_send(now, window, spec).unwrap();
-    left.activate_send(now, sender, window, spec).unwrap();
+    let sender = left
+        .driver
+        .stage(now.into_std(), left.binding(), spec, window)
+        .unwrap();
+    left.driver
+        .activate(now.into_std(), sender, window, spec, None)
+        .unwrap();
     let position = start + 2;
     let packet = FabricPacket::new(
         Header {
@@ -636,7 +641,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         purpose: Purpose::Live,
         expires: expires.into_std(),
     };
-    let sender = left.stage_send(now, window, spec).unwrap();
+    let sender = left
+        .driver
+        .stage(now.into_std(), left.binding(), spec, window)
+        .unwrap();
     let packet = |sequence, len| {
         FabricPacket::new(
             Header {
@@ -653,7 +661,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         left.prepare(now, sender, start, &packet(0x18000, 1187).unwrap())
             .is_err()
     );
-    left.activate_send(now, sender, window, spec).unwrap();
+    left.driver
+        .activate(now.into_std(), sender, window, spec, None)
+        .unwrap();
     let early = left
         .prepare(now, sender, start, &packet(0x18000, 1187).unwrap())
         .unwrap();
@@ -791,13 +801,23 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         purpose: Purpose::Repair { position },
         ..spec
     };
-    let repair_send = left.stage_send(now, repair_window, repair_spec).unwrap();
+    let repair_send = left
+        .driver
+        .stage(now.into_std(), left.binding(), repair_spec, repair_window)
+        .unwrap();
     let original = packet(0x18002, 1188).unwrap();
     assert!(left.prepare(now, repair_send, position, &original).is_err());
     installed.send(Some(repair)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), repair_window);
-    left.activate_send(now, repair_send, repair_window, repair_spec)
+    left.driver
+        .activate(
+            now.into_std(),
+            repair_send,
+            repair_window,
+            repair_spec,
+            None,
+        )
         .unwrap();
     assert!(
         left.prepare(
@@ -868,7 +888,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         ssrc: next_ssrc,
         ..spec
     };
-    let next = left.stage_send(now, next_window, next_spec).unwrap();
+    let next = left
+        .driver
+        .stage(now.into_std(), left.binding(), next_spec, next_window)
+        .unwrap();
     assert!(
         left.prepare(now, next, next_start, &packet(0x20000, 16).unwrap())
             .is_err()
@@ -876,7 +899,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     installed.send(Some(next_child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), next_window);
-    left.activate_send(now, next, next_window, next_spec)
+    left.driver
+        .activate(now.into_std(), next, next_window, next_spec, None)
         .unwrap();
     let positions = [
         (sender, window, next_start - 1, 0x1ffff),
@@ -987,8 +1011,13 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         purpose: Purpose::Live,
         expires: expires.into_std(),
     };
-    let sender = left.stage_send(now, window, spec).unwrap();
-    left.activate_send(now, sender, window, spec).unwrap();
+    let sender = left
+        .driver
+        .stage(now.into_std(), left.binding(), spec, window)
+        .unwrap();
+    left.driver
+        .activate(now.into_std(), sender, window, spec, None)
+        .unwrap();
     let run = OmissionRun::new(1).unwrap();
     for (delta, selected) in [(1, false), (3, true)] {
         if selected {

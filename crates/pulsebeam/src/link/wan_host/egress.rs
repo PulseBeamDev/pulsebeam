@@ -1057,7 +1057,8 @@ impl WanHost {
             }
             _ => false,
         };
-        if window != acknowledged.window
+        if spec.direction != Direction::Send
+            || window != acknowledged.window
             || !allowed_parent
             || acknowledged.feedback.as_ref().is_some_and(|target| {
                 spec.purpose != Purpose::Live
@@ -1104,68 +1105,68 @@ impl WanHost {
         } else {
             None
         };
-        let route = match self.stage_send_with_deadline(now, window, spec, deadline.clone()) {
+        let route = match self.driver.stage_with_deadline(
+            now.into_std(),
+            self.binding(),
+            spec,
+            window,
+            deadline.clone(),
+        ) {
             Ok(route) => route,
             Err(error) => {
                 cutoff.fence();
-                let _ = report.send(Err(error));
+                let _ = report.send(Err(error.into()));
                 return;
             }
         };
-        let rtx = self
-            .activate_send(now, route, acknowledged.window, spec)
-            .and_then(|()| {
-                acknowledged
-                    .feedback
-                    .as_ref()
-                    .and_then(|target| target.rtx)
-                    .map(|alias| {
-                        let stream = self.driver.install_rtx(
-                            now.into_std(),
-                            route,
-                            alias,
-                            window.payload_types(),
-                        )?;
-                        Ok(ActiveRtx {
-                            stream,
-                            sequence: 0,
+        let repair = acknowledged
+            .feedback
+            .as_ref()
+            .and_then(|target| target.rtx)
+            .map(|alias| (alias, window.payload_types()));
+        let rtx =
+            match self
+                .driver
+                .activate(now.into_std(), route, acknowledged.window, spec, repair)
+            {
+                Ok(stream) => stream.map(|stream| ActiveRtx {
+                    stream,
+                    sequence: 0,
+                }),
+                Err(error) => {
+                    self.driver.retire(route);
+                    cutoff.fence();
+                    let _ = report.send(Err(error.into()));
+                    return;
+                }
+            };
+        self.egress.routes.insert(
+            window.ssrc(),
+            Active {
+                class,
+                route,
+                protection,
+                deadline,
+                cutoff,
+                parent: parent.as_ref().map(SendParent::gate),
+                feedback: match parent {
+                    Some(SendParent::Warm(fence, sender))
+                        if crate::route::fabric::network_repair::supports_media_refresh(
+                            window.profile(),
+                        ) =>
+                    {
+                        Some(FeedbackSink::Warm {
+                            window: fence.window,
+                            sender,
                         })
-                    })
-                    .transpose()
-            });
-        let (result, rtx) = match rtx {
-            Ok(rtx) => (Ok(()), rtx),
-            Err(error) => (Err(error), None),
-        };
-        let live = result.is_ok();
-        if report.send(result).is_ok() && live {
-            self.egress.routes.insert(
-                window.ssrc(),
-                Active {
-                    class,
-                    route,
-                    protection,
-                    deadline,
-                    cutoff,
-                    parent: parent.as_ref().map(SendParent::gate),
-                    feedback: match parent {
-                        Some(SendParent::Warm(fence, sender))
-                            if crate::route::fabric::network_repair::supports_media_refresh(
-                                window.profile(),
-                            ) =>
-                        {
-                            Some(FeedbackSink::Warm {
-                                window: fence.window,
-                                sender,
-                            })
-                        }
-                        _ => acknowledged.feedback.map(Box::new).map(FeedbackSink::Shard),
-                    },
-                    rtx,
+                    }
+                    _ => acknowledged.feedback.map(Box::new).map(FeedbackSink::Shard),
                 },
-            );
-        } else {
-            cutoff.fence();
+                rtx,
+            },
+        );
+        if report.send(Ok(())).is_err() {
+            self.egress.routes.remove(&window.ssrc());
             self.driver.retire(route);
         }
     }

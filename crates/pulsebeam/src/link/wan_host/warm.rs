@@ -304,25 +304,25 @@ impl WanHost {
             window,
             Some(fence.deadline.clone()),
         )?;
-        if let Err(error) = self.driver.activate(now.into_std(), ticket, window, spec) {
+        if let Err(error) = self
+            .driver
+            .activate(now.into_std(), ticket, window, spec, None)
+        {
             self.driver.retire(ticket);
             return Err(error.into());
         }
-        status.send_replace(Status::Active {
+        let installed = self.warm.entry(ssrc).or_insert(Active {
+            window: ticket,
+            fence,
+            status,
+            output: None,
+            last_pli: None,
+            cache: VecDeque::new(),
+        });
+        installed.status.send_replace(Status::Active {
             #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             last_media_at: None,
         });
-        self.warm.insert(
-            ssrc,
-            Active {
-                window: ticket,
-                fence,
-                status,
-                output: None,
-                last_pli: None,
-                cache: VecDeque::new(),
-            },
-        );
         Ok(())
     }
 

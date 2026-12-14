@@ -251,7 +251,7 @@ impl Session {
             .0
             .get_mut(&(ticket.spec.direction, ticket.spec.ssrc))
             .ok_or(Error::Window)?;
-        if state.ticket != ticket || state.phase == WindowPhase::FeedbackOnly {
+        if state.ticket != ticket || state.phase != WindowPhase::Staged {
             return Err(Error::Window);
         }
         state.phase = WindowPhase::Active;

@@ -246,11 +246,15 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let receive = rx.stage(now, rx.binding(), receive_spec, window).unwrap();
     let wrong = TestWindow { forms: 2, ..window };
     assert!(matches!(
+        tx.stage(now, tx.binding(), spec, window),
+        Err(Error::Scope)
+    ));
+    assert!(matches!(
         tx.stage(now, tx.binding(), spec, wrong),
         Err(Error::Scope)
     ));
     assert!(matches!(
-        tx.activate(now, send, wrong, spec),
+        tx.activate(now, send, wrong, spec, None),
         Err(Error::Scope)
     ));
     assert!(matches!(
@@ -261,12 +265,14 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             WindowSpec {
                 authority: NonZeroU64::MIN.saturating_add(1),
                 ..spec
-            }
+            },
+            None
         ),
         Err(Error::Scope)
     ));
     assert!(tx.prepare(now, send, position, &42).is_err());
-    tx.activate(now, send, window, spec).unwrap();
+    tx.activate(now, send, window, spec, None).unwrap();
+    assert!(tx.activate(now, send, window, spec, None).is_err());
     let sealed = tx
         .prepare_with(now, send, position, |codec, staged, dst| {
             assert_eq!(staged, send);
@@ -307,7 +313,8 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         )
         .is_err()
     );
-    rx.activate(now, receive, window, receive_spec).unwrap();
+    rx.activate(now, receive, window, receive_spec, None)
+        .unwrap();
     let Ingress::Media(opened) = rx
         .receive_with_decoder(
             now,
@@ -330,6 +337,10 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert_eq!(opened.route, receive);
     assert_eq!(opened.packet, (42, Purpose::Repair { position }));
     assert!(rx.retire(receive));
+    assert!(
+        rx.activate(now, receive, window, receive_spec, None)
+            .is_err()
+    );
     assert!(
         rx.receive(now, rx.binding(), &packet, &mut collect)
             .is_err()
@@ -375,7 +386,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let staged = tx
         .stage(feedback_at, tx.binding(), next_spec, next_window)
         .unwrap();
-    tx.activate(feedback_at, staged, next_window, next_spec)
+    tx.activate(feedback_at, staged, next_window, next_spec, None)
         .unwrap();
     let sealed = tx.prepare(feedback_at, staged, next_position, &43).unwrap();
     let expected_len = sealed.wire_len();
@@ -409,7 +420,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         now,
         Limits {
             active_windows: 2,
-            epoch_windows: 2,
+            epoch_windows: 3,
         },
     );
     let mut wire = Wire::new();
@@ -447,11 +458,27 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         .unwrap();
     let alias = NonZeroU32::MIN.saturating_add(1);
     let apt = [102, 111];
-    assert!(tx.install_rtx(now, send, alias, apt).is_err());
-    tx.activate(now, send, window, spec).unwrap();
-    rx.activate(now, receive, window, receive_spec).unwrap();
-    let stream = tx.install_rtx(now, send, alias, apt).unwrap();
-    rx.install_rtx(now, receive, alias, apt).unwrap();
+    let collision = TestWindow {
+        key: alias.saturating_add(1),
+        ..window
+    };
+    let other = WindowSpec {
+        ssrc: collision.key,
+        ..spec
+    };
+    let rejected = tx.stage(now, tx.binding(), other, collision).unwrap();
+    assert!(
+        tx.activate(now, rejected, collision, other, Some((window.key, apt)))
+            .is_err()
+    );
+    assert!(!tx.retire(rejected));
+    assert!(tx.stage(now, tx.binding(), other, collision).is_err());
+    let stream = tx
+        .activate(now, send, window, spec, Some((alias, apt)))
+        .unwrap()
+        .unwrap();
+    rx.activate(now, receive, window, receive_spec, Some((alias, apt)))
+        .unwrap();
     let expires = now + Duration::from_secs(1);
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));

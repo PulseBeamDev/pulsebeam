@@ -297,13 +297,6 @@ impl Route {
         }
     }
 
-    fn fence(&self) {
-        match self {
-            Self::Live(route, _) => fence_receive(route),
-            Self::Repair(repair) => fence_destination(&repair.route.tx),
-        }
-    }
-
     fn uses(&self, tx: &LinkTx<ShardFrame>) -> bool {
         match self {
             Self::Live(route, _) => route
@@ -511,39 +504,39 @@ impl WanHost {
                 route.tx.is_live() && Self::has_live_parent(&self.receives, route.parent, &route.tx)
             }
         };
-        let result = if acknowledged && live {
+        let rtx = match &route {
+            Route::Live(route, _) => route
+                .repair
+                .as_ref()
+                .map(|repair| (repair.alias, ticket.descriptor().payload_types())),
+            Route::Repair(_) => None,
+        };
+        let window = ticket.descriptor();
+        let activation = if acknowledged && live {
             self.driver
-                .activate(now.into_std(), ticket, ticket.descriptor(), ticket.spec())
+                .activate(now.into_std(), ticket, window, ticket.spec(), rtx)
                 .map_err(Error::from)
-                .and_then(|()| {
-                    if let Route::Live(route, _) = &route
-                        && let Some(repair) = &route.repair
-                    {
-                        self.driver.install_rtx(
-                            now.into_std(),
-                            ticket,
-                            repair.alias,
-                            ticket.descriptor().payload_types(),
-                        )?;
-                    }
-                    Ok(ticket.descriptor())
-                })
         } else {
             Err(Error::Binding)
         };
-        let installed = result.is_ok();
-        if report.send(result).is_ok() && installed {
-            let ssrc = ticket.spec().ssrc;
-            match route {
-                Route::Live(route, _) => {
-                    self.receives.insert(ssrc, *route);
-                }
-                Route::Repair(repair) => {
-                    self.repairs.insert(ssrc, repair.route);
-                }
+        if let Err(error) = activation {
+            drop(route);
+            self.driver.retire(ticket);
+            let _ = report.send(Err(error));
+            return;
+        }
+        let ssrc = ticket.spec().ssrc;
+        match route {
+            Route::Live(route, _) => {
+                self.receives.insert(ssrc, *route);
             }
-        } else {
-            route.fence();
+            Route::Repair(repair) => {
+                self.repairs.insert(ssrc, repair.route);
+            }
+        }
+        if report.send(Ok(window)).is_err() {
+            self.receives.remove(&ssrc);
+            self.repairs.remove(&ssrc);
             self.driver.retire(ticket);
         }
     }

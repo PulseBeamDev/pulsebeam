@@ -334,10 +334,7 @@ where
         let key = (spec.direction, spec.ssrc);
         if matches!(spec.purpose, Purpose::Rtx(_))
             || self.codec.route(descriptor) != (spec.ssrc, spec.start)
-            || self
-                .windows
-                .get(&key)
-                .is_some_and(|staged| staged.descriptor != descriptor)
+            || self.windows.contains_key(&key)
         {
             return Err(Error::Scope);
         }
@@ -357,16 +354,33 @@ where
         staged: Staged<W>,
         acknowledged: W,
         spec: WindowSpec,
-    ) -> Result<(), Error> {
+        repair: Option<(NonZeroU32, [u8; 2])>,
+    ) -> Result<Option<RepairStream>, Error> {
         if staged.descriptor != acknowledged
             || staged.spec() != spec
             || self.windows.get(&(spec.direction, spec.ssrc)) != Some(&staged)
         {
             return Err(Error::Scope);
         }
-        self.session
-            .activate_window(now, staged.route)
-            .map_err(Error::from)
+        self.session.activate_window(now, staged.route)?;
+        let Some((alias, payload_types)) = repair else {
+            return Ok(None);
+        };
+        // Activation is exclusive: no media or feedback can observe a partial pair.
+        let paired = self
+            .session
+            .stage_rtx(now, staged.route, alias, payload_types)
+            .and_then(|rtx| {
+                if let Err(error) = self.session.activate_window(now, rtx) {
+                    self.session.retire_window(rtx);
+                    return Err(error);
+                }
+                Ok(RepairStream(rtx))
+            });
+        if paired.is_err() {
+            self.retire(staged);
+        }
+        paired.map(Some).map_err(Error::from)
     }
 
     pub fn retire(&mut self, staged: Staged<W>) -> bool {
@@ -377,28 +391,6 @@ where
         }
         self.windows.remove(&key);
         self.session.retire_window(staged.route)
-    }
-
-    /// Install an agreed RTX alias only after the primary ticket is active.
-    pub fn install_rtx(
-        &mut self,
-        now: Instant,
-        primary: Staged<W>,
-        alias: NonZeroU32,
-        payload_types: [u8; 2],
-    ) -> Result<RepairStream, Error> {
-        let spec = primary.spec();
-        if self.windows.get(&(spec.direction, spec.ssrc)) != Some(&primary) {
-            return Err(Error::Scope);
-        }
-        let route = self
-            .session
-            .stage_rtx(now, primary.route, alias, payload_types)?;
-        if let Err(error) = self.session.activate_window(now, route) {
-            self.session.retire_window(route);
-            return Err(error.into());
-        }
-        Ok(RepairStream(route))
     }
 
     fn receive_ticket(&self, primary: Staged<W>) -> Result<WindowTicket, Error> {
