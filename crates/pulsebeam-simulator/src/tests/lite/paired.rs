@@ -36,13 +36,13 @@ fn audio_packet(index: u32, custom: bool) -> RtpPayload {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Wire {
+pub(in crate::tests) struct Wire {
     origin: Option<(u16, u32)>,
-    writes: Vec<(Instant, usize, u16, u32, bool)>,
+    pub(in crate::tests) writes: Vec<(Instant, usize, u16, u32, bool)>,
 }
 
 impl Wire {
-    fn record(&mut self, bytes: &[u8]) {
+    pub(in crate::tests) fn record(&mut self, bytes: &[u8]) {
         let sequence = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         let &mut (seq, ts) = self.origin.get_or_insert((sequence, timestamp));
@@ -56,23 +56,35 @@ impl Wire {
     }
 }
 
+pub(in crate::tests) fn route(
+    edge: SocketAddr,
+    from: SocketAddr,
+    to: SocketAddr,
+    bytes: &[u8],
+) -> Option<(usize, u32)> {
+    if bytes.len() < 12 || bytes[0] >> 6 != 2 || (64..=95).contains(&(bytes[1] & 127)) {
+        return None;
+    }
+    let hop = if to == edge {
+        0
+    } else if from.port() == edge.port() {
+        1
+    } else {
+        return None;
+    };
+    let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    Some((hop, ssrc))
+}
+
 fn observe(
     edge: SocketAddr,
     ssrcs: [[u32; 2]; 2],
     output: Rc<RefCell<[[Wire; 2]; 2]>>,
 ) -> Result<SendWatch> {
     Ok(SendWatch::start(move |from, to, bytes| {
-        if bytes.len() < 12 || bytes[0] >> 6 != 2 || (64..=95).contains(&(bytes[1] & 127)) {
-            return;
-        }
-        let hop = if to == edge {
-            0
-        } else if from.port() == edge.port() {
-            1
-        } else {
+        let Some((hop, ssrc)) = route(edge, from, to, bytes) else {
             return;
         };
-        let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
         if let Some(lane) = ssrcs[hop].iter().position(|&id| id == ssrc) {
             output.borrow_mut()[hop][lane].record(bytes);
         }

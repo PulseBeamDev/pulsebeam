@@ -21,6 +21,8 @@ use crate::tests::common::provenance::{SourceEvent, stamp_event};
 
 use super::{pinned_video, stage_rtp_source, whole_video::Endpoint};
 
+pub(super) mod paired;
+
 pub(in crate::tests) const TRACK: &str = "spatial-camera";
 const CAPTURE_PICTURES: u32 = 36;
 const WIRE: &[u8] = include_bytes!("../../../../pulsebeam-testdata/fixtures/vp9-v1/L3T1/wire.bin");
@@ -548,6 +550,7 @@ pub(in crate::tests) struct H264BasePicture {
 
 pub(in crate::tests) enum Replay<'a> {
     Periodic(Graph, Instant),
+    Layered(Instant, &'a mut paired::Encoder),
     Responsive(Graph),
     OnDemand(Graph),
     OnRefresh(Graph),
@@ -568,8 +571,13 @@ pub(in crate::tests) async fn replay(
     let wait_for_refresh = matches!(mode, Replay::OnRefresh(_));
     let interrupt = matches!(mode, Replay::OnDemand(_) | Replay::Responsive(_));
     let mut observation = None;
+    let mut encoder = None;
     let (graph, start) = match mode {
         Replay::Periodic(graph, at) => (graph, at),
+        Replay::Layered(at, observer) => {
+            encoder = Some(observer);
+            (Graph::InterLayer, at)
+        }
         Replay::Responsive(graph) | Replay::OnDemand(graph) | Replay::OnRefresh(graph) => {
             (graph, Instant::now())
         }
@@ -658,6 +666,10 @@ pub(in crate::tests) async fn replay(
                 if graph.codec() == Codec::Vp9 {
                     shift_picture_id(&mut payload, picture_shift)?;
                 }
+            }
+            if let Some(encoder) = encoder.as_deref_mut() {
+                encoder.packet(timestamp, &dd, &mut payload, refresh_pending)?;
+                refresh_pending = false;
             }
             if mark_base {
                 // The WAN preserves the DD picture number; the native RTP

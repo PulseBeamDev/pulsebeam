@@ -713,6 +713,7 @@ enum Scenario {
     SpatialVp9Bandwidth(Box<SpatialVp9Bandwidth>),
     Opus,
     PairedAudio,
+    PairedVideo(bool, tokio::sync::oneshot::Sender<dd_video::paired::Trace>),
     FailedPath,
     MixedOpus {
         host: std::net::IpAddr,
@@ -799,6 +800,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         scenario,
         Scenario::Topics { .. }
             | Scenario::PairedAudio
+            | Scenario::PairedVideo(..)
             | Scenario::MixedOpus { .. }
             | Scenario::SpatialVp9Bandwidth(_)
             | Scenario::DdVideoTargets {
@@ -857,6 +859,12 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 result = dd_video::replay(&mut publisher, &source, Replay::Periodic(Graph::InterLayer, start)) => result,
                 result = compete => result,
             };
+        }
+        if let Scenario::PairedVideo(custom, completed) = scenario {
+            let trace = dd_video::paired::exchange(
+                address, edge, &credential, &subscriber_token, custom,
+            ).await?;
+            return completed.send(trace).map_err(|_| anyhow::anyhow!("video comparator closed"));
         }
         if let Scenario::WholeVp9 = scenario {
             let endpoint = whole_video::Endpoint { placement: address, edge };

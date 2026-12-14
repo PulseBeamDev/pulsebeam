@@ -10,7 +10,7 @@ use std::{
 use pulsebeam_agent_lite::{
     ClientSession, ConnectionId, DesiredState, Generation, LiteEvent, LiteResource,
     OpaquePublication, OpaqueSubscription, TrackSelector,
-    assembly::{Assembler, Discontinuity},
+    assembly::{Assembler, Discontinuity, Picture},
     bindings::{
         self, Bindings, MediaScope, Primary, RejectedRtp, RtpExtension, RtpPacket, RtpPayload,
         Sender,
@@ -290,7 +290,66 @@ pub fn keyframe(
     }))
 }
 
-struct Fragment(RtpPacket);
+/// A tiny layered image codec. Predict one plane from the first pixels of
+/// its declared reference planes. The encoder can work a fragment at a time;
+/// the decoder receives complete planes from Pictures.
+#[derive(Default)]
+pub struct Planes {
+    references: std::collections::VecDeque<(u16, u8)>,
+    prediction: Option<(u16, u8)>,
+}
+
+impl Planes {
+    fn predict(&mut self, dd: &DependencyDescriptor) -> Option<u8> {
+        if dd.start_of_frame {
+            let mut predicted = 0u8;
+            for &diff in &dd.frame_dependencies.frame_diffs {
+                let needed = dd.frame_number.wrapping_sub(diff);
+                predicted =
+                    predicted.wrapping_add(self.references.iter().find(|(id, _)| *id == needed)?.1);
+            }
+            self.prediction = Some((dd.frame_number, predicted));
+        }
+        let (frame, value) = self.prediction?;
+        (frame == dd.frame_number).then_some(value)
+    }
+
+    fn remember(&mut self, dd: &DependencyDescriptor, pixel: u8) {
+        if dd.start_of_frame {
+            // Two pictures of three spatial layers in this application.
+            if self.references.len() == 6 {
+                self.references.pop_front();
+            }
+            self.references.push_back((dd.frame_number, pixel));
+        }
+    }
+
+    pub fn encode(&mut self, dd: &DependencyDescriptor, pixels: &mut [u8]) -> Option<()> {
+        let predicted = self.predict(dd)?;
+        self.remember(dd, *pixels.first()?);
+        for pixel in pixels {
+            *pixel = pixel.wrapping_sub(predicted);
+        }
+        Some(())
+    }
+
+    pub fn decode(
+        &mut self,
+        frame: &pulsebeam_agent_lite::assembly::Frame<Fragment>,
+    ) -> Option<Vec<u8>> {
+        let predicted = self.predict(&frame.start)?;
+        let pixels: Vec<_> = frame
+            .fragments
+            .iter()
+            .flat_map(AsRef::as_ref)
+            .map(|x| x.wrapping_add(predicted))
+            .collect();
+        self.remember(&frame.start, *pixels.first()?);
+        Some(pixels)
+    }
+}
+
+pub struct Fragment(RtpPacket);
 
 impl AsRef<[u8]> for Fragment {
     fn as_ref(&self) -> &[u8] {
@@ -318,11 +377,11 @@ impl Pictures {
         self.0.deadline()
     }
 
-    pub fn poll(
+    pub fn assemble(
         &mut self,
         at: Instant,
         released: Option<Released>,
-    ) -> Result<Option<h264::AccessUnit>, Discontinuity> {
+    ) -> Result<Option<Picture<Fragment>>, Discontinuity> {
         let input = match released {
             Some(Released::Packet { input, .. }) => input,
             Some(Released::Gap { sequence, .. }) => return Err(self.0.gap(sequence)),
@@ -347,7 +406,15 @@ impl Pictures {
             arrived_at: input.arrived_at,
             retained_bytes: input.retained_bytes,
         };
-        let Some(picture) = self.0.push(at, fragment, marker, &dd)? else {
+        self.0.push(at, fragment, marker, &dd)
+    }
+
+    pub fn poll(
+        &mut self,
+        at: Instant,
+        released: Option<Released>,
+    ) -> Result<Option<h264::AccessUnit>, Discontinuity> {
+        let Some(picture) = self.assemble(at, released)? else {
             return Ok(None);
         };
         let [frame] = picture.frames.as_slice() else {

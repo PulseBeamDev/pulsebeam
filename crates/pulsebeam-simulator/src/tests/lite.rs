@@ -15,7 +15,7 @@ use pulsebeam_agent_lite::{
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 
 pub(super) mod mobility;
-mod paired;
+pub(super) mod paired;
 pub(super) use paired::audio as opus_exchange;
 mod topics;
 pub(super) use topics::exchange as topic_exchange;
@@ -107,7 +107,7 @@ pub(super) async fn next(client: &mut Client) -> Result<Event> {
     Ok(step(client).await?.0)
 }
 
-async fn step(client: &mut Client) -> Result<(Event, Option<(u64, u64)>)> {
+pub(super) async fn step(client: &mut Client) -> Result<(Event, Option<(u64, u64)>)> {
     loop {
         match client.turn(Instant::now(), |_, _, event, update| Some((event, update)))? {
             Turn::Observed((event, update)) => {
@@ -190,16 +190,7 @@ pub(super) async fn select_video(
     target: u32,
     revision: u64,
 ) -> Result<()> {
-    let (resource, live) = client
-        .bindings()?
-        .live_target(&LiteResource::VideoSubscription(0))
-        .context("missing video binding")?;
-    let scope = live.scope;
-    let [video] = intent.video.as_mut_slice() else {
-        anyhow::bail!("expected a single video receiver")
-    };
-    video.decode_target = Some(target);
-    replace(client, intent).await?;
+    let (resource, scope) = change_target(client, intent, target).await?;
     timeout(Duration::from_secs(2), async {
         while step(client).await?.1 != Some((resource, revision)) {}
         ensure!(
@@ -210,6 +201,34 @@ pub(super) async fn select_video(
     })
     .await
     .context("video target did not apply")?
+}
+
+pub(super) async fn change_target(
+    client: &mut Client,
+    intent: &mut DesiredState,
+    target: u32,
+) -> Result<(u64, MediaScope)> {
+    let key = match (
+        intent.video.as_mut_slice(),
+        intent.opaque_subscriptions.as_mut_slice(),
+    ) {
+        ([video], []) => {
+            video.decode_target = Some(target);
+            LiteResource::VideoSubscription(video.slot)
+        }
+        ([], [opaque]) => {
+            opaque.decode_target = Some(target);
+            LiteResource::DataSubscription(opaque.source.clone())
+        }
+        _ => anyhow::bail!("expected one layered receiver"),
+    };
+    let (resource, live) = client
+        .bindings()?
+        .live_target(&key)
+        .context("missing layered binding")?;
+    let scope = live.scope;
+    replace(client, intent).await?;
+    Ok((resource, scope))
 }
 
 async fn voice(
@@ -245,7 +264,7 @@ fn audio(name: &str) -> PublicationIntent {
     }
 }
 
-async fn replace(client: &mut Client, intent: &mut DesiredState) -> Result<()> {
+pub(super) async fn replace(client: &mut Client, intent: &mut DesiredState) -> Result<()> {
     intent.revision = intent
         .revision
         .checked_add(1)

@@ -143,6 +143,21 @@ struct Row {
     version: u64,
 }
 
+impl Row {
+    fn receiver_source(&self) -> Option<(&wire::Participant, &wire::Track)> {
+        // Preparation releases its source reservation once the confirmed row owns it.
+        if let Some(source) = self.owned.as_ref()?.receiver_source.as_ref() {
+            return Some((&source.participant, &source.track));
+        }
+        match &self.value.value {
+            Some(wire::confirmed_state::Value::Owned(live)) => {
+                live.participant.as_ref().zip(live.track.as_ref())
+            }
+            _ => None,
+        }
+    }
+}
+
 mod datagram;
 mod incident;
 pub(in crate::control) mod page;
@@ -1012,16 +1027,16 @@ impl NativeSession {
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let target = crate::control::native::receiver_target(spec).map_err(failure)?;
-        if let Some(owned) = self
-            .rows
-            .get(&Key::Owned(work.reference))
-            .and_then(|row| row.owned.as_ref())
-            && let Some(binding) = owned.receiver_binding
+        if let Some(row) = self.rows.get(&Key::Owned(work.reference))
+            && let Some(binding) = row.owned.as_ref().and_then(|owned| owned.receiver_binding)
         {
             if !binding.available {
                 return Err(failure(wire::FailureCode::Incompatible));
             }
-            let described = matches!(owned.receiver_source.as_ref().and_then(|source|source.track.kind.as_ref()),Some(wire::track::Kind::Data(data)) if data.require_descriptor);
+            let described = matches!(
+                row.receiver_source().and_then(|(_,track)|track.kind.as_ref()),
+                Some(wire::track::Kind::Data(data)) if data.require_descriptor
+            );
             let policy = crate::control::native::receiver_policy(spec, binding.rtp, described)
                 .map_err(failure)?;
             let preview = crate::participant::policy::ReceiverExecution {
@@ -1442,18 +1457,7 @@ impl NativeSession {
         let (participant, track) = self
             .rows
             .get(&Key::Owned(work.reference))
-            .and_then(|row| {
-                row.owned
-                    .as_ref()
-                    .and_then(|owned| owned.receiver_source.as_ref())
-                    .map(|source| (&source.participant, &source.track))
-                    .or_else(|| match &row.value.value {
-                        Some(wire::confirmed_state::Value::Owned(live)) => {
-                            live.participant.as_ref().zip(live.track.as_ref())
-                        }
-                        _ => None,
-                    })
-            })
+            .and_then(Row::receiver_source)
             .filter(|(_, track)| track.publication_id == execution.source.as_str())
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let live = wire::LiveResource {

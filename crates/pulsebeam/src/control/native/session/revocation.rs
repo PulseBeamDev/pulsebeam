@@ -42,25 +42,16 @@ impl NativeSession {
         else {
             return true;
         };
-        if let Some(source) = &owned.receiver_source {
-            return self.permissions.can_subscribe(
-                &subscription.source_room,
-                &source.participant,
-                &source.track,
-            );
+        if let Some((participant, track)) = row.receiver_source() {
+            return self
+                .permissions
+                .can_subscribe(&subscription.source_room, participant, track);
         }
-        match &row.value.value {
-            Some(wire::confirmed_state::Value::Owned(live)) => live
-                .participant
-                .as_ref()
-                .zip(live.track.as_ref())
-                .is_some_and(|(participant, track)| {
-                    self.permissions
-                        .can_subscribe(&subscription.source_room, participant, track)
-                }),
-            // An unresolved intent still needs the full source check before preparation.
-            _ => true,
-        }
+        // An unresolved intent still needs the full source check before preparation.
+        !matches!(
+            row.value.value,
+            Some(wire::confirmed_state::Value::Owned(_))
+        )
     }
 
     pub(super) fn revoke(&mut self, reference: u64) -> Result<(), OutputError> {
