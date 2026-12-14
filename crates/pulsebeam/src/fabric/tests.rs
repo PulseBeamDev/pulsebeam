@@ -185,10 +185,11 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
         })
         .collect::<Vec<_>>();
     publisher.publish(packet(1, None));
+    publisher.publish(packet(2, None));
     turn(&mut service);
     let ((old, sink, subscriber), visited) = branches.split_last_mut().unwrap();
-    for (_, _, visited) in visited {
-        assert!(visited.try_receive().is_some());
+    for (_, _, visited) in &mut *visited {
+        assert_eq!(visited.try_receive().unwrap().packet.position, 1);
     }
     assert!(subscriber.try_receive().is_none());
     old.revoke();
@@ -197,13 +198,18 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
         .unwrap();
     turn(&mut service);
     assert_eq!(successor.install_state(), InstallState::Installed);
+    turn(&mut service);
     assert!(subscriber.try_receive().is_none());
-    publisher.publish(packet(2, None));
+    for (_, _, visited) in visited {
+        assert_eq!(visited.try_receive().unwrap().packet.position, 2);
+        assert!(visited.try_receive().is_none());
+    }
+    publisher.publish(packet(3, None));
     turn(&mut service);
     turn(&mut service);
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
-    assert_eq!(delivery.packet.position, 2);
+    assert_eq!(delivery.packet.position, 3);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -319,6 +325,26 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     );
     let grant = grant(&source, &sink);
     let original = control.try_install(&source, &sink, grant.clone()).unwrap();
+    // The same numerical allocation in another authority domain is unrelated.
+    let (other, other_actor, _driver) = Control::fixture(source.0.publication);
+    let other_publisher = other_actor.publisher(Profile::H264, None, None).unwrap();
+    let other_source = other_publisher.source();
+    let (other_sink, _receiver) = other.subscriber(sink.connection, None).unwrap();
+    let other_match = other
+        .try_install(&other_source, &other_sink, grant.clone())
+        .unwrap();
+    assert_eq!(original.id(), other_match.id());
+    assert!(!original.covers(&other_source, &grant));
+    assert!(
+        control
+            .try_install(&source, &other_sink, grant.clone())
+            .is_none()
+    );
+    assert!(
+        control
+            .try_install(&other_source, &sink, grant.clone())
+            .is_none()
+    );
     let duplicate = control.try_install(&source, &sink, grant.clone()).unwrap();
     assert_eq!(original.install_state(), InstallState::Pending);
     assert!(!original.is_live());
@@ -462,7 +488,7 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     assert!(actor.lifecycle.dirty.load(Ordering::Acquire));
     publisher.publish(packet(1, None));
     let input = driver.packets.try_recv().unwrap();
-    driver.forward(input, Instant::now(), None);
+    driver.forward(input, Instant::now(), driver.frontier, false);
     for visited in (FANOUT_BATCH..=MAX_BRANCHES).step_by(FANOUT_BATCH) {
         let mut budget = FANOUT_BATCH;
         assert!(subscriber.try_receive().is_none());

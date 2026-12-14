@@ -189,6 +189,8 @@ impl Control {
             changes,
             sources: BTreeMap::new(),
             branches: 0,
+            frontier: 0,
+            prefetched: None,
             held: BTreeMap::new(),
             sweep: None,
             fanout: None,
@@ -827,7 +829,6 @@ struct Publication {
     // The lifecycle index names an exact install, never a second delivery path.
     receivers: BTreeMap<ReceiverKey, u64>,
     matches: BTreeMap<u64, Installed>,
-    frontier: u64,
 }
 
 impl Publication {
@@ -837,7 +838,6 @@ impl Publication {
             history: History::default(),
             receivers: BTreeMap::new(),
             matches: BTreeMap::new(),
-            frontier: 0,
         }
     }
 
@@ -867,6 +867,8 @@ pub(crate) struct Driver {
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
     branches: usize,
+    frontier: u64,
+    prefetched: Option<u64>,
     sweep: Option<Sweep>,
     fanout: Option<Fanout>,
     #[allow(
@@ -938,7 +940,7 @@ impl Driver {
             authority.finish_install(InstallState::Refused);
             return;
         }
-        let Some(ordinal) = publication.frontier.checked_add(1) else {
+        let Some(ordinal) = self.frontier.checked_add(1) else {
             authority.finish_install(InstallState::Refused);
             return;
         };
@@ -952,7 +954,7 @@ impl Driver {
         );
         self.branches = self.branches.saturating_add(1);
         if authority.finish_install(InstallState::Installed) {
-            publication.frontier = ordinal;
+            self.frontier = ordinal;
             authority.request_refresh();
         } else {
             publication.remove(ordinal, &mut self.branches);
@@ -981,7 +983,7 @@ impl Driver {
                 .routes
                 .take()
                 .filter(|_| cursor.next == Included(key))
-                .unwrap_or((0, publication.frontier));
+                .unwrap_or((0, self.frontier));
             cursor.next = Excluded(key);
             if !publication.source.is_live() {
                 self.retire_source(key);
@@ -1032,7 +1034,8 @@ impl Driver {
         &mut self,
         Ingress { slot, mut packet }: Ingress,
         now: Instant,
-        released: Option<u64>,
+        observed: u64,
+        released: bool,
     ) {
         let source = &slot.source;
         let header = packet.image.header();
@@ -1055,8 +1058,8 @@ impl Driver {
             .sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
-        let frontier = if let Some(frontier) = released {
-            frontier
+        let frontier = if released {
+            observed
         } else {
             // An arrival that fills a hole inherits the frontier of the packet
             // which exposed it, even if another installation has since won.
@@ -1065,7 +1068,7 @@ impl Driver {
             if next.is_some_and(|(pending, _)| *pending == coordinate) {
                 return;
             }
-            let frontier = next.map_or(publication.frontier, |(_, held)| held.frontier);
+            let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Advancing history makes earlier positions evidence-only. Give
             // reordered primaries the same chance with or without descriptors.
             if publication.history.has_gap_before(packet.position) {
@@ -1106,7 +1109,7 @@ impl Driver {
         };
         // A settled hole cannot be repaired by a later primary. Neither
         // reordering within the window nor pressure alone warrants refresh.
-        let gap = released.is_some() && publication.history.has_gap_before(packet.position);
+        let gap = released && publication.history.has_gap_before(packet.position);
         let Ok(dd) = publication
             .history
             .observe(&packet, !publication.matches.is_empty())
@@ -1159,10 +1162,11 @@ impl Service for Driver {
             }
             let now = Instant::now();
             if let Some(held) = self.release(now) {
-                self.forward(held.ingress, now, Some(held.frontier));
+                self.forward(held.ingress, now, held.frontier, true);
             } else if let Ok(ingress) = self.packets.try_recv() {
                 // Another worker may have enqueued this packet during this turn.
-                self.forward(ingress, Instant::now(), None);
+                let observed = self.prefetched.take().unwrap_or(self.frontier);
+                self.forward(ingress, Instant::now(), observed, false);
             } else {
                 break;
             }
@@ -1170,6 +1174,11 @@ impl Service for Driver {
         self.drain_fanout(&mut fanout_budget);
         let lifecycle = pin!(self.changes.readable()).poll(cx);
         let ingress = pin!(self.packets.readable()).poll(cx);
+        // Readiness moves one packet out of the ring. Later control turns
+        // cannot add recipients while it waits behind an earlier fanout.
+        if ingress == Poll::Ready(true) {
+            self.prefetched.get_or_insert(self.frontier);
+        }
         let deadline = self.next_held(Instant::now()).map(|(due, _)| due);
         if io.poll_deadline(cx, deadline).is_ready()
             || self.fanout.is_some()
