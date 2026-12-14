@@ -303,7 +303,6 @@ impl Transit {
             return None;
         }
         Some(media_repair::Grant {
-            output: None,
             parent: ParentSend {
                 cutoff: output.cutoff.clone(),
                 window: leg.child.window,

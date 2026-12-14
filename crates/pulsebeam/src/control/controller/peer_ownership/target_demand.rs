@@ -91,24 +91,6 @@ impl Budget {
     }
 }
 
-pub(in crate::control::controller) fn reply_with_budget(
-    actor: &super::super::ControllerActor,
-    network: pulsebeam_link::NetworkId,
-    lane: &PeerControl,
-    epoch: Instant,
-    now: Instant,
-    demand: Demand,
-    route_expires: Instant,
-) {
-    if let Some((bps, expires)) = actor
-        .links
-        .as_ref()
-        .and_then(|links| links.wan_video_share(network, now))
-    {
-        let _ = Budget::reply(lane, epoch, now, demand, bps, expires.min(route_expires));
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::control::controller) struct Demand {
     pub label: NonZeroU32,
@@ -120,6 +102,35 @@ pub(in crate::control::controller) struct Demand {
 }
 
 impl Demand {
+    pub(in crate::control::controller) fn dispatch<'a>(
+        self,
+        actor: &super::super::ControllerActor,
+        network: pulsebeam_link::NetworkId,
+        lane: &PeerControl,
+        epoch: Instant,
+        now: Instant,
+        outputs: impl IntoIterator<Item = Option<&'a crate::link::wan_host::WanTx>>,
+    ) {
+        let mut outputs = outputs.into_iter().flatten();
+        let (Some(writer), None) = (outputs.next(), outputs.next()) else {
+            return;
+        };
+        let expires = writer.expires();
+        let Some(update) = self.update(now, expires) else {
+            return;
+        };
+        if writer.update_demand(crate::route::fabric::target_demand::VersionedUpdate {
+            generation: self.generation,
+            update,
+        }) && let Some((bps, until)) = actor
+            .links
+            .as_ref()
+            .and_then(|links| links.wan_video_share(network, now))
+        {
+            let _ = Budget::reply(lane, epoch, now, self, bps, expires.min(until));
+        }
+    }
+
     pub fn encode(self) -> Option<Box<[u8]>> {
         if self.projection.is_some() != (self.ttl_ms != 0)
             || Duration::from_millis(u64::from(self.ttl_ms)) > MAX_LEASE

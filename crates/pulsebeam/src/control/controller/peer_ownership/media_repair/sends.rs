@@ -14,35 +14,20 @@ const MAX_REQUESTS: usize = 4096;
 
 type RequestKey = (NonZeroU32, NonZeroU64, NonZeroU64);
 pub(in crate::control::controller) struct Grant {
-    pub(in crate::control::controller) output: Option<crate::link::wan_host::WanTx>,
     pub(in crate::control::controller) parent: ParentSend,
     pub(in crate::control::controller) expires: Instant,
 }
 
-impl Grant {
-    pub(in crate::control::controller) fn expires(&self) -> Instant {
-        self.expires
-    }
-
-    pub(in crate::control::controller) fn apply_target_demand(
+impl Demand {
+    pub(in crate::control::controller) fn grant(
         self,
-        demand: super::super::target_demand::Demand,
-        now: Instant,
-    ) {
-        use crate::route::fabric::target_demand::VersionedUpdate;
-        if self.parent.window.profile() != pulsebeam_core::fabric::Profile::Vp9 {
-            return;
-        }
-        let Some(update) = demand.update(now, self.expires) else {
-            return;
-        };
-        let update = VersionedUpdate {
-            generation: demand.generation,
-            update,
-        };
-        if let Some(output) = self.output {
-            output.update_demand(update);
-        }
+        tx: &crate::link::wan_host::WanTx,
+    ) -> Option<Grant> {
+        let parent = tx.parent_send();
+        self.matches_parent(parent.window).then(|| Grant {
+            parent,
+            expires: tx.expires(),
+        })
     }
 }
 
@@ -142,7 +127,6 @@ mod tests {
             .repair_window(demand.position, NonZeroU32::new(2).unwrap())
             .unwrap();
         let grant = || Grant {
-            output: None,
             parent: ParentSend {
                 cutoff: cutoff.clone(),
                 window: live,

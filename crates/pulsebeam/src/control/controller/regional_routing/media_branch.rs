@@ -319,19 +319,19 @@ pub(super) struct OriginSends {
 }
 
 impl OriginSends {
-    pub(super) fn live_media_grant(
+    pub(super) fn live_output(
         &self,
         actor: &ControllerActor,
         peer: NetworkId,
         demand: super::super::peer_ownership::target_demand::Demand,
         now: Instant,
-    ) -> Option<super::super::peer_ownership::media_repair::Grant> {
+    ) -> Option<&crate::link::wan_host::WanTx> {
         if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
             return None;
         }
         self.peers
             .get(&peer)?
-            .live_media_grant(peer, demand.label, demand.incarnation, now)
+            .live_output(peer, demand.label, demand.incarnation, now)
     }
 
     pub(super) fn media_repair_grant(

@@ -101,19 +101,16 @@ impl Sends {
         demand: super::super::media_repair::Demand,
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
-        let grant = self.live_media_grant(peer, demand.live, demand.source, now)?;
-        demand.matches_parent(grant.parent.window).then_some(grant)
+        demand.grant(self.live_output(peer, demand.live, demand.source, now)?)
     }
 
-    pub(in crate::control::controller) fn live_media_grant(
+    pub(in crate::control::controller) fn live_output(
         &self,
         peer: NetworkId,
         label: NonZeroU32,
         incarnation: std::num::NonZeroU64,
         now: Instant,
-    ) -> Option<super::super::media_repair::Grant> {
-        use super::super::media_repair::Grant;
-        use crate::link::wan_host::ParentSend;
+    ) -> Option<&WanTx> {
         let entry = self.entries.get(&label)?;
         let Phase::Active(tx) = &entry.phase else {
             return None;
@@ -127,14 +124,7 @@ impl Sends {
         {
             return None;
         }
-        Some(Grant {
-            output: Some(tx.clone()),
-            parent: ParentSend {
-                cutoff: entry.cutoff.clone(),
-                window,
-            },
-            expires: entry.expires,
-        })
+        Some(tx)
     }
 
     pub(in crate::control) fn step(

@@ -291,18 +291,10 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         projection: None,
         ttl_ms: 0,
     };
-    assert!(
-        f.sends
-            .live_media_grant(&f.actor, peer, demand, now)
-            .is_some()
-    );
+    assert!(f.sends.live_output(&f.actor, peer, demand, now).is_some());
 
     f.replace_unrelated_relay();
-    assert!(
-        f.sends
-            .live_media_grant(&f.actor, peer, demand, now)
-            .is_none()
-    );
+    assert!(f.sends.live_output(&f.actor, peer, demand, now).is_none());
     assert!(media_permit::issue(&f.actor, &f.tree, f.origin, &f.key, source, wall).is_none());
     let later_deadline = f.accepted_deadline + Duration::from_secs(1);
     for branch in f.leases.inner.values_mut() {

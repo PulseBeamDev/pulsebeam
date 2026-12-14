@@ -14,7 +14,7 @@ use crate::{
         ownership::{ClaimRank, receipt::Authority},
     },
     id::ShardId,
-    link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx, WanTx},
+    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, WanTx},
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -89,18 +89,16 @@ impl PublisherSends {
         demand: super::super::media_repair::Demand,
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
-        let grant = self.live_media_grant(peer, demand.live, demand.source, now)?;
-        demand.matches_parent(grant.parent.window).then_some(grant)
+        demand.grant(self.live_output(peer, demand.live, demand.source, now)?)
     }
 
-    pub(in crate::control::controller) fn live_media_grant(
+    pub(in crate::control::controller) fn live_output(
         &self,
         peer: NetworkId,
         label: NonZeroU32,
         incarnation: std::num::NonZeroU64,
         now: Instant,
-    ) -> Option<super::super::media_repair::Grant> {
-        use super::super::media_repair::Grant;
+    ) -> Option<&WanTx> {
         let entry = self.entries.get(&label)?;
         let Phase::Installed(tx) = &entry.phase else {
             return None;
@@ -115,14 +113,7 @@ impl PublisherSends {
         {
             return None;
         }
-        Some(Grant {
-            output: Some(tx.clone()),
-            parent: ParentSend {
-                cutoff: entry.cutoff.clone(),
-                window,
-            },
-            expires: entry.expires,
-        })
+        Some(tx)
     }
 
     pub(in crate::control) fn step(

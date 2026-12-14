@@ -367,12 +367,13 @@ impl Source {
         }
     }
 
-    pub(crate) fn update_demand(&self, ordinal: u64, update: VersionedUpdate) {
-        if let Some(lifecycle) = self.0.lifecycle.upgrade() {
-            let _ = lifecycle
+    pub(crate) fn update_demand(&self, ordinal: u64, update: VersionedUpdate) -> bool {
+        self.0.lifecycle.upgrade().is_some_and(|lifecycle| {
+            lifecycle
                 .queue
-                .try_send(Change::Demand(self.0.key, ordinal, update));
-        }
+                .try_send(Change::Demand(self.0.key, ordinal, update))
+                .is_ok()
+        })
     }
 
     pub(crate) fn has_exports(&self) -> bool {

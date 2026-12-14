@@ -346,16 +346,16 @@ impl Routing {
         ]
     }
 
-    pub(super) fn target_demand_grants(
+    pub(super) fn target_outputs(
         &self,
         actor: &ControllerActor,
         peer: NetworkId,
         demand: super::peer_ownership::target_demand::Demand,
         now: Instant,
-    ) -> [Option<super::peer_ownership::media_repair::Grant>; 2] {
+    ) -> [Option<&crate::link::wan_host::WanTx>; 2] {
         [
-            self.media_sends.live_media_grant(actor, peer, demand, now),
-            self.media_receives.live_media_grant(peer, demand, now),
+            self.media_sends.live_output(actor, peer, demand, now),
+            self.media_receives.live_output(peer, demand, now),
         ]
     }
 
@@ -488,20 +488,15 @@ impl Routing {
                 actor.receive_wan_video_budget(network, budget, now);
             }
             for (member, network, demand) in target_updates {
-                let [origin, relay] = self.target_demand_grants(actor, network, demand, now);
-                if let (Some(grant), None) | (None, Some(grant)) = (origin, relay) {
-                    if let Some((_, lane)) = self.borders.get(&member).and_then(Border::live) {
-                        super::peer_ownership::target_demand::reply_with_budget(
-                            actor,
-                            network,
-                            lane,
-                            self.epoch,
-                            now,
-                            demand,
-                            grant.expires(),
-                        );
-                    }
-                    grant.apply_target_demand(demand, now);
+                if let Some((_, lane)) = self.borders.get(&member).and_then(Border::live) {
+                    demand.dispatch(
+                        actor,
+                        network,
+                        lane,
+                        self.epoch,
+                        now,
+                        self.target_outputs(actor, network, demand, now),
+                    );
                 }
             }
         }

@@ -775,34 +775,26 @@ impl Association {
         demand: super::target_demand::Demand,
         now: Instant,
     ) {
-        let publisher = self.wan_publishers.live_media_grant(
-            self.network,
-            demand.label,
-            demand.incarnation,
-            now,
-        );
+        let publisher =
+            self.wan_publishers
+                .live_output(self.network, demand.label, demand.incarnation, now);
         let relay =
             self.wan_transit
-                .live_media_grant(self.network, demand.label, demand.incarnation, now);
+                .live_output(self.network, demand.label, demand.incarnation, now);
         let regional = actor
             .regional_routing
             .as_ref()
             .map_or([None, None], |routing| {
-                routing.target_demand_grants(actor, self.network, demand, now)
+                routing.target_outputs(actor, self.network, demand, now)
             });
-        let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
-        if let (Some(grant), None) = (grants.next(), grants.next()) {
-            super::target_demand::reply_with_budget(
-                actor,
-                self.network,
-                &self.lane,
-                self.epoch,
-                now,
-                demand,
-                grant.expires,
-            );
-            grant.apply_target_demand(demand, now);
-        }
+        demand.dispatch(
+            actor,
+            self.network,
+            &self.lane,
+            self.epoch,
+            now,
+            [publisher, relay].into_iter().chain(regional),
+        );
     }
 
     fn receive_media_repair_demand(

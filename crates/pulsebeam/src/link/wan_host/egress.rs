@@ -499,16 +499,25 @@ impl WanTx {
         self.class == Class::Protected
     }
 
+    pub(crate) fn parent_send(&self) -> ParentSend {
+        ParentSend {
+            cutoff: self.cutoff(),
+            window: self.window,
+        }
+    }
+
     pub(crate) fn update_demand(
         &self,
         update: crate::route::fabric::target_demand::VersionedUpdate,
-    ) {
-        if let Some(ParentGate::Publisher(gate)) = &self.parent
-            && let Some((source, ordinal)) = gate.0.installed.get()
-            && self.is_live()
-        {
-            source.update_demand(*ordinal, update);
-        }
+    ) -> bool {
+        let Some(ParentGate::Publisher(gate)) = &self.parent else {
+            return false;
+        };
+        self.is_live()
+            && gate.0.installed.get().is_some_and(|(source, ordinal)| {
+                source.profile() == pulsebeam_core::fabric::Profile::Vp9
+                    && source.update_demand(*ordinal, update)
+            })
     }
 
     pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source, ordinal: u64) -> bool {
