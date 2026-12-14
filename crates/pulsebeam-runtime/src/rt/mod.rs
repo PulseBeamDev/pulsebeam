@@ -22,7 +22,7 @@ mod process;
 
 pub use config::{ExecutionConfig, Profile};
 pub use endpoint_inbox::EndpointInbox;
-pub use endpoint_retirement::EndpointWrites;
+pub use endpoint_retirement::{EndpointWrites, Retirement};
 pub use endpoint_schedule::EndpointSchedule;
 pub use endpoint_wake::EndpointWakes;
 pub use executor::{

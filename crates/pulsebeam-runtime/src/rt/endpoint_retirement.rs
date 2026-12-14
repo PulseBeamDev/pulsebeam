@@ -39,9 +39,21 @@ struct Socket<F> {
     cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 
-struct Retirement<V> {
+/// Socket drain is complete. The endpoint owner still owes its retirement
+/// action (such as installing a successor) before the cutoff can be observed.
+#[must_use]
+pub struct Retirement<V> {
     outcome: V,
     cutoffs: Vec<oneshot::Sender<()>>,
+}
+
+impl<V> Retirement<V> {
+    pub fn finish(self, apply: impl FnOnce(V)) {
+        apply(self.outcome);
+        for cutoff in self.cutoffs {
+            let _ = cutoff.send(());
+        }
+    }
 }
 
 impl<K, T, V, F> Default for EndpointWrites<K, T, V, F> {
@@ -282,7 +294,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         cx: &mut Context<'_>,
         mut live: impl FnMut(&T) -> bool,
         mut frame: impl FnMut(T, bool),
-        mut retired: impl FnMut(K, V),
+        mut retired: impl FnMut(K, Retirement<V>),
     ) -> bool {
         let mut progressed = false;
         let mut finished_frame = false;
@@ -309,10 +321,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
             writers.frame.is_none() && writers.sockets.is_empty()
         }) {
             if let Some(entry) = writers.retirement {
-                retired(key, entry.outcome);
-                for cutoff in entry.cutoffs {
-                    let _ = cutoff.send(());
-                }
+                retired(key, entry);
                 progressed = true;
             }
         }
@@ -359,14 +368,23 @@ mod tests {
         let (revoked, receipt) = oneshot::channel();
         writes.track_frame(2, 8, receipt);
         drop(live_drained);
+        let mut drained = None;
         assert!(writes.poll(
             &mut cx,
             |_| false,
             |ticket, submitted| completions.push((ticket, submitted)),
-            |key, outcome| assert_eq!((key, outcome), (1, "old")),
+            |key, entry| {
+                assert_eq!(key, 1);
+                drained = Some(entry);
+            },
         ));
         assert_eq!(completions, [(7, true), (8, false)]);
         assert!(revoked.is_closed());
+        assert_eq!(cutoff.try_recv(), Err(TryRecvError::Empty));
+        drained.unwrap().finish(|outcome| {
+            assert_eq!(outcome, "old");
+            assert_eq!(cutoff.try_recv(), Err(TryRecvError::Empty));
+        });
         assert_eq!(cutoff.try_recv(), Ok(()));
     }
 
@@ -577,7 +595,7 @@ mod tests {
             &mut cx,
             |_| unreachable!(),
             |_, _| unreachable!(),
-            |key, outcome| assert_eq!((key, outcome), (1, "old"))
+            |key, entry| entry.finish(|outcome| assert_eq!((key, outcome), (1, "old")))
         ));
         assert_eq!(endpoint.try_recv(), Ok(()));
     }

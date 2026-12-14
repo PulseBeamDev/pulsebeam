@@ -611,12 +611,12 @@ impl ShardExecution {
 
     fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
         let mut settled = Vec::new();
-        let mut replacements = Vec::new();
+        let mut drained = Vec::new();
         let progressed = self.writes.poll(
             cx,
             |frame| Self::authorize_media_handoff(&self.runtime, &mut self.registry, frame.handoff),
             |frame, accepted| settled.push((frame.handoff, accepted)),
-            |_, endpoint| replacements.extend(endpoint),
+            |_, retirement| drained.push(retirement),
         );
         for (handoff, accepted) in settled {
             // A scope change may already have invalidated the engine ticket.
@@ -626,8 +626,12 @@ impl ShardExecution {
                 self.registry.wake_rtc(handoff.participant);
             }
         }
-        for endpoint in replacements {
-            self.finish_replacement(endpoint);
+        for retirement in drained {
+            retirement.finish(|endpoint| {
+                if let Some(endpoint) = endpoint {
+                    self.finish_replacement(endpoint);
+                }
+            });
         }
         use oneshot::error::TryRecvError;
         for cutoff in self.writer_cutoffs.extract_if(.., |cutoff| {
