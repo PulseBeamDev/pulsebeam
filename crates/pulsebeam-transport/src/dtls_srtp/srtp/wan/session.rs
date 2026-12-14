@@ -48,11 +48,6 @@ impl From<pulsebeam_dtls::Error> for Error {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Emission {
-    Owner,
-}
-
 type Send<'a> = dyn FnMut(SocketAddr, &[u8]) -> SocketOutcome + 'a;
 
 /// Feedback-qualified rates for one outbound path, in bits per second.
@@ -67,7 +62,6 @@ pub struct SendBudget {
 pub struct Session {
     binding: Binding,
     role: Role,
-    bootstrap_mtu: usize,
     dtls: Association,
     limits: Limits,
     protector: Option<Protector>,
@@ -81,7 +75,6 @@ pub struct Session {
     offer_attempted: bool,
     accept_pending: bool,
     incoming_owner: Option<Box<[u8]>>,
-    owner_submission: Option<SocketOutcome>,
     buffer: Vec<u8>,
     closed: bool,
 }
@@ -100,7 +93,6 @@ impl Session {
         Ok(Self {
             binding: config.binding,
             role: config.role,
-            bootstrap_mtu: config.bootstrap_mtu,
             dtls: Association::fabric_wan(
                 config.role,
                 config.local,
@@ -120,7 +112,6 @@ impl Session {
             offer_attempted: false,
             accept_pending: false,
             incoming_owner: None,
-            owner_submission: None,
             buffer: vec![0; POLL_BYTES],
             closed: false,
         })
@@ -203,6 +194,12 @@ impl Session {
             (Role::Client, App::Capability(Capability::Accept)) if self.offer_attempted => {
                 self.confirm();
             }
+            (_, App::Owner(bytes)) => {
+                // An owner datagram may overtake the accept. It cannot establish agreement.
+                if self.control_ready() && self.incoming_owner.is_none() {
+                    self.incoming_owner = Some(bytes.into());
+                }
+            }
             (_, App::Challenge(id)) => {
                 let path = self.path.as_mut().ok_or(Error::Control)?;
                 if !path.challenge(self.now, id, wire.len()) {
@@ -237,30 +234,26 @@ impl Session {
         Ok(result)
     }
 
-    /// Send one bounded ownership frame on the selected association. This
-    /// does not bypass path admission for either route activation or media.
+    /// Returns the exact UDP size, or None only on a definite local block.
     pub fn send_control(
         &mut self,
         now: Instant,
         bytes: &[u8],
         send: &mut Send<'_>,
-    ) -> Result<SocketOutcome, Error> {
+    ) -> Result<Option<usize>, Error> {
         self.advance(now)?;
         if !self.control_ready() || !owner_control(bytes) {
             return Err(Error::Control);
         }
-        match self.dtls.send_application_data(bytes) {
-            Err(pulsebeam_dtls::Error::DatagramBudget) => return Err(Error::Control),
+        match self.send_app(App::Owner(bytes), send) {
+            Ok(Handoff::Accepted(write)) => Ok(Some(write.bytes())),
+            Ok(Handoff::Retry(())) => Ok(None),
+            Ok(Handoff::Dropped(_)) => Err(Error::Control),
             Err(error) => {
                 self.close();
-                return Err(error.into());
+                Err(error)
             }
-            Ok(()) => {}
         }
-        self.owner_submission = None;
-        let result = self.drain(Some(Emission::Owner), send);
-        self.finish(result)?;
-        self.owner_submission.take().ok_or(Error::Control)
     }
 
     pub fn take_control(&mut self) -> Option<Box<[u8]>> {
@@ -309,13 +302,13 @@ impl Session {
     fn run(&mut self, input: Option<&[u8]>, send: &mut Send<'_>) -> Result<(), Error> {
         self.enforce_feedback_deadline(self.now)?;
         self.dtls.handle_timeout(self.now)?;
-        self.drain(None, send)?;
+        self.drain(send)?;
         if let Some(input) = input {
             match self.dtls.handle_packet(input) {
                 // A rejected record must not displace a valid path lease.
                 Err(pulsebeam_dtls::Error::DatagramBudget) => return Ok(()),
                 Err(error) => return Err(error.into()),
-                Ok(()) => self.drain(None, send)?,
+                Ok(()) => self.drain(send)?,
             }
         }
         if std::mem::take(&mut self.accept_pending)
@@ -347,49 +340,17 @@ impl Session {
         Ok(())
     }
 
-    fn drain(&mut self, mut emission: Option<Emission>, send: &mut Send<'_>) -> Result<(), Error> {
+    fn drain(&mut self, send: &mut Send<'_>) -> Result<(), Error> {
         for _ in 0..MAX_OUTPUTS {
             match self.dtls.poll_output(&mut self.buffer)? {
                 Output::Datagram(wire) => {
-                    let count = self.dtls.last_output_application_records();
-                    let purpose = if count == 0 {
-                        None
-                    } else {
-                        Some(emission.take().ok_or(Error::Incompatible)?)
-                    };
-                    let size = wire.len();
-                    let outcome = send(self.binding.peer, wire);
-                    if outcome == SocketOutcome::Mtu
+                    if send(self.binding.peer, wire) == SocketOutcome::Mtu
                         && let Some(path) = &mut self.path
                     {
                         path.fail_mtu(self.now, self.binding);
                     }
-                    if purpose.is_some() {
-                        self.owner_submission = Some(match outcome {
-                            SocketOutcome::Accepted { bytes } if bytes != size => {
-                                SocketOutcome::Unknown
-                            }
-                            _ => outcome,
-                        });
-                    }
                 }
-                Output::ApplicationData(bytes) => {
-                    let wire = self
-                        .dtls
-                        .last_wan_application_wire_bytes()
-                        .ok_or(Error::Incompatible)?;
-                    if owner_control(bytes) {
-                        // An owner datagram can overtake the accept. It cannot establish agreement.
-                        if self.path.is_some()
-                            && self.incoming_owner.is_none()
-                            && wire <= self.bootstrap_mtu
-                        {
-                            self.incoming_owner = Some(bytes.into());
-                        }
-                    } else {
-                        return Err(Error::Incompatible);
-                    }
-                }
+                Output::ApplicationData(_) => return Err(Error::Incompatible),
                 Output::KeyingMaterial(material, profile) => {
                     if self.protector.is_some() {
                         return Err(Error::Incompatible);
@@ -408,9 +369,6 @@ impl Session {
                     }
                 }
                 Output::Timeout(deadline) => {
-                    if emission.is_some() {
-                        return Err(Error::Incompatible);
-                    }
                     self.dtls_deadline = Some(deadline);
                     return Ok(());
                 }

@@ -263,7 +263,7 @@ where
             return Ok(());
         }
         let result = self.session.send_control(now, &chunk.bytes, send);
-        if matches!(result, Ok(SocketOutcome::WouldBlock)) {
+        if matches!(result, Ok(None)) {
             lane.pending = Some(chunk);
         }
         self.sync_control();

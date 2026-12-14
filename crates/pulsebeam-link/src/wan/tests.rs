@@ -150,16 +150,26 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(tx.lease(now).is_none() && rx.lease(now).is_none());
     assert!(tx.stage(now, tx.binding(), spec, window).is_err());
     assert!(tx.send_budget(now).is_none());
+    let mut full = vec![1; 1024].into_boxed_slice();
+    full[1] = 2;
+    assert_eq!(
+        tx_control.try_send(vec![1; 1025].into_boxed_slice(), LinkTime(u64::MAX)),
+        Err(crate::SendErrorKind::TooLarge)
+    );
     tx_control
-        .try_send(ownership.clone(), LinkTime(u64::MAX))
+        .try_send(full.clone(), LinkTime(u64::MAX))
         .unwrap();
-    tx.tick(now, &mut |destination, bytes| {
-        wire.push_back((destination, bytes.to_vec()));
-        SocketOutcome::Accepted { bytes: bytes.len() }
+    tx.tick(now, &mut |_, bytes| {
+        assert_eq!(&bytes[..2], &[0x84, 204]);
+        SocketOutcome::WouldBlock
     })
     .unwrap();
+    assert!(tx.control_write_blocked());
+    tx.tick(now, &mut capture(&mut wire)).unwrap();
+    assert!(!tx.control_write_blocked());
     let (_, control) = wire.pop_front().unwrap();
-    assert_eq!(control.len(), 25);
+    assert_eq!(&control[..2], &[0x84, 204]);
+    assert_eq!(control.len(), 16 + 1024 + 20);
     assert!(
         rx.receive(now, rx.binding(), &control, &mut |to, bytes| {
             wire.push_back((to, bytes.to_vec()));
@@ -168,7 +178,18 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         .unwrap()
         .is_none()
     );
-    assert_eq!(rx_control.try_recv(), Some(ownership.clone()));
+    assert_eq!(rx_control.try_recv(), Some(full));
+    assert!(
+        rx.receive(now, rx.binding(), &control, &mut capture(&mut wire))
+            .is_err()
+    );
+    assert!(rx_control.try_recv().is_none());
+    tx_control.try_send(ownership.clone(), LinkTime(1)).unwrap();
+    tx.tick(now, &mut |_, _| SocketOutcome::WouldBlock).unwrap();
+    assert!(tx.control_write_blocked());
+    tx.tick(now + Duration::from_nanos(1), &mut capture(&mut wire))
+        .unwrap();
+    assert!(!tx.control_write_blocked());
     assert!(wire.is_empty());
     let now = now + Duration::from_secs(2);
     open_pair(&mut tx, &mut rx, now, &mut wire);
