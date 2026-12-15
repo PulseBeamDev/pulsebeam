@@ -444,6 +444,7 @@ impl Source {
     clippy::disallowed_types,
     reason = "owns all encoding lanes of one publication service"
 )]
+#[derive(Clone)]
 pub(crate) struct PublicationActor {
     publication: PublicationKey,
     ingress: Sender<Ingress>,
@@ -456,7 +457,7 @@ pub(crate) struct PublicationActor {
     clippy::disallowed_types,
     reason = "one owner shared by concurrent receive windows"
 )]
-pub(crate) struct Import(Arc<PublicationActor>, Arc<Publisher>);
+pub(crate) struct Import(Arc<Publisher>);
 
 impl Import {
     pub(crate) fn new(
@@ -468,21 +469,22 @@ impl Import {
     ) -> Option<Self> {
         let actor = control.publication_actor(publication, None)?;
         let publisher = actor.imported_publisher(emission, incarnation, initial_sequence)?;
-        Some(Self(actor.into(), publisher.into()))
+        Some(Self(publisher.into()))
     }
 
     // A transit permit may share execution but never the viewer's playout,
     // receipt history or refresh target.
     pub(crate) fn independent(&self, initial_sequence: Option<u16>) -> Option<Self> {
-        let source = &self.1.input.source.0;
+        let source = &self.0.source.0;
         let publisher =
             self.0
+                .actor
                 .imported_publisher(source.emission, source.upstream?, initial_sequence)?;
-        Some(Self(self.0.clone(), publisher.into()))
+        Some(Self(publisher.into()))
     }
 
     pub(crate) fn publisher(&self) -> &Publisher {
-        &self.1
+        &self.0
     }
 
     pub(crate) fn sample(
@@ -490,8 +492,8 @@ impl Import {
         parent: pulsebeam_link::BindingId,
     ) -> oneshot::Receiver<Option<Projection>> {
         let (reply, receipt) = oneshot::channel();
-        let _ = self.0.lifecycle.queue.try_send(Change::Sample(
-            self.1.input.source.0.key,
+        let _ = self.0.actor.lifecycle.queue.try_send(Change::Sample(
+            self.0.source.0.key,
             parent,
             reply,
         ));
@@ -499,7 +501,7 @@ impl Import {
     }
 
     pub(crate) fn refresh(&self) -> Option<&crate::link::wan_host::RefreshPort> {
-        match &self.publisher().input.source.0.refresh {
+        match &self.0.source.0.refresh {
             Some(RefreshSignal::Link(port)) => Some(port),
             _ => None,
         }
@@ -564,54 +566,38 @@ impl PublicationActor {
             return None;
         }
         Some(Publisher {
-            input: PublishPort {
-                source: Source(Arc::new(Origin {
-                    key: scope.gate.fabric.allocate()?,
-                    exports: AtomicUsize::new(0),
-                    publication: self.publication,
-                    emission,
-                    upstream,
-                    initial_sequence,
-                    packet_budget,
-                    expiry,
-                    refresh,
-                    gate: Gate::new(scope.gate.fabric.clone()),
-                    scope: scope.clone(),
-                    lifecycle: Arc::downgrade(&self.lifecycle),
-                })),
-                ingress: self.ingress.clone(),
-            },
-            lifecycle: self.lifecycle.clone(),
+            actor: self.clone(),
+            source: Source(Arc::new(Origin {
+                key: scope.gate.fabric.allocate()?,
+                exports: AtomicUsize::new(0),
+                publication: self.publication,
+                emission,
+                upstream,
+                initial_sequence,
+                packet_budget,
+                expiry,
+                refresh,
+                gate: Gate::new(scope.gate.fabric.clone()),
+                scope: scope.clone(),
+                lifecycle: Arc::downgrade(&self.lifecycle),
+            })),
         })
     }
 }
 
-impl Drop for PublicationActor {
+impl Drop for LifecycleSender {
     fn drop(&mut self) {
-        self.lifecycle.scope.gate.close();
-        self.ingress.close();
-        self.lifecycle.queue.close();
+        self.scope.gate.close();
     }
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the unique encoding owner issues retirement on drop"
-)]
 pub(crate) struct Publisher {
-    input: PublishPort,
-    lifecycle: Arc<LifecycleSender>,
-}
-
-/// Submission only. Dropping the publisher fences every outstanding port.
-#[derive(Clone)]
-pub(crate) struct PublishPort {
     source: Source,
-    ingress: Sender<Ingress>,
+    actor: PublicationActor,
 }
 
-impl PublishPort {
-    pub(crate) fn source(&self) -> &Source {
+impl Publisher {
+    pub(crate) fn origin(&self) -> &Source {
         &self.source
     }
 
@@ -621,34 +607,36 @@ impl PublishPort {
             && self.source.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
-            let _ = self.ingress.try_send(Ingress { slot, packet });
+            let _ = self.actor.ingress.try_send(Ingress { slot, packet });
         }
-    }
-}
-
-impl Publisher {
-    pub(crate) fn input(&self) -> PublishPort {
-        self.input.clone()
-    }
-
-    pub(crate) fn publish(&self, packet: SharedPacket) {
-        self.input.publish(packet);
     }
 
     pub(crate) fn emission(&self) -> Emission {
-        self.input.source.emission()
+        self.source.emission()
     }
 
     pub(crate) fn source(&self) -> Source {
-        self.input.source.clone()
+        self.source.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn successor(&self) -> Self {
+        self.actor.publisher(self.emission(), None, None).unwrap()
+    }
+
+    pub(crate) fn fence(&self) {
+        if self.source.is_live() {
+            self.source.0.gate.close();
+            self.actor
+                .lifecycle
+                .retire(Change::RetireSource(self.source.0.key));
+        }
     }
 }
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        self.input.source.0.gate.close();
-        self.lifecycle
-            .retire(Change::RetireSource(self.input.source.0.key));
+        self.fence();
     }
 }
 

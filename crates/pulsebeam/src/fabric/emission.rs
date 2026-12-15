@@ -92,6 +92,15 @@ impl Emission {
         self.profile
     }
 
+    pub(crate) fn fits(self, kind: crate::entity::TrackKind) -> bool {
+        use crate::entity::TrackKind;
+        match kind {
+            TrackKind::Audio => self.profile == Profile::Opus,
+            TrackKind::Video => self.profile.is_video(),
+            TrackKind::Data => self.profile == Profile::Opaque,
+        }
+    }
+
     pub(crate) fn includes(self, kind: ExtensionKind) -> bool {
         self.mask & bit(kind) != 0
     }

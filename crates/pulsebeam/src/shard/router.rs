@@ -3,56 +3,29 @@ use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
 use crate::route::{NodeRouteAddress, RouteRuntime};
-use indexmap::IndexMap;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
 
 pub(crate) use crate::keys::TrackHandle;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct FabricSourceHandle(NonZeroU64);
+const MAX_RESERVED_IMPORTS: usize = 4;
 
-impl FabricSourceHandle {
-    pub(crate) fn clock_binding(self) -> pulsebeam_clock::time::Binding {
-        use pulsebeam_clock::time::{Binding, DomainId, Generation};
-        Binding {
-            domain: DomainId(self.0.get()),
-            generation: Generation(0),
+struct Import {
+    incarnation: NonZeroU64,
+    emission: Emission,
+    children: Vec<NetworkChild>,
+}
+
+impl Import {
+    fn fence_if_unused(&self, track: &TrackRuntime) {
+        if track.subscriptions.is_empty()
+            && !track.plan.as_ref().is_some_and(|plan| plan.wan_transit)
+        {
+            for child in &self.children {
+                child.binding.cutoff.fence();
+            }
         }
     }
-
-    #[allow(
-        clippy::disallowed_types,
-        reason = "allocates source identities on installation only, never per packet"
-    )]
-    pub(crate) fn allocate() -> Option<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .ok()?;
-        NonZeroU64::new(id).map(Self)
-    }
-}
-
-// Peer receive reservations are independent of local publications.
-const MAX_RESERVED_FABRIC_SOURCES: usize = 4;
-
-fn fabric_reservations_full(sources: &IndexMap<FabricSourceHandle, FabricSource>) -> bool {
-    sources
-        .values()
-        .filter(|source| matches!(source.ingress, FabricIngress::Network { .. }))
-        .take(MAX_RESERVED_FABRIC_SOURCES)
-        .count()
-        == MAX_RESERVED_FABRIC_SOURCES
-}
-
-struct FabricSource {
-    track: TrackHandle,
-    encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    ingress: FabricIngress,
-    emission: Emission,
-    direct_publisher: Option<crate::fabric::Publisher>,
 }
 
 struct NetworkChild {
@@ -66,86 +39,12 @@ impl Drop for NetworkChild {
     }
 }
 
-enum FabricIngress {
-    Publisher(ParticipantHandle),
-    Network {
-        incarnation: NonZeroU64,
-        children: Vec<NetworkChild>,
-        wan_transit: bool,
-    },
-}
-
-impl FabricIngress {
-    fn fence_unused_import(&self, empty: bool) {
-        if empty
-            && let Self::Network {
-                children,
-                wan_transit: false,
-                ..
-            } = self
-        {
-            for child in children {
-                child.binding.cutoff.fence();
-            }
-        }
-    }
-
-    fn publisher(&self) -> Option<ParticipantHandle> {
-        match self {
-            Self::Publisher(participant) => Some(*participant),
-            Self::Network { .. } => None,
-        }
-    }
-}
-
-const MAX_TRACK_FABRIC_SOURCES: usize = crate::track::MAX_SIMULCAST_LAYERS;
-type TrackFabricSources = arrayvec::ArrayVec<FabricSourceHandle, MAX_TRACK_FABRIC_SOURCES>;
-
-#[derive(Default)]
-struct TrackSources(TrackFabricSources);
-
-impl TrackSources {
-    fn sources(&self) -> &[FabricSourceHandle] {
-        &self.0
-    }
-
-    fn fabric(&self) -> Option<FabricSourceHandle> {
-        let [source] = self.sources() else {
-            return None;
-        };
-        Some(*source)
-    }
-
-    fn insert_fabric(&mut self, source: FabricSourceHandle) {
-        self.0.push(source);
-    }
-
-    fn remove_fabric(&mut self, source: FabricSourceHandle) {
-        self.0.retain(|candidate| *candidate != source);
-    }
-}
-
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
-    media: TrackSources,
-    publication_actor: Option<crate::fabric::PublicationActor>,
     origin: Option<ParticipantHandle>,
     publisher: Option<ParticipantHandle>,
     plan: Option<InstalledTrackPlan>,
     subscriptions: Vec<LocalSubscription>,
-}
-
-impl TrackRuntime {
-    fn publication_actor(
-        &mut self,
-        control: &crate::fabric::Control,
-        publisher: Option<crate::fabric::PublisherPort>,
-    ) -> Option<&crate::fabric::PublicationActor> {
-        if self.publication_actor.is_none() {
-            self.publication_actor = Some(control.publication_actor(self.id, publisher)?);
-        }
-        self.publication_actor.as_ref()
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,53 +59,11 @@ struct LocalSubscription {
     subscriber: Subscriber,
 }
 
-fn admits_fabric_encoding<'a>(
-    sources: impl ExactSizeIterator<Item = Option<&'a FabricSource>>,
-    kind: crate::entity::TrackKind,
-    encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    emission: Emission,
-    same_owner: impl Fn(&FabricIngress) -> bool,
-) -> bool {
-    use crate::entity::TrackKind;
-    use pulsebeam_core::fabric::{ExtensionKind, Profile};
-    if sources.len() == 0 {
-        return true;
-    }
-    let Some(encoding) = encoding else {
-        return false;
-    };
-    let dd = ExtensionKind::DependencyDescriptor;
-    kind == TrackKind::Video
-        && emission.profile() == Profile::H264
-        && emission.includes(dd)
-        && sources.len() < MAX_TRACK_FABRIC_SOURCES
-        && sources.into_iter().all(|source| {
-            source.is_some_and(|source| {
-                source.emission.profile() == Profile::H264
-                    && source.emission.includes(dd)
-                    && same_owner(&source.ingress)
-                    && source.encoding.is_some_and(|existing| {
-                        existing.primary != encoding.primary
-                            && existing.rid.zip(encoding.rid).is_none_or(|(a, b)| a != b)
-                    })
-            })
-        })
-}
-
-fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bool {
-    use crate::entity::TrackKind;
-    use pulsebeam_core::fabric::Profile;
-    matches!(
-        (kind, emission.profile()),
-        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Opaque)
-    ) || (kind == TrackKind::Video && emission.profile().is_video())
-}
-
 pub(crate) struct ShardRuntime {
     pub(super) fabric: Option<crate::fabric::Control>,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
-    fabric_sources: IndexMap<FabricSourceHandle, FabricSource>,
+    imports: HashMap<TrackHandle, Import>,
     pub(crate) routes: RouteRuntime,
 }
 
@@ -215,7 +72,7 @@ impl ShardRuntime {
         Self {
             tracks: SlotMap::with_key(),
             track_handles: HashMap::new(),
-            fabric_sources: IndexMap::new(),
+            imports: HashMap::new(),
             fabric: None,
             routes: RouteRuntime::new(shard_id),
         }
@@ -251,12 +108,9 @@ impl ShardRuntime {
     }
 
     pub(super) fn imported_source(&self, track: TrackHandle) -> Option<&crate::fabric::Source> {
-        let source = self.fabric_source_for_track(track)?;
-        let FabricIngress::Network { children, .. } = &self.fabric_sources.get(&source)?.ingress
-        else {
-            return None;
-        };
-        children
+        self.imports
+            .get(&track)?
+            .children
             .iter()
             .find(|child| child.binding.cutoff.is_live())
             .map(|child| &child.binding.source)
@@ -283,108 +137,8 @@ impl ShardRuntime {
         let Some(handle) = self.track_handles.remove(&publication_id) else {
             return;
         };
-        if let Some(track) = self.tracks.remove(handle) {
-            for &source in track.media.sources() {
-                self.retire_fabric_source(source);
-            }
-        }
-    }
-
-    pub(crate) fn install_fabric_source(
-        &mut self,
-        track: TrackHandle,
-        publisher: ParticipantHandle,
-        emission: Emission,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    ) -> Option<FabricSourceHandle> {
-        let bound = self.tracks.get_mut(track)?;
-        if bound.origin.or(bound.publisher) != Some(publisher)
-            || !admits_fabric_encoding(
-                bound
-                    .media
-                    .sources()
-                    .iter()
-                    .map(|source| self.fabric_sources.get(source)),
-                bound.id.kind(),
-                encoding,
-                emission,
-                |ingress| ingress.publisher() == Some(publisher),
-            )
-            || !fabric_profile_fits(bound.id.kind(), emission)
-        {
-            return None;
-        }
-        let source = FabricSourceHandle::allocate()?;
-        self.fabric_sources.insert(
-            source,
-            FabricSource {
-                track,
-                encoding,
-                ingress: FabricIngress::Publisher(publisher),
-                emission,
-                direct_publisher: None,
-            },
-        );
-        bound.media.insert_fabric(source);
-        Some(source)
-    }
-
-    pub(super) fn attach_direct_publisher(
-        &mut self,
-        source: FabricSourceHandle,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        refresh: Option<crate::fabric::RefreshSignal>,
-        publisher: Option<crate::fabric::PublisherPort>,
-    ) -> Option<crate::fabric::PublishPort> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        if bound.direct_publisher.is_some() {
-            return None;
-        }
-        let track = self.tracks.get_mut(bound.track)?;
-        let control = self.fabric.as_ref()?;
-        let emission = bound.emission;
-        bound.direct_publisher = track
-            .publication_actor(control, publisher)?
-            .publisher(emission, expiry, refresh);
-        bound
-            .direct_publisher
-            .as_ref()
-            .map(crate::fabric::Publisher::input)
-    }
-
-    #[cfg(test)]
-    pub(super) fn splice_publishers(
-        &mut self,
-        publication: crate::entity::PublicationKey,
-    ) -> (crate::fabric::Publisher, crate::fabric::Publisher) {
-        let track = self.track_handle(publication).unwrap();
-        let source = self.fabric_source_for_track(track).unwrap();
-        let previous = self
-            .fabric_sources
-            .get_mut(&source)
-            .unwrap()
-            .direct_publisher
-            .take()
-            .unwrap();
-        let replacement = self.tracks[track]
-            .publication_actor
-            .as_ref()
-            .unwrap()
-            .publisher(previous.emission(), None, None)
-            .unwrap();
-        (previous, replacement)
-    }
-
-    #[cfg(test)]
-    pub(super) fn direct_source(
-        &self,
-        source: FabricSourceHandle,
-    ) -> Option<crate::fabric::Source> {
-        self.fabric_sources
-            .get(&source)?
-            .direct_publisher
-            .as_ref()
-            .map(crate::fabric::Publisher::source)
+        self.tracks.remove(handle);
+        self.imports.remove(&handle);
     }
 
     pub(super) fn install_live_network_child(
@@ -407,31 +161,20 @@ impl ShardRuntime {
         {
             return None;
         }
-        if self.fabric_sources.values().any(|source| {
-            matches!(&source.ingress, FabricIngress::Network { children, .. }
-                if children.iter().any(|bound| bound.spec.input.ingress == child.input.ingress && bound.spec != child))
-        }) {
-            return None;
-        }
-        let track = self.tracks.get_mut(target)?;
-        let plan = track.plan.as_ref()?;
         if track.origin.is_some()
             || track.publisher.is_some()
-            || !fabric_profile_fits(track.id.kind(), child.input.emission)
+            || !child.input.emission.fits(track.id.kind())
+            || self.imports.values().any(|source| {
+                source.children.iter().any(|bound| {
+                    bound.spec.input.ingress == child.input.ingress && bound.spec != child
+                })
+            })
         {
             return None;
         }
-        if let Some(source) = track.media.fabric() {
-            let source = self.fabric_sources.get_mut(&source)?;
-            let FabricIngress::Network {
-                incarnation,
-                children,
-                ..
-            } = &mut source.ingress
-            else {
-                return None;
-            };
-            if *incarnation != child.input.incarnation
+        if let Some(source) = self.imports.get_mut(&target) {
+            let children = &mut source.children;
+            if source.incarnation != child.input.incarnation
                 || source.emission != child.input.emission
                 || children
                     .iter()
@@ -452,93 +195,41 @@ impl ShardRuntime {
                 binding,
             });
         } else {
-            if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
+            if self.imports.len() >= MAX_RESERVED_IMPORTS {
                 return None;
             }
-            let source = FabricSourceHandle::allocate()?;
-            self.fabric_sources.insert(
-                source,
-                FabricSource {
-                    track: target,
-                    encoding: None,
-                    ingress: FabricIngress::Network {
-                        incarnation: child.input.incarnation,
-                        children: vec![NetworkChild {
-                            spec: child,
-                            binding,
-                        }],
-                        wan_transit: plan.wan_transit,
-                    },
+            self.imports.insert(
+                target,
+                Import {
+                    incarnation: child.input.incarnation,
                     emission: child.input.emission,
-                    direct_publisher: None,
+                    children: vec![NetworkChild {
+                        spec: child,
+                        binding,
+                    }],
                 },
             );
-            track.media.insert_fabric(source);
         }
         Some(child)
     }
 
     pub(super) fn retire_fabric_route(&mut self, address: NodeRouteAddress) {
-        for bound in self.fabric_sources.values_mut() {
-            if let FabricIngress::Network { children, .. } = &mut bound.ingress {
-                children.retain(|child| child.spec.destination != address);
-            }
+        for source in self.imports.values_mut() {
+            source
+                .children
+                .retain(|child| child.spec.destination != address);
         }
-    }
-
-    pub(super) fn local_fabric_publication(
-        &self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-    ) -> Option<crate::entity::PublicationKey> {
-        let bound = self.fabric_sources.get(&source)?;
-        if bound.ingress.publisher() != Some(publisher) {
-            return None;
-        }
-        self.publication_id(bound.track)
-    }
-
-    pub(super) fn fence_local_fabric_source(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-    ) {
-        if self.local_fabric_publication(source, publisher).is_some() {
-            self.retire_fabric_source(source);
-        }
-    }
-
-    pub(crate) fn retire_fabric_source(&mut self, source: FabricSourceHandle) -> bool {
-        let Some(retired) = self.fabric_sources.shift_remove(&source) else {
-            return false;
-        };
-        if let Some(track) = self.tracks.get_mut(retired.track) {
-            track.media.remove_fabric(source);
-        }
-        true
     }
 
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
-        for (_, track) in &mut self.tracks {
+        for (key, track) in &mut self.tracks {
             track
                 .subscriptions
                 .retain(|entry| entry.destination != participant);
-        }
-        self.fabric_sources.retain(|&key, source| {
-            let owned = source.ingress.publisher() == Some(participant);
-            if owned {
-                if let Some(track) = self.tracks.get_mut(source.track) {
-                    track.media.remove_fabric(key);
-                }
-                return false;
+            if let Some(source) = self.imports.get(&key) {
+                source.fence_if_unused(track);
             }
-            source.ingress.fence_unused_import(
-                self.tracks
-                    .get(source.track)
-                    .is_none_or(|track| track.subscriptions.is_empty()),
-            );
-            true
-        });
+        }
     }
 
     pub(crate) fn apply_fabric_plan(
@@ -550,7 +241,9 @@ impl ShardRuntime {
             return false;
         };
         let previous = std::mem::replace(&mut bound.plan, plan);
-        self.reconcile_fabric_tracks(track);
+        if let Some(source) = self.imports.get(&track) {
+            source.fence_if_unused(bound);
+        }
         previous.is_some()
     }
 
@@ -580,12 +273,10 @@ impl ShardRuntime {
         bound
             .subscriptions
             .retain(|entry| !revoke.contains(&(entry.destination, entry.subscriber.target())));
-        for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
-            if let Some(source) = self.fabric_sources.get_mut(&key) {
-                source
-                    .ingress
-                    .fence_unused_import(bound.subscriptions.is_empty());
-            }
+        if !revoke.is_empty()
+            && let Some(source) = self.imports.get(&track)
+        {
+            source.fence_if_unused(bound);
         }
         for (destination, subscriber) in subscribe {
             if !subscriber.is_live()
@@ -601,46 +292,6 @@ impl ShardRuntime {
                 subscriber: subscriber.clone(),
             });
         }
-        self.reconcile_fabric_tracks(track);
-    }
-
-    fn reconcile_fabric_tracks(&mut self, key: TrackHandle) {
-        let Some(track) = self.tracks.get(key) else {
-            return;
-        };
-        let plan = track.plan.as_ref();
-        for &key in track.media.sources() {
-            let Some(source) = self.fabric_sources.get_mut(&key) else {
-                continue;
-            };
-            if let FabricIngress::Network { wan_transit, .. } = &mut source.ingress {
-                *wan_transit = plan.is_some_and(|plan| plan.wan_transit);
-                source
-                    .ingress
-                    .fence_unused_import(track.subscriptions.is_empty());
-            }
-        }
-    }
-
-    pub(super) fn fabric_source_for_track(&self, track: TrackHandle) -> Option<FabricSourceHandle> {
-        self.tracks.get(track)?.media.fabric()
-    }
-
-    #[cfg(test)]
-    pub(super) fn fabric_dd_source(
-        &self,
-        source: FabricSourceHandle,
-    ) -> Option<(TrackHandle, crate::route::fabric::RtpSourceEncoding)> {
-        let source = self.fabric_sources.get(&source)?;
-        source
-            .emission
-            .selects_dd_encoding()
-            .then_some((source.track, source.encoding?))
-    }
-
-    #[cfg(test)]
-    pub(super) fn publisher_primary(&self, source: FabricSourceHandle) -> Option<u32> {
-        Some(*self.fabric_sources.get(&source)?.encoding?.primary)
     }
 
     pub(crate) fn install_track(
@@ -663,16 +314,12 @@ impl ShardRuntime {
             runtime.origin = origin;
             runtime.publisher = publisher;
             if replaced {
-                for source in std::mem::take(&mut runtime.media.0) {
-                    self.retire_fabric_source(source);
-                }
+                self.imports.remove(&handle);
             }
             return handle;
         }
         let handle = self.tracks.insert(TrackRuntime {
             id: publication_id,
-            media: TrackSources::default(),
-            publication_actor: None,
             origin,
             publisher,
             plan: None,
@@ -713,150 +360,6 @@ mod tests {
         );
 
         assert_eq!(runtime.tracks.get(key).unwrap().origin, origin_before);
-        assert!(runtime.tracks[key].media.sources().is_empty());
-    }
-
-    #[test]
-    fn unlayered_video_has_one_fabric_source_with_its_negotiated_encoding() {
-        use crate::{entity::TrackKind, route::fabric::RtpSourceEncoding};
-        use pulsebeam_core::fabric::Profile;
-
-        let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
-        let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
-        let encoding = RtpSourceEncoding {
-            primary: 73_u32.into(),
-            rid: None,
-            payload_type: 125_u8.into(),
-        };
-        for (profile, label) in [
-            (Profile::H264, "h264"),
-            (Profile::Vp8, "vp8"),
-            (Profile::Vp9, "vp9"),
-            (Profile::Av1, "av1"),
-        ] {
-            let publication = publication_id(TrackKind::Video, label);
-            let track = runtime.install_track(publication, None, Some(publisher), None);
-            let emission = Emission::new(profile, &[]).unwrap();
-            let source = runtime
-                .install_fabric_source(track, publisher, emission, Some(encoding))
-                .unwrap();
-            assert_eq!(runtime.fabric_sources[&source].emission, emission);
-            assert_eq!(runtime.fabric_source_for_track(track), Some(source));
-            assert!(
-                runtime
-                    .install_fabric_source(
-                        track,
-                        publisher,
-                        emission,
-                        Some(RtpSourceEncoding {
-                            primary: 74_u32.into(),
-                            ..encoding
-                        })
-                    )
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn publisher_fabric_sources_require_distinct_dd_encodings_and_retire_individually() {
-        use crate::route::fabric::RtpSourceEncoding;
-        use pulsebeam_core::fabric::{ExtensionKind, Profile};
-        let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
-        let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
-        let publication = publication_id(crate::entity::TrackKind::Video, "video");
-        let track = runtime.install_track(publication, None, Some(publisher), None);
-        let mut control = crate::fabric::Control::new();
-        let _spawned = control.capture_publication_actor();
-        runtime.fabric = Some(control);
-        let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
-        let bare = Emission::new(Profile::H264, &[]).unwrap();
-        let encoding = |ssrc: u32, rid| RtpSourceEncoding {
-            primary: ssrc.into(),
-            rid: Some(crate::media::Rid::new(rid).unwrap()),
-            payload_type: 96_u8.into(),
-        };
-        let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
-            let handle =
-                runtime.install_fabric_source(track, publisher, emission, Some(encoding))?;
-            runtime.attach_direct_publisher(handle, None, None, None)?;
-            Some(handle)
-        };
-        let first = install(&mut runtime, dd, encoding(1, "q")).unwrap();
-        assert!(install(&mut runtime, dd, encoding(1, "h")).is_none());
-        assert!(install(&mut runtime, dd, encoding(2, "q")).is_none());
-        assert!(install(&mut runtime, bare, encoding(2, "h")).is_none());
-        let second = install(&mut runtime, dd, encoding(2, "h")).unwrap();
-        let third = install(&mut runtime, dd, encoding(3, "f")).unwrap();
-        assert!(install(&mut runtime, dd, encoding(4, "x")).is_none());
-        assert!(runtime.fabric_source_for_track(track).is_none());
-        assert_eq!(
-            runtime.fabric_dd_source(second),
-            Some((track, encoding(2, "h")))
-        );
-        let old = runtime.direct_source(second).unwrap();
-        assert!(runtime.retire_fabric_source(second));
-        let replacement = install(&mut runtime, dd, encoding(2, "h")).unwrap();
-        assert!(!old.is_live());
-        assert!(runtime.direct_source(second).is_none());
-        assert_ne!(
-            runtime.direct_source(replacement).unwrap().incarnation(),
-            old.incarnation()
-        );
-        assert_eq!(
-            runtime.fabric_dd_source(replacement),
-            Some((track, encoding(2, "h")))
-        );
-        runtime.retire_track(publication);
-        for source in [first, third, replacement] {
-            assert!(runtime.direct_source(source).is_none());
-        }
-    }
-
-    #[test]
-    fn reinserting_a_fenced_track_cannot_revive_its_retired_source() {
-        let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
-        let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
-        let publisher = participants.insert(());
-        let descriptor = crate::shard_update::TrackDescriptor {
-            origin: crate::entity::ConnectionId::new(),
-        };
-        let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
-        let key = runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None);
-        let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
-        let bind = |runtime: &mut ShardRuntime| {
-            runtime
-                .install_fabric_source(key, publisher, emission, None)
-                .unwrap()
-        };
-        let source = bind(&mut runtime);
-        let authorize =
-            |runtime: &ShardRuntime, source| runtime.local_fabric_publication(source, publisher);
-        assert_eq!(authorize(&runtime, source), Some(publication_id));
-        assert!(runtime.retire_fabric_source(source));
-        assert_eq!(
-            runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None),
-            key
-        );
-        assert!(runtime.tracks[key].media.sources().is_empty());
-
-        let successor = bind(&mut runtime);
-        assert_ne!(successor, source);
-        assert_eq!(authorize(&runtime, source), None);
-        assert_eq!(authorize(&runtime, successor), Some(publication_id));
-
-        // Another owner can allocate the same internal track and participant slots.
-        let mut other = ShardRuntime::new(ShardId::new(1));
-        assert_eq!(
-            other.install_track(publication_id, Some(&descriptor), Some(publisher), None),
-            key
-        );
-        let other_source = bind(&mut other);
-        assert_eq!(authorize(&other, source), None);
-        assert_eq!(authorize(&other, successor), None);
-        assert_eq!(authorize(&other, other_source), Some(publication_id));
+        assert!(runtime.imports.is_empty());
     }
 }

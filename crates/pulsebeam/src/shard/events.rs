@@ -57,10 +57,6 @@ pub(super) enum ShardInternalEvent {
         receiver: ParticipantHandle,
         reference: u64,
     },
-    FenceFabricSource {
-        publisher: ParticipantHandle,
-        source: crate::shard::router::FabricSourceHandle,
-    },
 }
 
 pub(crate) struct EventPipeline {
@@ -257,17 +253,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
                 ShardEvent::LocalFabricRtpSourceReady {
                     meta,
                     encoding,
-                    source,
-                },
-            ));
-    }
-
-    fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Internal(
-                ShardInternalEvent::FenceFabricSource {
-                    publisher: self.key,
                     source,
                 },
             ));

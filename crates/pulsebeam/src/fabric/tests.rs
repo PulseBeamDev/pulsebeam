@@ -254,6 +254,7 @@ fn encodings_share_one_actor_but_retire_independently() {
     assert!(!high_source.authorized());
     assert!(!delivery.authority.is_live());
     drop(actor);
+    drop(high);
     assert!(!delivery.authority.is_live());
     assert!(
         pin!(driver)

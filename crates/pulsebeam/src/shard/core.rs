@@ -24,9 +24,7 @@ use crate::{
         batcher::{TcpFrame, UdpWork},
     },
     shard::{
-        events::EventPipeline,
-        participants::ParticipantRegistry,
-        router::{FabricSourceHandle, ShardRuntime},
+        events::EventPipeline, participants::ParticipantRegistry, router::ShardRuntime,
         updates::ShardUpdateApplication,
     },
 };
@@ -488,59 +486,19 @@ impl ShardExecution {
                 None
             };
         meta.apply(effect, track_handle);
-        let ingress = fabric_rtp.and_then(|(publication, track)| {
-            meta.prepare_local_rtp_ingress(publication, track)
-                .or_else(|| meta.prepare_whip_rtp_ingress(publication, track))
-                .map(|prepared| (track, prepared))
-        });
-        let simulcast = fabric_rtp.and_then(|(publication, track)| {
-            meta.prepare_dd_fabric_ingress(publication, track)
-                .map(|prepared| (track, prepared))
-        });
-        self.registry.wake_rtc(handle);
-        if let Some((track, (meta, encodings))) = simulcast {
-            let expected = encodings.len();
-            let mut installed =
-                arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
-            for ingress in encodings {
-                let Some(encoding) = ingress.source_encoding() else {
-                    break;
-                };
-                let Some((handle, source)) = self.install_local_rtp_ingress(track, handle, ingress)
-                else {
-                    break;
-                };
-                installed.push((handle, encoding, source));
-            }
-            if installed.len() == expected {
-                for (_, encoding, source) in installed {
-                    self.pipeline
-                        .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                            meta: meta.clone(),
-                            encoding,
-                            source,
-                        });
-                }
-            } else {
-                for (source, _, _) in installed {
-                    if let Some(owner) = self.registry.resolve_mut(handle) {
-                        owner.detach_fabric_media_source(source);
-                    }
-                    self.runtime.retire_fabric_source(source);
-                }
-            }
-        }
-        if let Some((track, (meta, ingress))) = ingress
-            && let Some(encoding) = ingress.source_encoding()
-            && let Some((_, source)) = self.install_local_rtp_ingress(track, handle, ingress)
+        if let Some((publication, track)) = fabric_rtp
+            && let Some((meta, sources)) = meta.install_rtp_publication(publication, track)
         {
-            self.pipeline
-                .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                    meta,
-                    encoding,
-                    source,
-                });
+            for (encoding, source) in sources {
+                self.pipeline
+                    .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
+                        meta: meta.clone(),
+                        encoding,
+                        source,
+                    });
+            }
         }
+        self.registry.wake_rtc(handle);
         true
     }
 
@@ -696,64 +654,6 @@ impl ShardExecution {
         }
     }
 
-    fn install_local_rtp_ingress(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
-    ) -> Option<(FabricSourceHandle, crate::fabric::Source)> {
-        let emission = ingress.emission();
-        let encoding = ingress.source_encoding()?;
-        let owner = self.registry.resolve_mut(publisher)?;
-        if !owner.fabric_io_authorized() {
-            return None;
-        }
-        let refresh = ingress.refreshable();
-        let repair = ingress.repairable();
-        let measure = emission.selects_dd_encoding();
-        let (signal, inbox) = (refresh || measure || repair)
-            .then(|| {
-                crate::fabric::RefreshInbox::channel(owner.wake.clone(), refresh, measure, repair)
-            })
-            .unzip();
-        let source =
-            self.runtime
-                .install_fabric_source(track, publisher, emission, Some(encoding))?;
-        if let Some(port) = self.runtime.attach_direct_publisher(
-            source,
-            owner.authorization_expiry(),
-            signal,
-            Some(owner.publisher_port()),
-        ) {
-            let installed = port.source().clone();
-            if owner.attach_fabric_media_source(port, inbox, ingress, source) {
-                return Some((source, installed));
-            }
-        }
-        self.runtime.retire_fabric_source(source);
-        None
-    }
-
-    #[cfg(test)]
-    pub(super) fn install_fabric_source(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publisher: ParticipantHandle,
-        emission: Emission,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
-    ) -> Option<FabricSourceHandle> {
-        if !self.fabric_io_authorized(publisher) {
-            return None;
-        }
-        let encoding = refresh_ssrc.map(|primary| crate::route::fabric::RtpSourceEncoding {
-            primary: primary.get().into(),
-            rid: None,
-            payload_type: (emission.profile() as u8).into(),
-        });
-        self.runtime
-            .install_fabric_source(track, publisher, emission, encoding)
-    }
-
     fn stage_local_rtp_receiver(&mut self, destination: ParticipantHandle, reference: u64) {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
@@ -765,13 +665,6 @@ impl ShardExecution {
             return;
         };
         self.bind_import_receiver(track, destination);
-    }
-
-    #[cfg(test)]
-    fn fabric_io_authorized(&mut self, participant: ParticipantHandle) -> bool {
-        self.registry
-            .resolve_mut(participant)
-            .is_some_and(|p| p.fabric_io_authorized())
     }
 
     fn deliver_udp(&mut self, frame: ShardFrame) {
@@ -877,12 +770,6 @@ impl ShardExecution {
                         reference,
                     } => {
                         self.stage_local_rtp_receiver(receiver, reference);
-                    }
-                    crate::shard::events::ShardInternalEvent::FenceFabricSource {
-                        publisher,
-                        source,
-                    } => {
-                        self.runtime.fence_local_fabric_source(source, publisher);
                     }
                 },
             }

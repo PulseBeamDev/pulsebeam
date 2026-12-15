@@ -72,7 +72,6 @@ impl NativeExecution {
 }
 
 struct DirectDataSource {
-    _actor: crate::fabric::PublicationActor,
     publisher: crate::fabric::Publisher,
     binding: pulsebeam_rtc::RtpDataChannel,
     high: Option<u64>,
@@ -661,7 +660,6 @@ impl Connection {
             Box::new((upstream, descriptor))
         });
         publication.direct = Some(DirectDataSource {
-            _actor: actor,
             feedback,
             layered,
             refresh: facts
@@ -712,7 +710,7 @@ impl Connection {
             .find_map(|(&reference, publication)| {
                 let source = publication.direct.as_ref()?;
                 (publication.parameters.ssrc.get() == primary
-                    && anchor.matches(&source.publisher.source())
+                    && anchor.matches(source.publisher.origin())
                     && publication.admitted
                     && !publication.retiring
                     && !self.native_callback_fenced(reference)

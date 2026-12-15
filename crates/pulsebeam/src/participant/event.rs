@@ -25,7 +25,6 @@ pub(crate) trait ParticipantSink {
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn exit(&mut self);
 
-    fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn source_ready(
         &mut self,
@@ -114,10 +113,6 @@ pub mod test_utils {
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);
-        }
-
-        fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {
-            panic!("Fabric publications need a shard-owned sink");
         }
 
         fn stage_local_rtp_receiver(&mut self, _reference: u64) {}

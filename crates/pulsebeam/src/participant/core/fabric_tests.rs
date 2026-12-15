@@ -237,7 +237,7 @@ impl Pair {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
                 } else {
-                    connection.poll_transport(now, sink)
+                    connection.poll_transport(now)
                 };
                 match output {
                     TransportPollOutput::Event(event) => {
@@ -1231,20 +1231,26 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     assert_eq!(authorized.id, publication_id);
     let ingress = ingress.unwrap();
     assert_eq!(qualified.primary_ssrc(), ingress.primary_ssrc());
-    let source = FabricSourceHandle::allocate().unwrap();
-    let (control, actor, driver) = crate::fabric::Control::fixture(publication_id);
-    let publisher = actor.publisher(ingress.emission(), None, None).unwrap();
-    let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let mut control = crate::fabric::Control::new();
+    let mut actors = control.capture_publication_actor();
+    connection.fabric = Some(control.clone());
+    let primary = ingress.primary_ssrc();
+    let (_, source) = connection
+        .install_encodings(publication_id, [ingress])
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut driver =
+        pulsebeam_runtime::rt::ManagedService::without_socket(actors.try_recv().unwrap());
     let viewer = crate::entity::ConnectionId::new();
     let (port, mut subscriber) = control.subscriber(viewer, None).unwrap();
     let _installed = control
         .try_install(
-            &publisher.source(),
+            &source,
             &port,
             crate::route::fabric::subscriber::Subscriber::new(viewer, publication_id),
         )
         .unwrap();
-    assert!(connection.attach_fabric_media_source(publisher.input(), None, ingress, source));
     crate::fabric::turn(&mut driver);
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
     let mut received = None;
@@ -1258,13 +1264,37 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     }
     let received = received.unwrap();
     assert_eq!(received.packet.image.payload(), &[0xf8, 0xff, 0xfe]);
-    connection.fence_fabric_media(source);
-    assert!(!connection.fabric_source_authorized(source));
+    connection.media_ingress[&primary].publisher.fence();
+    assert!(!received.authority.is_live());
     write(&mut pair, 80, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
         drive_publication_at(&mut driver, pair.clock.monotonic).await;
         assert!(subscriber.try_receive().is_none());
+    }
+}
+
+impl Connection {
+    pub(crate) fn installed_publisher(
+        &self,
+        publication: PublicationKey,
+    ) -> (u32, crate::fabric::Source) {
+        let binding = self
+            .media_ingress
+            .values()
+            .find(|binding| binding.publication() == publication)
+            .unwrap();
+        (binding.ingress.primary_ssrc(), binding.publisher.source())
+    }
+
+    fn splice_publishers(
+        &mut self,
+        publication: PublicationKey,
+    ) -> (crate::fabric::Publisher, crate::fabric::Publisher) {
+        let (primary, _) = self.installed_publisher(publication);
+        let previous = self.media_ingress.remove(&primary).unwrap().publisher;
+        let replacement = previous.successor();
+        (previous, replacement)
     }
 }
 
@@ -2358,7 +2388,7 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport(now, sink)
+                    publisher.poll_transport(now)
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2624,7 +2654,7 @@ impl NativeParticipantUdp {
         });
         let _ = receiver.transport.receive_pending();
         for _ in 0..64 {
-            match receiver.poll_transport(self.now, &mut sink) {
+            match receiver.poll_transport(self.now) {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
@@ -3344,7 +3374,17 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             let now = tx.clock.monotonic;
             let until = now + Duration::from_millis(1);
             let binding = &owner.media_ingress[&tx_ssrc];
-            let installed = binding.publisher_source;
+            let origin = binding.publisher.source();
+            let installed = crate::fabric::NetworkPublisher {
+                anchor: crate::fabric::PublisherAnchor {
+                    publication,
+                    connection: owner.connection_id,
+                    incarnation: origin.incarnation(),
+                    emission: origin.emission(),
+                },
+                primary: tx_ssrc,
+                source: &origin,
+            };
             let fanout = binding.fanout;
             let demanded = |owner: &Connection| {
                 owner
@@ -3352,12 +3392,14 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     .admits_ingress(tx_ssrc, publication, fanout)
             };
             assert!(!demanded(owner));
-            owner.renew_peer_interest(tx_ssrc, installed, until, now);
+            installed.renew(until);
+            owner.poll_publisher_requests(now);
             assert!(demanded(owner));
             assert_eq!(owner.poll_direct_refreshes(now), Some(until));
             owner.poll_direct_refreshes(until);
             assert!(!demanded(owner));
-            owner.renew_peer_interest(tx_ssrc, installed, until + Duration::from_millis(1), until);
+            installed.renew(until + Duration::from_millis(1));
+            owner.poll_publisher_requests(until);
             owner.native_rtp_demand(publication, true);
             owner.poll_direct_refreshes(until + Duration::from_millis(1));
             assert!(demanded(owner), "peer expiry must preserve local demand");
@@ -4288,7 +4330,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     let now = pair.clock.monotonic;
     let origin = first_timestamp.unwrap();
     assert!(remote.try_receive().is_none(), "no duplicate worker copy");
-    let (previous, replacement) = shard.splice_publishers(publication);
+    let (previous, replacement) = shard.publisher().splice_publishers(publication);
     let publish = |source: &crate::fabric::Publisher, sequence: u32, timestamp, marker, now| {
         source.publish(
             crate::fabric::Packet::local(packet(sequence, timestamp, marker), sequence.into(), now)

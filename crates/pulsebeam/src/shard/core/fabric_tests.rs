@@ -361,7 +361,7 @@ impl DirectRtpFixture {
         );
         let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
-        origin.execution.runtime.fabric = Some(control.clone());
+        origin.with_sink().0.fabric = Some(control.clone());
         execution.runtime.fabric = Some(control);
         let owner = origin
             .execution
@@ -758,8 +758,8 @@ impl FabricRtpFixture {
         let publisher = self.publisher;
         let connection = self.publisher().connection_id;
         let origin = self.publisher_execution();
-        origin.runtime.fabric = Some(control.clone());
-        let track = origin
+        origin.registry.resolve_mut(publisher).unwrap().fabric = Some(control.clone());
+        origin
             .runtime
             .install_track(publication, None, Some(publisher), None);
         assert!(origin.apply_participant_effect(
@@ -769,7 +769,12 @@ impl FabricRtpFixture {
             }
         ));
         let (_, source) = origin
-            .install_local_rtp_ingress(track, publisher, ingress)
+            .registry
+            .resolve_mut(publisher)
+            .unwrap()
+            .install_encodings(publication, [ingress])
+            .unwrap()
+            .pop()
             .unwrap();
         let mut driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
@@ -828,17 +833,13 @@ impl FabricRtpFixture {
         use crate::fabric::PublisherAnchor;
         let connection = self.publisher().connection_id;
         let other = self.receiver().connection_id;
-        let owner = self.publisher_execution();
-        let track = owner.runtime.track_handle(publication).unwrap();
-        let handle = owner.runtime.fabric_source_for_track(track).unwrap();
-        let source = owner.runtime.direct_source(handle).unwrap();
+        let (primary, source) = self.publisher().installed_publisher(publication);
         let anchor = PublisherAnchor {
             publication,
             connection,
             incarnation: source.incarnation(),
             emission: source.emission(),
         };
-        let primary = owner.runtime.publisher_primary(handle).unwrap();
         let mut sample = |anchor, now| {
             let mut receipt = crate::fabric::NetworkPublisher {
                 anchor,
@@ -898,15 +899,6 @@ impl FabricRtpFixture {
 
     pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
         self.execution.registry.resolve_mut(self.receiver).unwrap()
-    }
-
-    pub(crate) fn splice_publishers(
-        &mut self,
-        publication: PublicationKey,
-    ) -> (crate::fabric::Publisher, crate::fabric::Publisher) {
-        self.publisher_execution()
-            .runtime
-            .splice_publishers(publication)
     }
 
     pub(crate) fn publisher_with_sink(
@@ -1040,21 +1032,8 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let start = Instant::now();
-    let shard = ShardId::new(0);
-    let mut execution = ShardExecution::new(
-        shard,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, start),
-    );
-    let (connection, _, publisher) = participant(&mut execution, 1, "publisher");
-    let publication = connection.fixture_publication(TrackKind::Video, "video");
-    let track = execution
-        .runtime
-        .install_track(publication, None, Some(publisher), None);
+    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "video");
     let emission = Emission::new(Profile::H264, &[]).unwrap();
-    let source = execution
-        .install_fabric_source(track, publisher, emission, NonZeroU32::new(123))
-        .unwrap();
     let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
     let (mut fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
@@ -1075,20 +1054,14 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
             .is_none()
     );
     let request = parent.refresh(position, expires_at).unwrap();
-    let runtime = &mut execution.runtime;
     assert!(!tx.request_refresh(request.clone(), now));
-    let mut control = crate::fabric::Control::new();
-    let mut launched = control.capture_publication_actor();
-    runtime.fabric = Some(control);
+    let (_control, actor, driver) = crate::fabric::Control::fixture(publication);
     let (signal, mut inbox) =
         crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false, false);
-    runtime
-        .attach_direct_publisher(source, None, Some(signal), None)
-        .unwrap();
-    let mut driver =
-        pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+    let publisher = actor.publisher(emission, None, Some(signal)).unwrap();
+    let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
-    let origin = runtime.direct_source(source).unwrap();
+    let origin = publisher.source();
     origin.export(tx.clone(), reply);
     assert!(!origin.has_exports());
     assert!(receipt.try_recv().is_err());
@@ -1100,8 +1073,7 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     origin.export(tx.clone(), duplicate);
     crate::fabric::turn(&mut driver);
     assert!(!outcome.try_recv().unwrap());
-    let primary = execution.runtime.publisher_primary(source).unwrap();
-    let mut refresh = crate::fabric::FabricRefresh::new(NonZeroU32::new(primary).unwrap());
+    let mut refresh = crate::fabric::FabricRefresh::new(NonZeroU32::new(123).unwrap());
     let send = |ssrc| {
         assert_eq!(ssrc, 123);
         true
