@@ -29,7 +29,6 @@ fn connection(start: Instant) -> Result<RtcConnection, AcceptError> {
         },
         SdpOffer::new(include_str!("fixtures/chrome-representative.sdp")),
         at(start),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([7; 32]),
     )?
     .connection)

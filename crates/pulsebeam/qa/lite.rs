@@ -273,7 +273,6 @@ impl Client {
                         self.command(AgentCommand::Disconnect)?;
                         continue;
                     }
-                    ensure!(!session.has_sctp());
                     let (carrier, ready) = Carrier::ready(socket, session, generation, connection)?;
                     ensure!(self.carriers.insert(generation, carrier).is_none());
                     self.event(HostEvent::Lite(ready))?;

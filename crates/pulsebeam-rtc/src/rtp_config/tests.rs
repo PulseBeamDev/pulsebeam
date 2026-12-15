@@ -181,7 +181,12 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
         UdpRtpBootstrap::prepare(
             vec![address.parse().unwrap()],
             None,
-            Default::default(),
+            crate::ConnectionLimits {
+                max_inbound_data_message_bytes: usize::MAX,
+                max_buffered_data_bytes: usize::MAX,
+                max_data_runtime_bytes: 0,
+                ..Default::default()
+            },
             ConnectionEntropy::new([seed; 32]),
         )
         .unwrap()
@@ -235,6 +240,8 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     let (mut edge, mut edge_control) = b
         .connect_with_control(a_params, UdpRtpRole::Edge, capabilities, control, now)
         .unwrap();
+    client.assert_rtp_only();
+    edge.assert_rtp_only();
     assert_eq!(
         edge.update_rtp(RtpConfigurationPatch {
             remove_encodings: [control.client[0]].into(),
@@ -321,6 +328,7 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
                 (&mut edge, &mut client, &edge_control)
             };
             for _ in 0..32 {
+                from.assert_rtp_only();
                 let output = match from.poll_for_handoff(now, None) {
                     Output::Handoff { id, transmit, .. } => {
                         if matches!(transmit.kind, TransmitKind::Original { ssrc: 100 })
@@ -497,7 +505,13 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
         control_after_revoke,
         "typed UDP failed: repaired={repaired}, received={received:?}, revoked={revoked}"
     );
-    verify_protected_metadata(&mut client, &mut edge, now, video);
+    let now = verify_protected_metadata(&mut client, &mut edge, now, video);
+    for connection in [&mut client, &mut edge] {
+        connection.assert_rtp_only();
+        connection.abort();
+        assert!(matches!(connection.poll(now), Output::Closed(_)));
+        connection.assert_rtp_only();
+    }
 }
 
 fn verify_protected_metadata(
@@ -505,7 +519,7 @@ fn verify_protected_metadata(
     edge: &mut RtcConnection,
     mut now: Instant,
     binding: RtpBinding,
-) {
+) -> Instant {
     use crate::{
         BoundedRtp, Event, NetworkInput, Output, RtpExtension, RtpWrite, TransmitKind,
         TransmitTarget, WriteError,
@@ -656,7 +670,7 @@ fn verify_protected_metadata(
         {
             assert_eq!(received, [100, 102, 101]);
             assert!(protected_repair);
-            return;
+            return now;
         }
     }
     panic!("protected video or its CCFB did not arrive: {received:?}");
@@ -698,7 +712,6 @@ fn connection_with_limits(limits: crate::ConnectionLimits) -> RtcConnection {
         },
         SdpOffer::new(offer),
         Instant::now(),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([43; 32]),
     )
     .unwrap()

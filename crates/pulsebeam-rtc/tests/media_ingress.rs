@@ -115,7 +115,6 @@ fn unauthenticated_rtp_never_creates_a_semantic_media_event() {
         },
         SdpOffer::new(include_str!("fixtures/chrome-representative.sdp")),
         start,
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([9; 32]),
     )
     .expect("connection")

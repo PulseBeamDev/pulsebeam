@@ -42,11 +42,6 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
-    /// Whether RTC created an SCTP association, independent of the compiled engine.
-    pub fn has_sctp(&self) -> bool {
-        self.rtc.data_channel_capacity().is_some()
-    }
-
     /// Host correlation identity, independent of the negotiated control SSRC pair.
     pub fn generation(&self) -> NonZeroU64 {
         self.generation

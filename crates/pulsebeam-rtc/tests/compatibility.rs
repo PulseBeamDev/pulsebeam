@@ -19,7 +19,6 @@ fn accepts(
         },
         SdpOffer::new(offer),
         Instant::now(),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([0x5a; 32]),
     )?;
     assert_eq!(accepted.session.feedback, expected_feedback);

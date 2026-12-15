@@ -4,10 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, reason = "proof assertions")]
 
-use std::{
-    fmt::Write,
-    time::{Instant, UNIX_EPOCH},
-};
+use std::{fmt::Write, time::Instant};
 
 use MediaDirection::{Bidirectional, Inactive, ReceiveOnly, SendOnly};
 use PacketFeedbackKind::{Rfc8888, TransportWide};
@@ -34,7 +31,6 @@ fn accept(offer: &str, at: Instant, seed: u8) -> Result<AcceptedConnection, Acce
         },
         SdpOffer::new(offer),
         at,
-        UNIX_EPOCH,
         ConnectionEntropy::new([seed; 32]),
     )
 }

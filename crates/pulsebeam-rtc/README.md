@@ -40,7 +40,7 @@ fresh cryptographic entropy supplied by the caller. This helper illustrates the
 workspace API; it does not create sockets or obtain entropy:
 
 ```rust
-use std::{net::SocketAddr, time::{Instant, SystemTime}};
+use std::{net::SocketAddr, time::Instant};
 use pulsebeam_rtc::{
     AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
     RtcConnection, SdpOffer,
@@ -50,7 +50,6 @@ fn accept_peer(
     local: SocketAddr,
     offer: String,
     now: Instant,
-    wallclock: SystemTime,
     fresh_entropy: [u8; 32],
 ) -> Result<AcceptedConnection, AcceptError> {
     RtcConnection::accept(
@@ -60,7 +59,6 @@ fn accept_peer(
         },
         SdpOffer::new(offer),
         now,
-        wallclock,
         ConnectionEntropy::new(fresh_entropy),
     )
 }
@@ -652,8 +650,8 @@ SRTCP's 31-bit index is not extended across rollover: old authenticated
 ciphertext remains a replay. RTC stops its connection-scoped SRTCP sender
 counter before the primitive can repeat an index under the same key.
 
-Routine timed calls take `Instant`. The initial `Instant`/`SystemTime` anchor is
-used only for protocol wall-clock conversion. Incoming Sender Report NTP
+Use `Instant` for admission and timed calls. Supply the current Sender Report
+projection with `set_sender_report_time` when due. Incoming Sender Report NTP
 seconds/fraction and RTP timestamps remain wire facts. Normalization and
 synchronization belong to the caller, not an RTC clock service.
 
@@ -678,8 +676,7 @@ RTP values own ordinary headers, payloads, and URI-addressed extensions. RTC
 regenerates transport identity and TWCC. The caller supplies media extension
 values, including DD, VLA, and explicit playout-delay bytes, when negotiated.
 RTC remaps their IDs without interpreting frame/dependency or playback meaning.
-Unknown extensions are dropped by default and can be negotiated as bounded
-opaque values. See [extension ownership](docs/design.md#rtp-extension-ownership).
+RTC drops unknown SDP extensions. See [extension ownership](docs/design.md#rtp-extension-ownership).
 
 ## Contributor verification
 

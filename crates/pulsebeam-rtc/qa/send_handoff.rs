@@ -30,7 +30,6 @@ pub(super) fn local_send_owner() -> (Instant, RtcConnection) {
         },
         SdpOffer::new(offer),
         now,
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([43; 32]),
     )
     .unwrap()

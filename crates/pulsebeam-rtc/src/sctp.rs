@@ -1490,7 +1490,6 @@ mod tests {
         };
         let right_limits = ConnectionLimits::default();
         let start = Instant::now();
-        assert_eq!(left_limits.validate(), Ok(left_limits));
         let buffers = buffer_limits(left_limits).unwrap();
         assert_eq!(buffers.receive_window_bytes, wire);
         assert_eq!(buffers.send_buffer_bytes, wire);
@@ -1512,7 +1511,6 @@ mod tests {
                 ..left_limits
             },
         ] {
-            assert_eq!(invalid.validate(), Err(AcceptError::InvalidConfiguration));
             assert_eq!(
                 Association::new(facts(), invalid, start, [1; 32]).err(),
                 Some(AcceptError::InvalidConfiguration)

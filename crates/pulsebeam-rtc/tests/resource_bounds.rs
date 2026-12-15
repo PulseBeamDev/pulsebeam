@@ -12,34 +12,50 @@ use pulsebeam_rtc::{AcceptError, ConnectionLimits, WriteError};
 use support::{FixtureDataEvent, PeerFixture, rtp_write};
 
 #[test]
-fn byte_allowances_respect_native_sctp_buffer_widths() {
-    let defaults = ConnectionLimits::default();
-    assert_eq!(defaults.validate(), Ok(defaults));
-    let large = ConnectionLimits {
-        max_inbound_data_message_bytes: 32 * 1024 * 1024,
-        max_buffered_data_bytes: 128 * 1024 * 1024,
-        max_data_runtime_bytes: usize::MAX,
-        max_queued_media_bytes: usize::MAX,
-        max_retransmission_bytes: usize::MAX,
-        max_receive_runtime_bytes: usize::MAX,
-        max_send_runtime_bytes: usize::MAX,
-        max_sent_history_bytes: usize::MAX,
-        max_transport_output_bytes: usize::MAX,
-        max_rtp_replay_state_bytes: usize::MAX,
-        max_rtcp_replay_state_bytes: usize::MAX,
+fn only_negotiated_sctp_checks_native_buffer_widths() {
+    use pulsebeam_rtc::{
+        ConnectionConfig, ConnectionEntropy, LocalCandidate, RtcConnection, SdpOffer,
     };
-    assert_eq!(large.validate(), Ok(large));
-    for invalid in [
+    let offer = include_str!("fixtures/chrome-representative.sdp");
+    let media = offer
+        .split_once("m=application")
+        .expect("SCTP m-line")
+        .0
+        .replace("BUNDLE audio video data", "BUNDLE audio video");
+    let accept = |sdp: &str, limits| {
+        RtcConnection::accept(
+            ConnectionConfig {
+                local_candidates: vec![LocalCandidate::Udp(
+                    "192.0.2.1:5000".parse().expect("address"),
+                )],
+                limits,
+                ..Default::default()
+            },
+            SdpOffer::new(sdp.to_owned()),
+            std::time::Instant::now(),
+            ConnectionEntropy::new([3; 32]),
+        )
+    };
+    for limits in [
         ConnectionLimits {
             max_inbound_data_message_bytes: usize::MAX,
-            ..large
+            ..Default::default()
         },
         ConnectionLimits {
             max_buffered_data_bytes: usize::MAX,
-            ..large
+            ..Default::default()
+        },
+        ConnectionLimits {
+            max_data_runtime_bytes: 0,
+            ..Default::default()
         },
     ] {
-        assert_eq!(invalid.validate(), Err(AcceptError::InvalidConfiguration));
+        assert_eq!(
+            accept(offer, limits).err(),
+            Some(AcceptError::InvalidConfiguration)
+        );
+        let accepted = accept(&media, limits).expect("no SCTP negotiated");
+        assert_eq!(accepted.connection.data_message_limit(), None);
     }
 }
 

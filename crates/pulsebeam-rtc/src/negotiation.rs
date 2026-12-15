@@ -939,9 +939,7 @@ fn lower_initial_media(
                 {
                     return None;
                 }
-                let known = supported_extension(&extension.uri);
-                if !known && config.unknown_extension_policy == crate::UnknownExtensionPolicy::Drop
-                {
+                if !supported_extension(&extension.uri) {
                     return None;
                 }
                 extension.forward = forward_extension(&extension.uri);
@@ -2392,7 +2390,6 @@ mod tests {
                 config(),
                 SdpOffer::new(value),
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([8; 32]),
             )
             .expect("ICE-lite accepts candidate-free browser offers");
@@ -2494,7 +2491,6 @@ mod tests {
                 },
                 SdpOffer::new(mixed.clone()),
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([8; 32]),
             )
             .expect("typed bootstrap envelope");
@@ -2545,7 +2541,6 @@ mod tests {
                     config,
                     SdpOffer::new(offer.as_str().to_owned()),
                     at(),
-                    std::time::UNIX_EPOCH,
                     ConnectionEntropy::new([8; 32]),
                 )
             };
@@ -2603,7 +2598,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_policy_keeps_media_values_and_regenerates_transport_values() {
+    fn negotiated_extensions_keep_media_values_and_regenerate_transport_values() {
         const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
         const ENCRYPT: &str = "urn:ietf:params:rtp-hdrext:encrypt";
         let offer = SdpOffer::new(
@@ -2628,116 +2623,100 @@ mod tests {
                     ),
                 ),
         );
-        for policy in [
-            crate::UnknownExtensionPolicy::Drop,
-            crate::UnknownExtensionPolicy::Opaque,
+        let mut entropy = EntropyConsumer::new(ConnectionEntropy::new([8; 32]));
+        let result =
+            negotiate_inner(&config(), &offer, at(), &mut entropy).expect("negotiate extensions");
+        assert!(!result.answer.as_str().contains("urn:example:opaque"));
+        assert!(
+            result
+                .answer
+                .as_str()
+                .contains("urn:3gpp:video-orientation")
+        );
+        let receiving = result.facts.ingress_media();
+        let audio_rx = receiving
+            .iter()
+            .find(|media| media.kind == crate::MediaKind::Audio)
+            .expect("audio ingress");
+        let rx_ext = |uri: &str| {
+            audio_rx
+                .extensions
+                .iter()
+                .find(|ext| ext.uri.as_ref() == uri)
+        };
+        assert!(audio_rx.allow_mixed_extensions);
+        assert_eq!(
+            rx_ext(AUDIO_LEVEL).and_then(|ext| ext.attributes.as_deref()),
+            Some("vad=off")
+        );
+        assert!(rx_ext("urn:example:receive-only").is_none());
+        assert!(rx_ext("urn:example:send-only").is_none());
+        assert!(rx_ext(ENCRYPT).is_none());
+        let senders = result.facts.egress_senders();
+        let audio = senders
+            .iter()
+            .find(|sender| sender.kind == crate::MediaKind::Audio)
+            .expect("audio sender");
+        let forwarded = |uri: &str| {
+            audio
+                .forwarded_extensions
+                .iter()
+                .any(|(_, candidate)| &**candidate == uri)
+        };
+        assert!(!forwarded("urn:example:opaque"));
+        assert!(forwarded("urn:ietf:params:rtp-hdrext:ssrc-audio-level"));
+        assert!(forwarded("urn:3gpp:video-orientation"));
+        assert!(forwarded(
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
+        ));
+        assert!(!forwarded("urn:example:receive-only"));
+        assert!(!forwarded(
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
+        ));
+        assert!(!forwarded(MID_URI));
+        assert!(!forwarded(TWCC_URIS[0]));
+        assert!(senders.iter().all(|sender| {
+            sender
+                .forwarded_extensions
+                .iter()
+                .all(|(_, uri)| &**uri != MID_URI && !TWCC_URIS.contains(&uri.as_ref()))
+        }));
+        let video = senders
+            .iter()
+            .find(|sender| sender.kind == crate::MediaKind::Video)
+            .expect("video sender");
+        for uri in [
+            DEPENDENCY_URIS[1],
+            "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00",
         ] {
-            let mut configured = config();
-            configured.unknown_extension_policy = policy;
-            let mut entropy = EntropyConsumer::new(ConnectionEntropy::new([8; 32]));
-            let result = negotiate_inner(&configured, &offer, at(), &mut entropy)
-                .expect("negotiate extensions");
-            let opaque = policy == crate::UnknownExtensionPolicy::Opaque;
-            assert_eq!(
-                result.answer.as_str().contains("urn:example:opaque"),
-                opaque
+            assert!(
+                video
+                    .forwarded_extensions
+                    .iter()
+                    .any(|(_, value)| value.as_ref() == uri)
             );
+        }
+        let cname = result.facts.local_cname();
+        for sender in &senders {
+            let rtcp = sender.rtcp.as_ref().unwrap();
+            assert_eq!(rtcp.cname.as_bytes(), cname);
+            let section = result
+                .facts
+                .media
+                .iter()
+                .find(|section| section.mid.as_str() == sender.mid.as_ref())
+                .unwrap();
+            assert_eq!(rtcp.reduced_size, section.rtcp_reduced_size);
+            let (ssrc, _, _) =
+                crate::egress::sender_rtp_identity(result.facts.protocol_randomness(), sender.id);
             assert!(
                 result
                     .answer
                     .as_str()
-                    .contains("urn:3gpp:video-orientation")
+                    .contains(&format!("a=ssrc:{ssrc} cname:{}\r\n", rtcp.cname))
             );
-            let receiving = result.facts.ingress_media();
-            let audio_rx = receiving
-                .iter()
-                .find(|media| media.kind == crate::MediaKind::Audio)
-                .expect("audio ingress");
-            let rx_ext = |uri: &str| {
-                audio_rx
-                    .extensions
-                    .iter()
-                    .find(|ext| ext.uri.as_ref() == uri)
-            };
-            assert!(audio_rx.allow_mixed_extensions);
-            assert_eq!(
-                rx_ext(AUDIO_LEVEL).and_then(|ext| ext.attributes.as_deref()),
-                Some("vad=off")
-            );
-            assert_eq!(rx_ext("urn:example:receive-only").is_some(), opaque);
-            assert!(rx_ext("urn:example:send-only").is_none());
-            assert_eq!(
-                rx_ext(ENCRYPT).map(|ext| (ext.id, ext.is_encrypted(), ext.attributes.as_deref())),
-                opaque.then_some((16, true, Some("urn:example:encrypted")))
-            );
-            let senders = result.facts.egress_senders();
-            let audio = senders
-                .iter()
-                .find(|sender| sender.kind == crate::MediaKind::Audio)
-                .expect("audio sender");
-            let forwarded = |uri: &str| {
-                audio
-                    .forwarded_extensions
-                    .iter()
-                    .any(|(_, candidate)| &**candidate == uri)
-            };
-            assert_eq!(forwarded("urn:example:opaque"), opaque);
-            assert!(forwarded("urn:ietf:params:rtp-hdrext:ssrc-audio-level"));
-            assert!(forwarded("urn:3gpp:video-orientation"));
-            assert!(forwarded(
-                "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
-            ));
-            assert!(!forwarded("urn:example:receive-only"));
-            assert!(!forwarded(
-                "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
-            ));
-            assert!(!forwarded(MID_URI));
-            assert!(!forwarded(TWCC_URIS[0]));
-            assert!(senders.iter().all(|sender| {
-                sender
-                    .forwarded_extensions
-                    .iter()
-                    .all(|(_, uri)| &**uri != MID_URI && !TWCC_URIS.contains(&uri.as_ref()))
-            }));
-            let video = senders
-                .iter()
-                .find(|sender| sender.kind == crate::MediaKind::Video)
-                .expect("video sender");
-            for uri in [
-                DEPENDENCY_URIS[1],
-                "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00",
-            ] {
-                assert!(
-                    video
-                        .forwarded_extensions
-                        .iter()
-                        .any(|(_, value)| value.as_ref() == uri)
-                );
-            }
-            let cname = result.facts.local_cname();
-            for sender in &senders {
-                let rtcp = sender.rtcp.as_ref().unwrap();
-                assert_eq!(rtcp.cname.as_bytes(), cname);
-                let section = result
-                    .facts
-                    .media
-                    .iter()
-                    .find(|section| section.mid.as_str() == sender.mid.as_ref())
-                    .unwrap();
-                assert_eq!(rtcp.reduced_size, section.rtcp_reduced_size);
-                let (ssrc, _, _) = crate::egress::sender_rtp_identity(
-                    result.facts.protocol_randomness(),
-                    sender.id,
-                );
-                assert!(
-                    result
-                        .answer
-                        .as_str()
-                        .contains(&format!("a=ssrc:{ssrc} cname:{}\r\n", rtcp.cname))
-                );
-            }
-            assert!(receiving.iter().all(|media| media.rtcp_cname.is_none()));
         }
+        assert!(receiving.iter().all(|media| media.rtcp_cname.is_none()));
     }
 
     #[test]
@@ -2759,14 +2738,8 @@ mod tests {
         let mut local = config();
         local.limits.max_inbound_data_message_bytes = 0;
         local.limits.max_buffered_data_bytes = 0;
-        let accepted = RtcConnection::accept(
-            local,
-            offer,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([7; 32]),
-        )
-        .expect("application-only admission");
+        let accepted = RtcConnection::accept(local, offer, at(), ConnectionEntropy::new([7; 32]))
+            .expect("application-only admission");
         assert_eq!(accepted.session.feedback, None);
         assert!(accepted.session.inbound_media.is_empty());
         assert!(accepted.session.senders.is_empty());
@@ -2819,7 +2792,6 @@ mod tests {
                 config(),
                 fixture(name),
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([7; 32]),
             );
             let accepted = match result {
@@ -2888,14 +2860,8 @@ mod tests {
                 .replace("a=mid:1", "a=mid:videoOut")
                 .replace("a=mid:2", "a=mid:data"),
         );
-        let accepted = RtcConnection::accept(
-            config(),
-            offer,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([8; 32]),
-        )
-        .unwrap();
+        let accepted =
+            RtcConnection::accept(config(), offer, at(), ConnectionEntropy::new([8; 32])).unwrap();
 
         assert_eq!(accepted.session.inbound_media.len(), 1);
         let media = accepted.session.inbound_for_sender_index(0).unwrap();
@@ -2917,7 +2883,6 @@ mod tests {
                 ConnectionConfig::default(),
                 SdpOffer::new("not an SDP offer"),
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([7; 32]),
             )
             .err(),
@@ -3006,7 +2971,6 @@ mod tests {
             tcp_only,
             fixture("chrome"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([8; 32]),
         )
         .unwrap();
@@ -3024,7 +2988,6 @@ mod tests {
             sixteen,
             fixture("firefox"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([8; 32]),
         )
         .unwrap();
@@ -3089,14 +3052,8 @@ mod tests {
             "a=sendonly",
             &format!("a=sendonly\na=extmap:6/recvonly {PLAYOUT_DELAY_URI}"),
         ));
-        let accepted = RtcConnection::accept(
-            config(),
-            offer,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([10; 32]),
-        )
-        .unwrap();
+        let accepted =
+            RtcConnection::accept(config(), offer, at(), ConnectionEntropy::new([10; 32])).unwrap();
         assert!(
             !accepted
                 .answer
@@ -3194,7 +3151,6 @@ mod tests {
                     config(),
                     without_fallback,
                     at(),
-                    std::time::UNIX_EPOCH,
                     ConnectionEntropy::new([10; 32])
                 )
                 .err(),
@@ -3219,7 +3175,6 @@ mod tests {
                 config(),
                 with_fallback,
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([10; 32]),
             )
             .unwrap();
@@ -3235,7 +3190,6 @@ mod tests {
                 config(),
                 incompatible,
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([10; 32])
             )
             .err(),
@@ -3262,7 +3216,6 @@ mod tests {
             config(),
             one_ineligible,
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([10; 32]),
         )
         .unwrap();
@@ -3278,7 +3231,6 @@ mod tests {
                 config(),
                 no_active_rtp,
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([10; 32])
             )
             .err(),
@@ -3335,7 +3287,6 @@ mod tests {
             config(),
             fixture("chrome"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([11; 32]),
         )
         .unwrap();
@@ -3368,7 +3319,6 @@ mod tests {
             config(),
             two_directions,
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([12; 32]),
         )
         .unwrap();
@@ -3398,7 +3348,6 @@ mod tests {
             config(),
             fixture("chrome"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([11; 32]),
         );
         let first = match first_result {
@@ -3409,7 +3358,6 @@ mod tests {
             config(),
             fixture("chrome"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([11; 32]),
         );
         let second = match second_result {
@@ -3420,7 +3368,6 @@ mod tests {
             config(),
             fixture("chrome"),
             at(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([12; 32]),
         );
         let different = match different_result {
@@ -3511,13 +3458,8 @@ mod tests {
             "a=rtcp-fb:120 transport-cc",
             "a=rtcp-fb:120 transport-cc\r\na=rtcp-fb:120 ack ccfb\r\na=rtcp-fb:* ccm tmmbr",
         ));
-        let both_result = RtcConnection::accept(
-            config(),
-            both,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([1; 32]),
-        );
+        let both_result =
+            RtcConnection::accept(config(), both, at(), ConnectionEntropy::new([1; 32]));
         let accepted = match both_result {
             Ok(accepted) => accepted,
             Err(error) => panic!("both modes failed: {error}"),
@@ -3533,13 +3475,8 @@ mod tests {
                 .as_str()
                 .replace("a=rtcp-fb:120 transport-cc", "a=rtcp-fb:120 ack ccfb"),
         );
-        let rfc_result = RtcConnection::accept(
-            config(),
-            rfc,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([2; 32]),
-        );
+        let rfc_result =
+            RtcConnection::accept(config(), rfc, at(), ConnectionEntropy::new([2; 32]));
         let accepted = match rfc_result {
             Ok(accepted) => accepted,
             Err(error) => panic!("RFC 8888 failed: {error}"),
@@ -3561,7 +3498,6 @@ mod tests {
                         .replace("a=rtcp-fb:120 transport-cc", feedback),
                 ),
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([2; 32]),
             )
         };
@@ -3581,14 +3517,9 @@ mod tests {
         let source = fixture("chrome");
         assert!(source.as_str().contains("m=video 9 "));
         let offer = SdpOffer::new(source.as_str().replace("m=video 9 ", "m=video 0 "));
-        let accepted = RtcConnection::accept(
-            config(),
-            offer,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([14; 32]),
-        )
-        .expect("a rejected media section is a valid initial offer");
+        let accepted =
+            RtcConnection::accept(config(), offer, at(), ConnectionEntropy::new([14; 32]))
+                .expect("a rejected media section is a valid initial offer");
         let answer = accepted.answer.as_str();
         assert!(answer.contains("m=video 0 UDP/TLS/RTP/SAVPF 102 121"));
         assert!(answer.contains("a=rtpmap:102"));
@@ -3602,14 +3533,9 @@ mod tests {
             "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\nc=IN IP4 0.0.0.0",
             "m=application 0 UDP/DTLS/SCTP webrtc-datachannel\nc=IN IP4 0.0.0.0\na=bundle-only",
         ));
-        let accepted = RtcConnection::accept(
-            config(),
-            offer,
-            at(),
-            std::time::UNIX_EPOCH,
-            ConnectionEntropy::new([13; 32]),
-        )
-        .expect("BUNDLE-only sections use the shared transport despite port zero");
+        let accepted =
+            RtcConnection::accept(config(), offer, at(), ConnectionEntropy::new([13; 32]))
+                .expect("BUNDLE-only sections use the shared transport despite port zero");
         assert!(
             accepted
                 .answer
@@ -3639,25 +3565,13 @@ mod tests {
                 + "\r\n",
         );
         assert_eq!(
-            RtcConnection::accept(
-                config(),
-                no_feedback,
-                at(),
-                std::time::UNIX_EPOCH,
-                ConnectionEntropy::new([3; 32])
-            )
-            .err(),
+            RtcConnection::accept(config(), no_feedback, at(), ConnectionEntropy::new([3; 32]))
+                .err(),
             Some(AcceptError::MissingPacketFeedback)
         );
         let no_bundle = SdpOffer::new(source.as_str().replace("a=group:BUNDLE 0 1 2", ""));
         assert!(matches!(
-            RtcConnection::accept(
-                config(),
-                no_bundle,
-                at(),
-                std::time::UNIX_EPOCH,
-                ConnectionEntropy::new([3; 32])
-            ),
+            RtcConnection::accept(config(), no_bundle, at(), ConnectionEntropy::new([3; 32])),
             Err(AcceptError::InvalidOffer)
         ));
         let remote_lite = SdpOffer::new(
@@ -3666,13 +3580,7 @@ mod tests {
                 .replace("a=setup:actpass", "a=setup:actpass\r\na=ice-lite"),
         );
         assert!(matches!(
-            RtcConnection::accept(
-                config(),
-                remote_lite,
-                at(),
-                std::time::UNIX_EPOCH,
-                ConnectionEntropy::new([3; 32])
-            ),
+            RtcConnection::accept(config(), remote_lite, at(), ConnectionEntropy::new([3; 32])),
             Err(AcceptError::UnsupportedSessionProfile)
         ));
     }
@@ -3681,13 +3589,7 @@ mod tests {
     fn input_bounds_are_enforced() {
         let oversized = SdpOffer::new("x".repeat(MAX_SDP_BYTES + 1));
         assert!(matches!(
-            RtcConnection::accept(
-                config(),
-                oversized,
-                at(),
-                std::time::UNIX_EPOCH,
-                ConnectionEntropy::new([0; 32])
-            ),
+            RtcConnection::accept(config(), oversized, at(), ConnectionEntropy::new([0; 32])),
             Err(AcceptError::SessionLimitExceeded)
         ));
     }
@@ -3697,14 +3599,7 @@ mod tests {
         let source = fixture("chrome");
         let no_mux = SdpOffer::new(source.as_str().replacen("a=rtcp-mux", "", 1));
         assert_eq!(
-            RtcConnection::accept(
-                config(),
-                no_mux,
-                at(),
-                std::time::UNIX_EPOCH,
-                ConnectionEntropy::new([4; 32])
-            )
-            .err(),
+            RtcConnection::accept(config(), no_mux, at(), ConnectionEntropy::new([4; 32])).err(),
             Some(AcceptError::InvalidOffer)
         );
         let no_fingerprint = SdpOffer::new(
@@ -3717,7 +3612,6 @@ mod tests {
                 config(),
                 no_fingerprint,
                 at(),
-                std::time::UNIX_EPOCH,
                 ConnectionEntropy::new([4; 32])
             )
             .err(),

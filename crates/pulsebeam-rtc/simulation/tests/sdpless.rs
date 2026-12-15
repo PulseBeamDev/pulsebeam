@@ -421,7 +421,6 @@ fn negotiated_control_survives_dynamic_media_and_repair_without_server_sdp() {
         },
         SdpOffer::new(bootstrap.sdp.clone()),
         Instant::now(),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([37; 32]),
     )
     .unwrap();

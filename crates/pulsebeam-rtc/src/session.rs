@@ -203,13 +203,6 @@ pub struct SenderInfo {
     pub signals_playout_delay: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum UnknownExtensionPolicy {
-    #[default]
-    Drop,
-    Opaque,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalCandidate {
     Udp(SocketAddr),
@@ -408,13 +401,6 @@ impl ConnectionLimits {
         pulsebeam_transport::dtls_srtp::DEFAULT_MAX_RTP_REPLAY_STATE_BYTES;
     pub const DEFAULT_MAX_RTCP_REPLAY_STATE_BYTES: usize =
         pulsebeam_transport::dtls_srtp::DEFAULT_MAX_RTCP_REPLAY_STATE_BYTES;
-
-    pub const fn validate(self) -> Result<Self, AcceptError> {
-        if crate::sctp::buffer_limits(self).is_none() {
-            return Err(AcceptError::InvalidConfiguration);
-        }
-        Ok(self)
-    }
 }
 
 impl Default for ConnectionLimits {
@@ -440,13 +426,11 @@ pub struct ConnectionConfig {
     pub local_candidates: Vec<LocalCandidate>,
     pub local_ice_credentials: Option<LocalIceCredentials>,
     pub limits: ConnectionLimits,
-    pub unknown_extension_policy: UnknownExtensionPolicy,
     pub rtp_capabilities: Option<crate::RtpCapabilities>,
 }
 
 impl ConnectionConfig {
     pub fn validate(self) -> Result<Self, AcceptError> {
-        self.limits.validate()?;
         if let Some(capabilities) = &self.rtp_capabilities {
             if capabilities.contains_opaque() {
                 return Err(AcceptError::InvalidConfiguration);

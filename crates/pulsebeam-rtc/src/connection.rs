@@ -3,11 +3,7 @@
     reason = "the public transmit contract requires immutable Bytes payloads"
 )]
 
-use std::{
-    cell::Cell,
-    marker::PhantomData,
-    time::{Instant, SystemTime},
-};
+use std::{cell::Cell, marker::PhantomData, time::Instant};
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -933,6 +929,14 @@ impl RtcConnection {
     }
 
     #[cfg(test)]
+    pub(crate) fn assert_rtp_only(&self) {
+        assert!(
+            self.sctp.is_none(),
+            "RTP-only sessions cannot own SCTP streams or deadlines"
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_feedback_received_packets(&self) -> u64 {
         self.commit.history.counters().received
     }
@@ -1632,7 +1636,6 @@ impl RtcConnection {
         config: ConnectionConfig,
         offer: SdpOffer,
         at: Instant,
-        _wallclock: SystemTime,
         entropy: ConnectionEntropy,
     ) -> Result<AcceptedConnection, AcceptError> {
         Self::accept_with(config, || crate::ValidatedOffer::parse(offer), at, entropy)
@@ -2300,7 +2303,6 @@ mod tests {
                     .replace("a=sendonly", "a=sendrecv"),
             ),
             now,
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([43; 32]),
         )
         .unwrap()

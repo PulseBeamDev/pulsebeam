@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, reason = "proof assertions and bounded fixtures")]
 
 use super::*;
-use crate::{CodecInfo, CodecProfile, UnknownExtensionPolicy};
+use crate::{CodecInfo, CodecProfile};
 
 const SEND: u8 = 1;
 const RECEIVE: u8 = 2;
@@ -283,7 +283,7 @@ fn expected_error(
         .then_some(AcceptError::MissingPacketFeedback)
 }
 
-fn check_bundle(bundle: [Section; 2], layout: Layout, policy: UnknownExtensionPolicy) {
+fn check_bundle(bundle: [Section; 2], layout: Layout) {
     let outgoing = expected_feedback(bundle, SEND);
     let (_, incoming) = expected_feedback(bundle, RECEIVE);
     let input = bundle
@@ -291,18 +291,12 @@ fn check_bundle(bundle: [Section; 2], layout: Layout, policy: UnknownExtensionPo
         .enumerate()
         .map(|(slot, section)| section.section_build(slot, layout))
         .collect();
-    let result = lower_initial_media(
-        input,
-        &ConnectionConfig {
-            unknown_extension_policy: policy,
-            ..ConnectionConfig::default()
-        },
-    );
+    let result = lower_initial_media(input, &ConnectionConfig::default());
     let expected_error = expected_error(bundle, layout, outgoing);
     assert_eq!(
         result.as_ref().err().map(|error| error.0),
         expected_error,
-        "{bundle:?}, {layout:?}, {policy:?}"
+        "{bundle:?}, {layout:?}"
     );
     let Ok(initial) = result else { return };
     let session = &initial.session;
@@ -365,9 +359,6 @@ fn check_bundle(bundle: [Section; 2], layout: Layout, policy: UnknownExtensionPo
             }
             if section.kind == MediaKind::Video {
                 mappings.push((4, DEPENDENCY_URIS[0], inherited, true));
-            }
-            if policy == UnknownExtensionPolicy::Opaque {
-                mappings.push((5, OPAQUE_URI, inherited, true));
             }
         }
         assert!(
@@ -437,13 +428,11 @@ fn bounded_fact_transition() {
                     Layout::PrimaryPtAlias,
                     Layout::MidIdMismatch,
                 ] {
-                    for policy in [UnknownExtensionPolicy::Drop, UnknownExtensionPolicy::Opaque] {
-                        check_bundle([left, right], layout, policy);
-                        checked = checked.checked_add(1).unwrap();
-                    }
+                    check_bundle([left, right], layout);
+                    checked = checked.checked_add(1).unwrap();
                 }
             }
         }
     }
-    assert_eq!(checked, 101_784);
+    assert_eq!(checked, 50_892);
 }

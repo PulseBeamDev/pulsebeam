@@ -55,7 +55,6 @@ fn connection(local: SocketAddr, tcp: bool) -> (RtcConnection, Instant) {
         },
         SdpOffer::new(include_str!("fixtures/chrome-representative.sdp")),
         at,
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([42; 32]),
     )
     .expect("accept session");

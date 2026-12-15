@@ -25,7 +25,7 @@ use pulsebeam_transport::{
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 fn socket() -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -129,7 +129,6 @@ fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
         },
         SdpOffer::new(offer.to_sdp_string()),
         origin,
-        SystemTime::UNIX_EPOCH,
         ConnectionEntropy::new([42; 32]),
     )
     .unwrap();

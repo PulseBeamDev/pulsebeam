@@ -2702,14 +2702,8 @@ fn default_accept(
     offer: SdpOffer,
     now: Instant,
 ) -> pulsebeam_rtc::AcceptedConnection {
-    RtcConnection::accept(
-        config,
-        offer,
-        now,
-        std::time::UNIX_EPOCH + Duration::from_secs(1),
-        ConnectionEntropy::new([11; 32]),
-    )
-    .expect("RTC accepts actual native offer")
+    RtcConnection::accept(config, offer, now, ConnectionEntropy::new([11; 32]))
+        .expect("RTC accepts actual native offer")
 }
 
 pub fn stock_h264_keyframe_720p(world: &SimulationWorld, layered: bool) -> NativeH264AccessUnit {

@@ -34,7 +34,7 @@ wiring. Neither side depends on completing a cutover first.
 
 ## Initial negotiation
 
-`RtcConnection::accept(config, offer, instant, system_time, entropy)` returns the
+`RtcConnection::accept(config, offer, instant, entropy)` returns the
 connection, SDP answer, and `SessionInfo`. The caller sends that answer through
 its signaling mechanism. Supply valid local candidates and fresh cryptographic
 entropy for every peer. Reusing entropy across peers is not an identity or key
@@ -213,21 +213,16 @@ and serializes them; it does not resolve DD templates, rewrite frame references,
 choose decode targets, or infer keyframe/dependency meaning.
 
 Absolute Capture Time is not authoritative for RTC normalization or congestion
-control. Unknown extensions are dropped by default; `UnknownExtensionPolicy`
-can permit bounded negotiated opaque values. Absence remains absence. RTC does
+control. RTC omits unknown SDP extensions. Absence remains absence. RTC does
 not manufacture a default playout-delay extension or keep receiver-confirmed
 playout policy. `PlayoutDelay::to_bytes` is only an explicit wire-value encoder,
 with rounding to 10 ms units, not an admission, queue, or repair setting.
 
 ## Time and Sender Reports
 
-All routine timed operations use `Instant`. The initial `Instant`/`SystemTime`
-anchor converts subsequent monotonic progress into RTCP NTP seconds/fraction,
-including NTP era wrap. RTC does not read a new wall clock on each packet or
-require a coherent cluster-global timestamp/provenance context.
-
-Outgoing Sender Reports relate the advancing committed primary RTP clock to
-that fixed protocol anchor. Incoming `SenderReport` exposes actual arrival,
+Admission and timed operations use `Instant`. Outgoing Sender Reports require
+a time projection supplied by the caller for the current turn. Without it, RTC
+skips the report. Incoming `SenderReport` exposes actual arrival,
 SSRC, raw NTP seconds/fraction, and raw RTP timestamp. The caller owns any
 synchronization or normalization derived from those facts. Packet arrival,
 execution time, media correspondence, and protocol wall-clock conversion are

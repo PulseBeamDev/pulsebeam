@@ -157,7 +157,6 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         config,
         SdpOffer::new(offer.sdp),
         point(world.now()),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([11; 32]),
     )
     .expect("native offer accepted");
@@ -409,7 +408,6 @@ fn controlled_libwebrtc_acknowledges_rtx_padding_before_primary_media() {
         config,
         SdpOffer::new(offer.sdp),
         point(world.now()),
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([19; 32]),
     )
     .unwrap();

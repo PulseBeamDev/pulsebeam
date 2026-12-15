@@ -7,10 +7,7 @@ use pulsebeam_rtc::{
     AcceptError, CloseReason, ConnectionConfig, ConnectionEntropy, ConnectionState, LocalCandidate,
     NetworkInput, Output, ReceiveError, RtcConnection, SdpOffer, WriteError,
 };
-use std::{
-    net::SocketAddr,
-    time::{Instant, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, time::Instant};
 
 fn connection(start: Instant) -> Result<RtcConnection, AcceptError> {
     Ok(RtcConnection::accept(
@@ -25,7 +22,6 @@ fn connection(start: Instant) -> Result<RtcConnection, AcceptError> {
             include_str!("fixtures/chrome-representative.sdp").replace("a=sendonly", "a=sendrecv"),
         ),
         start,
-        UNIX_EPOCH,
         ConnectionEntropy::new([13; 32]),
     )?
     .connection)

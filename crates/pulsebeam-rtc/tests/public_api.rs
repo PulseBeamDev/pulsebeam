@@ -70,7 +70,6 @@ fn negotiated_codec_facts_are_public_and_directional() {
         },
         SdpOffer::new(offer),
         at,
-        std::time::UNIX_EPOCH,
         ConnectionEntropy::new([9; 32]),
     )
     .expect("mixed-direction session");
@@ -142,7 +141,6 @@ fn offer_facts_retain_inactive_disabled_and_bidirectional_sections() {
             },
             SdpOffer::new(offer),
             Instant::now(),
-            std::time::UNIX_EPOCH,
             ConnectionEntropy::new([9; 32]),
         )
         .expect("supported RTC section direction");

@@ -101,7 +101,6 @@ impl UdpRtpBootstrap {
         limits: ConnectionLimits,
         entropy: ConnectionEntropy,
     ) -> Result<Self, AcceptError> {
-        let limits = limits.validate()?;
         let local_candidates = udp_candidates(&candidates)?;
         let mut entropy = EntropyConsumer::new(entropy);
         let (certificate, fingerprint) = negotiation::dtls_identity(&mut entropy)?;
