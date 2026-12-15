@@ -134,7 +134,7 @@ fn run_program(program: Program) -> anyhow::Result<Option<Failure>> {
     let subnet = reserve_subnet();
     let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 4);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(24))
         .hosts(ips.into_iter().chain([client]))?;
     let mut fixture = single_region();

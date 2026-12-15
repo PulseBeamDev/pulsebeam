@@ -52,7 +52,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     let [issuer, peer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(35))
         .hosts([issuer, peer, client])?;
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let nodes = install_nodes(
         &mut sim,
         root.path(),
@@ -240,7 +240,7 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let (mut sim, [publisher, viewer, client], regional) = if matches!(
         case,
@@ -397,7 +397,7 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let (mut sim, [publisher, viewer, client]) = provisioned_video_pair(
         seed,
         latency,
@@ -469,7 +469,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let extra_host = isolation.then(|| subnet_ip(reserve_subnet(), 1));
     let (mut sim, [ingress, egress, client], mut regional) = if routed {
@@ -813,7 +813,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let (mut sim, [ingress, egress, client]) = provisioned_video_pair(
         seed,
@@ -905,7 +905,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
     let client = subnet_ip(subnet, 4);
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(25))
         .hosts(ips.into_iter().chain([client]))?;
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(3);
     let identities = install_nodes(
         &mut sim,
@@ -1761,7 +1761,7 @@ fn prove_provisioned_cluster(
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let client_ip = subnet_ip(subnet, nodes + 1);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let ips = (1..=nodes)
         .map(|host| subnet_ip(subnet, host))
         .collect::<Vec<_>>();

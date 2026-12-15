@@ -7,7 +7,7 @@ fn public_rtc_regional() -> anyhow::Result<()> {
     let seed = crate::tests::common::sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let (mut sim, [ingress, egress, client], mut regional) =
         regional::Fixture::cold_path(seed, root.path())?;

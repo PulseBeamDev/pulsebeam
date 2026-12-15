@@ -382,7 +382,7 @@ fn application_subscription_profile() {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
-    let cluster = tempfile::tempdir().unwrap();
+    let cluster = crate::tests::native_runtime::cluster_dir().unwrap();
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
     let client = subnet_ip(subnet, 2);

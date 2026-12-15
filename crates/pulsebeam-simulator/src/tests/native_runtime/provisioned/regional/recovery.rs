@@ -154,7 +154,7 @@ fn routed_media_recovery() -> anyhow::Result<()> {
     let seed = crate::tests::common::sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let (report, reports) = mpsc::channel(4);
     let (restart, restart_request) = oneshot::channel();

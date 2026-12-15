@@ -368,7 +368,11 @@ def execute(args, bundle, assess=None):
         outputs.mkdir()
         scratch = outputs / "scratch"
         scratch.mkdir()
-        env = bundle.env | {"TEST_UNDECLARED_OUTPUTS_DIR": str(outputs), "TEST_TMPDIR": str(scratch)}
+        env = bundle.env | {
+            "TEST_UNDECLARED_OUTPUTS_DIR": str(outputs),
+            "TEST_TMPDIR": str(scratch),
+            "TMPDIR": str(scratch),
+        }
         claims_file = outputs / MEDIA_CLAIMS_FILE
         if assess is None:
             env["PULSEBEAM_SIM_MEDIA_CLAIMS"] = str(claims_file)

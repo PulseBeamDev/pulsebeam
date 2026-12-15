@@ -15,7 +15,7 @@ fn sparse_regional_rooms_isolate_catalog_and_delivery_under_churn() -> anyhow::R
     let seed = crate::tests::common::sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let (mut sim, [origin, _, _, edge, client], mut fixture) =
         Fixture::cold_path_configured(seed, root.path(), None, duration)?;
     sim.start(client, async move {

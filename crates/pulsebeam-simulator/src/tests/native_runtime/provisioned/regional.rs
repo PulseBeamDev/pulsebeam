@@ -272,7 +272,7 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
     {
         sim.latency(from, to, baseline..=baseline)?;
     }
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let mut fixture = Fixture {
         roles: vec![Router, Router, Edge, Edge],
         costs: [100, 100, 80, 80, 80]
@@ -338,7 +338,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
     let subnet = reserve_subnet();
     let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 4);
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(20))
         .hosts(ips.into_iter().chain([client]))?;
     let project = ProjectId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 55]);
@@ -596,7 +596,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         ..Default::default()
     }
     .hosts(ips.into_iter().chain([client]).chain(control_ip))?;
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
 
     let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
     let mut fixture = Fixture {
@@ -957,7 +957,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
     let client = subnet_ip(subnet, 9);
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(48))
         .hosts(ips.into_iter().chain([client]))?;
-    let root = tempfile::tempdir()?;
+    let root = crate::tests::native_runtime::cluster_dir()?;
     let mut fixture = Fixture {
         roles: vec![
             Router, Gateway, Gateway, Gateway, Gateway, Router, Edge, Router,

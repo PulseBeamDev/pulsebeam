@@ -42,13 +42,11 @@ thread_local! {
 
 /// Seed this thread's randomness. Call once at the start of a plan.
 pub fn set_thread_rng(seed: u64) {
-    RNG.with(|cell| *cell.borrow_mut() = Some(StdRng::seed_from_u64(seed)));
+    replace_thread_rng(Some(StdRng::seed_from_u64(seed)));
 }
 
-/// Clear this thread's randomness, restoring real OS entropy.
-#[allow(dead_code)]
-pub fn clear_thread_rng() {
-    RNG.with(|cell| *cell.borrow_mut() = None);
+pub(crate) fn replace_thread_rng(next: Option<StdRng>) -> Option<StdRng> {
+    RNG.replace(next)
 }
 
 fn fill_with_dev_urandom(dest: &mut [u8]) -> io::Result<()> {

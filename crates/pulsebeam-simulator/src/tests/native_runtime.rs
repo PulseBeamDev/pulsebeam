@@ -29,6 +29,15 @@ use super::common::{
 
 const NATIVE_RUNTIME_SEED: u64 = 1;
 
+fn cluster_dir() -> std::io::Result<tempfile::TempDir> {
+    // Name collisions can make tempfile reseed from getrandom. Scratch
+    // allocation must not advance the seed used for identities and transport.
+    let simulation = crate::sim_rand::replace_thread_rng(None);
+    let dir = tempfile::tempdir();
+    crate::sim_rand::replace_thread_rng(simulation);
+    dir
+}
+
 #[derive(Default)]
 struct CreationEvidence {
     requests: Vec<(Vec<u8>, Vec<u8>)>,
@@ -586,7 +595,7 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
     let _ = stock_opus_fixture();
-    let cluster_dir = tempfile::tempdir().expect("single-node cluster state directory");
+    let cluster_dir = cluster_dir().expect("single-node cluster state directory");
 
     let subnet = reserve_subnet();
     let server_ip = subnet_ip(subnet, 1);
@@ -708,7 +717,7 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
         .hosts([issuer_ip, receiver_ip, client_ip])
         .expect("valid simulation topology");
-    let root = tempfile::tempdir().unwrap();
+    let root = cluster_dir().unwrap();
     let nodes = provisioned::install_provisioned_nodes(
         &mut sim,
         root.path(),

@@ -304,6 +304,7 @@ if os.environ.get("RENDEZVOUS"):
 print("[scoreboard] case=" + name + " pid=" + str(os.getpid()))
 print("stderr evidence", file=sys.stderr)
 outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
+assert Path(os.environ["TMPDIR"]) == Path(os.environ["TEST_TMPDIR"]) == outputs / "scratch"
 if os.environ.get("EXPECT_HISTORY"):
     history = Path(os.environ["PULSEBEAM_SIM_HISTORY"]).read_text()
     assert history == os.environ["EXPECT_HISTORY"], history
