@@ -157,6 +157,10 @@ struct BoundFabricIngress {
     publication: PublicationKey,
     fanout: TrackHandle,
     ingress: RtpIngress,
+    waiters: crate::fabric::RepairWaiters<{ crate::fabric::MAX_BRANCHES }>,
+    clock: Option<crate::rtp::publisher_clock::PublisherClock>,
+    latest: Option<(u64, Instant)>,
+    timing: Option<(Instant, pulsebeam_clock::domain::Projection)>,
     publisher_source: FabricSourceHandle,
     refresh: Option<crate::fabric::FabricRefresh>,
     geometry_refresh_at: Option<Instant>,
@@ -192,6 +196,26 @@ impl FabricLossMeasurement {
 }
 
 impl BoundFabricIngress {
+    fn active(&self, native: &native_rtp::NativeRtp, upstream: &UpstreamAllocator) -> bool {
+        let ssrc = self.ingress.primary_ssrc();
+        if native.owns_encoding(ssrc) {
+            native.admits_ingress(ssrc, self.publication, self.fanout)
+        } else {
+            upstream.track_fanout(self.publication) == Some(self.fanout)
+        }
+    }
+
+    fn request_refresh(&mut self, now: Instant, transport: &mut RtcDriver) -> bool {
+        let sent = self.refresh.as_mut().is_some_and(|refresh| {
+            refresh.request(now, |primary| transport.request_fabric_refresh(primary))
+        });
+        #[cfg(feature = "sim")]
+        if sent && self.ingress.emission().profile() == pulsebeam_core::fabric::Profile::H264 {
+            crate::sim_metrics::record_routing_counter("fabric_publisher_h264_refresh");
+        }
+        sent
+    }
+
     fn geometry_refresh_due(&mut self, arrival: Instant) -> bool {
         let Some(due) = self.geometry_refresh_at else {
             self.geometry_refresh_at = arrival.checked_add(Duration::from_millis(500));
@@ -214,10 +238,55 @@ impl BoundFabricIngress {
             self.loss_measurement
                 .observe_primary(rtp.wire_header().sequence);
         }
-        if let Ok(Some(input)) = self.ingress.prepare(rtp) {
-            events.publish_fabric_media(self.publisher_source, now, input)?;
+        use crate::fabric::Rejection;
+        use pulsebeam_core::fabric::{
+            WireError,
+            media_source::{Admission, Rejected},
+        };
+        let Ok(Some(input)) = self.ingress.prepare(rtp) else {
+            return Ok(());
+        };
+        let reference = events.media_clock().and_then(|clock| clock.now(now));
+        let mut timing = None;
+        let admission = self.ingress.admit(&input, now, |arrival, timestamp| {
+            let Some(clock) = &mut self.clock else {
+                return timestamp;
+            };
+            clock.sync_host_reference(now, reference.as_ref());
+            let sample = clock.assign_sample(0, timestamp, arrival, now);
+            timing = sample.projection;
+            sample.timestamp
+        });
+        let packet = match admission {
+            Ok(Admission::Media {
+                first: true,
+                packet,
+                ..
+            }) => packet,
+            Ok(Admission::Media {
+                first: false,
+                packet,
+                ..
+            }) if input.is_repair() => {
+                self.waiters.complete(now, &packet);
+                return Ok(());
+            }
+            Ok(_) => return Ok(()),
+            Err(Rejected::Conflict) => return Err(Rejection::Conflict),
+            Err(Rejected::Wire(WireError::Oversize)) => {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
+                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
+                    .increment(1);
+                return Err(Rejection::Binding);
+            }
+            Err(_) => return Err(Rejection::Stale),
+        };
+        if self.latest.is_none_or(|(high, _)| packet.position > high) {
+            self.latest = Some((packet.position, packet.arrival));
+            self.timing = timing;
         }
-        Ok(())
+        events.publish_fabric_media(self.publisher_source, packet)
     }
 }
 
@@ -1383,6 +1452,7 @@ impl Connection {
         publication: PublicationKey,
         ingress: RtpIngress,
         publisher_source: FabricSourceHandle,
+        reference: Option<(Instant, crate::clock::reference::Estimate)>,
     ) -> bool {
         if !self.fabric_source_authorized(publisher_source) {
             return false;
@@ -1407,7 +1477,30 @@ impl Connection {
         } else {
             None
         };
+        let Some(rate) = ingress.emission().capture_rate() else {
+            return false;
+        };
+        let Some(mid) = ingress.mid() else {
+            return false;
+        };
+        let primary_ssrc = ingress.primary_ssrc();
+        let deferred = self.transport.claim_fabric_sender_report(primary_ssrc, mid);
+        let clock = reference.and_then(|(now, reference)| {
+            crate::rtp::publisher_clock::PublisherClock::admit(
+                publisher_source.clock_binding(),
+                primary_ssrc,
+                rate,
+                now,
+                &reference,
+                deferred,
+            )
+            .ok()
+        });
         entry.insert(Box::new(BoundFabricIngress {
+            clock,
+            latest: None,
+            timing: None,
+            waiters: Default::default(),
             refresh,
             publication,
             fanout,
@@ -1420,12 +1513,28 @@ impl Connection {
         true
     }
 
-    pub(crate) fn claim_fabric_sender_report(
-        &mut self,
+    pub(crate) fn fabric_sequence_anchor(
+        &self,
+        source: FabricSourceHandle,
         ssrc: u32,
-        mid: Mid,
-    ) -> Option<pulsebeam_rtc::SenderReport> {
-        self.transport.claim_fabric_sender_report(ssrc, mid)
+        now: Instant,
+    ) -> Option<crate::shard_update::PublisherPosition> {
+        let binding = self
+            .media_ingress
+            .get(&ssrc)
+            .filter(|binding| binding.publisher_source == source)?;
+        let (position, arrival) = binding.latest?;
+        if now.checked_duration_since(arrival)? >= crate::fabric::MAX_AGE {
+            return None;
+        }
+        let timing = binding.timing.and_then(|(at, timing)| {
+            (now.checked_duration_since(at)? < crate::fabric::MAX_REPAIR_LIFETIME).then_some(timing)
+        });
+        Some(crate::shard_update::PublisherPosition {
+            sequence: position,
+            timing,
+            ladder: None,
+        })
     }
 
     pub(crate) fn bind_direct_refresh(&mut self, ssrc: u32, inbox: crate::fabric::RefreshInbox) {
@@ -1434,24 +1543,27 @@ impl Connection {
         }
     }
 
-    pub(crate) fn take_direct_refreshes<'a>(
-        &'a mut self,
-        now: Instant,
-        repairs: &'a mut Vec<(FabricSourceHandle, u32, crate::fabric::RepairRequest)>,
-        deadline: &'a mut Option<Instant>,
-    ) -> impl Iterator<Item = (FabricSourceHandle, u32)> + 'a {
+    pub(crate) fn poll_direct_refreshes(&mut self, now: Instant) -> Option<Instant> {
+        let mut deadline = self.poll_channel_feedback(now);
+        if !self.fabric_io_authorized() {
+            return deadline;
+        }
         let unix_now = native_data::unix_now();
-        let native_rtp = &self.native_rtp;
-        let upstream = &mut self.upstream;
-        let fenced = &self.fenced_fabric_sources;
-        self.media_ingress.values_mut().filter_map(move |binding| {
-            let source = binding.publisher_source;
-            let inbox = binding.direct_refresh.as_mut()?;
-            if !fenced.contains(&source)
-                && let Some(measurement) = inbox.measurement()
+        for binding in self.media_ingress.values_mut() {
+            if self
+                .fenced_fabric_sources
+                .contains(&binding.publisher_source)
+                || !binding.active(&self.native_rtp, &self.upstream)
+            {
+                continue;
+            }
+            let Some(inbox) = binding.direct_refresh.as_mut() else {
+                continue;
+            };
+            if let Some(measurement) = inbox.measurement()
                 && let Some(encoding) = binding.ingress.source_encoding()
-                && let Some(slot) = native_rtp.fabric_measurement_slot(*encoding.primary)
-                && let Some(track) = upstream.track_mut(slot)
+                && let Some(slot) = self.native_rtp.fabric_measurement_slot(*encoding.primary)
+                && let Some(track) = self.upstream.track_mut(slot)
             {
                 track.monitor.measure_fabric_dd(
                     encoding.primary,
@@ -1461,44 +1573,32 @@ impl Connection {
                     measurement.sample,
                 );
             }
-            repairs.extend(
-                inbox
-                    .repairs()
-                    .map(|request| (source, binding.ingress.primary_ssrc(), request)),
-            );
-            let refresh = binding.refresh.as_ref()?;
-            inbox
-                .take(unix_now, || {
+            for request in inbox.repairs() {
+                let position = request.position;
+                binding.waiters.request(
+                    now,
+                    None,
+                    request,
+                    |p| binding.ingress.can_replay(p, now.into_std()),
+                    || {
+                        self.transport
+                            .request_fabric_repair(binding.ingress.primary_ssrc(), position)
+                    },
+                );
+            }
+            if let Some(refresh) = &binding.refresh
+                && inbox.take(unix_now, || {
                     let Some(until) = refresh.blocked_until(now) else {
                         return false;
                     };
-                    *deadline = Some(deadline.map_or(until, |at| at.min(until)));
+                    deadline = Some(deadline.map_or(until, |at| at.min(until)));
                     true
                 })
-                .then_some((source, binding.ingress.primary_ssrc()))
-        })
-    }
-
-    fn feedback_binding(&self, source: FabricSourceHandle, ssrc: u32) -> bool {
-        let Some(binding) = self.media_ingress.get(&ssrc) else {
-            return false;
-        };
-        let authorized = if self.native_rtp.owns_encoding(ssrc) {
-            self.native_rtp
-                .admits_ingress(ssrc, binding.publication, binding.fanout)
-        } else {
-            self.upstream.track_fanout(binding.publication) == Some(binding.fanout)
-        };
-        authorized && binding.publisher_source == source && self.fabric_source_authorized(source)
-    }
-
-    pub(crate) fn request_fabric_repair(
-        &mut self,
-        source: FabricSourceHandle,
-        ssrc: u32,
-        position: u64,
-    ) -> bool {
-        self.feedback_binding(source, ssrc) && self.transport.request_fabric_repair(ssrc, position)
+            {
+                binding.request_refresh(now, &mut self.transport);
+            }
+        }
+        deadline
     }
 
     pub(crate) fn request_fabric_refresh(
@@ -1507,25 +1607,12 @@ impl Connection {
         ssrc: u32,
         now: Instant,
     ) -> bool {
-        let sent = self.feedback_binding(source, ssrc)
-            && self
-                .media_ingress
-                .get_mut(&ssrc)
-                .and_then(|binding| binding.refresh.as_mut())
-                .is_some_and(|refresh| {
-                    refresh.request(now, |primary| {
-                        self.transport.request_fabric_refresh(primary)
-                    })
-                });
-        #[cfg(feature = "sim")]
-        if sent
-            && self.media_ingress.get(&ssrc).is_some_and(|binding| {
-                binding.ingress.emission().profile() == pulsebeam_core::fabric::Profile::H264
+        self.fabric_source_authorized(source)
+            && self.media_ingress.get_mut(&ssrc).is_some_and(|binding| {
+                binding.publisher_source == source
+                    && binding.active(&self.native_rtp, &self.upstream)
+                    && binding.request_refresh(now, &mut self.transport)
             })
-        {
-            crate::sim_metrics::record_routing_counter("fabric_publisher_h264_refresh");
-        }
-        sent
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {
@@ -1693,7 +1780,7 @@ impl Connection {
                 };
                 self.measure_incoming_rtp(packet, mid, rid, now);
             }
-            Event::SenderReport(report) => self.handle_sender_report(now, report, events),
+            Event::SenderReport(report) => self.handle_sender_report(now, report),
             Event::EncodingDiscovered(info) => {
                 if self.native_terminal
                     || self
@@ -2009,24 +2096,20 @@ impl Connection {
         }
     }
 
-    fn handle_sender_report(
-        &mut self,
-        now: Instant,
-        report: pulsebeam_rtc::SenderReport,
-        events: &mut impl ParticipantSink,
-    ) {
-        if self.fabric_io_authorized() {
-            match self
-                .media_ingress
-                .get(&report.ssrc)
-                .map(|ingress| ingress.publisher_source)
-            {
-                Some(source) if !self.fenced_fabric_sources.contains(&source) => {
-                    events.observe_fabric_sender_report(source, now, report);
-                }
-                None => self.transport.defer_fabric_sender_report(report),
-                _ => (),
-            }
+    fn handle_sender_report(&mut self, now: Instant, report: pulsebeam_rtc::SenderReport) {
+        if !self.fabric_io_authorized() {
+            return;
+        }
+        let Some(binding) = self.media_ingress.get_mut(&report.ssrc) else {
+            self.transport.defer_fabric_sender_report(report);
+            return;
+        };
+        if !self
+            .fenced_fabric_sources
+            .contains(&binding.publisher_source)
+            && let Some(clock) = &mut binding.clock
+        {
+            let _ = clock.report(report, now);
         }
     }
 
@@ -2586,10 +2669,10 @@ mod upstream_route_table_tests {
         assert!(connection.media_ingress.is_empty());
         connection.authorization_expiry =
             Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
-        assert!(!connection.attach_fabric_media_source(publication_id, ingress(), source()));
+        assert!(!connection.attach_fabric_media_source(publication_id, ingress(), source(), None));
         connection.authorization_expiry = None;
-        assert!(connection.attach_fabric_media_source(publication_id, ingress(), source()));
-        assert!(!connection.attach_fabric_media_source(publication_id, ingress(), source()));
+        assert!(connection.attach_fabric_media_source(publication_id, ingress(), source(), None));
+        assert!(!connection.attach_fabric_media_source(publication_id, ingress(), source(), None));
         connection.apply(
             ParticipantEffect::TrackPublished { publication_id },
             Some(current),
@@ -2602,7 +2685,7 @@ mod upstream_route_table_tests {
             connection.media_ingress.is_empty(),
             "replacement fences the old binding"
         );
-        assert!(connection.attach_fabric_media_source(publication_id, ingress(), source()));
+        assert!(connection.attach_fabric_media_source(publication_id, ingress(), source(), None));
         connection.apply(
             ParticipantEffect::TrackUnpublished { publication_id },
             Some(old),

@@ -328,7 +328,7 @@ impl DirectRtpOrigin {
             return false;
         }
         let owner = self.execution.registry.resolve_mut(self.handle).unwrap();
-        ShardExecution::poll_direct_refreshes(&mut self.execution.runtime, owner, now);
+        owner.poll_direct_refreshes(now);
         true
     }
 }
@@ -814,7 +814,7 @@ impl FabricRtpFixture {
         let handle = self.publisher;
         let origin = self.publisher_execution();
         let owner = origin.registry.resolve_mut(handle).unwrap();
-        ShardExecution::poll_direct_refreshes(&mut origin.runtime, owner, now);
+        owner.poll_direct_refreshes(now);
     }
 
     fn publisher_execution(&mut self) -> &mut ShardExecution {

@@ -80,7 +80,7 @@ pub struct RtpIngress {
     binding: EndpointBinding,
     selected: ArrayVec<(u8, ExtensionKind), 8>,
     profile: Profile,
-    identity: Option<MediaIdentity<crate::fabric::SharedPacket>>,
+    identity: MediaIdentity<crate::fabric::SharedPacket>,
     requires_descriptor: bool,
     refreshable: bool,
     emission: crate::fabric::Emission,
@@ -313,7 +313,7 @@ impl RtpIngress {
             binding,
             selected,
             profile,
-            identity: Some(identity),
+            identity,
             requires_descriptor: false,
             emission,
         })
@@ -353,8 +353,20 @@ impl RtpIngress {
         self.binding.primary_ssrc
     }
 
-    pub(crate) fn take_identity(&mut self) -> Option<MediaIdentity<crate::fabric::SharedPacket>> {
-        self.identity.take()
+    pub(crate) fn can_replay(&self, position: u64, now: Instant) -> bool {
+        self.identity.can_replay(position, now)
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        input: &MediaIngress<'_>,
+        now: pulsebeam_runtime::time::Instant,
+        assign_timestamp: impl FnOnce(pulsebeam_runtime::time::Instant, u32) -> u32,
+    ) -> Result<
+        pulsebeam_core::fabric::media_source::Admission<crate::fabric::SharedPacket>,
+        Rejected,
+    > {
+        input.admit(&mut self.identity, now, assign_timestamp)
     }
 
     pub(crate) fn prepare<'a>(
@@ -501,7 +513,7 @@ impl MediaIngress<'_> {
         self.media.as_input()
     }
 
-    pub(crate) fn admit(
+    fn admit(
         &self,
         identity: &mut MediaIdentity<crate::fabric::SharedPacket>,
         now: pulsebeam_runtime::time::Instant,

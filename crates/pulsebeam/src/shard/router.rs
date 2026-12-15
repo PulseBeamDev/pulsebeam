@@ -4,7 +4,6 @@ use crate::keys::ParticipantHandle;
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
-use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
 
@@ -14,6 +13,14 @@ pub(crate) use crate::keys::TrackHandle;
 pub(crate) struct FabricSourceHandle(NonZeroU64);
 
 impl FabricSourceHandle {
+    pub(crate) fn clock_binding(self) -> pulsebeam_clock::time::Binding {
+        use pulsebeam_clock::time::{Binding, DomainId, Generation};
+        Binding {
+            domain: DomainId(self.0.get()),
+            generation: Generation(0),
+        }
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "allocates source identities on installation only, never per packet"
@@ -46,15 +53,6 @@ struct FabricSource {
     ingress: FabricIngress,
     emission: Emission,
     direct_publisher: Option<crate::fabric::Publisher>,
-    media: Option<Box<EndpointMedia>>,
-}
-
-struct EndpointMedia {
-    waiters: crate::fabric::RepairWaiters<{ crate::fabric::MAX_BRANCHES }>,
-    identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
-    clock: Option<crate::rtp::publisher_clock::PublisherClock>,
-    latest: Option<(u64, Instant)>,
-    timing: Option<(Instant, pulsebeam_clock::domain::Projection)>,
 }
 
 struct NetworkChild {
@@ -324,7 +322,6 @@ impl ShardRuntime {
                 ingress: FabricIngress::Publisher(publisher),
                 emission,
                 direct_publisher: None,
-                media: None,
             },
         );
         bound.media.insert_fabric(source);
@@ -489,7 +486,6 @@ impl ShardRuntime {
                     },
                     emission: child.input.emission,
                     direct_publisher: None,
-                    media: None,
                 },
             );
             track.media.insert_fabric(source);
@@ -641,27 +637,6 @@ impl ShardRuntime {
         }
     }
 
-    pub(super) fn fabric_sequence_anchor(
-        &self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::shard_update::PublisherPosition> {
-        let source = self.fabric_sources.get(&source)?;
-        let media = source.media.as_ref()?;
-        let (position, arrival) = media.latest?;
-        if now.checked_duration_since(arrival)? >= crate::fabric::MAX_AGE {
-            return None;
-        }
-        let timing = media.timing.and_then(|(at, timing)| {
-            (now.checked_duration_since(at)? < crate::fabric::MAX_REPAIR_LIFETIME).then_some(timing)
-        });
-        Some(crate::shard_update::PublisherPosition {
-            sequence: position,
-            timing,
-            ladder: None,
-        })
-    }
-
     pub(super) fn fabric_source_for_track(&self, track: TrackHandle) -> Option<FabricSourceHandle> {
         self.tracks.get(track)?.media.fabric()
     }
@@ -677,166 +652,24 @@ impl ShardRuntime {
             .then_some((source.track, source.encoding?))
     }
 
-    pub(super) fn bind_fabric_media_identity(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
-        primary_ssrc: u32,
-        reference: Option<(
-            pulsebeam_runtime::time::Instant,
-            crate::clock::reference::Estimate,
-        )>,
-        deferred: Option<pulsebeam_rtc::SenderReport>,
-    ) -> bool {
-        use pulsebeam_clock::time::{Binding, DomainId, Generation};
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Publisher(participant) = bound.ingress else {
-            return false;
-        };
-        if participant != publisher
-            || bound.media.is_some()
-            || identity.profile() != bound.emission.profile()
-        {
-            return false;
-        }
-        let Some(rate) = bound.emission.capture_rate() else {
-            return false;
-        };
-        let clock = reference.and_then(|(now, reference)| {
-            crate::rtp::publisher_clock::PublisherClock::admit(
-                Binding {
-                    domain: DomainId(source.0.get()),
-                    generation: Generation(0),
-                },
-                primary_ssrc,
-                rate,
-                now,
-                &reference,
-                deferred,
-            )
-            .ok()
-        });
-        bound.media = Some(Box::new(EndpointMedia {
-            waiters: Default::default(),
-            identity,
-            clock,
-            latest: None,
-            timing: None,
-        }));
-        true
-    }
-
-    pub(super) fn observe_fabric_sender_report(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        report: pulsebeam_rtc::SenderReport,
-    ) {
-        if let Some(bound) = self.fabric_sources.get_mut(&source)
-            && bound.ingress.publisher() == Some(publisher)
-            && let Some(clock) = bound.media.as_mut().and_then(|media| media.clock.as_mut())
-        {
-            let _ = clock.report(report, now);
-        }
-    }
-
     pub(super) fn publish_media(
-        &mut self,
+        &self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        now: Instant,
-        input: &crate::rtp::fabric_ingress::MediaIngress<'_>,
-        reference: Option<&crate::clock::reference::Estimate>,
+        packet: crate::fabric::SharedPacket,
     ) -> Result<(), Rejection> {
-        use pulsebeam_core::fabric::{
-            WireError,
-            media_source::{Admission, Rejected},
-        };
-        let bound = self
+        let actor = self
             .fabric_sources
-            .get_mut(&source)
+            .get(&source)
+            .filter(|bound| bound.ingress.publisher() == Some(publisher))
+            .and_then(|bound| bound.direct_publisher.as_ref())
             .ok_or(Rejection::Binding)?;
-        let FabricIngress::Publisher(participant) = &bound.ingress else {
-            return Err(Rejection::Binding);
-        };
-        if *participant != publisher {
-            return Err(Rejection::Binding);
-        }
-        let actor = bound.direct_publisher.as_ref().ok_or(Rejection::Binding)?;
-        let media = bound.media.as_mut().ok_or(Rejection::Binding)?;
-        let mut timing = None;
-        let admission = input.admit(&mut media.identity, now, |arrival, timestamp| {
-            let Some(clock) = &mut media.clock else {
-                return timestamp;
-            };
-            clock.sync_host_reference(now, reference);
-            let sample = clock.assign_sample(0, timestamp, arrival, now);
-            timing = sample.projection;
-            sample.timestamp
-        });
-        let packet = match admission {
-            Ok(Admission::Media {
-                first: true,
-                packet,
-                ..
-            }) => packet,
-            Ok(Admission::Media {
-                first: false,
-                packet,
-                ..
-            }) if input.is_repair() => {
-                media.waiters.complete(now, &packet);
-                return Ok(());
-            }
-            Ok(_) => return Ok(()),
-            Err(Rejected::Conflict) => return Err(Rejection::Conflict),
-            Err(Rejected::Wire(WireError::Oversize)) => {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
-                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
-                    .increment(1);
-                return Err(Rejection::Binding);
-            }
-            Err(_) => return Err(Rejection::Stale),
-        };
-        if media.latest.is_none_or(|(high, _)| packet.position > high) {
-            media.latest = Some((packet.position, packet.arrival));
-            media.timing = timing;
-        }
         actor.publish(packet);
         Ok(())
     }
 
     pub(super) fn publisher_primary(&self, source: FabricSourceHandle) -> Option<u32> {
         Some(*self.fabric_sources.get(&source)?.encoding?.primary)
-    }
-
-    pub(super) fn request_publisher_repair(
-        &mut self,
-        source: FabricSourceHandle,
-        now: Instant,
-        request: crate::fabric::RepairRequest,
-        send: impl FnOnce(u64) -> bool,
-    ) {
-        let Some(media) = self
-            .fabric_sources
-            .get_mut(&source)
-            .and_then(|bound| bound.media.as_mut())
-        else {
-            return;
-        };
-        let position = request.position;
-        media.waiters.request(
-            now,
-            None,
-            request,
-            |p| media.identity.can_replay(p, now.into_std()),
-            || send(position),
-        );
     }
 
     pub(crate) fn install_track(

@@ -1211,7 +1211,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     let ingress = ingress.unwrap();
     assert_eq!(qualified.primary_ssrc(), ingress.primary_ssrc());
     let source = FabricSourceHandle::allocate().unwrap();
-    assert!(connection.attach_fabric_media_source(publication_id, ingress, source));
+    assert!(connection.attach_fabric_media_source(publication_id, ingress, source, None));
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);

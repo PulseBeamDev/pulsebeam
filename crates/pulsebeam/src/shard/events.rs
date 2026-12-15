@@ -134,8 +134,8 @@ pub struct PipelineSinkRef<'a> {
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
-    fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
-        self.media_clock.as_deref()
+    fn media_clock(&mut self) -> Option<&mut crate::clock::reference::ShardClock> {
+        self.media_clock.as_deref_mut()
     }
 
     #[inline]
@@ -262,29 +262,15 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn observe_fabric_sender_report(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        report: pulsebeam_rtc::SenderReport,
-    ) {
-        if let Some(runtime) = &mut self.runtime {
-            runtime.observe_fabric_sender_report(source, self.key, now, report);
-        }
-    }
-
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+        packet: crate::fabric::SharedPacket,
     ) -> Result<(), crate::fabric::Rejection> {
-        let runtime = self
-            .runtime
-            .as_mut()
-            .ok_or(crate::fabric::Rejection::Binding)?;
-        let reference = self.media_clock.as_mut().and_then(|clock| clock.now(now));
-        runtime.publish_media(source, self.key, now, &input, reference.as_ref())
+        self.runtime
+            .as_ref()
+            .ok_or(crate::fabric::Rejection::Binding)?
+            .publish_media(source, self.key, packet)
     }
 
     fn stage_local_rtp_receiver(&mut self, reference: u64) {

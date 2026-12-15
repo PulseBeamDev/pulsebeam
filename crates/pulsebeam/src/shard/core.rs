@@ -544,7 +544,11 @@ impl ShardExecution {
         if !self.fabric_publisher_authorized(participant, source) {
             return None;
         }
-        let mut position = self.runtime.fabric_sequence_anchor(source, now)?;
+        let ssrc = self.runtime.publisher_primary(source)?;
+        let mut position = self
+            .registry
+            .resolve_mut(participant)?
+            .fabric_sequence_anchor(source, ssrc, now)?;
         if publisher.emission.spatial_targets()
             && let Some((_, encoding)) = self.runtime.fabric_dd_source(source)
             && let Some(owner) = self.registry.resolve_mut(participant)
@@ -1041,12 +1045,9 @@ impl ShardExecution {
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-        mut ingress: crate::rtp::fabric_ingress::RtpIngress,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
     ) -> bool {
         let Some(publication) = self.runtime.local_fabric_publication(source, publisher) else {
-            return false;
-        };
-        let Some(identity) = ingress.take_identity() else {
             return false;
         };
         let now = Instant::now();
@@ -1055,25 +1056,9 @@ impl ShardExecution {
             .as_mut()
             .and_then(|clock| clock.now(now))
             .map(|estimate| (now, estimate));
-        let primary = ingress.primary_ssrc();
-        let Some(mid) = ingress.mid() else {
-            return false;
-        };
-        let Some(owner) = self.registry.resolve_mut(publisher) else {
-            return false;
-        };
-        if !owner.attach_fabric_media_source(publication, ingress, source) {
-            return false;
-        }
-        let report = owner.claim_fabric_sender_report(primary, mid);
-        if !self
-            .runtime
-            .bind_fabric_media_identity(source, publisher, identity, primary, reference, report)
-        {
-            owner.detach_fabric_media_source(source);
-            return false;
-        }
-        true
+        self.registry.resolve_mut(publisher).is_some_and(|owner| {
+            owner.attach_fabric_media_source(publication, ingress, source, reference)
+        })
     }
 
     fn complete_fabric_publisher_stage(
@@ -1184,27 +1169,6 @@ impl ShardExecution {
             return;
         };
         self.bind_import_receiver(track, destination);
-    }
-
-    fn poll_direct_refreshes(
-        runtime: &mut ShardRuntime,
-        owner: &mut crate::participant::Connection,
-        now: Instant,
-    ) -> Option<Instant> {
-        let mut deadline = owner.poll_channel_feedback(now);
-        let mut repairs = Vec::new();
-        let sources = owner
-            .take_direct_refreshes(now, &mut repairs, &mut deadline)
-            .collect::<Vec<_>>();
-        for (source, ssrc, request) in repairs {
-            runtime.request_publisher_repair(source, now, request, |position| {
-                owner.request_fabric_repair(source, ssrc, position)
-            });
-        }
-        for (source, ssrc) in sources {
-            owner.request_fabric_refresh(source, ssrc, now);
-        }
-        deadline
     }
 
     fn fabric_io_authorized(&mut self, participant: ParticipantHandle) -> bool {
@@ -1543,7 +1507,7 @@ impl ShardExecution {
             connection_id: participant.connection_id,
             handle: key,
         };
-        let refresh_deadline = Self::poll_direct_refreshes(&mut self.runtime, participant, now);
+        let refresh_deadline = participant.poll_direct_refreshes(now);
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
         sink.media_clock = self.global_clock.as_mut();
         let direct_deadline = participant.drain_direct_rtp(now);

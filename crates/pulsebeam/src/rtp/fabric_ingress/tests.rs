@@ -493,7 +493,7 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         .unwrap();
     let now = Instant::now();
     assert!(matches!(
-        ingress.take_identity().unwrap().admit_with(now, now, Position::LowSequence(sequence), media.as_input(), |position, image| crate::fabric::Packet::local(image, position, now.into()).into(), |packet| &packet.image),
+        ingress.identity.admit_with(now, now, Position::LowSequence(sequence), media.as_input(), |position, image| crate::fabric::Packet::local(image, position, now.into()).into(), |packet| &packet.image),
         Ok(Admission::Media { packet, first: true, .. }) if packet.image.header().profile == Profile::Av1 && packet.image.payload() == b"opaque AV1"
     ));
 }
@@ -566,8 +566,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
         first: true,
         ..
     } = ingress
-        .take_identity()
-        .unwrap()
+        .identity
         .admit_with(
             now,
             now,

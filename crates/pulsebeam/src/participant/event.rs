@@ -27,20 +27,12 @@ pub(crate) trait ParticipantSink {
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+        packet: crate::fabric::SharedPacket,
     ) -> Result<(), crate::fabric::Rejection>;
-    fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
+    fn media_clock(&mut self) -> Option<&mut crate::clock::reference::ShardClock> {
         None
     }
 
-    fn observe_fabric_sender_report(
-        &mut self,
-        _source: crate::shard::router::FabricSourceHandle,
-        _now: pulsebeam_runtime::time::Instant,
-        _report: pulsebeam_rtc::SenderReport,
-    ) {
-    }
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn stage_fabric_publisher(
@@ -135,12 +127,10 @@ pub mod test_utils {
         fn publish_fabric_media(
             &mut self,
             source: crate::shard::router::FabricSourceHandle,
-            _now: pulsebeam_runtime::time::Instant,
-            input: crate::rtp::fabric_ingress::MediaIngress<'_>,
+            packet: crate::fabric::SharedPacket,
         ) -> Result<(), crate::fabric::Rejection> {
-            if let pulsebeam_core::fabric::media_source::Input::Media(media) = input.input() {
-                self.fabric_media.push((source, media.payload.len()));
-            }
+            self.fabric_media
+                .push((source, packet.image.payload().len()));
             Ok(())
         }
 
