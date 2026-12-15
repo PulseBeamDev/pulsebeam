@@ -1238,6 +1238,7 @@ impl Connection {
             output,
             dependency_descriptors,
             selected: selected.then(|| Selector::new(selected_encoding)),
+            whole_entry: None,
             reported: false,
         });
         true

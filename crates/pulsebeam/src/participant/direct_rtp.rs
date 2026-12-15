@@ -35,6 +35,37 @@ pub(super) struct Binding {
     pub(super) reported: bool,
     pub(super) dependency_descriptors: bool,
     pub(super) selected: Option<Selector>,
+    pub(super) whole_entry: Option<(u64, u64)>,
+}
+
+impl Binding {
+    // Whole streams are never filtered. Only a contiguous independent frame
+    // admitted on this binding can settle the allocator's refresh request.
+    fn admitted_entry(&mut self, delivery: &Delivery) -> bool {
+        let pending = self.whole_entry.take();
+        let Some(dd) = delivery
+            .dd
+            .as_ref()
+            .filter(|dd| !dd.proof.is_contradicted())
+        else {
+            return false;
+        };
+        let descriptor = &dd.qualified.descriptor;
+        let position = delivery.packet.position;
+        let contiguous = if descriptor.start_of_frame {
+            descriptor.attached_structure.is_some()
+        } else {
+            pending == Some((dd.frame, position))
+        };
+        if !contiguous || !descriptor.frame_dependencies.frame_diffs.is_empty() {
+            return false;
+        }
+        if descriptor.end_of_frame {
+            return delivery.packet.image.header().marker;
+        }
+        self.whole_entry = position.checked_add(1).map(|next| (dd.frame, next));
+        false
+    }
 }
 
 #[derive(Default)]
@@ -493,6 +524,13 @@ impl Inbox {
             let result = binding
                 .output
                 .admit(owner, &delivery, output, now, unix_now);
+            if result.is_ok() && binding.admitted_entry(&delivery) {
+                let output = binding.output.key();
+                let publication = binding.authority.grant().publication();
+                if let Some(target) = owner.direct_selected_target(output, publication, None) {
+                    owner.note_direct_video_entry(output, publication, None, target);
+                }
+            }
             if matches!(
                 result,
                 Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))
