@@ -90,13 +90,6 @@ impl TrackSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteTrack {
-    pub id: String,
-    pub participant_id: String,
-    pub spec: TrackSpec,
-}
-
 /// One declaration or stream lifetime, including a fresh token for Strict Mode replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TrackOwner(pub(crate) u64);

@@ -263,11 +263,6 @@ impl MediaSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Participant {
-    pub id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
     pub id: String,
     pub participant_id: String,
@@ -328,13 +323,9 @@ pub struct Snapshot {
     pub participant_id: Option<String>,
     pub room_id: Option<String>,
     pub authorization_expires_at: Option<i64>,
-    pub catalog_revision: u64,
     pub accepted_intent_revision: u64,
     pub video_mapping: BTreeMap<u32, Publication>,
     pub audio_mapping: BTreeMap<u32, Publication>,
-    pub participants: BTreeMap<String, Participant>,
-    pub publications: BTreeMap<String, Publication>,
-    pub remote_tracks: BTreeMap<String, crate::RemoteTrack>,
     pub topics: TopicSnapshot,
     pub terminal_failure: Option<Failure>,
     pub connection_recovery: Option<ConnectionRecovery>,
@@ -358,13 +349,9 @@ impl Default for Snapshot {
             participant_id: None,
             room_id: None,
             authorization_expires_at: None,
-            catalog_revision: 0,
             accepted_intent_revision: 0,
             video_mapping: BTreeMap::new(),
             audio_mapping: BTreeMap::new(),
-            participants: BTreeMap::new(),
-            publications: BTreeMap::new(),
-            remote_tracks: BTreeMap::new(),
             topics: TopicSnapshot::default(),
             terminal_failure: None,
             connection_recovery: None,

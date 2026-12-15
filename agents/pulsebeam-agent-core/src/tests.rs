@@ -2263,9 +2263,6 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     };
     restore_match(&mut agent, &replacement, "new-camera");
     assert_eq!(agent.snapshot().generation, Some(replacement_generation));
-    assert!(agent.snapshot().participants.is_empty());
-    assert!(agent.snapshot().publications.is_empty());
-    assert!(agent.snapshot().remote_tracks.is_empty());
     assert!(agent.snapshot().video_mapping.is_empty());
     assert!(agent.snapshot().audio_mapping.is_empty());
     assert_eq!(agent.snapshot().participant_id.as_deref(), Some("p1"));
@@ -3002,7 +2999,8 @@ fn ownership_requires_a_request_from_an_activated_session() {
     assert_eq!(agent.snapshot().connection, ConnectionState::ApplyingAnswer);
     assert!(agent.snapshot().participant_id.is_none());
     assert!(agent.snapshot().authorization_expires_at.is_none());
-    assert!(agent.snapshot().publications.is_empty());
+    assert!(agent.snapshot().audio_mapping.is_empty());
+    assert!(agent.snapshot().video_mapping.is_empty());
     assert!(agent.next_effect_after_turn().is_none());
     agent
         .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {

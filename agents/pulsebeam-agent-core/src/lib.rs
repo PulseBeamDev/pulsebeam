@@ -59,9 +59,9 @@ pub(crate) use model::MAX_MID_BYTES;
 pub use model::{
     AgentConfig, AudioSubscription, ConnectionRecovery, ConnectionState, CredentialOutcome,
     CredentialStatus, DesiredState, Failure, FailureClass, LogLevel, MediaDirection, MediaKind,
-    MediaSlot, Notification, OpaquePublication, OpaqueSubscription, Participant, Publication,
-    PublicationIntent, RetryPolicy, RtpSource, RtpSourceParameter, SlotBinding, Snapshot,
-    TrackSelector, ValidationError, VideoSubscription, validate_participant_id, validate_room_name,
+    MediaSlot, Notification, OpaquePublication, OpaqueSubscription, Publication, PublicationIntent,
+    RetryPolicy, RtpSource, RtpSourceParameter, SlotBinding, Snapshot, TrackSelector,
+    ValidationError, VideoSubscription, validate_participant_id, validate_room_name,
 };
 pub use signaling::SignalingError;
 pub use topic::{
@@ -73,9 +73,9 @@ pub(crate) use track::TrackResources;
 pub use track::{
     DataEvent, DataUpdate, MediaObservationControl, MediaObservationId, MediaObservationTarget,
     MediaPublishOptions, PublicationInputControl, PublicationInputId, PublicationInputIntent,
-    PublicationInputOperation, PublicationInputState, PublicationInputTarget, RemoteTrack,
-    ResourceCommand, ResourceResult, TrackOwner, TrackResourceError, TrackSpec,
-    VideoCodecRequirement, VideoObservation,
+    PublicationInputOperation, PublicationInputState, PublicationInputTarget, ResourceCommand,
+    ResourceResult, TrackOwner, TrackResourceError, TrackSpec, VideoCodecRequirement,
+    VideoObservation,
 };
 
 #[cfg(test)]

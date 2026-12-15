@@ -1,6 +1,6 @@
 use super::*;
 use pulsebeam_agent_native::agent_core::{
-    DataDelivery, Participant, Snapshot, TopicPublisher, TopicSubscriber,
+    DataDelivery, Snapshot, TopicPublisher, TopicSubscriber,
     ffi::{
         DataPublicationState, DataSubscriptionState, PublicationAdmissionStatus,
         PublicationExecution, SubscriptionSourceStatus, TrackSelector,
@@ -52,20 +52,15 @@ fn fixture() -> (ApplicationStateOracle, ClientObservation) {
         connection: ConnectionState::Connected,
         participant_id: Some(viewer.as_str().to_owned()),
         room_id: Some("room".into()),
-        participants: BTreeMap::from([(
-            publisher.as_str().to_owned(),
-            Participant {
-                id: publisher.as_str().to_owned(),
-            },
-        )]),
         video_mapping: BTreeMap::from([(0, publication.clone())]),
-        publications: BTreeMap::from([(publication.id.clone(), publication)]),
         ..Default::default()
     };
     (
         model,
         ClientObservation {
             admission: Some(receiver_connection),
+            participants: BTreeSet::from([publisher.as_str().to_owned()]),
+            publications: BTreeMap::from([(publication.id.clone(), publication)]),
             snapshot,
             video_capacity: 1,
             ..Default::default()
@@ -91,14 +86,8 @@ fn audio_fixture(capacity: u32) -> (ApplicationStateOracle, ClientObservation) {
             track_id: "audio".into(),
         }];
         let publication = source.publications().next().unwrap();
-        client.snapshot.participants.insert(
-            source.id.as_str().to_owned(),
-            Participant {
-                id: source.id.as_str().to_owned(),
-            },
-        );
+        client.participants.insert(source.id.as_str().to_owned());
         client
-            .snapshot
             .publications
             .insert(publication.id.clone(), publication);
         model.participants.push(source);
@@ -242,7 +231,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
     };
     let (mut cross_room, mut client) = fixture();
     client.snapshot.generation = Some(generation);
-    let publication = client.snapshot.publications.pop_first().unwrap().1;
+    let publication = client.publications.pop_first().unwrap().1;
     client
         .owned_receivers
         .push(super::super::client::OwnedReceiverEvidence {
@@ -262,10 +251,9 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
             .is_err()
     );
     cross_room.participants[0].room = "other-room";
-    client.snapshot.participants.clear();
-    client.snapshot.remote_tracks.clear();
+    client.participants.clear();
     let requested = [cross_room.participants[0].id.as_str().to_owned()];
-    assert!(client.snapshot.publications.is_empty());
+    assert!(client.publications.is_empty());
     cross_room
         .check_client(&cross_room.participants[1], &client, &requested)
         .unwrap();
@@ -327,23 +315,16 @@ fn client_oracle_rejects_wrong_missing_duplicate_and_stale_assignments() {
             state.snapshot.connection = ConnectionState::Disconnected;
         }),
         ("missing participant", |state| {
-            state.snapshot.participants.clear();
+            state.participants.clear();
         }),
         ("missing publication", |state| {
-            state.snapshot.publications.clear();
+            state.publications.clear();
         }),
         ("wrong kind", |state| {
-            state
-                .snapshot
-                .publications
-                .values_mut()
-                .next()
-                .unwrap()
-                .kind = MediaKind::Audio;
+            state.publications.values_mut().next().unwrap().kind = MediaKind::Audio;
         }),
         ("wrong owner", |state| {
             state
-                .snapshot
                 .publications
                 .values_mut()
                 .next()
@@ -469,8 +450,8 @@ fn subscriber_bindings_follow_declared_room_topic_and_mode() {
     assert!(check(&model, &client).is_err());
     model.participants[0].external_id = prior_id;
     model.participants[0].room = "other-room";
-    client.snapshot.participants.clear();
-    client.snapshot.publications.clear();
+    client.participants.clear();
+    client.publications.clear();
     client.snapshot.video_mapping.clear();
     assert!(
         model
@@ -536,12 +517,7 @@ fn publishers_must_install_each_declared_data_track() {
 fn public_catalog_binding_preserves_opaque_identity_and_declared_constraints() {
     let (model, client) = fixture();
     let mut publisher = model.participants[0].clone();
-    let mut descriptors = client
-        .snapshot
-        .publications
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut descriptors = client.publications.values().cloned().collect::<Vec<_>>();
     assert!(!publisher.bind_media(&[]).unwrap());
     assert!(publisher.bind_media(&descriptors).unwrap());
     let canonical = publisher.publication_id(TrackKind::Video, "video");

@@ -221,15 +221,13 @@ impl Transition {
             // An installed receiver can precede both the independent catalog
             // cut and the publisher's admission response.
             let sources = observed
-                .snapshot
                 .publications
                 .values()
                 .chain(observed.snapshot.video_mapping.values())
                 .chain(observed.snapshot.audio_mapping.values());
             for id in observed
-                .snapshot
                 .participants
-                .keys()
+                .iter()
                 .chain(sources.clone().map(|p| &p.participant_id))
             {
                 if !allowed.contains(id)
@@ -284,7 +282,7 @@ impl Transition {
             }) {
                 for publication in bound.expected.publications() {
                     ensure!(
-                        !observed.snapshot.publications.contains_key(&publication.id),
+                        !observed.publications.contains_key(&publication.id),
                         "crashed publication exceeded client retirement bound at {name}: {}",
                         publication.id
                     );
@@ -299,10 +297,7 @@ impl Transition {
                     .is_some_and(|latest| latest.expected.connection == bound.expected.connection)
                 {
                     ensure!(
-                        !observed
-                            .snapshot
-                            .participants
-                            .contains_key(bound.expected.id.as_str()),
+                        !observed.participants.contains(bound.expected.id.as_str()),
                         "crashed participant exceeded client retirement bound at {name}"
                     );
                 }
@@ -320,7 +315,7 @@ impl Transition {
             // Catalog has a new source key, unlike independently lagging worker imports.
             self.causal(
                 format!("client:{name}:{:?}", observed.admission),
-                observed.snapshot.publications.keys().cloned().collect(),
+                observed.publications.keys().cloned().collect(),
             )?;
         }
         for (index, since) in &self.holds {
@@ -358,9 +353,9 @@ impl Transition {
             let deadline =
                 bound.retired.context("crashed owner not retired")? + CRASH_RETIREMENT_BUDGET;
             tokio::time::timeout_at(deadline.into(), async {
-                while observation(&handles["continuing"]).is_none_or(|o| {
-                    !o.catalog_complete || o.snapshot.participants.contains_key(&id)
-                }) {
+                while observation(&handles["continuing"])
+                    .is_none_or(|o| !o.catalog_complete || o.participants.contains(&id))
+                {
                     self.wait(handles, Duration::from_millis(10)).await?;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -389,8 +384,7 @@ impl Transition {
             // The independent crash witness must see this incarnation before
             // a later complete cut can prove its withdrawal.
             while !["viewer", "continuing"].iter().all(|name| {
-                observation(&handles[*name])
-                    .is_some_and(|o| o.snapshot.publications.contains_key(&fresh_id))
+                observation(&handles[*name]).is_some_and(|o| o.publications.contains_key(&fresh_id))
             }) {
                 self.wait(handles, Duration::from_millis(10)).await?;
             }
@@ -711,12 +705,9 @@ async fn execute_inner(
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         if observation(&handles["viewer"]).is_some_and(|o| {
-                            targets.iter().all(|id| {
-                                o.snapshot
-                                    .publications
-                                    .values()
-                                    .any(|p| p.participant_id == *id)
-                            })
+                            targets
+                                .iter()
+                                .all(|id| o.publications.values().any(|p| p.participant_id == *id))
                         }) {
                             return Ok::<_, anyhow::Error>(());
                         }

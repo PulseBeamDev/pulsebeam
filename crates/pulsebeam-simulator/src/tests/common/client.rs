@@ -832,7 +832,7 @@ impl SimClientBuilder {
             catalog_revision: None,
             catalog_complete: false,
             catalog: BTreeMap::new(),
-            catalog_participants: BTreeMap::new(),
+            catalog_participants: BTreeSet::new(),
             discovered_tracks: HashSet::new(),
             remote_tracks: HashMap::new(),
             topic_events: Vec::new(),
@@ -3552,6 +3552,8 @@ impl Drop for ReceiverObservation {
 pub struct ClientObservation {
     pub admission: Option<pulsebeam_core::identity::ConnectionId>,
     pub snapshot: pulsebeam_agent_native::agent_core::Snapshot,
+    pub participants: BTreeSet<String>,
+    pub publications: BTreeMap<String, CatalogPublication>,
     pub catalog_complete: bool,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
     pub data_publishers:
@@ -3678,7 +3680,7 @@ pub struct ClientContext {
     catalog_revision: Option<u64>,
     catalog_complete: bool,
     catalog: BTreeMap<String, (CatalogPublication, String)>,
-    catalog_participants: BTreeMap<String, pulsebeam_agent_native::agent_core::Participant>,
+    catalog_participants: BTreeSet<String>,
     pub discovered_tracks: HashSet<String>,
     pub remote_tracks: HashMap<String, String>,
     pub topic_events: Vec<(String, DataEvent)>,
@@ -3708,16 +3710,16 @@ pub struct ClientContext {
 
 impl ClientContext {
     pub fn observation(&self) -> ClientObservation {
-        let mut snapshot = self.agent.snapshot();
+        let snapshot = self.agent.snapshot();
         // The scenario oracle compares its plan with the public watch, not implicit State rows.
         let local = snapshot.participant_id.as_deref();
-        snapshot.participants = self
+        let participants = self
             .catalog_participants
             .iter()
-            .filter(|(id, _)| Some(id.as_str()) != local)
-            .map(|(id, peer)| (id.clone(), peer.clone()))
+            .filter(|id| Some(id.as_str()) != local)
+            .cloned()
             .collect();
-        snapshot.publications = self
+        let publications = self
             .catalog
             .iter()
             .filter(|(_, (publication, _))| Some(publication.participant_id.as_str()) != local)
@@ -3734,6 +3736,8 @@ impl ClientContext {
             .map(|(_, connection)| connection);
         ClientObservation {
             admission,
+            participants,
+            publications,
             catalog_complete: self.catalog_complete,
             snapshot,
             owned_receivers: self
@@ -3899,12 +3903,7 @@ impl ClientContext {
         if let Some(page) = state.page {
             anyhow::ensure!(!page.has_more(), "simulation catalog exceeds one page");
             for participant in page.participants() {
-                self.catalog_participants.insert(
-                    participant.id.clone(),
-                    pulsebeam_agent_native::agent_core::Participant {
-                        id: participant.id.clone(),
-                    },
-                );
+                self.catalog_participants.insert(participant.id.clone());
                 for entry in participant.publications {
                     let kind = match entry.kind {
                         CatalogPublicationKind::Audio => MediaKind::Audio,

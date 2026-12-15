@@ -1,6 +1,6 @@
 //! One production constructor/HTTP/kernel-socket witness, not a media matrix.
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
+use pulsebeam_agent_native::agent_core::ffi::{ErrorCode, PublicationExecution, WatchStatus};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation, VideoObservation,
 };
@@ -447,8 +447,21 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
     let media = tokio::time::timeout(Duration::from_secs(20), async {
         let remote = observation.insert(subscription.observe(ReceiveMode::Decoded).await?);
         ensure!(remote.source_track_id().is_some_and(|source| !source.is_empty()), "observation has no canonical source");
-        let snapshot = subscriber.snapshot();
-        ensure!(snapshot.publications.is_empty() && snapshot.remote_tracks.is_empty(), "exact reception without Discover exposed catalog metadata");
+        let watch = subscriber.room(ROOM.into())?.watch(Default::default())?;
+        let updates = watch.updates().map_err(|_| anyhow!("catalog observer capacity exceeded"))?;
+        loop {
+            let state = updates.next().map_err(|_| anyhow!("catalog observation already pending"))?
+                .await.context("catalog closed before permission denial")?;
+            ensure!(state.page.is_none(), "exact reception without Discover exposed catalog metadata");
+            if state.status.is_terminal() {
+                ensure!(
+                    state.status == WatchStatus::Failed
+                        && state.error.is_some_and(|error| error.code == ErrorCode::PermissionDenied),
+                    "catalog did not report permission denial"
+                );
+                break;
+            }
+        }
         loop {
             tokio::select! {
                 result = &mut producer => bail!("production input stopped: {result:?}"),

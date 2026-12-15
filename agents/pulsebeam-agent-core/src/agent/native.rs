@@ -2423,7 +2423,6 @@ impl Agent {
                 }
             }
         }
-        self.snapshot.catalog_revision = self.snapshot.catalog_revision.saturating_add(1);
         self.bump_snapshot();
         self.notifications.push_back(Notification::SnapshotChanged);
         self.request_reconciliation();

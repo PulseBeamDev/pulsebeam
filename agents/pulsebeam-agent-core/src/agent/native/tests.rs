@@ -1501,8 +1501,6 @@ fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
     let slot = allocations[0].slot.clone();
     let resource = Resource::LogicalReception(slot.clone());
     let active = agent.active.webrtc_fixture();
-    assert!(agent.snapshot().publications.is_empty());
-    assert!(agent.snapshot().participants.is_empty());
     assert_eq!(
         selected(active, &selector, state::TrackKind::Video),
         Some(track.publication_id.as_str())

@@ -3671,13 +3671,9 @@ impl Agent {
 
     fn clear_observed_state(&mut self) {
         self.notifications.push_back(Notification::SnapshotChanged);
-        self.snapshot.catalog_revision = 0;
         self.snapshot.accepted_intent_revision = 0;
         self.snapshot.video_mapping.clear();
         self.snapshot.audio_mapping.clear();
-        self.snapshot.participants.clear();
-        self.snapshot.publications.clear();
-        self.snapshot.remote_tracks.clear();
         self.bump_snapshot();
     }
 

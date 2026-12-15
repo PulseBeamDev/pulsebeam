@@ -491,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_state_owns_identity_and_filters_stale_credentials_and_catalog_details() {
+    fn agent_state_owns_identity_and_filters_stale_credentials_and_receiver_mappings() {
         let mut snapshot = model::Snapshot {
             participant_id: Some("local-user".to_string()),
             room_id: Some("room".to_string()),
@@ -510,23 +510,6 @@ mod tests {
             }),
             ..model::Snapshot::default()
         };
-        for suffix in ["z", "a"] {
-            let canonical = format!("canonical-{suffix}");
-            snapshot
-                .participants
-                .insert(canonical.clone(), model::Participant { id: canonical });
-        }
-        for (id, owner) in [("video", "canonical-a"), ("orphan", "absent-canonical")] {
-            snapshot.publications.insert(
-                id.to_string(),
-                model::Publication {
-                    id: id.to_string(),
-                    participant_id: owner.to_string(),
-                    kind: model::MediaKind::Video,
-                    track_id: "camera".to_string(),
-                },
-            );
-        }
         let projected = AgentState::from(&snapshot);
         assert_eq!(projected.participant_id.as_deref(), Some("local-user"));
         assert_eq!(projected.room.as_deref(), Some("room"));
@@ -544,24 +527,17 @@ mod tests {
         let before_reconnect = AgentState::from(&snapshot);
         assert!(before_reconnect.error.is_none());
         assert_eq!(before_reconnect.evaluated_credential_revision, 0);
-        let mut participant = snapshot.participants.remove("canonical-a").unwrap();
-        participant.id = "replacement-canonical-a".to_string();
-        snapshot
-            .participants
-            .insert(participant.id.clone(), participant);
-        let mut publication = snapshot.publications.remove("video").unwrap();
-        publication.id = "replacement-video".to_string();
-        publication.participant_id = "replacement-canonical-a".to_string();
-        snapshot
-            .publications
-            .insert(publication.id.clone(), publication.clone());
-        snapshot.catalog_revision += 1;
         snapshot.accepted_intent_revision += 1;
-        snapshot.video_mapping.insert(0, publication);
+        snapshot.video_mapping.insert(
+            0,
+            model::Publication {
+                id: "replacement-video".to_string(),
+                participant_id: "replacement-canonical-a".to_string(),
+                kind: model::MediaKind::Video,
+                track_id: "camera".to_string(),
+            },
+        );
         assert_eq!(AgentState::from(&snapshot), before_reconnect);
-        snapshot.participants.clear();
-        snapshot.publications.clear();
-        snapshot.remote_tracks.clear();
         snapshot.video_mapping.clear();
         assert_eq!(AgentState::from(&snapshot), before_reconnect);
     }

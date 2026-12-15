@@ -4049,16 +4049,16 @@ async fn execute_plan(
                 let receiver = get_handle(handles, participant, description)?;
                 let (generation, media_index) = {
                     let observation = receiver.shared.observation.lock().unwrap();
-                    let snapshot = &observation
+                    let observation = observation
                         .as_ref()
-                        .context("publication receiver has no observation")?
-                        .snapshot;
+                        .context("publication receiver has no observation")?;
+                    let snapshot = &observation.snapshot;
                     anyhow::ensure!(
                         snapshot
                             .video_mapping
                             .values()
                             .any(|source| source.id == publication_id)
-                            && snapshot.publications.get(&publication_id).is_some_and(
+                            && observation.publications.get(&publication_id).is_some_and(
                                 |publication| {
                                     publication.kind
                                         == pulsebeam_agent_native::agent_core::MediaKind::Video
@@ -4069,7 +4069,7 @@ async fn execute_plan(
                     );
                     if let Some(baseline) = baseline {
                         anyhow::ensure!(
-                            !snapshot.publications.contains_key(&baseline.publication),
+                            !observation.publications.contains_key(&baseline.publication),
                             "{description}: retired publication remains visible"
                         );
                     }
@@ -5140,7 +5140,7 @@ fn observed_media(
             .iter()
             .filter(|evidence| Some(evidence.track.generation) == generation)
             .map(|evidence| &evidence.publication);
-        for descriptor in observation.snapshot.publications.values().chain(owned) {
+        for descriptor in observation.publications.values().chain(owned) {
             if let Some(previous) = catalog.insert(descriptor.id.clone(), descriptor.clone()) {
                 anyhow::ensure!(
                     previous == *descriptor,
@@ -5216,11 +5216,7 @@ fn planned_video(
             handle.authorized_rooms.contains(peer.room)
                 && peer.id != participant.id
                 && peer.video
-                && (peer.required
-                    || observation
-                        .snapshot
-                        .participants
-                        .contains_key(peer.id.as_str()))
+                && (peer.required || observation.participants.contains(peer.id.as_str()))
         })
         .map(|peer| peer.id.as_str().to_owned())
         .collect::<BTreeSet<_>>();
@@ -5374,15 +5370,15 @@ fn audio_expected(handles: &PlanHandles, expected: &[&str]) -> anyhow::Result<BT
 
 fn current_audio_catalog(handle: &ParticipantHandle) -> anyhow::Result<BTreeMap<String, String>> {
     let observation = handle.shared.observation.lock().unwrap();
-    let snapshot = &observation
+    let observation = observation
         .as_ref()
-        .context("audio catalog observation unavailable")?
-        .snapshot;
-    snapshot
+        .context("audio catalog observation unavailable")?;
+    observation
+        .snapshot
         .audio_mapping
         .values()
         .map(|track| {
-            let publication = snapshot
+            let publication = observation
                 .publications
                 .get(&track.id)
                 .filter(|source| *source == track)

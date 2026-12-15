@@ -96,22 +96,22 @@ impl ApplicationStateOracle {
     ) -> Result<()> {
         let snapshot = &observation.snapshot;
         ensure!(
-            snapshot
+            observation
                 .participants
-                .keys()
+                .iter()
                 .all(|id| allowed_origins.contains(id)),
             "foreign or unadmitted participant in catalog"
         );
         let admitted = |index, source: &Publication| {
             allowed_origins.contains(&source.participant_id)
-                && snapshot
+                && observation
                     .publications
                     .get(&source.id)
                     .or_else(|| observation.owned_receiver_publication(index, &source.id))
                     .map_or_else(|| installed(source), |p| p == source)
         };
         ensure!(
-            snapshot
+            observation
                 .publications
                 .values()
                 .all(|source| allowed_origins.contains(&source.participant_id)),
@@ -159,13 +159,9 @@ impl ApplicationStateOracle {
             .filter(|peer| peer.required)
             .map(|peer| peer.id.as_str().to_owned())
             .collect::<BTreeSet<_>>();
-        let actual = snapshot
-            .participants
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let actual = &observation.participants;
         ensure!(
-            required.is_subset(&actual) && actual.is_subset(&allowed),
+            required.is_subset(actual) && actual.is_subset(&allowed),
             "participant catalog differs from plan: required={required:?}, allowed={allowed:?}, actual={actual:?}"
         );
         let publications = peers
@@ -173,7 +169,7 @@ impl ApplicationStateOracle {
             .flat_map(|peer| peer.publications())
             .map(|publication| (publication.id.clone(), publication))
             .collect::<BTreeMap<_, _>>();
-        for (id, publication) in &snapshot.publications {
+        for (id, publication) in &observation.publications {
             ensure!(
                 publications.get(id) == Some(publication),
                 "unexpected publication or wrong owner/kind: {publication:?}"
@@ -182,7 +178,7 @@ impl ApplicationStateOracle {
         for peer in peers.iter().filter(|peer| peer.required) {
             for publication in peer.publications() {
                 ensure!(
-                    snapshot.publications.get(&publication.id) == Some(&publication),
+                    observation.publications.get(&publication.id) == Some(&publication),
                     "missing publication: {publication:?}"
                 );
             }
@@ -213,7 +209,7 @@ impl ApplicationStateOracle {
             Some(observation.video_capacity),
             |index, source| {
                 requested_video.contains(&source.participant_id)
-                    && snapshot
+                    && observation
                         .publications
                         .get(&source.id)
                         .or_else(|| observation.owned_receiver_publication(index, &source.id))
@@ -234,14 +230,14 @@ impl ApplicationStateOracle {
             &snapshot.audio_mapping,
             MediaKind::Audio,
             None,
-            |_, source| snapshot.publications.get(&source.id) == Some(source),
+            |_, source| observation.publications.get(&source.id) == Some(source),
         )?;
         let audio = snapshot
             .audio_mapping
             .values()
             .map(|source| source.id.clone())
             .collect::<BTreeSet<_>>();
-        let available_audio = snapshot
+        let available_audio = observation
             .publications
             .values()
             .filter(|publication| publication.kind == MediaKind::Audio)
