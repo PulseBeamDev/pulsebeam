@@ -61,6 +61,10 @@ pub(super) fn check_prebound(source: &Track) {
     let mut sink = MockParticipantSink::new();
     let id = source.id();
     let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
+    let old = handles.insert(id);
+    participant.add_track_candidate(old, source.clone());
+    participant.remove_track_candidate(old, id);
+    handles.remove(old);
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, source.clone());
     participant.apply(
@@ -83,6 +87,15 @@ pub(super) fn check_prebound(source: &Track) {
         )),
     );
     assert_eq!(participant.live(1, 1).publication_id, id.as_str());
+    participant.apply(
+        &mut sink,
+        crate::participant::effect::ParticipantEffect::TrackCandidateRemoved {
+            publication_id: id,
+            reason: crate::participant::effect::TrackRemoval::SourceEnded,
+        },
+        Some(old),
+    );
+    assert!(!participant.advance_native_source(&mut sink));
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
 }
 

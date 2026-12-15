@@ -455,12 +455,13 @@ impl Connection {
                 publication_id,
                 reason,
             } => {
-                self.native_source_removed(publication_id, reason);
                 let Some(key) = track_handle else {
                     debug_assert!(false, "a track effect must resolve to a local handle");
                     return;
                 };
-                self.remove_track_candidate(key, publication_id);
+                if self.remove_track_candidate(key, publication_id) {
+                    self.native_source_removed(publication_id, reason);
+                }
             }
             ParticipantEffect::NativeSourceRemoved {
                 publication_id,
@@ -476,7 +477,7 @@ impl Connection {
                 if self.native_receivers.contains_source(publication_id) {
                     self.native_source_binding(publication_id, key, true);
                 } else {
-                    self.activate_track_binding(key, publication_id);
+                    self.downstream.set_bound(key, publication_id, true);
                 }
             }
             ParticipantEffect::TrackUnsubscribed { publication_id } => {
@@ -487,7 +488,7 @@ impl Connection {
                 if self.native_receivers.contains_source(publication_id) {
                     self.native_source_binding(publication_id, key, false);
                 } else {
-                    self.deactivate_track_binding(key, publication_id);
+                    self.downstream.set_bound(key, publication_id, false);
                 }
             }
             ParticipantEffect::LocalDemand {
@@ -538,44 +539,15 @@ impl Connection {
             self.native_source_added(key, &track);
         }
         if track.kind() != TrackKind::Data || track.described() {
-            self.on_track_published(key, track);
+            self.on_track_published(track);
         }
     }
 
-    fn activate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        let Some(candidate) = self.downstream.track_candidate(key) else {
-            debug_assert!(false, "binding activation requires a candidate");
-            return;
-        };
-        debug_assert_eq!(candidate.publication_id, publication_id);
-        self.downstream.set_bound(key, publication_id, true);
-    }
-
-    fn deactivate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        let Some(candidate) = self.downstream.track_candidate(key) else {
-            debug_assert!(false, "binding deactivation requires a candidate");
-            return;
-        };
-        debug_assert_eq!(candidate.publication_id, publication_id);
-        self.downstream.set_bound(key, publication_id, false);
-    }
-
-    fn remove_track_candidate(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        let Some(candidate) = self.downstream.remove_track_candidate(key) else {
-            return;
-        };
-        debug_assert_eq!(candidate.publication_id, publication_id);
-        if publication_id.kind() == TrackKind::Data
+    fn remove_track_candidate(&mut self, key: TrackHandle, publication_id: PublicationKey) -> bool {
+        let owned = publication_id.kind() == TrackKind::Data
             || publication_id.kind() == TrackKind::Video
-                && self.native_receivers.contains_source(publication_id)
-        {
-            self.downstream
-                .video
-                .forget_owned_track(key, publication_id);
-            self.downstream.dirty_allocation = true;
-        } else {
-            self.downstream.remove_track(&publication_id);
-        }
+                && self.native_receivers.contains_source(publication_id);
+        self.downstream.remove_track(key, publication_id, owned)
     }
 
     pub(crate) fn writes(&mut self) -> &mut super::transport::Writes {
@@ -683,7 +655,7 @@ impl Connection {
         self.transport.handoff_pending(id)
     }
 
-    fn on_track_published(&mut self, key: TrackHandle, track: Track) {
+    fn on_track_published(&mut self, track: Track) {
         if track.meta().connection_id == self.connection_id {
             debug_assert!(false, "the controller must not install a loopback track");
             return;
@@ -695,7 +667,7 @@ impl Connection {
             "participant received published track"
         );
         let publication = track.id();
-        self.downstream.install_track(key, track);
+        self.downstream.install_track(track);
         if let Some(media) = self.negotiated.media_sections().iter().find(|media| {
             media.receive_publication == Some(publication) && media.kind == MediaKind::Video
         }) {

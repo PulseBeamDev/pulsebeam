@@ -62,7 +62,11 @@ impl NativeParticipant {
                 .begin_native_control_turn(Instant::now(), sink);
             for (handle, track) in self.sources.values() {
                 if self.endpoint.native_receivers.contains_source(track.id())
-                    && self.endpoint.downstream.track_candidate(*handle).is_none()
+                    && self
+                        .endpoint
+                        .downstream
+                        .candidate_binding(track.id())
+                        .is_none()
                 {
                     self.endpoint.add_track_candidate(*handle, track.clone());
                 }

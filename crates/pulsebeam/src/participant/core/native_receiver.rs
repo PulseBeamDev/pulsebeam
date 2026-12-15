@@ -343,11 +343,7 @@ impl Connection {
                 return;
             }
             source.bound = bound;
-            if bound {
-                self.downstream.set_bound(handle, track, true);
-            } else {
-                self.downstream.set_bound(handle, track, false);
-            }
+            self.downstream.set_bound(handle, track, bound);
             self.native_receivers.queue_source(id);
         }
     }

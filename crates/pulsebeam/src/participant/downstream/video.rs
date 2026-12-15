@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use crate::entity::PublicationKey;
-use crate::keys::{DownstreamSlotKey, TrackHandle};
+use crate::keys::DownstreamSlotKey;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::intent::VideoIntent as Intent;
 use crate::track::{LayerQuality, StreamId, Track, TrackLayer};
@@ -89,9 +89,8 @@ pub struct VideoAllocator {
 
     // Cold
     ctx: LogCtx,
-    tracks: SecondaryMap<TrackHandle, Track>,
-    track_handles: HashMap<PublicationKey, TrackHandle>,
-    subscribed: HashSet<TrackHandle>,
+    tracks: HashMap<PublicationKey, Track>,
+    subscribed: HashSet<PublicationKey>,
     desired_ctrl: BitrateController,
     current_allocation: Bitrate,
     fairness: AllocationFairness,
@@ -99,8 +98,6 @@ pub struct VideoAllocator {
     allocation_pass: u64,
     #[cfg(feature = "sim")]
     simulator_subscriber: Option<crate::entity::ParticipantId>,
-    #[cfg(test)]
-    test_keys: SlotMap<TrackHandle, ()>,
     #[cfg(test)]
     test_layer_states: LayerStates,
 }
@@ -147,8 +144,7 @@ impl VideoAllocator {
         .build();
         Self {
             ctx,
-            tracks: SecondaryMap::new(),
-            track_handles: HashMap::new(),
+            tracks: HashMap::new(),
             slots: slotmap::SlotMap::with_capacity_and_key(VIDEO_MAX_SLOTS),
             owned_slots: HashMap::new(),
             subscribed: HashSet::new(),
@@ -160,37 +156,30 @@ impl VideoAllocator {
             #[cfg(feature = "sim")]
             simulator_subscriber: None,
             #[cfg(test)]
-            test_keys: SlotMap::with_key(),
-            #[cfg(test)]
             test_layer_states: LayerStates::new(),
         }
     }
 
-    pub(crate) fn install_track(&mut self, key: TrackHandle, track: Track) {
-        if self.track_handles.insert(track.id(), key).is_some() {
-            debug_assert!(
-                false,
-                "a PublicationKey must have one installed TrackHandle"
-            );
+    pub(crate) fn add_track(&mut self, track: Track) {
+        let publication_id = track.id();
+        let std::collections::hash_map::Entry::Vacant(slot) = self.tracks.entry(publication_id)
+        else {
+            debug_assert!(false, "a publication must be installed once");
             return;
-        }
-        plog_info!(self.ctx, publication_id = %track.meta().id, "video track added");
-        let previous = self.tracks.insert(key, track);
-        debug_assert!(previous.is_none(), "a TrackHandle must be installed once");
+        };
+        plog_info!(self.ctx, %publication_id, "video track added");
+        slot.insert(track);
     }
 
-    #[cfg(test)]
-    pub(crate) fn add_track(&mut self, track: Track) {
-        let key = self.test_keys.insert(());
-        self.install_track(key, track);
+    pub(super) fn forget_track(&mut self, publication_id: &PublicationKey) -> bool {
+        self.subscribed.remove(publication_id);
+        self.tracks.remove(publication_id).is_some()
     }
 
     pub fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
-        let Some(key) = self.track_handles.remove(publication_id) else {
+        if !self.forget_track(publication_id) {
             return false;
-        };
-        let removed = self.tracks.remove(key);
-        debug_assert!(removed.is_some(), "track index must resolve to catalog");
+        }
         plog_info!(self.ctx, %publication_id, "video track removed");
         for slot in self.slots.values_mut() {
             if slot.assignment == Some(*publication_id) {
@@ -221,10 +210,7 @@ impl VideoAllocator {
         else {
             return;
         };
-        let track = self
-            .track_handles
-            .get(&publication_id)
-            .and_then(|key| self.tracks.get(*key));
+        let track = self.tracks.get(&publication_id);
         Self::configure_slot(
             track,
             slot,
@@ -242,7 +228,6 @@ impl VideoAllocator {
     fn configure(&mut self, intents: &HashMap<Mid, Intent>) {
         let slots = &mut self.slots;
         let tracks = &self.tracks;
-        let track_handles = &self.track_handles;
         for (_key, slot) in slots {
             if slot.media_index.is_none() {
                 continue;
@@ -251,9 +236,7 @@ impl VideoAllocator {
                 continue;
             };
             let intent = intents.get(&mid);
-            let track = intent
-                .and_then(|intent| track_handles.get(&intent.publication_id))
-                .and_then(|key| tracks.get(*key));
+            let track = intent.and_then(|intent| tracks.get(&intent.publication_id));
             Self::configure_slot(track, slot, intent);
         }
     }
@@ -402,7 +385,7 @@ impl VideoAllocator {
                 let track = if s.media_index.is_none() {
                     owned_source(s.output, publication)?
                 } else {
-                    self.tracks.get(*self.track_handles.get(&publication)?)?
+                    self.tracks.get(&publication)?
                 };
                 Some(SlotView {
                     key,
@@ -592,8 +575,10 @@ impl VideoAllocator {
         publication: PublicationKey,
         now: Instant,
     ) -> Option<u32> {
-        let track = *self.track_handles.get(&publication)?;
-        self.tracks.get(track)?.stats()?.wan_allowed_targets(now)
+        self.tracks
+            .get(&publication)?
+            .stats()?
+            .wan_allowed_targets(now)
     }
 
     pub(crate) fn allows_source_encoding(
@@ -681,15 +666,16 @@ impl VideoAllocator {
             .slots
             .values()
             .filter(|slot| slot.media_index.is_some())
-            .filter_map(|slot| self.track_handles.get(&slot.target()?.meta.id).copied())
+            .filter_map(|slot| Some(slot.target()?.meta.id))
+            .filter(|id| self.tracks.contains_key(id))
             .collect();
         for key in self.subscribed.difference(&current) {
-            if let Some(track) = self.tracks.get(*key) {
+            if let Some(track) = self.tracks.get(key) {
                 events.deactivate_track(track.meta().clone());
             }
         }
         for key in current.difference(&self.subscribed) {
-            if let Some(track) = self.tracks.get(*key) {
+            if let Some(track) = self.tracks.get(key) {
                 events.activate_track(track.meta().clone());
             }
         }
@@ -698,9 +684,7 @@ impl VideoAllocator {
 
     #[cfg(test)]
     fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
-        self.track_handles
-            .get(publication_id)
-            .and_then(|key| self.tracks.get(*key))
+        self.tracks.get(publication_id)
     }
 
     fn snapshot_states(&self, now: Instant, views: &[SlotView<'_>]) -> LayerStates {
@@ -2828,8 +2812,16 @@ mod assignment_tests {
         add_slots(&mut allocator, 1);
         allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
         assert_eq!(allocator.assigned_slot_count(), 1);
-        allocator.remove_track(&tracks.ids[0]);
+        let id = tracks.ids[0];
+        let track = allocator.track(&id).unwrap().clone();
+        let mut events = MockParticipantSink::new();
+        allocator.reconcile_subscriptions(&mut events);
+        allocator.remove_track(&id);
         assert_eq!(allocator.assigned_slot_count(), 0);
+        allocator.add_track(track);
+        allocator.bind_sdp_slot(Mid::from("s0"), id);
+        allocator.reconcile_subscriptions(&mut events);
+        assert_eq!(events.activate_track_calls.len(), 2);
     }
 
     #[test]
@@ -2863,7 +2855,7 @@ mod assignment_tests {
                 (output == VideoOutput::Rtp(mid) && publication == track.id()).then_some(&track)
             },
         );
-        assert!(allocator.track_handles.is_empty());
+        assert!(allocator.tracks.is_empty());
         assert!(desired.as_f64() > 0.0);
         assert!(allocator.current_allocation().as_f64() > 0.0);
         assert!(allocator.current_allocation() <= desired);

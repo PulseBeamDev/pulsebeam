@@ -3,7 +3,6 @@ mod video;
 use std::time::Duration;
 
 use crate::bitrate::Bitrate;
-use crate::entity::ParticipantId;
 use crate::entity::PublicationKey;
 use crate::entity::TrackKind;
 use crate::keys::TrackHandle;
@@ -11,8 +10,8 @@ use crate::log::{LogCtx, plog_trace};
 use crate::media::{Mid, Rid};
 use crate::participant::downstream::video::START_BANDWIDTH;
 use crate::track::Track;
+use ahash::{HashMap, HashMapExt};
 use pulsebeam_runtime::time::Instant;
-use slotmap::SecondaryMap;
 pub use video::{DownstreamVideo, VideoOutput};
 
 #[derive(Clone)]
@@ -93,16 +92,9 @@ pub struct Downstream {
     ctx: LogCtx,
     pub dirty_allocation: bool,
     pub video: DownstreamVideo,
-    catalog: SecondaryMap<TrackHandle, TrackCatalogEntry>,
+    candidates: HashMap<PublicationKey, (TrackHandle, bool)>,
     available_bandwidth: BweFilter,
     last_desired: Bitrate,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct TrackCatalogEntry {
-    pub(crate) participant_id: ParticipantId,
-    pub(crate) publication_id: PublicationKey,
-    bound: bool,
 }
 
 pub type DownstreamAllocator = Downstream;
@@ -112,7 +104,7 @@ impl Downstream {
         Self {
             ctx,
             video: DownstreamVideo::new(ctx),
-            catalog: SecondaryMap::new(),
+            candidates: HashMap::new(),
             dirty_allocation: false,
 
             available_bandwidth: BweFilter::new(START_BANDWIDTH),
@@ -121,52 +113,54 @@ impl Downstream {
     }
 
     pub(crate) fn register_candidate(&mut self, key: TrackHandle, track: &Track) -> bool {
-        let entry = TrackCatalogEntry {
-            participant_id: track.meta().origin,
-            publication_id: track.id(),
-            bound: false,
-        };
-        if let Some(previous) = self.catalog.get(key) {
-            debug_assert_eq!(previous.publication_id, entry.publication_id);
-            debug_assert_eq!(previous.participant_id, entry.participant_id);
+        let std::collections::hash_map::Entry::Vacant(slot) = self.candidates.entry(track.id())
+        else {
             return false;
-        }
-        let previous = self.catalog.insert(key, entry);
-        debug_assert!(previous.is_none(), "a TrackHandle must be installed once");
+        };
+        slot.insert((key, false));
         true
     }
 
-    pub(crate) fn remove_track_candidate(&mut self, key: TrackHandle) -> Option<TrackCatalogEntry> {
-        self.catalog.remove(key)
-    }
-
-    pub(crate) fn track_candidate(&self, key: TrackHandle) -> Option<TrackCatalogEntry> {
-        self.catalog.get(key).copied()
-    }
-
     pub(crate) fn candidate_binding(&self, track: PublicationKey) -> Option<(TrackHandle, bool)> {
-        self.catalog.iter().find_map(|(handle, entry)| {
-            (entry.publication_id == track).then_some((handle, entry.bound))
-        })
+        self.candidates.get(&track).copied()
     }
 
-    pub(crate) fn install_track(&mut self, key: TrackHandle, track: Track) {
+    pub(crate) fn install_track(&mut self, track: Track) {
         if track.kind() == TrackKind::Video || track.described() {
-            self.video.install_track(key, track);
+            self.video.add_track(track);
             self.dirty_allocation = true;
         }
     }
 
     pub(crate) fn set_bound(&mut self, key: TrackHandle, publication: PublicationKey, bound: bool) {
-        if let Some(entry) = self.catalog.get_mut(key)
-            && entry.publication_id == publication
+        if let Some((current, active)) = self.candidates.get_mut(&publication)
+            && *current == key
         {
-            entry.bound = bound;
+            *active = bound;
         }
     }
 
-    pub(super) fn remove_track(&mut self, publication_id: &PublicationKey) {
-        self.dirty_allocation |= self.video.remove_track(publication_id);
+    pub(super) fn remove_track(
+        &mut self,
+        key: TrackHandle,
+        publication: PublicationKey,
+        owned: bool,
+    ) -> bool {
+        if self
+            .candidates
+            .get(&publication)
+            .is_none_or(|(current, _)| *current != key)
+        {
+            return false;
+        }
+        self.candidates.remove(&publication);
+        if owned {
+            self.video.forget_track(&publication);
+            self.dirty_allocation = true;
+        } else {
+            self.dirty_allocation |= self.video.remove_track(&publication);
+        }
+        true
     }
 
     pub fn update_bitrate(&mut self, now: Instant, available_bandwidth: Bitrate) {
