@@ -10,7 +10,7 @@ use crate::sync::oneshot;
 
 /// Worker-owned writer state, keyed by endpoint incarnation. Synchronous
 /// writers settle in the submitting turn and need no outstanding receipt.
-pub struct EndpointWrites<K, T, V, F = ()> {
+pub struct EndpointWrites<K, T, V, F> {
     entries: HashMap<K, Writers<T, V, F>>,
 }
 
@@ -22,7 +22,7 @@ struct Writers<T, V, F> {
 
 struct Frame<T, F> {
     ticket: T,
-    socket: Option<Socket<F>>,
+    socket: Socket<F>,
     state: FrameState,
     cutoffs: Vec<oneshot::Sender<()>>,
 }
@@ -34,7 +34,7 @@ enum FrameState {
 }
 
 struct Socket<F> {
-    flow: Option<F>,
+    flow: F,
     drained: oneshot::Receiver<()>,
     cancel: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -80,45 +80,17 @@ impl<T, V, F: Eq> Writers<T, V, F> {
         assert!(self.retirement.is_none());
         self.sockets
             .retain_mut(|old| matches!(old.drained.try_recv(), Err(TryRecvError::Empty)));
-        if let Some(flow) = socket.flow.as_ref() {
-            assert!(self.frame.as_ref().and_then(Frame::flow) != Some(flow));
-            assert!(
-                !self
-                    .sockets
-                    .iter()
-                    .any(|old| old.flow.as_ref() == Some(flow))
-            );
-        }
+        assert!(
+            self.frame
+                .as_ref()
+                .is_none_or(|frame| frame.socket.flow != socket.flow)
+        );
+        assert!(!self.sockets.iter().any(|old| old.flow == socket.flow));
         self.sockets.push(socket);
-    }
-
-    fn track_frame(&mut self, ticket: T, flow: Option<F>, completed: oneshot::Receiver<()>) {
-        assert!(self.retirement.is_none() && self.frame.is_none());
-        let socket = flow.and_then(|flow| {
-            let index = self
-                .sockets
-                .iter()
-                .position(|socket| socket.flow.as_ref() == Some(&flow));
-            assert!(
-                index.is_some(),
-                "frame requires its registered socket incarnation"
-            );
-            index.map(|index| self.sockets.swap_remove(index))
-        });
-        self.frame = Some(Frame {
-            ticket,
-            socket,
-            state: FrameState::Pending(completed),
-            cutoffs: Vec::new(),
-        });
     }
 }
 
 impl<T, F> Frame<T, F> {
-    fn flow(&self) -> Option<&F> {
-        self.socket.as_ref()?.flow.as_ref()
-    }
-
     fn stop(&mut self) {
         if let FrameState::Pending(receipt) = &mut self.state {
             // Close before inspecting so already recorded completion wins,
@@ -131,7 +103,7 @@ impl<T, F> Frame<T, F> {
             };
         }
         if matches!(self.state, FrameState::Stopping)
-            && let Some(cancel) = self.socket.as_mut().and_then(|socket| socket.cancel.take())
+            && let Some(cancel) = self.socket.cancel.take()
         {
             cancel();
         }
@@ -152,30 +124,11 @@ impl<T, F> Frame<T, F> {
         match self.state {
             FrameState::Pending(_) => None,
             FrameState::Accepted => Some(true),
-            FrameState::Stopping => self
-                .socket
-                .as_mut()
-                .is_none_or(|socket| Pin::new(&mut socket.drained).poll(cx).is_ready())
+            FrameState::Stopping => Pin::new(&mut self.socket.drained)
+                .poll(cx)
+                .is_ready()
                 .then_some(false),
         }
-    }
-}
-
-impl<K: Copy + Eq + Hash, T, V> EndpointWrites<K, T, V> {
-    pub fn track_socket(&mut self, key: K, drained: oneshot::Receiver<()>) {
-        self.entries.entry(key).or_default().track_socket(Socket {
-            flow: None,
-            drained,
-            cancel: None,
-        });
-    }
-
-    /// The engine offers at most one frame until it receives its disposition.
-    pub fn track_frame(&mut self, key: K, ticket: T, completed: oneshot::Receiver<()>) {
-        self.entries
-            .entry(key)
-            .or_default()
-            .track_frame(ticket, None, completed);
     }
 }
 
@@ -192,7 +145,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         cancel: impl FnOnce() + Send + 'static,
     ) {
         self.entries.entry(key).or_default().track_socket(Socket {
-            flow: Some(flow),
+            flow,
             drained,
             cancel: Some(Box::new(cancel)),
         });
@@ -201,17 +154,34 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
     /// Track the exact submitted ticket for a registered socket. The ticket
     /// must not be reused on that socket. There can be only one outstanding
     /// frame per endpoint, including while it is stopping.
+    #[must_use]
     pub fn track_flow_frame(
         &mut self,
         key: K,
         flow: F,
         ticket: T,
         completed: oneshot::Receiver<()>,
-    ) {
-        self.entries
-            .entry(key)
-            .or_default()
-            .track_frame(ticket, Some(flow), completed);
+    ) -> bool {
+        let Some(writers) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if writers.retirement.is_some() || writers.frame.is_some() {
+            return false;
+        }
+        let Some(index) = writers
+            .sockets
+            .iter()
+            .position(|socket| socket.flow == flow)
+        else {
+            return false;
+        };
+        writers.frame = Some(Frame {
+            ticket,
+            socket: writers.sockets.swap_remove(index),
+            state: FrameState::Pending(completed),
+            cutoffs: Vec::new(),
+        });
+        true
     }
 
     /// Withdraw the exact ticket's authority and acknowledge after its disposition
@@ -223,7 +193,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
     {
         if let Some(writers) = self.entries.get_mut(&key)
             && let Some(frame) = writers.frame.as_mut()
-            && frame.flow() == Some(flow)
+            && &frame.socket.flow == flow
             && &frame.ticket == ticket
         {
             frame.cutoffs.push(cutoff);
@@ -240,7 +210,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
     pub fn flow_frames(&self) -> impl Iterator<Item = (K, &F, &T)> {
         self.entries.iter().filter_map(|(&key, writers)| {
             let frame = writers.frame.as_ref()?;
-            Some((key, frame.flow()?, &frame.ticket))
+            Some((key, &frame.socket.flow, &frame.ticket))
         })
     }
 
@@ -253,13 +223,8 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
     pub fn retire(&mut self, key: K, outcome: V) {
         let writers = self.entries.entry(key).or_default();
         assert!(writers.retirement.is_none());
-        if let Some(frame) = writers.frame.as_mut()
-            && frame.socket.is_some()
-        {
+        if let Some(frame) = writers.frame.as_mut() {
             frame.stop();
-        } else {
-            // Legacy retirement discards the frame receipt and joins all sockets.
-            writers.frame = None;
         }
         writers.retirement = Some(Retirement {
             outcome,
@@ -305,8 +270,8 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
                 .and_then(|frame| frame.poll(cx, &mut live))
                 && let Some(settled) = writers.frame.take()
             {
-                if accepted && let Some(socket) = settled.socket {
-                    writers.sockets.push(socket);
+                if accepted {
+                    writers.sockets.push(settled.socket);
                 }
                 frame(settled.ticket, accepted);
                 for cutoff in settled.cutoffs {
@@ -335,59 +300,6 @@ mod tests {
     use oneshot::error::TryRecvError;
     use std::task::Waker;
 
-    #[test]
-    fn cutoff_waits_for_its_socket_but_not_an_unrelated_writer() {
-        let mut writes = EndpointWrites::default();
-        let mut cx = Context::from_waker(Waker::noop());
-        let (old_drained, old_socket) = oneshot::channel();
-        let (live_drained, live_socket) = oneshot::channel();
-        writes.track_socket(1, old_socket);
-        writes.track_socket(1, live_socket);
-        let (held, receipt) = oneshot::channel();
-        writes.track_frame(1, 7, receipt);
-        writes.retire(1, "old");
-        let (ack, mut cutoff) = oneshot::channel();
-        writes.fence(1, ack);
-        assert!(held.is_closed());
-
-        let (replacement, receipt) = oneshot::channel();
-        writes.track_frame(2, 7, receipt);
-        replacement.send(()).unwrap();
-        old_drained.send(()).unwrap();
-        let mut completions = Vec::new();
-        assert!(writes.poll(
-            &mut cx,
-            |_| false,
-            |ticket, submitted| completions.push((ticket, submitted)),
-            |_, _| panic!("stale drain completed cutoff"),
-        ));
-        assert_eq!(completions, [(7, true)]);
-        assert_eq!(cutoff.try_recv(), Err(TryRecvError::Empty));
-        assert!(!writes.frame_pending(2));
-
-        let (revoked, receipt) = oneshot::channel();
-        writes.track_frame(2, 8, receipt);
-        drop(live_drained);
-        let mut drained = None;
-        assert!(writes.poll(
-            &mut cx,
-            |_| false,
-            |ticket, submitted| completions.push((ticket, submitted)),
-            |key, entry| {
-                assert_eq!(key, 1);
-                drained = Some(entry);
-            },
-        ));
-        assert_eq!(completions, [(7, true), (8, false)]);
-        assert!(revoked.is_closed());
-        assert_eq!(cutoff.try_recv(), Err(TryRecvError::Empty));
-        drained.unwrap().finish(|outcome| {
-            assert_eq!(outcome, "old");
-            assert_eq!(cutoff.try_recv(), Err(TryRecvError::Empty));
-        });
-        assert_eq!(cutoff.try_recv(), Ok(()));
-    }
-
     #[derive(Clone, Copy, Eq, PartialEq)]
     struct Flow(u8);
 
@@ -409,10 +321,13 @@ mod tests {
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (unrelated_release, mut unrelated_cancelled) = socket(&mut writes, 1, Flow(2));
         let (_sibling_release, mut sibling_cancelled) = socket(&mut writes, 2, Flow(3));
+        let (stale, receipt) = oneshot::channel();
+        assert!(!writes.track_flow_frame(1, Flow(3), 7, receipt));
+        assert!(stale.is_closed());
         let (late, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(1), 7, receipt);
+        assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(2, Flow(3), 8, receipt);
+        assert!(writes.track_flow_frame(2, Flow(3), 8, receipt));
         complete.send(()).unwrap();
 
         // The sibling settles while the affected writer is still held.
@@ -463,7 +378,7 @@ mod tests {
 
         let (_replacement_release, mut replacement_cancelled) = socket(&mut writes, 1, Flow(4));
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(4), 7, receipt);
+        assert!(writes.track_flow_frame(1, Flow(4), 7, receipt));
         let (ack, mut stale) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
         assert_eq!(stale.try_recv(), Ok(()));
@@ -492,7 +407,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(1), 7, receipt);
+        assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         complete.send(()).unwrap();
         let (ack, mut accepted) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
@@ -506,7 +421,7 @@ mod tests {
         assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
 
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(1), 8, receipt);
+        assert!(writes.track_flow_frame(1, Flow(1), 8, receipt));
         let (ack, mut stale) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
         assert_eq!(stale.try_recv(), Ok(()));
@@ -539,7 +454,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(1), 7, receipt);
+        assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         drop(complete);
 
         assert!(!writes.poll(
@@ -567,7 +482,7 @@ mod tests {
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (unrelated_release, mut unrelated_cancelled) = socket(&mut writes, 1, Flow(2));
         let (complete, receipt) = oneshot::channel();
-        writes.track_flow_frame(1, Flow(1), 7, receipt);
+        assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         writes.retire(1, "old");
         let (ack, mut endpoint) = oneshot::channel();
         writes.fence(1, ack);
@@ -595,7 +510,10 @@ mod tests {
             &mut cx,
             |_| unreachable!(),
             |_, _| unreachable!(),
-            |key, entry| entry.finish(|outcome| assert_eq!((key, outcome), (1, "old")))
+            |key, entry| entry.finish(|outcome| {
+                assert_eq!((key, outcome), (1, "old"));
+                assert_eq!(endpoint.try_recv(), Err(TryRecvError::Empty));
+            })
         ));
         assert_eq!(endpoint.try_recv(), Ok(()));
     }

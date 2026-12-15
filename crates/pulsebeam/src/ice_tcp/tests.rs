@@ -311,7 +311,12 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         writes.track_flow_socket(1, old.route.id, drained, move || {
                             cancel.cancel();
                         });
-                        writes.track_flow_frame(1, old.route.id, 1, old_receipt.take().unwrap());
+                        assert!(writes.track_flow_frame(
+                            1,
+                            old.route.id,
+                            1,
+                            old_receipt.take().unwrap()
+                        ));
                         let (fence, mut fenced) = oneshot::channel();
                         writes.fence_frame(1, &old.route.id, &1, fence);
                         let mut outcome = None;

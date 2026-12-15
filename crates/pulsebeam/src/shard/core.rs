@@ -308,8 +308,7 @@ impl ShardExecution {
             let authorized = Self::authorize_media_handoff(&mut self.registry, handoff);
             if let Some(participant) = self.registry.resolve_mut(key)
                 && let Some(submission) = participant.dispatch_handoff(handoff, authorized)
-            {
-                self.writes.track_flow_frame(
+                && !self.writes.track_flow_frame(
                     participant.connection_id,
                     submission.flow,
                     TcpFrame {
@@ -318,7 +317,10 @@ impl ShardExecution {
                         cutoff: None,
                     },
                     submission.completion,
-                );
+                )
+            {
+                participant.resolve_handoff(handoff.id, false);
+                self.registry.wake_rtc(key);
             }
         }
     }
@@ -1966,7 +1968,7 @@ mod wrong_owner_tests {
                 assert!(core.execution.bind_tcp_flow(old_handle, flow));
             }
             let (submitted, completion) = oneshot::channel();
-            core.execution.writes.track_flow_frame(
+            assert!(core.execution.writes.track_flow_frame(
                 old_id,
                 live_id,
                 TcpFrame {
@@ -1979,7 +1981,7 @@ mod wrong_owner_tests {
                     cutoff: None,
                 },
                 completion,
-            );
+            ));
             assert_eq!(
                 core.execution.registry.resolve_connection(old_id),
                 Some(old_handle)

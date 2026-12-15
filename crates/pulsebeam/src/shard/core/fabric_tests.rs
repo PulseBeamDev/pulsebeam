@@ -573,7 +573,7 @@ impl DirectRtpFixture {
         let (write, offered) = oneshot::channel();
         // Hold the writer at the socket boundary for this actual RTC ticket. The
         // ICE-TCP scripted writer test exercises the partial bytes at that boundary.
-        execution.writes.track_flow_frame(
+        assert!(execution.writes.track_flow_frame(
             connection,
             flow_id,
             TcpFrame {
@@ -582,7 +582,7 @@ impl DirectRtpFixture {
                 cutoff: None,
             },
             offered,
-        );
+        ));
 
         let revoked = self.grants.replace(self.publication, &Default::default());
         assert!(revoked.closed[0].same_grant(&exact));
