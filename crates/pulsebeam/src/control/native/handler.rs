@@ -38,6 +38,7 @@ pub(in crate::control) struct StateProtocolHandler {
     datagram_resources: Option<DatagramResources>,
     catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
+    cutoffs: std::collections::BTreeMap<u64, usize>,
 }
 
 struct DatagramResources {
@@ -65,6 +66,7 @@ impl StateProtocolHandler {
             datagram_resources: None,
             catalog_request: None,
             commands: VecDeque::new(),
+            cutoffs: Default::default(),
         }
     }
 
@@ -343,12 +345,41 @@ impl StateProtocolHandler {
         Ok(())
     }
 
+    // A repeated withdrawal joins the first writer drain. Its topology can
+    // already be absent, so a second lookup would report premature success.
+    pub(in crate::control) fn begin_cutoff(&mut self, reference: u64) -> Result<bool, OutputError> {
+        if let Some(waiters) = self.cutoffs.get_mut(&reference) {
+            if *waiters == 0 || *waiters >= PENDING_COMMANDS {
+                return Err(OutputError::Capacity);
+            }
+            *waiters = waiters.saturating_add(1);
+            return Ok(false);
+        }
+        if self.cutoffs.len() >= RESOURCE_LIFETIMES.get() {
+            return Err(OutputError::Capacity);
+        }
+        self.cutoffs.insert(reference, 1);
+        Ok(true)
+    }
+
     pub(in crate::control) fn cutoff(
         &mut self,
         reference: u64,
         success: bool,
     ) -> Result<(), OutputError> {
-        self.retain(ExecutionCommand::cutoff(reference, success))
+        let Some(waiters) = self.cutoffs.get_mut(&reference) else {
+            return Err(OutputError::InvalidObservation);
+        };
+        let count = std::mem::take(waiters);
+        if success {
+            self.cutoffs.remove(&reference);
+        }
+        // A failed drain closes this physical connection. Never let a repeat
+        // turn that failure into success before the close reaches the endpoint.
+        for _ in 0..count {
+            self.retain(ExecutionCommand::cutoff(reference, success))?;
+        }
+        Ok(())
     }
 
     fn retain(&mut self, command: ExecutionCommand) -> Result<(), OutputError> {

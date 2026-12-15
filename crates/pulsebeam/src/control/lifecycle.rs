@@ -113,25 +113,13 @@ impl TrackLifecycleOperation {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct TrackLifecycleOutcome {
     pub(super) withdraw_import: Option<super::link::wan::ImportScope>,
-    pub(crate) generation: u64,
     pub(super) operations: Vec<TrackLifecycleOperation>,
 }
 
-struct TrackLifecycleStager {
-    generation: u64,
-    operations: Vec<TrackLifecycleOperation>,
-}
-
-impl TrackLifecycleStager {
-    fn new(generation: u64) -> Self {
-        Self {
-            generation,
-            operations: Vec::new(),
-        }
-    }
-
+impl TrackLifecycleOutcome {
     fn participant(
         &mut self,
         topology: &TrackTopology,
@@ -146,14 +134,6 @@ impl TrackLifecycleStager {
                 lifetime: topology.lifetime(effect.publication_id()),
                 effect,
             });
-    }
-
-    fn finish(self) -> TrackLifecycleOutcome {
-        TrackLifecycleOutcome {
-            withdraw_import: None,
-            generation: self.generation,
-            operations: self.operations,
-        }
     }
 }
 
@@ -593,7 +573,7 @@ impl TrackLifecycle {
             return None;
         }
 
-        let mut stager = TrackLifecycleStager::new(self.next_generation());
+        let mut stager = TrackLifecycleOutcome::default();
         let withdraw_import = self.ingress_scope(identity);
         self.stage_track_removal(identity, registry, &mut stager);
 
@@ -618,7 +598,7 @@ impl TrackLifecycle {
         }
         Some(TrackLifecycleOutcome {
             withdraw_import,
-            ..stager.finish()
+            ..stager
         })
     }
 
@@ -1154,11 +1134,11 @@ impl TrackLifecycle {
 
         let mut outcomes = Vec::new();
         if !retiring.is_empty() {
-            let mut stager = TrackLifecycleStager::new(self.next_generation());
+            let mut stager = TrackLifecycleOutcome::default();
             for identity in retiring.iter().copied() {
                 self.stage_track_removal(identity, registry, &mut stager);
             }
-            outcomes.push(stager.finish());
+            outcomes.push(stager);
         }
 
         if let Some(connection) = connection {
@@ -1205,7 +1185,7 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         registry: &RoomRegistry,
     ) -> TrackLifecycleOutcome {
-        let mut stager = TrackLifecycleStager::new(self.next_generation());
+        let mut stager = TrackLifecycleOutcome::default();
         let desired = self.desired_state(identity, registry);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
@@ -1246,7 +1226,7 @@ impl TrackLifecycle {
         });
         TrackLifecycleOutcome {
             withdraw_import,
-            ..stager.finish()
+            ..stager
         }
     }
 
@@ -1388,13 +1368,13 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         desired: &DesiredTrackState,
         registry: &RoomRegistry,
-        stager: &mut TrackLifecycleStager,
+        stager: &mut TrackLifecycleOutcome,
     ) {
         let previous_candidates = self.candidates.get(&identity).cloned().unwrap_or_default();
         let previous_bindings = self.bindings.get(&identity).cloned().unwrap_or_default();
 
         // Remove active state before removing candidate state. Sort participant
-        // transitions so one semantic generation always compiles to one operation order.
+        // transitions so one reconciliation always compiles to one operation order.
         let previous = self.locations.get(&identity);
         let mut removed_bindings = previous_bindings
             .difference(&desired.bindings)
@@ -1475,7 +1455,7 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         registry: &RoomRegistry,
         desired: Option<&DesiredTrackState>,
-        stager: &mut TrackLifecycleStager,
+        stager: &mut TrackLifecycleOutcome,
     ) {
         let mut current = std::collections::BTreeSet::new();
         if let Some(desired) = desired {
@@ -1536,7 +1516,7 @@ impl TrackLifecycle {
         &self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
-        stager: &mut TrackLifecycleStager,
+        stager: &mut TrackLifecycleOutcome,
     ) {
         let Some(sources) = self
             .local_rtp_sources
@@ -1585,7 +1565,7 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         location: Option<&BoundParticipantLocation>,
         registry: &RoomRegistry,
-        stager: &mut TrackLifecycleStager,
+        stager: &mut TrackLifecycleOutcome,
         effect: ParticipantEffect,
     ) {
         let Some(location) = location.and_then(|location| {
@@ -1630,7 +1610,7 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         registry: &RoomRegistry,
-        stager: &mut TrackLifecycleStager,
+        stager: &mut TrackLifecycleOutcome,
     ) {
         self.stage_fabric_interests(identity, registry, None, stager);
         let locations = self.locations.remove(&identity).unwrap_or_default();
@@ -3464,7 +3444,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_publisher_retires_all_of_its_tracks_without_empty_generations() {
+    fn removing_a_publisher_retires_all_of_its_tracks_together() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let audio = publish_audio(&mut lifecycle, &registry, 1, 1).0;
         let video = track(TrackKind::Video, 1, 1, "video");
@@ -3496,7 +3476,7 @@ mod tests {
         assert_eq!(
             outcomes.len(),
             1,
-            "all retiring tracks share one removal generation"
+            "all retiring tracks share one removal outcome"
         );
         assert!(!lifecycle.topology.contains(audio));
         assert!(!lifecycle.topology.contains(video_identity));
@@ -3505,10 +3485,9 @@ mod tests {
     }
 
     #[test]
-    fn removing_unrelated_participant_emits_no_generation() {
+    fn removing_unrelated_participant_emits_no_changes() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let generation = lifecycle.generation;
 
         let outcomes = lifecycle.remove_participant(
             EndpointKey {
@@ -3518,7 +3497,6 @@ mod tests {
             &registry,
         );
         assert!(outcomes.is_empty());
-        assert_eq!(lifecycle.generation, generation);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3550,12 +3528,11 @@ mod tests {
     }
 
     #[test]
-    fn generation_advances_once_per_reconciled_track() {
+    fn subscription_reconciles_only_matching_tracks() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
         let video = track(TrackKind::Video, 1, 1, "video");
         let _ = lifecycle.publish(video, &registry).unwrap();
-        let before = lifecycle.generation;
 
         let outcomes = lifecycle.subscribe(
             room(1),
@@ -3566,8 +3543,6 @@ mod tests {
         );
 
         assert_eq!(outcomes.len(), 1);
-        assert_eq!(lifecycle.generation, before + 1);
-        assert_eq!(outcomes[0].generation, before + 1);
     }
 
     #[test]
@@ -3627,18 +3602,16 @@ mod tests {
     fn unsubscribing_a_missing_selector_is_a_true_noop() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let generation = lifecycle.generation;
 
         let outcomes =
             lifecycle.unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry);
 
         assert!(outcomes.is_empty());
-        assert_eq!(lifecycle.generation, generation);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
-    fn one_generation_orders_multiple_participant_transitions_by_participant_identity() {
+    fn one_reconciliation_orders_multiple_participant_transitions_by_participant_identity() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0), (3, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 

@@ -10,12 +10,6 @@ use crate::route::NodeTransportAddress;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PacketCutoff {
-    pub connection: ConnectionId,
-    pub reference: u64,
-}
-
 #[derive(Debug)]
 pub(crate) enum ShardUpdateOp {
     RemoveParticipant {
@@ -29,11 +23,9 @@ pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
     pub lifecycle: Vec<ShardUpdateOp>,
-    pub receipts: std::collections::VecDeque<(PacketCutoff, oneshot::Receiver<()>)>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
-    pub packet_cutoffs: Vec<(PacketCutoff, oneshot::Sender<()>)>,
 }
 
 impl ShardUpdate {
@@ -42,20 +34,14 @@ impl ShardUpdate {
             shard,
             generation,
             lifecycle: Vec::new(),
-            receipts: Default::default(),
 
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
-            packet_cutoffs: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.lifecycle.is_empty()
-            && self.receipts.is_empty()
-            && self.cutoff_acks.is_empty()
-            && self.endpoint_cutoffs.is_empty()
-            && self.packet_cutoffs.is_empty()
+        self.lifecycle.is_empty() && self.cutoff_acks.is_empty() && self.endpoint_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
@@ -76,22 +62,6 @@ pub(crate) struct ShardUpdateWriter {
 impl ShardUpdateWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    pub(crate) fn stage_packet_cutoff(
-        &mut self,
-        generation: u64,
-        cutoff: PacketCutoff,
-    ) -> oneshot::Receiver<()> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a packet cutoff must have its own shard generation");
-        }
-        let (tx, rx) = oneshot::channel();
-        commit.packet_cutoffs.push((cutoff, tx));
-        rx
     }
 
     pub(crate) fn stage_endpoint_cutoff(
@@ -132,18 +102,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a shard generation cannot mix lifecycle generations");
         }
         commit.lifecycle.push(op);
-    }
-
-    pub fn stage_receipt(&mut self, generation: u64, cutoff: PacketCutoff) -> oneshot::Sender<()> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("grant withdrawal must target its generation");
-        }
-        let (tx, rx) = oneshot::channel();
-        commit.receipts.push_back((cutoff, rx));
-        tx
     }
 
     pub fn publish(&mut self) -> Option<u64> {

@@ -414,7 +414,6 @@ impl DirectRtpFixture {
 
     pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {
         use crate::route::fabric::subscriber::Target;
-        use crate::shard_update::{PacketCutoff, new_shard_update};
         use pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty;
 
         assert!(self.authorizes(handoff));
@@ -463,23 +462,16 @@ impl DirectRtpFixture {
 
         let revoked = self.grants.replace(self.publication, &Default::default());
         assert!(revoked.closed[0].same_grant(&exact));
-        let key = PacketCutoff {
-            connection,
-            reference: receiver.unwrap_or(1),
+        let (done, mut retired) = oneshot::channel();
+        let revoke = |execution: &mut ShardExecution, grant, done| {
+            if let Some(reference) = receiver {
+                execution.fence_writer(connection, WriterFence::Revoke(grant, None));
+                execution.fence_writer(connection, WriterFence::Receiver(reference, done));
+            } else {
+                execution.fence_writer(connection, WriterFence::Revoke(grant, Some(done)));
+            }
         };
-        // Native disable can close its grant without requesting a physical receipt.
-        let mark_revocation = receiver.is_none().then_some(key);
-        let (mut updates, rx) = new_shard_update(shard);
-        let mut application = crate::shard::updates::ShardUpdateApplication::new(shard, rx);
-        for grant in revoked.closed {
-            let receipt = mark_revocation.map(|key| updates.stage_receipt(1, key));
-            execution.fence_writer(connection, WriterFence::Revoke(grant, receipt));
-        }
-        let mut applied = updates.stage_cutoff(1);
-        let mut retired = updates.stage_packet_cutoff(1, key);
-        updates.publish();
-        assert_eq!(application.apply(execution, 1), 1);
-        assert!(applied.try_recv().is_ok());
+        revoke(execution, revoked.closed.into_iter().next().unwrap(), done);
         assert!(!stop.is_cancelled());
         assert!(
             write
@@ -494,20 +486,14 @@ impl DirectRtpFixture {
         self.drive_fabric();
         let exact_successor = self.receiver().settle_direct_installs().next().unwrap();
         assert!(exact_successor.is_live());
-        let receipt = mark_revocation.map(|key| updates.stage_receipt(2, key));
-        self.execution
-            .fence_writer(connection, WriterFence::Revoke(exact, receipt));
-        let mut repeated = updates.stage_packet_cutoff(2, key);
-        let mut unrelated = updates.stage_packet_cutoff(
-            2,
-            PacketCutoff {
-                connection,
-                reference: if key.reference == 1 { 2 } else { 1 },
-            },
-        );
-        updates.publish();
+        let (again, mut repeated) = oneshot::channel();
         let execution = &mut self.execution;
-        assert_eq!(application.apply(execution, 1), 1);
+        revoke(execution, exact, again);
+        let (done, mut unrelated) = oneshot::channel();
+        execution.fence_writer(
+            connection,
+            WriterFence::Receiver(if receiver == Some(1) { 2 } else { 1 }, done),
+        );
         execution.poll_rtc(self.receiver, Instant::now());
         assert!(execution.udp_rx.try_recv().is_err());
         assert!(matches!(retired.try_recv(), Err(Empty)));
@@ -519,7 +505,6 @@ impl DirectRtpFixture {
         drained.send(()).unwrap();
         assert!(execution.registry.wake_for(self.receiver).take());
         execution.poll_rtc(self.receiver, now);
-        execution.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
         assert!(retired.try_recv().is_ok());
         assert!(repeated.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());

@@ -2436,55 +2436,31 @@ impl ControllerActor {
         source_room: ProjectRoomKey,
         publication: Option<crate::track::TrackMeta>,
     ) {
-        let Some(shard) = self
+        let Some(current) = self
             .core
             .registry
             .get_incarnation(participant, connection_id)
-            .and_then(|current| {
-                (current.scope.project == source_room.project
-                    && publication
-                        .as_ref()
-                        .is_none_or(|track| current.scope.joined_room() == Some(track.room))
-                    && self.native_connections.contains_key(&connection_id))
-                .then_some(current.transport.shard())
-            })
         else {
             return;
         };
-        let bytes = self
-            .updates
-            .len()
-            .saturating_mul(
-                std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                    .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>())
-                    .saturating_add(std::mem::size_of::<Fence>()),
-            )
-            .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
-            .saturating_add(std::mem::size_of::<NativeDeleteReply>());
-        #[derive(Clone, Copy)]
-        enum Fence {
-            None,
-            Applied,
-            Packet,
+        if current.scope.project != source_room.project
+            || publication
+                .as_ref()
+                .is_some_and(|track| current.scope.joined_room() != Some(track.room))
+        {
+            return;
         }
-        let packet = crate::shard_update::PacketCutoff {
-            connection: connection_id,
-            reference,
+        let Some(service) = self.native_connections.get_mut(&connection_id) else {
+            return;
         };
-        let mut acks = Vec::new();
-        let mut affected = Vec::new();
-        let admitted = reference != 0
-            && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
-            && !self
-                .updates
-                .iter()
-                .any(crate::shard_update::ShardUpdateWriter::is_closed)
-            && acks.try_reserve_exact(self.updates.len()).is_ok()
-            && affected.try_reserve_exact(self.updates.len()).is_ok();
-        if admitted {
-            affected.resize(self.updates.len(), Fence::None);
+        match service.handler.begin_cutoff(reference) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.finish_native_observation(connection_id, Err(error));
+                return;
+            }
         }
-        self.publish_staged();
         let receiver_cutoff = publication.is_none();
         let outcomes = if let Some(meta) = publication {
             let outcome = self.lifecycle.unpublish(
@@ -2507,45 +2483,30 @@ impl ControllerActor {
                 &self.core.registry,
             )
         };
-        let generation = outcomes
-            .last()
-            .map(|outcome| outcome.generation)
-            .unwrap_or_else(|| self.lifecycle.next_generation());
-        // On a repeat, topology can already be absent while a receiver still
-        // owns the exact writer. Ask for that resource's fence, not a fresh revoke.
-        let repeat = outcomes.is_empty();
-        if repeat {
-            affected.fill(Fence::Packet);
-        } else if receiver_cutoff
-            && let Some((_, owner)) = self.core.registry.get_connection(connection_id)
-            && owner.native_rtc
-            && let Some(touched) = affected.get_mut(owner.transport.shard().index())
-        {
-            // A disabled receiver can still have its exact TCP writer draining.
-            *touched = Fence::Packet;
-        }
+        let writers = if receiver_cutoff {
+            1
+        } else {
+            outcomes
+                .iter()
+                .flat_map(|outcome| &outcome.operations)
+                .filter(|op| matches!(op, TrackLifecycleOperation::Revoke(_)))
+                .count()
+        };
+        let bytes = writers
+            .saturating_mul(std::mem::size_of::<(
+                oneshot::Sender<()>,
+                oneshot::Receiver<()>,
+            )>())
+            .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
+            .saturating_add(std::mem::size_of::<NativeDeleteReply>());
+        let mut acks = Vec::new();
+        let admitted = reference != 0
+            && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
+            && acks.try_reserve_exact(writers).is_ok();
         for outcome in outcomes {
-            for op in &outcome.operations {
-                let Some((_, owner)) = self.core.registry.get_connection(op.connection()) else {
-                    continue;
-                };
-                if let Some(touched) = affected.get_mut(owner.transport.shard().index()) {
-                    if matches!(op, TrackLifecycleOperation::Revoke(_)) {
-                        *touched = Fence::Packet;
-                    } else if matches!(touched, Fence::None) {
-                        *touched = Fence::Applied;
-                    }
-                }
-            }
-            let last = outcome.generation == generation;
-            self.stage_lifecycle(outcome, Some(packet));
-            if !last {
-                self.publish_staged();
-            }
+            self.stage_lifecycle(outcome, (admitted && !receiver_cutoff).then_some(&mut acks));
         }
         if !admitted {
-            // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
-            self.publish_staged();
             self.release_deletion(NativeDeletionCompletion {
                 bytes: 0,
                 ownership: None,
@@ -2558,24 +2519,16 @@ impl ControllerActor {
             });
             return;
         }
-        if let Some(touched) = affected.get_mut(shard.index())
-            && matches!(touched, Fence::None)
-        {
-            *touched = Fence::Applied;
-        }
-        for (index, fence) in affected.into_iter().enumerate() {
-            let Some(writer) = self.updates.get_mut(index) else {
-                continue;
-            };
-            acks.push(match fence {
-                Fence::None => continue,
-                Fence::Applied => writer.stage_cutoff(generation),
-                Fence::Packet => writer.stage_packet_cutoff(generation, packet),
-            });
-            self.mark_update_touched(ShardId::new(index));
+        if receiver_cutoff {
+            // A disabled receiver may already have withdrawn its grant. Fence the
+            // exact physical writer after all withdrawals on the same endpoint FIFO.
+            let (tx, rx) = oneshot::channel();
+            acks.push(rx);
+            if let Some(control) = self.core.registry.control(connection_id) {
+                control.offer(EndpointChange::Fence(WriterFence::Receiver(reference, tx)));
+            }
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
-        self.publish_staged();
         let completed = self.deletion_tx.clone();
         pulsebeam_runtime::task::spawn(complete_native_delete(
             acks,
@@ -2828,7 +2781,7 @@ impl ControllerActor {
     fn stage_lifecycle(
         &mut self,
         outcome: TrackLifecycleOutcome,
-        cutoff: Option<crate::shard_update::PacketCutoff>,
+        mut receipts: Option<&mut Vec<oneshot::Receiver<()>>>,
     ) {
         if let Some(scope) = outcome.withdraw_import
             && let Some(links) = &mut self.links
@@ -2836,15 +2789,14 @@ impl ControllerActor {
             links.withdraw_import(scope);
         }
         for operation in outcome.operations {
-            self.stage_operation(outcome.generation, operation, cutoff);
+            self.stage_operation(operation, receipts.as_deref_mut());
         }
     }
 
     fn stage_operation(
         &mut self,
-        generation: u64,
         op: TrackLifecycleOperation,
-        cutoff: Option<crate::shard_update::PacketCutoff>,
+        receipts: Option<&mut Vec<oneshot::Receiver<()>>>,
     ) {
         let connection = op.connection();
         let Some(control) = self.core.registry.control(connection) else {
@@ -2870,23 +2822,12 @@ impl ControllerActor {
                 } => EndpointChange::install(grant, source, selected_encoding),
                 TrackLifecycleOperation::Revoke(grant) => {
                     debug_assert!(!grant.is_live());
-                    if let Some(cutoff) = cutoff {
-                        let Some((_, owner)) = self.core.registry.get_connection(connection) else {
-                            return;
-                        };
-                        let shard = owner.transport.shard();
-                        let Some(writer) = self.updates.get_mut(shard.index()) else {
-                            pulsebeam_runtime::fatal!("installed endpoint has no writer");
-                        };
-                        let receipt = writer.stage_receipt(generation, cutoff);
-                        control.offer(EndpointChange::Fence(WriterFence::Revoke(
-                            grant,
-                            Some(receipt),
-                        )));
-                        self.mark_update_touched(shard);
-                        return;
-                    }
-                    EndpointChange::Fence(WriterFence::Revoke(grant, None))
+                    let done = receipts.map(|receipts| {
+                        let (tx, rx) = oneshot::channel();
+                        receipts.push(rx);
+                        tx
+                    });
+                    EndpointChange::Fence(WriterFence::Revoke(grant, done))
                 }
             };
         control.offer(change);
@@ -2894,7 +2835,6 @@ impl ControllerActor {
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         self.stage_lifecycle(outcome, None);
-        self.publish_staged();
     }
 
     fn stage_peer_wan_live_receive(
@@ -6529,15 +6469,8 @@ mod replacement_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn owned_publication_cutoff_waits_for_only_affected_shards_and_fences_replacements() {
+    async fn owned_cutoff_waits_only_for_exact_endpoint_writers() {
         let mut actor = actor_with_shards(3);
-        actor.updates.clear();
-        let mut receivers = Vec::new();
-        for index in 0..3 {
-            let (writer, receiver) = new_shard_update(ShardId::new(index));
-            actor.updates.push(writer);
-            receivers.push(receiver);
-        }
         let room_id = RoomId::new("owned-cutoff").unwrap();
         let publisher = crate::entity::fixture_participant_id();
         let subscriber = crate::entity::fixture_participant_id();
@@ -6603,9 +6536,6 @@ mod replacement_tests {
             },
         ));
         actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(first.clone())));
-        for receiver in &mut receivers {
-            while receiver.try_recv().is_ok() {}
-        }
         let control = actor.native_connections.remove(&connection_id(1)).unwrap();
         actor.handle_shard_event((
             connection_id(1),
@@ -6624,17 +6554,7 @@ mod replacement_tests {
             },
         ));
         assert!(actor.deletion_bytes > 0);
-        let mut origin = receivers[0].try_recv().unwrap();
-        let mut destination = receivers[1].try_recv().unwrap();
-        assert!(receivers[2].try_recv().is_err());
-        assert_eq!(origin.generation, destination.generation);
-        for ack in origin.cutoff_acks.drain(..) {
-            ack.send(()).unwrap();
-        }
-        assert!(destination.cutoff_acks.is_empty());
-        let (packet, drained) = destination.packet_cutoffs.pop().unwrap();
-        let (key, mut receipt) = destination.receipts.pop_front().unwrap();
-        assert_eq!(key, packet);
+        let credit = actor.deletion_bytes;
         let (grant, done) = subscriber_input
             .changes()
             .find_map(|change| match change {
@@ -6646,12 +6566,6 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(grant.connection(), connection_id(3));
         assert!(!grant.is_live());
-        assert!(matches!(
-            receipt.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        done.send(()).unwrap();
-        receipt.try_recv().unwrap();
         actor.handle_shard_event((
             connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
@@ -6659,24 +6573,17 @@ mod replacement_tests {
                 reference: 1,
             },
         ));
-        let mut repeated = None;
-        for (index, receiver) in receivers.iter_mut().enumerate() {
-            let mut update = receiver.try_recv().unwrap();
-            assert!(update.cutoff_acks.is_empty());
-            let (key, ack) = update.packet_cutoffs.pop().unwrap();
-            assert_eq!(key, packet);
-            if index == 1 {
-                repeated = Some(ack);
-            } else {
-                ack.send(()).unwrap();
-            }
-        }
+        assert_eq!(actor.deletion_bytes, credit);
+        assert!(
+            subscriber_input
+                .changes()
+                .all(|change| !matches!(change, EndpointChange::Fence(_)))
+        );
         pulsebeam_runtime::task::yield_now().await;
         assert!(actor.deletion_rx.try_recv().is_err());
 
-        drained.send(()).unwrap();
-        repeated.unwrap().send(()).unwrap();
-        for _ in 0..4 {
+        done.send(()).unwrap();
+        for _ in 0..2 {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
@@ -6709,9 +6616,6 @@ mod replacement_tests {
                 },
             },
         ));
-        for receiver in &mut receivers {
-            while receiver.try_recv().is_ok() {}
-        }
         actor.handle_shard_event((
             connection_id(3),
             ShardEvent::OwnedSubscriptionRemoved {
@@ -6720,15 +6624,16 @@ mod replacement_tests {
                 reference: 2,
             },
         ));
-        assert!(receivers[0].try_recv().is_err());
-        let mut destination = receivers[1].try_recv().unwrap();
-        assert!(receivers[2].try_recv().is_err());
-        assert_eq!(destination.packet_cutoffs.len(), 1);
+        let done = subscriber_input
+            .changes()
+            .find_map(|change| match change {
+                EndpointChange::Fence(WriterFence::Receiver(2, done)) => Some(done),
+                _ => None,
+            })
+            .unwrap();
         pulsebeam_runtime::task::yield_now().await;
         assert!(actor.deletion_rx.try_recv().is_err());
-        for (_, ack) in destination.packet_cutoffs.drain(..) {
-            ack.send(()).unwrap();
-        }
+        done.send(()).unwrap();
         for _ in 0..2 {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
@@ -6746,9 +6651,6 @@ mod replacement_tests {
             connection_id(1),
             ShardEvent::TrackUnpublished(received.meta().clone()),
         ));
-        for receiver in &mut receivers {
-            while receiver.try_recv().is_ok() {}
-        }
 
         let rejected = make_track(3);
         actor.handle_shard_event((
@@ -6786,15 +6688,9 @@ mod replacement_tests {
                 .is_none()
         );
         actor.deletion_bytes = 0;
-        for receiver in &mut receivers {
-            while receiver.try_recv().is_ok() {}
-        }
 
         let second = make_track(5);
         actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(second.clone())));
-        for receiver in &mut receivers {
-            while receiver.try_recv().is_ok() {}
-        }
         actor.handle_shard_event((
             connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
@@ -6816,11 +6712,9 @@ mod replacement_tests {
                 SignalingProtocol::State,
             )
             .unwrap();
-        for receiver in &mut receivers {
-            while let Ok(mut update) = receiver.try_recv() {
-                for ack in update.cutoff_acks.drain(..) {
-                    ack.send(()).unwrap();
-                }
+        for change in subscriber_input.changes() {
+            if let EndpointChange::Fence(WriterFence::Revoke(_, Some(done))) = change {
+                done.send(()).unwrap();
             }
         }
         for _ in 0..2 {

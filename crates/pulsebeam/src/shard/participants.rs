@@ -32,12 +32,6 @@ pub(crate) enum WriterFence {
 }
 
 impl WriterFence {
-    pub(super) fn finish(self) {
-        if let Self::Revoke(_, Some(tx)) | Self::Receiver(_, tx) = self {
-            let _ = tx.send(());
-        }
-    }
-
     pub(super) fn apply(self, writes: &mut crate::participant::transport::Writes) {
         match self {
             Self::Revoke(grant, drained) => {
@@ -121,20 +115,12 @@ type Drain = pulsebeam_runtime::rt::Retirement<
 pub(super) enum Closing {
     Stopping {
         returned: oneshot::Receiver<crate::participant::transport::Writes>,
-        writers: Vec<WriterFence>,
         waiters: Vec<oneshot::Sender<()>>,
     },
     Draining(Box<Drain>),
 }
 
 impl Closing {
-    pub(super) fn fence_writer(&mut self, fence: WriterFence) {
-        match self {
-            Self::Stopping { writers, .. } => writers.push(fence),
-            Self::Draining(drain) => fence.apply(drain.writes()),
-        }
-    }
-
     pub(super) fn fence(&mut self, ack: oneshot::Sender<()>) {
         match self {
             Self::Stopping { waiters, .. } => waiters.push(ack),
@@ -143,12 +129,7 @@ impl Closing {
     }
 
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        if let Self::Stopping {
-            returned,
-            writers,
-            waiters,
-        } = self
-        {
+        if let Self::Stopping { returned, waiters } = self {
             let std::task::Poll::Ready(result) = std::pin::Pin::new(returned).poll(cx) else {
                 return false;
             };
@@ -157,9 +138,6 @@ impl Closing {
                     pulsebeam_runtime::fatal!("endpoint lost its outstanding writes")
                 })
                 .retire();
-            for fence in writers.drain(..) {
-                fence.apply(drain.writes());
-            }
             for ack in waiters.drain(..) {
                 drain.fence(ack);
             }
@@ -237,18 +215,18 @@ impl ParticipantRegistry {
         Some(input)
     }
 
+    #[cfg(test)]
     pub(super) fn change(
         &mut self,
         connection: ConnectionId,
         change: EndpointChange,
-        #[cfg(test)] events: &mut std::collections::VecDeque<ShardEvent>,
+        events: &mut std::collections::VecDeque<ShardEvent>,
     ) -> bool {
         let Some(meta) = self.participants.get_mut(&connection) else {
             return false;
         };
         match &mut meta.owner {
             Owner::Launched(port) => port.control.offer(change),
-            #[cfg(test)]
             Owner::Captured(owner, _) => change.apply(owner, events),
         }
         true
@@ -288,7 +266,6 @@ impl ParticipantRegistry {
         };
         Some(Closing::Stopping {
             returned,
-            writers: Vec::new(),
             waiters: Vec::new(),
         })
     }

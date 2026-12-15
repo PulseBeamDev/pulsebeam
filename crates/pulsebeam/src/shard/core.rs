@@ -6,10 +6,7 @@ use crate::participant::batcher::{Handoff, TcpFrame};
 use pulsebeam_queue as mailbox;
 #[cfg(test)]
 use pulsebeam_runtime::time::Instant;
-use pulsebeam_runtime::{
-    net,
-    sync::{FuturesUnordered, oneshot},
-};
+use pulsebeam_runtime::{net, sync::oneshot};
 use std::collections::HashMap;
 use std::task::Context;
 
@@ -17,16 +14,17 @@ use crate::clock::WallAnchor;
 #[cfg(test)]
 use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
-use crate::shard_update::PacketCutoff;
 use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
     shard::{
-        participants::{Closing, EndpointChange, ParticipantRegistry, WriterFence},
+        participants::{Closing, ParticipantRegistry},
         updates::ShardUpdateApplication,
     },
 };
 
 use super::demux::Demuxer;
+#[cfg(test)]
+use super::participants::{EndpointChange, WriterFence};
 use super::worker::{ShardCommand, ShardFrame};
 
 pub(crate) struct ShardCore {
@@ -34,38 +32,11 @@ pub(crate) struct ShardCore {
     updates: ShardUpdateApplication,
 }
 
-#[derive(Default)]
-struct PacketDrain {
-    pending: usize,
-    failed: bool,
-    completed: Vec<oneshot::Sender<()>>,
-}
-
-struct PacketFence {
-    key: PacketCutoff,
-    receipt: oneshot::Receiver<()>,
-}
-
-impl Future for PacketFence {
-    type Output = (PacketCutoff, bool);
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.receipt)
-            .poll(cx)
-            .map(|outcome| (self.key, outcome.is_ok()))
-    }
-}
-
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     socket: Demuxer,
     registry: ParticipantRegistry,
     retiring: HashMap<ConnectionId, Closing>,
-    packet_drains: HashMap<PacketCutoff, PacketDrain>,
-    packet_fences: FuturesUnordered<PacketFence>,
     #[cfg(test)]
     events: std::collections::VecDeque<ShardEvent>,
     udp_tx: pulsebeam_queue::Sender<UdpWork>,
@@ -195,8 +166,6 @@ impl ShardExecution {
             registry: ParticipantRegistry::new(shard_id),
             socket: Demuxer::for_node(0, 0, shard_count),
             retiring: HashMap::new(),
-            packet_drains: Default::default(),
-            packet_fences: FuturesUnordered::new(),
             #[cfg(test)]
             events: std::collections::VecDeque::new(),
             wall,
@@ -220,30 +189,6 @@ impl ShardExecution {
 
     fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        use futures_lite::Stream;
-        for _ in 0..super::worker::SHARD_UPDATE_OP_BUDGET {
-            let std::task::Poll::Ready(Some((key, ok))) =
-                std::pin::Pin::new(&mut self.packet_fences).poll_next(cx)
-            else {
-                break;
-            };
-            progressed = true;
-            if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                self.packet_drains.entry(key)
-            {
-                let drain = entry.get_mut();
-                drain.failed |= !ok;
-                drain.pending = drain.pending.saturating_sub(1);
-                if drain.pending == 0 {
-                    let drain = entry.remove();
-                    if !drain.failed {
-                        for ack in drain.completed {
-                            let _ = ack.send(());
-                        }
-                    }
-                }
-            }
-        }
         for (_, retirement) in self
             .retiring
             .extract_if(|_, retirement| retirement.poll(cx))
@@ -257,35 +202,12 @@ impl ShardExecution {
         progressed
     }
 
-    pub(super) fn fence_packet_writers(
-        &mut self,
-        cutoff: PacketCutoff,
-        completed: oneshot::Sender<()>,
-    ) {
-        if let Some(drain) = self.packet_drains.get_mut(&cutoff) {
-            drain.completed.push(completed);
-            return;
-        }
-        // A receiver can have been disabled before its physical cutoff was requested.
-        self.fence_writer(
-            cutoff.connection,
-            WriterFence::Receiver(cutoff.reference, completed),
-        );
-    }
-
+    #[cfg(test)]
     fn fence_writer(&mut self, connection: ConnectionId, fence: WriterFence) {
-        if self.registry.contains(connection) {
-            self.registry.change(
-                connection,
-                EndpointChange::Fence(fence),
-                #[cfg(test)]
-                &mut self.events,
-            );
-        } else if let Some(retiring) = self.retiring.get_mut(&connection) {
-            retiring.fence_writer(fence);
-        } else {
-            fence.finish();
-        }
+        assert!(
+            self.registry
+                .change(connection, EndpointChange::Fence(fence), &mut self.events)
+        );
     }
 
     pub(super) fn apply_lifecycle_op(&mut self, op: crate::shard_update::ShardUpdateOp) {
@@ -318,11 +240,6 @@ impl ShardExecution {
         )
     }
 
-    pub(super) fn await_writer(&mut self, key: PacketCutoff, receipt: oneshot::Receiver<()>) {
-        let drain = self.packet_drains.entry(key).or_default();
-        drain.pending = drain.pending.saturating_add(1);
-        self.packet_fences.push(PacketFence { key, receipt });
-    }
     fn deliver_udp(&mut self, frame: ShardFrame) {
         let ShardFrame {
             batch,
@@ -836,75 +753,5 @@ mod wrong_owner_tests {
             assert!(core.execution.registry.contains(other_connection));
             assert!(core.execution.registry.contains(replacement_id));
         });
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn grant_cutoff_waits_for_all_writer_receipts_across_turns() {
-        let shard = ShardId::new(0);
-        let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-        let connection = crate::entity::ConnectionId::new();
-        let key = PacketCutoff {
-            connection,
-            reference: 1,
-        };
-        let mut receipts = Vec::new();
-        for _ in 0..=crate::shard::worker::SHARD_UPDATE_OP_BUDGET {
-            receipts.push(writer.stage_receipt(1, key));
-        }
-        let mut retirement = writer.stage_packet_cutoff(1, key);
-        assert_eq!(writer.publish(), Some(1));
-
-        assert_eq!(core.apply_updates(1), 0);
-        assert!(matches!(
-            retirement.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        // No later generation or packet is needed to drive the next slice.
-        assert_eq!(
-            futures_lite::future::poll_once(core.update_readable()).await,
-            Some(true)
-        );
-
-        let mut cutoff = writer.stage_cutoff(2);
-        assert_eq!(writer.publish(), Some(2));
-        assert!(matches!(
-            cutoff.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
-        ));
-
-        assert_eq!(core.apply_updates(1), 1);
-        assert!(matches!(
-            retirement.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        for tx in receipts {
-            tx.send(()).unwrap();
-        }
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(core.execution.poll_retirements(&mut cx));
-        assert!(matches!(
-            retirement.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        std::future::poll_fn(|cx| {
-            if core.poll_retirements(cx) {
-                cx.waker().wake_by_ref();
-            }
-            std::pin::Pin::new(&mut retirement).poll(cx)
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            cutoff.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(cutoff.await, Ok(()));
     }
 }
