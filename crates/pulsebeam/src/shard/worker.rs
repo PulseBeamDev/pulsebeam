@@ -175,7 +175,6 @@ pub(crate) enum ShardEvent {
         encoding: crate::route::fabric::RtpSourceEncoding,
         source: crate::fabric::Source,
     },
-    DirectRtpMatchSettled(crate::fabric::InstallReport),
     TransportAuthenticated {
         flow: super::demux::UdpFlow,
         source_shard: ShardId,

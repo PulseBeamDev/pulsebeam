@@ -160,7 +160,7 @@ pub struct ServiceLauncher {
 
 #[derive(Clone)]
 enum LaunchTarget {
-    Local(mpsc::Sender<LocalStart>),
+    Local(usize, mpsc::Sender<LocalStart>),
     #[cfg(not(feature = "sim"))]
     Worker(mpsc::Sender<Command>),
 }
@@ -195,13 +195,13 @@ impl ServiceLauncher {
                     .map_err(|_| io::Error::other("service identity exhausted"))
             };
             match &worker.target {
-                LaunchTarget::Local(commands) => {
+                LaunchTarget::Local(index, commands) => {
                     let Ok(permit) = commands.try_reserve() else {
                         continue;
                     };
                     let id = allocate()?;
                     let mut service = service;
-                    service.placed(id, 0);
+                    service.placed(id, *index);
                     permit.send((
                         Box::new(move || Box::pin(ManagedService::without_socket(service))),
                         slot,
@@ -808,7 +808,7 @@ impl DataExecutor {
                 ServiceLauncher {
                     slots: std::sync::Arc::new(Semaphore::new(local_capacity)),
                     ids: self.scoped_ids.clone(),
-                    target: LaunchTarget::Local(starts),
+                    target: LaunchTarget::Local(worker, starts),
                 }
             })
             .clone())
@@ -875,7 +875,11 @@ impl DataExecutor {
     }
 
     pub fn worker_count(&self) -> usize {
-        self.workers.len().max(1)
+        if self.config.is_current_runtime() {
+            self.config.workers
+        } else {
+            self.workers.len()
+        }
     }
 
     pub fn migration_handle(&self) -> Option<MigrationHandle> {

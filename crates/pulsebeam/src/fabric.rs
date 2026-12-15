@@ -231,6 +231,8 @@ impl Control {
             lifecycle,
         };
         let driver = Driver {
+            #[cfg(feature = "sim")]
+            worker: self.preferred,
             affinity: self.affinity,
             packets,
             changes,
@@ -309,6 +311,8 @@ impl Control {
         lifecycle
             .queue
             .try_send(Change::Install(Installed::Endpoint {
+                #[cfg(feature = "sim")]
+                receiver_worker: self.preferred,
                 authority: authority.clone(),
                 out: sink.out.clone(),
             }))
@@ -1054,12 +1058,6 @@ impl WritePermit {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct InstallReport {
-    pub authority: Match,
-    pub state: InstallState,
-}
-
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstallState {
@@ -1481,6 +1479,8 @@ impl Drop for LinkBranch {
 
 enum Installed {
     Endpoint {
+        #[cfg(feature = "sim")]
+        receiver_worker: usize,
         authority: Match,
         out: Sender<Delivery>,
     },
@@ -1573,7 +1573,7 @@ impl Fanout {
             *budget = budget.saturating_sub(1);
             self.through = ordinal;
             let (authority, out) = match route {
-                Installed::Endpoint { authority, out } => (authority, out),
+                Installed::Endpoint { authority, out, .. } => (authority, out),
                 Installed::Link(branch) => {
                     if self.fills_hole && !matches!(branch.projection, LinkProjection::Whole) {
                         continue;
@@ -1688,6 +1688,8 @@ struct Held {
 }
 
 pub(crate) struct Driver {
+    #[cfg(feature = "sim")]
+    worker: usize,
     affinity: Option<usize>,
     packets: Receiver<Ingress>,
     held: BTreeMap<((SourceKey, InputDomain), u64), Held>,
@@ -1790,6 +1792,21 @@ impl Driver {
         self.frontier = ordinal;
         if !installed.activate(ordinal) {
             publication.remove(ordinal, &mut self.branches);
+        } else {
+            #[cfg(feature = "sim")]
+            if let Installed::Endpoint {
+                receiver_worker,
+                authority,
+                ..
+            } = installed
+                && !authority.source().is_imported()
+            {
+                crate::sim_metrics::record_routing_counter(if *receiver_worker == self.worker {
+                    "direct_match_same_owner"
+                } else {
+                    "direct_match_split_owners"
+                });
+            }
         }
     }
 
@@ -2005,6 +2022,10 @@ impl Service for Driver {
     const KIND: pulsebeam_runtime::rt::ServiceKind =
         pulsebeam_runtime::rt::ServiceKind::Publication;
 
+    #[cfg(feature = "sim")]
+    fn placed(&mut self, _id: usize, worker: usize) {
+        self.worker = worker;
+    }
     fn affinity(&self) -> Option<usize> {
         self.affinity
     }

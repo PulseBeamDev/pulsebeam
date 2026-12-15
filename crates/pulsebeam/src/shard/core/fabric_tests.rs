@@ -483,12 +483,7 @@ impl DirectRtpFixture {
 
         self.set_receivers(&[receiver]);
         self.drive_fabric();
-        let exact_successor = self
-            .receiver()
-            .take_direct_install_reports()
-            .next()
-            .unwrap()
-            .authority;
+        let exact_successor = self.receiver().settle_direct_installs().next().unwrap();
         assert!(exact_successor.is_live());
         updates.stage_revoke(2, exact, mark_revocation);
         let mut repeated = updates.stage_packet_cutoff(2, key);

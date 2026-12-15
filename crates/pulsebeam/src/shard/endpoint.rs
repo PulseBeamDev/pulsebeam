@@ -90,7 +90,6 @@ pub(super) fn turn(
 ) -> Option<Instant> {
     let mut sink = PipelineSinkRef::new(events, owner);
     let turn = owner.turn(now, &mut sink);
-    events.extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
     turn.udp.offer(udp);
     turn.deadline
 }

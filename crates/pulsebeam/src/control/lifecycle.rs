@@ -283,6 +283,7 @@ impl TrackLifecycle {
         self.fabric_subscribers.viewers(publication)
     }
 
+    #[cfg(test)]
     pub(super) fn is_current_fabric_grant(
         &self,
         grant: &crate::route::fabric::subscriber::Subscriber,
@@ -292,20 +293,6 @@ impl TrackLifecycle {
                 .fabric_subscribers
                 .get(grant.publication(), grant.target())
                 .is_some_and(|current| current.same_grant(grant))
-    }
-
-    #[cfg(feature = "sim")]
-    pub(super) fn matched_source(&self, authority: &crate::fabric::Match) -> Option<&Track> {
-        // Placement is observed at settlement, not on packet turns. WHEP need not
-        // join the source room, so identify the installed source by its capability.
-        let grant = authority.grant();
-        let (identity, _) = self.local_rtp_sources.iter().find(|(identity, sources)| {
-            identity.publication_id == grant.publication()
-                && sources
-                    .iter()
-                    .any(|source| authority.covers(&source.capability, grant))
-        })?;
-        self.topology.track(*identity)
     }
 
     pub(super) fn set_local_rtp_source_ready(

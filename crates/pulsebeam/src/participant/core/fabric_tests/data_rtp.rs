@@ -234,7 +234,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         grant,
     ));
     turn();
-    assert_eq!(owner.take_direct_install_reports().count(), 1);
+    assert_eq!(owner.settle_direct_installs().count(), 1);
     assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_some());
     owner.update_downstream_allocations(peer.clock.monotonic);
     let output = VideoOutput::Sctp(DataChannelId::from_value(sid.get()));

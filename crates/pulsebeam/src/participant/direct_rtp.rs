@@ -10,7 +10,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     entity::PublicationKey,
-    fabric::{Delivery, InstallReport, InstallState, Match, Sink, Subscriber},
+    fabric::{Delivery, InstallState, Match, Sink, Subscriber},
     media::Mid,
     rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection, timeline},
 };
@@ -24,6 +24,7 @@ pub(super) struct Inbox {
     pub(super) sink: Sink,
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
+    settling: bool,
     held: Option<Delivery>,
     pictures: BTreeMap<VideoOutput, selected::Picture>,
     wake: Waker,
@@ -264,6 +265,7 @@ impl Inbox {
             sink,
             subscriber,
             bindings: BTreeMap::new(),
+            settling: false,
             held: None,
             pictures: BTreeMap::new(),
             wake,
@@ -334,21 +336,27 @@ impl Inbox {
     }
 
     pub(super) fn install(&mut self, binding: Binding) {
+        self.settling = true;
         self.bindings.insert(binding.authority.id(), binding);
     }
 
-    pub(super) fn take_install_reports(&mut self) -> impl Iterator<Item = InstallReport> + '_ {
-        self.bindings.values_mut().filter_map(|binding| {
-            let state = binding.authority.install_state();
-            if binding.reported || state == InstallState::Pending {
-                return None;
+    pub(super) fn settled(&mut self) -> Vec<Match> {
+        let mut settled = Vec::new();
+        if std::mem::take(&mut self.settling) {
+            for binding in self
+                .bindings
+                .values_mut()
+                .filter(|binding| !binding.reported)
+            {
+                if binding.authority.install_state() == InstallState::Pending {
+                    self.settling = true;
+                } else {
+                    binding.reported = true;
+                    settled.push(binding.authority.clone());
+                }
             }
-            binding.reported = true;
-            Some(InstallReport {
-                authority: binding.authority.clone(),
-                state,
-            })
-        })
+        }
+        settled
     }
 
     pub(super) fn reset_selection(&mut self, id: NonZeroU64) -> Option<MediaScope> {

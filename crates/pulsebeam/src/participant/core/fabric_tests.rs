@@ -973,14 +973,13 @@ fn exercise_direct_data_match(
         crate::participant::DirectInput::Link,
         grant.clone(),
     ));
-    assert_eq!(shard.receiver().take_direct_install_reports().count(), 0);
+    assert_eq!(shard.receiver().settle_direct_installs().count(), 0);
     turn();
-    let report = shard
-        .receiver()
-        .take_direct_install_reports()
-        .next()
-        .unwrap();
-    assert_eq!(report.state, crate::fabric::InstallState::Installed);
+    let report = shard.receiver().settle_direct_installs().next().unwrap();
+    assert_eq!(
+        report.install_state(),
+        crate::fabric::InstallState::Installed
+    );
     let installed = fabric_confirmation(subscriber_control, shard.receiver(), Some(track))
         .expect("the exact match acknowledges the prepared subscription");
     assert_eq!(installed.publication_id, id.as_str());
@@ -1059,7 +1058,7 @@ fn exercise_direct_data_match(
     shard
         .receiver()
         .drain_direct_rtp(subscriber.clock.monotonic);
-    assert!(!report.authority.is_live());
+    assert!(!report.is_live());
     let retire = subscriber_control.retirement_command(reference).unwrap();
     shard.receiver().retire_closed_direct_rtp(&grant);
     subscriber_control.command(retire);
@@ -3116,19 +3115,17 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     assert!(fabric_confirmation(&mut control, path.receiver(), Some(&source)).is_none());
     let expected = [Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)];
     path.set_receivers(&expected);
-    assert!(
-        path.receiver()
-            .take_direct_install_reports()
-            .next()
-            .is_none()
-    );
+    assert!(path.receiver().settle_direct_installs().next().is_none());
     path.drive_fabric();
     let installed: Vec<_> = path
         .receiver()
-        .take_direct_install_reports()
+        .settle_direct_installs()
         .map(|report| {
-            assert_eq!(report.state, crate::fabric::InstallState::Installed);
-            report.authority.grant().target().receiver
+            assert_eq!(
+                report.install_state(),
+                crate::fabric::InstallState::Installed
+            );
+            report.grant().target().receiver
         })
         .collect();
     assert_eq!(installed, expected);
@@ -3445,10 +3442,10 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         path.drive_fabric();
         assert_eq!(
             path.receiver()
-                .take_direct_install_reports()
+                .settle_direct_installs()
                 .next()
                 .unwrap()
-                .state,
+                .install_state(),
             crate::fabric::InstallState::Installed
         );
         let live = fabric_confirmation(&mut rx_control, path.receiver(), Some(&source)).unwrap();
@@ -3957,30 +3954,20 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
             publication,
         } = direct_whip_video(Profile::H264);
         path.install();
-        assert!(
-            path.receiver()
-                .take_direct_install_reports()
-                .next()
-                .is_none()
-        );
+        assert!(path.receiver().settle_direct_installs().next().is_none());
         path.drive_fabric();
         let report = path
             .receiver()
-            .take_direct_install_reports()
+            .settle_direct_installs()
             .next()
             .expect("cold install reports before any packet delivery");
-        assert_eq!(report.state, crate::fabric::InstallState::Installed);
-        assert_eq!(report.authority.grant().publication(), publication);
         assert_eq!(
-            report.authority.grant().connection(),
-            path.receiver().connection_id
+            report.install_state(),
+            crate::fabric::InstallState::Installed
         );
-        assert!(
-            path.receiver()
-                .take_direct_install_reports()
-                .next()
-                .is_none()
-        );
+        assert_eq!(report.grant().publication(), publication);
+        assert_eq!(report.grant().connection(), path.receiver().connection_id);
+        assert!(path.receiver().settle_direct_installs().next().is_none());
         let at = tx.clock.monotonic.max(pair.clock.monotonic);
         assert!(
             path.origin.poll_refresh(at),

@@ -353,7 +353,6 @@ pub struct Connection {
 pub(crate) struct EndpointTurn {
     pub(crate) udp: UdpWork,
     pub(crate) deadline: Option<Instant>,
-    pub(crate) installs: std::vec::IntoIter<crate::fabric::InstallReport>,
 }
 
 pub(crate) enum DirectInput {
@@ -705,10 +704,10 @@ impl Connection {
     pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
         self.observe_native_authority();
         self.poll_publisher_requests(now);
+        drop(self.settle_direct_installs());
         let mut turn = EndpointTurn {
             udp: UdpWork::default(),
             deadline: None,
-            installs: self.take_direct_install_reports(),
         };
         self.poll_tcp_receipt();
         if self.transport.writes.frame_pending() {
@@ -1247,18 +1246,16 @@ impl Connection {
                 })
     }
 
-    pub(crate) fn take_direct_install_reports(
-        &mut self,
-    ) -> std::vec::IntoIter<crate::fabric::InstallReport> {
-        let reports: Vec<_> = self
+    pub(crate) fn settle_direct_installs(&mut self) -> std::vec::IntoIter<crate::fabric::Match> {
+        let settled = self
             .direct_rtp
-            .iter_mut()
-            .flat_map(super::direct_rtp::Inbox::take_install_reports)
-            .collect();
-        for report in &reports {
-            self.update_direct_native_receiver(&report.authority, report.authority.is_live());
+            .as_mut()
+            .map(super::direct_rtp::Inbox::settled)
+            .unwrap_or_default();
+        for authority in &settled {
+            self.update_direct_native_receiver(authority, authority.is_live());
         }
-        reports.into_iter()
+        settled.into_iter()
     }
 
     pub(crate) fn drain_direct_rtp(&mut self, now: Instant) -> Option<Instant> {
