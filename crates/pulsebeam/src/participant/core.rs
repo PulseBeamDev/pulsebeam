@@ -333,7 +333,7 @@ pub struct Connection {
     disconnect_reason: Option<DisconnectReason>,
     native_handoff: Option<EndpointHandoff>,
     native_terminal: bool,
-    web_resource_channel: Option<crate::media::ChannelId>,
+    web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
     web_resource_sequence: u16,
     authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     authorization_revision: u64,
@@ -1845,27 +1845,23 @@ impl Connection {
                 .downstream
                 .update_bitrate(now, crate::bitrate::Bitrate::from(available.as_bps())),
             Event::DataChannel(DataChannelEvent::Opened {
-                channel: cid,
-                config: cfg,
+                installation,
+                config,
             }) => {
-                if let Some(channel) = self
-                    .negotiated
-                    .web_resource_channel
-                    .as_ref()
-                    .filter(|channel| channel.id == Some(cid))
-                {
-                    if super::signaling::matches_resource_channel(channel, cfg) {
-                        self.web_resource_channel = Some(cid);
+                if self.negotiated.web_resource_channel == Some(installation) {
+                    if matches!(
+                        self.transport.data_channel_installation(installation),
+                        Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
+                    ) && super::signaling::web_resource_config().is_some_and(|expected| {
+                        super::signaling::matches_resource_channel(&expected, config)
+                    }) {
+                        self.web_resource_channel = self.negotiated.web_resource_channel.take();
                     } else {
                         self.disconnect(DisconnectReason::SignalingInput);
                     }
-                    return;
+                } else if self.web_resource_channel != Some(installation) {
+                    self.native_data_opened(installation, config, events);
                 }
-                if self.owns_data_channel(cid) {
-                    self.native_data_opened(cid, cfg, events);
-                    return;
-                }
-                self.transport.close_native_data(cid);
             }
             Event::DataChannel(DataChannelEvent::ResetComplete { installation, .. }) => {
                 if let Some(installation) = installation {
@@ -1880,24 +1876,29 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
-                self.native_data_installation_failed(installation);
-                self.evaluate_native_preparations(events);
-            }
-            Event::DataChannel(DataChannelEvent::Closed { channel: cid }) => {
-                if Some(cid) == self.web_resource_channel {
+                if self.negotiated.web_resource_channel == Some(installation) {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
                 }
-                if self.owns_data_channel(cid) {
-                    self.native_data_closed(cid, events);
+                self.native_data_installation_failed(installation);
+                self.evaluate_native_preparations(events);
+            }
+            Event::DataChannel(DataChannelEvent::Closed { installation }) => {
+                if self
+                    .web_resource_channel
+                    .or(self.negotiated.web_resource_channel)
+                    == Some(installation)
+                {
+                    self.disconnect(DisconnectReason::SignalingClosed);
+                } else if self.data_owner(installation).is_some() {
+                    self.native_data_closed(installation.channel(), events);
                 }
             }
             Event::DataChannel(DataChannelEvent::Message {
-                channel,
                 installation,
                 message,
             }) => {
-                if Some(channel) == self.web_resource_channel {
+                if Some(installation) == self.web_resource_channel {
                     use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
                     if let DataMessage::Binary(bytes) = message
                         && let Some(payload) = SctpResourceRtp::new(
@@ -1941,11 +1942,6 @@ impl Connection {
                 }
             }
         }
-    }
-
-    fn owns_data_channel(&self, channel: crate::media::ChannelId) -> bool {
-        self.native_data.channels.contains_key(&channel)
-            || self.native_receivers.channels.contains_key(&channel)
     }
 
     fn handle_upstream_track_state(
@@ -2140,7 +2136,7 @@ impl Connection {
         )
         .and_then(|profile| profile.packet(sequence, 0, &payload))
         {
-            self.transport.write_web_control(channel, &packet);
+            self.transport.write_web_control(channel, packet);
         }
     }
 

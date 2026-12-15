@@ -85,7 +85,7 @@ pub struct NegotiatedResources {
     pub(crate) whep_video: Option<Box<crate::track::Track>>,
     media: Vec<NegotiatedMedia>,
     pub(crate) local_ufrag: String,
-    pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelConfig>,
+    pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 

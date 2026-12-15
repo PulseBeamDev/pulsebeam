@@ -24,6 +24,13 @@ impl SctpResourceRtp {
         Some(Self(PrimaryRtp::new(ssrc, 111, wire_bytes)?))
     }
 
+    pub fn opposite(self) -> Self {
+        Self(PrimaryRtp {
+            ssrc: if self.0.ssrc == 1 { 2 } else { 1 },
+            ..self.0
+        })
+    }
+
     pub fn wire_budget(self) -> usize {
         self.0.wire_budget()
     }
@@ -64,6 +71,8 @@ mod tests {
     fn exact_direction_and_bounded_unpadded_packet() {
         let client = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
         let edge = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+        assert_eq!(client.opposite(), edge);
+        assert_eq!(edge.opposite(), client);
         let body = [0x42; 1024];
         let packet = client.packet(u16::MAX, 1, &body).unwrap();
         assert_eq!(packet.len(), 1036);

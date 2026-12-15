@@ -2718,15 +2718,16 @@ impl ControllerActor {
                 })?;
             let resource = crate::participant::signaling::web_resource_config()
                 .ok_or(NegotiatorError::InvalidResources)?;
-            resources.web_resource_channel = Some(resource.clone());
-            rtc.connection
-                .open_data_channel(at.monotonic.into(), resource)
-                .map_err(|(reason, _)| match reason {
-                    pulsebeam_rtc::WriteError::InvalidState => {
-                        ControllerError::from(NegotiatorError::InvalidResources)
-                    }
-                    _ => ControllerError::ServiceUnavailable,
-                })?;
+            resources.web_resource_channel = Some(
+                rtc.connection
+                    .install_data_channel(at.monotonic.into(), resource)
+                    .map_err(|(reason, _)| match reason {
+                        pulsebeam_rtc::WriteError::InvalidState => {
+                            ControllerError::from(NegotiatorError::InvalidResources)
+                        }
+                        _ => ControllerError::ServiceUnavailable,
+                    })?,
+            );
             let profiles = super::rtp::web::bootstrap(
                 state.connection_id,
                 std::mem::take(&mut rtc.rtp_templates),

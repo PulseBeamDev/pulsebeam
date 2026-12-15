@@ -552,20 +552,36 @@ impl Connection {
         );
     }
 
-    pub(super) fn native_data_opened(
-        &mut self,
-        channel: crate::media::ChannelId,
-        config: pulsebeam_rtc::DataChannelConfig,
-        events: &mut PipelineSinkRef<'_>,
-    ) {
-        let Some(reference) = self
+    pub(super) fn data_owner(
+        &self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+    ) -> Option<u64> {
+        let channel = installation.channel();
+        let reference = *self
             .native_data
             .channels
             .get(&channel)
-            .or_else(|| self.native_receivers.channels.get(&channel))
-            .copied()
-        else {
-            self.transport.close_native_data(channel);
+            .or_else(|| self.native_receivers.channels.get(&channel))?;
+        let current = self
+            .native_data
+            .publications
+            .get(&reference)
+            .map(|publication| publication.installation)
+            .or_else(|| self.native_receivers.channel_installation(reference));
+        (current == Some(installation)).then_some(reference)
+    }
+
+    pub(super) fn native_data_opened(
+        &mut self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        config: pulsebeam_rtc::DataChannelConfig,
+        events: &mut PipelineSinkRef<'_>,
+    ) {
+        let channel = installation.channel();
+        let Some(reference) = self.data_owner(installation) else {
+            let _ = self
+                .transport
+                .cancel_data_channel_installation(installation);
             return;
         };
         if self.native_receivers.receivers.contains_key(&reference) {

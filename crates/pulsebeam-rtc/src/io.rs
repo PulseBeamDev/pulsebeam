@@ -123,11 +123,10 @@ pub enum EncodingRetireReason {
 #[non_exhaustive]
 pub enum DataChannelEvent {
     Opened {
-        channel: DataChannelId,
+        installation: crate::DataChannelInstallation,
         config: DataChannelConfig,
     },
     Message {
-        channel: DataChannelId,
         /// Exact owner of this authenticated message, even if retained across a reset.
         installation: crate::DataChannelInstallation,
         message: DataMessage,
@@ -138,7 +137,9 @@ pub enum DataChannelEvent {
         installation: crate::DataChannelInstallation,
     },
     /// Local delivery is fenced. This alone does not permit stream-ID reuse.
-    Closed { channel: DataChannelId },
+    Closed {
+        installation: crate::DataChannelInstallation,
+    },
     /// Both reset directions completed and the native receive queue was drained.
     /// The token, when present, names the retired installation even if its SID
     /// already belongs to a successor. Unknown-stream resets carry no token.

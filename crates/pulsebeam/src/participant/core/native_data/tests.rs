@@ -223,7 +223,11 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         crate::control::application_only_test_connection_and_binding();
     crate::control::rtp::initialize(&mut rtc.connection, &capabilities).unwrap();
     let channel = crate::participant::signaling::web_resource_config().unwrap();
-    resources.web_resource_channel = Some(channel.clone());
+    resources.web_resource_channel = Some(
+        rtc.connection
+            .install_data_channel(Instant::now().into(), channel)
+            .unwrap(),
+    );
     let mut config = ConnectionConfig {
         scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("native-data").unwrap())
             .into(),
@@ -247,16 +251,6 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         signaling,
         sources: BTreeMap::new(),
     };
-    let mut reports = Default::default();
-    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
-    participant.handle_event(
-        Instant::now(),
-        Event::DataChannel(DataChannelEvent::Opened {
-            channel: channel.id.unwrap(),
-            config: channel,
-        }),
-        &mut sink,
-    );
     participant.service_control();
     participant
 }
@@ -375,8 +369,9 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
         Some(pulsebeam_rtc::DataChannelInstallationState::Pending)
     );
 
+    let installation = pending.installation;
     participant.native_data_opened(
-        ChannelId::from_value(2),
+        installation,
         crate::participant::transport::fabric_data_config(
             pulsebeam_rtc::RtpDirection::Receive,
             parameters,
@@ -390,35 +385,44 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
 }
 
 #[test]
-fn reserved_channel_uses_control_contract_without_label_grammar() {
+fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
+    let stale = participant().negotiated.web_resource_channel.unwrap();
     let mut participant = participant();
-    let mut reports = std::collections::VecDeque::new();
+    let current = participant.negotiated.web_resource_channel.unwrap();
+    assert_eq!(current.channel(), stale.channel());
+    assert_ne!(current, stale);
+    let mut reports = Default::default();
     let mut sink = PipelineSinkRef::new(&mut reports, &participant);
-    let mut config = crate::participant::signaling::web_resource_config().unwrap();
-    let channel = config.id.unwrap();
-    config.label = "opaque control channel".into();
-    config.protocol = "opaque transport protocol".into();
-    participant.negotiated.web_resource_channel = Some(config.clone());
-    config.priority = pulsebeam_rtc::DataChannelPriority::HIGH;
-    participant.handle_event(
-        Instant::now(),
-        Event::DataChannel(DataChannelEvent::Opened {
-            channel,
-            config: config.clone(),
-        }),
-        &mut sink,
-    );
+    for event in [
+        DataChannelEvent::InstallationFailed {
+            installation: stale,
+        },
+        DataChannelEvent::Closed {
+            installation: stale,
+        },
+        DataChannelEvent::Opened {
+            installation: stale,
+            config: crate::participant::signaling::web_resource_config().unwrap(),
+        },
+    ] {
+        participant.handle_event(Instant::now(), Event::DataChannel(event), &mut sink);
+    }
     assert!(participant.disconnect_reason.is_none());
-    assert_eq!(participant.web_resource_channel, Some(channel));
-    config.protocol = "wrong protocol".into();
+    assert!(participant.web_resource_channel.is_none());
+    assert_eq!(
+        participant.transport.data_channel_installation(current),
+        Some(pulsebeam_rtc::DataChannelInstallationState::Pending)
+    );
     participant.handle_event(
         Instant::now(),
-        Event::DataChannel(DataChannelEvent::Opened { channel, config }),
+        Event::DataChannel(DataChannelEvent::InstallationFailed {
+            installation: current,
+        }),
         &mut sink,
     );
     assert!(matches!(
         participant.disconnect_reason,
-        Some(DisconnectReason::SignalingInput)
+        Some(DisconnectReason::SignalingClosed)
     ));
 }
 
@@ -649,7 +653,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     assert_eq!(participant.native_execution.sequence, sequence);
     let parameters = participant.native_data.publications[&resource(1)].parameters;
     participant.native_data_opened(
-        channel,
+        installation,
         crate::participant::transport::fabric_data_config(
             pulsebeam_rtc::RtpDirection::Receive,
             parameters,

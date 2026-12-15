@@ -197,13 +197,13 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                     });
                 }
                 Output::Event(Event::DataChannel(pulsebeam_rtc::DataChannelEvent::Message {
-                    channel,
+                    installation,
                     message,
                     ..
                 })) => {
                     server_data.push(message.clone());
                     connection
-                        .send_data(point(world.now()), channel, message)
+                        .send_installed_data(point(world.now()), installation, message)
                         .unwrap();
                 }
                 Output::Event(_) => {}

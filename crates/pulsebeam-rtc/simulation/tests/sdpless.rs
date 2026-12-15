@@ -341,12 +341,14 @@ impl Pump<'_> {
                     }
                     Output::Event(Event::DataChannel(
                         pulsebeam_rtc::DataChannelEvent::Message {
-                            channel, message, ..
+                            installation,
+                            message,
+                            ..
                         },
                     )) => {
                         self.data.push(message.clone());
                         self.connection
-                            .send_data(self.now(), channel, message)
+                            .send_installed_data(self.now(), installation, message)
                             .unwrap();
                     }
                     Output::Event(_) => {}

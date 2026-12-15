@@ -490,11 +490,12 @@ fn endpoint_pair_at(
     };
     let mid = Mid::new(mid).unwrap();
     if let Some(signaling) = signaling {
-        resources.web_resource_channel = Some(signaling.clone());
-        accepted
-            .connection
-            .open_data_channel(clock.monotonic.into(), signaling)
-            .unwrap();
+        resources.web_resource_channel = Some(
+            accepted
+                .connection
+                .install_data_channel(clock.monotonic.into(), signaling)
+                .unwrap(),
+        );
     }
     peer.sdp_api()
         .accept_answer(
@@ -2247,11 +2248,11 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
                     count += 1;
                 }
                 Output::Event(Event::DataChannel(DataChannelEvent::Message {
-                    channel: received,
+                    installation: received,
                     message: DataMessage::Binary(payload),
                     ..
                 })) => {
-                    assert_eq!(received, channel);
+                    assert_eq!(received.channel(), channel);
                     assert_eq!(payload.as_ref(), record);
                     assert!(!std::mem::replace(&mut edge_received, true));
                 }

@@ -599,11 +599,6 @@ impl RtcDriver {
         discarded
     }
 
-    pub(crate) fn close_native_data(&mut self, cid: ChannelId) {
-        let _ = self.rtc.close_data_channel(self.rtc_clock.into(), cid);
-        self.rtc_needs_drain = true;
-    }
-
     pub(super) fn uses_lite_control(&self) -> bool {
         self.lite_control.is_some()
     }
@@ -629,11 +624,15 @@ impl RtcDriver {
         }
     }
 
-    pub(super) fn write_web_control(&mut self, cid: ChannelId, bytes: &[u8]) {
-        let message = DataMessage::Binary(rtc_bytes(bytes));
+    pub(super) fn write_web_control(
+        &mut self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        bytes: Vec<u8>,
+    ) {
+        let message = DataMessage::Binary(bytes.into());
         let accepted = self
             .rtc
-            .send_data(self.rtc_clock.into(), cid, message)
+            .send_installed_data(self.rtc_clock.into(), installation, message)
             .is_ok();
         self.rtc_needs_drain |= accepted;
     }

@@ -2656,14 +2656,18 @@ enum PeerEvent {
 impl PeerEvent {
     fn into_data(self) -> Option<FixtureDataEvent> {
         match self {
-            Self::ConnectionData(DataChannelEvent::Opened { channel, .. }) => {
-                Some(FixtureDataEvent::ConnectionOpened(channel))
+            Self::ConnectionData(DataChannelEvent::Opened { installation, .. }) => {
+                Some(FixtureDataEvent::ConnectionOpened(installation.channel()))
             }
             Self::ConnectionData(DataChannelEvent::Message {
-                channel, message, ..
-            }) => Some(FixtureDataEvent::ConnectionMessage { channel, message }),
-            Self::ConnectionData(DataChannelEvent::Closed { channel }) => {
-                Some(FixtureDataEvent::ConnectionClosed(channel))
+                installation,
+                message,
+            }) => Some(FixtureDataEvent::ConnectionMessage {
+                channel: installation.channel(),
+                message,
+            }),
+            Self::ConnectionData(DataChannelEvent::Closed { installation }) => {
+                Some(FixtureDataEvent::ConnectionClosed(installation.channel()))
             }
             Self::PeerOpened => Some(FixtureDataEvent::PeerOpened),
             Self::PeerMessage { binary, payload } => {

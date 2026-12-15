@@ -671,6 +671,9 @@ impl Association {
 
     fn validate_channel_config(&self, config: &DataChannelConfig) -> Result<(), WriteError> {
         if (!self.allow_dcep && !config.negotiated)
+            || matches!(config.framing, DataChannelFraming::Resource(_))
+                && config.id.map(DataChannelId::value)
+                    != Some(pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL)
             || matches!(config.framing, DataChannelFraming::Primary(..))
                 && config
                     .id
@@ -787,11 +790,17 @@ impl Association {
             {
                 return Err(WriteError::MessageTooLarge);
             }
-            if let (DataChannelFraming::Primary(direction, wire), DataMessage::Binary(bytes)) =
-                (entry.config.framing, &message)
-                && wire.parse(direction, bytes).is_err()
-            {
-                return Err(WriteError::InvalidRtp);
+            if let DataMessage::Binary(bytes) = &message {
+                let valid = match entry.config.framing {
+                    DataChannelFraming::Messages => true,
+                    DataChannelFraming::Primary(direction, wire) => {
+                        wire.parse(direction, bytes).is_ok()
+                    }
+                    DataChannelFraming::Resource(wire) => wire.opposite().payload(bytes).is_some(),
+                };
+                if !valid {
+                    return Err(WriteError::InvalidRtp);
+                }
             }
             if !self.can_buffer(1, payload_bytes) {
                 return Err(WriteError::WouldBlock);
@@ -881,8 +890,10 @@ impl Association {
                 .queued_inbound_payload_bytes
                 .saturating_sub(queued.retained_payload_bytes);
             let (id, delivery) = match &queued.event {
-                DataChannelEvent::Opened { channel, .. }
-                | DataChannelEvent::Message { channel, .. } => (*channel, Delivery::OpenChannel),
+                DataChannelEvent::Opened { installation, .. }
+                | DataChannelEvent::Message { installation, .. } => {
+                    (installation.channel(), Delivery::OpenChannel)
+                }
                 DataChannelEvent::ResetComplete {
                     installation: Some(_),
                     ..
@@ -891,8 +902,10 @@ impl Association {
                     installation: Some(_),
                     ..
                 } => return Some(Event::DataChannel(queued.event)),
-                DataChannelEvent::Closed { channel }
-                | DataChannelEvent::ResetComplete { channel, .. }
+                DataChannelEvent::Closed { installation } => {
+                    (installation.channel(), Delivery::Terminal)
+                }
+                DataChannelEvent::ResetComplete { channel, .. }
                 | DataChannelEvent::ResetFailed { channel, .. } => (*channel, Delivery::Terminal),
                 DataChannelEvent::InstallationFailed { .. } => {
                     return Some(Event::DataChannel(queued.event));
@@ -1310,7 +1323,6 @@ impl Association {
                 };
                 if self.push_event(
                     DataChannelEvent::Message {
-                        channel: id,
                         installation: DataChannelInstallation {
                             context: self.context,
                             channel: id,
@@ -1591,6 +1603,7 @@ impl Association {
 
     fn emit_opened(&mut self, stream: StreamId) {
         let at = self.now;
+        let context = self.context;
         let Some(channel) = self.channel_mut(stream) else {
             return;
         };
@@ -1599,12 +1612,16 @@ impl Association {
         }
         channel.opened_emitted = true;
         channel.opened_at = Some(at);
-        let id = channel.id;
+        let installation = DataChannelInstallation {
+            context,
+            channel: channel.id,
+            lifetime: channel.lifetime,
+        };
         let mut config = channel.config.clone();
-        config.id = Some(id);
+        config.id = Some(installation.channel());
         self.push_event(
             DataChannelEvent::Opened {
-                channel: id,
+                installation,
                 config,
             },
             0,
@@ -1612,6 +1629,7 @@ impl Association {
     }
 
     fn emit_closed(&mut self, stream: StreamId) {
+        let context = self.context;
         let Some(channel) = self.channel_mut(stream) else {
             return;
         };
@@ -1621,9 +1639,13 @@ impl Association {
         channel.closed_emitted = true;
         let canceled = usize::from(!channel.opened_emitted);
         channel.reserved_events -= u8::from(!channel.opened_emitted);
-        let id = channel.id;
+        let installation = DataChannelInstallation {
+            context,
+            channel: channel.id,
+            lifetime: channel.lifetime,
+        };
         self.future_events -= canceled;
-        self.push_event(DataChannelEvent::Closed { channel: id }, 0);
+        self.push_event(DataChannelEvent::Closed { installation }, 0);
     }
 
     fn retire_pending_installations(&mut self) {
@@ -1842,13 +1864,13 @@ impl Association {
     }
 
     fn push_event(&mut self, event: DataChannelEvent, retained_payload_bytes: usize) -> bool {
-        let (DataChannelEvent::Opened { channel, .. }
-        | DataChannelEvent::Message { channel, .. }
-        | DataChannelEvent::Closed { channel }
-        | DataChannelEvent::ResetComplete { channel, .. }
-        | DataChannelEvent::ResetFailed { channel, .. }) = &event
-        else {
-            return false;
+        let channel = match &event {
+            DataChannelEvent::Opened { installation, .. }
+            | DataChannelEvent::Message { installation, .. }
+            | DataChannelEvent::Closed { installation } => installation.channel(),
+            DataChannelEvent::ResetComplete { channel, .. }
+            | DataChannelEvent::ResetFailed { channel, .. } => *channel,
+            DataChannelEvent::InstallationFailed { .. } => return false,
         };
         let Some(entry) = self.channel(StreamId(channel.value())) else {
             return false;
@@ -2150,7 +2172,9 @@ mod tests {
 
     fn opened_channel(events: &[Event]) -> Option<DataChannelId> {
         events.iter().find_map(|event| match event {
-            Event::DataChannel(DataChannelEvent::Opened { channel, .. }) => Some(*channel),
+            Event::DataChannel(DataChannelEvent::Opened { installation, .. }) => {
+                Some(installation.channel())
+            }
             _ => None,
         })
     }
@@ -2207,32 +2231,36 @@ mod tests {
                 ..Options::default()
             },
         );
-        let zero = DataChannelId::from_value(0);
-        let mut declared = config(DataReliability::Reliable, true);
-        declared.id = Some(zero);
+        let sid = DataChannelId::from_value(1);
+        let client = crate::SctpResourceRtp::new(crate::ResourceSender::Client, 1024).unwrap();
+        let mut declared = config(DataReliability::MaxRetransmits(0), false);
         declared.negotiated = true;
+        declared.id = Some(DataChannelId::from_value(2));
+        declared.framing = DataChannelFraming::Resource(client);
+        assert!(left.install(now, declared.clone()).is_err());
+        declared.id = Some(sid);
         let lifetime = left.next_channel_lifetime;
         left.max_runtime_bytes = 0;
-        let (reason, returned) = left.open(now, declared.clone()).unwrap_err();
-        assert_eq!(reason, WriteError::WouldBlock);
-        assert_eq!(returned, declared);
+        assert_eq!(
+            left.install(now, declared.clone()),
+            Err((WriteError::WouldBlock, declared.clone()))
+        );
         assert_eq!(left.next_channel_lifetime, lifetime);
         assert_eq!(left.test_runtime_bytes(), 0);
         left.max_runtime_bytes = left_limits.max_data_runtime_bytes;
-        left.open(now, declared.clone())
-            .expect("fund declaration before readiness");
-        right
-            .open(now, declared.clone())
-            .expect("peer declares the same stream");
+        let local = left.install(now, declared.clone()).unwrap();
+        declared.framing = DataChannelFraming::Resource(client.opposite());
+        let peer = right.install(now, declared.clone()).unwrap();
         assert_eq!(left.stream_capacity(), None);
         assert!(left.poll_event(now).is_none());
-        assert!(
-            left.channel(StreamId(0))
-                .is_some_and(|channel| channel.state == ChannelState::Opening)
+        assert_eq!(
+            left.installation_state(local),
+            Some(DataChannelInstallationState::Pending)
         );
         assert_eq!(left.future_events, usize::from(CHANNEL_NOTIFICATIONS));
         assert!(left.test_runtime_bytes() > 0);
         assert!(left.outgoing.is_empty());
+        declared.framing = DataChannelFraming::Messages;
         declared.id = Some(DataChannelId::from_value(8));
         left.open(now, declared.clone())
             .expect("peer capacity is not known yet");
@@ -2280,12 +2308,20 @@ mod tests {
         assert_eq!(cookie_ack[12], 11);
         assert_eq!(left.socket.state(), SocketState::Connecting);
         assert_eq!(right.socket.state(), SocketState::Connected);
+        let wrong = DataMessage::Binary(
+            client
+                .opposite()
+                .packet(1, 0, b"wrong role")
+                .unwrap()
+                .into(),
+        );
+        assert_eq!(
+            right.send_installed(now, peer, wrong.clone()),
+            Err((WriteError::InvalidRtp, wrong))
+        );
+        let first = Bytes::from(client.packet(1, 0, b"first control").unwrap());
         right
-            .send(
-                now,
-                zero,
-                DataMessage::Binary(Bytes::from_static(b"first control")),
-            )
+            .send_installed(now, peer, DataMessage::Binary(first.clone()))
             .expect("peer DATA before COOKIE ACK");
         let data = right.poll_packet().expect("first peer DATA");
         left.handle_input(now, &data);
@@ -2310,8 +2346,8 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert_eq!(opened_channel(&left_events), Some(zero));
-        assert_eq!(opened_channel(&right_events), Some(zero));
+        assert_eq!(opened_channel(&left_events), Some(sid));
+        assert_eq!(opened_channel(&right_events), Some(sid));
         assert_eq!(left.installation_state(outside_peer_capacity), None);
         assert!(left_events.iter().any(|event| matches!(event,
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation })
@@ -2325,11 +2361,11 @@ mod tests {
                 .get(&StreamId(8))
                 .is_some_and(|reset| reset.failed)
         );
-        assert!(!left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { channel, .. }) if *channel != zero)));
-        let opened = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { channel, .. }) if *channel == zero)).unwrap();
-        let message = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == zero && bytes.as_ref() == b"first control")).unwrap();
+        assert!(!left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { installation, .. }) if *installation != local)));
+        let opened = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { installation, .. }) if *installation == local)).unwrap();
+        let message = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if *installation == local && *bytes == first)).unwrap();
         assert!(opened < message);
-        left.close_channel(now, zero)
+        left.cancel_installation(now, local)
             .expect("reset active declaration");
         drive(
             &mut left,
@@ -2533,10 +2569,10 @@ mod tests {
                     .iter()
                     .filter_map(|event| match event {
                         Event::DataChannel(DataChannelEvent::Opened {
-                            channel: opened,
+                            installation: opened,
                             config,
                         }) => {
-                            assert_eq!(*opened, channel);
+                            assert_eq!(opened.channel(), channel);
                             Some(config)
                         }
                         _ => None,
@@ -2581,8 +2617,9 @@ mod tests {
             let opened: BTreeSet<_> = events
                 .iter()
                 .filter_map(|event| {
-                    if let Event::DataChannel(DataChannelEvent::Opened { channel, .. }) = event {
-                        Some(channel.value())
+                    if let Event::DataChannel(DataChannelEvent::Opened { installation, .. }) = event
+                    {
+                        Some(installation.channel().value())
                     } else {
                         None
                     }
@@ -2778,7 +2815,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if channel.value() == 2 && bytes.as_ref() == b"healthy")));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if installation.channel().value() == 2 && bytes.as_ref() == b"healthy")));
         left.test_runtime_bytes();
         right.test_runtime_bytes();
     }
@@ -3069,8 +3106,8 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == stream && *bytes == legal)));
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == signal && *bytes == sibling)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if installation.channel() == stream && *bytes == legal)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if installation.channel() == signal && *bytes == sibling)));
         assert_eq!(right.queued_inbound_payload_bytes, 0);
         right_events.clear();
 
@@ -3090,9 +3127,9 @@ mod tests {
             &mut right_events,
         );
         assert_eq!(right.primary(installation), None);
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Closed { channel }) if *channel == stream)));
-        assert!(!right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, .. }) if *channel == stream)));
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == signal && *bytes == independent)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Closed { installation }) if installation.channel() == stream)));
+        assert!(!right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, .. }) if installation.channel() == stream)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if installation.channel() == signal && *bytes == independent)));
     }
 
     #[test]
@@ -3148,7 +3185,7 @@ mod tests {
         left.open(now, channel.clone()).unwrap();
         right.open(now, channel.clone()).unwrap();
         assert!(
-            matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Opened { channel, .. })) if channel == id)
+            matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Opened { installation, .. })) if installation.channel() == id)
         );
         let old_lifetime = left.channel(stream).unwrap().lifetime;
         let installation = DataChannelInstallation {
@@ -3223,14 +3260,14 @@ mod tests {
         assert_eq!(left.future_events, 0);
         let mut events = left.events.iter();
         assert!(
-            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Opened { channel, .. }) if *channel == id)
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Opened { installation, .. }) if installation.channel() == id)
         );
         assert!(matches!(
             events.next().map(|event| &event.event),
             Some(DataChannelEvent::Message { .. })
         ));
         assert!(
-            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Closed { channel }) if *channel == id)
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Closed { installation }) if installation.channel() == id)
         );
         assert!(
             matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::ResetComplete { channel, installation: Some(token) }) if *channel == id && *token == installation)
@@ -3478,9 +3515,9 @@ mod tests {
         while let Some(event) = right.poll_event(now) {
             cutoffs.push(event);
         }
-        assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, .. }) if channel.value() == 2)));
+        assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, .. }) if installation.channel().value() == 2)));
         assert!(cutoffs.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel, .. }) if channel.value() == 2)));
-        assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Closed { channel }) if channel.value() == 6)));
+        assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Closed { installation }) if installation.channel().value() == 6)));
         assert_eq!(
             right.config_runtime_bytes,
             right.channels[&StreamId(6)].config_lease.bytes
@@ -3510,7 +3547,7 @@ mod tests {
         right.test_runtime_bytes();
         for _ in 0..records {
             assert!(
-                matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. })) if channel.value() == 6 && bytes.is_empty())
+                matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. })) if installation.channel().value() == 6 && bytes.is_empty())
             );
         }
         right.test_runtime_bytes();
@@ -3698,10 +3735,10 @@ mod tests {
         assert!(right_events.iter().any(|event| matches!(
             event,
             Event::DataChannel(DataChannelEvent::Message {
-                channel,
+                installation,
                 message: DataMessage::Text(bytes),
                 ..
-            }) if *channel == id && bytes.is_empty()
+            }) if installation.channel() == id && bytes.is_empty()
         )));
         assert_eq!(right_events.iter().filter(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { message: DataMessage::Binary(bytes), .. }) if bytes.as_ref() == [1])).count(), 2);
         right
@@ -3719,7 +3756,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == id && bytes.as_ref() == [2, 3])));
+        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation, message: DataMessage::Binary(bytes), .. }) if installation.channel() == id && bytes.as_ref() == [2, 3])));
         assert_eq!(left.socket.state(), SocketState::Connected);
         assert_eq!(right.socket.state(), SocketState::Connected);
     }
@@ -3817,10 +3854,10 @@ mod tests {
         let mut closed = Vec::new();
         while let Some(event) = pending.poll_event(start) {
             let channel = match event {
-                Event::DataChannel(DataChannelEvent::Closed { channel }) => channel,
-                Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
-                    installation.channel()
-                }
+                Event::DataChannel(
+                    DataChannelEvent::Closed { installation }
+                    | DataChannelEvent::InstallationFailed { installation },
+                ) => installation.channel(),
                 _ => panic!("shutdown admitted a pending declaration"),
             };
             closed.push(channel.value());
@@ -4073,7 +4110,9 @@ mod tests {
         let channels: Vec<_> = left_events
             .iter()
             .filter_map(|event| match event {
-                Event::DataChannel(DataChannelEvent::Opened { channel, .. }) => Some(*channel),
+                Event::DataChannel(DataChannelEvent::Opened { installation, .. }) => {
+                    Some(installation.channel())
+                }
                 _ => None,
             })
             .collect();
@@ -4252,14 +4291,14 @@ mod tests {
         ));
         assert!(!right.stopped);
         let Some(Event::DataChannel(DataChannelEvent::Message {
-            channel,
+            installation,
             message: DataMessage::Binary(held),
             ..
         })) = right.poll_event(at(now, start))
         else {
             panic!("healthy stream keeps its previously queued message");
         };
-        assert_eq!(channel, channels[1]);
+        assert_eq!(installation.channel(), channels[1]);
         assert_eq!(held.as_ref(), &[7; 4]);
         assert_eq!(right.queued_inbound_payload_bytes, 0);
         assert!(
