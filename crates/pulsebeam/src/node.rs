@@ -824,11 +824,7 @@ impl NodeBuilder {
             const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
-        let links = pulsebeam_link::LinkControl::new(move || {
-            pulsebeam_link::LinkTime::from_nanos(u64::try_from(
-                pulsebeam_runtime::time::Instant::now().saturating_duration_since(clock_origin).as_nanos(),
-            ).unwrap_or(u64::MAX))
-        }).map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
+        let links = pulsebeam_link::LinkControl::new().map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
         let mut rng = self.rng.ok_or_else(|| {
             anyhow::anyhow!(
                 "NodeBuilder requires an RNG; call `.rng(...)` when constructing the node"

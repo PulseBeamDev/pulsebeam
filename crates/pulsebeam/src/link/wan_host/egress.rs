@@ -428,7 +428,7 @@ impl fmt::Debug for WanTx {
 
 #[cfg(test)]
 pub(crate) struct SendFixture {
-    links: pulsebeam_link::LinkControl<ShardFrame>,
+    links: pulsebeam_link::LinkControl,
     receiver: pulsebeam_queue::Receiver<Media>,
 }
 
@@ -443,7 +443,7 @@ impl SendFixture {
         expires: Instant,
         capacity: NonZeroUsize,
     ) -> (Self, NetworkId, WanTx) {
-        let mut links = pulsebeam_link::LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
+        let mut links = pulsebeam_link::LinkControl::new().unwrap();
         let peer = links.reserve_network_id().unwrap();
         let (sender, receiver) = pulsebeam_queue::bounded(capacity);
         let tx = WanTx {

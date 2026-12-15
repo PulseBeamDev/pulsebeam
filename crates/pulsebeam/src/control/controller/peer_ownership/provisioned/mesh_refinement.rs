@@ -34,7 +34,7 @@ async fn regional_mesh_adapter_edges() {
     let deadline = LinkTime::from_nanos(900);
     let roles = (Role::Router, Role::Router);
     let [a, b, c] = [1, 2, 3].map(|id| mesh::fixture_member(id, NonZeroU64::MIN));
-    let network = pulsebeam_link::LinkControl::<()>::new(|| LinkTime::from_nanos(0))
+    let network = pulsebeam_link::LinkControl::new()
         .unwrap()
         .reserve_network_id()
         .unwrap();

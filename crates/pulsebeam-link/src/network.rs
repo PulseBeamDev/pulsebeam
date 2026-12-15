@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
-use crate::{BindError, BindingCutoff, BindingTarget, LinkControl, wan};
+use crate::{LinkControl, wan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NetworkId {
-    owner: u64,
+    pub(super) owner: u64,
     serial: NonZeroU64,
 }
 
@@ -50,7 +50,7 @@ pub enum CodecError {
     TooLarge,
 }
 
-impl<P> LinkControl<P> {
+impl LinkControl {
     pub fn reserve_network_id(&mut self) -> Result<NetworkId, LinkError> {
         let serial = self
             .next_network
@@ -62,20 +62,5 @@ impl<P> LinkControl<P> {
             owner: self.owner,
             serial,
         })
-    }
-
-    pub fn reserve_wan_binding(&mut self, peer: NetworkId) -> Result<BindingCutoff, BindError> {
-        if peer.owner != self.owner {
-            return Err(BindError::Closed);
-        }
-        let binding = self.allocate_binding(BindingTarget::Peer(peer))?;
-        Ok(BindingCutoff {
-            table: self.table.clone(),
-            binding,
-        })
-    }
-
-    pub fn close_network(&mut self, peer: NetworkId) {
-        self.retire(BindingTarget::Peer(peer));
     }
 }

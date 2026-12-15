@@ -63,7 +63,7 @@ fn pinned_pair(
     server: LocalIdentity,
     client_pin: Fingerprint,
 ) -> ((Link, PeerControl), (Link, PeerControl)) {
-    let mut links = crate::LinkControl::<()>::new(|| LinkTime(0)).unwrap();
+    let mut links = crate::LinkControl::new().unwrap();
     let mut build = |role, credential, expected_peer, port| {
         Link::with_pinned_peer(
             crate::NetworkPeer {

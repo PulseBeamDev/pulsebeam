@@ -887,11 +887,10 @@ mod tests {
 
     #[test]
     fn media_loss_does_not_transfer_authority_and_closed_control_cannot_replay() {
-        use pulsebeam_link::{LinkControl, LinkTime};
+        use pulsebeam_link::LinkControl;
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
-        let mut link =
-            LinkControl::<crate::shard::worker::ShardFrame>::new(|| LinkTime(0)).unwrap();
+        let mut link = LinkControl::new().unwrap();
         let network = link.reserve_network_id().unwrap();
         let mut view = Observations::new(2, 1, 2);
         let remote = NodeId::new();
@@ -951,9 +950,7 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let alice = endpoint("alice");
-        let mut link =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
+        let mut link = pulsebeam_link::LinkControl::new().unwrap();
         let mut peers = [NodeId::new(), NodeId::new()];
         peers.sort_unstable();
         let networks = [

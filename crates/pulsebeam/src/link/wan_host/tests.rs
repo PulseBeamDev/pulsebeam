@@ -20,21 +20,16 @@ impl Commands {
     }
 }
 
-async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>)> {
+async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl)> {
     ready_pair_with_windows(2).await
 }
 
 async fn ready_pair_with_windows(
     active_windows: usize,
-) -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>)> {
+) -> anyhow::Result<(WanHost, WanHost, LinkControl)> {
     let origin = Instant::now();
-    let mut control = LinkControl::new(move || {
-        LinkTime::from_nanos(
-            u64::try_from(Instant::now().saturating_duration_since(origin).as_nanos())
-                .unwrap_or(u64::MAX),
-        )
-    })
-    .map_err(|error| anyhow::anyhow!("create link controller: {error:?}"))?;
+    let mut control =
+        LinkControl::new().map_err(|error| anyhow::anyhow!("create link controller: {error:?}"))?;
     let reserve_error = |error| anyhow::anyhow!("reserve network ID: {error:?}");
     let left_id = control.reserve_network_id().map_err(reserve_error)?;
     let right_id = control.reserve_network_id().map_err(reserve_error)?;
@@ -327,47 +322,45 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     let dd = ExtensionKind::DependencyDescriptor;
     let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
     let authority = NonZeroU64::MIN;
-    let stage =
-        |commands: &Commands, control: &mut LinkControl<ShardFrame>, window: Window, rtx| {
-            let mut fabric = crate::fabric::Control::new();
-            let mut spawned = fabric.capture_publication_actor();
-            let publication =
-                ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
-            let emission = Emission::new(Profile::H264, &[dd]).unwrap();
-            let owner = crate::fabric::Import::new(&fabric, publication, emission, authority, None)
-                .unwrap();
-            let actor =
-                pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
-            let input = LiveInput {
-                ingress: pulsebeam_link::FabricIngress {
-                    association: commands.peer(),
-                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-                },
-                publication,
-                emission,
-                incarnation: authority,
-                window,
-                sequence_anchor: start,
-            };
-            let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
-            let deadline = wan::LiveDeadline::new(expires.into_std());
-            let activity = ReceiveActivity::new(true);
-            let (report, receipt) = oneshot::channel();
-            commands
-                .try_send(ReceiveCommand {
-                    publication: commands.import(owner.clone()),
-                    deadline: deadline.clone(),
-                    timing: None,
-                    activity: Some(activity.clone()),
-                    rtx,
-                    target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
-                    report,
-                })
-                .unwrap();
-            (
-                receipt, activity, actor, owner, input, cutoff, deadline, fabric,
-            )
+    let stage = |commands: &Commands, control: &mut LinkControl, window: Window, rtx| {
+        let mut fabric = crate::fabric::Control::new();
+        let mut spawned = fabric.capture_publication_actor();
+        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
+        let emission = Emission::new(Profile::H264, &[dd]).unwrap();
+        let owner =
+            crate::fabric::Import::new(&fabric, publication, emission, authority, None).unwrap();
+        let actor =
+            pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+        let input = LiveInput {
+            ingress: pulsebeam_link::FabricIngress {
+                association: commands.peer(),
+                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+            },
+            publication,
+            emission,
+            incarnation: authority,
+            window,
+            sequence_anchor: start,
         };
+        let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
+        let deadline = wan::LiveDeadline::new(expires.into_std());
+        let activity = ReceiveActivity::new(true);
+        let (report, receipt) = oneshot::channel();
+        commands
+            .try_send(ReceiveCommand {
+                publication: commands.import(owner.clone()),
+                deadline: deadline.clone(),
+                timing: None,
+                activity: Some(activity.clone()),
+                rtx,
+                target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
+                report,
+            })
+            .unwrap();
+        (
+            receipt, activity, actor, owner, input, cutoff, deadline, fabric,
+        )
+    };
     let repair_ssrc = ssrc.saturating_add(3);
     let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
         stage(&commands, &mut control, window, Some(repair_ssrc));

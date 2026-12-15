@@ -655,13 +655,8 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 
     // An identical window on a replacement binding cannot renew a held image.
     use pulsebeam_core::fabric::wan::Window;
-    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
-    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, _rx) = link.create_port().unwrap();
-    let destination = || Destination {
-        port,
-        tag: DeliveryTag::from_raw(1),
-    };
+    use pulsebeam_link::LinkControl;
+    let mut link = LinkControl::new().unwrap();
     let window = Window::new(
         Profile::H264,
         Window::start_for(u64::from(head)),
@@ -693,13 +688,12 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         )
         .into()
     };
-    let (binding, first) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE));
+    let first = link.reserve_wan_binding(association).unwrap();
+    publisher.publish(imported(head + 1, first.clone(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
-    link.unbind(binding);
-    let (_, next) = link.bind_send(destination()).unwrap();
-    let parent = next.cutoff().unwrap();
+    link.unbind(first.id());
+    let parent = link.reserve_wan_binding(association).unwrap();
     publisher.publish(imported(head, parent.clone(), MAX_AGE));
     turn(&mut service);
     assert_eq!(
@@ -745,11 +739,11 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _late_match = install(&late_sink);
     // Repeating the preceding primary on a new binding cannot join the open gap.
-    let (_, unrelated) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(head + 1, unrelated.cutoff().unwrap(), MAX_AGE));
+    let unrelated = link.reserve_wan_binding(association).unwrap();
+    publisher.publish(imported(head + 1, unrelated.clone(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
-    publisher.publish(imported(head + 2, unrelated.cutoff().unwrap(), MAX_AGE));
+    publisher.publish(imported(head + 2, unrelated.clone(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
@@ -761,9 +755,9 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 
     // An equal position on the newly installed base is not the full path's
     // missing packet. It still establishes the protected DD context.
-    let (_, base) = link.bind_send(destination()).unwrap();
+    let base = link.reserve_wan_binding(association).unwrap();
     let protected = |position, raw: &[u8]| {
-        let mut image = imported(position, base.cutoff().unwrap(), MAX_AGE);
+        let mut image = imported(position, base.clone(), MAX_AGE);
         let input = Arc::get_mut(&mut image).unwrap();
         input.image = packet(position, Some(raw)).image.clone();
         let protection = input.parent.as_mut().unwrap();
@@ -789,7 +783,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         );
     }
 
-    publisher.publish(imported(head + 2, unrelated.cutoff().unwrap(), short));
+    publisher.publish(imported(head + 2, unrelated.clone(), short));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     // A lease renewed during the gap cannot extend its lifetime.

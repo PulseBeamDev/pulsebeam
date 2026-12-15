@@ -16,7 +16,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::new_shard_update;
-    use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
+    use pulsebeam_link::{FabricIngress, LinkControl, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -30,7 +30,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
     execution.runtime.install_track(publication, None);
     let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
-    let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let mut link = LinkControl::new().unwrap();
     let association = link.reserve_network_id().unwrap();
     let binding = link.reserve_wan_binding(association).unwrap();
     let adjacent = link.reserve_wan_binding(association).unwrap();

@@ -3815,24 +3815,18 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn imported_primary_retains_its_parent_until_socket_submission() {
     use pulsebeam_core::fabric::{Header, OwnedPacket, Profile, wan::Window};
-    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
+    use pulsebeam_link::LinkControl;
 
     let DirectVideo {
         mut rx, mut path, ..
     } = direct_whip_video(Profile::Vp8);
     let (_actor, publisher) = path.install_import();
-    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, _inbox) = link.create_port().unwrap();
+    let mut link = LinkControl::new().unwrap();
     let window = Window::new(Profile::Vp8, 0, 0, NonZeroU32::MIN, 0).unwrap();
     let mut lost = None;
     for sequence in 1u32..=7 {
-        let (_, tx) = link
-            .bind_send(Destination {
-                port,
-                tag: DeliveryTag::from_raw(1),
-            })
-            .unwrap();
-        let cutoff = tx.cutoff().unwrap();
+        let association = link.reserve_network_id().unwrap();
+        let cutoff = link.reserve_wan_binding(association).unwrap();
         let arrival = Instant::now().max(rx.clock.monotonic);
         pulsebeam_runtime::time::sleep_until(arrival).await;
         let expires = arrival + Duration::from_millis(50);
@@ -3854,7 +3848,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
             arrival,
             crate::fabric::Parent {
                 ingress: pulsebeam_link::FabricIngress {
-                    association: link.reserve_network_id().unwrap(),
+                    association,
                     key: pulsebeam_link::NodeRouteKey::from_bytes(
                         window.ssrc().get().to_be_bytes(),
                     ),
@@ -3883,11 +3877,11 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         if sequence >= 3 {
             if matches!(sequence, 4 | 6) {
                 path.submit_udp(handoff, |_| {});
-                lost = Some((tx, packet, requests));
+                lost = Some((packet, requests));
                 continue;
             }
             submit_direct_video(&mut rx, &mut path, handoff);
-            let Some((_parent, packet, mut requests)) = lost.take() else {
+            let Some((packet, mut requests)) = lost.take() else {
                 continue;
             };
             let miss = (0..100)

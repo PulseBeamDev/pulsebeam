@@ -1207,11 +1207,7 @@ impl ControllerActor {
         let network = self
             .links
             .get_or_insert_with(|| {
-                crate::control::link::Links::new(
-                    pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                        .unwrap(),
-                    now,
-                )
+                crate::control::link::Links::new(pulsebeam_link::LinkControl::new().unwrap(), now)
             })
             .reserve_wan_peer()
             .unwrap();

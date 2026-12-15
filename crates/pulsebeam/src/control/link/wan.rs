@@ -225,14 +225,14 @@ impl WanPeer {
         NonZeroU32::new(label).ok_or(BindError::Capacity)
     }
 
-    pub(super) fn retire(self, control: &mut LinkControl<ShardFrame>) {
+    pub(super) fn retire(self, control: &mut LinkControl) {
         for receive in self.receives.into_values() {
             receive.record_removal();
             unbind(control, receive.bindings);
         }
     }
 
-    pub(super) fn reap(&mut self, control: &mut LinkControl<ShardFrame>, now: Instant) {
+    pub(super) fn reap(&mut self, control: &mut LinkControl, now: Instant) {
         self.receives.retain(|_, receive| {
             if !receive.reap(now) {
                 unbind(control, std::mem::take(&mut receive.bindings));
@@ -257,7 +257,7 @@ impl WanPeer {
     }
 }
 
-fn unbind(control: &mut LinkControl<ShardFrame>, bindings: Vec<BindingCutoff>) {
+fn unbind(control: &mut LinkControl, bindings: Vec<BindingCutoff>) {
     for cutoff in bindings {
         control.unbind(cutoff.id());
     }

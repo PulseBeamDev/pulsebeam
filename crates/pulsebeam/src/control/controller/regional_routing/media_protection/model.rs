@@ -8,14 +8,13 @@ use pulsebeam_core::{
     fabric::{ExtensionKind, Profile, wan::Window},
     identity::NodeId,
 };
-use pulsebeam_link::{LinkControl, LinkTime};
+use pulsebeam_link::LinkControl;
 
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
     fabric::Emission,
     fabric::PublisherAnchor,
-    shard::worker::ShardFrame,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,7 +82,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let mut link = LinkControl::new().unwrap();
         let members = [1, 2, 3, 4].map(|id| Member {
             node: NodeId::from_bytes([id; 16]),
             generation: NonZeroU64::MIN,

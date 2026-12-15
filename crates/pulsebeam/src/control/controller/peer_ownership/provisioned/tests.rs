@@ -25,7 +25,7 @@ use crate::{
     id::ShardId,
     link::wan_host,
     route::{NodeRouteAddress, RouteId},
-    shard::{ShardContext, metrics::ShardMetrics, worker::ShardFrame},
+    shard::{ShardContext, metrics::ShardMetrics},
 };
 
 use super::*;
@@ -103,8 +103,8 @@ async fn prove_regional_lanes() {
     let stop = CancellationToken::new();
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), origin);
-    router.set_links(link_control(origin), origin);
+    edge.set_links(LinkControl::new().unwrap(), origin);
+    router.set_links(LinkControl::new().unwrap(), origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -303,13 +303,6 @@ fn actor() -> ControllerActor {
         RoomPartitionPlacement::Balanced,
         vec![update],
     )
-}
-
-fn link_control(origin: Instant) -> LinkControl<ShardFrame> {
-    LinkControl::new(move || {
-        LinkTime::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap())
-    })
-    .unwrap()
 }
 
 fn lane(actor: &mut ControllerActor) -> &mut PeerControl {

@@ -279,7 +279,7 @@ fn check_branch(
         },
     };
     use pulsebeam_core::fabric::wan::Window;
-    use pulsebeam_link::{LinkControl, LinkTime};
+    use pulsebeam_link::LinkControl;
     use pulsebeam_runtime::time::Instant;
     use std::num::NonZeroU32;
 
@@ -303,7 +303,7 @@ fn check_branch(
         member: downstream,
         stream: NonZeroU64::MIN,
     };
-    let mut control = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let mut control = LinkControl::new().unwrap();
     let edge = Edge {
         link,
         network: control.reserve_network_id().unwrap(),

@@ -648,7 +648,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
         fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile, wan::Window},
         identity::TrackKind,
     };
-    use pulsebeam_link::{DeliveryTag, Destination, LinkControl, LinkTime};
+    use pulsebeam_link::LinkControl;
 
     let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "layers");
     let (control, actor, driver) = fabric::Control::fixture(publication);
@@ -666,16 +666,10 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
             Subscriber::new(receiver, publication),
         )
         .unwrap();
-    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, _inbox) = link.create_port().unwrap();
-    let (_, tx) = link
-        .bind_send(Destination {
-            port,
-            tag: DeliveryTag::from_raw(1),
-        })
-        .unwrap();
+    let mut link = LinkControl::new().unwrap();
     let window = Window::new(Profile::Vp9, 0, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
     let association = link.reserve_network_id().unwrap();
+    let cutoff = link.reserve_wan_binding(association).unwrap();
     let base = FrameDependencyTemplate {
         dtis: [Switch, Switch].into_iter().collect(),
         ..Default::default()
@@ -738,7 +732,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                         ),
                     },
                     window,
-                    path: crate::link::wan_host::ReceiveGate::fixture(tx.cutoff().unwrap()),
+                    path: crate::link::wan_host::ReceiveGate::fixture(cutoff.clone()),
                     expires: now + crate::fabric::MAX_AGE,
                     capture: None,
                 },

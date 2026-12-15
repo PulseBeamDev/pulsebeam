@@ -2696,9 +2696,7 @@ mod tests {
     #[test]
     fn authorized_transit_reserves_a_forward_route_without_a_subscriber() {
         let now = Instant::now();
-        let mut links =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
+        let mut links = pulsebeam_link::LinkControl::new().unwrap();
         let upstream = links.reserve_network_id().unwrap();
         let unrelated = links.reserve_network_id().unwrap();
         let registry = RoomRegistry::new();
@@ -3854,7 +3852,7 @@ mod tests {
     #[test]
     fn routed_ingress_visibility_requires_current_demand_and_transit_does_not_grant_access() {
         use crate::entity::{TrackId, TrackKind};
-        use pulsebeam_link::{LinkControl, LinkTime};
+        use pulsebeam_link::LinkControl;
 
         let room = room(1);
         let mut registry = RoomRegistry::new();
@@ -3887,7 +3885,7 @@ mod tests {
             },
             DataLane::Latest,
         );
-        let mut control = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let mut control = LinkControl::new().unwrap();
         let peer = control.reserve_network_id().unwrap();
         let now = Instant::now();
         let mut lifecycle = TrackLifecycle::new(1);

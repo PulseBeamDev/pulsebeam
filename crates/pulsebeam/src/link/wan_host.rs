@@ -23,8 +23,6 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
 use super::fabric_codec::FabricWanCodec;
-#[cfg(test)]
-use crate::shard::worker::ShardFrame;
 use crate::{
     fabric::{InputDomain, MAX_BRANCHES},
     route::fabric::{LiveInput, LiveNetworkChild},

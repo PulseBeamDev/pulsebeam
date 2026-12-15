@@ -8,7 +8,6 @@ use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::route::NodeRouteAddress;
-use crate::shard::worker::ShardFrame;
 pub(super) mod wan;
 
 use crate::{
@@ -29,7 +28,7 @@ struct ReceiveTarget {
 }
 
 pub(super) struct Links {
-    control: LinkControl<ShardFrame>,
+    control: LinkControl,
     wan: HashMap<NetworkId, wan::WanPeer>,
     node: Option<RelayNode>,
     clock_origin: Instant,
@@ -38,7 +37,7 @@ pub(super) struct Links {
 }
 
 impl Links {
-    pub(super) fn new(control: LinkControl<ShardFrame>, clock_origin: Instant) -> Self {
+    pub(super) fn new(control: LinkControl, clock_origin: Instant) -> Self {
         Self {
             control,
             wan: HashMap::new(),
@@ -175,11 +174,10 @@ impl Links {
 mod tests {
     use super::*;
     use crate::id::ShardId;
-    use pulsebeam_link::LinkTime;
 
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
-        let control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let control = LinkControl::new().unwrap();
         let mut links = Links::new(control, Instant::now());
         let address = NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 7), 1);
         let track = crate::entity::ConnectionId::from_bytes([9; 16])

@@ -756,7 +756,7 @@ pub struct ControllerActor {
 impl ControllerActor {
     pub(crate) fn set_links(
         &mut self,
-        links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
+        links: pulsebeam_link::LinkControl,
         origin: pulsebeam_runtime::time::Instant,
     ) {
         self.links = Some(super::link::Links::new(links, origin));
@@ -7787,8 +7787,7 @@ mod replacement_tests {
         };
         let mut left = actor_with_shards(2);
         let mut right = actor();
-        let link =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
+        let link = pulsebeam_link::LinkControl::new().unwrap();
         left.links = Some(crate::control::link::Links::new(link, now));
         admit(&mut left, connection_id(1));
         admit(&mut right, connection_id(2));
@@ -9357,9 +9356,7 @@ mod replacement_tests {
             participant: alternate_publisher,
             ..endpoint
         };
-        let mut links =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
+        let mut links = pulsebeam_link::LinkControl::new().unwrap();
         let primary_route = links.reserve_network_id().unwrap();
         let standby_route = links.reserve_network_id().unwrap();
         let alternate_route = links.reserve_network_id().unwrap();
