@@ -1278,8 +1278,22 @@ impl Connection {
         let target = self.direct_selected_target(binding.output.key(), publication, None)?;
         Some(selector.demand(
             pulsebeam_core::dd::evidence::DecodeTarget::new(target)?,
-            self.downstream.video.wan_allowed_targets(publication, now),
+            self.wan_allowed_targets(binding.output.key(), publication, now),
         ))
+    }
+
+    fn wan_allowed_targets(
+        &self,
+        output: VideoOutput,
+        publication: PublicationKey,
+        now: Instant,
+    ) -> Option<u32> {
+        let source = if self.signaling_profile == SignalingProtocol::Whep {
+            self.downstream.video.track(&publication)?
+        } else {
+            self.native_receivers.video_source(output, publication)?
+        };
+        source.stats()?.wan_allowed_targets(now)
     }
 
     pub(super) fn direct_selected_target(

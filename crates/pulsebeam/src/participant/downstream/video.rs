@@ -570,17 +570,6 @@ impl VideoAllocator {
         (selected.meta.id == publication).then_some((selected.encoding, slot.fabric_target))
     }
 
-    pub(crate) fn wan_allowed_targets(
-        &self,
-        publication: PublicationKey,
-        now: Instant,
-    ) -> Option<u32> {
-        self.tracks
-            .get(&publication)?
-            .stats()?
-            .wan_allowed_targets(now)
-    }
-
     pub(crate) fn allows_source_encoding(
         &self,
         output: VideoOutput,
@@ -682,8 +671,7 @@ impl VideoAllocator {
         self.subscribed = current;
     }
 
-    #[cfg(test)]
-    fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
+    pub(crate) fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
         self.tracks.get(publication_id)
     }
 

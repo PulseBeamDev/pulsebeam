@@ -3519,6 +3519,49 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             continue;
         }
 
+        if profile == Profile::Vp9 {
+            let now = rx.clock.monotonic;
+            let expires = now + Duration::from_secs(1);
+            let anchor = crate::fabric::PublisherAnchor {
+                publication,
+                connection: source.meta().connection_id,
+                incarnation: std::num::NonZeroU64::MIN,
+                emission: crate::fabric::Emission::new(
+                    profile,
+                    &[pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor],
+                )
+                .unwrap(),
+            };
+            let ladder = crate::rtp::monitor::MeasuredTargetLadder {
+                context: crate::fabric::DecodeTargetRateContext {
+                    structure_origin: 100,
+                    active_targets: 0b101,
+                },
+                through: 120,
+                heights: [180, 0, 720],
+                payload_bps: [100_000, 0, 800_000],
+                fps: [30, 0, 30],
+            };
+            assert!(source.refresh_wan_ladder(anchor, Some(ladder), expires, now));
+            let mut link = pulsebeam_link::LinkControl::new().unwrap();
+            let association = link.reserve_network_id().unwrap();
+            let cutoff = link.reserve_wan_binding(association).unwrap();
+            source.stats().unwrap().refresh_wan_video_budget(
+                anchor.incarnation,
+                cutoff,
+                200_000,
+                expires,
+                now,
+            );
+            let output = VideoOutput::Rtp(Mid::from(mid.as_str()));
+            assert_eq!(
+                path.receiver()
+                    .wan_allowed_targets(output, publication, now),
+                Some(0b001)
+            );
+            assert!(source.refresh_wan_ladder(anchor, None, expires, now));
+        }
+
         let targets = if temporal { 3 } else { 2 };
         let base = FrameDependencyTemplate {
             dtis: std::iter::repeat_n(Switch, usize::from(targets)).collect(),
