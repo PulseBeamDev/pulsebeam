@@ -36,7 +36,7 @@ AFFINE_PROOF_INPUTS = [
     "src/domain.rs",
     "src/domain/affine.rs",
     "src/domain/affine_time_tests.rs",
-    "src/domain/calibration.rs",
+    "src/domain_tests.rs",
     "src/domain/timeline.rs",
     "src/lib.rs",
     "src/time.rs",

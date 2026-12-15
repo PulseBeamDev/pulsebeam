@@ -49,165 +49,140 @@ fn track_switch_is_continuous_and_keeps_fallback_reordering() {
 }
 
 #[test]
-fn reference_loss_step_and_recovery_never_step_projection() {
-    let mut clock = domain(13);
-    let binding = clock.binding();
-    let a = exchange(&clock, 1_000_000_000, 100_970_000_000, 1_000_000_000);
-    let b = exchange(&clock, 2_000_000_000, 101_970_200_000, 2_000_200_000);
-    clock.observe_exchange(a, a.source, a.reference.at).unwrap();
-    clock.observe_exchange(b, b.source, b.reference.at).unwrap();
-    let live = data(&clock, 2_200_000_000, 2_210_200_000);
-    assert_eq!(live.quality, Quality::Synchronized);
+fn noisy_sender_report_pairs_respect_physical_intervals_and_composed_reorder() {
+    let mut clock = domain(18);
+    let audio = clock.bind_track(0, ClockRate::OPUS).unwrap();
+    let first = SenderReport {
+        uncertainty_ns: 1_000_000,
+        ..sr(sample(audio, 0), 1_000_000_000, 1_000_000_000)
+    };
     clock
-        .set_reference_state(binding, at(2_500_000_000), ReferenceState::Lost)
+        .observe_sender_report(first, 0, first.received_at)
         .unwrap();
-    let held = data(&clock, 3_200_000_000, 3_210_200_000);
-    assert_eq!(held.quality, Quality::Holdover);
-    assert!(held.absolute_uncertainty_ns.unwrap() > live.absolute_uncertainty_ns.unwrap());
+    let second = SenderReport {
+        uncertainty_ns: 1_000_000,
+        ..sr(sample(audio, 48_000), 2_002_000_000, 2_000_000_000)
+    };
+    clock
+        .observe_sender_report(second, 0, second.received_at)
+        .unwrap();
+    let old = clock.project_rtp(first.sample, second.received_at).unwrap();
+    let bad = SenderReport {
+        uncertainty_ns: 1_000_000,
+        ..sr(sample(audio, 96_000), 3_020_000_000, 3_000_000_000)
+    };
     assert_eq!(
-        held.global.duration_since(live.global).unwrap().as_nanos(),
-        1_000_200_000
+        clock.observe_sender_report(bad, 96_000, bad.received_at),
+        Err(Error::OutOfWindow)
     );
-    clock
-        .set_reference_state(binding, at(3_250_000_000), ReferenceState::Stepped)
-        .unwrap();
-    let c = exchange(&clock, 4_000_000_000, 103_975_600_000, 4_000_600_000);
     assert_eq!(
-        clock.observe_exchange(c, c.source, c.reference.at),
+        clock
+            .project_rtp(first.sample, bad.received_at)
+            .unwrap()
+            .global,
+        old.global
+    );
+
+    let recent = sr(sample(audio, 144_000), 4_004_000_000, 4_030_000_000);
+    clock
+        .observe_sender_report(recent, 144_000, recent.received_at)
+        .unwrap();
+    let frontier = clock
+        .project_rtp(recent.sample, recent.received_at)
+        .unwrap()
+        .source
+        .unwrap();
+    assert!(frontier.as_nanos() - first.source.as_nanos() > 3_000_000_000);
+    assert_eq!(
+        clock
+            .project_rtp(first.sample, recent.received_at)
+            .unwrap()
+            .global,
+        old.global
+    );
+    assert_eq!(
+        clock.project_rtp(sample(audio, -1), recent.received_at),
         Err(Error::Unresolved)
     );
-    let stepped = data(&clock, 4_000_000_000, 4_000_600_000);
-    assert_eq!(stepped.quality, Quality::Degraded);
-    assert_eq!(stepped.absolute_uncertainty_ns, None);
-    assert_eq!(stepped.global.as_nanos(), 103_970_600_000);
-
-    clock
-        .set_reference_state(binding, at(3_500_000_000), ReferenceState::Usable)
-        .unwrap();
-    let reordered = data(&clock, 3_000_000_000, 4_000_600_000);
-    clock.observe_exchange(c, c.source, c.reference.at).unwrap();
-    assert_eq!(
-        data(&clock, 3_000_000_000, 4_000_600_000).global,
-        reordered.global
-    );
-    let frontier = data(&clock, 4_000_000_000, 4_000_600_000);
-    assert_eq!(frontier.global, stepped.global);
-    assert_eq!(frontier.quality, Quality::Recovering);
-    assert_eq!(
-        frontier.calibration.unwrap().phase_correction_ns,
-        -5_000_000
-    );
-    let d = exchange(&clock, 4_800_000_000, 104_775_760_000, 4_800_760_000);
-    clock.observe_exchange(d, d.source, d.reference.at).unwrap();
-    let recovered = data(&clock, 4_900_000_000, 4_910_760_000);
-    assert_eq!(recovered.quality, Quality::Synchronized);
-    assert_eq!(recovered.global.as_nanos(), 104_875_780_000);
 }
 
 #[test]
-fn history_has_a_cap_and_reset_fences_old_incarnations() {
+fn capacity_refusal_preserves_the_frontier_and_reset_fences_the_old_track() {
     let mut clock = ClockDomain::new(
         Config {
             history_capacity: 2,
-            reorder_ns: 500_000_000,
             ..CONFIG
         },
         Binding {
-            domain: DomainId(14),
-            generation: Generation(0),
+            domain: DomainId(5),
+            generation: Generation(1),
         },
         LocalOrigin {
             at: at(0),
-            global: GlobalInstant::from_nanos(100_000_000_000),
+            global: GlobalInstant::from_nanos(0),
         },
     )
     .unwrap();
-    let old = clock.binding();
-    let a = exchange(&clock, 1_000_000_000, 100_970_000_000, 1_000_000_000);
-    let b = exchange(&clock, 1_200_000_000, 101_170_020_000, 1_200_000_000);
-    let c = exchange(&clock, 1_400_000_000, 101_370_080_000, 1_400_000_000);
-    clock.observe_exchange(a, a.source, a.reference.at).unwrap();
-    clock.observe_exchange(b, b.source, b.reference.at).unwrap();
+    let audio = clock.bind_track(0, ClockRate::OPUS).unwrap();
+    for (tick, ns) in [(0, 0), (4_800, 100_050_000)] {
+        let report = sr(sample(audio, tick), ns, u64::try_from(ns).unwrap());
+        clock
+            .observe_sender_report(report, tick, report.received_at)
+            .unwrap();
+    }
+    let last = sample(audio, 9_600);
+    let now = at(200_000_000);
+    let before = clock.project_rtp(last, now).unwrap();
     assert_eq!(
-        clock.observe_exchange(c, c.source, c.reference.at),
+        clock.observe_sender_report(sr(last, 200_000_000, now.as_nanos()), last.tick, now),
         Err(Error::Capacity)
     );
-    assert_eq!(
-        data(&clock, 1_200_000_000, 1_400_000_000)
-            .calibration
-            .unwrap()
-            .observation_age_ns,
-        200_000_000
-    );
-    let later = exchange(&clock, 1_800_000_000, 101_770_080_000, 1_800_000_000);
-    clock
-        .observe_exchange(later, later.source, later.reference.at)
-        .unwrap();
-    let expired = DataCapture {
-        binding: old,
-        source: a.source,
-        uncertainty_ns: 0,
+    assert_eq!(clock.project_rtp(last, now).unwrap(), before);
+    let fresh = Binding {
+        generation: Generation(2),
+        ..clock.binding()
     };
-    assert_eq!(
-        clock.project_data(
-            Some(expired),
-            receipt(later.reference.at),
-            later.reference.at
-        ),
-        Err(Error::Unresolved)
-    );
-    let track = clock.bind_track(0, ClockRate::OPUS).unwrap();
-    let next = Binding {
-        generation: Generation(1),
-        ..old
-    };
-    assert_eq!(
-        clock.reset_generation(old, later.reference.at),
-        Err(Error::WrongBinding)
-    );
-    clock.reset_generation(next, later.reference.at).unwrap();
-    assert_eq!(
-        clock.project_rtp(sample(track, 0), later.reference.at),
-        Err(Error::WrongBinding)
-    );
-    assert_eq!(
-        clock.project_data(
-            Some(expired),
-            receipt(later.reference.at),
-            later.reference.at
-        ),
-        Err(Error::WrongBinding)
-    );
-    assert_eq!(
-        clock.observe_exchange(later, later.source, later.reference.at),
-        Err(Error::WrongBinding)
-    );
-    let reset_at = later.reference.at;
-    let fresh = sample(clock.bind_track(0, ClockRate::OPUS).unwrap(), 0);
-    assert_eq!(clock.project_rtp(fresh, reset_at), Err(Error::Unresolved));
-    let old_report = sr(
-        sample(track, 0),
-        later.source.as_nanos(),
-        reset_at.as_nanos(),
-    );
-    assert_eq!(
-        clock.observe_sender_report(old_report, 0, reset_at),
-        Err(Error::WrongBinding)
-    );
-    let in_flight = ActiveExchange {
-        binding: next,
-        ..later
-    };
-    assert_eq!(
-        clock.observe_exchange(in_flight, in_flight.source, reset_at),
-        Err(Error::Stale),
-        "a reply at the reset instant cannot qualify an exchange sent before reset"
-    );
-    clock.bootstrap_track(fresh, reset_at, reset_at).unwrap();
-    let projected = clock.project_rtp(fresh, reset_at).unwrap();
-    assert_eq!(projected.binding, next);
-    assert_eq!(projected.absolute_uncertainty_ns, None);
-    let fresh_data = data(&clock, later.source.as_nanos(), reset_at.as_nanos());
-    assert_eq!(fresh_data.provenance, Provenance::ArrivalEstimate);
-    assert_eq!(fresh_data.absolute_uncertainty_ns, None);
+    clock.reset_generation(fresh, now).unwrap();
+    assert_eq!(clock.project_rtp(last, now), Err(Error::WrongBinding));
+    let current = clock.bind_track(0, ClockRate::OPUS).unwrap();
+    let old = sr(sample(current, 0), 0, now.as_nanos() - 1);
+    assert_eq!(clock.observe_sender_report(old, 0, now), Err(Error::Stale));
+    assert_eq!(clock.project_rtp(old.sample, now), Err(Error::Unresolved));
+}
+
+#[test]
+fn unwrapped_sender_reports_keep_cadence_across_multiple_wire_wraps() {
+    for rate in [
+        ClockRate::OPUS,
+        ClockRate::VIDEO,
+        ClockRate::new(44_100).unwrap(),
+    ] {
+        let mut clock = domain(17);
+        let track = clock.bind_track(0, rate).unwrap();
+        let report = sr(sample(track, 0), -10, 20_000_000);
+        clock
+            .observe_sender_report(report, 0, report.received_at)
+            .unwrap();
+        for seconds in [1, 100_000, 500_000] {
+            let tick = i128::from(rate.hz()) * i128::from(seconds);
+            let now = at(seconds * 1_000_000_000 + 20_000_000);
+            let sample = sample(track, tick);
+            let projected = clock.project_rtp(sample, now).unwrap();
+            assert_eq!(
+                projected.global.as_nanos(),
+                100_000_000_000 + i64::try_from(seconds).unwrap() * 1_000_000_000
+            );
+            assert_eq!(
+                projected.rtp,
+                RtpTimestamp::from_ticks(tick + 100 * i128::from(rate.hz())).unwrap()
+            );
+            assert_eq!(
+                crate::deadline::Timing::from(projected).absolute_uncertainty_ns,
+                None
+            );
+            if seconds > 1 {
+                assert_eq!(clock.sender_report_time(sample, now), Err(Error::Stale));
+            }
+        }
+    }
 }

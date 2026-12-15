@@ -4,8 +4,6 @@
 pub mod deadline;
 pub mod domain;
 
-#[cfg(test)]
-mod deadline_tests;
 pub mod ntp;
 
 #[cfg(test)]

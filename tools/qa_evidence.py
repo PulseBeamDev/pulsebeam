@@ -233,13 +233,13 @@ PROOFS = {
     "//crates/pulsebeam-clock:affine_time_proof": Proof("rational", tuple(
         f"crates/pulsebeam-clock/{path}" for path in (
             "qa/affine_time_proof.py", "src/domain/affine_time.vectors", "src/domain.rs",
-            "src/domain/affine.rs", "src/domain/affine_time_tests.rs", "src/domain/calibration.rs",
+            "src/domain/affine.rs", "src/domain/affine_time_tests.rs", "src/domain_tests.rs",
             "src/domain/timeline.rs", "src/lib.rs", "src/time.rs")),
         ("finite-grid-v1", "seed=0xaff11e"), {"python-fractions": "3.12.11"},
         ("signed affine floor and Euclidean residue, including wide products and checked overflow",
-         "latest inverse on plateaux, residual in gaps, exact slew crossing and ties",
-         "exchange, source-to-local and RTP error intervals enclose their stated input errors",
-         "reject truncate-negative-half-tie and floor-source-drift-underbounds")),
+         "exact slew crossing and ties preserve the sealed RTP frontier",
+         "sender report drift and measurement intervals intersect at exact rational edges",
+         "reject truncate-negative-half-tie and floor-report-drift-edge")),
     "//tools:verus_host_contract": verus("tools/verus/host_proof.rs", "bounded_add: bounded sum postcondition"),
     "//crates/pulsebeam:admission_credit_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/admission_credit.rs",

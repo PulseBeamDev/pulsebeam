@@ -782,9 +782,7 @@ mod tests {
             },
             provenance: Provenance::SenderReport,
             source: None,
-            absolute_uncertainty_ns: None,
             quality: Quality::Degraded,
-            calibration: None,
         }));
         assert!(timed.timing.is_some());
         assert_ne!(timed, source);

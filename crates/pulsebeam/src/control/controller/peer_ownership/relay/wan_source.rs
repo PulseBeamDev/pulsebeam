@@ -117,13 +117,10 @@ impl WanTimingPoint {
         Self {
             generation: projection.binding.generation.0,
             global_ns: projection.global.as_nanos(),
-            uncertainty_ns: projection
-                .absolute_uncertainty_ns
-                .and_then(|ns| u32::try_from(ns).ok()),
+            uncertainty_ns: None,
             provenance: match projection.provenance {
                 Provenance::ArrivalEstimate => 0,
                 Provenance::SenderReport => 1,
-                Provenance::DataCapture => 2,
             },
             quality: match projection.quality {
                 Quality::Acquiring => 0,
@@ -136,7 +133,7 @@ impl WanTimingPoint {
     }
 
     fn valid(self) -> bool {
-        self.provenance <= 2 && self.quality <= 4
+        self.provenance <= 1 && self.quality <= 4
     }
 }
 
@@ -335,7 +332,6 @@ impl WanSourceWindow {
                     let provenance = match point.provenance {
                         0 => "arrival",
                         1 => "sender_report",
-                        2 => "data_capture",
                         _ => "unknown",
                     };
                     let bounded = if point.uncertainty_ns.is_some() {

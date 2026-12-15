@@ -11,13 +11,8 @@ use crate::{
 };
 
 mod affine;
-mod calibration;
-use affine::{DriftInterval, Line, PPM, Point, report_uncertainty};
+use affine::{DriftInterval, Line, PPM, Point};
 mod timeline;
-pub use calibration::{
-    ActHint, ActiveExchange, CalibrationStatus, Evidence, ReferenceQuality, ReferenceSample,
-};
-use calibration::{Calibration, Measurement, SourceEstimate};
 use timeline::Timeline;
 
 const MAX_TRACKS: u32 = 64;
@@ -30,19 +25,14 @@ pub struct Config {
     pub max_past_ns: u64,
     pub max_future_ns: u64,
     pub observation_max_age_ns: u64,
-    /// Physical frequency bound in each coordinate (RTP/source, source/global).
+    /// Physical frequency bound between RTP ticks and the source clock.
     pub max_drift_ppm: u32,
-    pub max_exchange_rtt_ns: u64,
-    pub min_fit_span_ns: u64,
-    pub lock_uncertainty_ns: u64,
-    /// Guaranteed look-back in nominal RTP time and in source time.
+    /// Guaranteed look-back in nominal RTP time.
     pub reorder_ns: u64,
     pub history_capacity: usize,
     /// Maximum correction rate relative to the estimated affine slope.
     pub slew_ppm: u32,
-    /// Phase limit for steady-state corrections and RTP/source updates.
-    /// Precise exchanges can recover from weak or expired calibration when
-    /// the evidence passes physical consistency and timestamp envelopes.
+    /// Phase limit for corrections to the RTP/source fit.
     pub max_phase_error_ns: u64,
 }
 
@@ -54,13 +44,10 @@ impl Config {
             || !(1..=self.max_past_ns).contains(&self.observation_max_age_ns)
             || self.nominal_delay_ns >= self.max_past_ns
             || !(1..=200_000).contains(&self.max_drift_ppm)
-            || !(1..=self.observation_max_age_ns).contains(&self.max_exchange_rtt_ns)
-            || !(1..=self.max_past_ns).contains(&self.min_fit_span_ns)
-            || !(1..=self.max_future_ns).contains(&self.lock_uncertainty_ns)
             || !(1..=self.max_past_ns).contains(&self.reorder_ns)
             || !(2..=32).contains(&self.history_capacity)
             || !(1..=100_000).contains(&self.slew_ppm)
-            || !(self.lock_uncertainty_ns..=self.max_past_ns).contains(&self.max_phase_error_ns)
+            || !(1..=self.max_past_ns).contains(&self.max_phase_error_ns)
         {
             return Err(Error::Invalid);
         }
@@ -93,36 +80,10 @@ pub struct SenderReport {
     pub received_at: MonotonicTime,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PassiveReceipt {
-    pub binding: Binding,
-    pub source: SourceTime,
-    pub received_at: MonotonicTime,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DataCapture {
-    pub binding: Binding,
-    pub source: SourceTime,
-    pub uncertainty_ns: u64,
-}
-
-/// Trusted receiver metadata, never derived from the packet's capture stamp.
-#[derive(Clone, Copy, Debug)]
-pub struct DataReceipt {
-    pub at: MonotonicTime,
-    /// Latest possible time of this packet's receipt at `at`, in the shared
-    /// global coordinate. The caller qualifies it independently of the
-    /// capture stamp and includes local clock and transfer uncertainty.
-    /// With no qualified bound, DATA cannot authorize expiry.
-    pub latest_global: Option<GlobalInstant>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Provenance {
     ArrivalEstimate,
     SenderReport,
-    DataCapture,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,17 +103,13 @@ pub struct Projection {
     pub provenance: Provenance,
     /// Present only when the track/sample has a qualified source association.
     pub source: Option<SourceTime>,
-    /// Absolute uncertainty, not a confidence score.
-    pub absolute_uncertainty_ns: Option<u64>,
     pub quality: Quality,
-    pub calibration: Option<CalibrationStatus>,
 }
 
 #[derive(Clone, Copy)]
 struct ReportFit {
     line: Line,
     received_at: MonotonicTime,
-    uncertainty_ns: u64,
     feasible: DriftInterval,
 }
 
@@ -201,36 +158,35 @@ impl ReportFit {
         Ok(Self {
             line,
             received_at: report.received_at,
-            uncertainty_ns: report.uncertainty_ns,
             feasible,
-        })
-    }
-
-    fn estimate(
-        self,
-        tick: i128,
-        rate: ClockRate,
-        max_drift_ppm: u32,
-        source: i64,
-    ) -> Result<SourceEstimate, Error> {
-        let nominal = nominal_rtp(self.line.origin.x, self.line.origin.y, rate);
-        Ok(SourceEstimate {
-            time: SourceTime::from_nanos(source),
-            uncertainty_ns: report_uncertainty(
-                nominal,
-                tick,
-                source,
-                self.uncertainty_ns,
-                max_drift_ppm,
-            )?,
         })
     }
 }
 
+// The first sender report fixes a translation, not an estimate of UTC or
+// a second adjustable timeline. A wide offset covers either signed extreme.
 #[derive(Clone, Copy)]
-struct Bridge {
-    tick: i128,
-    residual_ns: i64,
+struct Anchor {
+    offset: i128,
+    received_at: MonotonicTime,
+}
+
+impl Anchor {
+    fn global(self, source: i64) -> Result<GlobalInstant, Error> {
+        let at = i128::from(source)
+            .checked_add(self.offset)
+            .ok_or(Error::Overflow)?;
+        Ok(GlobalInstant::from_nanos(narrow(at)?))
+    }
+
+    fn source(self, global: i64) -> Result<i64, Error> {
+        narrow(
+            i128::from(global)
+                .checked_sub(self.offset)
+                .ok_or(Error::Overflow)?,
+        )
+        .map_err(|_| Error::Unresolved)
+    }
 }
 
 struct Track {
@@ -238,7 +194,7 @@ struct Track {
     arrival: Option<Line>,
     report: Option<ReportFit>,
     source: Timeline,
-    bridge: Option<Bridge>,
+    bridge: Option<i128>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,8 +217,7 @@ pub struct ClockDomain {
     binding: Binding,
     local: LocalOrigin,
     tracks: Box<[Option<Track>]>,
-    source: Timeline,
-    calibration: Option<Calibration>,
+    anchor: Option<Anchor>,
     reference: ReferenceLifecycle,
     generation_started_at: MonotonicTime,
 }
@@ -276,8 +231,7 @@ impl ClockDomain {
             binding,
             local,
             tracks: std::iter::repeat_with(|| None).take(capacity).collect(),
-            source: Timeline::new(config.history_capacity),
-            calibration: None,
+            anchor: None,
             generation_started_at: local.at,
             reference: ReferenceLifecycle {
                 state: ReferenceState::Usable,
@@ -296,8 +250,7 @@ impl ClockDomain {
         self.check_transition_time(now)?;
         self.binding = binding;
         self.generation_started_at = now;
-        self.source.clear();
-        self.calibration = None;
+        self.anchor = None;
         self.tracks.fill_with(|| None);
         Ok(())
     }
@@ -305,7 +258,7 @@ impl ClockDomain {
     /// Publish the receiver's reference state in notification order, using
     /// the current local monotonic time for `at`, not a backdated estimate
     /// of when a discontinuity first occurred. A step invalidates earlier
-    /// exchange evidence for future projections, not already-issued results.
+    /// reference evidence, not the relative timing of a publisher.
     pub fn set_reference_state(
         &mut self,
         binding: Binding,
@@ -337,8 +290,8 @@ impl ClockDomain {
         if let Some(last) = self.reference.last_event {
             at.elapsed_since(last)?;
         }
-        if let Some(calibration) = self.calibration {
-            at.elapsed_since(calibration.observed_at())?;
+        if let Some(anchor) = self.anchor {
+            at.elapsed_since(anchor.received_at)?;
         }
         Ok(())
     }
@@ -385,19 +338,6 @@ impl ClockDomain {
         Ok(())
     }
 
-    pub fn observe_passive(
-        &mut self,
-        receipt: PassiveReceipt,
-        now: MonotonicTime,
-    ) -> Result<(), Error> {
-        self.check_binding(receipt.binding)?;
-        self.check_observation_age(receipt.received_at, now)?;
-        let source = self.passive_line(receipt.source, receipt.received_at)?;
-        self.check_receipt(source, receipt.source, receipt.received_at)?;
-        self.bootstrap_source(source, receipt.received_at);
-        Ok(())
-    }
-
     /// `frontier` is at or beyond every previously assigned tick on this track.
     /// The value at it is preserved exactly; earlier ticks use retained segments.
     pub fn observe_sender_report(
@@ -410,8 +350,16 @@ impl ClockDomain {
         let track = self.track(report.sample.binding)?;
         let next = ReportFit::observe(track.report, report, track.rate, self.config)?;
         let line = next.line;
-        let source = self.passive_line(report.source, report.received_at)?;
-        self.check_receipt(source, report.source, report.received_at)?;
+        let anchor = match self.anchor {
+            Some(anchor) => anchor,
+            None => Anchor {
+                offset: i128::from(self.arrival_estimate(report.received_at)?.as_nanos())
+                    .checked_sub(i128::from(report.source.as_nanos()))
+                    .ok_or(Error::Overflow)?,
+                received_at: report.received_at,
+            },
+        };
+        self.check_envelope(anchor.global(report.source.as_nanos())?, report.received_at)?;
         let rewind = i128::from(self.config.reorder_ns)
             .checked_mul(i128::from(track.rate.hz()))
             .ok_or(Error::Overflow)?
@@ -423,24 +371,12 @@ impl ClockDomain {
         } else if let Some(arrival) = track.arrival {
             let global = arrival.at(frontier)?;
             self.check_envelope(GlobalInstant::from_nanos(global), now)?;
-            let (source_at_frontier, residual_ns) = self.source.source_at_global(global, source)?;
-            Some((
-                source_at_frontier,
-                Some(Bridge {
-                    tick: frontier,
-                    residual_ns,
-                }),
-            ))
+            Some((anchor.source(global)?, Some(frontier)))
         } else {
             None
         };
         let basis = previous.map_or_else(|| line.at(frontier), |(at, _)| Ok(at))?;
-        let reference_at_frontier = if self.source.is_empty() {
-            GlobalInstant::from_nanos(source.at(i128::from(basis))?)
-        } else {
-            self.source_global(SourceTime::from_nanos(basis))?
-        };
-        self.check_envelope(reference_at_frontier, now)?;
+        self.check_envelope(anchor.global(basis)?, now)?;
 
         let track = self.track_mut(report.sample.binding)?;
         if let Some((previous, bridge)) = previous {
@@ -453,7 +389,7 @@ impl ClockDomain {
             track.source.start(line);
         }
         track.report = Some(next);
-        self.bootstrap_source(source, report.received_at);
+        self.anchor = Some(anchor);
         Ok(())
     }
 
@@ -464,27 +400,48 @@ impl ClockDomain {
         if !track.source.includes(sample.tick) {
             return Err(Error::Unresolved);
         }
-        if let Some(report) = track.report
-            && track.bridge.is_none_or(|bridge| sample.tick >= bridge.tick)
-        {
-            let time = track.source.at(sample.tick)?;
-            let source =
-                report.estimate(sample.tick, track.rate, self.config.max_drift_ppm, time)?;
-            let global = self.source_global(source.time)?;
-            let residual = track.bridge.map_or(0, |bridge| bridge.residual_ns);
-            let global = global.checked_add(crate::time::GlobalDuration::from_nanos(residual))?;
-            self.project(
-                global,
-                track.rate,
-                now,
-                Provenance::SenderReport,
-                Some(source),
-            )
-        } else {
-            let line = track.arrival.ok_or(Error::Unresolved)?;
-            let global = GlobalInstant::from_nanos(line.at(sample.tick)?);
-            self.project(global, track.rate, now, Provenance::ArrivalEstimate, None)
-        }
+        now.elapsed_since(self.generation_started_at)?;
+        let (global, provenance, source, quality) =
+            if track.report.is_some() && track.bridge.is_none_or(|start| sample.tick >= start) {
+                let anchor = self.anchor.ok_or(Error::Unresolved)?;
+                now.elapsed_since(anchor.received_at)?;
+                now.elapsed_since(self.reference.changed)?;
+                let source = track.source.at(sample.tick)?;
+                let quality = if self.reference.state != ReferenceState::Usable {
+                    Quality::Degraded
+                } else if self
+                    .reference
+                    .invalidated_at
+                    .is_some_and(|at| anchor.received_at <= at)
+                {
+                    Quality::Recovering
+                } else {
+                    Quality::Acquiring
+                };
+                (
+                    anchor.global(source)?,
+                    Provenance::SenderReport,
+                    Some(SourceTime::from_nanos(source)),
+                    quality,
+                )
+            } else {
+                let line = track.arrival.ok_or(Error::Unresolved)?;
+                (
+                    GlobalInstant::from_nanos(line.at(sample.tick)?),
+                    Provenance::ArrivalEstimate,
+                    None,
+                    Quality::Degraded,
+                )
+            };
+        self.check_envelope(global, now)?;
+        Ok(Projection {
+            global,
+            rtp: track.rate.timestamp(global)?,
+            binding: self.binding,
+            provenance,
+            source,
+            quality,
+        })
     }
 
     /// Sender-clock correlation from an accepted report fit, without the
@@ -496,221 +453,13 @@ impl ClockDomain {
     ) -> Result<SourceTime, Error> {
         let track = self.track(sample.binding)?;
         if !track.source.includes(sample.tick)
-            || track.bridge.is_some_and(|bridge| sample.tick < bridge.tick)
+            || track.bridge.is_some_and(|start| sample.tick < start)
         {
             return Err(Error::Unresolved);
         }
         let report = track.report.ok_or(Error::Unresolved)?;
         self.check_observation_age(report.received_at, now)?;
         report.line.at(sample.tick).map(SourceTime::from_nanos)
-    }
-
-    pub fn project_data(
-        &self,
-        capture: Option<DataCapture>,
-        receipt: DataReceipt,
-        now: MonotonicTime,
-    ) -> Result<Projection, Error> {
-        self.check_observation_age(receipt.at, now)?;
-        if let Some(stamp) = capture {
-            self.check_binding(stamp.binding)?;
-            if stamp.uncertainty_ns > self.config.max_past_ns {
-                return Err(Error::Invalid);
-            }
-            if !self.source.is_empty() {
-                let global = self.source_global(stamp.source)?;
-                let mut projection = self.project(
-                    global,
-                    ClockRate::DATA,
-                    now,
-                    Provenance::DataCapture,
-                    Some(SourceEstimate {
-                        time: stamp.source,
-                        uncertainty_ns: stamp.uncertainty_ns,
-                    }),
-                )?;
-                match (receipt.latest_global, projection.absolute_uncertainty_ns) {
-                    (Some(latest), Some(radius)) => {
-                        let earliest = i128::from(global.as_nanos())
-                            .checked_sub(i128::from(radius))
-                            .ok_or(Error::Overflow)?;
-                        if earliest > i128::from(latest.as_nanos()) {
-                            return Err(Error::OutOfWindow);
-                        }
-                    }
-                    (None, _) if projection.quality == Quality::Synchronized => {
-                        projection.quality = Quality::Degraded;
-                    }
-                    _ => {}
-                }
-                return Ok(projection);
-            }
-        }
-        self.project(
-            self.arrival_estimate(receipt.at)?,
-            ClockRate::DATA,
-            now,
-            Provenance::ArrivalEstimate,
-            None,
-        )
-    }
-
-    fn project(
-        &self,
-        global: GlobalInstant,
-        rate: ClockRate,
-        now: MonotonicTime,
-        provenance: Provenance,
-        source: Option<SourceEstimate>,
-    ) -> Result<Projection, Error> {
-        now.elapsed_since(self.generation_started_at)?;
-        self.check_envelope(global, now)?;
-        let (calibration, absolute_uncertainty_ns, quality) = match (source, self.calibration) {
-            (Some(source), Some(model)) => {
-                let (_, active) = self.source.evaluate(i128::from(source.time.as_nanos()))?;
-                model.assess(self.config, source, global, now, self.reference, active)?
-            }
-            (Some(_), None) => (None, None, Quality::Acquiring),
-            (None, _) => (None, None, Quality::Degraded),
-        };
-        Ok(Projection {
-            global,
-            rtp: rate.timestamp(global)?,
-            binding: self.binding,
-            provenance,
-            source: source.map(|estimate| estimate.time),
-            absolute_uncertainty_ns,
-            quality,
-            calibration,
-        })
-    }
-
-    fn bootstrap_source(&mut self, line: Line, at: MonotonicTime) {
-        if self.source.is_empty() {
-            self.source.start(line);
-            self.calibration = Some(Calibration::bootstrap(line, at));
-        }
-    }
-
-    /// `frontier` is no earlier than any already assigned source time in this
-    /// domain, including those assigned via tracks. It is not a packet timestamp.
-    pub fn observe_exchange(
-        &mut self,
-        exchange: ActiveExchange,
-        frontier: SourceTime,
-        now: MonotonicTime,
-    ) -> Result<(), Error> {
-        self.check_binding(exchange.binding)?;
-        self.check_observation_age(exchange.reference.at, now)?;
-        exchange.sent_at.elapsed_since(self.generation_started_at)?;
-        if self.reference.state != ReferenceState::Usable
-            || exchange.sent_at < self.reference.changed
-        {
-            return Err(Error::Unresolved);
-        }
-        let measurement = exchange.measurement(self.config)?;
-        self.observe_calibration(measurement, frontier, now)
-    }
-
-    /// Uses the same sealed source frontier as an active exchange.
-    pub fn observe_act(
-        &mut self,
-        hint: ActHint,
-        frontier: SourceTime,
-        now: MonotonicTime,
-    ) -> Result<(), Error> {
-        self.check_binding(hint.binding)?;
-        self.check_observation_age(hint.observed_at, now)?;
-        if self.reference.state != ReferenceState::Usable
-            || hint.observed_at < self.reference.changed
-        {
-            return Err(Error::Unresolved);
-        }
-        self.observe_calibration(hint.measurement(), frontier, now)
-    }
-
-    fn observe_calibration(
-        &mut self,
-        measurement: Measurement,
-        frontier: SourceTime,
-        now: MonotonicTime,
-    ) -> Result<(), Error> {
-        self.check_envelope(GlobalInstant::from_nanos(measurement.point.y), now)?;
-        let prior = self.calibration.filter(|model| {
-            self.reference
-                .invalidated_at
-                .is_none_or(|step| model.observed_at() > step)
-        });
-        let next = Calibration::observe(prior, measurement, self.config)?;
-        if next.evidence() != measurement.evidence {
-            return Ok(());
-        }
-        if self.source.is_empty() {
-            self.source.start(next.fit);
-        } else {
-            let x = i128::from(frontier.as_nanos());
-            let previous = self.source.at(x)?;
-            let target = next.fit.at(x)?;
-            self.check_envelope(GlobalInstant::from_nanos(target), now)?;
-            let prior_exchange = prior.filter(|fit| {
-                measurement.evidence == Evidence::Exchange && fit.evidence() == Evidence::Exchange
-            });
-            let recovers_holdover = if let Some(fit) = prior_exchange {
-                measurement.is_precise(self.config)
-                    && measurement.at.elapsed_since(fit.observed_at())?
-                        > self.config.observation_max_age_ns
-            } else {
-                false
-            };
-            // A precise refresh has already passed the same-epoch drift gate.
-            // The old holdover estimate is a continuity anchor, not evidence
-            // for admission. Projections still apply the timestamp envelope.
-            if !recovers_holdover {
-                self.check_envelope(GlobalInstant::from_nanos(previous), now)?;
-            }
-            let baseline = if measurement.evidence != Evidence::Exchange {
-                Some(previous)
-            } else if let Some(fit) = prior_exchange
-                && fit.enforces_phase_limit(measurement, self.config)?
-            {
-                Some(fit.fit.at(x)?)
-            } else {
-                None
-            };
-            if baseline
-                .is_some_and(|baseline| baseline.abs_diff(target) > self.config.max_phase_error_ns)
-            {
-                return Err(Error::OutOfWindow);
-            }
-            self.source.update(
-                next.fit,
-                x,
-                previous,
-                self.source_rewind()?,
-                self.config.slew_ppm,
-            )?;
-        }
-        self.calibration = Some(next);
-        Ok(())
-    }
-
-    fn source_rewind(&self) -> Result<i128, Error> {
-        // Keep a nominal RTP reorder interval even when the track-to-source
-        // projection stretches it by the maximum fitted drift and slew.
-        let drift = PPM
-            .checked_add(i128::from(self.config.max_drift_ppm))
-            .ok_or(Error::Overflow)?;
-        let slew = PPM
-            .checked_add(i128::from(self.config.slew_ppm))
-            .ok_or(Error::Overflow)?;
-        let scale = PPM.checked_mul(PPM).ok_or(Error::Overflow)?;
-        let stretched = i128::from(self.config.reorder_ns)
-            .checked_mul(drift)
-            .and_then(|n| n.checked_mul(slew))
-            .ok_or(Error::Overflow)?;
-        crate::time::ceil_div(stretched, scale)?
-            .checked_add(1)
-            .ok_or(Error::Overflow)
     }
 
     fn track(&self, binding: RtpBinding) -> Result<&Track, Error> {
@@ -787,36 +536,6 @@ impl ClockDomain {
             return Err(Error::OutOfWindow);
         }
         Ok(())
-    }
-
-    fn passive_line(&self, source: SourceTime, at: MonotonicTime) -> Result<Line, Error> {
-        if let Some(calibration) = self.calibration {
-            return Ok(calibration.fit);
-        }
-        Ok(Line {
-            origin: Point {
-                x: i128::from(source.as_nanos()),
-                y: self.arrival_estimate(at)?.as_nanos(),
-            },
-            units: PPM,
-            per: PPM,
-        })
-    }
-
-    fn check_receipt(
-        &self,
-        line: Line,
-        source: SourceTime,
-        at: MonotonicTime,
-    ) -> Result<(), Error> {
-        let capture = GlobalInstant::from_nanos(line.at(i128::from(source.as_nanos()))?);
-        self.check_envelope(capture, at)
-    }
-
-    fn source_global(&self, source: SourceTime) -> Result<GlobalInstant, Error> {
-        Ok(GlobalInstant::from_nanos(
-            self.source.at(i128::from(source.as_nanos()))?,
-        ))
     }
 }
 

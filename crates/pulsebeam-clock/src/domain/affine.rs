@@ -1,5 +1,5 @@
 use super::Error;
-use crate::time::{ceil_div, narrow};
+use crate::time::narrow;
 
 pub(super) const PPM: i128 = 1_000_000;
 
@@ -36,81 +36,6 @@ impl Line {
     }
 }
 
-/// Floor the local RTT midpoint, including odd-RTT half ties. Enclose
-/// reference error and half the bound on the difference of path delays.
-pub(super) fn exchange_center(
-    received: i64,
-    rtt: u64,
-    asymmetry: u64,
-    reference_error: u64,
-) -> Result<(i64, u64), Error> {
-    let midpoint = i128::from(received)
-        .checked_sub(i128::from(rtt.div_ceil(2)))
-        .ok_or(Error::Overflow)?;
-    let radius = reference_error
-        .checked_add(asymmetry.div_ceil(2))
-        .and_then(|n| n.checked_add(rtt % 2))
-        .ok_or(Error::Overflow)?;
-    Ok((narrow(midpoint)?, radius))
-}
-
-/// Enclose the source-to-local projection given bounded source and anchor
-/// error and bounded rate deviation from 1. Age can only widen the bound.
-pub(super) fn global_uncertainty(
-    anchor: Point,
-    assigned: Point,
-    age: u64,
-    source_error: u64,
-    anchor_error: u64,
-    ppm: u32,
-) -> Result<u64, Error> {
-    let delta = assigned.x.checked_sub(anchor.x).ok_or(Error::Overflow)?;
-    let nominal = i128::from(anchor.y)
-        .checked_add(delta)
-        .ok_or(Error::Overflow)?;
-    anchor_error
-        .checked_add(drift_error(
-            delta
-                .checked_abs()
-                .ok_or(Error::Overflow)?
-                .max(i128::from(age)),
-            ppm,
-        )?)
-        .and_then(|n| n.checked_add(source_error))
-        .and_then(|n| n.checked_add(drift_error(i128::from(source_error), ppm).ok()?))
-        .and_then(|n| n.checked_add(u64::try_from(nominal.abs_diff(i128::from(assigned.y))).ok()?))
-        .ok_or(Error::Overflow)
-}
-
-/// The nominal slope is ns per RTP tick. Reserve one tick for phase and
-/// two ns for the nominal floor and that floor's effect on the drift term.
-pub(super) fn report_uncertainty(
-    nominal: Line,
-    tick: i128,
-    assigned: i64,
-    anchor_error: u64,
-    ppm: u32,
-) -> Result<u64, Error> {
-    let center = nominal.at(tick)?;
-    let tick_interval = ceil_div(nominal.units, nominal.per)?;
-    let span = i128::from(center.abs_diff(nominal.origin.y))
-        .checked_add(tick_interval)
-        .ok_or(Error::Overflow)?;
-    let drift = drift_error(span, ppm)?;
-    let quantization = u64::try_from(tick_interval).map_err(|_| Error::Overflow)?;
-    anchor_error
-        .checked_add(drift)
-        .and_then(|n| n.checked_add(assigned.abs_diff(center)))
-        .and_then(|n| n.checked_add(quantization))
-        .and_then(|n| n.checked_add(2))
-        .ok_or(Error::Overflow)
-}
-
-fn drift_error(span: i128, ppm: u32) -> Result<u64, Error> {
-    let product = span.checked_mul(i128::from(ppm)).ok_or(Error::Overflow)?;
-    u64::try_from(ceil_div(product, PPM)?).map_err(|_| Error::Overflow)
-}
-
 /// Feasible coordinates in an exact scaled space. Advancing the prior
 /// intersection keeps older constraints without retaining observations.
 #[derive(Clone, Copy)]
@@ -131,7 +56,6 @@ impl DriftInterval {
         })
     }
 
-    // For source/global the nominal slope is 1, scaled by PPM.
     // For RTP/source it is 1e9 / rate, scaled by rate * PPM.
     pub(super) fn displacement(nominal: i128, drift_ppm: u32) -> Result<Self, Error> {
         let drift = i128::from(drift_ppm);

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use pulsebeam_clock::{
-    domain::Provenance,
+    domain::{Provenance, Quality},
     time::{DomainId, Generation},
 };
 
@@ -49,6 +49,29 @@ fn deferred_report_stays_inside_the_admitted_lifetime_and_unfolds_across_era() {
         active.encodings[0].last_report.unwrap().1.as_nanos(),
         2_085_978_496_000_000_000
     );
+
+    for (second, generation, locked, quality) in [
+        (0, 1, true, Quality::Acquiring),
+        (1, 1, false, Quality::Degraded),
+        (2, 2, true, Quality::Degraded),
+        (3, 2, true, Quality::Recovering),
+    ] {
+        let now = start + Duration::from_secs(second);
+        active.host_reference(now, generation, locked).unwrap();
+        let tick = 180_000 + u32::try_from(second).unwrap() * 90_000;
+        let (projection, sender) = active.media(0, tick, now, now).unwrap();
+        assert!(sender.is_some());
+        assert_eq!(projection.quality, quality);
+        assert_eq!(projection.provenance, Provenance::SenderReport);
+        assert_eq!(
+            projection.global.as_nanos(),
+            2_085_978_496_000_000_000 + i64::try_from(second).unwrap() * 1_000_000_000
+        );
+        assert_eq!(
+            pulsebeam_clock::deadline::Timing::from(projection).absolute_uncertainty_ns,
+            None
+        );
+    }
 
     let mut replacement = clock(start, 2, 2);
     assert_eq!(replacement.report(early, start), Err(Error::Stale));

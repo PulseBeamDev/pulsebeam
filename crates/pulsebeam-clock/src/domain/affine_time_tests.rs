@@ -1,14 +1,9 @@
 use std::io::{self, BufRead};
 use std::str::{FromStr, SplitWhitespace};
 
-use super::{Line, Point, Segment, Timeline};
-use crate::domain::affine::{
-    affine_scale, exchange_center, global_uncertainty, report_uncertainty,
-};
-use crate::domain::{
-    ActiveExchange, ClockDomain, DataCapture, DataReceipt, LocalOrigin, ReferenceQuality,
-    ReferenceSample, RtpSample,
-};
+use super::{Line, Point, Segment};
+use crate::domain::affine::affine_scale;
+use crate::domain::{ClockDomain, LocalOrigin, ReportFit, RtpSample, SenderReport};
 use crate::domain_tests::CONFIG;
 use crate::time::{
     Binding, ClockRate, DomainId, Generation, GlobalInstant, MonotonicTime, NS_PER_SECOND,
@@ -55,17 +50,6 @@ fn run(input: &str) -> String {
         "line" => line(&mut words)
             .at(number(&mut words))
             .map(|value| value.to_string()),
-        "inverse" => {
-            let target = line(&mut words);
-            let global = number(&mut words);
-            let mut timeline = Timeline::new(2);
-            if number::<u8>(&mut words) == 1 {
-                timeline.start(target);
-            }
-            timeline
-                .source_at_global(global, target)
-                .map(|(source, residual)| format!("{source} {residual}"))
-        }
         "slew" => {
             let target = line(&mut words);
             let frontier = number(&mut words);
@@ -73,43 +57,46 @@ fn run(input: &str) -> String {
             let ppm = number(&mut words);
             let x = number(&mut words);
             Segment::build(target, frontier, previous, ppm).and_then(|segment| {
-                let (value, _) = segment.at(x)?;
+                let value = segment.at(x)?;
                 let crossing = segment
                     .correction
                     .map_or_else(|| "none".into(), |c| c.finished_after.to_string());
                 Ok(format!("{value} {crossing}"))
             })
         }
-        "exchange" => exchange_center(
-            number(&mut words),
-            number(&mut words),
-            number(&mut words),
-            number(&mut words),
-        )
-        .map(|(center, radius)| format!("{center} {radius}")),
-        "radius" => global_uncertainty(
-            point(&mut words),
-            point(&mut words),
-            number(&mut words),
-            number(&mut words),
-            number(&mut words),
-            number(&mut words),
-        )
-        .map(|radius| radius.to_string()),
-        "report" => {
-            let nominal = Line {
-                origin: point(&mut words),
-                units: NS_PER_SECOND,
-                per: i128::from(number::<u32>(&mut words)),
+        "reports" => {
+            let rate = ClockRate::new(number(&mut words)).unwrap();
+            let ticks = number(&mut words);
+            let elapsed = number(&mut words);
+            let first_error = number(&mut words);
+            let second_error = number(&mut words);
+            let config = crate::domain::Config {
+                max_drift_ppm: number(&mut words),
+                ..CONFIG
             };
-            report_uncertainty(
-                nominal,
-                number(&mut words),
-                number(&mut words),
-                number(&mut words),
-                number(&mut words),
-            )
-            .map(|radius| radius.to_string())
+            let binding = clock(0).bind_track(0, rate).unwrap();
+            let report = |tick, ns, uncertainty_ns, at| SenderReport {
+                sample: RtpSample { binding, tick },
+                source: SourceTime::from_nanos(ns),
+                received_at: MonotonicTime::from_nanos(at),
+                uncertainty_ns,
+            };
+            ReportFit::observe(None, report(0, 0, first_error, 0), rate, config)
+                .and_then(|first| {
+                    ReportFit::observe(
+                        Some(first),
+                        report(ticks, elapsed, second_error, 1),
+                        rate,
+                        config,
+                    )
+                })
+                .map(|fit| {
+                    format!(
+                        "{} {}",
+                        fit.feasible.clamp(i128::MIN),
+                        fit.feasible.clamp(i128::MAX)
+                    )
+                })
         }
         _ => panic!("unknown affine operation: {input}"),
     };
@@ -150,7 +137,7 @@ fn clock(origin: i64) -> ClockDomain {
 
 #[test]
 fn clock_paths_reuse_exact_boundaries() {
-    let (mut rtp, mut exchange) = (false, false);
+    let mut rtp = false;
     for (name, input, expected) in vectors() {
         let mut words = input.split_whitespace();
         if name.starts_with("clock_rtp_") {
@@ -183,60 +170,7 @@ fn clock_paths_reuse_exact_boundaries() {
             let projected = clock.project_rtp(sample, now).unwrap();
             assert_eq!(projected.global.as_nanos().to_string(), expected, "{name}");
             rtp = true;
-        } else if name == "clock_exchange_odd_tie" {
-            assert_eq!(words.next(), Some("exchange"));
-            let received = number(&mut words);
-            let rtt = number(&mut words);
-            let asymmetry = number(&mut words);
-            let reference_error = number(&mut words);
-            let mut clock = clock(received);
-            let now = MonotonicTime::from_nanos(rtt);
-            let binding = clock.binding();
-            let source = SourceTime::from_nanos(0);
-            clock
-                .observe_exchange(
-                    ActiveExchange {
-                        binding,
-                        source,
-                        sent_at: MonotonicTime::from_nanos(0),
-                        reference: ReferenceSample {
-                            at: now,
-                            global: GlobalInstant::from_nanos(received),
-                            quality: ReferenceQuality::Qualified {
-                                uncertainty_ns: reference_error,
-                            },
-                        },
-                        asymmetry_bound_ns: Some(asymmetry),
-                    },
-                    source,
-                    now,
-                )
-                .unwrap();
-            let projected = clock
-                .project_data(
-                    Some(DataCapture {
-                        binding,
-                        source,
-                        uncertainty_ns: 0,
-                    }),
-                    DataReceipt {
-                        at: now,
-                        latest_global: Some(GlobalInstant::from_nanos(received)),
-                    },
-                    now,
-                )
-                .unwrap();
-            assert_eq!(
-                format!(
-                    "{} {}",
-                    projected.global.as_nanos(),
-                    projected.absolute_uncertainty_ns.unwrap()
-                ),
-                expected,
-                "{name}"
-            );
-            exchange = true;
         }
     }
-    assert!(rtp && exchange);
+    assert!(rtp);
 }

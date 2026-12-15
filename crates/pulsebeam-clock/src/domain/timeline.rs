@@ -99,7 +99,7 @@ impl Segment {
             && self.target.origin.x.rem_euclid(per) == target.origin.x.rem_euclid(per))
     }
 
-    fn at(self, x: i128) -> Result<(i128, Line), Error> {
+    fn at(self, x: i128) -> Result<i128, Error> {
         let target = self.target.wide_at(x)?;
         if let Some(correction) = self.correction
             && !correction.finished_at(x)
@@ -110,10 +110,10 @@ impl Segment {
             if (correction.below_target && candidate < target)
                 || (!correction.below_target && candidate > target)
             {
-                return Ok((candidate, correction.line));
+                return Ok(candidate);
             }
         }
-        Ok((target, self.target))
+        Ok(target)
     }
 }
 
@@ -166,12 +166,6 @@ impl Timeline {
             cutoff: i128::MIN,
             sealed: None,
         }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.segments.clear();
-        self.cutoff = i128::MIN;
-        self.sealed = None;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -237,10 +231,6 @@ impl Timeline {
     }
 
     pub(super) fn at(&self, x: i128) -> Result<i64, Error> {
-        narrow(self.evaluate(x)?.0)
-    }
-
-    pub(super) fn evaluate(&self, x: i128) -> Result<(i128, Line), Error> {
         if !self.includes(x) {
             return Err(Error::Unresolved);
         }
@@ -248,45 +238,6 @@ impl Timeline {
             .segments
             .partition_point(|segment| segment.starts_by(x))
             .saturating_sub(1);
-        self.segments.get(i).ok_or(Error::Unresolved)?.at(x)
-    }
-
-    /// Invert at a control-path transition from arrival time to source time.
-    /// Choose the latest source on a quantization plateau. Keep the residual
-    /// when a quantized global value inside the image bounds is skipped.
-    pub(super) fn source_at_global(
-        &self,
-        global: i64,
-        bootstrap: Line,
-    ) -> Result<(i64, i64), Error> {
-        let mut low = self.cutoff.max(i128::from(i64::MIN));
-        let mut high = i128::from(i64::MAX);
-        let evaluate = |x| {
-            if self.is_empty() {
-                bootstrap.wide_at(x)
-            } else {
-                Ok(self.evaluate(x)?.0)
-            }
-        };
-        let target = i128::from(global);
-        if evaluate(low)? > target || evaluate(high)? < target {
-            return Err(Error::Unresolved);
-        }
-        while low < high {
-            let mid = low
-                .checked_add(high)
-                .and_then(|n| n.checked_add(1))
-                .ok_or(Error::Overflow)?
-                .div_euclid(2);
-            if evaluate(mid)? <= target {
-                low = mid;
-            } else {
-                high = mid.checked_sub(1).ok_or(Error::Overflow)?;
-            }
-        }
-        Ok((
-            narrow(low)?,
-            narrow(target.checked_sub(evaluate(low)?).ok_or(Error::Overflow)?)?,
-        ))
+        narrow(self.segments.get(i).ok_or(Error::Unresolved)?.at(x)?)
     }
 }

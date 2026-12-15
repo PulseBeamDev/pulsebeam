@@ -20,12 +20,11 @@ SEED = 0xAFF1_1E
 PPM = 1_000_000
 I64 = range(-(2**63), 2**63)
 I128 = range(-(2**127), 2**127)
-U64 = range(2**64)
 PROPERTIES = (
     "signed affine floor and Euclidean residue, including wide products and checked overflow",
-    "latest inverse on plateaux, residual in gaps, exact slew crossing and ties",
-    "exchange, source-to-local and RTP error intervals enclose their stated input errors",
-    "reject truncate-negative-half-tie and floor-source-drift-underbounds",
+    "exact slew crossing and ties preserve the sealed RTP frontier",
+    "sender report drift and measurement intervals intersect at exact rational edges",
+    "reject truncate-negative-half-tie and floor-report-drift-edge",
 )
 
 
@@ -55,15 +54,6 @@ def exact_result(op, a):
         return q, int((exact - q) * per)
     if op == "line":
         return checked(wide_line(*a), I64),
-    if op == "inverse":
-        x0, y0, units, per, target, _ = a
-        if not wide_line(x0, y0, units, per, I64.start) <= target <= wide_line(x0, y0, units, per, I64.stop - 1):
-            raise ConversionError("Unresolved")
-        slope = Fraction(units, per)
-        # floor(line(x)) <= target iff line(x) < target + 1, strictly.
-        upper = x0 + (target + 1 - y0) / slope
-        x = min(ceil(upper) - 1, I64.stop - 1)
-        return x, checked(target - floor(y0 + (x - x0) * slope), I64)
     if op == "slew":
         x0, y0, units, per, start, previous, ppm, x = a
         slope = Fraction(units, per)
@@ -77,22 +67,17 @@ def exact_result(op, a):
         crossing = abs(previous - at_start) / relative_rate
         choose = min if increasing else max
         return floor(choose(target, corrected)), ceil(crossing)
-    if op == "exchange":
-        received, rtt, asymmetry, error = a
-        center = checked(floor(received - Fraction(rtt, 2)), I64)
-        return center, checked(error + ceil(Fraction(asymmetry, 2)) + rtt % 2, U64)
-    if op == "radius":
-        x0, y0, x, y, age, source_error, anchor_error, ppm = a
-        d = Fraction(ppm, PPM)
-        radius = abs(y0 + x - x0 - y) + anchor_error + ceil(max(age, abs(x - x0)) * d)
-        return checked(radius + source_error + ceil(source_error * d), U64),
-    if op == "report":
-        x0, y0, rate, x, assigned, anchor_error, ppm = a
-        period = Fraction(10**9, rate)
-        n = checked(floor(y0 + (x - x0) * period), I64)
-        phase = ceil(period)
-        drift = ceil(Fraction(ppm, PPM) * (abs(n - y0) + phase))
-        return checked(abs(assigned - n) + anchor_error + phase + drift + 2, U64),
+    if op == "reports":
+        rate, ticks, elapsed, first, second, ppm = a
+        # From the first report's interval, propagate both extreme slopes.
+        duration = Fraction(ticks * 10**9, rate)
+        drift = duration * Fraction(ppm, PPM)
+        low = max(duration - drift - first, elapsed - second)
+        high = min(duration + drift + first, elapsed + second)
+        if low > high:
+            raise ConversionError("OutOfWindow")
+        scale = rate * PPM
+        return low * scale, high * scale
     raise ValueError(op)
 
 
@@ -101,43 +86,6 @@ def exact(op, operands):
         return " ".join(map(str, exact_result(op, operands)))
     except ConversionError as error:
         return str(error)
-
-
-def physical_endpoints(op, a):
-    # Each truth model is affine in each input error with the others fixed.
-    # The corners therefore bound the entire input-error box, not just samples.
-    signs = (-1, 1)
-    if op == "exchange":
-        received, rtt, asymmetry, error = a
-        return [received - Fraction(rtt + s * asymmetry, 2) + e * error for s, e in product(signs, repeat=2)]
-    if op == "radius":
-        x0, y0, x, _, _, source_error, anchor_error, ppm = a
-        return [y0 + e * anchor_error + (x + p * source_error - x0) * (1 + k * Fraction(ppm, PPM))
-                for e, p, k in product(signs, repeat=3)]
-    if op == "report":
-        x0, y0, rate, x, _, anchor_error, ppm = a
-        return [y0 + e * anchor_error + (x + p - x0) * Fraction(10**9, rate) * (1 + k * Fraction(ppm, PPM))
-                for e, p, k in product(signs, repeat=3)]
-    return []
-
-
-def encloses(center, radius, endpoints):
-    return all(center - radius <= edge <= center + radius for edge in endpoints)
-
-
-def verify_enclosure(op, a, output):
-    if output == "Overflow":
-        return 0
-    endpoints = physical_endpoints(op, a)
-    if not endpoints:
-        return 0
-    values = tuple(map(int, output.split()))
-    if op == "exchange":
-        center, radius = values
-    else:
-        center, radius = a[3 if op == "radius" else 4], values[0]
-    require(encloses(center, radius, endpoints), f"under-enclosed {op} {a}: {output} versus {endpoints}")
-    return len(endpoints)
 
 
 def grid():
@@ -150,22 +98,17 @@ def grid():
     for x0, y0, units, per, x in product((I128.start, -1, 1, I128.stop - 1),
                                          (I64.start, -1, 1, I64.stop - 1), (1, 3), (1, 2), delta):
         yield "line", (x0, y0, units, per, x)
-    for x0, y0, slope, target, installed in product((-2, 0, 3), (-2, 0, 3),
-                                                     ((1, 3), (2, 3), (1, 1), (3, 2), (7, 1)),
-                                                     (I64.start, *range(-4, 5), I64.stop - 1), (0, 1)):
-        yield "inverse", (x0, y0, *slope, target, installed)
     for slope, previous, ppm, x in product(((1, 3), (1, 2), (3, 2), (4, 1)), range(-2, 5),
                                             (1, 10_000, 100_000), (1, 2, 3, 9, 10, 11, 29, 30, 31, 32, 10**7)):
         yield "slew", (0, 0, *slope, 1, previous, ppm, x)
-    for received, rtt, error in product((I64.start, I64.start + 4, -3, 0, I64.stop - 1), range(1, 9), (0, 1, 5, U64.stop - 1)):
-        for asymmetry in range(rtt + 1):
-            yield "exchange", (received, rtt, asymmetry, error)
-    for x, assigned, age, source_error, anchor_error, ppm in product(
-            (-1001, -1, 0, 1, 1001), (-2, 0, 2), (0, 1, 1001), (0, 1, 3), (0, 1), (1, 1_000, 200_000)):
-        yield "radius", (0, 0, x, assigned, age, source_error, anchor_error, ppm)
-    for rate, x, assigned, error, ppm in product((1, 8_000, 44_100, 90_000, 10**9, 2 * 10**9, 2**32 - 1),
-                                                  range(-5, 6), (-1, 0, 1), (0, 1), (1, 1_000, 200_000)):
-        yield "report", (0, 0, rate, x, assigned, error, ppm)
+    for rate, ticks, ppm, first, second in product(
+            (1, 8000, 44100, 48000, 90000, 10**9, 2**32 - 1), (1, 7, 4800, 2**32),
+            (1, 1000, 200000), (0, 1, 75000), (0, 1, 100000)):
+        duration = Fraction(ticks * 10**9, rate)
+        drift = duration * Fraction(ppm, PPM)
+        for edge in (duration - drift - first - second, duration + drift + first + second):
+            for elapsed in range(floor(edge) - 1, floor(edge) + 3):
+                yield "reports", (rate, ticks, elapsed, first, second, ppm)
 
 
 def probe(binary, cases):
@@ -189,12 +132,13 @@ def calibrate(named):
     negative = "truncate-negative-half-tie"
     require(truncated == 0 and output == "-1 1", f"negative calibration did not reject {negative}")
     print(f"rejected {negative}: scale_neg_half floors to {output}, not {truncated}")
-    a, output = named["radius_fractional_source_drift"]
-    negative = "floor-source-drift-underbounds"
-    floored = a[5] + floor(a[5] * Fraction(a[7], PPM))
-    endpoints = physical_endpoints("radius", a)
-    require(int(output) == 2 and not encloses(a[3], floored, endpoints), f"negative calibration did not reject {negative}")
-    print(f"rejected {negative}: radius {floored} misses exact endpoints {min(endpoints)} and {max(endpoints)}")
+    a, output = named["reports_fractional_lower"]
+    negative = "floor-report-drift-edge"
+    rate, ticks, elapsed, first, second, ppm = a
+    lower = Fraction(ticks * 10**9 * (PPM - ppm), rate * PPM) - first
+    require(floor(lower) == elapsed + second < lower and output == "OutOfWindow",
+            f"negative calibration did not reject {negative}")
+    print(f"rejected {negative}: report {elapsed} precedes exact lower bound {lower}")
 
 
 def main(binary, *source_names):
@@ -208,7 +152,7 @@ def main(binary, *source_names):
             cases.append((name, op, tuple(map(int, operands)), boundary))
     cases.extend((None, op, a, None) for op, a in grid())
 
-    corners = 0
+    report_cases = 0
     named = {}
     for (name, op, a, boundary), actual in zip(cases, probe(binary, cases), strict=True):
         expected = exact(op, a)
@@ -216,20 +160,20 @@ def main(binary, *source_names):
         if name is not None:
             require(name not in named and boundary == expected, f"stale or duplicate exact vector {name}: {boundary}")
             named[name] = (a, actual)
-        corners += verify_enclosure(op, a, actual)
+        report_cases += op == "reports"
     calibrate(named)
-    print(f"checked {len(cases)} local conversions ({len(named)} exact vectors) and {corners} rational interval endpoints")
+    print(f"checked {len(cases)} local conversions ({len(named)} exact vectors) including {report_cases} report intersections")
 
     py = ".".join(map(str, sys.version_info[:3]))
     identity = proof_identity(owner=OWNER, engine="rational", sources=sources,
                               features=("finite-grid-v1", f"seed={SEED:#x}"),
                               tools={"python-fractions": py}, properties=PROPERTIES)
     write_receipt(Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]), identity,
-                  domain="finite signed-width, exact-boundary and seeded grids; no calibration lifecycle",
+                  domain="finite signed-width, exact-boundary and seeded grids; two-report intervals",
                   trust=("Bazel builds the owner unit probe from the production Rust module tree",
                          "Python Fraction is the unbounded rational oracle, not a universal machine proof",
-                         "enclosure assumes the stated reference, path asymmetry, anchor, source, tick phase and rate bounds; no host synchronization claim"),
-                  cost={"cases": len(cases), "interval_endpoints": corners, "negative_calibrations": 2})
+                         "report feasibility assumes the supplied drift and measurement error bounds; no host synchronization claim"),
+                  cost={"cases": len(cases), "report_intersections": report_cases, "negative_calibrations": 2})
 
 
 if __name__ == "__main__":
