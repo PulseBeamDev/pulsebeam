@@ -651,7 +651,6 @@ pub struct ControllerActor {
     execution: Option<MigrationHandle>,
     migration: Option<(placement::ServiceMove, Migration)>,
     negotiator: Negotiator,
-    clock: crate::clock::WallAnchor,
     cluster_id: u16,
     node_id: u16,
     egress_ready: bool,
@@ -714,7 +713,6 @@ impl ControllerActor {
             execution: None,
             migration: None,
             negotiator: Negotiator::new(candidates),
-            clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
             cluster_id: 0,
             node_id: 0,
             egress_ready: false,
@@ -2720,7 +2718,7 @@ impl ControllerActor {
                 .ok_or(NegotiatorError::InvalidResources)?;
             resources.web_resource_channel = Some(
                 rtc.connection
-                    .install_data_channel(at.monotonic.into(), resource)
+                    .install_data_channel(at.into(), resource)
                     .map_err(|(reason, _)| match reason {
                         pulsebeam_rtc::WriteError::InvalidState => {
                             ControllerError::from(NegotiatorError::InvalidResources)
@@ -2792,7 +2790,7 @@ impl ControllerActor {
             &ParticipantState,
             &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
             super::ufrag::IceCredentials,
-            pulsebeam_runtime::net::ReceiveTime,
+            Instant,
         ) -> Result<
             (
                 crate::participant::EndpointRtc,
@@ -2805,9 +2803,7 @@ impl ControllerActor {
         let participant_id = state.participant_id();
         let scope = state.scope();
         let socket = self.select_socket()?;
-        let at = self
-            .clock
-            .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
+        let at = Instant::now();
         let address = self.core.reserve_transport(socket);
         let creds = crate::control::ufrag::credentials(self.cluster_id, self.node_id, address);
         let (rtc, answer, mut resources) = match bootstrap(self, &state, &whep_bindings, creds, at)
@@ -3590,7 +3586,6 @@ mod replacement_tests {
                 execution: None,
                 migration: None,
                 negotiator: Negotiator::new(Vec::new()),
-                clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
                 cluster_id: 0,
                 node_id: 0,
                 egress_ready: false,

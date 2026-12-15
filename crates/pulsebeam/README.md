@@ -206,14 +206,11 @@ Observe `ice_tcp_pending`, `ice_tcp_active`, `ice_tcp_rejected`,
 control-plane metrics. Thread CPU is sampled on the TCP executor in production,
 not estimated from simulation time.
 
-Nodes require an NTP/PTP-disciplined host wall clock in a common NTP-compatible
-time domain. Controller admission and endpoint services refresh paired host-clock
-samples instead of extrapolating a startup-only anchor. Backward wall-clock steps
-plateau execution time until the host catches up; ordinary clock slewing is
-followed. `clock::full_ntp_micros` converts wall-clock samples to microseconds
-since 1900 without truncating to the NTP 32.32 wire era. Packet receive samples
-remain separate and unchanged
-through queueing and worker handoffs.
+Keep node wall clocks synchronized with NTP or PTP. Authorization uses wall
+time, while RTC admission and local scheduling use monotonic time. The media
+clock tracks host reference changes and converts sender reports using the
+configured UTC policy. A publisher's report alone does not establish UTC
+accuracy. Packet receive timestamps survive queueing and worker handoffs.
 
 UDP sockets use [`pulsebeam-udp`](../pulsebeam-udp/README.md). Advertised ICE
 candidates belong to the node, not to physical socket identity or destination

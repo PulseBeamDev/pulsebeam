@@ -474,7 +474,7 @@ fn endpoint_pair_at(
         .create_answer(
             offer_sdp,
             crate::control::ufrag::test_credentials(),
-            clock,
+            clock.monotonic,
             capabilities,
         )
         .unwrap();
@@ -2137,10 +2137,7 @@ fn native_loopback_admission(
                 .create_answer(
                     offer.as_str().to_owned(),
                     crate::control::ufrag::test_credentials(),
-                    net::ReceiveTime {
-                        monotonic: now.into(),
-                        wall: SystemTime::UNIX_EPOCH,
-                    },
+                    now.into(),
                     capabilities,
                 )
                 .unwrap();

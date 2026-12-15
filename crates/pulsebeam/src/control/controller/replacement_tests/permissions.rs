@@ -259,7 +259,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         .create_answer(
             offer.clone(),
             crate::control::ufrag::credentials(0, 0, codec_probe),
-            pulsebeam_runtime::net::ReceiveTime::now(),
+            now,
             None,
         )
         .unwrap();

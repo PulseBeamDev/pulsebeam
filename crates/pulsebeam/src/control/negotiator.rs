@@ -7,8 +7,8 @@ use pulsebeam_rtc::{
     LocalIceCredentials, MediaSectionKind, OfferedMediaSection, RtcConnection, SdpOffer,
     SessionInfo, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole, ValidatedOffer,
 };
-use pulsebeam_runtime::net::ReceiveTime;
 use pulsebeam_runtime::rand::RngCore;
+use pulsebeam_runtime::time::Instant;
 
 pub const MAX_RECV_VIDEO_SLOTS: usize = 32;
 pub const MAX_RECV_AUDIO_SLOTS: usize = 32;
@@ -258,7 +258,7 @@ impl Negotiator {
         &mut self,
         offer: String,
         creds: IceCredentials,
-        at: ReceiveTime,
+        at: Instant,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
         self.answer_validated(Self::parse_offer(offer)?, creds, at, rtp_capabilities)
@@ -268,7 +268,7 @@ impl Negotiator {
         &mut self,
         offer: ValidatedOffer,
         creds: IceCredentials,
-        at: ReceiveTime,
+        at: Instant,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
         let local_ufrag = creds.ufrag.clone();
@@ -290,7 +290,7 @@ impl Negotiator {
                 rtp_capabilities,
             },
             offer,
-            at.monotonic.into(),
+            at.into(),
             ConnectionEntropy::new(seed),
         )
         .map_err(NegotiatorError::from_accept)?;
@@ -303,7 +303,7 @@ impl Negotiator {
         &self,
         offer: UdpAssociation,
         creds: IceCredentials,
-        at: ReceiveTime,
+        at: Instant,
         capabilities: pulsebeam_rtc::RtpCapabilities,
     ) -> Result<
         (
@@ -383,7 +383,7 @@ impl Negotiator {
                     repair_payload_type: control.repair_payload_type,
                     mid_extension_id: control.mid_extension_id,
                 },
-                at.monotonic.into(),
+                at.into(),
             )
             .map_err(|error| match error {
                 AcceptError::InvalidConfiguration => {
@@ -601,7 +601,7 @@ fn application_only_test_pair() -> (AcceptedConnection, NegotiatedResources, str
     .create_answer(
         offer.clone(),
         crate::control::ufrag::test_credentials(),
-        ReceiveTime::now(),
+        Instant::now(),
         None,
     )
     .unwrap();
@@ -663,7 +663,7 @@ mod tests {
             .create_answer(
                 chrome_like_offer(Direction::SendOnly),
                 test_credentials(),
-                ReceiveTime::now(),
+                Instant::now(),
                 None,
             )
             .unwrap();
@@ -688,7 +688,7 @@ mod tests {
             .answer_validated(
                 Negotiator::parse_native_web_offer(single).unwrap(),
                 test_credentials(),
-                ReceiveTime::now(),
+                Instant::now(),
                 None,
             )
             .unwrap();
@@ -773,12 +773,7 @@ mod tests {
             pulsebeam_rtc::PacketFeedbackKind::TransportWide
         );
         let (accepted, answer, resources) = negotiator()
-            .create_answer(
-                offer,
-                test_credentials(),
-                ReceiveTime::now(),
-                Some(transport),
-            )
+            .create_answer(offer, test_credentials(), Instant::now(), Some(transport))
             .unwrap();
         assert_eq!(resources.as_slice().len(), 2);
         assert_eq!(
@@ -804,7 +799,7 @@ mod tests {
                 .create_answer(
                     chrome_like_offer(offer_direction),
                     test_credentials(),
-                    ReceiveTime::now(),
+                    Instant::now(),
                     None,
                 )
                 .unwrap();
@@ -847,7 +842,7 @@ mod tests {
                 .filter(|line| dd || !line.contains(pulsebeam_core::dd::URI))
                 .collect();
             let (rtc, _, mut resources) = negotiator()
-                .create_answer(offer, test_credentials(), ReceiveTime::now(), None)
+                .create_answer(offer, test_credentials(), Instant::now(), None)
                 .unwrap();
             let [video] = rtc.session.inbound_media.as_ref() else {
                 panic!("expected one negotiated video section");
@@ -871,7 +866,7 @@ mod tests {
         let offer = change.apply().unwrap().0.to_sdp_string();
         let mut negotiator = negotiator();
         let (_, _, resources) = negotiator
-            .create_answer(offer, test_credentials(), ReceiveTime::now(), None)
+            .create_answer(offer, test_credentials(), Instant::now(), None)
             .unwrap();
 
         assert_eq!(
@@ -970,7 +965,7 @@ mod tests {
         let offer = with_unique_media_identities(change.apply().unwrap().0);
         let mut negotiator = negotiator();
         negotiator
-            .create_answer(offer, test_credentials(), ReceiveTime::now(), None)
+            .create_answer(offer, test_credentials(), Instant::now(), None)
             .unwrap();
     }
 
@@ -984,7 +979,7 @@ mod tests {
         let offer = with_unique_media_identities(change.apply().unwrap().0);
         let mut negotiator = negotiator();
         assert!(matches!(
-            negotiator.create_answer(offer, test_credentials(), ReceiveTime::now(), None),
+            negotiator.create_answer(offer, test_credentials(), Instant::now(), None),
             Err(NegotiatorError::SlotsLimit(
                 MediaType::Video,
                 crate::media::Direction::RecvOnly,
@@ -1008,7 +1003,7 @@ mod tests {
         let mut negotiator = negotiator();
         assert!(
             negotiator
-                .create_answer(offer, test_credentials(), ReceiveTime::now(), None)
+                .create_answer(offer, test_credentials(), Instant::now(), None)
                 .is_ok()
         );
     }
@@ -1032,7 +1027,7 @@ mod tests {
                 .join("\r\n")
                 + "\r\n";
             let result =
-                negotiator().create_answer(offer, test_credentials(), ReceiveTime::now(), None);
+                negotiator().create_answer(offer, test_credentials(), Instant::now(), None);
             match direction {
                 Direction::SendOnly => assert!(result.is_ok()),
                 Direction::RecvOnly => assert!(matches!(

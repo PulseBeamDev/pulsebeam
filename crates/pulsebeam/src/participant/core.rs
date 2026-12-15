@@ -2197,7 +2197,7 @@ mod rtc_clock_tests {
                     .create_answer(
                         offer,
                         crate::control::ufrag::test_credentials(),
-                        pulsebeam_runtime::net::ReceiveTime::now(),
+                        Instant::now(),
                         control.then(|| {
                             crate::control::rtp::transport_capabilities(
                                 &crate::control::rtp::capabilities(),

@@ -24,7 +24,7 @@ compile_error!(
 );
 
 mod bitrate;
-pub mod clock;
+mod clock;
 pub mod cluster;
 pub mod control;
 pub mod entity;
