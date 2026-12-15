@@ -956,8 +956,7 @@ impl ControllerActor {
                     () = poll_fn(|cx| {
                         let links = &mut self.links;
                         let now = pulsebeam_runtime::time::Instant::now();
-                        if links.as_mut().is_some_and(|links| links.poll_ready(cx).is_ready())
-                            || self.provisioned_peers.iter_mut().any(|peer| {
+                        if self.provisioned_peers.iter_mut().any(|peer| {
                                 peer.poll_control(cx).is_ready() || (trusted && links.as_mut()
                                     .is_some_and(|links| peer.poll_target_samples(links, now, cx)))
                             })
@@ -2928,14 +2927,15 @@ impl ControllerActor {
 
 impl ControllerActor {
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
+        if let Some(scope) = outcome.withdraw_import
+            && let Some(links) = &mut self.links
+        {
+            links.withdraw_import(scope);
+        }
         for operation in outcome.operations {
             match operation {
-                TrackLifecycleOperation::Update {
-                    shard,
-                    op,
-                    route_scope,
-                } => {
-                    self.stage_update_at(shard, outcome.generation, op, route_scope);
+                TrackLifecycleOperation::Update { shard, op } => {
+                    self.stage_update_at(shard, outcome.generation, op);
                 }
                 TrackLifecycleOperation::Plans { shard, plans } => {
                     self.stage_plans_at(shard, outcome.generation, plans);
@@ -2959,7 +2959,6 @@ impl ControllerActor {
                                     source: source.clone(),
                                     selected_encoding: None,
                                 },
-                                None,
                             );
                         }
                     }
@@ -2993,32 +2992,12 @@ impl ControllerActor {
         shard: ShardId,
         generation: u64,
         op: crate::shard_update::ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "an update must target a live shard");
             return;
         };
-        use crate::shard_update::ShardUpdateOp;
-        let install = match &op {
-            ShardUpdateOp::InstallRoute {
-                address,
-                publication_id,
-            } => Some((*address, *publication_id)),
-            ShardUpdateOp::RetireRoute { address } => {
-                if let Some(links) = &mut self.links {
-                    links.retire(*address);
-                }
-                None
-            }
-            _ => None,
-        };
         update.stage(generation, op);
-        if let (Some((address, publication)), Some(links), Some(scope)) =
-            (install, &mut self.links, route_scope)
-        {
-            links.install_after(address, publication, scope, update.stage_cutoff(generation));
-        }
         self.mark_update_touched(shard);
     }
 
@@ -3042,9 +3021,16 @@ impl ControllerActor {
         spec: super::link::wan::WanLiveReceiveSpec,
     ) -> Option<peer_ownership::relay::fabric::WanLiveRouteAck> {
         let publication = spec.source.publisher.publication;
+        let scope = if spec.path.transit().is_some() {
+            None
+        } else {
+            Some(self.lifecycle.import_scope(spec.source.room, publication)?)
+        };
         let links = self.links.as_mut()?;
-        let ack = links.stage_wan_live_receive(now, spec).ok()?;
-        if let Some(source) = links.imported_source(publication, now) {
+        let ack = links.stage_wan_live_receive(now, spec, scope).ok()?;
+        if scope.is_some()
+            && let Some(source) = links.imported_source(publication, now)
+        {
             let generation = self.lifecycle.next_generation();
             let grants: Vec<_> = self.lifecycle.viewers(publication).cloned().collect();
             for grant in grants {
@@ -3059,7 +3045,6 @@ impl ControllerActor {
                             source: source.clone(),
                             selected_encoding: None,
                         },
-                        None,
                     );
                 }
             }

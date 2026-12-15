@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{task::Poll, time::Duration};
 
 use pulsebeam_core::{
     fabric::{Header, OwnedPacket, Profile},
@@ -13,11 +13,9 @@ use crate::fabric::Emission;
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     fabric::PublisherAnchor,
-    route::RouteId,
 };
 
 use super::*;
-use crate::id::ShardId;
 use pulsebeam_runtime::rt::ManagedService;
 
 impl WanSourceWindow {
@@ -211,17 +209,12 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let receiver = ConnectionId::from_bytes([7; 16]);
     let publication = receiver.fixture_publication(TrackKind::Data, "wan");
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
-    let (committed, receipt) = oneshot::channel();
-    links.install_after(
-        address,
+    let scope = ImportScope {
+        room,
         publication,
-        RouteScope {
-            room,
-            ingress: peer,
-        },
-        receipt,
-    );
+        publisher: receiver,
+        ingress: peer,
+    };
     let start = (1 << 34) | 0x18000;
     let source = WanSourceWindow {
         room,
@@ -246,28 +239,24 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let spec = || WanLiveReceiveSpec {
         peer,
         source,
-        addresses: vec![address],
         canonical_ingress: peer,
         path: ReceivePath::Provisioned(None),
         expires: now + Duration::from_secs(2),
     };
     assert!(matches!(
-        links.stage_wan_live_receive(now, spec()),
+        links.stage_wan_live_receive(now, spec(), None),
         Err(BindError::Closed)
     ));
-    committed.send(()).unwrap();
     let mut unknown = spec();
-    unknown
-        .addresses
-        .push(NodeRouteAddress::new(RouteId::new(ShardId::new(0), 999), 1));
+    unknown.source.publisher.connection = ConnectionId::new();
     assert!(matches!(
-        links.stage_wan_live_receive(now, unknown),
+        links.stage_wan_live_receive(now, unknown, Some(scope)),
         Err(BindError::Closed)
     ));
     let mut wrong_ingress = spec();
     wrong_ingress.canonical_ingress = sender_peer;
     assert!(matches!(
-        links.stage_wan_live_receive(now, wrong_ingress),
+        links.stage_wan_live_receive(now, wrong_ingress, Some(scope)),
         Err(BindError::Closed)
     ));
     for wrong_room in [
@@ -283,11 +272,24 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         let mut wrong_scope = spec();
         wrong_scope.source.room = wrong_room;
         assert!(matches!(
-            links.stage_wan_live_receive(now, wrong_scope),
+            links.stage_wan_live_receive(now, wrong_scope, Some(scope)),
             Err(BindError::Closed)
         ));
     }
-    let live_window = links.stage_wan_live_receive(now, spec()).unwrap().window;
+    let abandoned = links
+        .stage_wan_live_receive(now, spec(), Some(scope))
+        .unwrap();
+    let abandoned_cutoff = links.wan[&peer].receives[&abandoned.window.ssrc()]
+        .cutoff
+        .clone();
+    links.withdraw_import(scope);
+    assert!(!abandoned_cutoff.is_live());
+    assert!(links.imported_source(publication, now).is_none());
+    let _abandoned_actor = spawned.try_recv().unwrap();
+    let live_window = links
+        .stage_wan_live_receive(now, spec(), Some(scope))
+        .unwrap()
+        .window;
     let mut live_import = spawned.try_recv().unwrap();
     let staged = &links.wan[&peer].receives[&live_window.ssrc()];
     let (input, live_cutoff) = staged.publication_input().unwrap();
@@ -463,16 +465,15 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
-    links.retain_wan_live_receives(peer, now, renewed, |current, _, _| current == source);
+    links.retain_wan_live_receives(peer, now, renewed, |current, _| current == source);
     assert_eq!(
         links.wan[&peer].receives[&live_window.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
-    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children| {
+    links.retain_wan_live_receives(peer, now, renewed, |current, ingress| {
         assert_eq!(current, source);
         assert_eq!(ingress, peer);
-        assert_eq!(children, [address]);
         false
     });
     assert!(!live_cutoff.is_live());
@@ -492,7 +493,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     routed.path = ReceivePath::Routed(stream(other_boot));
     assert!(matches!(
-        links.stage_wan_live_receive(now, routed),
+        links.stage_wan_live_receive(now, routed, Some(scope)),
         Err(BindError::Closed)
     ));
     let mut routed = spec();
@@ -501,7 +502,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let now = Instant::now();
     let routed_expires = now + timeout;
     routed.expires = routed_expires;
-    let routed_window = links.stage_wan_live_receive(now, routed).unwrap().window;
+    let routed_window = links
+        .stage_wan_live_receive(now, routed, Some(scope))
+        .unwrap()
+        .window;
     let _routed_import = spawned.try_recv().unwrap();
     let (routed_input, routed_cutoff) = links.wan[&peer].receives[&routed_window.ssrc()]
         .publication_input()
@@ -604,24 +608,17 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     replacement.source.publisher.publication =
         receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.source.publisher.incarnation = NonZeroU64::new(2).unwrap();
-    replacement.addresses = vec![NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1)];
     let replacement_source = replacement.source;
-    let (committed, receipt) = oneshot::channel();
-    links.install_after(
-        replacement.addresses[0],
-        replacement_source.publisher.publication,
-        RouteScope {
-            room,
-            ingress: peer,
-        },
-        receipt,
-    );
-    committed.send(()).unwrap();
+    let replacement_scope = ImportScope {
+        publication: replacement_source.publisher.publication,
+        ..scope
+    };
     let replacement_window = links
-        .stage_wan_live_receive(now, replacement)
+        .stage_wan_live_receive(now, replacement, Some(replacement_scope))
         .unwrap()
         .window;
     assert_ne!(replacement_window.ssrc(), live_window.ssrc());
+    links.withdraw_import(scope);
     let imported = links
         .imported_source(replacement_source.publisher.publication, now)
         .unwrap();

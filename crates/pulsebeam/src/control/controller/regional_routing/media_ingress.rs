@@ -319,8 +319,7 @@ impl Receives {
                 .flat_map(Demand::receivers)
                 .collect::<HashSet<ConnectionId>>();
             let transit = (!children.is_empty()).then_some(wan_transit::SHARD);
-            // The canonical peer scopes the shard route; it need not carry a
-            // packet. Keep that scope while the signed publisher is unchanged.
+            // Keep the same authority while the signed publisher changes paths.
             let canonical = old.as_ref().map_or(upstream.network, |old| old.canonical);
             if let Some(outcome) = actor.lifecycle.reconcile_routed_ingress(
                 track,
@@ -443,27 +442,23 @@ fn receive(
     now: Instant,
 ) -> Option<Window> {
     let links = actor.links.as_mut()?;
-    let addresses = links
-        .relay_targets(installed.canonical, relay::LIMIT)
-        .and_then(|mut routes| routes.remove(&source.scope()))
-        .unwrap_or_default();
     if let Some(window) = installed.window {
         let same_source =
             installed.source.same_window(source) && installed.source.origin == source.origin;
         if same_source
             && !installed.base_only
             && installed.upstream == upstream
-            && links.retain_routed_wan_receive(upstream.network, window, &addresses, expires, now)
+            && links.retain_routed_wan_receive(upstream.network, window, expires, now)
         {
             return Some(window);
         }
-        tracing::debug!(?window, ?upstream.network, same_source, targets = addresses.len(), "regional media receive replaced");
+        tracing::debug!(?window, ?upstream.network, same_source, "regional media receive replaced");
         links.retire_routed_wan_receive(installed.upstream.network, window);
         installed.window = None;
     }
     installed.source = source;
     installed.upstream = upstream;
-    if installed.base_only || addresses.is_empty() {
+    if installed.base_only {
         return None;
     }
     installed.window = actor
@@ -472,7 +467,6 @@ fn receive(
             WanLiveReceiveSpec {
                 peer: upstream.network,
                 source,
-                addresses,
                 canonical_ingress: installed.canonical,
                 path: ReceivePath::Routed(upstream.link),
                 expires,

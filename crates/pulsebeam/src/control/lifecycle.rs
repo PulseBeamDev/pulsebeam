@@ -116,7 +116,6 @@ pub(super) enum TrackLifecycleOperation {
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
     },
     Plans {
         shard: ShardId,
@@ -136,6 +135,7 @@ pub(super) enum TrackLifecycleOperation {
 }
 
 pub(crate) struct TrackLifecycleOutcome {
+    pub(super) withdraw_import: Option<super::link::wan::ImportScope>,
     pub(crate) generation: u64,
     pub(super) operations: Vec<TrackLifecycleOperation>,
 }
@@ -154,20 +154,8 @@ impl TrackLifecycleStager {
     }
 
     fn update(&mut self, shard: ShardId, op: ShardUpdateOp) {
-        self.route_update(shard, op, None);
-    }
-
-    fn route_update(
-        &mut self,
-        shard: ShardId,
-        op: ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
-    ) {
-        self.operations.push(TrackLifecycleOperation::Update {
-            shard,
-            op,
-            route_scope,
-        });
+        self.operations
+            .push(TrackLifecycleOperation::Update { shard, op });
     }
 
     fn plans(&mut self, shard: ShardId, plans: Vec<TrackPlanUpdate>) {
@@ -200,6 +188,7 @@ impl TrackLifecycleStager {
 
     fn finish(self) -> TrackLifecycleOutcome {
         TrackLifecycleOutcome {
+            withdraw_import: None,
             generation: self.generation,
             operations: self.operations,
         }
@@ -600,8 +589,7 @@ impl TrackLifecycle {
             .or_else(|| self.transit.get(&identity).copied())
     }
 
-    /// Add or remove a shard demand for an already authorized network source.
-    /// Transit uses the normal child receipt path without inventing a subscriber.
+    /// Add or remove transit demand for an already authorized network source.
     pub(super) fn set_wan_transit(
         &mut self,
         room: ProjectRoomKey,
@@ -672,6 +660,29 @@ impl TrackLifecycle {
         self.ingress.get(&TrackAncestry::from_track(track)).copied()
     }
 
+    pub(super) fn import_scope(
+        &self,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+    ) -> Option<super::link::wan::ImportScope> {
+        let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
+        if !self.fabric_subscribers.has_viewers(publication)
+            && self.transit_shard(identity).is_none()
+        {
+            return None;
+        }
+        self.ingress_scope(identity)
+    }
+
+    fn ingress_scope(&self, identity: TrackAncestry) -> Option<super::link::wan::ImportScope> {
+        Some(super::link::wan::ImportScope {
+            ingress: *self.ingress.get(&identity)?,
+            publication: identity.publication_id,
+            room: identity.room_id,
+            publisher: self.topology.track(identity)?.meta().connection_id,
+        })
+    }
+
     pub(crate) fn unpublish(
         &mut self,
         endpoint: EndpointKey,
@@ -690,6 +701,7 @@ impl TrackLifecycle {
         }
 
         let mut stager = TrackLifecycleStager::new(self.next_generation());
+        let withdraw_import = self.ingress_scope(identity);
         self.stage_track_removal(identity, registry, &mut stager);
 
         self.local_rtp_sources.remove(&identity);
@@ -712,7 +724,10 @@ impl TrackLifecycle {
             );
         }
         self.release_placements(identity, now);
-        Some(stager.finish())
+        Some(TrackLifecycleOutcome {
+            withdraw_import,
+            ..stager.finish()
+        })
     }
 
     pub(crate) fn activate(
@@ -1347,7 +1362,13 @@ impl TrackLifecycle {
         self.locations.insert(identity, desired.locations);
         #[cfg(debug_assertions)]
         self.assert_committed_track(identity, registry);
-        stager.finish()
+        let withdraw_import = self.ingress_scope(identity).filter(|_| {
+            !self.fabric_subscribers.has_viewers(publication_id) && desired.transit.is_none()
+        });
+        TrackLifecycleOutcome {
+            withdraw_import,
+            ..stager.finish()
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -1728,18 +1749,12 @@ impl TrackLifecycle {
                 continue;
             }
             if !destination.route_installed && should_have_route {
-                stager.route_update(
+                stager.update(
                     shard,
                     ShardUpdateOp::InstallRoute {
                         address: destination.placement.route,
                         publication_id: destination.placement.publication_id,
                     },
-                    self.ingress
-                        .get(&identity)
-                        .map(|&ingress| super::link::RouteScope {
-                            room: identity.room_id,
-                            ingress,
-                        }),
                 );
                 self.set_route_installed(identity, shard, true);
             } else if destination.route_installed && !should_have_route {
@@ -2723,12 +2738,8 @@ mod tests {
         let installed = lifecycle
             .set_wan_transit(room(1), publication, upstream, Some(shard), &registry, now)
             .unwrap();
-        assert!(installed.operations.iter().any(
-            |operation| matches!(operation, TrackLifecycleOperation::Update {
-            op: ShardUpdateOp::InstallRoute { publication_id, .. },
-            route_scope: Some(super::super::link::RouteScope { ingress: peer, .. }), ..
-        } if *publication_id == publication && *peer == upstream)
-        ));
+        let scope = lifecycle.import_scope(room(1), publication).unwrap();
+        assert_eq!(scope.ingress, upstream);
         assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
             if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.wan_transit)))));
         assert!(!installed.operations.iter().any(|operation| matches!(
@@ -2738,6 +2749,8 @@ mod tests {
         let retired = lifecycle
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
             .unwrap();
+        assert_eq!(retired.withdraw_import, Some(scope));
+        assert!(lifecycle.import_scope(room(1), publication).is_none());
         assert!(op_kinds(&retired).contains(&OpKind::RetireRoute));
         assert!(op_kinds(&retired).contains(&OpKind::RemoveRuntime));
     }

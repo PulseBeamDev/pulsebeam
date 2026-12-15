@@ -9,18 +9,15 @@ use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
 
-use crate::{
-    control::{
-        controller::{
-            ControllerActor,
-            peer_ownership::relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
-        },
-        link::{
-            Links as MediaLinks,
-            wan::{ReceivePath, WanLiveReceiveSpec},
-        },
+use crate::control::{
+    controller::{
+        ControllerActor,
+        peer_ownership::relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
     },
-    route::NodeRouteAddress,
+    link::{
+        Links as MediaLinks,
+        wan::{ReceivePath, WanLiveReceiveSpec},
+    },
 };
 
 use super::{
@@ -189,7 +186,6 @@ impl Transit {
                         permit,
                         hop,
                         upstream,
-                        Vec::new(),
                         Some((lease.downstream.network, key.1)),
                         now,
                     ) else {
@@ -205,7 +201,7 @@ impl Transit {
             let Some(links) = actor.links.as_ref() else {
                 continue;
             };
-            let keep = match leg.input.refresh_routed(links, &[], permit.expires, now) {
+            let keep = match leg.input.refresh_routed(links, permit.expires, now) {
                 None => false,
                 Some(false) => true,
                 Some(true) => {
@@ -378,7 +374,6 @@ impl Input {
         permit: Permit<'_>,
         hop: Hop,
         canonical: NetworkId,
-        addresses: Vec<NodeRouteAddress>,
         transit: Option<(NetworkId, NonZeroU32)>,
         now: Instant,
     ) -> Option<Self> {
@@ -388,7 +383,6 @@ impl Input {
             WanLiveReceiveSpec {
                 peer: hop.upstream.network,
                 source,
-                addresses,
                 canonical_ingress: canonical,
                 path: ReceivePath::Protected(hop.upstream.link, transit),
                 expires: permit.expires,
@@ -397,17 +391,11 @@ impl Input {
         Some(Self::new(permit, hop, ack))
     }
 
-    fn refresh_routed(
-        &self,
-        links: &MediaLinks,
-        addresses: &[NodeRouteAddress],
-        expires: Instant,
-        now: Instant,
-    ) -> Option<bool> {
+    fn refresh_routed(&self, links: &MediaLinks, expires: Instant, now: Instant) -> Option<bool> {
         let peer = self.hop.upstream.network;
         let window = self.ack.window;
         links
-            .retain_routed_wan_receive(peer, window, addresses, expires, now)
+            .retain_routed_wan_receive(peer, window, expires, now)
             .then(|| {
                 links
                     .routed_input(peer, window, now)
@@ -445,7 +433,6 @@ trait ReceiveEffects {
 struct RoutedReceiveEffects<'a> {
     actor: &'a mut ControllerActor,
     local: Member,
-    addresses: Vec<NodeRouteAddress>,
     now: Instant,
     updates: &'a mut Vec<Update>,
 }
@@ -456,7 +443,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
             .actor
             .links
             .as_ref()
-            .and_then(|links| leg.refresh_routed(links, &self.addresses, permit.expires, self.now))
+            .and_then(|links| leg.refresh_routed(links, permit.expires, self.now))
         {
             Some(true) => leg
                 .announce(permit, &[self.local], self.now, self.updates)
@@ -467,15 +454,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
     }
 
     fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input> {
-        Input::stage_routed(
-            self.actor,
-            permit,
-            hop,
-            canonical,
-            self.addresses.clone(),
-            None,
-            self.now,
-        )
+        Input::stage_routed(self.actor, permit, hop, canonical, None, self.now)
     }
 
     fn retire(&mut self, leg: Input) {
@@ -651,15 +630,6 @@ impl Receivers {
             let Some(canonical) = primary.canonical_ingress(plan.demand) else {
                 continue;
             };
-            let Some(links) = actor.links.as_mut() else {
-                break;
-            };
-            let Some(addresses) = links
-                .relay_targets(canonical, relay::LIMIT)
-                .and_then(|mut targets| targets.remove(&key))
-            else {
-                continue;
-            };
             let state = ReceiveLegs::reconcile(
                 self.routes.remove(&key),
                 &plan.route,
@@ -669,7 +639,6 @@ impl Receivers {
                 &mut RoutedReceiveEffects {
                     actor,
                     local,
-                    addresses,
                     now,
                     updates: &mut updates,
                 },

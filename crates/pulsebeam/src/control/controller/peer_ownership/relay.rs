@@ -1,6 +1,4 @@
-//! Association-local relay labels advertised from acknowledged shard routes.
-
-use std::collections::HashMap;
+//! Association-local relay labels for authorized publications.
 
 use pulsebeam_link::NetworkId;
 use pulsebeam_runtime::time::Instant;
@@ -53,7 +51,6 @@ pub(super) fn reconcile_wan_receives(
             .is_some_and(crate::control::controller::ownership::receipt::Authority::ready)
     {
         expires = deadline;
-        let mut targets = HashMap::new();
         desired.extend(sources.iter().filter_map(|&source| {
             let selection = if let Some(regional_peer) = regional_peer {
                 source.offer_cut?;
@@ -94,35 +91,27 @@ pub(super) fn reconcile_wan_receives(
             {
                 return None;
             }
-            let routes = targets
-                .entry(canonical)
-                .or_insert_with(|| links.relay_targets(canonical, LIMIT));
-            let addresses = routes.as_ref()?.get(&source.scope())?;
+            actor.lifecycle.import_scope(source.room, publication)?;
             let may_stage = selection.is_none_or(|(_, selected)| selected);
             // The held route chooses where to stage, not when to withdraw the
             // incumbent. An install ACK alone does not prove remote sending.
             if let Some((selected, false)) = selection
-                && links.regional_incumbent(source, canonical, addresses, selected, now)
-                    != Some(peer)
+                && links.regional_incumbent(source, canonical, selected, now) != Some(peer)
             {
                 return None;
             }
-            Some((source, canonical, addresses.clone(), may_stage))
+            Some((source, canonical, may_stage))
         }));
     }
-    links.retain_wan_live_receives(peer, now, expires, |installed, canonical, addresses| {
-        if let Some(index) = desired
-            .iter()
-            .position(|(source, selected, destinations, _)| {
-                *selected == canonical
-                    && source.same_window(installed)
-                    && source.offer_cut == installed.offer_cut
-                    && source.origin == installed.origin
-                    && source.lineage == installed.lineage
-                    && addresses == destinations.as_slice()
-            })
-        {
-            let (source, _, _, _) = desired.swap_remove(index);
+    links.retain_wan_live_receives(peer, now, expires, |installed, canonical| {
+        if let Some(index) = desired.iter().position(|(source, selected, _)| {
+            *selected == canonical
+                && source.same_window(installed)
+                && source.offer_cut == installed.offer_cut
+                && source.origin == installed.origin
+                && source.lineage == installed.lineage
+        }) {
+            let (source, _, _) = desired.swap_remove(index);
             if canonical == peer
                 && regional_peer.is_none_or(|member| source.origin == Some(member))
                 && let Some(track) = actor
@@ -136,14 +125,13 @@ pub(super) fn reconcile_wan_receives(
             false
         }
     });
-    desired.retain(|(_, _, _, may_stage)| *may_stage);
-    for (source, canonical_ingress, addresses, _) in desired {
+    desired.retain(|(_, _, may_stage)| *may_stage);
+    for (source, canonical_ingress, _) in desired {
         let _ = actor.stage_peer_wan_live_receive(
             now,
             crate::control::link::wan::WanLiveReceiveSpec {
                 peer,
                 source,
-                addresses,
                 canonical_ingress,
                 path: crate::control::link::wan::ReceivePath::Provisioned(regional_peer),
                 expires,

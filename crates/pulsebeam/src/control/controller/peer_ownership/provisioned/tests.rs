@@ -16,7 +16,8 @@ use crate::{
     control::{
         core::RoomPartitionPlacement,
         link::{
-            Links, RouteScope,
+            Links,
+            wan::ImportScope,
             wan::{ReceivePath, WanLiveReceiveSpec},
         },
     },
@@ -24,7 +25,6 @@ use crate::{
     fabric::Emission,
     id::ShardId,
     link::wan_host,
-    route::{NodeRouteAddress, RouteId},
     shard::{ShardContext, metrics::ShardMetrics},
 };
 
@@ -361,24 +361,18 @@ async fn open_data(
     let start = fabric::wan::Window::start_for(0x1_8000);
     let connection = ConnectionId::from_bytes([7; 16]);
     let publication = connection.fixture_publication(TrackKind::Data, "regional-data");
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let publisher = PublisherAnchor {
         publication,
         connection,
         incarnation: NonZeroU64::MIN,
         emission: Emission::OPAQUE,
     };
-    let (commit, receipt) = oneshot::channel();
-    receiver.install_after(
-        address,
+    let scope = ImportScope {
+        room,
         publication,
-        RouteScope {
-            room,
-            ingress: receiver_peer,
-        },
-        receipt,
-    );
-    commit.send(()).unwrap();
+        publisher: connection,
+        ingress: receiver_peer,
+    };
     let source = WanSourceWindow {
         room,
         publisher,
@@ -393,7 +387,6 @@ async fn open_data(
     let spec = || WanLiveReceiveSpec {
         peer: receiver_peer,
         source,
-        addresses: vec![address],
         canonical_ingress: receiver_peer,
         path: ReceivePath::Provisioned(None),
         expires: deadline,
@@ -403,7 +396,7 @@ async fn open_data(
     let ack = time::timeout(Duration::from_secs(2), async {
         loop {
             let staged = receiver
-                .stage_wan_live_receive(Instant::now(), spec())
+                .stage_wan_live_receive(Instant::now(), spec(), Some(scope))
                 .unwrap();
             loop {
                 if let Some(ack) = receiver.wan_offers(receiver_peer).first() {

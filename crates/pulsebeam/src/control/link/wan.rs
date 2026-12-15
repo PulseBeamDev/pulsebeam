@@ -50,7 +50,7 @@ impl ReceivePath {
         matches!(self, Self::Protected(..))
     }
 
-    fn transit(self) -> Option<(NetworkId, NonZeroU32)> {
+    pub(in crate::control) fn transit(self) -> Option<(NetworkId, NonZeroU32)> {
         match self {
             Self::Protected(_, target) => target,
             _ => None,
@@ -58,11 +58,27 @@ impl ReceivePath {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::control) struct ImportScope {
+    pub room: ProjectRoomKey,
+    pub publication: PublicationKey,
+    pub publisher: crate::entity::ConnectionId,
+    pub ingress: NetworkId,
+}
+
+impl ImportScope {
+    fn covers(self, source: WanSourceWindow, canonical: NetworkId) -> bool {
+        self.ingress == canonical
+            && self.room == source.room
+            && self.publication == source.publisher.publication
+            && self.publisher == source.publisher.connection
+    }
+}
+
 pub(in crate::control) struct WanLiveReceiveSpec {
     pub peer: NetworkId,
     pub source: WanSourceWindow,
     pub canonical_ingress: NetworkId,
-    pub addresses: Vec<NodeRouteAddress>,
     pub path: ReceivePath,
     pub expires: Instant,
 }
@@ -103,7 +119,6 @@ struct LiveInstallation {
     rtx: NonZeroU32,
     canonical_ingress: NetworkId,
     input: LiveInput,
-    addresses: Vec<NodeRouteAddress>,
     path: ReceivePath,
     regional: Option<RegionalReceive>,
     evidence: Option<RelayEvidence>,
@@ -198,7 +213,7 @@ impl Receive {
                         && now < self.expires()
                         && self.cutoff.is_live()
                     {
-                        evidence.record("relay_installed", self.live.addresses.len());
+                        evidence.record("relay_installed", 1);
                     }
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -506,6 +521,22 @@ impl Links {
         self.control.unbind(cutoff.id());
     }
 
+    pub(in crate::control) fn withdraw_import(&mut self, scope: ImportScope) {
+        for peer in self.wan.values_mut() {
+            peer.receives.retain(|_, receive| {
+                let live = &receive.live;
+                if live.path.transit().is_some()
+                    || !scope.covers(live.source, live.canonical_ingress)
+                {
+                    return true;
+                }
+                receive.record_removal();
+                self.control.unbind(receive.cutoff.id());
+                false
+            });
+        }
+    }
+
     pub(in crate::control) fn imported_source(
         &self,
         publication: PublicationKey,
@@ -521,14 +552,6 @@ impl Links {
                     && live.path.transit().is_none()
                     && receive.cutoff.is_live()
                     && now < receive.expires()
-                    && live.addresses.iter().all(|&address| {
-                        self.allows_live_scope(
-                            live.canonical_ingress,
-                            live.source.room,
-                            publication,
-                            address,
-                        )
-                    })
             })?;
         Some(receive.live.publication.publisher().source())
     }
@@ -537,29 +560,41 @@ impl Links {
         &mut self,
         now: Instant,
         spec: WanLiveReceiveSpec,
+        scope: Option<ImportScope>,
     ) -> Result<WanLiveRouteAck, BindError> {
         self.reap();
         let WanLiveReceiveSpec {
             peer: network,
             mut source,
             canonical_ingress,
-            addresses,
             path,
             expires,
         } = spec;
         let publisher = source.publisher;
         if expires <= now
-            || addresses.is_empty() != path.transit().is_some()
-            || addresses.len() > crate::fabric::MAX_BRANCHES
             || !self.is_wan_peer(canonical_ingress)
-            || addresses.iter().enumerate().any(|(i, &address)| {
-                !self.allows_live_scope(
-                    canonical_ingress,
-                    source.room,
-                    publisher.publication,
-                    address,
-                ) || addresses.iter().take(i).any(|earlier| *earlier == address)
-            })
+            || !publisher.emission.fits(publisher.publication.kind())
+            || match path.transit() {
+                None => !scope.is_some_and(|scope| scope.covers(source, canonical_ingress)),
+                Some(_) => scope.is_some() || canonical_ingress != network,
+            }
+        {
+            return Err(BindError::Closed);
+        }
+        if path.transit().is_none()
+            && self
+                .wan
+                .values()
+                .flat_map(|peer| peer.receives.values())
+                .any(|receive| {
+                    let live = &receive.live;
+                    live.path.transit().is_none()
+                        && live.input.publication == publisher.publication
+                        && (live.source.publisher != publisher
+                            || live.source.room != source.room
+                            || live.source.origin != source.origin
+                            || live.canonical_ingress != canonical_ingress)
+                })
         {
             return Err(BindError::Closed);
         }
@@ -694,7 +729,6 @@ impl Links {
                     path,
                     canonical_ingress,
                     input,
-                    addresses,
                     regional,
                     projection: target_demand::ProjectionTx::default(),
                     evidence: self.node.map(|local| RelayEvidence {
@@ -737,7 +771,6 @@ impl Links {
         &self,
         source: WanSourceWindow,
         canonical: NetworkId,
-        addresses: &[crate::route::NodeRouteAddress],
         selected: Member,
         now: Instant,
     ) -> Option<NetworkId> {
@@ -753,7 +786,6 @@ impl Links {
                         && now < receive.expires()
                         && live.canonical_ingress == canonical
                         && receive.cutoff.is_live()
-                        && live.addresses == addresses
                         && live.source.same_window(source)
                         && live.source.origin == source.origin
                         && (!regional.warming || observed))
@@ -791,7 +823,7 @@ impl Links {
         peer: NetworkId,
         now: Instant,
         expires: Instant,
-        mut keep: impl FnMut(WanSourceWindow, NetworkId, &[NodeRouteAddress]) -> bool,
+        mut keep: impl FnMut(WanSourceWindow, NetworkId) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
             return;
@@ -799,9 +831,7 @@ impl Links {
         peer.receives.retain(|_, receive| {
             let live = &receive.live;
             if live.path.routed()
-                || receive.retain_until(now, expires, || {
-                    keep(live.source, live.canonical_ingress, &live.addresses)
-                })
+                || receive.retain_until(now, expires, || keep(live.source, live.canonical_ingress))
             {
                 true
             } else {
@@ -816,7 +846,6 @@ impl Links {
         &self,
         peer: NetworkId,
         window: Window,
-        addresses: &[NodeRouteAddress],
         expires: Instant,
         now: Instant,
     ) -> bool {
@@ -827,17 +856,7 @@ impl Links {
                 let live = &receive.live;
                 receive.window == window
                     && live.path.routed()
-                    && live.addresses == addresses
-                    && receive.retain_until(now, expires, || {
-                        addresses.iter().all(|&address| {
-                            self.allows_live_scope(
-                                live.canonical_ingress,
-                                live.source.room,
-                                live.source.publisher.publication,
-                                address,
-                            )
-                        })
-                    })
+                    && receive.retain_until(now, expires, || true)
             })
     }
 
@@ -853,15 +872,7 @@ impl Links {
             && receive.window == window
             && now < receive.expires()
             && receive.pending.is_none()
-            && receive.cutoff.is_live()
-            && live.addresses.iter().all(|&address| {
-                self.allows_live_scope(
-                    live.canonical_ingress,
-                    live.source.room,
-                    live.source.publisher.publication,
-                    address,
-                )
-            }))
+            && receive.cutoff.is_live())
         .then_some(RoutedInput { receive, live })
     }
 
@@ -1008,18 +1019,8 @@ impl Links {
             .values()
             .filter_map(|receive| {
                 let live = &receive.live;
-                (!live.path.routed()
-                    && receive.pending.is_none()
-                    && receive.cutoff.is_live()
-                    && live.addresses.iter().all(|&address| {
-                        self.allows_live_scope(
-                            live.canonical_ingress,
-                            live.source.room,
-                            live.source.publisher.publication,
-                            address,
-                        )
-                    }))
-                .then_some(live.source.ack(receive.window, live.rtx))
+                (!live.path.routed() && receive.pending.is_none() && receive.cutoff.is_live())
+                    .then_some(live.source.ack(receive.window, live.rtx))
             })
             .collect::<Vec<_>>();
         offers.sort_unstable_by_key(|ack| ack.window.ssrc());
