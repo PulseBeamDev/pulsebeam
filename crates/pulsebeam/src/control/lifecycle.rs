@@ -224,48 +224,12 @@ fn is_direct_rtp(
     origin: Option<BoundParticipantLocation>,
     receiver: BoundParticipantLocation,
 ) -> bool {
-    use pulsebeam_proto::state::codec_format::Codec;
-
     let Some(origin) = origin else { return false };
-    let native_opus = origin.native_rtc
-        && matches!(track, Track::Audio(audio)
-        if audio.format.as_ref().is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_)))));
-    if receiver.native_rtc {
-        return match track {
-            Track::Audio(audio) => {
-                (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
-                    && audio
-                        .format
-                        .as_ref()
-                        .is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_))))
-            }
-            Track::Video(video) => {
-                origin.native_rtc
-                    && (video.guarantees_video_dd
-                        || video.format.as_ref().is_some_and(|format| {
-                            format.mime_type.eq_ignore_ascii_case("video/av1")
-                                || matches!(
-                                    format.known_codec(),
-                                    Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
-                                )
-                        }))
-            }
-            Track::Data(_) => origin.native_rtc,
-        };
+    if matches!(track, Track::Data(_)) {
+        return origin.native_rtc && receiver.native_rtc;
     }
-    receiver.profile == SignalingProtocol::Whep
-        && (native_opus
-            || origin.profile == SignalingProtocol::Whip
-                && match track {
-                    Track::Audio(_) => true,
-                    Track::Video(video) => video.format.as_ref().is_some_and(|format| {
-                        matches!(
-                            format.known_codec(),
-                            Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
-                        )
-                    }),
-                    Track::Data(_) => false,
-                })
+    (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
+        && (receiver.native_rtc || receiver.profile == SignalingProtocol::Whep)
 }
 
 impl DesiredTrackState {
@@ -1886,7 +1850,6 @@ impl TrackLifecycle {
             .cloned()
             .unwrap_or_default();
         if desired.origin.is_some() {
-            let one_encoding = sources.len() == 1;
             let whep = desired
                 .direct_whep_locations()
                 .map(|location| (location.connection.into(), location.shard));
@@ -1911,7 +1874,19 @@ impl TrackLifecycle {
                         && desired.track.described()
                         && source.emission.selects_dd_encoding())
                     .then_some(source.encoding);
-                    if one_encoding || selected_encoding.is_some() {
+                    // WHEP requests a whole stream, not a decode target. Bind the
+                    // base encoding regardless of the order sources become ready.
+                    let whole = if target.receiver.is_none() && desired.track.layers().len() > 1 {
+                        desired.track.lowest_quality().is_some_and(|layer| {
+                            layer
+                                .encoding
+                                .matches(source.encoding.primary, source.encoding.rid)
+                                && layer.rid == source.encoding.rid
+                        })
+                    } else {
+                        sources.len() == 1
+                    };
+                    if whole || selected_encoding.is_some() {
                         stager.update(
                             shard,
                             ShardUpdateOp::InstallDirectRtp {
@@ -2944,18 +2919,19 @@ mod tests {
     fn direct_rtc_installs_an_exact_grant_without_a_remote_view() {
         use pulsebeam_core::fabric::Profile;
         for profile in [Profile::Opus, Profile::H264, Profile::Vp8, Profile::Vp9] {
-            assert_direct_rtp_match(
-                profile,
-                SignalingProtocol::Whip,
-                SignalingProtocol::Whep,
-                false,
-            );
+            for (sender, receiver) in [
+                (SignalingProtocol::Whip, SignalingProtocol::Whep),
+                (SignalingProtocol::Whip, SignalingProtocol::State),
+                (SignalingProtocol::State, SignalingProtocol::Whep),
+            ] {
+                assert_direct_rtp_match(profile, sender, receiver, false);
+            }
         }
         assert_direct_rtp_match(
-            Profile::Opus,
-            SignalingProtocol::Whip,
+            Profile::Vp9,
             SignalingProtocol::State,
-            false,
+            SignalingProtocol::Whep,
+            true,
         );
         for (profile, selected) in [
             (Profile::Opus, false),
@@ -3051,7 +3027,15 @@ mod tests {
                 encoding: crate::track::SourceEncoding::Ssrc(1_u32.into()),
                 quality: crate::track::LayerQuality::Low,
             };
-            let Track::Video(mut video) = Track::video(meta.clone(), vec![layer]) else {
+            let mut layers = vec![layer];
+            if selected && !native {
+                layers.push(crate::track::TrackLayer {
+                    encoding: crate::track::SourceEncoding::Ssrc(2_u32.into()),
+                    quality: crate::track::LayerQuality::High,
+                    ..layers[0].clone()
+                });
+            }
+            let Track::Video(mut video) = Track::video(meta.clone(), layers) else {
                 unreachable!()
             };
             use pulsebeam_proto::state::{
@@ -3114,6 +3098,33 @@ mod tests {
         if selected && profile == Profile::Av1 {
             emission = emission.with_required_av1_dd().unwrap();
         }
+        let _higher = (selected && !native).then(|| {
+            let high = actor.publisher(emission, None, None).unwrap();
+            let staged = lifecycle
+                .set_local_rtp_source_ready(
+                    &meta,
+                    LocalRtpSource {
+                        encoding: RtpSourceEncoding {
+                            primary: 2_u32.into(),
+                            ..encoding
+                        },
+                        incarnation: high.source().incarnation(),
+                        emission,
+                        direct: Some(high.source()),
+                    },
+                    &registry,
+                    now,
+                )
+                .unwrap();
+            assert!(!staged.operations.iter().any(|op| matches!(
+                op,
+                TrackLifecycleOperation::Update {
+                    op: ShardUpdateOp::InstallDirectRtp { .. },
+                    ..
+                }
+            )));
+            high
+        });
         let publisher = actor.publisher(emission, None, None).unwrap();
         let changes = lifecycle
             .set_local_rtp_source_ready(
@@ -3137,11 +3148,13 @@ mod tests {
                         ShardUpdateOp::InstallDirectRtp {
                             grant,
                             selected_encoding,
+                            source,
                             ..
                         },
                     ..
                 } => {
-                    assert_eq!(*selected_encoding, selected.then_some(encoding));
+                    assert_eq!(source.incarnation(), publisher.source().incarnation());
+                    assert_eq!(*selected_encoding, (native && selected).then_some(encoding));
                     Some(grant.clone())
                 }
                 TrackLifecycleOperation::Update {
@@ -3161,7 +3174,7 @@ mod tests {
         assert!(grant.is_live());
         assert!(changes.operations.iter().any(|operation| matches!(operation,
             TrackLifecycleOperation::Plans { shard, plans } if *shard == ShardId::new(0)
-                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.direct_demand == native && plan.remote.is_empty()))
+                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.direct_demand == (native || sender_profile == SignalingProtocol::State) && plan.remote.is_empty()))
         )));
         lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry, now);
         assert!(!grant.is_live());
