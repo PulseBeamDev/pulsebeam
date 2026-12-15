@@ -156,7 +156,6 @@ rust_test(
     lint_config = ":lints",
     edition = crate_edition(),
     deps = crate_deps(["bytes", "http", "http-body-util", "hyper", "hyper-util", "libc", "tokio", "tower"]) + [
-        "//crates/pulsebeam-core",
         "//crates/pulsebeam-runtime:pulsebeam-runtime-sim",
         "//crates/pulsebeam-sim-net",
     ],

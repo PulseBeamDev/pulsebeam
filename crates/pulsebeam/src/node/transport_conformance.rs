@@ -171,8 +171,8 @@ struct FamilyHttp {
 impl AsyncHttpClient for FamilyHttp {
     fn execute(
         &self,
-        request: pulsebeam_core::net::HttpRequest,
-    ) -> pulsebeam_core::net::HttpResult<'_> {
+        request: pulsebeam_agent_native::HttpRequest,
+    ) -> pulsebeam_agent_native::HttpResult<'_> {
         Box::pin(async move {
             let native_post = request.method() == hyper::Method::POST
                 && request.uri().path() == "/api/v1/native/webrtc";

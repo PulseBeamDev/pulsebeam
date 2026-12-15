@@ -1,6 +1,5 @@
 //! Shared-state exception, crate-wide: Shared codec and protocol helpers, used from both sides of the wire.
-//! The thread-per-core restriction in `crates/pulsebeam/docs/thread-per-core.md` applies to the
-//! `pulsebeam` SFU crate.
+//! The server owns service handoffs. These portable values do not own execution.
 #![allow(clippy::disallowed_types)]
 #![cfg_attr(
     test,
@@ -23,8 +22,6 @@ pub mod h264;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod identity;
 pub mod media;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod net;
 /// Transport-independent RTP and compound RTCP wire views.
 #[cfg_attr(test, allow(clippy::indexing_slicing, clippy::unwrap_used))]
 pub mod packet;
@@ -35,9 +32,3 @@ pub mod rtp_window;
 pub mod rtp_wire;
 pub mod simulcast;
 pub mod vla;
-
-pub mod prelude {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use super::net::AsyncHttpClient;
-    pub use super::simulcast::LayerQuality;
-}

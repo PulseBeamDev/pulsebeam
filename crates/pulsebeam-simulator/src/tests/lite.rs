@@ -67,7 +67,7 @@ impl Signaling for Placement {
         for header in &request.headers {
             builder = builder.header(header.name.as_str(), header.value.as_str());
         }
-        let response = super::http_client::create_http_client()
+        let response = super::common::client::create_http_client()
             .execute(builder.body(request.body.clone())?)
             .await
             .map_err(anyhow::Error::from_boxed)

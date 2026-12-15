@@ -4,7 +4,8 @@ use super::media::{
 };
 use super::native::NativeHost;
 use super::provenance::{self, FixturePublisher, FixturePublishers};
-pub use crate::tests::http_client::create_http_client;
+use crate::tests::http_client::HttpClient;
+
 use anyhow::Context;
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, AudioSubscription, ConnectionState, DataDelivery, DataEvent, DataUpdate,
@@ -13,11 +14,10 @@ use pulsebeam_agent_native::agent_core::{
 };
 use pulsebeam_agent_native::{
     Agent, AgentEvent, AsyncHttpClient, AudioInput, Config, DataPublication, DataReceiver,
-    Encoding, Host, InputFrame, MediaConfig, ProducerInput, VideoInput, VideoPublicationConfig,
-    VideoSourceConfig,
+    Encoding, Host, HttpRequest, HttpResult, InputFrame, MediaConfig, ProducerInput, VideoInput,
+    VideoPublicationConfig, VideoSourceConfig,
 };
 use pulsebeam_core::identity::{ParticipantId, RoomId};
-use pulsebeam_core::net::{HttpRequest, HttpResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,6 +25,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 // Compare participant and coordinator timestamps on the driver's shared clock.
 use std::time::Instant;
+
+pub fn create_http_client() -> Box<dyn AsyncHttpClient> {
+    Box::new(HttpClient::new())
+}
+
+impl AsyncHttpClient for HttpClient {
+    fn execute(&self, request: HttpRequest) -> HttpResult<'_> {
+        Box::pin(self.request(request))
+    }
+}
 
 pub(super) fn planned_external_id(ip: IpAddr, configured: Option<&str>) -> String {
     configured.map(str::to_owned).unwrap_or_else(|| match ip {

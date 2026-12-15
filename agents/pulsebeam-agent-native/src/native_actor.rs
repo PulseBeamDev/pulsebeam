@@ -8,12 +8,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::http_client::AsyncHttpClient;
 use agent_core::{
     AgentCommand, DesiredState, Effect, HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod,
     MediaSlot, Notification, OperationId, RtcEffect, RtcEvent, Snapshot, SourceReadiness,
     TimerEffect, TimerEvent, TimerId, TopicSend,
 };
-use pulsebeam_core::net::AsyncHttpClient;
 use pulsebeam_webrtc_sys as rtc;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -1031,7 +1031,7 @@ struct StreamObservation {
     native_dropped: u64,
     native_decoded_dropped: u64,
 }
-type Requests = BTreeMap<OperationId, pulsebeam_core::net::BoxFuture<'static, HttpEvent>>;
+type Requests = BTreeMap<OperationId, crate::http_client::BoxFuture<'static, HttpEvent>>;
 
 async fn next_response(requests: &mut Requests) -> HttpEvent {
     std::future::poll_fn(|cx| {
@@ -2390,7 +2390,7 @@ async fn execute_signaling_http(
     Ok(agent_core::HttpResponse {
         effective_uri: response
             .extensions()
-            .get::<pulsebeam_core::net::EffectiveUri>()
+            .get::<crate::http_client::EffectiveUri>()
             .map(|uri| uri.0.clone()),
         status: response.status().as_u16(),
         headers: response
@@ -2525,8 +2525,8 @@ mod tests {
     impl AsyncHttpClient for PendingHttp {
         fn execute(
             &self,
-            _request: pulsebeam_core::net::HttpRequest,
-        ) -> pulsebeam_core::net::HttpResult<'_> {
+            _request: crate::http_client::HttpRequest,
+        ) -> crate::http_client::HttpResult<'_> {
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop {
                 fn drop(&mut self) {

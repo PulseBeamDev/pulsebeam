@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 
-use super::http_client::create_http_client;
+use super::http_client::HttpClient;
 use pulsebeam_runtime::net::tcp::{TcpListener, TcpStream};
 use pulsebeam_sim_net::{Config, Driver, Path, set_pair};
 use std::{
@@ -76,7 +76,7 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
     })
     .unwrap();
     sim.start(CLIENT, async move {
-        let http = create_http_client();
+        let http = HttpClient::new();
         let request = |method| {
             http::Request::builder()
                 .method(method)
@@ -84,11 +84,11 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
                 .body(b"one admission".to_vec())
                 .unwrap()
         };
-        http.execute(request(http::Method::GET)).await.unwrap();
+        http.request(request(http::Method::GET)).await.unwrap();
         tokio::task::yield_now().await;
         set_pair(CLIENT, SERVER, Path::Partitioned)?;
         let post = async {
-            let response = http.execute(request(http::Method::POST)).await.unwrap();
+            let response = http.request(request(http::Method::POST)).await.unwrap();
             assert_eq!(response.status(), http::StatusCode::OK);
             assert_eq!(response.body(), b"ok");
         };

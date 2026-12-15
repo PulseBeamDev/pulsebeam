@@ -30,7 +30,7 @@ const NATIVE_RUNTIME_SEED: u64 = 1;
 #[derive(Default)]
 struct CreationEvidence {
     requests: Vec<(Vec<u8>, Vec<u8>)>,
-    posts: Vec<pulsebeam_core::net::HttpRequest>,
+    posts: Vec<pulsebeam_agent_native::HttpRequest>,
     locations: Vec<Vec<u8>>,
     statuses: Vec<http::StatusCode>,
     dropped: bool,
@@ -45,8 +45,8 @@ struct LostCreationResponse {
 impl AsyncHttpClient for LostCreationResponse {
     fn execute(
         &self,
-        mut request: pulsebeam_core::net::HttpRequest,
-    ) -> pulsebeam_core::net::HttpResult<'_> {
+        mut request: pulsebeam_agent_native::HttpRequest,
+    ) -> pulsebeam_agent_native::HttpResult<'_> {
         Box::pin(async move {
             let path = request.uri().path();
             if let Some(receiver) = self.successor_receiver
@@ -115,8 +115,8 @@ struct HeldCreationResponse {
 impl AsyncHttpClient for HeldCreationResponse {
     fn execute(
         &self,
-        request: pulsebeam_core::net::HttpRequest,
-    ) -> pulsebeam_core::net::HttpResult<'_> {
+        request: pulsebeam_agent_native::HttpRequest,
+    ) -> pulsebeam_agent_native::HttpResult<'_> {
         Box::pin(async move {
             let creation = request.headers().contains_key("Idempotency-Key");
             let response = self.inner.execute(request).await?;

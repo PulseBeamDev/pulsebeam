@@ -20,7 +20,6 @@ sim = ["agent_core/sim"]
 [dependencies]
 agent_core = { package = "pulsebeam-agent-core", version = "0.1.0", path = "../pulsebeam-agent-core" }
 http = "1.4.1"
-pulsebeam-core = { version = "0.3.2", path = "../../crates/pulsebeam-core", features = ["reqwest"] }
 pulsebeam-webrtc-sys.workspace = true
 reqwest = "0.13.4"
 thiserror.workspace = true

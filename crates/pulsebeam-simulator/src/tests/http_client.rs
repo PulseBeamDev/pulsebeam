@@ -1,4 +1,3 @@
-use super::AsyncHttpClient;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::{
@@ -8,7 +7,6 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo},
 };
-use pulsebeam_core::net::{HttpRequest, HttpResult};
 use pulsebeam_runtime::net::tcp::TcpStream;
 use std::{
     io,
@@ -17,27 +15,26 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub fn create_http_client() -> Box<dyn AsyncHttpClient> {
-    Box::new(HttpClient(
-        Client::builder(TokioExecutor::new()).build(Connector),
-    ))
-}
+pub(super) struct HttpClient(Client<Connector, Full<Bytes>>);
 
-struct HttpClient(Client<Connector, Full<Bytes>>);
+impl HttpClient {
+    pub(super) fn new() -> Self {
+        Self(Client::builder(TokioExecutor::new()).build(Connector))
+    }
 
-impl AsyncHttpClient for HttpClient {
-    fn execute(&self, request: HttpRequest) -> HttpResult<'_> {
-        Box::pin(async move {
-            let response = self
-                .0
-                .request(request.map(|body| Full::new(Bytes::from(body))))
-                .await?;
-            let (parts, body) = response.into_parts();
-            Ok(http::Response::from_parts(
-                parts,
-                body.collect().await?.to_bytes().to_vec(),
-            ))
-        })
+    pub(super) async fn request(
+        &self,
+        request: http::Request<Vec<u8>>,
+    ) -> Result<http::Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+        let response = self
+            .0
+            .request(request.map(|body| Full::new(Bytes::from(body))))
+            .await?;
+        let (parts, body) = response.into_parts();
+        Ok(http::Response::from_parts(
+            parts,
+            body.collect().await?.to_bytes().to_vec(),
+        ))
     }
 }
 

@@ -22,7 +22,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
     compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + ["//server/auth:development.json"],
     edition = crate_edition(),
-    crate_features = ["reqwest", "test-utils"],
+    crate_features = ["test-utils"],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
@@ -31,7 +31,7 @@ rust_library(
 )
 
 # Neither the protocol engines nor the SDK wire codec enables optional I/O adapters.
-_PORTABLE_DEPS = crate_deps(["arrayvec", "bytes", "data-encoding", "ed25519-dalek", "http", "serde", "serde_json", "sha3", "thiserror", "uuid"]) + ["//crates/pulsebeam-auth"]
+_PORTABLE_DEPS = crate_deps(["arrayvec", "bytes", "data-encoding", "ed25519-dalek", "serde", "serde_json", "sha3", "thiserror", "uuid"]) + ["//crates/pulsebeam-auth"]
 
 rust_library(
     name = "pulsebeam-core-portable",
@@ -66,28 +66,11 @@ rust_library(
     deps = WASM_DEPS["crates/pulsebeam-core"] + ["//crates/pulsebeam-auth"],
 )
 
-_HTTP_DEPS = _PORTABLE_DEPS + crate_deps(["reqwest"])
-
-rust_library(
-    name = "pulsebeam-core-http",
-    crate_name = "pulsebeam_core",
-    crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + ["//server/auth:development.json"],
-    edition = crate_edition(),
-    crate_features = ["reqwest"],
-    rustc_env_files = [":cargo_env"],
-    lint_config = ":lints",
-    aliases = aliases(),
-    deps = _HTTP_DEPS,
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-)
-
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-core",
     data = ["src/dd/tests/generation.rs", "src/h264.rs", "src/packet.rs"],
-    crate_features = ["reqwest", "test-utils"],
+    crate_features = ["test-utils"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
@@ -195,4 +178,4 @@ test_suite(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":pulsebeam-core-http", ":pulsebeam-core-portable", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":pulsebeam-core-portable", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])

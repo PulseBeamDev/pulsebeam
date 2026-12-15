@@ -3822,7 +3822,6 @@ version = "0.3.2"
 dependencies = [
  "http",
  "pulsebeam-agent-core",
- "pulsebeam-core",
  "pulsebeam-webrtc-sys",
  "reqwest",
  "thiserror 2.0.20",
@@ -3927,10 +3926,8 @@ dependencies = [
  "bytes",
  "data-encoding",
  "ed25519-dalek",
- "http",
  "pulsebeam-auth",
  "pulsebeam-core",
- "reqwest",
  "serde",
  "serde_json",
  "sha3",

@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 //! Caller-fed native media and the shared production/controlled libwebrtc actor.
 //! Platform-independent policy remains in `pulsebeam-agent-core`.
-// Shared-state exception: this SDK is an ordinary async application, not an SFU shard.
+// Shared-state exception: the Native host runs its own asynchronous actor.
 #![allow(clippy::disallowed_types)]
 #![cfg_attr(
     test,
@@ -15,7 +15,8 @@
 )]
 
 pub use agent_core;
-pub use pulsebeam_core::net::AsyncHttpClient;
+mod http_client;
+pub use http_client::{AsyncHttpClient, HttpRequest, HttpResult};
 pub mod ffi;
 pub mod media;
 mod native_actor;

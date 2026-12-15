@@ -6,12 +6,10 @@ use std::{
 };
 
 use pulsebeam_agent_core::{DataEvent, ffi as api};
-use pulsebeam_agent_native::AsyncHttpClient;
 use pulsebeam_agent_native::{
-    Agent as RuntimeAgent, Config, Host,
+    Agent as RuntimeAgent, AsyncHttpClient, Config, Host, HttpRequest, HttpResult,
     ffi::{Agent, DataPublication, DataSubscription},
 };
-use pulsebeam_core::net::{HttpRequest, HttpResult};
 
 use super::common::{
     client::create_http_client, native::NativeHost, reserve_subnet, run_sim_or_timeout,

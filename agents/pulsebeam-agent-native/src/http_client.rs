@@ -1,18 +1,17 @@
 /// Effective response URI, carried in HTTP response extensions rather than headers.
 #[derive(Clone)]
-pub struct EffectiveUri(pub String);
+pub(crate) struct EffectiveUri(pub String);
 
 pub type HttpRequest = http::Request<Vec<u8>>;
 pub type HttpResponse = Result<http::Response<Vec<u8>>, HttpError>;
 pub type HttpError = Box<dyn std::error::Error + Send + Sync>;
-pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type HttpResult<'a> = BoxFuture<'a, HttpResponse>;
 
 pub trait AsyncHttpClient: Send + Sync {
     fn execute(&self, req: HttpRequest) -> HttpResult<'_>;
 }
 
-#[cfg(feature = "reqwest")]
 impl AsyncHttpClient for reqwest::Client {
     fn execute(&self, req: HttpRequest) -> HttpResult<'_> {
         let client = self.clone();

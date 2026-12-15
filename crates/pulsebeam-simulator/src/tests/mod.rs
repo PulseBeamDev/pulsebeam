@@ -1,5 +1,3 @@
-use pulsebeam_agent_native::AsyncHttpClient;
-
 pub mod audio;
 pub mod bwe;
 pub mod calibration;
