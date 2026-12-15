@@ -5,7 +5,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_runtime::{
     net,
-    rt::{EndpointWrites, Retirement},
+    rt::Retirement,
     sync::{FuturesUnordered, oneshot},
 };
 use std::collections::HashMap;
@@ -23,7 +23,9 @@ use crate::{
         batcher::{TcpFrame, UdpWork},
     },
     shard::{
-        events::PipelineSinkRef, participants::ParticipantRegistry, router::ShardRuntime,
+        events::PipelineSinkRef,
+        participants::{EndpointChange, ParticipantRegistry, WriterFence},
+        router::ShardRuntime,
         updates::ShardUpdateApplication,
     },
 };
@@ -246,17 +248,6 @@ impl ShardExecution {
             .is_some_and(|participant| participant.bind_tcp_flow(flow))
     }
 
-    fn writes_for<'a>(
-        registry: &'a mut ParticipantRegistry,
-        retiring: &'a mut HashMap<ConnectionId, TcpRetirement>,
-        connection: ConnectionId,
-    ) -> Option<&'a mut EndpointWrites<TcpFrame, crate::ice_tcp::TcpFlowId>> {
-        if let Some(handle) = registry.resolve_connection(connection) {
-            return Some(registry.resolve_mut(handle)?.writes());
-        }
-        Some(retiring.get_mut(&connection)?.writes())
-    }
-
     fn poll_other_inputs(&mut self, cx: &mut Context<'_>) -> std::task::Poll<()> {
         use std::future::Future;
         if self.poll_retirements(cx) || std::pin::pin!(self.udp_rx.readable()).poll(cx).is_ready() {
@@ -315,20 +306,21 @@ impl ShardExecution {
             return;
         }
         // A receiver can have been disabled before its physical cutoff was requested.
-        let Some(writes) =
-            Self::writes_for(&mut self.registry, &mut self.retiring, cutoff.connection)
-        else {
-            let _ = completed.send(());
-            return;
-        };
-        writes.fence_frame(
-            |_, frame| {
-                frame.grant.as_ref().is_some_and(|grant| {
-                    !grant.is_live() && grant.target().receiver == Some(cutoff.reference)
-                })
-            },
-            completed,
+        self.fence_writer(
+            cutoff.connection,
+            WriterFence::Receiver(cutoff.reference, completed),
         );
+    }
+
+    fn fence_writer(&mut self, connection: ConnectionId, fence: WriterFence) {
+        if let Some(handle) = self.registry.resolve_connection(connection) {
+            self.registry
+                .change(handle, EndpointChange::Fence(fence), &mut self.events);
+        } else if let Some(retiring) = self.retiring.get_mut(&connection) {
+            fence.apply(retiring.writes());
+        } else {
+            fence.finish();
+        }
     }
 
     pub(super) fn install_live_network_child(
@@ -366,17 +358,15 @@ impl ShardExecution {
                 let Some(receiver) = self.registry.resolve_connection(grant.connection()) else {
                     return;
                 };
-                if self.registry.resolve_mut(receiver).is_some_and(|owner| {
-                    owner.install_direct_rtp(
-                        source,
-                        crate::participant::DirectInput::Local(*selected_encoding),
-                        grant.clone(),
-                    )
-                }) {
-                    self.registry.wake_rtc(receiver);
-                } else {
-                    tracing::debug!(connection = %grant.connection(), publication = %grant.publication(), "direct RTP binding not ready");
-                }
+                self.registry.change(
+                    receiver,
+                    EndpointChange::Install {
+                        source: source.clone(),
+                        input: crate::participant::DirectInput::Local(*selected_encoding),
+                        grant: grant.clone(),
+                    },
+                    &mut self.events,
+                );
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
@@ -441,12 +431,11 @@ impl ShardExecution {
         let Some(handle) = self.registry.resolve_connection(connection) else {
             return false;
         };
-        let Some(meta) = self.registry.resolve_mut(handle) else {
-            return false;
-        };
-        let mut events = PipelineSinkRef::new(&mut self.events, meta);
-        meta.apply(&mut events, effect, track_handle);
-        self.registry.wake_rtc(handle);
+        self.registry.change(
+            handle,
+            EndpointChange::Effect(effect, track_handle),
+            &mut self.events,
+        );
         true
     }
 
@@ -485,37 +474,21 @@ impl ShardExecution {
                 continue;
             }
             let connection = grant.connection();
-            if !grant.is_live()
-                && let Some(writes) =
-                    Self::writes_for(&mut self.registry, &mut self.retiring, connection)
-            {
-                let matches = |frame: &TcpFrame| {
-                    frame
-                        .grant
-                        .as_ref()
-                        .is_some_and(|current| current.same_grant(grant))
-                };
-                if let Some(key) = change.cutoff {
+            if !grant.is_live() {
+                let drained = change.cutoff.map(|key| {
                     let (tx, receipt) = oneshot::channel();
                     let drain = self.packet_drains.entry(key).or_default();
                     drain.pending = drain.pending.saturating_add(1);
                     self.packet_fences.push(PacketFence { key, receipt });
-                    writes.fence_frame(|_, frame| matches(frame), tx);
-                } else {
-                    writes.withdraw_frame(|frame| matches(frame));
-                }
+                    tx
+                });
+                self.fence_writer(connection, WriterFence::Revoke(grant.clone(), drained));
             }
-            if let Some(destination) = self.registry.resolve_connection(connection) {
-                if !grant.is_live()
-                    && let Some(owner) = self.registry.resolve_mut(destination)
-                {
-                    owner.retire_closed_direct_rtp(grant);
-                }
-                if let Some(track) = track
-                    && self.runtime.fabric_grant_matches(track, destination, grant)
-                {
-                    revoke.push((destination, grant.target()));
-                }
+            if let Some(track) = track
+                && let Some(destination) = self.registry.resolve_connection(connection)
+                && self.runtime.fabric_grant_matches(track, destination, grant)
+            {
+                revoke.push((destination, grant.target()));
             }
         }
         let Some(track) = track else {
@@ -553,20 +526,19 @@ impl ShardExecution {
         track: crate::keys::TrackHandle,
         destination: ParticipantHandle,
     ) {
-        if let Some(source) = self.runtime.imported_source(track)
-            && let Some(receiver) = self.registry.resolve_mut(destination)
-        {
-            let mut installed = false;
-            for grant in self.runtime.fabric_grants(track, destination) {
-                installed |= receiver.install_direct_rtp(
-                    source,
-                    crate::participant::DirectInput::Link,
-                    grant.clone(),
-                );
-            }
-            if installed {
-                self.registry.wake_rtc(destination);
-            }
+        let Some(source) = self.runtime.imported_source(track) else {
+            return;
+        };
+        for grant in self.runtime.fabric_grants(track, destination) {
+            self.registry.change(
+                destination,
+                EndpointChange::Install {
+                    source: source.clone(),
+                    input: crate::participant::DirectInput::Link,
+                    grant: grant.clone(),
+                },
+                &mut self.events,
+            );
         }
     }
 

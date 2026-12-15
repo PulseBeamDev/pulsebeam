@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use pulsebeam_runtime::rt::{EndpointSchedule, EndpointWakes};
+use pulsebeam_runtime::{
+    rt::{EndpointSchedule, EndpointWakes},
+    sync::oneshot,
+};
+
+use super::{events::PipelineSinkRef, worker::ShardEvent};
+use crate::route::fabric::subscriber::Subscriber;
 use slotmap::SlotMap;
 
 use crate::{
@@ -12,6 +18,87 @@ use crate::{
 };
 
 pub(crate) use crate::keys::ParticipantHandle;
+
+pub(super) enum EndpointChange {
+    Effect(
+        crate::participant::ParticipantEffect,
+        Option<crate::keys::TrackHandle>,
+    ),
+    Install {
+        source: crate::fabric::Source,
+        input: crate::participant::DirectInput,
+        grant: Subscriber,
+    },
+    Fence(WriterFence),
+}
+
+pub(super) enum WriterFence {
+    Revoke(Subscriber, Option<oneshot::Sender<()>>),
+    Receiver(u64, oneshot::Sender<()>),
+}
+
+impl WriterFence {
+    pub(super) fn finish(self) {
+        if let Self::Revoke(_, Some(tx)) | Self::Receiver(_, tx) = self {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(super) fn apply(self, writes: &mut crate::participant::transport::Writes) {
+        match self {
+            Self::Revoke(grant, drained) => {
+                let exact = |frame: &crate::participant::batcher::TcpFrame| {
+                    frame
+                        .grant
+                        .as_ref()
+                        .is_some_and(|current| current.same_grant(&grant))
+                };
+                if let Some(tx) = drained {
+                    writes.fence_frame(|_, frame| exact(frame), tx);
+                } else {
+                    writes.withdraw_frame(|frame| exact(frame));
+                }
+            }
+            Self::Receiver(reference, drained) => {
+                writes.fence_frame(
+                    |_, frame| {
+                        frame.grant.as_ref().is_some_and(|grant| {
+                            !grant.is_live() && grant.target().receiver == Some(reference)
+                        })
+                    },
+                    drained,
+                );
+            }
+        }
+    }
+}
+
+impl EndpointChange {
+    fn apply(self, owner: &mut Connection, events: &mut std::collections::VecDeque<ShardEvent>) {
+        match self {
+            Self::Effect(effect, track) => {
+                let mut sink = PipelineSinkRef::new(events, owner);
+                owner.apply(&mut sink, effect, track);
+            }
+            Self::Install {
+                source,
+                input,
+                grant,
+            } => {
+                let publication = grant.publication();
+                if !owner.install_direct_rtp(&source, input, grant) {
+                    tracing::debug!(connection = %owner.connection_id, %publication, "direct RTP binding not ready");
+                }
+            }
+            Self::Fence(fence) => {
+                if let WriterFence::Revoke(grant, _) = &fence {
+                    owner.retire_closed_direct_rtp(grant);
+                }
+                fence.apply(owner.writes());
+            }
+        }
+    }
+}
 
 pub(crate) struct ParticipantMeta {
     connection: Connection,
@@ -143,6 +230,18 @@ impl ParticipantRegistry {
         self.index.install(connection_id, endpoint, handle);
         tracing::info!(%connection_id, "participant added to shard");
         Some((handle, input?))
+    }
+
+    pub(super) fn change(
+        &mut self,
+        handle: ParticipantHandle,
+        change: EndpointChange,
+        events: &mut std::collections::VecDeque<ShardEvent>,
+    ) {
+        if let Some(owner) = self.resolve_mut(handle) {
+            change.apply(owner, events);
+            self.wake_rtc(handle);
+        }
     }
 
     pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
