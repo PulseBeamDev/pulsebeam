@@ -2531,8 +2531,6 @@ struct NativeParticipantUdp {
     native: crate::stock_rtc::NativeMediaEndpoint,
     udp: ScopedTestUdp,
     now: Instant,
-    mid: Mid,
-    form: ExtensionForm,
     feedback_peak: usize,
 }
 
@@ -2561,13 +2559,12 @@ impl NativeParticipantUdp {
     ) -> Self {
         use crate::shard::core::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
-        use pulsebeam_core::{dd::evidence::DecodeTarget, fabric::Profile};
+        use pulsebeam_core::fabric::Profile;
         use str0m::media::{Direction, MediaKind};
-        let (profile, kind, target) = match media {
-            LoopbackMedia::Opus => (Profile::Opus, MediaKind::Audio, None),
-            LoopbackMedia::H264 => (Profile::H264, MediaKind::Video, None),
-            LoopbackMedia::FilteredH264 => (Profile::H264, MediaKind::Video, DecodeTarget::new(0)),
-            LoopbackMedia::Av1 => (Profile::Av1, MediaKind::Video, None),
+        let (profile, kind) = match media {
+            LoopbackMedia::Opus => (Profile::Opus, MediaKind::Audio),
+            LoopbackMedia::H264 | LoopbackMedia::FilteredH264 => (Profile::H264, MediaKind::Video),
+            LoopbackMedia::Av1 => (Profile::Av1, MediaKind::Video),
             LoopbackMedia::OpusPublisher
             | LoopbackMedia::H264Publisher
             | LoopbackMedia::Av1Publisher => {
@@ -2588,15 +2585,6 @@ impl NativeParticipantUdp {
             stock.native_media_srtp_profile(mid.as_str()),
             Some(0x0007 | 0x0008)
         ));
-        let form = match stock
-            .connection
-            .rtp_egress_extension_form(mid.as_str(), None)
-            .unwrap()
-        {
-            pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-            pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-            pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-        };
         let mut now = Instant::from(stock.at());
         let (connection, native) = stock.into_native_media_endpoint();
         // The controlled peer uses this exact tuple. Bridge only UDP bytes received
@@ -2631,24 +2619,13 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = if control_peer.is_none() {
-            assert!(target.is_none());
-            FabricRtpFixture::stock_udp(
-                publisher_config,
-                receiver_config,
-                profile,
-                now,
-                cross_shard,
-            )
-        } else {
-            FabricRtpFixture::with_selection(
-                publisher_config,
-                receiver_config,
-                profile,
-                None,
-                target,
-            )
-        };
+        let mut shard = FabricRtpFixture::stock_udp(
+            publisher_config,
+            receiver_config,
+            profile,
+            now,
+            cross_shard,
+        );
         if let Some(mut peer) = control_peer {
             peer.connect(shard.publisher());
             now = now.max(peer.clock.monotonic);
@@ -2662,8 +2639,6 @@ impl NativeParticipantUdp {
             native,
             udp,
             now,
-            mid,
-            form,
             feedback_peak: 0,
         }
     }
@@ -2736,9 +2711,6 @@ impl NativeParticipantUdp {
 
 #[cfg(feature = "transport-conformance")]
 async fn decode_stock_h264_on_participant_udp(filtered: bool) {
-    use crate::rtp::fabric_egress::{
-        CaptureClock, EndpointHints, Mapping, OutputLeg, Vad, timeline,
-    };
     use crate::stock_rtc::LoopbackMedia;
     use pulsebeam_core::dd::{
         self, DependencyDescriptorReader, DependencyDescriptorWriter, RenderResolution,
@@ -2779,34 +2751,25 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     };
     let mut endpoint = NativeParticipantUdp::connect_with_cap(media, None, WIRE_CAP).await;
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
-    let mid = endpoint.mid;
-    let form = endpoint.form;
-    const FIRST_OUTPUT_SEQUENCE: u16 = 500;
+    let receiver = endpoint.shard.receiver();
+    let publication =
+        entity::ConnectionId::new().fixture_publication(crate::entity::TrackKind::Video, "stock");
+    receiver.negotiated.bind_fixture_receiver(publication);
+    let [.., a, b, _, _, _, _] = *receiver.connection_id.as_bytes();
+    let first_output_sequence = u16::from_be_bytes([a, b]);
     assert_eq!(endpoint.native.dd_id.is_some(), filtered);
-    let mapping = endpoint.native.dd_id.map(|id| Mapping {
-        id,
-        uri: dd::URI,
-        attributes: None,
-    });
-    let leg = SenderLeg::new(
-        OutputLeg {
-            mid,
-            primary: None,
-            max_wire_bytes: usize::from(WIRE_CAP),
-        },
-        EndpointHints::new(Profile::H264, form, mapping.as_slice()).unwrap(),
-        timeline::Timeline::new(FIRST_OUTPUT_SEQUENCE, 1500, 90_000, 64).unwrap(),
-    );
-    let mut leg = if filtered {
-        leg.with_dependency_descriptors(0)
-    } else {
-        leg.with_answer_fid(fid)
-    };
-    let source = SourceMetadata {
-        vad: Vad::On,
-        capture: CaptureClock::Unmapped,
-        same_topology: true,
-    };
+    let dd = filtered.then_some(ExtensionKind::DependencyDescriptor);
+    let emission =
+        crate::route::fabric::local::Emission::new(Profile::H264, dd.as_slice()).unwrap();
+    let (control, actor, driver) = crate::fabric::Control::fixture(publication);
+    let publisher = actor.publisher(emission, None, None).unwrap();
+    endpoint.shard.set_fabric(control);
+    endpoint
+        .shard
+        .install_receiver(publication, publisher.source());
+    endpoint.driver = Some(pulsebeam_runtime::rt::ManagedService::without_socket(
+        driver,
+    ));
     let mut sequence = 0_u32;
     let mut first_frame = None;
     let lost = (1..packets.len() - 1)
@@ -2824,7 +2787,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                 let ssrc = u32::from_be_bytes([*w, *x, *y, *z]);
                 let sequence = u16::from_be_bytes([*a, *b]);
                 if ssrc == fid[0] {
-                    let index = usize::from(sequence - FIRST_OUTPUT_SEQUENCE);
+                    let index = usize::from(sequence.wrapping_sub(first_output_sequence));
                     if !filtered {
                         assert_eq!(*first & 0x2f, 0, "no padding or CSRCs");
                         let extension_bytes = if *first & 0x10 == 0 {
@@ -2901,10 +2864,10 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                 payload.clone(),
             )
             .unwrap();
-            endpoint
-                .shard
-                .offer(endpoint.now, endpoint.now, u64::from(sequence), packet);
-            endpoint.shard.write(endpoint.now, &mut leg, source);
+            publisher.publish(
+                crate::fabric::Packet::local(packet, sequence.into(), endpoint.now).into(),
+            );
+            drive_publication_at(endpoint.driver.as_mut().unwrap(), endpoint.now).await;
             sequence += 1;
             for _ in 0..200 {
                 step(&mut endpoint);

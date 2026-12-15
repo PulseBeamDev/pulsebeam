@@ -1142,22 +1142,18 @@ impl Connection {
         if requires_dd {
             leg = leg.with_required_dd_evidence(self.initial_output_frame());
         }
-        if requires_dd && (!direct || profile == pulsebeam_core::fabric::Profile::H264) {
+        if self.signaling_profile == SignalingProtocol::Whep {
+            // Only an answer-declared FID permits omitting MID at the wire ceiling.
+            if let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) {
+                leg = leg.with_answer_fid(pair);
+            }
+        } else if (requires_dd && (!direct || profile == pulsebeam_core::fabric::Profile::H264))
+            || (!requires_dd && profile == pulsebeam_core::fabric::Profile::Av1)
+        {
             let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
                 return false;
             };
             leg = leg.with_answer_fid(pair);
-        } else if !requires_dd && profile == pulsebeam_core::fabric::Profile::Av1 {
-            if self.native_receivers.owns_mid(mid) {
-                let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
-                    return false;
-                };
-                leg = leg.with_answer_fid(pair);
-            } else if let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) {
-                // WHEP can negotiate primary-only AV1. Only a declared FID
-                // permits the answer-specific layout without a startup MID.
-                leg = leg.with_answer_fid(pair);
-            }
         }
         if !requires_dd && (direct || profile == pulsebeam_core::fabric::Profile::Av1) {
             leg = leg.with_dependency_descriptors(self.initial_output_frame());

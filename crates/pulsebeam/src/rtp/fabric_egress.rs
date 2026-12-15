@@ -328,18 +328,6 @@ impl SenderLeg {
         } = self.bind_sender(rtc).ok_or(AdmissionError::Rtc(
             pulsebeam_rtc::WriteError::UnknownStream,
         ))?;
-        if self.answer_fid.is_some()
-            && !self.projection.strict_dd
-            && (evidence.mode != Mode::Whole
-                || !matches!(packet.header().profile, Profile::H264 | Profile::Av1)
-                || packet.header().profile == Profile::H264
-                    && (self.projection.dd.is_some()
-                        || packet
-                            .extensions()
-                            .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor)))
-        {
-            return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidRtp));
-        }
         let leg = self.output;
         if self.projection.strict_dd
             && (evidence.dd.is_none()
