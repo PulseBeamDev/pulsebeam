@@ -32,6 +32,7 @@ pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::SocketId,
     socket: Demuxer,
     registry: ParticipantRegistry,
+    shed: metrics::Counter,
     retiring: HashMap<ConnectionId, Closing>,
     #[cfg(test)]
     events: std::collections::VecDeque<ShardEvent>,
@@ -133,6 +134,7 @@ impl ShardCore {
         &mut self.execution.events
     }
 
+    #[cfg(test)]
     pub(crate) fn participant_count(&self) -> usize {
         self.execution.participant_count()
     }
@@ -155,6 +157,7 @@ impl ShardExecution {
             udp_rx,
             shard_id,
             registry: ParticipantRegistry::new(shard_id),
+            shed: metrics::counter!("participant_ingress_shed"),
             socket: Demuxer::for_node(0, 0, shard_count),
             retiring: HashMap::new(),
             #[cfg(test)]
@@ -230,14 +233,11 @@ impl ShardExecution {
             batch,
             source_shard,
         ))) {
-            metrics::counter!("participant_ingress_shed").increment(1);
+            self.shed.increment(1);
             return;
         }
         if source_shard != self.shard_id {
             self.socket.learn(flow, address);
-            metrics::counter!("shard_ingress_forwarded").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
         }
     }
 
@@ -306,8 +306,6 @@ impl ShardExecution {
             ShardCommand::AuthenticateTransport { flow, address } => {
                 self.socket.authenticate(flow, address);
                 metrics::counter!("demux_flow_authenticated").increment(1);
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
             }
         }
     }
@@ -331,6 +329,7 @@ impl ShardExecution {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn participant_count(&self) -> usize {
         self.registry.len()
     }

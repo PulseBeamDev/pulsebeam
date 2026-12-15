@@ -1,6 +1,3 @@
-//! Shared-state exception: `Arc<ShardMetrics>`, one per shard, handed over
-//! before any shard runs. See `shard::metrics`.
-
 use anyhow::{Context, Result};
 use pulsebeam_core::auth::KeyRegistry;
 use pulsebeam_queue as mailbox;
@@ -13,11 +10,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
-#[allow(
-    clippy::disallowed_types,
-    reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
-)]
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clock::WallAnchor;
@@ -34,8 +26,6 @@ use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::steering::Steering;
-use crate::shard::ShardContext;
-use crate::shard::metrics::ShardMetrics;
 use crate::shard::worker::ShardWorker;
 
 /// Defines how a service listener is acquired.
@@ -667,8 +657,7 @@ impl NodeBuilder {
         let global_clock = crate::clock::reference::ClockService::start(self.time_source)
             .await
             .context("initializing the node media clock")?;
-        // Initialised here so the global recorder is in place before anything
-        // runs, but served after the shards exist — it needs their metrics lane.
+        // Register before launching services so they can cache their own metric handles.
         let internal_ctx = match self.internal_metrics {
             Some(source) => {
                 let listener = match source {
@@ -807,25 +796,6 @@ impl NodeBuilder {
 
         let mut shard_contexts = Vec::with_capacity(shard_count);
 
-        // Only built when something will scrape it, so a node without the
-        // internal server never pays for a snapshot it would throw away.
-        let stats_lane = if internal_ctx.is_some() {
-            Some(mailbox::bounded::<
-                Box<crate::shard::recorder::ShardStatsReport>,
-            >(
-                core::num::NonZeroUsize::new(
-                    crate::shard::worker::STATS_CAPACITY.saturating_mul(shard_count.max(1)),
-                )
-                .ok_or_else(|| anyhow::anyhow!("stats queue capacity must be nonzero"))?,
-            ))
-        } else {
-            None
-        };
-        let (stats_tx, stats_rx) = match stats_lane {
-            Some((tx, rx)) => (Some(tx), Some(rx)),
-            None => (None, None),
-        };
-
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -844,13 +814,6 @@ impl NodeBuilder {
                 },
             );
             let shard_event_tx = shard_event_tx.clone();
-            #[allow(
-                clippy::disallowed_types,
-                reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
-            )]
-            let occupancy = Arc::new(ShardMetrics::new());
-            let worker_occupancy = occupancy.clone();
-            let shard_stats_tx = stats_tx.clone();
             let clock = clock.clone();
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
@@ -869,8 +832,6 @@ impl NodeBuilder {
                         launcher,
                         fabric,
                         redirects,
-                        worker_occupancy,
-                        shard_stats_tx,
                         wall_anchor,
                         clock,
                     );
@@ -879,20 +840,13 @@ impl NodeBuilder {
 
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
 
-            shard_contexts.push(ShardContext {
-                command_tx: shard_command_tx,
-                metrics: occupancy,
-            });
+            shard_contexts.push(shard_command_tx);
         }
 
         control_tasks.spawn(global_clock.run(clock_updates, shutdown.child_token()));
 
-        if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
-            control_tasks.spawn(ignore(ctx.serve_internal_http(
-                shard_count,
-                stats_rx,
-                shutdown.child_token(),
-            )));
+        if let Some(ctx) = internal_ctx {
+            control_tasks.spawn(ignore(ctx.serve_internal_http(shutdown.child_token())));
         }
 
         // Lower control priority only after production data threads have been
@@ -1330,7 +1284,6 @@ mod internal {
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
     use pprof::ProfilerGuard;
     use pprof::protos::Message;
-    use pulsebeam_runtime::sync::oneshot;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -1364,7 +1317,7 @@ mod internal {
         pub fn init(listener: TcpListener) -> anyhow::Result<Self> {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the one global recorder in the process, for control-plane, HTTP and runtime metrics. Shards never write to it — they install their own per tick and report by message. See clippy.toml."
+                reason = "single process exporter for HTTP, runtime and service metrics"
             )]
             let prometheus = PrometheusBuilder::new()
                 .set_buckets_for_metric(
@@ -1380,12 +1333,7 @@ mod internal {
             })
         }
 
-        pub async fn serve_internal_http(
-            self,
-            shard_count: usize,
-            stats_rx: mailbox::Receiver<Box<crate::shard::recorder::ShardStatsReport>>,
-            shutdown: CancellationToken,
-        ) -> Result<()> {
+        pub async fn serve_internal_http(self, shutdown: CancellationToken) -> Result<()> {
             const INDEX_HTML: &str = r#"
 <ul>
   <li><a href="/healthz">Healthcheck</a></li>
@@ -1397,17 +1345,7 @@ mod internal {
 </ul>
 "#;
 
-            // One scrape at a time is plenty; a queue here would only serve
-            // several callers the same numbers a moment apart.
-            let (scrape_tx, scrape_rx) =
-                mailbox::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
             let mut services = JoinSet::new();
-            services.spawn(crate::control::stats_aggregator::run(
-                shard_count,
-                stats_rx,
-                scrape_rx,
-                shutdown.child_token(),
-            ));
 
             let router = {
                 let prometheus = self.prometheus.clone();
@@ -1416,16 +1354,7 @@ mod internal {
                     // .route("/debug/pprof/allocs", get(heap_profile))
                     .route("/healthz", get(healthcheck))
                     .route("/", get(async move || Html(INDEX_HTML)))
-                    .route(
-                        "/metrics",
-                        get(async move || {
-                            // The exporter still owns control-plane, HTTP and
-                            // runtime metrics; the shards' own numbers arrive
-                            // as values and are rendered separately.
-                            let shards = scrape_shards(&scrape_tx).await;
-                            format!("{}{shards}", prometheus.render())
-                        }),
-                    )
+                    .route("/metrics", get(async move || prometheus.render()))
             };
             services.spawn(pulsebeam_runtime::rt::monitor(
                 move || self.prometheus.run_upkeep(),
@@ -1459,19 +1388,6 @@ mod internal {
             }
             Ok(())
         }
-    }
-
-    /// Ask the aggregator for the shards' exposition.
-    ///
-    /// A scrape must never be able to stall the node, so a wedged or departed
-    /// aggregator yields an empty block: the exporter's own metrics still get
-    /// served, and the missing shard series say plainly that something is wrong.
-    async fn scrape_shards(scrape_tx: &mailbox::Sender<oneshot::Sender<String>>) -> String {
-        let (tx, rx) = oneshot::channel();
-        if scrape_tx.try_send(tx).is_err() {
-            return String::new();
-        }
-        rx.await.unwrap_or_default()
     }
 
     // pub async fn heap_profile(

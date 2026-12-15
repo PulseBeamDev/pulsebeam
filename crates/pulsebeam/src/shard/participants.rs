@@ -168,6 +168,7 @@ enum Owner {
 
 pub(crate) struct ParticipantRegistry {
     shard_id: SocketId,
+    live: metrics::Gauge,
     participants: HashMap<ConnectionId, ParticipantMeta>,
     pub(super) host: Option<Host>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
@@ -175,6 +176,7 @@ pub(crate) struct ParticipantRegistry {
 }
 
 impl ParticipantRegistry {
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.participants.len()
     }
@@ -182,6 +184,7 @@ impl ParticipantRegistry {
     pub fn new(shard_id: SocketId) -> Self {
         Self {
             shard_id,
+            live: metrics::gauge!("pulsebeam_endpoints_live","socket"=>shard_id.get().to_string()),
             participants: HashMap::new(),
             host: None,
             clock: None,
@@ -216,6 +219,7 @@ impl ParticipantRegistry {
         };
         self.participants
             .insert(connection_id, ParticipantMeta { ingress, owner });
+        self.live.set(self.participants.len() as f64);
         tracing::info!(%connection_id, "participant added to shard");
         Some(input)
     }
@@ -260,6 +264,7 @@ impl ParticipantRegistry {
             _ => return None,
         };
         let meta = entry.remove();
+        self.live.set(self.participants.len() as f64);
         Some(match meta.owner {
             Owner::Launched(port) => Closing::Waiting {
                 drained: port.retire(),
@@ -287,8 +292,6 @@ impl ParticipantRegistry {
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
 
     #[test]
@@ -299,7 +302,19 @@ mod tests {
         let shard = SocketId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
-        let mut registry = ParticipantRegistry::new(shard);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let mut registry =
+            metrics::with_local_recorder(&recorder, || ParticipantRegistry::new(shard));
+        let expect_live = |count| {
+            let line = format!(r#"pulsebeam_endpoints_live{{socket="0"}} {count}"#);
+            assert!(
+                recorder
+                    .handle()
+                    .render()
+                    .lines()
+                    .any(|sample| sample == line)
+            );
+        };
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = SocketBinding::new(shard, index);
@@ -325,13 +340,18 @@ mod tests {
             room: None,
         };
         let (first, first_transport) = install(roomless, 1);
-        let (joined, _) = install(room.into(), 2);
+        let (joined, joined_transport) = install(room.into(), 2);
         let (second, second_transport) = install(roomless, 3);
         assert_eq!(registry.len(), 3);
         assert!(registry.remove(first, second_transport).is_none());
+        expect_live(3);
         assert!(registry.remove(first, first_transport).is_some());
         assert!(!registry.contains(first));
         assert!(registry.contains(second));
         assert!(registry.contains(joined));
+        expect_live(2);
+        assert!(registry.remove(second, second_transport).is_some());
+        assert!(registry.remove(joined, joined_transport).is_some());
+        expect_live(0);
     }
 }

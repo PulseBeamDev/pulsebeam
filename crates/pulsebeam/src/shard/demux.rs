@@ -140,6 +140,8 @@ pub struct Demuxer {
     global: Recency,
     bindings: HashMap<SocketBinding, Recency>,
     scope: pulsebeam_steer::NodeScope,
+    binding_evicted: metrics::Counter,
+    cache_evicted: metrics::Counter,
     #[cfg(test)]
     work: DemuxWork,
 }
@@ -158,6 +160,8 @@ impl Demuxer {
             aliases: SlotMap::new(),
             bindings: HashMap::new(),
             global: Recency::default(),
+            binding_evicted: metrics::counter!("demux_binding_alias_evicted"),
+            cache_evicted: metrics::counter!("demux_addr_cache_evicted"),
             scope: pulsebeam_steer::NodeScope {
                 cluster_id,
                 node_id,
@@ -312,9 +316,9 @@ impl Demuxer {
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_work("cache_entries_examined", 1);
             if local.is_some() {
-                metrics::counter!("demux_route_addrs_evicted").increment(1);
+                self.binding_evicted.increment(1);
             } else {
-                metrics::counter!("demux_addr_cache_evicted").increment(1);
+                self.cache_evicted.increment(1);
             }
             self.remove(key);
         }

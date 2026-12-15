@@ -4,10 +4,8 @@ use pulsebeam_link::StreamControl;
 use pulsebeam_runtime::time::sleep;
 
 use crate::{
-    SocketId,
     clock::reference::{ClockService, Snapshot, Source},
     cluster::{REGIONAL_FRAME_BYTES, admission::fixture, boot_announcement::VALID_FOR_MS},
-    shard::recorder::ShardRecorder,
 };
 
 use super::{super::Border, *};
@@ -99,38 +97,22 @@ impl Node {
     }
 
     fn check_report(&mut self, qualified: bool, routed: bool) -> anyhow::Result<()> {
-        let recorder = ShardRecorder::new();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || self.drive())?;
-        let report = recorder.snapshot(SocketId::new(0));
-        let schema = report
-            .schema
-            .ok_or_else(|| anyhow::anyhow!("missing discovery metric schema"))?;
-        let gauge = |name, labels: &[(&str, &str)]| {
-            schema
-                .gauges
-                .iter()
-                .zip(&report.gauges)
-                .find_map(|(series, value)| {
-                    (series.name == name
-                        && series
-                            .labels
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str()))
-                            .eq(labels.iter().copied()))
-                    .then_some(*value)
-                })
+        let report = recorder.handle().render();
+        let expect = |name: &str, available: bool| {
+            let expected = format!("{name} {}", u8::from(available));
+            assert!(
+                report.lines().any(|line| line == expected),
+                "missing {expected} in {report}"
+            );
         };
-        assert_eq!(
-            gauge("regional_boot_discovery_clock_qualified", &[]),
-            Some(f64::from(u8::from(qualified)))
-        );
+        expect("regional_boot_discovery_clock_qualified", qualified);
         for (kind, available) in [("direct", true), ("routed", routed)] {
-            for (state, expect) in [("available", available), ("unavailable", !available)] {
-                let labels = [("kind", kind), ("state", state)];
-                assert_eq!(
-                    gauge("regional_control_boot_slots", &labels),
-                    Some(f64::from(u8::from(expect))),
-                    "{labels:?}"
+            for (state, value) in [("available", available), ("unavailable", !available)] {
+                expect(
+                    &format!(r#"regional_control_boot_slots{{kind="{kind}",state="{state}"}}"#),
+                    value,
                 );
             }
         }

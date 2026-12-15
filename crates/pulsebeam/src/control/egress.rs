@@ -1,18 +1,39 @@
 use std::collections::VecDeque;
 
-use super::router::ShardRouter;
 use crate::{SocketId, shard::worker::ShardCommand};
 use pulsebeam_queue as mailbox;
 
 pub(super) struct CommandBacklog {
-    queues: Vec<VecDeque<ShardCommand>>,
+    queues: Vec<SocketQueue>,
     pending: VecDeque<SocketId>,
 }
 
+struct SocketQueue {
+    tx: mailbox::Sender<ShardCommand>,
+    pending: VecDeque<ShardCommand>,
+}
+
 impl CommandBacklog {
-    pub(super) fn new(shards: usize) -> Self {
+    pub(super) fn socket_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    pub(super) fn is_closed(&self, owner: SocketId) -> bool {
+        self.queues
+            .get(owner.index())
+            .is_none_or(|queue| queue.tx.is_closed())
+    }
+
+    pub(super) fn new(sockets: Vec<mailbox::Sender<ShardCommand>>) -> Self {
+        assert!(!sockets.is_empty());
         Self {
-            queues: (0..shards).map(|_| VecDeque::new()).collect(),
+            queues: sockets
+                .into_iter()
+                .map(|tx| SocketQueue {
+                    tx,
+                    pending: VecDeque::new(),
+                })
+                .collect(),
             pending: VecDeque::new(),
         }
     }
@@ -21,13 +42,13 @@ impl CommandBacklog {
         let Some(queue) = self.queues.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("command must target a configured shard");
         };
-        if queue.is_empty() {
+        if queue.pending.is_empty() {
             self.pending.push_back(shard);
         }
-        queue.push_back(command);
+        queue.pending.push_back(command);
     }
 
-    pub(super) fn flush(&mut self, router: &mut ShardRouter, budget: usize) -> (usize, bool) {
+    pub(super) fn flush(&mut self, budget: usize) -> (usize, bool) {
         let mut attempts: usize = 0;
         let mut progressed = false;
         let mut blocked = Vec::new();
@@ -38,25 +59,23 @@ impl CommandBacklog {
             let Some(queue) = self.queues.get_mut(shard.index()) else {
                 pulsebeam_runtime::fatal!("scheduled command must target a configured shard");
             };
-            let Some(command) = queue.pop_front() else {
+            let Some(command) = queue.pending.pop_front() else {
                 pulsebeam_runtime::fatal!("scheduled command queue must not be empty");
             };
             attempts = attempts.saturating_add(1);
-            match router.try_send(shard, command) {
+            match queue.tx.try_send(command) {
                 Ok(()) => progressed = true,
-                Err(error) => match *error {
-                    mailbox::TrySendError::Full(command) => {
-                        queue.push_front(command);
-                        blocked.push(shard);
-                        continue;
-                    }
-                    mailbox::TrySendError::Closed(_) => {
-                        tracing::warn!(%shard, "shard command mailbox closed");
-                        progressed = true;
-                    }
-                },
+                Err(mailbox::TrySendError::Full(command)) => {
+                    queue.pending.push_front(command);
+                    blocked.push(shard);
+                    continue;
+                }
+                Err(mailbox::TrySendError::Closed(_)) => {
+                    tracing::warn!(%shard,"socket command mailbox closed");
+                    progressed = true;
+                }
             }
-            if !queue.is_empty() {
+            if !queue.pending.is_empty() {
                 self.pending.push_back(shard);
             }
         }
@@ -72,8 +91,8 @@ impl CommandBacklog {
     pub(super) fn pop_front(&mut self) -> Option<(SocketId, ShardCommand)> {
         let shard = self.pending.pop_front()?;
         let queue = self.queues.get_mut(shard.index())?;
-        let command = queue.pop_front()?;
-        if !queue.is_empty() {
+        let command = queue.pending.pop_front()?;
+        if !queue.pending.is_empty() {
             self.pending.push_back(shard);
         }
         Some((shard, command))
@@ -81,6 +100,6 @@ impl CommandBacklog {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.queues.iter().map(VecDeque::len).sum()
+        self.queues.iter().map(|queue| queue.pending.len()).sum()
     }
 }

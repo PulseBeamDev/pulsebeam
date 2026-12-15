@@ -1,7 +1,3 @@
-//! Shared-state exception: `Arc<ShardMetrics>`, one per shard, cloned at
-//! startup and never again. Carries the sanctioned exception in
-//! `shard::metrics`; nothing else here may share.
-
 use pulsebeam_runtime::rt::{ManagedIo, Service};
 use std::{
     future::Future,
@@ -10,24 +6,16 @@ use std::{
 
 #[allow(
     clippy::disallowed_types,
-    reason = "Arc<ShardMetrics>, one per shard, see module note"
+    reason = "one immutable table of socket destinations per node"
 )]
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use crate::clock::WallAnchor;
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net::{self, RecvPacketBatch};
-use pulsebeam_runtime::time::Instant;
 
-use crate::{
-    SocketId,
-    entity::ParticipantId,
-    participant::ConnectionConfig,
-    shard::metrics::ShardMetrics,
-    shard::recorder::{ShardRecorder, ShardStatsReport},
-    track::Track,
-};
+use crate::{SocketId, entity::ParticipantId, participant::ConnectionConfig, track::Track};
 
 use super::core::ShardCore;
 
@@ -51,82 +39,6 @@ pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 pub(super) const UDP_WRITE_BUDGET: usize = 64;
-
-/// How often a shard hands its metrics to the control plane.
-///
-/// The values are cumulative and absolute, so this is a staleness bound and
-/// nothing more — a lost report costs a stale scrape, never a lost count.
-pub(crate) const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Depth of the shard -> aggregator metrics queue.
-///
-/// Shallow on purpose. At one report per second per shard a backlog means the
-/// aggregator is wedged, and the newest report supersedes every older one, so
-/// queueing them would only export staler numbers more slowly.
-pub(crate) const STATS_CAPACITY: usize = 4;
-
-/// A tick busier than this defers its metrics report to the next one.
-///
-/// The snapshot is sub-microsecond, but there is no reason to spend it on top
-/// of a tick that is already long when the next tick will almost certainly be
-/// cheaper. [`STATS_DEADLINE_SLACK`] bounds how long that can go on.
-const STATS_BUSY_TICK: Duration = Duration::from_micros(200);
-const LONG_TICK: Duration = Duration::from_millis(10);
-
-/// How far past its due time a report may be deferred waiting for a cheap
-/// tick. A shard saturated for this long reports anyway: stale metrics from a
-/// struggling shard are exactly the ones worth having.
-const STATS_DEADLINE_SLACK: Duration = STATS_REPORT_INTERVAL;
-
-/// Registered once per shard so `/metrics` carries `# HELP` for what every
-/// shard always reports. Repeating these per tick would be harmless but
-/// pointless; the recorder ignores a description it already has.
-fn describe_shard_metrics() {
-    crate::control::native::handoff::describe_metrics();
-    metrics::describe_gauge!(
-        "participants_live",
-        "participants this shard currently owns"
-    );
-    metrics::describe_counter!(
-        "busy_us",
-        metrics::Unit::Microseconds,
-        "cumulative time this shard spent processing"
-    );
-    metrics::describe_counter!(
-        "idle_us",
-        metrics::Unit::Microseconds,
-        "cumulative time this shard spent parked"
-    );
-    metrics::describe_histogram!(
-        "tick_us",
-        metrics::Unit::Microseconds,
-        "how long one shard loop iteration took"
-    );
-    metrics::describe_counter!(
-        "fabric_rtp_branch_admissions",
-        "Fabric RTP branches committed by their first successful bounded RTC enqueue"
-    );
-    metrics::describe_counter!(
-        "shard_wrong_owner_forward",
-        "UDP batches forwarded to the transport owner"
-    );
-    metrics::describe_counter!(
-        "shard_tick_budget_hit",
-        "ticks that exhausted a bounded work phase before its queue drained"
-    );
-    metrics::describe_counter!(
-        "shard_long_tick",
-        "ticks longer than the realtime latency alarm threshold"
-    );
-    metrics::describe_counter!(
-        "upstream_route_miss",
-        "incoming media with no matching upstream SSRC route"
-    );
-    metrics::describe_counter!(
-        "upstream_route_table_full",
-        "incoming media whose upstream SSRC route table could not accept a new entry"
-    );
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ShardError {
@@ -221,16 +133,6 @@ pub(crate) enum ShardEvent {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct ShardContext {
-    pub(crate) command_tx: mailbox::Sender<ShardCommand>,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
-    )]
-    pub(crate) metrics: Arc<ShardMetrics>,
-}
-
 /// Only datagrams received on a sibling socket before steering settles.
 #[allow(
     clippy::disallowed_types,
@@ -239,6 +141,8 @@ pub(crate) struct ShardContext {
 pub(crate) struct Redirects {
     destinations: Arc<[mailbox::Sender<ShardFrame>]>,
     incoming: mailbox::Receiver<ShardFrame>,
+    forwarded: metrics::Counter,
+    shed: metrics::Counter,
 }
 
 impl Redirects {
@@ -255,6 +159,8 @@ impl Redirects {
         receivers.into_iter().map(move |incoming| Self {
             incoming,
             destinations: destinations.clone(),
+            forwarded: metrics::counter!("socket_redirect"),
+            shed: metrics::counter!("socket_redirect_shed"),
         })
     }
 
@@ -262,11 +168,9 @@ impl Redirects {
         if let Some(socket) = self.destinations.get(frame.address.socket.index())
             && socket.try_send(frame).is_ok()
         {
-            metrics::counter!("shard_wrong_owner_forward").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
+            self.forwarded.increment(1);
         } else {
-            metrics::counter!("participant_ingress_shed").increment(1);
+            self.shed.increment(1);
         }
     }
 }
@@ -276,55 +180,11 @@ pub(crate) struct ShardWorker {
     udp_send_batch: crate::participant::batcher::UdpBatch,
     recv_batch: Vec<RecvPacketBatch>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
-    loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
     shard_id: SocketId,
     redirects: Redirects,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
-    )]
-    metrics: Arc<ShardMetrics>,
-    health_metrics: ShardHealthMetrics,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "shard-owned recorder; temporary clones never escape a poll"
-    )]
-    recorder: Arc<ShardRecorder>,
-    stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
-    stats_due: Instant,
-    last_busy: Duration,
-}
-
-struct ShardHealthMetrics {
-    participants_live: metrics::Gauge,
-    busy_us: metrics::Counter,
-    idle_us: metrics::Counter,
-    tick_us: metrics::Histogram,
-    shard_long_tick: metrics::Counter,
-}
-
-impl ShardHealthMetrics {
-    fn register(recorder: &ShardRecorder) -> Self {
-        metrics::with_local_recorder(recorder, || Self {
-            participants_live: metrics::gauge!("participants_live"),
-            busy_us: metrics::counter!("busy_us"),
-            idle_us: metrics::counter!("idle_us"),
-            tick_us: metrics::histogram!("tick_us"),
-            shard_long_tick: metrics::counter!("shard_long_tick"),
-        })
-    }
-
-    fn observe(&self, participants: usize, busy_us: u64, idle_us: u64, previous_busy: Duration) {
-        self.participants_live.set(participants as f64);
-        self.busy_us.absolute(busy_us);
-        self.idle_us.absolute(idle_us);
-        self.tick_us
-            .record(u64::try_from(previous_busy.as_micros()).unwrap_or(u64::MAX) as f64);
-        if previous_busy >= LONG_TICK {
-            self.shard_long_tick.increment(1);
-        }
-    }
+    commands_full: metrics::Counter,
+    udp_full: metrics::Counter,
 }
 
 impl Service for ShardWorker {
@@ -346,23 +206,9 @@ impl Service for ShardWorker {
             Poll::Ready(Ok(())) => {}
         }
         let at = pulsebeam_runtime::net::ReceiveTime::now();
-        let busy_start = at.monotonic;
-        self.metrics
-            .record_idle(busy_start.saturating_duration_since(self.loop_start));
-        let previous_busy = self.last_busy;
-        let recorder = self.recorder.clone();
-        let result = metrics::with_local_recorder(&*recorder, || {
-            self.observe_health(previous_busy);
-            self.tick(at, io.socket(), cx)
-        });
-        if let Err(error) = result {
-            return Poll::Ready(Err(std::io::Error::other(error)));
+        if let Err(error) = self.tick(at, io.socket(), cx) {
+            return Poll::Ready(Err(error));
         }
-        let end = Instant::now();
-        self.loop_start = end;
-        self.last_busy = end.saturating_duration_since(busy_start);
-        self.metrics.record_busy(self.last_busy);
-        self.report_stats(end, self.last_busy);
         // End every bounded tick at an explicit poll boundary, even under permanent readiness.
         io.yield_after_tick(cx);
         Poll::Pending
@@ -370,14 +216,9 @@ impl Service for ShardWorker {
 }
 
 impl ShardWorker {
-    // Every argument is a distinct resource the worker takes ownership of —
-    // two sockets, three channel ends, metrics, RNG, clock. Grouping them into
-    // a parameter struct would move the same list one level out and add a type
-    // whose only purpose is to be destructured here.
     #[allow(
         clippy::too_many_arguments,
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
+        reason = "the socket owns these independent inputs for its lifetime"
     )]
     pub(crate) fn new(
         shard_id: SocketId,
@@ -388,8 +229,6 @@ impl ShardWorker {
         launcher: pulsebeam_runtime::rt::ServiceLauncher,
         fabric: crate::fabric::Control,
         redirects: Redirects,
-        metrics: Arc<ShardMetrics>,
-        stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
         clock: crate::clock::reference::ClockFeed,
     ) -> Self {
@@ -397,78 +236,25 @@ impl ShardWorker {
         let mut core = ShardCore::new(shard_id, shard_count, wall);
         core.set_clock_feed(clock);
         core.launch_endpoints(fabric, launcher, event_tx);
-        let recorder = ShardRecorder::shared();
-        metrics::with_local_recorder(&*recorder, describe_shard_metrics);
-        let health_metrics = ShardHealthMetrics::register(&recorder);
-
         Self {
             core,
             udp_send_batch: crate::participant::batcher::UdpBatch::new(max_gso_segments),
             recv_batch: Vec::with_capacity(net::BATCH_SIZE),
             tcp_inbox,
-            loop_start: Instant::now(),
             command_rx,
             shard_id,
             redirects,
-            metrics,
-            health_metrics,
-            recorder,
-            stats_tx,
-            stats_due: Instant::now()
-                .checked_add(STATS_REPORT_INTERVAL)
-                .unwrap_or_else(Instant::now),
-            last_busy: Duration::ZERO,
+            commands_full: metrics::counter!("socket_turn_budget_hit","phase"=>"commands"),
+            udp_full: metrics::counter!("socket_turn_budget_hit","phase"=>"udp"),
         }
-    }
-
-    fn observe_health(&self, previous_busy: Duration) {
-        let (busy_us, idle_us) = self.metrics.read_raw();
-        self.health_metrics.observe(
-            self.core.participant_count(),
-            busy_us,
-            idle_us,
-            previous_busy,
-        );
-    }
-
-    /// Hand this shard's cumulative metrics to the control plane.
-    ///
-    /// Runs after the tick's work is done and the shard is on its way back to
-    /// the park, never between packets. It waits for a cheap tick when it can,
-    /// so the snapshot lands in slack rather than on top of a long tick, and
-    /// gives up waiting after [`STATS_DEADLINE_SLACK`] so a saturated shard —
-    /// the one whose numbers matter most — still reports.
-    fn report_stats(&mut self, now: Instant, busy: Duration) {
-        let Some(tx) = &self.stats_tx else {
-            return;
-        };
-        if now < self.stats_due {
-            return;
-        }
-        let hard_deadline = self.stats_due.checked_add(STATS_DEADLINE_SLACK);
-        if busy > STATS_BUSY_TICK && hard_deadline.is_some_and(|hard| now < hard) {
-            return;
-        }
-
-        // Dropping is free: the values are cumulative and absolute, so the
-        // next report carries everything this one would have.
-        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.shard_id)));
-        self.stats_due = now.checked_add(STATS_REPORT_INTERVAL).unwrap_or(now);
-    }
-
-    fn next_wait_deadline(&mut self) -> Option<Instant> {
-        // A quiet shard must still wake to report, or its metrics would freeze
-        // at whatever it last had traffic for.
-        self.stats_tx.as_ref().map(|_| self.stats_due)
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
-        let deadline = self.next_wait_deadline();
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
             biased;
             () = self.core.wait_for_work() => {}
-            ready = io.udp_ready(deadline, false) => { ready?; }
+            ready = io.udp_ready(None, false) => { ready?; }
             true = self.redirects.incoming.readable() => {}
             true = async {
                 match self.tcp_inbox.as_mut() {
@@ -495,7 +281,7 @@ impl ShardWorker {
             .apply_commands(&mut self.command_rx, SHARD_COMMAND_BUDGET, cx)
             == SHARD_COMMAND_BUDGET
         {
-            self.tick_budget_hit("commands");
+            self.commands_full.increment(1);
         }
         for _ in 0..SHARD_UDP_BATCH_BUDGET {
             let Ok(frame) = self.redirects.incoming.try_recv() else {
@@ -532,7 +318,7 @@ impl ShardWorker {
             }
         }
         if received >= SHARD_UDP_BATCH_BUDGET {
-            self.tick_budget_hit("udp");
+            self.udp_full.increment(1);
         }
 
         self.write_udp(udp_socket);
@@ -565,12 +351,6 @@ impl ShardWorker {
         if !self.udp_send_batch.is_empty() {
             self.udp_send_batch.flush_checked(socket);
         }
-    }
-
-    fn tick_budget_hit(&self, phase: &'static str) {
-        metrics::counter!("shard_tick_budget_hit", "phase" => phase).increment(1);
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("shard_tick_budget_hit");
     }
 }
 
@@ -616,7 +396,6 @@ fn append_owned_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::recorder::MetricSeries;
 
     #[test]
     fn owned_udp_handoff_preserves_bounded_batches_and_receive_metadata() {
@@ -695,41 +474,5 @@ mod tests {
         for packet in [&[][..], &[0], &[22], &[0x80], &[0x40; 32], &[0xc0; 32]] {
             assert!(!is_rtc_datagram(packet));
         }
-    }
-
-    fn find(keys: &[MetricSeries], name: &str) -> usize {
-        for (idx, key) in keys.iter().enumerate() {
-            if key.name == name {
-                return idx;
-            }
-        }
-        panic!("missing metric {name}");
-    }
-
-    #[test]
-    fn cached_health_handles_preserve_observations() {
-        let recorder = ShardRecorder::new();
-        let health = ShardHealthMetrics::register(&recorder);
-
-        health.observe(4, 100, 200, Duration::from_micros(50));
-        health.observe(7, 300, 400, LONG_TICK);
-
-        let report = recorder.snapshot(SocketId::new(0));
-        let schema = report.schema.expect("first report carries schema");
-        let participants = find(&schema.gauges, "participants_live");
-        let busy = find(&schema.counters, "busy_us");
-        let idle = find(&schema.counters, "idle_us");
-        let long_tick = find(&schema.counters, "shard_long_tick");
-        let tick = find(&schema.histograms, "tick_us");
-
-        assert_eq!(report.gauges[participants], 7.0);
-        assert_eq!(report.counters[busy], 300);
-        assert_eq!(report.counters[idle], 400);
-        assert_eq!(report.counters[long_tick], 1);
-        assert_eq!(report.histograms[tick].count, 2);
-        assert_eq!(
-            report.histograms[tick].sum,
-            50 + u64::try_from(LONG_TICK.as_micros()).expect("long tick fits microseconds")
-        );
     }
 }

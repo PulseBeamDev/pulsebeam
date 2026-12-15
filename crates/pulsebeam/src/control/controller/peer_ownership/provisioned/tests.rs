@@ -21,7 +21,6 @@ use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     fabric::Emission,
     link::wan_host,
-    shard::{ShardContext, metrics::ShardMetrics},
 };
 
 use super::*;
@@ -281,18 +280,11 @@ fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     }
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the production ShardContext owns a shared occupancy counter"
-)]
 fn actor() -> ControllerActor {
     let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     ControllerActor::new(
         pulsebeam_runtime::rand::seeded_rng(50),
-        vec![ShardContext {
-            command_tx,
-            metrics: std::sync::Arc::new(ShardMetrics::new()),
-        }],
+        vec![command_tx],
         vec![],
     )
 }

@@ -9,7 +9,7 @@ fn activity(binding: u64) -> Fact {
 
 #[test]
 fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
-    let recorder = crate::shard::recorder::ShardRecorder::new();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     metrics::with_local_recorder(&recorder, || {
         let (sender, _ready) = mailbox::bounded(NonZeroUsize::MIN);
         let (controller, endpoint) = pair(ConnectionId::new(), sender);
@@ -32,24 +32,19 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
         assert!(!endpoint.fact(activity(2)));
         assert!(!endpoint.fact(activity(3)));
     });
-    let report = recorder.snapshot(crate::SocketId::new(0));
-    let schema = report.schema.unwrap();
-    let value = |name: &str, lane: &str| {
-        schema
-            .counters
-            .iter()
-            .zip(&report.counters)
-            .find_map(|(series, value)| {
-                (series.name == name && series.labels == [("lane".to_owned(), lane.to_owned())])
-                    .then_some(*value)
-            })
-    };
+    let report = recorder.handle().render();
+    let mut samples = report
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+        .collect::<Vec<_>>();
+    samples.sort_unstable();
     assert_eq!(
-        value("native_signaling_handoff_pressure", "command"),
-        Some(1)
+        samples,
+        [
+            r#"native_signaling_handoff_failure{lane="fact"} 1"#,
+            r#"native_signaling_handoff_pressure{lane="command"} 1"#
+        ]
     );
-    assert_eq!(value("native_signaling_handoff_failure", "fact"), Some(1));
-    assert_eq!(schema.counters.len(), 2);
 }
 
 #[test]

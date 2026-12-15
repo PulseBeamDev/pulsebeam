@@ -75,7 +75,7 @@ impl ControllerActor {
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
                 .saturating_add(ticket.retained_bytes());
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-                || self.router.is_closed(shard)
+                || self.command_backlog.is_closed(shard)
             {
                 break;
             }

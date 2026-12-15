@@ -35,7 +35,6 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
     log::{self, ConnectionEnd},
     shard::{
-        ShardContext,
         endpoint::Control as EndpointControl,
         participants::{EndpointChange, WriterFence},
         worker::{ShardCommand, ShardEvent, ShardEventMessage},
@@ -707,7 +706,6 @@ struct NativeService {
 
 pub struct ControllerActor {
     links: Option<super::link::Links>,
-    router: crate::control::router::ShardRouter,
     core: ControllerCore,
     placement: placement::Placement,
     execution: Option<MigrationHandle>,
@@ -763,7 +761,7 @@ impl ControllerActor {
 
     pub(crate) fn new(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_contexts: Vec<ShardContext>,
+        shard_contexts: Vec<mailbox::Sender<ShardCommand>>,
         candidates: Vec<LocalCandidate>,
     ) -> Self {
         let shard_count = shard_contexts.len();
@@ -772,7 +770,6 @@ impl ControllerActor {
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
             links: None,
-            router: crate::control::router::ShardRouter::new(shard_contexts),
             core: ControllerCore::with_shards(shard_count),
             placement: placement::Placement::default(),
             execution: None,
@@ -783,7 +780,7 @@ impl ControllerActor {
             node_id: 0,
             egress_ready: false,
             lifecycle: TrackLifecycle::new(),
-            command_backlog: CommandBacklog::new(shard_count),
+            command_backlog: CommandBacklog::new(shard_contexts),
             authorization_expiries: BTreeSet::new(),
             deletion_tx,
             deletion_rx,
@@ -859,7 +856,7 @@ impl ControllerActor {
                     .rebalance(
                         pulsebeam_runtime::time::Instant::now(),
                         snapshot,
-                        self.router.shard_count(),
+                        self.command_backlog.socket_count(),
                     )
                     .and_then(|movement| {
                         Some((
@@ -1004,7 +1001,6 @@ impl ControllerActor {
 
         if maintenance_due {
             self.ownership.expire(started, API_COMMAND_BUDGET);
-            self.router.poll_loads();
             self.maintain_placement(pulsebeam_runtime::time::Instant::now());
         }
 
@@ -2605,7 +2601,7 @@ impl ControllerActor {
             (meta.transport, None)
         };
         let shard = transport.socket;
-        if self.router.is_closed(shard) {
+        if self.command_backlog.is_closed(shard) {
             return Err(ControllerError::ServiceUnavailable);
         }
         let (tx, receipt) = oneshot::channel();
@@ -2911,9 +2907,7 @@ impl ControllerActor {
     }
 
     fn flush_command_backlog(&mut self) -> bool {
-        let (attempts, progressed) = self
-            .command_backlog
-            .flush(&mut self.router, SHARD_COMMAND_EGRESS_BUDGET);
+        let (attempts, progressed) = self.command_backlog.flush(SHARD_COMMAND_EGRESS_BUDGET);
         self.record_budget_hit("shard_commands", attempts, SHARD_COMMAND_EGRESS_BUDGET);
         progressed
     }
@@ -3901,9 +3895,7 @@ pub type ControllerSender = mailbox::Sender<ControllerCommand>;
 #[cfg(test)]
 mod replacement_tests {
     use super::*;
-    use crate::{
-        control::registry::CommitCandidateError, entity::RoomId, shard::metrics::ShardMetrics,
-    };
+    use crate::{control::registry::CommitCandidateError, entity::RoomId};
 
     mod catalog_tests;
     mod permissions;
@@ -4035,10 +4027,6 @@ mod replacement_tests {
         actor_with_receivers(shard_count).0
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "the production ShardContext owns the sanctioned shared occupancy counters"
-    )]
     fn actor_with_receivers(
         shard_count: usize,
     ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
@@ -4051,15 +4039,11 @@ mod replacement_tests {
             let (command_tx, command_rx) =
                 mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
             receivers.push(command_rx);
-            contexts.push(ShardContext {
-                command_tx,
-                metrics: std::sync::Arc::new(ShardMetrics::new()),
-            });
+            contexts.push(command_tx);
         }
         (
             ControllerActor {
                 links: None,
-                router: crate::control::router::ShardRouter::new(contexts),
                 core: ControllerCore::with_shards(shard_count),
                 placement: placement::Placement::default(),
                 execution: None,
@@ -4070,7 +4054,7 @@ mod replacement_tests {
                 node_id: 0,
                 egress_ready: false,
                 lifecycle: TrackLifecycle::new(),
-                command_backlog: CommandBacklog::new(shard_count),
+                command_backlog: CommandBacklog::new(contexts),
                 authorization_expiries: BTreeSet::new(),
                 deletion_tx,
                 deletion_rx,
@@ -4818,8 +4802,11 @@ mod replacement_tests {
             address: crate::SocketBinding::new(ready, epoch),
         };
         for reference in 1..=4 {
-            actor.router.try_send(blocked, command(reference)).unwrap();
+            actor
+                .command_backlog
+                .push_back((blocked, command(reference)));
         }
+        assert!(actor.flush_command_backlog());
         for (shard, reference) in [(blocked, 5), (ready, 7), (blocked, 6), (ready, 8)] {
             actor.command_backlog.push_back((shard, command(reference)));
         }
