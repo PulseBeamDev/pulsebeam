@@ -20,9 +20,9 @@ use crate::{
         },
         link::wan::PublisherSendSpec,
     },
+    fabric::PublisherAnchor,
     link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, SendPolicy, WanTx},
     route::fabric::LiveInput,
-    shard_update::PublisherAnchor,
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit::Export};
@@ -114,19 +114,22 @@ impl<'a> Plan<'a> {
         expires: Instant,
     ) {
         let source = send.source;
-        let Some((_, publisher, capability)) = actor.lifecycle.network_publisher(
+        let Some(publisher) = actor.lifecycle.network_publisher(
             source.room,
             source.publisher.publication,
             &actor.core.registry,
         ) else {
             return;
         };
-        if publisher != source.publisher || !source.matches_ack(send.ack) {
+        if publisher.anchor != source.publisher || !source.matches_ack(send.ack) {
             return;
         }
         self.desired.insert(
             send.ack.window.ssrc(),
-            (Candidate::Publisher(send, capability.clone()), expires),
+            (
+                Candidate::Publisher(send, publisher.source.clone()),
+                expires,
+            ),
         );
     }
 

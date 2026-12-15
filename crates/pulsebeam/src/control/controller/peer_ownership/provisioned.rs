@@ -43,7 +43,7 @@ use crate::{
         link::wan::Carriage,
     },
     entity::ProjectRoomKey,
-    shard_update::PublisherAnchor,
+    fabric::PublisherAnchor,
 };
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -156,7 +156,7 @@ mod mesh_refinement;
 mod tests;
 type WanSample = (
     (crate::entity::ProjectRoomKey, PublisherAnchor),
-    oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
+    oneshot::Receiver<Option<crate::fabric::PublisherPosition>>,
 );
 
 struct PendingImage {
@@ -632,12 +632,12 @@ impl Association {
             source.present_in(&snapshot)
                 && actor
                     .lifecycle
-                    .network_publisher_anchor(
+                    .network_publisher(
                         source.room,
                         source.publisher.publication,
                         &actor.core.registry,
                     )
-                    .is_some_and(|(_, current)| current == source.publisher)
+                    .is_some_and(|current| current.anchor == source.publisher)
         });
         let origin = self
             .mesh_outbound
@@ -852,7 +852,6 @@ impl Association {
             return;
         };
         let direct_interest = self.accepts_direct_interest(actor);
-        let mut interests = Vec::new();
         let mut sampled = false;
         let mut catalog_read = false;
         for _ in 0..RECEIVE_BUDGET {
@@ -921,11 +920,9 @@ impl Association {
             }
             if direct_interest && let Some(assertions) = interest::decode(&bytes) {
                 if let Some(wall) = interest::millis(super::SystemTime::now()) {
-                    interests.extend(
-                        assertions
-                            .into_iter()
-                            .filter_map(|item| item.resolve(actor, now, wall)),
-                    );
+                    for item in assertions {
+                        item.renew(actor, now, wall);
+                    }
                 }
                 continue;
             }
@@ -1012,9 +1009,6 @@ impl Association {
                 }
                 None => {}
             }
-        }
-        if !interests.is_empty() {
-            actor.stage_publisher_interests(interests);
         }
     }
 

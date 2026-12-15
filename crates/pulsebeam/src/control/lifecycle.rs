@@ -294,9 +294,9 @@ struct RuntimePlan {
 }
 
 #[derive(Clone)]
-struct LocalRtpSource {
+pub(super) struct LocalRtpSource {
     encoding: RtpSourceEncoding,
-    capability: crate::fabric::Source,
+    pub(super) capability: crate::fabric::Source,
 }
 
 #[derive(PartialEq, Eq)]
@@ -848,42 +848,29 @@ impl TrackLifecycle {
             .then_some(publisher.shard_id)
     }
 
-    pub(super) fn network_publisher_anchor(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        registry: &RoomRegistry,
-    ) -> Option<(ShardId, crate::shard_update::PublisherAnchor)> {
-        self.network_publisher(room, publication, registry)
-            .map(|(shard, anchor, _)| (shard, anchor))
-    }
-
     pub(super) fn network_publisher(
         &self,
         room: ProjectRoomKey,
         publication: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<(
-        ShardId,
-        crate::shard_update::PublisherAnchor,
-        &crate::fabric::Source,
-    )> {
-        let shard = self.network_source(room, publication, registry)?;
+    ) -> Option<crate::fabric::NetworkPublisher<'_>> {
+        self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
-        let source = self.local_network_source(track)?;
-        Some((
-            shard,
-            crate::shard_update::PublisherAnchor {
+        let installed = self.local_network_source(track)?;
+        let source = &installed.capability;
+        Some(crate::fabric::NetworkPublisher {
+            anchor: crate::fabric::PublisherAnchor {
                 publication,
                 connection: track.meta().connection_id,
                 incarnation: source.incarnation(),
                 emission: source.emission(),
             },
+            primary: *installed.encoding.primary,
             source,
-        ))
+        })
     }
 
-    pub(super) fn local_network_source(&self, track: &Track) -> Option<&crate::fabric::Source> {
+    pub(super) fn local_network_source(&self, track: &Track) -> Option<&LocalRtpSource> {
         let [source] = self
             .local_rtp_sources
             .get(&TrackAncestry::from_track(track))?
@@ -891,8 +878,8 @@ impl TrackLifecycle {
         else {
             return None;
         };
-        let source = &source.capability;
-        (source.is_live() && source.emission().supports_wan_rtp()).then_some(source)
+        (source.capability.is_live() && source.capability.emission().supports_wan_rtp())
+            .then_some(source)
     }
 
     pub(crate) fn source_by_address<'a>(
@@ -967,11 +954,7 @@ impl TrackLifecycle {
         after: Option<NamedTrack>,
         registry: &RoomRegistry,
     ) -> (
-        Option<(
-            ProjectRoomKey,
-            ShardId,
-            crate::shard_update::PublisherAnchor,
-        )>,
+        Option<(ProjectRoomKey, crate::fabric::NetworkPublisher<'_>)>,
         Option<NamedTrack>,
         bool,
     ) {
@@ -1016,10 +999,8 @@ impl TrackLifecycle {
                     return;
                 };
                 empty = false;
-                if let Some((shard, anchor)) =
-                    self.network_publisher_anchor(room, track.id(), registry)
-                {
-                    matched = Some(((room, shard, anchor), name));
+                if let Some(publisher) = self.network_publisher(room, track.id(), registry) {
+                    matched = Some(((room, publisher), name));
                 }
             },
         );
@@ -3157,7 +3138,9 @@ mod tests {
         let now = Instant::now();
         lifecycle.publish(track, &registry, now).unwrap();
         let anchor = |lifecycle: &TrackLifecycle| {
-            lifecycle.network_publisher_anchor(room(1), identity.publication_id, &registry)
+            lifecycle
+                .network_publisher(room(1), identity.publication_id, &registry)
+                .map(|publisher| publisher.anchor)
         };
         assert!(anchor(&lifecycle).is_none());
         lifecycle.subscribe(
@@ -3201,15 +3184,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             anchor(&lifecycle),
-            Some((
-                ShardId::new(0),
-                crate::shard_update::PublisherAnchor {
-                    publication: identity.publication_id,
-                    connection,
-                    incarnation: audio.source().incarnation(),
-                    emission: audio.emission(),
-                }
-            ))
+            Some(crate::fabric::PublisherAnchor {
+                publication: identity.publication_id,
+                connection,
+                incarnation: audio.source().incarnation(),
+                emission: audio.emission(),
+            })
         );
         assert!(
             lifecycle

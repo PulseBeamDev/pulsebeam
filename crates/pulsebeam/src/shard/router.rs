@@ -139,10 +139,10 @@ impl TrackRuntime {
     fn publication_actor(
         &mut self,
         control: &crate::fabric::Control,
-        execution: Option<crate::control::native::handoff::ExecutionGuard>,
+        publisher: Option<crate::fabric::PublisherPort>,
     ) -> Option<&crate::fabric::PublicationActor> {
         if self.publication_actor.is_none() {
-            self.publication_actor = Some(control.publication_actor(self.id, execution)?);
+            self.publication_actor = Some(control.publication_actor(self.id, publisher)?);
         }
         self.publication_actor.as_ref()
     }
@@ -334,7 +334,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<crate::fabric::RefreshSignal>,
-        execution: Option<crate::control::native::handoff::ExecutionGuard>,
+        publisher: Option<crate::fabric::PublisherPort>,
     ) -> Option<crate::fabric::PublishPort> {
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.direct_publisher.is_some() {
@@ -344,7 +344,7 @@ impl ShardRuntime {
         let control = self.fabric.as_ref()?;
         let emission = bound.emission;
         bound.direct_publisher = track
-            .publication_actor(control, execution)?
+            .publication_actor(control, publisher)?
             .publisher(emission, expiry, refresh);
         bound
             .direct_publisher
@@ -375,6 +375,7 @@ impl ShardRuntime {
         (previous, replacement)
     }
 
+    #[cfg(test)]
     pub(super) fn direct_source(
         &self,
         source: FabricSourceHandle,
@@ -625,6 +626,7 @@ impl ShardRuntime {
         self.tracks.get(track)?.media.fabric()
     }
 
+    #[cfg(test)]
     pub(super) fn fabric_dd_source(
         &self,
         source: FabricSourceHandle,
@@ -636,6 +638,7 @@ impl ShardRuntime {
             .then_some((source.track, source.encoding?))
     }
 
+    #[cfg(test)]
     pub(super) fn publisher_primary(&self, source: FabricSourceHandle) -> Option<u32> {
         Some(*self.fabric_sources.get(&source)?.encoding?.primary)
     }

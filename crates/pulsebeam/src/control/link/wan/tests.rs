@@ -12,8 +12,8 @@ use pulsebeam_link::{
 use crate::fabric::Emission;
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
+    fabric::PublisherAnchor,
     route::RouteId,
-    shard_update::PublisherAnchor,
 };
 
 use super::*;

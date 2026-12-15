@@ -209,8 +209,12 @@ fn encodings_share_one_actor_but_retire_independently() {
     let mut spawned = control.capture_publication_actor();
     let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     let (controller, endpoint) = crate::control::native::handoff::pair(ConnectionId::new(), tx);
+    let (port, _requests) = PublisherPort::pair(EndpointOwner {
+        execution: Some(endpoint.execution_guard()),
+        wake: Waker::noop().clone(),
+    });
     let actor = control
-        .publication_actor(publication(), Some(endpoint.execution_guard()))
+        .publication_actor(publication(), Some(port))
         .unwrap();
     let mut driver = ManagedService::without_socket(spawned.try_recv().unwrap());
     let low = actor.publisher(h264(), None, None).unwrap();

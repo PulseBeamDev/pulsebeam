@@ -341,105 +341,12 @@ impl ShardExecution {
         }
     }
 
-    fn sctp_publisher(
-        &mut self,
-        identity: crate::shard_update::PublisherAnchor,
-    ) -> Option<(crate::fabric::Source, u64)> {
-        if identity.emission.profile() != pulsebeam_core::fabric::Profile::Opaque {
-            return None;
-        }
-        let publisher = self.registry.resolve_connection(identity.connection)?;
-        self.registry
-            .resolve_mut(publisher)?
-            .direct_data_anchor(identity)
-    }
-
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
         self.runtime.fabric_subscribers(track).next().is_some()
             || self
                 .runtime
                 .fabric_plan(track)
                 .is_some_and(|plan| plan.direct_demand || !plan.remote.is_empty())
-    }
-
-    pub(super) fn renew_publisher_interest(
-        &mut self,
-        lease: crate::shard_update::PublisherInterest,
-        now: Instant,
-    ) {
-        if now < lease.expires
-            && let Some((participant, source)) =
-                self.authorized_rtp_publisher_source(lease.publisher)
-            && let Some(primary) = self.runtime.publisher_primary(source)
-            && let Some(owner) = self.registry.resolve_mut(participant)
-        {
-            owner.renew_peer_interest(primary, source, lease.expires, now);
-            self.registry.wake_rtc(participant);
-        }
-    }
-
-    pub(super) fn sample_publisher_anchor(
-        &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
-        now: Instant,
-    ) -> Option<crate::shard_update::PublisherPosition> {
-        if let Some((_, sequence)) = self.sctp_publisher(publisher) {
-            return Some(crate::shard_update::PublisherPosition {
-                sequence,
-                timing: None,
-                ladder: None,
-            });
-        }
-        let (participant, source) = self.rtp_publisher_source(publisher)?;
-        if !self.fabric_publisher_authorized(participant, source) {
-            return None;
-        }
-        let ssrc = self.runtime.publisher_primary(source)?;
-        let mut position = self
-            .registry
-            .resolve_mut(participant)?
-            .fabric_sequence_anchor(source, ssrc, now)?;
-        if publisher.emission.spatial_targets()
-            && let Some((_, encoding)) = self.runtime.fabric_dd_source(source)
-            && let Some(owner) = self.registry.resolve_mut(participant)
-        {
-            position.ladder = owner.measured_fabric_ladder(source, encoding);
-        }
-        position.ladder = position
-            .ladder
-            .filter(|ladder| ladder.through <= position.sequence);
-        Some(position)
-    }
-
-    fn rtp_publisher_source(
-        &self,
-        publisher: crate::shard_update::PublisherAnchor,
-    ) -> Option<(ParticipantHandle, FabricSourceHandle)> {
-        if !publisher.emission.supports_wan_rtp() {
-            return None;
-        }
-        let participant = self.registry.resolve_connection(publisher.connection)?;
-        let source = self
-            .runtime
-            .fabric_source_for_track(self.runtime.track_handle(publisher.publication)?)?;
-        let installed = self.runtime.direct_source(source)?;
-        if self.runtime.local_fabric_publication(source, participant) != Some(publisher.publication)
-            || installed.incarnation() != publisher.incarnation
-            || installed.emission() != publisher.emission
-            || !installed.is_live()
-        {
-            return None;
-        }
-        Some((participant, source))
-    }
-
-    fn authorized_rtp_publisher_source(
-        &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
-    ) -> Option<(ParticipantHandle, FabricSourceHandle)> {
-        let (participant, source) = self.rtp_publisher_source(publisher)?;
-        self.fabric_publisher_authorized(participant, source)
-            .then_some((participant, source))
     }
 
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
@@ -816,7 +723,7 @@ impl ShardExecution {
             source,
             owner.authorization_expiry(),
             signal,
-            owner.execution_guard(),
+            Some(owner.publisher_port()),
         ) {
             let installed = port.source().clone();
             if owner.attach_fabric_media_source(port, inbox, ingress, source) {
@@ -847,30 +754,6 @@ impl ShardExecution {
             .install_fabric_source(track, publisher, emission, encoding)
     }
 
-    fn fabric_publisher_authorized(
-        &mut self,
-        publisher: ParticipantHandle,
-        source: FabricSourceHandle,
-    ) -> bool {
-        if self
-            .runtime
-            .local_fabric_publication(source, publisher)
-            .is_none()
-            || !self.fabric_io_authorized(publisher)
-        {
-            return false;
-        }
-        if !self
-            .registry
-            .resolve_mut(publisher)
-            .is_some_and(|owner| owner.fabric_source_authorized(source))
-        {
-            self.runtime.fence_local_fabric_source(source, publisher);
-            return false;
-        }
-        true
-    }
-
     fn stage_local_rtp_receiver(&mut self, destination: ParticipantHandle, reference: u64) {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
@@ -884,6 +767,7 @@ impl ShardExecution {
         self.bind_import_receiver(track, destination);
     }
 
+    #[cfg(test)]
     fn fabric_io_authorized(&mut self, participant: ParticipantHandle) -> bool {
         self.registry
             .resolve_mut(participant)

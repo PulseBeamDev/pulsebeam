@@ -164,33 +164,6 @@ pub(crate) struct InstallNetworkChild<T, B = pulsebeam_link::BindingCutoff> {
     pub result: oneshot::Sender<Option<T>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PublisherAnchor {
-    pub publication: PublicationKey,
-    pub connection: ConnectionId,
-    pub incarnation: std::num::NonZeroU64,
-    pub emission: crate::fabric::Emission,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PublisherPosition {
-    pub sequence: u64,
-    pub timing: Option<pulsebeam_clock::domain::Projection>,
-    pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SamplePublisherAnchor {
-    pub publisher: PublisherAnchor,
-    pub result: oneshot::Sender<Option<PublisherPosition>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PublisherInterest {
-    pub publisher: PublisherAnchor,
-    pub expires: pulsebeam_runtime::time::Instant,
-}
-
 #[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
@@ -201,8 +174,6 @@ pub(crate) struct ShardUpdate {
     pub interests: Vec<FabricInterests>,
     pub fabric_children:
         Vec<InstallNetworkChild<LiveNetworkChild, crate::link::wan_host::LiveBinding>>,
-    pub source_anchors: Vec<SamplePublisherAnchor>,
-    pub publisher_interests: Vec<PublisherInterest>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
@@ -219,8 +190,6 @@ impl ShardUpdate {
             plans: Vec::new(),
             interests: Vec::new(),
             fabric_children: Vec::new(),
-            source_anchors: Vec::new(),
-            publisher_interests: Vec::new(),
 
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
@@ -234,8 +203,6 @@ impl ShardUpdate {
             && self.plans.is_empty()
             && self.interests.is_empty()
             && self.fabric_children.is_empty()
-            && self.source_anchors.is_empty()
-            && self.publisher_interests.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -283,38 +250,6 @@ impl ShardUpdateWriter {
             lifetime,
             result,
         });
-        receipt
-    }
-
-    pub(crate) fn stage_publisher_interest(
-        &mut self,
-        generation: u64,
-        interest: PublisherInterest,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a publisher interest must target its shard generation");
-        }
-        commit.publisher_interests.push(interest);
-    }
-
-    pub(crate) fn stage_publisher_anchor(
-        &mut self,
-        generation: u64,
-        publisher: PublisherAnchor,
-    ) -> oneshot::Receiver<Option<PublisherPosition>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a publisher anchor must be sampled at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .source_anchors
-            .push(SamplePublisherAnchor { publisher, result });
         receipt
     }
 

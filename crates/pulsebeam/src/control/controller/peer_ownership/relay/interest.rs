@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::{
     control::controller::ControllerActor,
     entity::{ConnectionId, ProjectId, ProjectRoomKey, PublicationKey, RoomId},
-    id::ShardId,
-    shard_update::PublisherInterest,
 };
 
 const TAG: &[u8] = &[1, 0x17, 0];
@@ -51,31 +49,28 @@ impl Assertion {
         })
     }
 
-    pub(in crate::control::controller) fn resolve(
+    pub(in crate::control::controller) fn renew(
         self,
         actor: &ControllerActor,
         now: Instant,
         wall_ms: u64,
-    ) -> Option<(ShardId, PublisherInterest)> {
-        let ttl = Duration::from_millis(self.expires_ms.checked_sub(wall_ms)?);
-        if ttl.is_zero() || ttl > TTL {
-            return None;
+    ) {
+        let ttl = Duration::from_millis(self.expires_ms.saturating_sub(wall_ms));
+        if !ttl.is_zero()
+            && ttl <= TTL
+            && let Some(expires) = now.checked_add(ttl)
+            && let Some(publisher) = actor.lifecycle.network_publisher(
+                ProjectRoomKey {
+                    project: self.project,
+                    room: self.room,
+                },
+                self.publication,
+                &actor.core.registry,
+            )
+            && publisher.anchor.connection == self.connection
+        {
+            publisher.renew(expires);
         }
-        let (shard, publisher) = actor.lifecycle.network_publisher_anchor(
-            ProjectRoomKey {
-                project: self.project,
-                room: self.room,
-            },
-            self.publication,
-            &actor.core.registry,
-        )?;
-        (publisher.connection == self.connection).then_some((
-            shard,
-            PublisherInterest {
-                publisher,
-                expires: now.checked_add(ttl)?,
-            },
-        ))
     }
 }
 

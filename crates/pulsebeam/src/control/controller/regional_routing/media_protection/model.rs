@@ -14,8 +14,8 @@ use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
     fabric::Emission,
+    fabric::PublisherAnchor,
     shard::worker::ShardFrame,
-    shard_update::PublisherAnchor,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

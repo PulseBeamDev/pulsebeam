@@ -132,12 +132,12 @@ pub(super) fn live_publisher(
         || actor.peer_lineage_retired(endpoint, claim)
         || actor
             .lifecycle
-            .network_publisher_anchor(
+            .network_publisher(
                 source.room,
                 source.publisher.publication,
                 &actor.core.registry,
             )?
-            .1
+            .anchor
             != source.publisher
     {
         return None;

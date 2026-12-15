@@ -825,7 +825,7 @@ impl FabricRtpFixture {
         now: Instant,
         expected: u64,
     ) {
-        use crate::shard_update::PublisherAnchor;
+        use crate::fabric::PublisherAnchor;
         let connection = self.publisher().connection_id;
         let other = self.receiver().connection_id;
         let owner = self.publisher_execution();
@@ -838,12 +838,22 @@ impl FabricRtpFixture {
             incarnation: source.incarnation(),
             emission: source.emission(),
         };
-        assert_eq!(
-            owner
-                .sample_publisher_anchor(anchor, now)
-                .map(|sample| sample.sequence),
-            Some(expected)
-        );
+        let primary = owner.runtime.publisher_primary(handle).unwrap();
+        let mut sample = |anchor, now| {
+            let mut receipt = crate::fabric::NetworkPublisher {
+                anchor,
+                source: &source,
+                primary,
+            }
+            .sample(None);
+            self.publisher().poll_publisher_requests(now);
+            receipt
+                .try_recv()
+                .ok()
+                .flatten()
+                .map(|sample| sample.sequence)
+        };
+        assert_eq!(sample(anchor, now), Some(expected));
         for wrong in [
             PublisherAnchor {
                 connection: other,
@@ -858,33 +868,19 @@ impl FabricRtpFixture {
                 ..anchor
             },
         ] {
-            assert_eq!(owner.sample_publisher_anchor(wrong, now), None);
+            assert_eq!(sample(wrong, now), None);
         }
-        assert!(
-            owner
-                .sample_publisher_anchor(anchor, now + std::time::Duration::from_secs(1))
-                .is_none()
+        assert_eq!(
+            sample(anchor, now + std::time::Duration::from_secs(1)),
+            None
         );
     }
 
-    pub(crate) fn sample_data_publisher_anchor(
-        &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
-    ) -> Option<u64> {
-        let shard = self.execution.shard_id;
-        let (mut writer, reader) = crate::shard_update::new_shard_update(shard);
+    pub(crate) fn assert_no_shadow_track(&self, publication: PublicationKey) {
         assert!(
-            self.execution
-                .runtime
-                .track_handle(publisher.publication)
-                .is_none(),
+            self.execution.runtime.track_handle(publication).is_none(),
             "SCTP source admission must not install a shadow track"
         );
-        let mut receipt = writer.stage_publisher_anchor(1, publisher);
-        writer.publish().unwrap();
-        let mut updates = crate::shard::updates::ShardUpdateApplication::new(shard, reader);
-        assert_eq!(updates.apply(&mut self.execution, 1), 1);
-        receipt.try_recv().unwrap().map(|sample| sample.sequence)
     }
 
     #[cfg(feature = "transport-conformance")]

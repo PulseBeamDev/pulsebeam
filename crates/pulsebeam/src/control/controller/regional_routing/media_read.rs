@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     control::{controller::ControllerActor, topology::NamedTrack},
     entity::{ProjectId, ProjectRoomKey},
-    shard_update::{PublisherAnchor, PublisherPosition},
+    fabric::{PublisherAnchor, PublisherPosition},
 };
 
 use super::{
@@ -171,7 +171,6 @@ impl OwnerReads {
             return;
         }
         self.cursors.retain(|_, cursor| now < cursor.expires);
-        let mut samples = Vec::new();
         for (ticket, get) in self.queued.drain(..) {
             let Some(wall_ms) = media_permit::unix_millis(wall) else {
                 continue;
@@ -236,16 +235,21 @@ impl OwnerReads {
             } else {
                 None
             };
-            if let Some((room, shard, publisher)) = source {
-                samples.push((
-                    shard,
-                    publisher,
-                    get.demand_expires_ms
-                        .and_then(|deadline| deadline.checked_sub(wall_ms))
-                        .and_then(|ttl| now.checked_add(Duration::from_millis(ttl)))
-                        .map(|deadline| deadline.min(expires)),
-                    (ticket, get.id, next, room, publisher, get.scope),
-                ));
+            if let Some((room, publisher)) = source {
+                let interest = get
+                    .demand_expires_ms
+                    .and_then(|deadline| deadline.checked_sub(wall_ms))
+                    .and_then(|ttl| now.checked_add(Duration::from_millis(ttl)))
+                    .map(|deadline| deadline.min(expires));
+                self.pending.push(Pending {
+                    ticket,
+                    id: get.id,
+                    next,
+                    room,
+                    publisher: publisher.anchor,
+                    scope: get.scope,
+                    sample: publisher.sample(interest),
+                });
             } else {
                 self.replies.push((
                     ticket,
@@ -258,20 +262,6 @@ impl OwnerReads {
                     },
                 ));
             }
-        }
-        if !samples.is_empty() {
-            self.pending
-                .extend(actor.stage_anchor_samples(samples).into_iter().map(
-                    |((ticket, id, next, room, publisher, scope), sample)| Pending {
-                        ticket,
-                        id,
-                        next,
-                        room,
-                        publisher,
-                        scope,
-                        sample,
-                    },
-                ));
         }
     }
 

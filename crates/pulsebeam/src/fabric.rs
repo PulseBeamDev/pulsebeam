@@ -194,12 +194,12 @@ impl Control {
     pub(crate) fn publication_actor(
         &self,
         publication: PublicationKey,
-        execution: Option<ExecutionGuard>,
+        publisher: Option<PublisherPort>,
     ) -> Option<PublicationActor> {
         let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let scope = Arc::new(PublicationScope {
-            execution,
+            publisher,
             gate: Gate::new(self.fabric.clone()),
             available: AtomicUsize::new(PUBLICATION_RING.get()),
         });
@@ -1219,8 +1219,94 @@ pub(crate) struct Dd {
     pub proof: FrameProof,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherAnchor {
+    pub publication: PublicationKey,
+    pub connection: ConnectionId,
+    pub incarnation: NonZeroU64,
+    pub emission: Emission,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherPosition {
+    pub sequence: u64,
+    pub timing: Option<pulsebeam_clock::domain::Projection>,
+    pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
+}
+
+impl PublisherAnchor {
+    pub(crate) fn matches(&self, source: &Source) -> bool {
+        self.publication == source.publication()
+            && self.incarnation == source.incarnation()
+            && self.emission == source.emission()
+            && source.authorized()
+    }
+}
+
+pub(crate) struct PublisherRequest {
+    pub anchor: PublisherAnchor,
+    pub primary: u32,
+    pub expires: Option<Instant>,
+    pub result: Option<oneshot::Sender<Option<PublisherPosition>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PublisherPort {
+    owner: EndpointOwner,
+    requests: Sender<PublisherRequest>,
+}
+
+impl PublisherPort {
+    pub(crate) fn pair(owner: EndpointOwner) -> (Self, Receiver<PublisherRequest>) {
+        let (requests, inbox) = pulsebeam_queue::bounded(ring_for(32, 0));
+        (Self { owner, requests }, inbox)
+    }
+}
+
+pub(crate) struct NetworkPublisher<'a> {
+    pub anchor: PublisherAnchor,
+    pub source: &'a Source,
+    pub primary: u32,
+}
+
+impl NetworkPublisher<'_> {
+    pub(crate) fn sample(
+        &self,
+        expires: Option<Instant>,
+    ) -> oneshot::Receiver<Option<PublisherPosition>> {
+        let (result, receipt) = oneshot::channel();
+        self.request(expires, Some(result));
+        receipt
+    }
+
+    pub(crate) fn renew(&self, expires: Instant) {
+        self.request(Some(expires), None);
+    }
+
+    fn request(
+        &self,
+        expires: Option<Instant>,
+        result: Option<oneshot::Sender<Option<PublisherPosition>>>,
+    ) {
+        if let Some(port) = &self.source.0.scope.publisher
+            && self.anchor.matches(self.source)
+            && port
+                .requests
+                .try_send(PublisherRequest {
+                    anchor: self.anchor,
+                    primary: self.primary,
+                    expires,
+                    result,
+                })
+                .is_ok()
+        {
+            port.owner.wake.wake_by_ref();
+        }
+    }
+}
+
 struct PublicationScope {
-    execution: Option<ExecutionGuard>,
+    publisher: Option<PublisherPort>,
     gate: Gate,
     #[allow(
         clippy::disallowed_types,
@@ -1231,7 +1317,12 @@ struct PublicationScope {
 
 impl PublicationScope {
     fn is_live(&self) -> bool {
-        self.gate.is_live() && !self.execution.as_ref().is_some_and(ExecutionGuard::stopped)
+        self.gate.is_live()
+            && !self
+                .publisher
+                .as_ref()
+                .and_then(|port| port.owner.execution.as_ref())
+                .is_some_and(ExecutionGuard::stopped)
     }
 }
 

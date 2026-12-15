@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId},
     fabric::Emission,
-    shard_update::PublisherAnchor,
+    fabric::PublisherAnchor,
 };
 
 #[test]

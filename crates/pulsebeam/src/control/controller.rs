@@ -677,7 +677,7 @@ fn endpoint_for_authorization(authorization: &VerifiedAuthorization) -> Option<E
 
 type PublisherAnchorSample<T> = (
     T,
-    oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
+    oneshot::Receiver<Option<crate::fabric::PublisherPosition>>,
 );
 
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
@@ -3121,8 +3121,8 @@ impl ControllerActor {
     fn sample_wan_publisher_anchors(
         &mut self,
         snapshot: &ownership::observations::Snapshot,
-    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::shard_update::PublisherAnchor)>> {
-        let candidates = snapshot
+    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::fabric::PublisherAnchor)>> {
+        snapshot
             .iter()
             .flat_map(|(endpoint, fact)| {
                 fact.publications.iter().filter_map(|publication| {
@@ -3136,73 +3136,13 @@ impl ControllerActor {
             })
             .take(peer_ownership::relay::LIMIT)
             .filter_map(|(room, publication, connection)| {
-                let (shard, publisher) = self.lifecycle.network_publisher_anchor(
-                    room,
-                    publication,
-                    &self.core.registry,
-                )?;
-                (publisher.connection == connection).then_some((
-                    shard,
-                    publisher,
-                    None,
-                    (room, publisher),
-                ))
+                let publisher =
+                    self.lifecycle
+                        .network_publisher(room, publication, &self.core.registry)?;
+                (publisher.anchor.connection == connection)
+                    .then(|| ((room, publisher.anchor), publisher.sample(None)))
             })
-            .collect::<Vec<_>>();
-        self.stage_anchor_samples(candidates)
-    }
-
-    fn stage_publisher_interests(
-        &mut self,
-        interests: impl IntoIterator<Item = (ShardId, crate::shard_update::PublisherInterest)>,
-    ) {
-        let generation = self.lifecycle.next_generation();
-        for (shard, interest) in interests {
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                writer.stage_publisher_interest(generation, interest);
-                self.mark_update_touched(shard);
-            }
-        }
-        self.publish_staged();
-    }
-
-    fn stage_anchor_samples<T>(
-        &mut self,
-        candidates: Vec<(
-            ShardId,
-            crate::shard_update::PublisherAnchor,
-            Option<pulsebeam_runtime::time::Instant>,
-            T,
-        )>,
-    ) -> Vec<PublisherAnchorSample<T>> {
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::new();
-        for (shard, anchor, interest_expires, publisher) in candidates {
-            let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            else {
-                continue;
-            };
-            if let Some(expires) = interest_expires.filter(|_| anchor.emission.supports_wan_rtp()) {
-                writer.stage_publisher_interest(
-                    generation,
-                    crate::shard_update::PublisherInterest {
-                        publisher: anchor,
-                        expires,
-                    },
-                );
-            }
-            receipts.push((publisher, writer.stage_publisher_anchor(generation, anchor)));
-            self.mark_update_touched(shard);
-        }
-        self.publish_staged();
-        receipts
+            .collect()
     }
 
     fn stage_participant_at(
@@ -4448,7 +4388,7 @@ mod replacement_tests {
     ) -> (
         ControllerActor,
         ProjectRoomKey,
-        crate::shard_update::PublisherAnchor,
+        crate::fabric::PublisherAnchor,
         OriginFixture,
     ) {
         use crate::{entity::TrackKind, fabric::Emission, route::fabric::RtpSourceEncoding};
@@ -4517,10 +4457,11 @@ mod replacement_tests {
                 )
                 .is_some()
         );
-        let (_, publisher) = actor
+        let publisher = actor
             .lifecycle
-            .network_publisher_anchor(scope, publication, &actor.core.registry)
-            .unwrap();
+            .network_publisher(scope, publication, &actor.core.registry)
+            .unwrap()
+            .anchor;
         let owner = OriginFixture {
             _actor: publication_actor,
             _publisher: origin,

@@ -122,16 +122,6 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            let now = pulsebeam_runtime::time::Instant::now();
-            for interest in delta.publisher_interests.drain(..) {
-                execution.renew_publisher_interest(interest, now);
-            }
-            for sample in delta.source_anchors.drain(..) {
-                let _ = sample.result.send(execution.sample_publisher_anchor(
-                    sample.publisher,
-                    pulsebeam_runtime::time::Instant::now(),
-                ));
-            }
             for install in delta.fabric_children.drain(..) {
                 let _ = install
                     .result

@@ -967,7 +967,7 @@ impl ControllerActor {
                             fact.fabric_data_source = self
                                 .lifecycle
                                 .local_network_source(track)
-                                .map(crate::fabric::Source::incarnation);
+                                .map(|source| source.capability.incarnation());
                         }
                         if publication_count == MAX_PUBLICATIONS_PER_ORIGIN {
                             return Err(Error::Capacity);

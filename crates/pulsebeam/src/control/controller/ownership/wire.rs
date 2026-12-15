@@ -414,7 +414,10 @@ pub(in crate::control) fn fixture_checkpoint() -> Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::{encode_wan as encode, fixture_checkpoint as authority, *};
-    use crate::{entity::PublicationKey, fabric::Emission, shard_update::PublisherAnchor};
+    use crate::{
+        entity::PublicationKey,
+        fabric::{Emission, PublisherAnchor},
+    };
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_proto::state::{AudioTrack, CodecFormat, VideoTrack, track};
 

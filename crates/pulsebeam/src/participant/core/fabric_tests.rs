@@ -787,25 +787,50 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         data.facts.require_capture_time,
         options.require_capture_time
     );
-    let anchor = crate::shard_update::PublisherAnchor {
+    shard.assert_no_shadow_track(id);
+    let (_, encoding, source) = shard
+        .publisher()
+        .native_data_direct_source(FIRST_RESOURCE)
+        .unwrap();
+    let anchor = crate::fabric::PublisherAnchor {
         publication: id,
         emission: crate::fabric::Emission::opaque(data.facts).unwrap(),
         connection: track.meta().connection_id,
         incarnation: track.fabric_data_source().unwrap(),
     };
-    assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(0));
+    let sample = |owner: &mut Connection, anchor| {
+        let mut receipt = crate::fabric::NetworkPublisher {
+            anchor,
+            source: &source,
+            primary: *encoding.primary,
+        }
+        .sample(None);
+        owner.poll_publisher_requests(Instant::now());
+        receipt
+            .try_recv()
+            .ok()
+            .flatten()
+            .map(|sample| sample.sequence)
+    };
+    assert_eq!(sample(shard.publisher(), anchor), Some(0));
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::shard_update::PublisherAnchor {
-            incarnation: NonZeroU64::MAX,
-            ..anchor
-        }),
+        sample(
+            shard.publisher(),
+            crate::fabric::PublisherAnchor {
+                incarnation: NonZeroU64::MAX,
+                ..anchor
+            }
+        ),
         None
     );
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::shard_update::PublisherAnchor {
-            connection: crate::entity::ConnectionId::new(),
-            ..anchor
-        }),
+        sample(
+            shard.publisher(),
+            crate::fabric::PublisherAnchor {
+                connection: crate::entity::ConnectionId::new(),
+                ..anchor
+            }
+        ),
         None
     );
     let mut service =
@@ -822,10 +847,6 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         .publisher()
         .native_data
         .publication_installation(reference)
-        .unwrap();
-    let (_, _, source) = shard
-        .publisher()
-        .native_data_direct_source(reference)
         .unwrap();
     let scope = pulsebeam_rtc::PrimaryRtp::new(
         1,
@@ -844,7 +865,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         &track,
         (&mut subscriber, subscriber_channel.unwrap(), reference),
         (fabric, &mut service),
-        (source, sctp),
+        (source.clone(), sctp),
         |shard, sequence, bytes| {
             let mut wire = Vec::with_capacity(scope.wire_budget());
             assert!(scope.write(
@@ -894,9 +915,9 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         })
         .count();
     assert_eq!(requests, usize::from(options.refreshable));
-    assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(65_537));
+    assert_eq!(sample(shard.publisher(), anchor), Some(65_537));
     drop(service);
-    assert_eq!(shard.sample_data_publisher_anchor(anchor), None);
+    assert_eq!(sample(shard.publisher(), anchor), None);
 }
 
 fn exercise_direct_data_match(

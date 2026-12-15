@@ -18,8 +18,8 @@ use crate::{
         ConnectionId, EndpointKey, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId,
     },
     fabric::Emission,
+    fabric::PublisherAnchor,
     rtp::monitor::MeasuredTargetLadder,
-    shard_update::PublisherAnchor,
 };
 
 use super::fabric::WanLiveRouteAck;

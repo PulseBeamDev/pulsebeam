@@ -613,10 +613,11 @@ impl Connection {
             self.drop_unpublished_native_data(work);
             return;
         }
+        let port = self.publisher_port();
         let Some(actor) = self
             .fabric
             .as_ref()
-            .and_then(|fabric| fabric.publication_actor(id, self.execution_guard()))
+            .and_then(|fabric| fabric.publication_actor(id, Some(port)))
         else {
             self.fail_native_data(reference, ExecutionFailureKind::Capacity);
             return;
@@ -700,31 +701,30 @@ impl Connection {
         ))
     }
 
-    pub(crate) fn direct_data_anchor(
+    pub(super) fn direct_data_anchor(
         &self,
-        anchor: crate::shard_update::PublisherAnchor,
-    ) -> Option<(crate::fabric::Source, u64)> {
-        if !self.fabric_io_authorized() {
-            return None;
-        }
+        anchor: crate::fabric::PublisherAnchor,
+        primary: u32,
+    ) -> Option<crate::fabric::PublisherPosition> {
         self.native_data
             .publications
             .iter()
             .find_map(|(&reference, publication)| {
                 let source = publication.direct.as_ref()?;
-                let actor = source.publisher.source();
-                (publication.meta.id == anchor.publication
-                    && actor.incarnation() == anchor.incarnation
-                    && actor.emission() == anchor.emission
+                (publication.parameters.ssrc.get() == primary
+                    && anchor.matches(&source.publisher.source())
                     && publication.admitted
-                    && actor.authorized()
                     && !publication.retiring
                     && !self.native_callback_fenced(reference)
                     && self
                         .transport
                         .bind_rtp_data(publication.installation, publication.parameters)
                         .is_some())
-                .then_some((actor, source.high.unwrap_or(0)))
+                .then_some(crate::fabric::PublisherPosition {
+                    sequence: source.high.unwrap_or(0),
+                    timing: None,
+                    ladder: None,
+                })
             })
     }
 

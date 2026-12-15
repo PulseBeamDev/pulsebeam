@@ -306,6 +306,10 @@ pub struct Connection {
     pub(crate) wake: std::task::Waker,
     pub(crate) media_clock: Option<crate::clock::reference::MediaClock>,
     pub(crate) fabric: Option<crate::fabric::Control>,
+    publisher_requests: Option<(
+        crate::fabric::PublisherPort,
+        pulsebeam_queue::Receiver<crate::fabric::PublisherRequest>,
+    )>,
     downstream: DownstreamAllocator,
     // Warm: touched per poll cycle
     upstream: UpstreamAllocator,
@@ -383,6 +387,7 @@ impl Connection {
             wake,
             media_clock: None,
             fabric: None,
+            publisher_requests: None,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),
@@ -635,12 +640,23 @@ impl Connection {
             .filter(|at| *at > now)
     }
 
-    pub(crate) fn execution_guard(
-        &self,
-    ) -> Option<crate::control::native::handoff::ExecutionGuard> {
-        self.native_handoff
-            .as_ref()
-            .map(EndpointHandoff::execution_guard)
+    fn endpoint_owner(&self) -> crate::fabric::EndpointOwner {
+        crate::fabric::EndpointOwner {
+            wake: self.wake.clone(),
+            execution: self
+                .native_handoff
+                .as_ref()
+                .map(EndpointHandoff::execution_guard),
+        }
+    }
+
+    pub(crate) fn publisher_port(&mut self) -> crate::fabric::PublisherPort {
+        if let Some((port, _)) = &self.publisher_requests {
+            return port.clone();
+        }
+        let (port, inbox) = crate::fabric::PublisherPort::pair(self.endpoint_owner());
+        self.publisher_requests = Some((port.clone(), inbox));
+        port
     }
 
     pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
@@ -736,6 +752,7 @@ impl Connection {
 
     pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
         self.observe_native_authority();
+        self.poll_publisher_requests(now);
         let mut turn = EndpointTurn {
             udp: UdpWork::default(),
             deadline: None,
@@ -1165,13 +1182,9 @@ impl Connection {
         }
         if self.direct_rtp.is_none() {
             let wake = self.wake.clone();
-            let Some((sink, subscriber)) = control.subscriber(
-                self.connection_id,
-                Some(crate::fabric::EndpointOwner {
-                    wake: wake.clone(),
-                    execution: self.execution_guard(),
-                }),
-            ) else {
+            let Some((sink, subscriber)) =
+                control.subscriber(self.connection_id, Some(self.endpoint_owner()))
+            else {
                 return false;
             };
             self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
@@ -1540,31 +1553,82 @@ impl Connection {
         true
     }
 
-    pub(crate) fn fabric_sequence_anchor(
-        &self,
-        source: FabricSourceHandle,
-        ssrc: u32,
+    pub(crate) fn poll_publisher_requests(&mut self, now: Instant) {
+        for _ in 0..crate::fabric::INGRESS_BATCH {
+            let Some(request) = self
+                .publisher_requests
+                .as_mut()
+                .and_then(|(_, inbox)| inbox.try_recv().ok())
+            else {
+                return;
+            };
+            let sample =
+                self.publisher_position(request.anchor, request.primary, request.expires, now);
+            if let Some(result) = request.result {
+                let _ = result.send(sample);
+            }
+        }
+        self.wake.wake_by_ref();
+    }
+
+    fn publisher_position(
+        &mut self,
+        anchor: crate::fabric::PublisherAnchor,
+        primary: u32,
+        interest: Option<Instant>,
         now: Instant,
-    ) -> Option<crate::shard_update::PublisherPosition> {
-        let binding = self
-            .media_ingress
-            .get(&ssrc)
-            .filter(|binding| binding.publisher_source == source)?;
-        let (position, arrival) = binding.latest?;
+    ) -> Option<crate::fabric::PublisherPosition> {
+        if anchor.connection != self.connection_id || !self.fabric_io_authorized() {
+            return None;
+        }
+        if anchor.emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+            && let Some(position) = self.direct_data_anchor(anchor, primary)
+        {
+            return Some(position);
+        }
+        let binding = self.media_ingress.get(&primary)?;
+        if self
+            .fenced_fabric_sources
+            .contains(&binding.publisher_source)
+            || !anchor.matches(binding.publisher.source())
+        {
+            return None;
+        }
+        let source = binding.publisher_source;
+        let encoding = binding.ingress.source_encoding()?;
+        let latest = binding.latest;
+        let capture = binding.timing;
+        if let Some(expires) = interest {
+            self.renew_peer_interest(primary, source, expires, now);
+        }
+        let (sequence, arrival) = latest?;
         if now.checked_duration_since(arrival)? >= crate::fabric::MAX_AGE {
             return None;
         }
-        let timing = binding.timing.and_then(|(at, timing)| {
+        let timing = capture.and_then(|(at, timing)| {
             (now.checked_duration_since(at)? < crate::fabric::MAX_REPAIR_LIFETIME).then_some(timing)
         });
-        Some(crate::shard_update::PublisherPosition {
-            sequence: position,
+        let ladder = if anchor.emission.spatial_targets() && anchor.emission.selects_dd_encoding() {
+            self.native_rtp
+                .fabric_measurement_slot(primary)
+                .and_then(|slot| self.upstream.track_mut(slot))
+                .and_then(|track| {
+                    track
+                        .monitor
+                        .measured_fabric_ladder(encoding.primary, encoding.rid)
+                })
+                .filter(|ladder| ladder.through <= sequence)
+        } else {
+            None
+        };
+        Some(crate::fabric::PublisherPosition {
+            sequence,
             timing,
-            ladder: None,
+            ladder,
         })
     }
 
-    pub(crate) fn renew_peer_interest(
+    fn renew_peer_interest(
         &mut self,
         primary: u32,
         source: FabricSourceHandle,
@@ -1710,22 +1774,6 @@ impl Connection {
 
     pub(crate) fn fabric_source_authorized(&self, source: FabricSourceHandle) -> bool {
         !self.fenced_fabric_sources.contains(&source) && self.fabric_io_authorized()
-    }
-
-    pub(crate) fn measured_fabric_ladder(
-        &mut self,
-        source: FabricSourceHandle,
-        encoding: crate::route::fabric::RtpSourceEncoding,
-    ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
-        let primary = *encoding.primary;
-        if self.media_ingress.get(&primary)?.publisher_source != source {
-            return None;
-        }
-        let slot = self.native_rtp.fabric_measurement_slot(primary)?;
-        self.upstream
-            .track_mut(slot)?
-            .monitor
-            .measured_fabric_ladder(encoding.primary, encoding.rid)
     }
 
     pub(crate) fn detach_fabric_media_source(&mut self, source: FabricSourceHandle) {
