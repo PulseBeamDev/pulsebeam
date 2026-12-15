@@ -5784,13 +5784,6 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
-        struct NoFrames;
-        impl crate::shard::core::IngressTransport for NoFrames {
-            fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-                panic!("admission and cleanup must not forward application frames");
-            }
-        }
-
         let now = pulsebeam_runtime::time::Instant::now();
         let (mut actor, _commands) = actor_with_receivers(2);
         actor.core = ControllerCore::with_shards(2, 4, RoomPartitionPlacement::Balanced);
@@ -5986,15 +5979,12 @@ mod replacement_tests {
         let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
-        shards[1].on_command(
-            ShardCommand::MaterializeParticipant {
-                transport: other_transport,
-                config: other_config,
-                ack,
-                installed: None,
-            },
-            &NoFrames,
-        );
+        shards[1].on_command(ShardCommand::MaterializeParticipant {
+            transport: other_transport,
+            config: other_config,
+            ack,
+            installed: None,
+        });
         assert!(other_ready.await.unwrap());
         actor.core.registry.add_participant(
             other,
@@ -6292,7 +6282,7 @@ mod replacement_tests {
         actor.advance_materializations();
         assert!(actor.command_backlog.is_empty());
 
-        shards[0].on_command(old_command, &NoFrames);
+        shards[0].on_command(old_command);
         assert_eq!(
             shards[0].participant_count(),
             1,
@@ -6394,7 +6384,7 @@ mod replacement_tests {
             Err(ownership::Error::ReplayUnavailable)
         ));
         assert!(!actor.current_incarnation(next_participant, connection_id(2)));
-        shards[0].on_command(next_command, &NoFrames);
+        shards[0].on_command(next_command);
         assert_eq!(shards[0].participant_count(), 1);
         assert_eq!(shards[1].participant_count(), 1);
         actor.advance_materializations();
@@ -6593,7 +6583,7 @@ mod replacement_tests {
             assert_eq!(pending_response.headers()["retry-after"], "1");
             assert_eq!(actor.materializations.len(), 1);
             let (destination, command) = actor.command_backlog.pop_front().unwrap();
-            shards[destination.index()].on_command(command, &NoFrames);
+            shards[destination.index()].on_command(command);
             actor.advance_materializations();
             let lost_response = creating.await.unwrap();
             assert_eq!(lost_response.status(), StatusCode::CREATED);
@@ -6774,7 +6764,7 @@ mod replacement_tests {
                 2
             );
             while let Some((destination, command)) = actor.command_backlog.pop_front() {
-                shards[destination.index()].on_command(command, &NoFrames);
+                shards[destination.index()].on_command(command);
             }
             let stale = mutate(
                 app.clone(),
@@ -6815,7 +6805,7 @@ mod replacement_tests {
                 assert_eq!(actor.materializations.len(), 1);
                 actor.advance_materializations();
                 let (destination, command) = actor.command_backlog.pop_front().unwrap();
-                shards[destination.index()].on_command(command, &NoFrames);
+                shards[destination.index()].on_command(command);
                 actor.advance_materializations();
                 let created = creating.await.unwrap();
                 assert_eq!(created.status(), StatusCode::CREATED);
@@ -7925,35 +7915,26 @@ mod replacement_tests {
             crate::clock::WallAnchor::new(wall_now, now),
             reader,
         );
-        struct NoFrames;
-        impl crate::shard::router::IngressTransport for NoFrames {
-            fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-                panic!("materialization must not send frames");
-            }
-        }
         let mut resources = crate::control::NegotiatedResources::empty_for_test();
         let _handoff = crate::control::native::fixture::execution_handoff(
             &mut resources,
             subscriber_connection,
         );
         let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-        route_shard.on_command(
-            ShardCommand::MaterializeParticipant {
-                transport: address,
-                config: Box::new(crate::participant::ConnectionConfig {
-                    scope: ProjectRoomKey::fixture(room).into(),
-                    participant_id: subscriber,
-                    connection_id: subscriber_connection,
-                    profile: SignalingProtocol::State,
-                    authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection().into(),
-                    resources,
-                }),
-                ack,
-                installed: None,
-            },
-            &NoFrames,
-        );
+        route_shard.on_command(ShardCommand::MaterializeParticipant {
+            transport: address,
+            config: Box::new(crate::participant::ConnectionConfig {
+                scope: ProjectRoomKey::fixture(room).into(),
+                participant_id: subscriber,
+                connection_id: subscriber_connection,
+                profile: SignalingProtocol::State,
+                authorization_expiry: None,
+                rtc: crate::control::application_only_test_connection().into(),
+                resources,
+            }),
+            ack,
+            installed: None,
+        });
         assert!(received.await.unwrap());
         let shutdown = CancellationToken::new();
         let shard = ShardId::new(0);

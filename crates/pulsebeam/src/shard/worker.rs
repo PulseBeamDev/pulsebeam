@@ -30,7 +30,7 @@ use crate::{
     track::Track,
 };
 
-use super::core::{IngressTransport, ShardCore};
+use super::core::ShardCore;
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -126,8 +126,8 @@ fn describe_shard_metrics() {
         "Fabric RTP branches committed by their first successful bounded RTC enqueue"
     );
     metrics::describe_counter!(
-        "shard_wrong_owner_drop",
-        "packets received by a shard that does not own their transport route"
+        "shard_wrong_owner_forward",
+        "UDP batches forwarded to the transport owner"
     );
     metrics::describe_counter!(
         "shard_tick_budget_hit",
@@ -302,16 +302,15 @@ fn send_link_frame(
     .is_ok()
 }
 
-impl IngressTransport for LinkTransport {
-    fn send_frame(&self, dst: ShardId, frame: ShardFrame) {
-        // Same best-effort contract as media, but these are rare enough that a
-        // drop is worth seeing: it means the queue is saturated by media.
-        if !self.enqueue(dst, frame) {
-            tracing::debug!(
-                from = %self.shard_id,
-                %dst,
-                "dropped a cross-shard frame; the queue is full"
-            );
+impl LinkTransport {
+    fn forward(&self, frame: ShardFrame) {
+        let dst = frame.address.shard();
+        if self.enqueue(dst, frame) {
+            metrics::counter!("shard_wrong_owner_forward").increment(1);
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
+        } else {
+            tracing::debug!(from = %self.shard_id, %dst,"cross-socket ingress queue full");
         }
     }
 }
@@ -575,7 +574,7 @@ impl ShardWorker {
                 break;
             };
             commands = commands.saturating_add(1);
-            let _ = self.core.on_command(cmd, &self.router);
+            self.core.on_command(cmd);
         }
         if commands == SHARD_COMMAND_BUDGET {
             self.tick_budget_hit("commands");
@@ -589,7 +588,7 @@ impl ShardWorker {
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
         for received in self.frame_batch.drain(..) {
-            self.core.on_shard_frame(received.packet);
+            self.core.deliver_udp(received.packet);
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
@@ -613,7 +612,14 @@ impl ShardWorker {
             .recv_batch
             .drain(..SHARD_UDP_BATCH_BUDGET.min(received))
         {
-            self.core.on_udp_batch_routed(batch, &self.router);
+            let Some(frame) = self.core.classify_udp(batch) else {
+                continue;
+            };
+            if frame.address.shard() == self.router.shard_id {
+                self.core.deliver_udp(frame);
+            } else {
+                self.router.forward(frame);
+            }
         }
         if received >= SHARD_UDP_BATCH_BUDGET {
             self.tick_budget_hit("udp");

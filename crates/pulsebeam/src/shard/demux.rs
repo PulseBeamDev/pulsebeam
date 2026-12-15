@@ -2,6 +2,7 @@ use pulsebeam_runtime::net;
 use slotmap::{DefaultKey as AliasKey, SlotMap};
 
 use crate::id::ShardId;
+use crate::keys::ParticipantHandle;
 use crate::route::{NodeTransportAddress, TransportRoute};
 
 use ahash::{HashMap, HashMapExt};
@@ -134,6 +135,7 @@ struct DemuxWork {
 }
 
 pub struct Demuxer {
+    transports: Vec<Option<(NodeTransportAddress, ParticipantHandle)>>,
     flows: HashMap<UdpFlow, AliasKey>,
     aliases: Aliases,
     global: Recency,
@@ -156,6 +158,7 @@ impl Demuxer {
         debug_assert!(shard_count > 0);
 
         Self {
+            transports: Vec::new(),
             flows: HashMap::new(),
             aliases: SlotMap::new(),
             routes: HashMap::new(),
@@ -167,6 +170,43 @@ impl Demuxer {
             },
             #[cfg(test)]
             work: DemuxWork::default(),
+        }
+    }
+
+    pub(super) fn resolve_transport(
+        &self,
+        address: NodeTransportAddress,
+    ) -> Option<ParticipantHandle> {
+        match self.transports.get(address.route.index()) {
+            Some(Some((installed, handle))) if *installed == address => Some(*handle),
+            _ => None,
+        }
+    }
+
+    pub(super) fn install_transport(
+        &mut self,
+        address: NodeTransportAddress,
+        handle: ParticipantHandle,
+    ) {
+        let index = address.route.index();
+        if index >= self.transports.len() {
+            self.transports
+                .resize_with(index.saturating_add(1), || None);
+        }
+        let Some(slot) = self.transports.get_mut(index) else {
+            debug_assert!(false, "transport slot must exist after resize");
+            return;
+        };
+        *slot = Some((address, handle));
+    }
+
+    pub(super) fn retire_transport(&mut self, address: NodeTransportAddress) {
+        self.unregister(address);
+        let Some(slot) = self.transports.get_mut(address.route.index()) else {
+            return;
+        };
+        if slot.is_some_and(|(installed, _)| installed == address) {
+            *slot = None;
         }
     }
 
@@ -221,7 +261,7 @@ impl Demuxer {
         self.aliases.remove(key);
     }
 
-    pub fn unregister(&mut self, address: NodeTransportAddress) {
+    fn unregister(&mut self, address: NodeTransportAddress) {
         let Some(lists) = self.routes.get(&address.route) else {
             return;
         };
@@ -271,7 +311,12 @@ impl Demuxer {
         }
     }
 
-    fn cached(&mut self, flow: UdpFlow) -> Option<NodeTransportAddress> {
+    #[cfg(test)]
+    pub(super) fn stun_parses(&self) -> usize {
+        self.work.stun_parses
+    }
+
+    pub(super) fn cached(&mut self, flow: UdpFlow) -> Option<NodeTransportAddress> {
         let key = *self.flows.get(&flow)?;
         let address = self.aliases.get(key)?.address;
         self.touch(key, false);
@@ -364,6 +409,32 @@ mod tests {
     use crate::{control::ufrag::IceUfrag, id::ShardId};
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport};
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn stale_transport_retirement_cannot_remove_a_replacement_handle() {
+        let shard = ShardId::new(0);
+        let route = crate::route::TransportRoute::new(shard, 7);
+        let old_address = NodeTransportAddress::new(route, 1);
+        let replacement_address = NodeTransportAddress::new(route, 2);
+        let mut handles = SlotMap::<ParticipantHandle, ()>::with_key();
+        let old_handle = handles.insert(());
+        let replacement_handle = handles.insert(());
+        let mut index = Demuxer::new();
+
+        index.install_transport(old_address, old_handle);
+        assert_eq!(index.resolve_transport(old_address), Some(old_handle));
+        assert_eq!(index.resolve_transport(replacement_address), None);
+
+        index.install_transport(replacement_address, replacement_handle);
+        assert_eq!(index.resolve_transport(old_address), None);
+        index.retire_transport(old_address);
+
+        assert_eq!(index.resolve_transport(old_address), None);
+        assert_eq!(
+            index.resolve_transport(replacement_address),
+            Some(replacement_handle)
+        );
+    }
 
     const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 

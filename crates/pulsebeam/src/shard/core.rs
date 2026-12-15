@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-pub(crate) use super::router::IngressTransport;
+use super::demux::Demuxer;
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
@@ -81,7 +81,7 @@ struct ActivePublisherInterest {
 const MAX_PUBLISHER_INTERESTS: usize = 128;
 
 struct PendingRtcInstall {
-    transport: crate::route::NodeTransportAddress,
+    transport: NodeTransportAddress,
     config: ConnectionConfig,
     installed:
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
@@ -110,6 +110,7 @@ struct WriterCutoff {
 
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
+    socket: Demuxer,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     writes: EndpointWrites<ConnectionId, TcpFrame, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
@@ -178,27 +179,23 @@ impl ShardCore {
         }
     }
 
-    pub(crate) fn on_command(
-        &mut self,
-        cmd: ShardCommand,
-        router: &impl IngressTransport,
-    ) -> Option<()> {
-        let result = self.execution.on_command(cmd, router);
+    pub(crate) fn on_command(&mut self, cmd: ShardCommand) {
+        self.execution.on_command(cmd);
         self.updates
             .apply_pending_participant_effects(&mut self.execution);
-        result
     }
 
-    pub(crate) fn on_shard_frame(&mut self, frame: ShardFrame) {
-        self.execution.on_shard_frame(frame);
+    pub(super) fn classify_udp(&mut self, batch: net::RecvPacketBatch) -> Option<ShardFrame> {
+        let address = self.execution.socket.demux(&batch)?;
+        Some(ShardFrame {
+            address,
+            batch,
+            source_shard: self.execution.shard_id,
+        })
     }
 
-    pub(crate) fn on_udp_batch_routed(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        router: &impl IngressTransport,
-    ) {
-        self.execution.on_udp_batch_routed(batch, router);
+    pub(super) fn deliver_udp(&mut self, frame: ShardFrame) {
+        self.execution.deliver_udp(frame);
     }
 
     pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
@@ -211,7 +208,7 @@ impl ShardCore {
         if route.address.shard() != self.execution.shard_id {
             return;
         }
-        let Some(key) = self.execution.registry.resolve_transport(route.address) else {
+        let Some(key) = self.execution.socket.resolve_transport(route.address) else {
             return;
         };
         match event {
@@ -317,7 +314,8 @@ impl ShardExecution {
         let runtime = ShardRuntime::new(shard_id);
         Self {
             shard_id,
-            registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
+            registry: ParticipantRegistry::new(shard_id, max_gso_segments),
+            socket: Demuxer::for_node(0, 0, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
             writer_cutoffs: Vec::new(),
@@ -840,7 +838,7 @@ impl ShardExecution {
                 self.runtime.retire_fabric_route(*address);
             }
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
-                self.registry.retire_transport(*address);
+                self.socket.retire_transport(*address);
             }
             crate::shard_update::ShardUpdateOp::Placeholder => {}
             crate::shard_update::ShardUpdateOp::RemoveParticipant {
@@ -859,6 +857,7 @@ impl ShardExecution {
                     self.runtime.retire_fabric_participant(handle);
                 }
                 if let Some(removed) = self.registry.remove(*connection, *address) {
+                    self.socket.retire_transport(*address);
                     let endpoint = removed.scope.endpoint(removed.participant_id);
                     self.writes.retire(*connection, endpoint);
                     drop(removed);
@@ -1399,59 +1398,25 @@ impl ShardExecution {
             .is_some_and(|p| p.fabric_io_authorized())
     }
 
-    #[cfg(test)]
-    pub(crate) fn on_udp_batch(&mut self, batch: net::RecvPacketBatch) {
-        let Some(address) = self.registry.demux(&batch) else {
-            return;
-        };
-        // Not an error: SO_REUSEPORT picks the receiving socket by hashing the
-        // 4-tuple, which has nothing to do with which shard owns the route, so
-        // a datagram for another shard arriving here is ordinary. Resolving a
-        // route is not a claim to own it.
+    fn deliver_udp(&mut self, frame: ShardFrame) {
+        let ShardFrame {
+            batch,
+            address,
+            source_shard,
+        } = frame;
         if address.shard() != self.shard_id {
-            metrics::counter!("shard_wrong_owner_drop").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_wrong_owner_drop");
             return;
         }
-        self.on_owned_udp_batch(batch, address, self.shard_id);
-    }
-
-    pub(crate) fn on_udp_batch_routed(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        router: &impl IngressTransport,
-    ) {
-        let Some(address) = self.registry.demux(&batch) else {
+        let Some(key) = self.socket.resolve_transport(address) else {
             return;
         };
-        if address.shard() != self.shard_id {
-            router.send_frame(
-                address.shard(),
-                ShardFrame {
-                    batch,
-                    address,
-                    source_shard: self.shard_id,
-                },
-            );
-            metrics::counter!("shard_wrong_owner_forward").increment(1);
+        if source_shard != self.shard_id {
+            // Learn the exact alias before steering moves this flow to its owner.
+            self.socket.learn((&batch).into(), address);
+            metrics::counter!("shard_ingress_forwarded").increment(1);
             #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
-            return;
+            crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
         }
-        self.on_owned_udp_batch(batch, address, self.shard_id);
-    }
-
-    fn on_owned_udp_batch(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        address: NodeTransportAddress,
-        source_shard: crate::id::ShardId,
-    ) {
-        debug_assert_eq!(address.shard(), self.shard_id);
-        let Some(key) = self.registry.resolve_transport(address) else {
-            return;
-        };
         let Some(participant) = self.registry.resolve_mut(key) else {
             record_routing_drop("transport", "runtime", "local");
             return;
@@ -1500,7 +1465,7 @@ impl ShardExecution {
                     destination,
                     source_shard,
                 }) => {
-                    let Some(address) = self.registry.authenticated_address(participant_key) else {
+                    let Some(address) = self.registry.ingress_for(participant_key) else {
                         debug_assert!(false, "authenticated participant must still be registered");
                         continue;
                     };
@@ -1508,7 +1473,10 @@ impl ShardExecution {
                         source,
                         destination,
                     };
-                    self.registry.authenticate_addr(flow, address);
+                    if self.socket.resolve_transport(address) != Some(participant_key) {
+                        continue;
+                    }
+                    self.socket.authenticate(flow, address);
                     self.pipeline
                         .push_shard_event(ShardEvent::TransportAuthenticated {
                             flow,
@@ -1563,11 +1531,7 @@ impl ShardExecution {
         self.pipeline.pop_shard_event()
     }
 
-    pub(crate) fn on_command(
-        &mut self,
-        cmd: ShardCommand,
-        router: &impl IngressTransport,
-    ) -> Option<()> {
+    fn on_command(&mut self, cmd: ShardCommand) {
         match cmd {
             ShardCommand::MaterializeParticipant {
                 transport,
@@ -1577,13 +1541,13 @@ impl ShardExecution {
             } => {
                 if transport.shard() != self.shard_id {
                     let _ = ack.send(false);
-                    return Some(());
+                    return;
                 }
                 #[cfg(feature = "sim")]
                 if crate::sim_metrics::take_materialization_failure() {
                     crate::sim_metrics::record_routing_counter("materialization_failed");
                     let _ = ack.send(false);
-                    return Some(());
+                    return;
                 }
                 let endpoint = config.scope.endpoint(config.participant_id);
                 let pending = PendingRtcInstall {
@@ -1614,7 +1578,7 @@ impl ShardExecution {
                 let _ = ack.send(prepared);
             }
             ShardCommand::AuthenticateTransport { flow, address } => {
-                self.registry.authenticate_addr(flow, address);
+                self.socket.authenticate(flow, address);
                 metrics::counter!("demux_flow_authenticated").increment(1);
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
@@ -1658,27 +1622,6 @@ impl ShardExecution {
                 }
             }
         }
-        let _ = router;
-        Some(())
-    }
-
-    fn on_shard_frame(&mut self, frame: ShardFrame) {
-        let ShardFrame {
-            batch,
-            address,
-            source_shard,
-        } = frame;
-        debug_assert_ne!(
-            source_shard, self.shard_id,
-            "a shard cannot forward to itself"
-        );
-        metrics::counter!("shard_ingress_forwarded").increment(1);
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
-        if self.registry.resolve_transport(address).is_some() {
-            self.registry.learn_addr((&batch).into(), address);
-        }
-        self.on_owned_udp_batch(batch, address, source_shard);
     }
 
     fn finish_replacement(&mut self, endpoint: EndpointKey) {
@@ -1718,11 +1661,7 @@ impl ShardExecution {
         accepted
     }
 
-    fn add_participant(
-        &mut self,
-        transport: crate::route::NodeTransportAddress,
-        cfg: ConnectionConfig,
-    ) -> bool {
+    fn add_participant(&mut self, transport: NodeTransportAddress, cfg: ConnectionConfig) -> bool {
         debug_assert_eq!(transport.shard(), self.shard_id);
         if cfg
             .scope
@@ -1733,6 +1672,7 @@ impl ShardExecution {
             return false;
         }
         let key = self.registry.insert(cfg, transport);
+        self.socket.install_transport(transport, key);
         self.registry.wake_rtc(key);
         true
     }
@@ -1841,93 +1781,6 @@ mod wrong_owner_tests {
         buf
     }
 
-    /// The compatibility entry point has no transport for forwarding, so a
-    /// foreign datagram is counted and discarded. Workers use
-    /// `on_udp_batch_routed`, which forwards the same datagram to its owner.
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_datagram_for_another_shard_is_dropped_not_asserted() {
-        let shard = ShardId::new(0);
-        let (_writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            4,
-            4,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-
-        let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let data = stun_binding_request(&IceUfrag::new(0, 0, foreign, 9).encode());
-        let len = data.len();
-        core.execution.on_udp_batch(RecvPacketBatch {
-            src: "203.0.113.7:40000".parse().unwrap(),
-            dst: "198.51.100.1:3478".parse().unwrap(),
-            buf: data,
-            stride: len,
-            len,
-            transport: Transport::Udp(UdpMode::Scalar),
-            received_at: pulsebeam_runtime::net::ReceiveTime::now(),
-            ecn: None,
-            offset: 0,
-        });
-
-        assert_eq!(
-            core.participant_count(),
-            0,
-            "a foreign-shard datagram must not create or touch local state"
-        );
-    }
-
-    struct CaptureTransport {
-        frames: std::cell::RefCell<Vec<(ShardId, ShardFrame)>>,
-    }
-
-    impl IngressTransport for CaptureTransport {
-        fn send_frame(&self, dst: ShardId, frame: ShardFrame) {
-            self.frames.borrow_mut().push((dst, frame));
-        }
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_datagram_for_another_shard_is_forwarded_to_its_owner() {
-        let shard = ShardId::new(0);
-        let (_writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            4,
-            4,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-        let router = CaptureTransport {
-            frames: std::cell::RefCell::new(Vec::new()),
-        };
-        let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let data = stun_binding_request(&IceUfrag::new(0, 0, foreign, 9).encode());
-        let len = data.len();
-
-        core.on_udp_batch_routed(
-            RecvPacketBatch {
-                src: "203.0.113.7:40000".parse().unwrap(),
-                dst: "198.51.100.1:3478".parse().unwrap(),
-                buf: data,
-                stride: len,
-                len,
-                transport: Transport::Udp(UdpMode::Scalar),
-                received_at: pulsebeam_runtime::net::ReceiveTime::now(),
-                ecn: None,
-                offset: 0,
-            },
-            &router,
-        );
-
-        let mut frames = router.frames.borrow_mut();
-        assert_eq!(frames.len(), 1);
-        let (dst, frame) = frames.pop().expect("wrong-owner ingress must be forwarded");
-        assert_eq!(dst, ShardId::new(3));
-        assert_eq!(frame.source_shard, shard);
-    }
-
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_view_delta_is_applied_as_one_consistent_state_transition() {
         let shard = ShardId::new(0);
@@ -1971,7 +1824,7 @@ mod wrong_owner_tests {
     }
 
     #[test]
-    fn connected_flow_reports_its_registered_transport_and_owner() {
+    fn forwarded_flow_is_classified_once_and_reports_the_registered_owner() {
         use crate::participant::event::ParticipantSink;
         use crate::shard::events::ParticipantBinding;
 
@@ -1989,9 +1842,6 @@ mod wrong_owner_tests {
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
             );
-            let router = CaptureTransport {
-                frames: std::cell::RefCell::new(Vec::new()),
-            };
             let participant_id = crate::entity::fixture_participant_id();
             let connection_id = crate::entity::ConnectionId::new();
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
@@ -2006,23 +1856,20 @@ mod wrong_owner_tests {
                         connection_id,
                     ));
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(
-                    ShardCommand::MaterializeParticipant {
-                        transport: address,
-                        config: Box::new(ConnectionConfig {
-                            scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
-                            participant_id,
-                            connection_id,
-                            profile: crate::control::controller::SignalingProtocol::State,
-                            authorization_expiry: None,
-                            rtc: crate::control::application_only_test_connection().into(),
-                            resources,
-                        }),
-                        ack,
-                        installed: None,
-                    },
-                    &router,
-                );
+                core.on_command(ShardCommand::MaterializeParticipant {
+                    transport: address,
+                    config: Box::new(ConnectionConfig {
+                        scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
+                        participant_id,
+                        connection_id,
+                        profile: crate::control::controller::SignalingProtocol::State,
+                        authorization_expiry: None,
+                        rtc: crate::control::application_only_test_connection().into(),
+                        resources,
+                    }),
+                    ack,
+                    installed: None,
+                });
                 received
             };
             #[cfg(feature = "sim")]
@@ -2039,7 +1886,7 @@ mod wrong_owner_tests {
                         })
                         .is_none()
                 );
-                assert!(core.execution.registry.resolve_transport(address).is_none());
+                assert!(core.execution.socket.resolve_transport(address).is_none());
             }
             assert!(materialize(&mut core).await.unwrap());
             let handle = core
@@ -2051,7 +1898,7 @@ mod wrong_owner_tests {
                 })
                 .unwrap();
             assert_eq!(
-                core.execution.registry.resolve_transport(address),
+                core.execution.socket.resolve_transport(address),
                 Some(handle)
             );
             let source = "203.0.113.7:40000".parse().unwrap();
@@ -2061,7 +1908,38 @@ mod wrong_owner_tests {
                 source,
                 destination,
             };
-            core.execution.registry.learn_addr(flow, address);
+            let (_writer, updates) = crate::shard_update::new_shard_update(ingress);
+            let mut sibling = ShardCore::new(
+                ingress,
+                4,
+                3,
+                WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+                updates,
+            );
+            let data =
+                stun_binding_request(&IceUfrag::new(0, 0, address.route, address.epoch).encode());
+            let packet = RecvPacketBatch {
+                src: source,
+                dst: destination,
+                stride: data.len(),
+                len: data.len(),
+                buf: data,
+                transport: Transport::Udp(UdpMode::Scalar),
+                received_at: net::ReceiveTime::now(),
+                ecn: Some(net::Ecn::Ce),
+                offset: 0,
+            };
+            let frame = sibling.classify_udp(packet).unwrap();
+            assert_eq!(sibling.participant_count(), 0);
+            assert_eq!(frame.address, address);
+            assert_eq!(frame.source_shard, ingress);
+            assert_eq!(sibling.execution.socket.stun_parses(), 1);
+            let mut stale = frame.clone();
+            stale.address.epoch += 1;
+            core.deliver_udp(frame);
+            core.deliver_udp(stale);
+            assert_eq!(core.execution.socket.stun_parses(), 0);
+            assert_eq!(core.execution.socket.cached(flow), Some(address));
             core.execution
                 .pipeline
                 .participant_sink(ParticipantBinding {
@@ -2109,9 +1987,6 @@ mod wrong_owner_tests {
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
             );
-            let router = CaptureTransport {
-                frames: std::cell::RefCell::new(Vec::new()),
-            };
             let participant = crate::entity::ParticipantId::new(PARTICIPANT).unwrap();
             let old_address = NodeTransportAddress::new(TransportRoute::new(shard, 51), 1);
             let new_address = NodeTransportAddress::new(TransportRoute::new(shard, 52), 1);
@@ -2141,15 +2016,12 @@ mod wrong_owner_tests {
             let materialize = |core: &mut ShardCore, address, config| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
                 let (applied, installed) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(
-                    ShardCommand::MaterializeParticipant {
-                        transport: address,
-                        config: Box::new(config),
-                        ack,
-                        installed: Some(applied),
-                    },
-                    &router,
-                );
+                core.on_command(ShardCommand::MaterializeParticipant {
+                    transport: address,
+                    config: Box::new(config),
+                    ack,
+                    installed: Some(applied),
+                });
                 (received, installed)
             };
             let old = config();
@@ -2260,7 +2132,7 @@ mod wrong_owner_tests {
                 core.execution.registry.resolve_endpoint(endpoint),
                 Some(old_handle)
             );
-            assert_eq!(core.execution.registry.resolve_transport(new_address), None);
+            assert_eq!(core.execution.socket.resolve_transport(new_address), None);
             assert_eq!(
                 core.execution
                     .runtime
@@ -2311,7 +2183,7 @@ mod wrong_owner_tests {
             assert!(submitted.is_closed());
             assert!(
                 core.execution
-                    .registry
+                    .socket
                     .resolve_transport(old_address)
                     .is_none()
             );
@@ -2338,11 +2210,11 @@ mod wrong_owner_tests {
             );
             assert!(core.execution.pending_replacements.is_empty());
             assert_eq!(
-                core.execution.registry.resolve_transport(rejected_address),
+                core.execution.socket.resolve_transport(rejected_address),
                 None
             );
             assert_eq!(
-                core.execution.registry.resolve_transport(new_address),
+                core.execution.socket.resolve_transport(new_address),
                 Some(new_handle)
             );
             assert!(core.execution.registry.resolve_mut(old_handle).is_none());

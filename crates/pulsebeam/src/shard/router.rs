@@ -9,13 +9,7 @@ use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
 
-use super::worker::ShardFrame;
-
 pub(crate) use crate::keys::TrackHandle;
-
-pub(crate) trait IngressTransport {
-    fn send_frame(&self, dst: ShardId, frame: ShardFrame);
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FabricSourceHandle(NonZeroU64);
