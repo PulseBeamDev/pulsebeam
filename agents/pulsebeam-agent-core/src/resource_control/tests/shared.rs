@@ -108,32 +108,41 @@ fn waiting_preserves_recheck_and_rejects_stale_or_ineligible_receives() {
                 .is_none()
         );
     }
-    // The route recovered, but its unsolicited Live was lost.
-    assert_eq!(offer(&mut client, 5001).payload, sent);
+    // Identical Waiting replies cannot keep a missing source on the fast schedule.
+    for due in [151, 451, 1051, 6051] {
+        assert!(client.poll(at(due - 1)).unwrap().is_none());
+        assert_eq!(offer(&mut client, due).payload, sent);
+        assert!(client.receive(1, &waiting(1, 1), at(due)).is_none());
+    }
     let live = result(id, 1, 2, Outcome::Live(binding.clone()));
-    assert!(client.receive(1, &live, at(5002)).is_some());
-    assert!(client.receive(1, &waiting(1, 3), at(5003)).is_some());
-    assert!(client.receive(1, &live, at(5004)).is_none());
+    assert!(client.receive(1, &live, at(6052)).is_some());
+    assert!(client.receive(1, &waiting(1, 3), at(6053)).is_some());
+    assert!(client.receive(1, &live, at(6054)).is_none());
+    // The route recovered, but its unsolicited Live was lost.
+    assert_eq!(offer(&mut client, 6203).payload, sent);
+    let resumed = result(id, 1, 4, Outcome::Live(binding.clone()));
+    assert!(client.receive(1, &resumed, at(6204)).is_some());
+    assert!(client.poll(at(6503)).unwrap().is_none());
     client
-        .submit(1, subscribe(2, false), None, at(5005))
+        .submit(1, subscribe(2, false), None, at(6505))
         .unwrap();
-    offer(&mut client, 5005);
-    assert!(client.receive(1, &waiting(2, 99), at(5006)).is_none());
+    offer(&mut client, 6505);
+    assert!(client.receive(1, &waiting(2, 99), at(6506)).is_none());
     assert!(
         client
             .receive(
                 1,
-                &result(id, 2, 4, Outcome::Live(binding.clone())),
-                at(5006)
+                &result(id, 2, 5, Outcome::Live(binding.clone())),
+                at(6506)
             )
             .is_some()
     );
-    client.retire_resource(id, 3, at(5007)).unwrap();
-    offer(&mut client, 5007);
-    assert!(client.receive(1, &waiting(3, 99), at(5008)).is_none());
+    client.retire_resource(id, 3, at(6507)).unwrap();
+    offer(&mut client, 6507);
+    assert!(client.receive(1, &waiting(3, 99), at(6508)).is_none());
     assert!(
         client
-            .receive(1, &result(id, 3, 5, Outcome::Retired(Retired {})), at(5008))
+            .receive(1, &result(id, 3, 6, Outcome::Retired(Retired {})), at(6508))
             .is_some()
     );
 }

@@ -684,13 +684,19 @@ impl ResourceControl {
                 image.version = result.version;
                 image.observed = true;
                 resource.gone |= matches!(result.outcome, Some(Outcome::Gone(_)));
-                image.retry.attempts = FAST_RETRY.len().saturating_add(1);
-                image.retry.deadline =
-                    if !matches!(result.outcome, Some(Outcome::Retired(_) | Outcome::Gone(_))) {
-                        now.checked_add(RESOURCE_RECHECK)
-                    } else {
-                        None
-                    };
+                match &result.outcome {
+                    Some(Outcome::Retired(_) | Outcome::Gone(_)) => image.retry.deadline = None,
+                    // The route may settle in the same turn and lose its Live update
+                    // to another datagram. Only a new version restarts fast retries.
+                    outcome => {
+                        image.retry.attempts = if matches!(outcome, Some(Outcome::Waiting(_))) {
+                            0
+                        } else {
+                            FAST_RETRY.len()
+                        };
+                        image.retry.schedule(now, RESOURCE_RECHECK);
+                    }
+                }
                 if let Some(Outcome::Live(live) | Outcome::Waiting(live)) = &result.outcome
                     && let Some(track) = &live.track
                     && let Some(query) = self.queries.get_mut(&track.room_id)
@@ -820,13 +826,17 @@ impl Retry {
     }
 
     fn offer(&mut self, now: Duration, recheck: Duration) -> Vec<u8> {
+        self.schedule(now, recheck);
+        self.bytes.clone()
+    }
+
+    fn schedule(&mut self, now: Duration, recheck: Duration) {
         let delay = FAST_RETRY.get(self.attempts).copied().unwrap_or(recheck);
         self.attempts = self
             .attempts
             .saturating_add(1)
             .min(FAST_RETRY.len().saturating_add(1));
         self.deadline = now.checked_add(delay);
-        self.bytes.clone()
     }
 
     fn fast_exhausted(&self) -> bool {
