@@ -354,6 +354,8 @@ impl ShardHealthMetrics {
 }
 
 impl Service for ShardWorker {
+    const KIND: pulsebeam_runtime::rt::ServiceKind = pulsebeam_runtime::rt::ServiceKind::Pinned;
+
     fn poll_service(
         &mut self,
         io: &mut ManagedIo,

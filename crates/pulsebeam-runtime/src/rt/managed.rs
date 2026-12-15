@@ -6,9 +6,17 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceKind {
+    Pinned,
+    Endpoint,
+    Publication,
+}
+
 /// Budgeted application logic. A poll may complete a tick but must not block.
 /// Runtime-affine waits live in `ManagedIo`, not in suspended application state.
 pub trait Service: Unpin + 'static {
+    const KIND: ServiceKind;
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
@@ -226,6 +234,7 @@ impl<S: Service> Future for ManagedService<S> {
 pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
     fn attach(self: Pin<&mut Self>) -> io::Result<()>;
+    fn kind(&self) -> ServiceKind;
     fn scheduling_wait(&self) -> std::time::Duration;
 }
 
@@ -236,6 +245,9 @@ impl<S: Service + Send> Transferable for ManagedService<S> {
     }
     fn attach(self: Pin<&mut Self>) -> io::Result<()> {
         self.get_mut().io.attach()
+    }
+    fn kind(&self) -> ServiceKind {
+        S::KIND
     }
     fn scheduling_wait(&self) -> std::time::Duration {
         self.io.scheduling_wait

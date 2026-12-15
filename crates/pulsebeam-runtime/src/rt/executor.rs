@@ -1,5 +1,5 @@
 use super::{
-    ExecutionConfig, ManagedService, Profile, Service,
+    ExecutionConfig, ManagedService, Profile, Service, ServiceKind,
     managed::ServiceFuture,
     migration_ownership::{
         MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
@@ -25,6 +25,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub struct ServiceSnapshot {
     pub id: usize,
+    pub kind: ServiceKind,
     pub generation: u64,
     pub at: Instant,
     /// Poll wall time accumulated by this envelope; restarts after handoff or rollback.
@@ -76,6 +77,19 @@ impl MigrationHandle {
         read(self.observed.borrow().as_ref())
     }
 
+    pub async fn wait_for_snapshot<T>(
+        &self,
+        mut select: impl FnMut(&ExecutionSnapshot) -> Option<T>,
+    ) -> io::Result<T> {
+        let mut observed = self.observed.clone();
+        loop {
+            if let Some(value) = observed.borrow_and_update().as_ref().and_then(&mut select) {
+                return Ok(value);
+            }
+            observed.changed().await.map_err(io::Error::other)?;
+        }
+    }
+
     pub fn try_move_service(&self, id: usize, destination: usize) -> io::Result<Migration> {
         let (reply, completed) = oneshot::channel();
         self.requests
@@ -124,6 +138,7 @@ type LocalStart = (LocalFactory, OwnedSemaphorePermit);
 /// Bounded launch capability for socketless lifetimes on one data worker.
 #[derive(Clone)]
 pub struct ServiceLauncher {
+    ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     slots: std::sync::Arc<Semaphore>,
     target: LaunchTarget,
 }
@@ -132,48 +147,45 @@ pub struct ServiceLauncher {
 enum LaunchTarget {
     Local(mpsc::Sender<LocalStart>),
     #[cfg(not(feature = "sim"))]
-    Worker {
-        commands: mpsc::Sender<Command>,
-        ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    },
+    Worker(mpsc::Sender<Command>),
 }
 
 impl ServiceLauncher {
-    pub fn try_launch<S: Service + Send>(&self, service: S) -> io::Result<()> {
+    pub fn try_launch<S: Service + Send>(&self, service: S) -> io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if S::KIND == ServiceKind::Pinned {
+            return Err(io::Error::other("pinned services require a fixed owner"));
+        }
         let slot = self
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(io::Error::other)?;
+        let id = self
+            .ids
+            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("service identity exhausted"))?;
         match &self.target {
             LaunchTarget::Local(commands) => commands
                 .try_send((
                     Box::new(move || Box::pin(ManagedService::without_socket(service))),
                     slot,
                 ))
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable")
-                }),
+                .map_err(|_| ()),
             #[cfg(not(feature = "sim"))]
-            LaunchTarget::Worker { commands, ids } => {
-                use std::sync::atomic::Ordering::Relaxed;
-                let permit = commands.try_reserve().map_err(|_| {
-                    io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable")
-                })?;
-                let id = ids
-                    .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-                    .map_err(|_| io::Error::other("service identity exhausted"))?;
-                permit.send(Command::Start {
+            LaunchTarget::Worker(commands) => commands
+                .try_send(Command::Start {
                     id,
                     factory: Box::new(move || {
                         Ok(Box::pin(ManagedService::without_socket(service)))
                     }),
                     slot,
                     ready: None,
-                });
-                Ok(())
-            }
+                })
+                .map_err(|_| ()),
         }
+        .map_err(|()| io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable"))?;
+        Ok(id)
     }
 }
 
@@ -294,6 +306,7 @@ async fn envelope(
                 Some(Request::Sample(reply)) => {
                     let _ = reply.send(ServiceSnapshot {
                         id,
+                        kind: owner.future().kind(),
                         generation,
                         at: Instant::now(),
                         busy,
@@ -363,7 +376,9 @@ async fn worker_loop(
     }
     let _cancel_on_exit = CancelOnExit(shutdown.clone());
     let mut residents = HashMap::<usize, Resident>::new();
-    let mut retired = HashMap::<usize, u64>::new();
+    // The coordinator serializes moves. Only the current departure can still
+    // have a duplicate request in flight before the destination acknowledges.
+    let mut departed = None;
     let mut tasks = JoinSet::<Departure>::new();
     let mut samples = JoinSet::<Option<WorkerSnapshot>>::new();
     let result = loop {
@@ -398,7 +413,7 @@ async fn worker_loop(
                         install(owner, &mut residents, &mut tasks, &shutdown);
                         let _ = events.send(Event::Rejected(stamp)).await;
                     } else {
-                        retired.insert(id, stamp.generation);
+                        departed = Some(stamp);
                         request.delivery.send(Command::Arrive(Arrival {
                             owner,
                             rollback: Some(request.rollback),
@@ -422,7 +437,7 @@ async fn worker_loop(
             command = commands.recv() => match command {
                 #[cfg(not(feature = "sim"))]
                 Some(Command::Start {id, factory, slot, ready}) => {
-                    if residents.contains_key(&id) || retired.contains_key(&id) {
+                    if residents.contains_key(&id) {
                         let error = io::Error::other("duplicate service identity");
                         if let Some(ready) = ready {
                             let _ = ready.send(Err(error));
@@ -460,7 +475,6 @@ async fn worker_loop(
                                 break Err(io::Error::other("arrived owner does not belong to this worker"));
                             };
                             let event = if returning { Event::Rejected(stamp) } else { Event::Moved(stamp) };
-                            retired.remove(&id);
                             drop(arrival.rollback);
                             if events.send(event).await.is_err() {
                                 break Err(io::Error::other("execution coordinator stopped during handoff"));
@@ -479,18 +493,18 @@ async fn worker_loop(
                 }
                 Some(Command::Move(request)) => {
                     let stamp @ MoveStamp { id, generation, .. } = request.stamp;
-                    if retired.get(&id).is_some_and(|retired| generation <= *retired)
+                    if departed.is_some_and(|last| matches_move(last, stamp))
                         || residents.get(&id).is_some_and(|resident| resident.moving && resident.generation == generation) { continue; }
                     let valid = residents.get(&id).is_some_and(|resident| {
                         !resident.moving && accepts_move(id, worker, resident.generation, stamp)
                     });
                     if valid {
                         if let Some(resident) = residents.get_mut(&id) {
-                            // The control sequence consumes a generation even if the mailbox
-                            // rejects it. The still-running owner retains its installed generation.
-                            resident.generation = generation;
                             if resident.requests.try_send(Request::Move(request)).is_err() { let _ = events.send(Event::Rejected(stamp)).await; }
-                            else { resident.moving = true; }
+                            else {
+                                resident.generation = generation;
+                                resident.moving = true;
+                            }
                         }
                     } else { let _ = events.send(Event::Rejected(stamp)).await; }
                 }
@@ -543,7 +557,6 @@ pub struct DataExecutor {
     workers: Vec<Worker>,
     local: JoinSet<io::Result<()>>,
     local_launchers: HashMap<usize, ServiceLauncher>,
-    #[cfg(not(feature = "sim"))]
     scoped_ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     coordinator: Option<tokio::task::JoinHandle<io::Result<()>>>,
     shutdown: CancellationToken,
@@ -585,7 +598,6 @@ impl DataExecutor {
             workers: Vec::new(),
             local: JoinSet::new(),
             local_launchers: HashMap::new(),
-            #[cfg(not(feature = "sim"))]
             scoped_ids: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(SCOPED_ID_START)),
             coordinator: None,
             shutdown,
@@ -745,10 +757,8 @@ impl DataExecutor {
         if let Some(worker) = self.workers.get(worker) {
             return Ok(ServiceLauncher {
                 slots: worker.slots.clone(),
-                target: LaunchTarget::Worker {
-                    commands: worker.commands.clone(),
-                    ids: self.scoped_ids.clone(),
-                },
+                ids: self.scoped_ids.clone(),
+                target: LaunchTarget::Worker(worker.commands.clone()),
             });
         }
         if !(1..=Semaphore::MAX_PERMITS).contains(&local_capacity) {
@@ -766,6 +776,7 @@ impl DataExecutor {
                     .spawn_local(run_local_services(receiver, self.shutdown.clone()));
                 ServiceLauncher {
                     slots: std::sync::Arc::new(Semaphore::new(local_capacity)),
+                    ids: self.scoped_ids.clone(),
                     target: LaunchTarget::Local(starts),
                 }
             })
@@ -941,9 +952,6 @@ async fn coordinate_execution(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut epoch = 0u64;
     let mut snapshots = HashMap::new();
-    let mut generations = HashMap::<usize, u64>::new();
-    let mut locations = HashMap::<usize, usize>::new();
-    let mut cohort_ready = false;
     let mut pending: Option<Pending> = None;
     loop {
         tokio::select! {
@@ -955,18 +963,29 @@ async fn coordinate_execution(
                         let _ = reply.send(Err(io::Error::other("a service move is already outstanding")));
                         continue;
                     }
-                    let Some(&source) = locations.get(&id) else {
-                        let kind = if cohort_ready { io::ErrorKind::NotFound } else { io::ErrorKind::WouldBlock };
-                        let _ = reply.send(Err(io::Error::new(kind, "service has no fresh placement observation")));
+                    let observed = observations.borrow();
+                    let Some(snapshot) = observed.as_ref().filter(|snapshot| snapshot.epoch == epoch) else {
+                        let _ = reply.send(Err(io::ErrorKind::WouldBlock.into()));
                         continue;
                     };
-                    let Some(generation) = next_generation(generations.get(&id).copied().unwrap_or(0)) else {
+                    let Some((source, service)) = snapshot.workers.iter().find_map(|worker| {
+                        worker.services.iter().find(|s| s.id == id).map(|s| (worker.worker, s))
+                    }) else {
+                        let _ = reply.send(Err(io::ErrorKind::NotFound.into()));
+                        continue;
+                    };
+                    if service.kind == ServiceKind::Pinned {
+                        let _ = reply.send(Err(io::Error::other("socket owners cannot move")));
+                        continue;
+                    }
+                    let generation = next_generation(service.generation);
+                    drop(observed);
+                    let Some(generation) = generation else {
                         let _ = reply.send(Err(io::Error::other("migration generation exhausted")));
                         continue;
                     };
                     match request_move(id, source, destination, generation, &commands, &slots) {
                         Ok(()) => {
-                            generations.insert(id, generation);
                             pending = Some(Pending { stamp: MoveStamp { id, source, destination, generation }, reply });
                             observations.send_replace(None);
                         }
@@ -980,11 +999,6 @@ async fn coordinate_execution(
                     snapshots.insert(snapshot.worker, snapshot);
                     if snapshots.len() == commands.len() {
                         let cohort: Vec<_> = (0..commands.len()).filter_map(|i| snapshots.remove(&i)).collect();
-                        locations.clear();
-                        for snapshot in &cohort {
-                            for service in &snapshot.services { locations.insert(service.id, snapshot.worker); }
-                        }
-                        cohort_ready = true;
                         observations.send_replace(Some(ExecutionSnapshot { epoch, at: Instant::now(), workers: cohort }));
                     }
                 }
@@ -998,8 +1012,7 @@ async fn coordinate_execution(
                         shutdown.cancel();
                         return Err(io::Error::other("stale or conflicting migration completion"));
                     }
-                    locations.clear();
-                    cohort_ready = false;
+                    snapshots.clear();
                     observations.send_replace(None);
                     let _ = move_request.reply.send(Ok(()));
                     metrics::counter!("runtime_shard_moves").increment(1);
@@ -1009,8 +1022,6 @@ async fn coordinate_execution(
                     if let Some(request) = pending.take() {
                         let _ = request.reply.send(Err(io::Error::other("service relocation rejected or rolled back")));
                     }
-                    locations.clear();
-                    cohort_ready = false;
                     snapshots.clear();
                     observations.send_replace(None);
                 }
@@ -1019,8 +1030,6 @@ async fn coordinate_execution(
             _ = interval.tick(), if pending.is_none() => {
                 epoch = epoch.saturating_add(1);
                 snapshots.clear();
-                locations.clear();
-                cohort_ready = false;
                 for sender in &commands {
                     if sender.try_send(Command::Snapshot(epoch)).is_err() { snapshots.clear(); break; }
                 }

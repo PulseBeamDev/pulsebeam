@@ -103,6 +103,8 @@ pub(super) fn turn(
 }
 
 impl Service for Driver {
+    const KIND: pulsebeam_runtime::rt::ServiceKind = pulsebeam_runtime::rt::ServiceKind::Endpoint;
+
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.active.is_some()
             && let Poll::Ready(reason) = Pin::new(&mut self.stop).poll(cx)

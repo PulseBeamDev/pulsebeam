@@ -27,7 +27,7 @@ pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, ServiceLauncher, ServiceSnapshot,
     WorkerSnapshot,
 };
-pub use managed::{ManagedIo, ManagedService, Service};
+pub use managed::{ManagedIo, ManagedService, Service, ServiceKind};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
 
 pub use tokio::task::JoinSet;

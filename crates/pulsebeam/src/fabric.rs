@@ -1980,6 +1980,9 @@ impl Driver {
 }
 
 impl Service for Driver {
+    const KIND: pulsebeam_runtime::rt::ServiceKind =
+        pulsebeam_runtime::rt::ServiceKind::Publication;
+
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.scope.gate.is_live() {
             return Poll::Ready(Ok(()));

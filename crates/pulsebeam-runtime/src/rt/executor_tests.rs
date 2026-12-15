@@ -22,6 +22,7 @@ impl Drop for Probe {
 }
 
 impl Service for Probe {
+    const KIND: ServiceKind = ServiceKind::Endpoint;
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let address = std::ptr::from_ref(self).addr();
         if let Poll::Ready(Some(value)) = self.inbox.poll_recv(cx) {
@@ -370,6 +371,7 @@ struct Hot {
 }
 
 impl Service for Hot {
+    const KIND: ServiceKind = ServiceKind::Pinned;
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if std::mem::take(&mut self.first) {
             let _ = self.observed.send((self.id, false));
@@ -485,6 +487,11 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         );
         let sample = |id, busy| ServiceSnapshot {
             id,
+            kind: if id == 0 {
+                ServiceKind::Pinned
+            } else {
+                ServiceKind::Publication
+            },
             generation: 0,
             at: Instant::now(),
             busy,
@@ -522,6 +529,8 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
             tokio::time::advance(SAMPLE_INTERVAL).await;
         }
     }
+    assert!(handle.move_service(0, 1).await.is_err());
+    assert!(source_rx.try_recv().is_err());
     let mut migration = handle.try_move_service(1, 1).unwrap();
     assert!(!migration.try_complete().unwrap());
     let Some(Command::Move(request)) = source_rx.recv().await else {
@@ -594,6 +603,7 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         release: oneshot::Receiver<()>,
     }
     impl Service for Scoped {
+        const KIND: ServiceKind = ServiceKind::Endpoint;
         fn poll_service(
             &mut self,
             _io: &mut ManagedIo,
@@ -619,7 +629,7 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
     let launcher = executor.service_launcher(1, 1).unwrap();
     let (notice, started) = oneshot::channel();
     let (release, wait) = oneshot::channel();
-    launcher
+    let id = launcher
         .try_launch(Scoped {
             started: Some(notice),
             release: wait,
@@ -633,12 +643,60 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         "pb-data-1"
     );
     assert_eq!(launcher.slots.available_permits(), 1);
+    let destination = executor.service_launcher(0, 1).unwrap();
+    let control = executor.migration_handle().unwrap();
+    // Advance only the coordinator clock. The real data workers stay on their own runtimes.
+    async fn sample() {
+        tokio::time::pause();
+        tokio::time::advance(SAMPLE_INTERVAL).await;
+        tokio::time::resume();
+    }
+    sample().await;
+    let locate = |snapshot: &ExecutionSnapshot| {
+        snapshot.workers.iter().find_map(|worker| {
+            worker
+                .services
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (worker.worker, s.kind, s.generation))
+        })
+    };
+    assert_eq!(
+        control.wait_for_snapshot(locate).await.unwrap(),
+        (1, ServiceKind::Endpoint, 0)
+    );
+    control.move_service(id, 0).await.unwrap();
+    sample().await;
+    assert_eq!(
+        control.wait_for_snapshot(locate).await.unwrap(),
+        (0, ServiceKind::Endpoint, 1)
+    );
+    assert_eq!(launcher.slots.available_permits(), 2);
+    assert_eq!(destination.slots.available_permits(), 1);
     release.send(()).unwrap();
-    let permit = tokio::time::timeout(Duration::from_secs(1), launcher.slots.acquire_many(2))
+    let permit = tokio::time::timeout(Duration::from_secs(1), destination.slots.acquire_many(2))
         .await
         .unwrap()
         .unwrap();
     drop(permit);
+    sample().await;
+    control
+        .wait_for_snapshot(|snapshot| locate(snapshot).is_none().then_some(()))
+        .await
+        .unwrap();
+    let (stop, wait) = oneshot::channel();
+    let replacement = launcher
+        .try_launch(Scoped {
+            started: None,
+            release: wait,
+        })
+        .unwrap();
+    assert_ne!(replacement, id);
+    assert_eq!(
+        control.move_service(id, 0).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    stop.send(()).unwrap();
     assert!(!executor.shutdown.is_cancelled());
     executor.finish().await.unwrap();
 }

@@ -638,6 +638,24 @@ async fn witness(
     pulsebeam_runtime::time::timeout(DELIVERY, async {
         data.exchange().await?;
         tracing::info!("EXERCISED both recipient application payloads");
+        let active = match migration {
+            Some(handle) => Some((handle, handle.wait_for_snapshot(|snapshot| {
+                use pulsebeam_runtime::rt::ServiceKind;
+                let mut endpoints = Vec::new();
+                let mut publications = 0;
+                for worker in &snapshot.workers {
+                    for service in &worker.services {
+                        match service.kind {
+                            ServiceKind::Endpoint => endpoints.push((service.id, worker.worker)),
+                            ServiceKind::Publication => publications += 1,
+                            ServiceKind::Pinned => (),
+                        }
+                    }
+                }
+                (publications >= 2 && endpoints.len() == 2).then_some(endpoints)
+            }).await?)),
+            None => None,
+        };
         if let Some((endpoint, certificate)) = lite_endpoint {
             let rtc_probe = async {
                 const PROBE: &[u8] = b"RTC DATA alongside Lite video";
@@ -659,37 +677,20 @@ async fn witness(
         } else {
             None
         };
-        if let Some(migration) = migration {
-            let during_a = b"IPv4 application delivery during shard handoff";
-            let during_b = b"IPv6 application delivery during shard handoff";
+        if let Some((migration, endpoints)) = active {
+            let during_a = b"IPv4 application delivery during endpoint handoff";
+            let during_b = b"IPv6 application delivery during endpoint handoff";
             pulsebeam_runtime::try_join!(
                 async {
-                    tracing::info!(
-                        ?protocol,
-                        service = 0,
-                        destination = 1,
-                        "requesting managed-shard move"
-                    );
-                    migration
-                        .move_service(0, 1)
-                        .await
-                        .context("first managed-shard move")?;
-                    tracing::info!(
-                        ?protocol,
-                        service = 0,
-                        destination = 1,
-                        "completed managed-shard move"
-                    );
-                    migration
-                        .move_service(1, 0)
-                        .await
-                        .context("second managed-shard move")?;
-                    tracing::info!(
-                        ?protocol,
-                        service = 1,
-                        destination = 0,
-                        "completed managed-shard move"
-                    );
+                    for (id, source) in &endpoints {
+                        let destination = 1 - source;
+                        migration.move_service(*id, destination).await.context("move live endpoint")?;
+                        tracing::info!(?protocol, id, destination, "completed endpoint move");
+                    }
+                    migration.wait_for_snapshot(|snapshot| endpoints.iter().all(|&(id, source)| {
+                        snapshot.workers.iter().any(|worker| worker.worker != source
+                            && worker.services.iter().any(|s| s.id == id && s.generation == 1))
+                    }).then_some(())).await?;
                     anyhow::Ok(())
                 },
                 async {
