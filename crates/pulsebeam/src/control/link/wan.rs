@@ -10,8 +10,8 @@ use crate::{
         fabric::WanLiveRouteAck,
         wan_source::{Lineage, WanSourceWindow},
     },
+    fabric::LiveInput,
     link::wan_host::{self, Commands, ReceiveCommand},
-    route::fabric::LiveInput,
 };
 
 mod target_demand;
@@ -984,7 +984,7 @@ impl Links {
         mut emit: impl FnMut(
             WanLiveRouteAck,
             NonZeroU64,
-            Option<crate::route::fabric::target_demand::Projection>,
+            Option<crate::fabric::target_demand::Projection>,
             Instant,
         ) -> bool,
     ) {

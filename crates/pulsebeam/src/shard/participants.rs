@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use pulsebeam_runtime::{rt::EndpointWake, sync::oneshot};
 
 use super::{events::PipelineSinkRef, worker::ShardEvent};
-use crate::route::fabric::subscriber::Subscriber;
+use crate::fabric::subscriber::Subscriber;
 
 use crate::{
     entity::ConnectionId,
@@ -65,7 +65,7 @@ impl EndpointChange {
     pub(crate) fn install(
         grant: Subscriber,
         source: crate::fabric::Source,
-        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        selected_encoding: Option<crate::fabric::RtpSourceEncoding>,
     ) -> Self {
         Self::Install {
             input: if source.is_imported() {

@@ -20,9 +20,9 @@ use crate::{
         },
         link::wan::PublisherSendSpec,
     },
+    fabric::LiveInput,
     fabric::PublisherAnchor,
     link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, SendPolicy, WanTx},
-    route::fabric::LiveInput,
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit::Export};

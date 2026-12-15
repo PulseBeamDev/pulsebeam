@@ -180,7 +180,7 @@ pub(crate) type ShardEventMessage = (crate::entity::ConnectionId, ShardEvent);
 pub(crate) enum ShardEvent {
     LocalFabricRtpSourceReady {
         meta: crate::track::TrackMeta,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::fabric::RtpSourceEncoding,
         source: crate::fabric::Source,
     },
     TransportAuthenticated {

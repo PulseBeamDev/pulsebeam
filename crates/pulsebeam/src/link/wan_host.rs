@@ -23,7 +23,7 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
 use super::fabric_codec::FabricWanCodec;
-use crate::{fabric::InputDomain, route::fabric::LiveInput};
+use crate::fabric::{InputDomain, LiveInput};
 
 mod egress;
 mod installation;

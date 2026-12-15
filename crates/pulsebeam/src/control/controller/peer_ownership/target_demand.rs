@@ -4,7 +4,7 @@ use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use crate::route::fabric::target_demand::{MAX_LEASE, Projection, Update};
+use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
 
 // A separate control record, never an ownership claim or a repair request.
 const TAG: [u8; 2] = [1, 0x19];
@@ -119,7 +119,7 @@ impl Demand {
         let Some(update) = self.update(now, expires) else {
             return;
         };
-        if writer.update_demand(crate::route::fabric::target_demand::VersionedUpdate {
+        if writer.update_demand(crate::fabric::target_demand::VersionedUpdate {
             generation: self.generation,
             update,
         }) && let Some((bps, until)) = actor

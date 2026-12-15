@@ -600,7 +600,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         );
     }
 
-    use crate::route::fabric::subscriber::{Interests, Target};
+    use crate::fabric::subscriber::{Interests, Target};
 
     let mut replacement = spec();
     replacement.source.publisher.emission.service = pulsebeam_core::fabric::PacketService::LowDelay;

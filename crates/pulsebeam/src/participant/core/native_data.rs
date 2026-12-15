@@ -682,7 +682,7 @@ impl Connection {
         reference: u64,
     ) -> Option<(
         track::TrackMeta,
-        crate::route::fabric::RtpSourceEncoding,
+        crate::fabric::RtpSourceEncoding,
         crate::fabric::Source,
     )> {
         let publication = self.native_data.publications.get(&reference)?;
@@ -690,7 +690,7 @@ impl Connection {
         let source = publication.direct.as_ref()?.publisher.source();
         Some((
             publication.meta.clone(),
-            crate::route::fabric::RtpSourceEncoding {
+            crate::fabric::RtpSourceEncoding {
                 primary: scope.ssrc.get().into(),
                 rid: None,
                 payload_type: scope.payload_type.into(),

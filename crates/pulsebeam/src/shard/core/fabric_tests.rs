@@ -29,7 +29,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         0,
     )
     .unwrap();
-    let input = crate::route::fabric::LiveInput {
+    let input = crate::fabric::LiveInput {
         ingress: FabricIngress {
             association,
             key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
@@ -58,7 +58,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         .try_install(
             &publisher.source(),
             &sink,
-            crate::route::fabric::subscriber::Subscriber::new(receiver, publication),
+            crate::fabric::subscriber::Subscriber::new(receiver, publication),
         )
         .unwrap();
 
@@ -228,10 +228,10 @@ pub(crate) struct DirectRtpFixture {
     execution: ShardExecution,
     receiver: ConnectionId,
     driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
-    grants: crate::route::fabric::subscriber::Interests,
+    grants: crate::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
-    selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    selected_encoding: Option<crate::fabric::RtpSourceEncoding>,
 }
 
 impl DirectRtpFixture {
@@ -322,7 +322,7 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
-        use crate::route::fabric::subscriber::Target;
+        use crate::fabric::subscriber::Target;
         let connection = self.receiver().connection_id;
         let targets = references
             .iter()
@@ -413,7 +413,7 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {
-        use crate::route::fabric::subscriber::Target;
+        use crate::fabric::subscriber::Target;
         use pulsebeam_runtime::sync::oneshot::{self, error::TryRecvError::Empty};
 
         assert!(self.authorizes(handoff));
@@ -589,7 +589,7 @@ impl FabricRtpFixture {
         pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
         Option<crate::fabric::Subscriber>,
     ) {
-        use crate::route::fabric::subscriber::Subscriber as Grant;
+        use crate::fabric::subscriber::Subscriber as Grant;
         let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
         let publisher = self.publisher;
@@ -633,7 +633,7 @@ impl FabricRtpFixture {
         publication: PublicationKey,
         source: crate::fabric::Source,
     ) {
-        use crate::route::fabric::subscriber::Subscriber as Grant;
+        use crate::fabric::subscriber::Subscriber as Grant;
         let receiver = self.receiver().connection_id;
         self.execution.registry.change(
             receiver,

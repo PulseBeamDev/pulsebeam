@@ -164,7 +164,7 @@ pub(crate) struct TcpFlow {
 pub(crate) struct SubmittedWrite {
     pub flow: TcpFlowId,
     pub completion: FrameReceipt,
-    pub grant: Option<crate::route::fabric::subscriber::Subscriber>,
+    pub grant: Option<crate::fabric::subscriber::Subscriber>,
 }
 
 #[derive(Debug)]

@@ -28,7 +28,7 @@ pub(crate) trait ParticipantSink {
     fn source_ready(
         &mut self,
         meta: TrackMeta,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::fabric::RtpSourceEncoding,
         source: crate::fabric::Source,
     );
 }
@@ -117,7 +117,7 @@ pub mod test_utils {
         fn source_ready(
             &mut self,
             meta: TrackMeta,
-            _encoding: crate::route::fabric::RtpSourceEncoding,
+            _encoding: crate::fabric::RtpSourceEncoding,
             source: crate::fabric::Source,
         ) {
             assert_eq!(source.publication(), meta.id);

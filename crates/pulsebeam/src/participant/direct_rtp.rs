@@ -274,7 +274,7 @@ impl Inbox {
 
     pub(super) fn grant_match(
         &self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        grant: &crate::fabric::subscriber::Subscriber,
     ) -> Option<Match> {
         self.bindings
             .values()
@@ -286,7 +286,7 @@ impl Inbox {
         &self,
         publication: PublicationKey,
         receiver: Option<u64>,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        encoding: Option<crate::fabric::RtpSourceEncoding>,
     ) -> Option<&Binding> {
         self.bindings.values().find(|binding| {
             let grant = binding.authority.grant();

@@ -525,7 +525,7 @@ impl WanTx {
 
     pub(crate) fn update_demand(
         &self,
-        update: crate::route::fabric::target_demand::VersionedUpdate,
+        update: crate::fabric::target_demand::VersionedUpdate,
     ) -> bool {
         let Some(gate) = &self.parent else {
             return false;

@@ -7,9 +7,9 @@ use pulsebeam_rtc::RtcConnection;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
+    fabric::RtpSourceEncoding,
     fabric::{Dd, Delivery, final_spatial},
     participant::Connection,
-    route::fabric::RtpSourceEncoding,
     rtp::fabric_egress::{Compaction, OutputEvidence},
 };
 
@@ -68,8 +68,8 @@ impl Selector {
         &self,
         desired: DecodeTarget,
         allowed: Option<u32>,
-    ) -> crate::route::fabric::target_demand::Viewer {
-        use crate::route::fabric::target_demand::{Projection, Viewer};
+    ) -> crate::fabric::target_demand::Viewer {
+        use crate::fabric::target_demand::{Projection, Viewer};
         let Some((parent, context)) = self.context else {
             return Viewer::WHOLE;
         };
@@ -495,8 +495,8 @@ async fn one_publication_projects_independent_targets_across_wrap() {
     use crate::{
         entity::ConnectionId,
         fabric::Emission,
+        fabric::subscriber::Subscriber,
         fabric::{self, Packet},
-        route::fabric::subscriber::Subscriber,
     };
     use pulsebeam_core::{
         dd::{
@@ -636,8 +636,8 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     use crate::{
         entity::ConnectionId,
         fabric::Emission,
+        fabric::subscriber::Subscriber,
         fabric::{self, Packet, Parent},
-        route::fabric::subscriber::Subscriber,
     };
     use pulsebeam_core::{
         dd::{

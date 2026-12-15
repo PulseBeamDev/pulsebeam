@@ -947,7 +947,7 @@ fn exercise_direct_data_match(
     assert_eq!(foreign.channel(), local.channel());
     assert_ne!(foreign, local);
     // No packed receiving route or DATA control receipt is needed for install.
-    use crate::route::fabric::subscriber::{Interests, Target};
+    use crate::fabric::subscriber::{Interests, Target};
     let mut turn = || crate::fabric::turn(service);
     let mut interests = Interests::default();
     let target = Target {
@@ -1245,7 +1245,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
         .try_install(
             &source,
             &port,
-            crate::route::fabric::subscriber::Subscriber::new(viewer, publication_id),
+            crate::fabric::subscriber::Subscriber::new(viewer, publication_id),
         )
         .unwrap();
     crate::fabric::turn(&mut driver);
@@ -3584,7 +3584,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                         path.receiver().direct_selected_target(
                             mid.into(),
                             publication,
-                            Some(crate::route::fabric::RtpSourceEncoding {
+                            Some(crate::fabric::RtpSourceEncoding {
                                 primary: tx_ssrc.into(),
                                 payload_type: tx_pt.into(),
                                 rid: None

@@ -10,7 +10,7 @@ use pulsebeam_runtime::{
     time::{Duration, Instant},
 };
 
-use crate::route::fabric::target_demand::{LEASE_MS, Projection};
+use crate::fabric::target_demand::{LEASE_MS, Projection};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 const SAMPLE_LIFETIME: Duration = Duration::from_millis(350);

@@ -153,10 +153,7 @@ struct PeerInterest {
 }
 
 type InstalledSources = arrayvec::ArrayVec<
-    (
-        crate::route::fabric::RtpSourceEncoding,
-        crate::fabric::Source,
-    ),
+    (crate::fabric::RtpSourceEncoding, crate::fabric::Source),
     { crate::track::MAX_SIMULCAST_LAYERS },
 >;
 
@@ -356,7 +353,7 @@ pub(crate) struct EndpointTurn {
 }
 
 pub(crate) enum DirectInput {
-    Local(Option<crate::route::fabric::RtpSourceEncoding>),
+    Local(Option<crate::fabric::RtpSourceEncoding>),
     Link,
 }
 
@@ -1043,7 +1040,7 @@ impl Connection {
         &mut self,
         source: &crate::fabric::Source,
         input: DirectInput,
-        grant: crate::route::fabric::subscriber::Subscriber,
+        grant: crate::fabric::subscriber::Subscriber,
     ) -> bool {
         if grant.connection() != self.connection_id
             || !grant.is_live()
@@ -1166,7 +1163,7 @@ impl Connection {
 
     pub(crate) fn retire_closed_direct_rtp(
         &mut self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        grant: &crate::fabric::subscriber::Subscriber,
     ) {
         while let Some(authority) = self
             .direct_rtp
@@ -1274,7 +1271,7 @@ impl Connection {
         binding: &super::direct_rtp::Binding,
         now: Instant,
         unix_now: u64,
-    ) -> Option<crate::route::fabric::target_demand::Viewer> {
+    ) -> Option<crate::fabric::target_demand::Viewer> {
         if !self.fabric_io_authorized()
             || !binding.authority.is_live_at(unix_now)
             || !self.direct_native_rtp_active(&binding.authority)
@@ -1282,7 +1279,7 @@ impl Connection {
             return None;
         }
         let Some(selector) = &binding.selected else {
-            return Some(crate::route::fabric::target_demand::Viewer::WHOLE);
+            return Some(crate::fabric::target_demand::Viewer::WHOLE);
         };
         let publication = binding.authority.grant().publication();
         let target = self.direct_selected_target(binding.output.key(), publication, None)?;
@@ -1296,7 +1293,7 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        encoding: Option<crate::fabric::RtpSourceEncoding>,
     ) -> Option<u8> {
         let (_, target) = self.downstream.video.selected_source(output, publication)?;
         self.direct_selected_allows(output, publication, encoding, target, false)
@@ -1326,7 +1323,7 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        encoding: Option<crate::fabric::RtpSourceEncoding>,
         target: u8,
         active: bool,
     ) -> bool {
@@ -1357,7 +1354,7 @@ impl Connection {
         &mut self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        encoding: Option<crate::fabric::RtpSourceEncoding>,
         target: u8,
     ) {
         self.downstream

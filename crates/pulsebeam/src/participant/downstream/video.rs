@@ -2,10 +2,10 @@ mod owned;
 
 use crate::bitrate::Bitrate;
 use crate::bitrate::{BitrateController, BitrateControllerConfig};
+use crate::fabric::RtpSourceEncoding;
 use crate::media::{KeyframeRequest, Mid, Rid};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::event::ParticipantSink;
-use crate::route::fabric::RtpSourceEncoding;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SecondaryMap, SlotMap};

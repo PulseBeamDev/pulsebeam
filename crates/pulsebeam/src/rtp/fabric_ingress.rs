@@ -323,8 +323,8 @@ impl RtpIngress {
         self.emission
     }
 
-    pub(crate) fn source_encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {
-        Some(crate::route::fabric::RtpSourceEncoding {
+    pub(crate) fn source_encoding(&self) -> Option<crate::fabric::RtpSourceEncoding> {
+        Some(crate::fabric::RtpSourceEncoding {
             primary: self.binding.primary_ssrc.into(),
             rid: self
                 .binding

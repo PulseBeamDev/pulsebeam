@@ -438,7 +438,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .try_install(
             &local.publisher().source(),
             &sink,
-            crate::route::fabric::subscriber::Subscriber::new(viewer, input.publication),
+            crate::fabric::subscriber::Subscriber::new(viewer, input.publication),
         )
         .unwrap();
     let (result, mut installed) = oneshot::channel();
@@ -729,7 +729,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
 
     let cutoff = control.reserve_wan_binding(right.id).unwrap();
-    let input = crate::route::fabric::LiveInput {
+    let input = crate::fabric::LiveInput {
         ingress: pulsebeam_link::FabricIngress {
             association: right.id,
             key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
@@ -766,7 +766,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
             .try_install(
                 &owner.publisher().source(),
                 &sink,
-                crate::route::fabric::subscriber::Subscriber::new(connection, input.publication),
+                crate::fabric::subscriber::Subscriber::new(connection, input.publication),
             )
             .unwrap()
     };
@@ -895,7 +895,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     let next_start = start + pulsebeam_core::fabric::wan::WINDOW_SPAN;
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
     let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
-    let next_input = crate::route::fabric::LiveInput {
+    let next_input = crate::fabric::LiveInput {
         ingress: pulsebeam_link::FabricIngress {
             key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
             ..input.ingress
@@ -1020,7 +1020,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         .try_install(
             &owner.publisher().source(),
             &sink,
-            crate::route::fabric::subscriber::Subscriber::new(connection, publication),
+            crate::fabric::subscriber::Subscriber::new(connection, publication),
         )
         .unwrap();
     let mut held: Option<crate::fabric::SharedPacket> = None;
@@ -1028,7 +1028,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
         let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
-        let input = crate::route::fabric::LiveInput {
+        let input = crate::fabric::LiveInput {
             ingress: pulsebeam_link::FabricIngress {
                 association: right.id,
                 key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
@@ -1110,7 +1110,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         crate::fabric::turn(&mut actor);
         assert_eq!(
             current.try_recv().unwrap(),
-            Some(crate::route::fabric::target_demand::Projection::Whole)
+            Some(crate::fabric::target_demand::Projection::Whole)
         );
         if let Some(stale) = &held {
             assert!(!writer.accepts_live(now, stale.as_ref()));

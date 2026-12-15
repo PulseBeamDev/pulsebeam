@@ -690,7 +690,7 @@ impl Connection {
 
     pub(super) fn direct_native_rtp_output(
         &self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        grant: &crate::fabric::subscriber::Subscriber,
         profile: pulsebeam_core::fabric::Profile,
     ) -> Option<(Mid, u32)> {
         let reference = grant.target().receiver?;
@@ -760,7 +760,7 @@ impl Connection {
 
     pub(super) fn direct_native_data_output(
         &self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        grant: &crate::fabric::subscriber::Subscriber,
         source: &crate::fabric::Source,
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         let reference = grant.target().receiver?;

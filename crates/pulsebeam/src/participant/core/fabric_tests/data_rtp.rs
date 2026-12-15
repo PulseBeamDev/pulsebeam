@@ -17,7 +17,7 @@ use pulsebeam_runtime::rt::ManagedService;
 
 use super::*;
 use crate::fabric;
-use crate::route::fabric::subscriber::Subscriber as Grant;
+use crate::fabric::subscriber::Subscriber as Grant;
 
 struct Endpoint {
     pair: Pair,
@@ -152,7 +152,7 @@ impl Endpoint {
 #[test]
 fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fragment() {
     use crate::fabric::Emission;
-    use crate::route::fabric::{
+    use crate::fabric::{
         RtpSourceEncoding,
         subscriber::{Interests, Target},
     };

@@ -174,7 +174,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     fn source_ready(
         &mut self,
         meta: TrackMeta,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::fabric::RtpSourceEncoding,
         source: crate::fabric::Source,
     ) {
         self.events

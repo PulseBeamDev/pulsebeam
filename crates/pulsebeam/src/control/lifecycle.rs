@@ -14,11 +14,11 @@ use crate::{
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     fabric::Emission,
-    participant::ParticipantEffect,
-    route::fabric::{
+    fabric::{
         RtpSourceEncoding,
         subscriber::{Subscriber as Grant, Target},
     },
+    participant::ParticipantEffect,
     track::{Track, TrackSelector},
 };
 
@@ -208,7 +208,7 @@ pub(crate) struct TrackLifecycle {
     >,
     candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
     bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
-    fabric_subscribers: crate::route::fabric::subscriber::Interests,
+    fabric_subscribers: crate::fabric::subscriber::Interests,
     // Removal effects still need the applied endpoint after its subscription is gone.
     locations: HashMap<TrackAncestry, HashMap<Subscriber, BoundParticipantLocation>>,
     generation: u64,
@@ -259,14 +259,14 @@ impl TrackLifecycle {
     pub(super) fn viewers(
         &self,
         publication: PublicationKey,
-    ) -> impl Iterator<Item = &crate::route::fabric::subscriber::Subscriber> {
+    ) -> impl Iterator<Item = &crate::fabric::subscriber::Subscriber> {
         self.fabric_subscribers.viewers(publication)
     }
 
     #[cfg(test)]
     pub(super) fn is_current_fabric_grant(
         &self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
+        grant: &crate::fabric::subscriber::Subscriber,
     ) -> bool {
         grant.is_live()
             && self

@@ -265,7 +265,7 @@ fn encodings_share_one_actor_but_retire_independently() {
 
 #[test]
 fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement() {
-    use crate::route::fabric::target_demand::{MAX_LEASE, Projection, Update};
+    use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
     use pulsebeam_core::{
         dd::{
             DecodeTargetIndication::{NotPresent, Switch},

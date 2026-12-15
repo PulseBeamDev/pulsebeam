@@ -364,8 +364,8 @@ fn vp9_picture_marker_follows_the_highest_retained_spatial_frame() {
 fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     use crate::fabric::PeerProof;
     use crate::{
+        fabric::{relay::SendProjection, target_demand::Projection},
         link::wan_host::SendFixture,
-        route::fabric::{relay::SendProjection, target_demand::Projection},
     };
     use pulsebeam_core::{
         dd::{

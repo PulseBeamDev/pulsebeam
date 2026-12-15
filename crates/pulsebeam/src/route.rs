@@ -6,8 +6,6 @@ use std::collections::VecDeque;
 
 use crate::id::ShardId;
 
-pub mod fabric;
-
 /// Delay slot reuse so even an epoch wrap cannot alias an in-flight datagram.
 pub const ROUTE_QUARANTINE: Duration = Duration::from_secs(2);
 

@@ -2865,7 +2865,7 @@ impl ControllerActor {
                 generation,
                 projection,
                 ttl_ms: if projection.is_some() {
-                    crate::route::fabric::target_demand::LEASE_MS
+                    crate::fabric::target_demand::LEASE_MS
                 } else {
                     0
                 },
@@ -3962,7 +3962,7 @@ mod replacement_tests {
         crate::fabric::PublisherAnchor,
         OriginFixture,
     ) {
-        use crate::{entity::TrackKind, fabric::Emission, route::fabric::RtpSourceEncoding};
+        use crate::{entity::TrackKind, fabric::Emission, fabric::RtpSourceEncoding};
 
         let (mut actor, _receivers) = actor_with_receivers(1);
         let room = RoomId::new("stage").unwrap();

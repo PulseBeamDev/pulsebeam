@@ -35,12 +35,40 @@ use crate::{
     control::native::handoff::ExecutionGuard,
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
-    route::fabric::{
-        relay::SendProjection,
-        subscriber::Subscriber as Grant,
-        target_demand::{Demand, Projection, VersionedUpdate, Viewer},
-    },
 };
+use relay::SendProjection;
+use subscriber::Subscriber as Grant;
+use target_demand::{Demand, Projection, VersionedUpdate, Viewer};
+
+mod relay;
+pub(crate) mod subscriber;
+pub(crate) mod target_demand;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtpSourceEncoding {
+    pub primary: crate::media::Ssrc,
+    pub rid: Option<crate::media::Rid>,
+    pub payload_type: crate::media::Pt,
+}
+
+/// Authenticated receive coordinates, independent of local delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveInput {
+    pub ingress: pulsebeam_link::FabricIngress,
+    pub publication: PublicationKey,
+    pub incarnation: NonZeroU64,
+    pub sequence_anchor: u64,
+    pub emission: Emission,
+    pub window: pulsebeam_core::fabric::wan::Window,
+}
+
+impl LiveInput {
+    pub(crate) fn valid_window(self) -> bool {
+        self.window.profile() == self.emission.profile()
+            && self.window.emission() == self.emission.wire_profile().1
+            && self.window.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
+    }
+}
 
 mod emission;
 pub(crate) use emission::Emission;

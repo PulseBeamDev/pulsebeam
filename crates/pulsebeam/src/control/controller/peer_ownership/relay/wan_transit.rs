@@ -3,7 +3,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     control::controller::ownership::observations::EndpointFact, entity::EndpointKey,
-    route::fabric::LiveInput,
+    fabric::LiveInput,
 };
 
 use super::wan_source::WanSourceWindow;
