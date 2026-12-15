@@ -37,26 +37,28 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
-      - name: Qualify the architecture-appropriate release assets
-        run: ./bazel test --config=local --config=release --nocache_test_results //release:install_contract //release:elf_contract //release:plan_contract --test_output=errors --build_event_json_file="$RUNNER_TEMP/release-portable.bep.jsonl"
-      - name: Qualify native regional media
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: ./bazel test --config=local --config=release --nocache_test_results //release:regional_media_contract --test_output=errors --build_event_json_file="$RUNNER_TEMP/release-x86.bep.jsonl"
+      - name: Qualify native release assets
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 -B tools/release_qa_evidence.py --candidate="$GITHUB_SHA" \
+            --architecture="${TARGET%%-*}" --artifacts="$RUNNER_TEMP/release-proof"
       - name: Retain install qualification receipt for assembly
         uses: actions/upload-artifact@v4
         with:
           name: qa-install-${{ matrix.target }}
-          path: bazel-testlogs/release/install_contract/test.outputs/install-receipt.json
+          path: ${{ runner.temp }}/release-proof/receipts/install_contract/install-receipt.json
           if-no-files-found: error
       - name: Retain release proof
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: qa-release-proof-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/release-*.bep.jsonl
-            bazel-testlogs/release/*/test.outputs/*-receipt.json
+          path: ${{ runner.temp }}/release-proof
           if-no-files-found: warn
+      - name: Validate profiling ELF
+        if: runner.arch == 'X64'
+        run: ./bazel test --config=local --config=profile //release:elf_contract --test_output=errors
       - name: Materialize the distribution bundle
         run: ./bazel build --config=local --config=release //release:local
       - uses: actions/upload-artifact@v4

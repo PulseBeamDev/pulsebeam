@@ -39,7 +39,7 @@ def groups(arch):
 
 
 def artifact_name(arch):
-    return f"acceptance-release-{arch}"
+    return f"qa-release-proof-{arch}-unknown-linux-gnu"
 
 
 def bep_name(group):
@@ -267,9 +267,7 @@ def collect(directory, workspace, candidate, arch):
     for group, owners in owners_by_group.items():
         invocation = invocations[group] = str(uuid4())
         bep = directory / bep_name(group)
-        # The launcher already injects --config=local for ARM test commands, but not cquery.
-        config = CONFIG if arch == "x86_64" else CONFIG[1:]
-        subprocess.run([*bazel, "test", *config, *FRESH_OPTIONS, f"--invocation_id={invocation}",
+        subprocess.run([*bazel, "test", *CONFIG, *FRESH_OPTIONS, f"--invocation_id={invocation}",
                         f"--build_event_json_file={bep}",
                         *(f"--build_metadata={key}={value}" for key, value in identity.items()),
                         *(f"//release:{owner}" for owner in owners)], cwd=workspace, check=True)
