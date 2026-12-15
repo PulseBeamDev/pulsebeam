@@ -1240,19 +1240,12 @@ impl RtcConnection {
             self.egress.request_keyframe(request);
         }
         let inputs = self.commit.history.controller_inputs();
-        let received_at = inputs.timing.map_or(at, |timing| timing.received_at);
-        let origin = self.egress.controller_origin();
         self.controller_feedback.clear();
-        self.controller_feedback.extend(
-            inputs
-                .feedback
-                .iter()
-                .chain(inputs.synthetic.iter())
-                .map(|feedback| feedback.controller_sample(received_at, origin)),
-        );
+        self.controller_feedback
+            .extend(self.commit.history.controller_samples(at));
         let path_change = inputs
             .path_change
-            .map(|change| (change.epoch.value(), change.available));
+            .map(|change| (change.epoch.0, change.available));
         let feedback_hold = inputs
             .timing
             .and_then(|timing| timing.feedback_hold)

@@ -28,13 +28,6 @@ pub enum EcnMark {
     Ce,
 }
 
-/// Origin of transport-history loss evidence, retained for host mappings.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LossOrigin {
-    Reordering,
-    HistoryExpiry,
-}
-
 /// Authenticated, normalized transport feedback for one sent packet.
 /// `sent_at` and `received_at` are host-relative send and feedback receipt
 /// times. Receiver arrival is a separate signed receiver-relative clock.

@@ -1,4 +1,6 @@
 use super::*;
+use pulsebeam_cc::EcnMark as ControllerEcnMark;
+use pulsebeam_transport::feedback_sample;
 
 #[test]
 fn twcc_wire_clocks_wrap_without_synchronizing_sender_time() {
@@ -55,12 +57,12 @@ fn twcc_wire_clocks_wrap_without_synchronizing_sender_time() {
             *feedback_count = generation;
         }
         history.process_feedback(report);
-        let packet = history.controller_inputs().feedback.iter().last().unwrap();
+        let packet = history.controller_inputs().feedback.last().unwrap();
         assert_eq!(
             packet.receiver_arrival,
             Some(ReceiverTime::Micros(expected))
         );
-        let sample = packet.controller_sample(origin + Duration::from_secs(3), origin);
+        let sample = feedback_sample(packet, Duration::from_secs(3));
         assert_eq!(sample.sent_at, Duration::ZERO);
         assert_eq!(sample.received_at, Duration::from_millis(10));
         assert!(sample.received && sample.newly_acked);
@@ -109,13 +111,13 @@ fn rfc8888_wire_clock_wrap_retains_hold_ecn_and_unavailable_arrivals() {
             arrival_offset: ArrivalOffset::Ticks(1),
         }],
     ));
-    let packet = history.controller_inputs().feedback.iter().last().unwrap();
+    let packet = history.controller_inputs().feedback.last().unwrap();
     assert_eq!(
         packet.receiver_arrival,
         Some(ReceiverTime::Micros(65_535_999_008))
     );
     assert_eq!(
-        packet.controller_sample(origin, origin).ecn,
+        feedback_sample(packet, Duration::ZERO).ecn,
         Some(ControllerEcnMark::Ect0)
     );
     assert_eq!(
@@ -137,7 +139,7 @@ fn rfc8888_wire_clock_wrap_retains_hold_ecn_and_unavailable_arrivals() {
             },
         ],
     ));
-    let packets: Vec<_> = history.controller_inputs().feedback.iter().collect();
+    let packets = &history.controller_inputs().feedback;
     assert_eq!(packets.len(), 2);
     assert_eq!(packets[0].receiver_arrival, Some(ReceiverTime::OverRange));
     assert_eq!(packets[1].receiver_arrival, Some(ReceiverTime::Unavailable));
@@ -145,7 +147,7 @@ fn rfc8888_wire_clock_wrap_retains_hold_ecn_and_unavailable_arrivals() {
         .iter()
         .zip([ControllerEcnMark::Ce, ControllerEcnMark::Ect1])
     {
-        let sample = packet.controller_sample(origin + Duration::from_secs(3), origin);
+        let sample = feedback_sample(packet, Duration::from_secs(3));
         assert_eq!(sample.received_at, Duration::from_millis(10));
         assert_eq!(sample.receiver_arrival_micros, None);
         assert_eq!(sample.ecn, Some(ecn));
@@ -269,12 +271,7 @@ fn equivalent_arrival_spacing_survives_clock_wrap_and_delayed_controller_observa
                 let inputs = history.controller_inputs();
                 assert!(inputs.fresh_network_feedback);
                 assert_eq!(inputs.feedback.len(), 1);
-                let sample = inputs
-                    .feedback
-                    .iter()
-                    .next()
-                    .unwrap()
-                    .controller_sample(observed_at, origin);
+                let sample = history.controller_samples(observed_at).next().unwrap();
                 assert_eq!(sample.sent_at, Duration::from_millis(elapsed));
                 assert_eq!(sample.received_at, Duration::from_millis(400 + elapsed));
                 assert!(sample.received && sample.newly_acked && !sample.lost && !sample.recovered);
@@ -397,11 +394,7 @@ fn missing_tail_recovery_projects_to_feedback_the_controller_can_consume() {
             let inputs = history.controller_inputs();
             assert!(inputs.fresh_network_feedback);
             assert_eq!(inputs.bytes_in_flight, if base == 1 { 1_200 } else { 0 });
-            let samples = inputs
-                .feedback
-                .iter()
-                .map(|packet| packet.controller_sample(origin + now, origin))
-                .collect::<Vec<_>>();
+            let samples = history.controller_samples(origin + now).collect::<Vec<_>>();
             controller
                 .update(
                     now,

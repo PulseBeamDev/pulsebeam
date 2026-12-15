@@ -8,8 +8,8 @@ use pulsebeam_cc::{Controller, EcnMark, EcnValidation, FeedbackSample, Observati
 use pulsebeam_core::packet::{GenericNack, RtcpCompound};
 use pulsebeam_feedback::{
     Ecn, Epoch, FeedbackMode, IndependentReport, PacketId, Receipt, Receiver, ReceiverConfig,
-    ReceiverTime, ReportOrder, SendCommit, SendFeedback, SendIdentity, SendReport, SendStatus,
-    Sender, SenderConfig, SpaceId,
+    ReportOrder, SendCommit, SendFeedback, SendIdentity, SendReport, SendStatus, Sender,
+    SenderConfig, SpaceId,
 };
 
 use super::{Binding, Error, Lease, Purpose, RepairRequest, Send, Session, WindowTicket};
@@ -184,29 +184,15 @@ impl History {
                 .feedback
                 .iter()
                 .chain(&input.synthetic)
-                .filter_map(|item| {
-                    if !(item.received || item.newly_acked || item.reported_lost_for_the_first_time)
-                    {
-                        return None;
+                .filter(|item| {
+                    item.received || item.newly_acked || item.reported_lost_for_the_first_time
+                })
+                .map(|item| {
+                    let mut sample = crate::feedback_sample(item, elapsed);
+                    if item.tag == 0 || !matches!(sample.ecn, Some(EcnMark::Ect0 | EcnMark::Ce)) {
+                        sample.ecn = None;
                     }
-                    Some(FeedbackSample {
-                        sent_at: item.committed_at,
-                        received_at: item.observed_at.unwrap_or(elapsed),
-                        transport_bytes: item.transport_bytes,
-                        received: item.received,
-                        newly_acked: item.newly_acked,
-                        lost: item.reported_lost_for_the_first_time,
-                        recovered: item.recovered,
-                        receiver_arrival_micros: match item.receiver_arrival {
-                            Some(ReceiverTime::Micros(value)) => Some(value),
-                            _ => None,
-                        },
-                        ecn: match (item.tag != 0, item.ecn) {
-                            (true, Some(Ecn::Ect0)) => Some(EcnMark::Ect0),
-                            (true, Some(Ecn::Ce)) => Some(EcnMark::Ce),
-                            _ => None,
-                        },
-                    })
+                    sample
                 }),
         );
         self.controller

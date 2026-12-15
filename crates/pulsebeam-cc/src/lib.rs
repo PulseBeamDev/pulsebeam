@@ -26,7 +26,7 @@ mod tests_time;
 use congestion::ScreamController;
 pub use congestion::{
     ControllerInput as Observation, ControllerReason, EcnMark, EcnValidation, FeedbackSample,
-    LossOrigin, SafeRtpEnvelope as Envelope,
+    SafeRtpEnvelope as Envelope,
 };
 use pacer::Pacer;
 

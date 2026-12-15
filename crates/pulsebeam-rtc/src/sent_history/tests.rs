@@ -135,7 +135,6 @@ fn mixed_path_feedback_only_credits_the_committed_current_suffix_including_rollo
                     history
                         .controller_inputs()
                         .feedback
-                        .iter()
                         .last()
                         .unwrap()
                         .receiver_arrival,

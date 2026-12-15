@@ -11,7 +11,7 @@ use std::time::Duration;
 
 mod screamv2;
 
-pub use screamv2::{EcnMark, FeedbackSample, LossOrigin};
+pub use screamv2::{EcnMark, FeedbackSample};
 
 // api/transport/network_types.h, PacerConfig::kDefaultTimeInterval at the same pin.
 const DEFAULT_PACING_WINDOW: Duration = Duration::from_millis(40);

@@ -34,13 +34,21 @@ fn checkpoint(
         inputs.bytes_in_flight, inputs.fresh_network_feedback, inputs.exhausted
     )
     .unwrap();
-    let samples = inputs.feedback.iter().chain(inputs.synthetic.iter()).map(|feedback| {
-        writeln!(trace, "  packet={:?} ssrc={} service={:?} ledger_lost={} first_loss={} recovery={} origin={:?} receiver={:?} sample={:?}", feedback.sent_id, feedback.ssrc, feedback.service, feedback.lost, feedback.reported_lost_for_the_first_time, feedback.recovered, feedback.loss_origin, feedback.receiver_arrival, feedback.controller_sample(now, origin)).unwrap();
-        feedback.controller_sample(now, origin)
-    }).collect::<Vec<_>>();
+    let samples = history.controller_samples(now).collect::<Vec<_>>();
+    let observations = inputs.feedback.iter().chain(&inputs.synthetic);
+    assert_eq!(samples.len(), observations.clone().count());
+    for (feedback, sample) in observations.zip(&samples) {
+        let service = match feedback.tag {
+            0 => RtpService::Original,
+            1 => RtpService::Repair,
+            2 => RtpService::Padding,
+            _ => panic!("unexpected service tag"),
+        };
+        writeln!(trace, "  packet={:?} ssrc={} service={service:?} ledger_lost={} first_loss={} recovery={} origin={:?} receiver={:?} sample={sample:?}", feedback.sent_id, feedback.space.0, feedback.lost, feedback.reported_lost_for_the_first_time, feedback.recovered, feedback.loss_origin, feedback.receiver_arrival).unwrap();
+    }
     let timing = inputs.timing.map(|timing| {
         (
-            timing.received_at.saturating_duration_since(origin),
+            timing.received_at,
             timing.feedback_hold,
             timing.newest_send_age,
         )

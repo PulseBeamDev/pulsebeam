@@ -2149,10 +2149,6 @@ impl MediaEgress {
             .and_then(|started| self.controller_origin.checked_add(started))
     }
 
-    pub(crate) const fn controller_origin(&self) -> Instant {
-        self.controller_origin
-    }
-
     fn pop_head(&mut self, sender: u64) -> Option<QueuedMedia> {
         let state = self.senders.get_mut(&sender)?;
         let queued = state.queue.pop_front()?;
