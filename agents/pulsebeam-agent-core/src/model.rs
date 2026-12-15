@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::time::Duration;
 
-use crate::{Generation, TopicNotification, TopicRegistrations, TopicSnapshot};
+use crate::{Generation, TopicRegistrations, TopicSnapshot};
 
 pub const MAX_MID_BYTES: usize = 16;
 
@@ -411,13 +411,6 @@ pub enum Notification {
         send: crate::OperationId,
         error: Option<crate::DataSendFailure>,
     },
-    ReliableData {
-        track_id: String,
-        generation: crate::Generation,
-        source: u64,
-        event: crate::ffi::ReliablePublishEvent,
-    },
-    Topic(TopicNotification),
     Failure(Failure),
     ServerError(String),
 }

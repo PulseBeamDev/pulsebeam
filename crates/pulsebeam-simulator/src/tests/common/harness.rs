@@ -17,7 +17,7 @@ use crate::tests::common::{
 use anyhow::Context;
 use pulsebeam::node::{IceTcpConfig, IceTcpLimits};
 use pulsebeam_agent_native::agent_core::{
-    DataDelivery, TopicNotification, TopicPublisher, TopicRegistrations, TopicSubscriber,
+    DataDelivery, DataEvent, TopicPublisher, TopicRegistrations, TopicSubscriber,
 };
 pub use pulsebeam_runtime::net::shaper::{Capacity, Loss, Reorder};
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
@@ -1301,7 +1301,7 @@ struct ParticipantShared {
     /// Operations queued by the coordinator; drained on next drive tick.
     pending_ops: Mutex<OperationQueue>,
     /// Data received per topic, accumulated across all drive ticks.
-    topic_events: Mutex<HashMap<String, Vec<TopicNotification>>>,
+    topic_events: Mutex<HashMap<String, Vec<DataEvent>>>,
     /// Remote video tracks discovered via signaling (track IDs).
     discovered_tracks: Mutex<HashSet<String>>,
     video_label: Mutex<String>,
@@ -1796,13 +1796,8 @@ async fn run_participant(
                     shared.record_observation(observation)?;
                     {
                         let mut received = shared.topic_events.lock().unwrap();
-                        for event in client.ctx.topic_events.drain(..) {
-                            let topic = match &event {
-                                TopicNotification::Message(message) => &message.topic,
-                                TopicNotification::RecoveryGap { subscriber, .. } => &subscriber.topic,
-                                _ => unreachable!("client observation only retains application events"),
-                            };
-                            received.entry(topic.clone()).or_default().push(event);
+                        for (topic, event) in client.ctx.topic_events.drain(..) {
+                            received.entry(topic).or_default().push(event);
                         }
                     }
                     *shared.discovered_tracks.lock().unwrap() = client.ctx.discovered_tracks.clone();
@@ -2380,8 +2375,8 @@ async fn execute_plan(
                             let mismatch = actual.iter().zip(expected.iter()).position(|(actual, expected)| actual != expected).unwrap_or(expected.len());
                             let events = handle.shared.topic_events.lock().unwrap();
                             let events = events.get(*topic).map(Vec::as_slice).unwrap_or_default();
-                            let sequences = events.iter().filter_map(|event| match event { TopicNotification::Message(message) => Some(message.sequence), _ => None }).take(40).collect::<Vec<_>>();
-                            let gaps = events.iter().filter(|event| matches!(event, TopicNotification::RecoveryGap { .. })).collect::<Vec<_>>();
+                            let sequences = events.iter().filter_map(|event| match event { DataEvent::Message { sequence, .. } => Some(*sequence), _ => None }).take(40).collect::<Vec<_>>();
+                            let gaps = events.iter().filter(|event| matches!(event, DataEvent::Gap { .. })).collect::<Vec<_>>();
                             anyhow::bail!("{participant} received unexpected sequence at index {mismatch}: actual_len={} expected_len={} actual={:?} expected={:?} first_sequences={sequences:?} gaps={gaps:?}", actual.len(), expected.len(), actual.get(mismatch), expected.get(mismatch));
                         }
                         if actual == expected { return Ok::<_, anyhow::Error>(()); }
@@ -2392,12 +2387,12 @@ async fn execute_plan(
                     let events = events.get(*topic).map(Vec::as_slice).unwrap_or_default();
                     let actual_len = events.iter().filter_map(topic_payload).count();
                     let sequences = events.iter().filter_map(|event| match event {
-                        TopicNotification::Message(message) => Some(message.sequence),
+                        DataEvent::Message { sequence, .. } => Some(*sequence),
                         _ => None,
                     }).collect::<Vec<_>>();
                     let first = &sequences[..sequences.len().min(40)];
                     let last = &sequences[sequences.len().saturating_sub(40)..];
-                    let gaps = events.iter().filter(|event| matches!(event, TopicNotification::RecoveryGap { .. })).collect::<Vec<_>>();
+                    let gaps = events.iter().filter(|event| matches!(event, DataEvent::Gap { .. })).collect::<Vec<_>>();
                     let observation = handle.shared.observation.lock().unwrap();
                     let generation = observation.as_ref().and_then(|state| state.snapshot.generation).map(pulsebeam_agent_native::agent_core::Generation::get);
                     let connection = observation.as_ref().map(|state| &state.snapshot.connection);
@@ -4973,26 +4968,31 @@ async fn execute_plan(
                 let mut latest_sequence = BTreeMap::<String, u64>::new();
                 let mut seen = BTreeSet::new();
                 for event in events.get(*topic).into_iter().flatten() {
-                    match event {
-                        TopicNotification::Message(message) if message.mode == *mode => {
+                    if let DataEvent::Message {
+                        track_id,
+                        participant_id,
+                        publication_id,
+                        delivery,
+                        sequence,
+                        ..
+                    } = event
+                        && delivery == mode
+                    {
+                        anyhow::ensure!(
+                            track_id == *topic
+                                && expected.get(participant_id) == Some(publication_id),
+                            "{description}: {participant_id}/{track_id}/{publication_id} is not the publisher's authoritative track"
+                        );
+                        seen.insert(participant_id.clone());
+                        if *mode == DataDelivery::Latest
+                            && let Some(previous) =
+                                latest_sequence.insert(publication_id.clone(), *sequence)
+                        {
                             anyhow::ensure!(
-                                message.topic == *topic
-                                    && expected.get(&message.participant_id)
-                                        == Some(&message.publication_id),
-                                "{description}: message identity is not the publisher's authoritative track: {message:?}"
+                                *sequence > previous,
+                                "{description}: latest sequence regressed or duplicated"
                             );
-                            seen.insert(message.participant_id.clone());
-                            if *mode == DataDelivery::Latest
-                                && let Some(previous) = latest_sequence
-                                    .insert(message.publication_id.clone(), message.sequence)
-                            {
-                                anyhow::ensure!(
-                                    message.sequence > previous,
-                                    "{description}: latest sequence regressed or duplicated"
-                                );
-                            }
                         }
-                        _ => {}
                     }
                 }
                 anyhow::ensure!(
@@ -6102,9 +6102,9 @@ pub struct FeedbackProfile {
     pub reorder: Reorder,
 }
 
-fn topic_payload(event: &TopicNotification) -> Option<&[u8]> {
+fn topic_payload(event: &DataEvent) -> Option<&[u8]> {
     match event {
-        TopicNotification::Message(message) => Some(&message.payload),
+        DataEvent::Message { data, .. } => Some(data),
         _ => None,
     }
 }

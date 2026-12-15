@@ -16,7 +16,6 @@ import type {
   MediaFrame,
   Notification,
   Snapshot,
-  TopicMessage,
   TransportStatistics,
 } from "../generated/bindings/pulsebeam_agent_core";
 import type * as GeneratedWeb from "../generated/bindings/pulsebeam_agent_web";
@@ -91,7 +90,6 @@ export type StrictBoundaries = [
   Assert<NoAny<DesiredState>>,
   Assert<NoAny<Snapshot>>,
   Assert<NoAny<Notification>>,
-  Assert<NoAny<TopicMessage>>,
   Assert<NoAny<MediaFrame>>,
   Assert<NoAny<TransportStatistics>>,
   Assert<NoAny<AgentError>>,
@@ -105,7 +103,6 @@ export type StrictBoundaries = [
   Assert<Equal<Snapshot["desiredRoom"], string | undefined>>,
   Assert<Equal<AgentError["message"], string>>,
   Assert<Equal<TransportStatistics["bytesSent"], bigint>>,
-  Assert<Equal<TopicMessage["sequence"], bigint>>,
   Assert<
     Equal<
       Extract<
@@ -159,7 +156,6 @@ declare const config: AgentConfig;
 declare const desired: DesiredState;
 declare const snapshot: Snapshot;
 declare const notification: Notification;
-declare const topic: TopicMessage;
 declare const frame: MediaFrame;
 declare const statistics: TransportStatistics;
 declare const error: AgentError;
@@ -171,7 +167,6 @@ const normalized: AgentConfig = config;
 const sameTrack: WebMediaTrack = track;
 const sameStream: WebMediaStream = stream;
 const bytes: Uint8Array = frame.data;
-const payload: Uint8Array = topic.payload;
 const published: string = desired.publications[0].trackId;
 const participantId: string | undefined = snapshot.participantId;
 const publicationState: Readonly<PublicationState> = publication.state();
@@ -184,12 +179,6 @@ const admissionStatus: PublicationAdmissionStatus =
 snapshot.catalog;
 // @ts-expect-error Physical receiver mappings stay private to reconciliation.
 snapshot.mapping;
-// @ts-expect-error no parallel publisher identity
-topic.publisherId;
-// @ts-expect-error no stream incarnation identity
-topic.streamId;
-// @ts-expect-error topic messages are records, not legacy variants
-topic.inner;
 // @ts-expect-error canonical room identity is not client configuration
 config.roomId;
 // @ts-expect-error arbitrary authentication headers are forbidden
@@ -202,14 +191,12 @@ void [
   desired,
   snapshot,
   notification,
-  topic,
   statistics,
   error,
   normalized,
   sameTrack,
   sameStream,
   bytes,
-  payload,
   published,
   participantId,
   publicationUpdates,

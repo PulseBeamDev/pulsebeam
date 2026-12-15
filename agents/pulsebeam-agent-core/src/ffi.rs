@@ -607,86 +607,6 @@ pub struct Snapshot {
     pub failure: Option<Failure>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum TopicDropReason {
-    InvalidPayload,
-    NotRegistered,
-    ChannelUnavailable,
-    QueueFull,
-    Superseded,
-    HostRejected,
-    ChannelClosed,
-    TransportReplaced,
-    SequenceExhausted,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TopicMessage {
-    pub room: String,
-    pub name: String,
-    pub mode: DataDelivery,
-    pub publication_id: String,
-    pub sequence: u64,
-    pub participant_id: String,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum TopicNotification {
-    SendAdmitted {
-        publisher: TopicPublisher,
-        operation_id: u64,
-        publication_id: String,
-        sequence: u64,
-    },
-    SendDropped {
-        publisher: TopicPublisher,
-        reason: TopicDropReason,
-    },
-    Message {
-        message: TopicMessage,
-    },
-    ChannelFailed {
-        name: String,
-        mode: DataDelivery,
-        publishing: bool,
-        message: String,
-    },
-    RecoveryGap {
-        subscriber: TopicSubscriber,
-        publication_id: String,
-        participant_id: String,
-        expected_sequence: u64,
-        available_sequence: u64,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum ReliableDelivery {
-    Confirmed,
-    Failed,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum ReliablePublishEvent {
-    LocallyAdmitted {
-        send: u64,
-        unit_seq: u64,
-    },
-    SourceAdmitted {
-        unit_seq: u64,
-    },
-    AdmissionUnknown {
-        unit_seq: u64,
-    },
-    Delivery {
-        unit_seq: u64,
-        branch: u64,
-        outcome: ReliableDelivery,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Notification {
     ConnectionChanged {
@@ -707,15 +627,6 @@ pub enum Notification {
     DataSendFinished {
         send: u64,
         error: Option<ErrorInfo>,
-    },
-    ReliableData {
-        track_id: String,
-        generation: u64,
-        source: u64,
-        event: ReliablePublishEvent,
-    },
-    Topic {
-        notification: TopicNotification,
     },
     Failure {
         failure: Failure,
@@ -780,7 +691,6 @@ pub enum ResourceFailure {
     SlotSpaceExhausted { kind: MediaKind },
     Released,
     ReceiveOverflow,
-    ReceiveChannelFailed { message: String },
     ReceiveFailed { error: ErrorInfo },
 }
 
@@ -812,9 +722,6 @@ impl From<model::TrackResourceError> for ResourceFailure {
             }
             model::TrackResourceError::Released => Self::Released,
             model::TrackResourceError::ReceiveOverflow => Self::ReceiveOverflow,
-            model::TrackResourceError::ReceiveChannelFailed(message) => {
-                Self::ReceiveChannelFailed { message }
-            }
             model::TrackResourceError::ReceiveFailed(error) => Self::ReceiveFailed { error },
         }
     }
@@ -1257,86 +1164,6 @@ impl From<&model::Snapshot> for Snapshot {
     }
 }
 
-impl From<model::TopicDropReason> for TopicDropReason {
-    fn from(value: model::TopicDropReason) -> Self {
-        match value {
-            model::TopicDropReason::InvalidPayload => Self::InvalidPayload,
-            model::TopicDropReason::NotRegistered => Self::NotRegistered,
-            model::TopicDropReason::ChannelUnavailable => Self::ChannelUnavailable,
-            model::TopicDropReason::QueueFull => Self::QueueFull,
-            model::TopicDropReason::Superseded => Self::Superseded,
-            model::TopicDropReason::HostRejected => Self::HostRejected,
-            model::TopicDropReason::ChannelClosed => Self::ChannelClosed,
-            model::TopicDropReason::TransportReplaced => Self::TransportReplaced,
-            model::TopicDropReason::SequenceExhausted => Self::SequenceExhausted,
-        }
-    }
-}
-
-impl From<model::TopicMessage> for TopicMessage {
-    fn from(value: model::TopicMessage) -> Self {
-        Self {
-            room: value.room,
-            name: value.topic,
-            mode: value.mode,
-            publication_id: value.publication_id,
-            sequence: value.sequence,
-            participant_id: value.participant_id,
-            payload: value.payload,
-        }
-    }
-}
-
-impl From<model::TopicNotification> for TopicNotification {
-    fn from(value: model::TopicNotification) -> Self {
-        match value {
-            model::TopicNotification::SendAdmitted {
-                publisher,
-                operation,
-                publication_id,
-                sequence,
-            } => Self::SendAdmitted {
-                publisher: publisher.into(),
-                operation_id: operation.get(),
-                publication_id,
-                sequence,
-            },
-            model::TopicNotification::SendDropped { publisher, reason } => Self::SendDropped {
-                publisher: publisher.into(),
-                reason: reason.into(),
-            },
-            model::TopicNotification::Message(message) => Self::Message {
-                message: message.into(),
-            },
-            model::TopicNotification::ChannelFailed { channel, message } => {
-                let (name, mode, publishing) = match channel {
-                    model::TopicChannel::Publisher(value) => (value.topic, value.mode, true),
-                    model::TopicChannel::Subscriber(value) => (value.topic, value.mode, false),
-                };
-                Self::ChannelFailed {
-                    name,
-                    mode,
-                    publishing,
-                    message,
-                }
-            }
-            model::TopicNotification::RecoveryGap {
-                subscriber,
-                publication_id,
-                participant_id,
-                expected_sequence,
-                available_sequence,
-            } => Self::RecoveryGap {
-                subscriber: subscriber.into(),
-                publication_id,
-                participant_id,
-                expected_sequence,
-                available_sequence,
-            },
-        }
-    }
-}
-
 impl From<model::Notification> for Notification {
     fn from(value: model::Notification) -> Self {
         match value {
@@ -1355,20 +1182,6 @@ impl From<model::Notification> for Notification {
             model::Notification::DataSendFinished { send, error } => Self::DataSendFinished {
                 send: send.get(),
                 error: error.map(|error| ErrorInfo::from(&error)),
-            },
-            model::Notification::ReliableData {
-                track_id,
-                generation,
-                source,
-                event,
-            } => Self::ReliableData {
-                track_id,
-                generation: generation.get(),
-                source,
-                event,
-            },
-            model::Notification::Topic(notification) => Self::Topic {
-                notification: notification.into(),
             },
             model::Notification::Failure(failure) => Self::Failure {
                 failure: failure.into(),
@@ -1587,36 +1400,6 @@ mod tests {
         snapshot.remote_tracks.clear();
         snapshot.video_mapping.clear();
         assert_eq!(Snapshot::from(&snapshot), before_reconnect);
-    }
-
-    #[test]
-    fn notification_conversion_keeps_topic_payload_and_identity() {
-        let notification =
-            model::Notification::Topic(model::TopicNotification::Message(model::TopicMessage {
-                room: "room".into(),
-                topic: "chat".to_string(),
-                mode: model::DataDelivery::Reliable,
-                participant_id: "participant".to_string(),
-                publication_id: "data-track".to_string(),
-                sequence: 9,
-                payload: vec![1, 2, 3],
-            }));
-        assert_eq!(
-            Notification::from(notification),
-            Notification::Topic {
-                notification: TopicNotification::Message {
-                    message: TopicMessage {
-                        room: "room".into(),
-                        name: "chat".to_string(),
-                        mode: DataDelivery::Reliable,
-                        participant_id: "participant".to_string(),
-                        publication_id: "data-track".to_string(),
-                        sequence: 9,
-                        payload: vec![1, 2, 3],
-                    },
-                },
-            },
-        );
     }
 
     #[test]
@@ -1851,19 +1634,6 @@ mod tests {
         ] {
             assert_ffi_round_trip(value);
         }
-        for value in [
-            TopicDropReason::InvalidPayload,
-            TopicDropReason::NotRegistered,
-            TopicDropReason::ChannelUnavailable,
-            TopicDropReason::QueueFull,
-            TopicDropReason::Superseded,
-            TopicDropReason::HostRejected,
-            TopicDropReason::ChannelClosed,
-            TopicDropReason::TransportReplaced,
-            TopicDropReason::SequenceExhausted,
-        ] {
-            assert_ffi_round_trip(value);
-        }
         for code in [
             ErrorCode::InvalidArgument,
             ErrorCode::Conflict,
@@ -2018,63 +1788,14 @@ mod tests {
             DataDelivery::Unreliable,
             DataDelivery::Reliable,
         ] {
-            assert_ffi_round_trip(TopicMessage {
-                room: "room".into(),
-                name: "chat".to_string(),
-                mode,
-                participant_id: "participant".to_string(),
-                publication_id: "data-track".to_string(),
+            assert_ffi_round_trip(crate::DataEvent::Message {
+                participant_id: "participant".into(),
+                track_id: "chat".into(),
+                publication_id: "data-track".into(),
+                delivery: mode,
                 sequence: u64::MAX.saturating_sub(1),
-                payload: vec![2],
+                data: vec![0, 255],
             });
-        }
-        let publisher = TopicPublisher {
-            name: "chat".to_string(),
-            mode: DataDelivery::Reliable,
-        };
-        let subscriber = TopicSubscriber {
-            room: "room".into(),
-            participant_id: "remote".into(),
-            name: "chat".to_string(),
-            mode: DataDelivery::Reliable,
-        };
-        for value in [
-            TopicNotification::SendAdmitted {
-                publisher: publisher.clone(),
-                operation_id: 1,
-                publication_id: "data-track".to_string(),
-                sequence: 3,
-            },
-            TopicNotification::SendDropped {
-                publisher: publisher.clone(),
-                reason: TopicDropReason::QueueFull,
-            },
-            TopicNotification::Message {
-                message: TopicMessage {
-                    room: "room".into(),
-                    name: "chat".to_string(),
-                    mode: DataDelivery::Latest,
-                    publication_id: "data-track".to_string(),
-                    participant_id: "participant".to_string(),
-                    sequence: 0,
-                    payload: vec![1, 2],
-                },
-            },
-            TopicNotification::ChannelFailed {
-                name: "chat".to_string(),
-                mode: DataDelivery::Reliable,
-                publishing: false,
-                message: "closed".to_string(),
-            },
-            TopicNotification::RecoveryGap {
-                subscriber,
-                participant_id: "participant".to_string(),
-                publication_id: "data-track".to_string(),
-                expected_sequence: 2,
-                available_sequence: 3,
-            },
-        ] {
-            assert_ffi_round_trip(value);
         }
         for value in [
             Notification::ConnectionChanged {
@@ -2085,11 +1806,9 @@ mod tests {
             Notification::DataReady {
                 owners: vec![1, u64::MAX],
             },
-            Notification::Topic {
-                notification: TopicNotification::SendDropped {
-                    publisher,
-                    reason: TopicDropReason::QueueFull,
-                },
+            Notification::DataSendFinished {
+                send: u64::MAX,
+                error: None,
             },
             Notification::Failure {
                 failure: Failure {

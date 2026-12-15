@@ -5,7 +5,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::{ChannelId, OperationId, Snapshot, TrackResources, TrackSelector, ValidationError};
+use crate::{ChannelId, Snapshot, TrackResources, TrackSelector, ValidationError};
 
 mod admission;
 pub use admission::DataSendFailure;
@@ -61,62 +61,6 @@ pub struct TopicRegistrations {
 pub struct TopicSend {
     pub publisher: TopicPublisher,
     pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopicMessage {
-    pub room: String,
-    pub topic: String,
-    pub mode: DataDelivery,
-    pub publication_id: String,
-    pub sequence: u64,
-    pub participant_id: String,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopicDropReason {
-    InvalidPayload,
-    NotRegistered,
-    ChannelUnavailable,
-    QueueFull,
-    Superseded,
-    HostRejected,
-    ChannelClosed,
-    TransportReplaced,
-    SequenceExhausted,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TopicChannel {
-    Publisher(TopicPublisher),
-    Subscriber(TopicSubscriber),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TopicNotification {
-    SendAdmitted {
-        publisher: TopicPublisher,
-        operation: OperationId,
-        publication_id: String,
-        sequence: u64,
-    },
-    SendDropped {
-        publisher: TopicPublisher,
-        reason: TopicDropReason,
-    },
-    Message(TopicMessage),
-    ChannelFailed {
-        channel: TopicChannel,
-        message: String,
-    },
-    RecoveryGap {
-        subscriber: TopicSubscriber,
-        publication_id: String,
-        participant_id: String,
-        expected_sequence: u64,
-        available_sequence: u64,
-    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

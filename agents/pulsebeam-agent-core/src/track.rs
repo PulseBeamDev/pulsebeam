@@ -6,8 +6,8 @@ use alloc::{
 };
 
 use crate::{
-    DataDelivery, MediaKind, PublicationIntent, TopicChannel, TopicNotification, TopicPublisher,
-    TopicRegistrations, TopicSubscriber, TrackSelector, ValidationError, VideoSubscription,
+    DataDelivery, MediaKind, PublicationIntent, TopicPublisher, TopicRegistrations,
+    TopicSubscriber, TrackSelector, ValidationError, VideoSubscription,
     ffi::{PublicationConfig, VideoCodec, VideoPublishOptions},
     model::validate_identifier,
 };
@@ -135,8 +135,6 @@ pub enum TrackResourceError {
     Released,
     #[error("data receive buffer cannot represent all publisher tracks")]
     ReceiveOverflow,
-    #[error("data receive channel failed: {0}")]
-    ReceiveChannelFailed(String),
     #[error("data reception failed: {0:?}")]
     ReceiveFailed(crate::ffi::ErrorInfo),
 }
@@ -456,10 +454,6 @@ impl DataReadQueue {
         self.events.clear();
         self.bytes = 0;
     }
-
-    fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
 }
 
 enum DataReceiveIntent {
@@ -468,19 +462,12 @@ enum DataReceiveIntent {
 }
 
 impl DataReceiveIntent {
-    fn matches(
-        &self,
-        room: &str,
-        participant: &str,
-        track: &str,
-        mode: Option<DataDelivery>,
-    ) -> bool {
+    fn matches(&self, room: &str, participant: &str, track: &str) -> bool {
         match self {
             Self::Explicit(subscriber) => {
                 subscriber.room == room
                     && subscriber.participant_id == participant
                     && subscriber.topic == track
-                    && mode.is_none_or(|mode| subscriber.mode == mode)
             }
             Self::Inherit(selector) => {
                 selector.room == room
@@ -1956,12 +1943,9 @@ impl TrackResources {
         let mut update = ReceiveUpdate::default();
         for (owner, receiver) in &mut self.receivers {
             if receiver.failure.is_some()
-                || !receiver.intent.matches(
-                    &source.room,
-                    &source.participant_id,
-                    &source.track_id,
-                    None,
-                )
+                || !receiver
+                    .intent
+                    .matches(&source.room, &source.participant_id, &source.track_id)
             {
                 continue;
             }
@@ -2052,7 +2036,6 @@ impl TrackResources {
                         &subscriber.room,
                         &subscriber.participant_id,
                         &subscriber.topic,
-                        None,
                     )
                 {
                     return None;
@@ -2095,63 +2078,6 @@ impl TrackResources {
             );
         }
         ready
-    }
-
-    /// Feed only notifications already validated and deduplicated by the topic transport.
-    pub fn notify(&mut self, notification: &TopicNotification) -> ReceiveUpdate {
-        let mut update = ReceiveUpdate::default();
-        for (owner, receiver) in &mut self.receivers {
-            let DataReceiveIntent::Explicit(subscriber) = &receiver.intent else {
-                continue;
-            };
-            if receiver.failure.is_some() {
-                continue;
-            }
-            match notification {
-                TopicNotification::Message(message)
-                    if subscriber.room == message.room
-                        && subscriber.participant_id == message.participant_id
-                        && subscriber.topic == message.topic
-                        && subscriber.mode == message.mode =>
-                {
-                    receiver.push(
-                        &message.participant_id,
-                        &message.publication_id,
-                        message.mode,
-                        DataEvent::Message {
-                            participant_id: message.participant_id.clone(),
-                            track_id: message.topic.clone(),
-                            publication_id: message.publication_id.clone(),
-                            delivery: message.mode,
-                            sequence: message.sequence,
-                            data: message.payload.clone(),
-                        },
-                    );
-                }
-                TopicNotification::RecoveryGap { subscriber, .. }
-                    if receiver.intent.matches(
-                        &subscriber.room,
-                        &subscriber.participant_id,
-                        &subscriber.topic,
-                        Some(DataDelivery::Reliable),
-                    ) && subscriber.mode == DataDelivery::Reliable =>
-                {
-                    receiver.lose_continuity("Reliable transport recovery was exhausted");
-                }
-                TopicNotification::ChannelFailed {
-                    channel: TopicChannel::Subscriber(failed),
-                    message,
-                } if subscriber == failed => {
-                    receiver.fail(TrackResourceError::ReceiveChannelFailed(message.clone()));
-                }
-                _ => continue,
-            }
-            if !receiver.queue.is_empty() || receiver.failure.is_some() {
-                update.ready.push(*owner);
-            }
-            update.registrations_changed |= receiver.failure.is_some();
-        }
-        update
     }
 }
 

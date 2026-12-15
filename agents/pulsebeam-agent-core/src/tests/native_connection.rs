@@ -492,12 +492,11 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
         .send_data_at(spec.clone(), bytes.clone(), now)
         .unwrap();
     let notices = drain_notifications(&mut agent);
-    assert!(notices.contains(&Notification::DataSendFinished { send, error: None }));
-    assert!(
-        !notices
-            .iter()
-            .any(|note| matches!(note, Notification::ReliableData { .. }))
+    assert_eq!(
+        notices.iter().filter(|note| matches!(note, Notification::DataSendFinished { send: id, .. } if *id == send)).collect::<Vec<_>>(),
+        vec![&Notification::DataSendFinished { send, error: None }]
     );
+    assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
     let mut incoming = Vec::new();
     let chunks = bytes.chunks(1036);
     let count = chunks.len();

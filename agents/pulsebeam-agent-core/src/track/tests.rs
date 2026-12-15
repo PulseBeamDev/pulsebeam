@@ -1,5 +1,4 @@
 use super::*;
-use crate::TopicMessage;
 
 impl TrackResources {
     fn claim_default_publication(
@@ -25,22 +24,20 @@ fn data(delivery: DataDelivery) -> TrackSpec {
     }
 }
 
-fn message(
-    delivery: DataDelivery,
-    participant: &str,
-    track: &str,
+fn enqueue_message(
+    resources: &mut TrackResources,
+    subscriber: &TopicSubscriber,
+    publication: &str,
     sequence: u64,
     bytes: &[u8],
-) -> TopicNotification {
-    TopicNotification::Message(TopicMessage {
-        room: "room".into(),
-        topic: "events".into(),
-        mode: delivery,
-        publication_id: track.into(),
-        sequence,
-        participant_id: participant.into(),
-        payload: bytes.into(),
-    })
+) {
+    resources.receive_data_event(
+        subscriber,
+        Some(subscriber.mode),
+        publication,
+        DataEvent::message(subscriber, publication, sequence, bytes.into()),
+        |_| false,
+    );
 }
 
 #[test]
@@ -1132,18 +1129,18 @@ fn unreliable_receive_owners_filter_participants_rebind_and_keep_independent_byt
         .unwrap();
     resources.retain_producer(&spec).unwrap();
     assert_eq!(resources.registrations().subscribers.len(), 1);
-    resources.notify(&message(
-        DataDelivery::Unreliable,
-        "bob",
+    enqueue_message(
+        &mut resources,
+        &data_set_source("bob", DataDelivery::Unreliable),
         "old",
         1,
         &[255, 0],
-    ));
+    );
     assert_eq!(resources.read(alice).unwrap(), None);
-    resources.read(all).unwrap();
+    assert_eq!(resources.read(all).unwrap(), None);
+    let source = data_set_source("alice", DataDelivery::Unreliable);
     for track in ["old", "republished"] {
-        let original = message(DataDelivery::Unreliable, "alice", track, 1, &[255, 0]);
-        resources.notify(&original);
+        enqueue_message(&mut resources, &source, track, 1, &[255, 0]);
         if track == "republished" {
             for owner in [all, alice] {
                 assert_eq!(
@@ -1208,12 +1205,9 @@ fn exact_receive_references_share_until_the_last_owner_and_rooms_stay_distinct()
     assert_eq!(resources.registrations().subscribers[1].room, "room-b");
     resources.release_receiver(first);
     assert_eq!(resources.registrations().subscribers.len(), 2);
-    let mut received = message(DataDelivery::Reliable, "alice", "a-track", 0, b"a");
-    let TopicNotification::Message(received) = &mut received else {
-        panic!("message")
-    };
-    received.room = "room-a".into();
-    resources.notify(&TopicNotification::Message(received.clone()));
+    let mut source = data_set_source("alice", DataDelivery::Reliable);
+    source.room = "room-a".into();
+    enqueue_message(&mut resources, &source, "a-track", 0, b"a");
     assert_eq!(
         resources.read(second).unwrap(),
         Some(DataEvent::Message {
@@ -1405,7 +1399,13 @@ fn latest_coalesces_per_track_and_lossy_drops_oldest() {
             )
             .unwrap();
         for sequence in 0..300 {
-            resources.notify(&message(mode, "alice", "track", sequence, &[]));
+            enqueue_message(
+                &mut resources,
+                &data_set_source("alice", mode),
+                "track",
+                sequence,
+                &[],
+            );
         }
         let mut sequences = Vec::new();
         while let Some(DataEvent::Message { sequence, .. }) = resources.read(owner).unwrap() {
@@ -1446,13 +1446,13 @@ fn reliable_overflow_terminates_only_the_slow_subscription() {
                 .unwrap();
         }
         for sequence in 0..=boundary as u64 {
-            resources.notify(&message(
-                DataDelivery::Reliable,
-                "alice",
+            enqueue_message(
+                &mut resources,
+                &data_set_source("alice", DataDelivery::Reliable),
                 "track",
                 sequence,
                 payload,
-            ));
+            );
             assert!(
                 matches!(resources.read(fast), Ok(Some(DataEvent::Message { sequence: observed, .. })) if observed == sequence)
             );
@@ -1479,24 +1479,24 @@ fn reliable_subscription_does_not_restart_at_a_replacement_publication() {
             },
         )
         .unwrap();
-    resources.notify(&message(
-        DataDelivery::Reliable,
-        "alice",
+    enqueue_message(
+        &mut resources,
+        &data_set_source("alice", DataDelivery::Reliable),
         "original",
         42,
         &[],
-    ));
+    );
     assert!(matches!(
         resources.read(owner),
         Ok(Some(DataEvent::Message { sequence: 42, .. }))
     ));
-    resources.notify(&message(
-        DataDelivery::Reliable,
-        "alice",
+    enqueue_message(
+        &mut resources,
+        &data_set_source("alice", DataDelivery::Reliable),
         "replacement",
         0,
         &[],
-    ));
+    );
     for _ in 0..2 {
         assert!(
             matches!(resources.read(owner), Err(TrackResourceError::ReceiveFailed(error)) if error.code == crate::ffi::ErrorCode::ContinuityLost)
@@ -1506,74 +1506,56 @@ fn reliable_subscription_does_not_restart_at_a_replacement_publication() {
 }
 
 #[test]
-fn channel_failure_ends_only_matching_owners() {
-    for mode in [DataDelivery::Latest, DataDelivery::Reliable] {
-        let mut resources = TrackResources::default();
-        let all = TrackOwner(1);
-        let bob = TrackOwner(2);
-        let lossy = TrackOwner(3);
+fn gap_policy_belongs_to_each_matching_reader() {
+    let mut resources = TrackResources::default();
+    let reliable = TrackOwner(1);
+    let latest = TrackOwner(2);
+    let lossy = TrackOwner(3);
+    let bob = TrackOwner(4);
+    for (owner, participant, mode) in [
+        (reliable, "alice", DataDelivery::Reliable),
+        (latest, "alice", DataDelivery::Latest),
+        (lossy, "alice", DataDelivery::Unreliable),
+        (bob, "bob", DataDelivery::Reliable),
+    ] {
         resources
             .receive(
-                all,
+                owner,
                 &data(mode),
                 TrackSelector {
                     room: "room".into(),
-                    participant_id: "alice".into(),
+                    participant_id: participant.into(),
                     track_id: "events".into(),
                 },
             )
             .unwrap();
-        resources
-            .receive(
-                bob,
-                &data(mode),
-                TrackSelector {
-                    room: "room".into(),
-                    participant_id: "bob".into(),
-                    track_id: "events".into(),
-                },
-            )
-            .unwrap();
-        resources
-            .receive(
-                lossy,
-                &data(DataDelivery::Unreliable),
-                TrackSelector {
-                    room: "room".into(),
-                    participant_id: "alice".into(),
-                    track_id: "events".into(),
-                },
-            )
-            .unwrap();
-        resources.notify(&message(mode, "alice", "first", 0, &[]));
-        assert_eq!(resources.read(bob).unwrap(), None);
-        resources.notify(&TopicNotification::ChannelFailed {
-            channel: TopicChannel::Subscriber(TopicSubscriber {
-                room: "room".into(),
-                participant_id: "bob".into(),
-                topic: "events".into(),
-                mode,
-            }),
-            message: "closed".into(),
-        });
-        assert_eq!(
-            resources.read(bob),
-            Err(TrackResourceError::ReceiveChannelFailed("closed".into()))
-        );
-        assert_eq!(resources.read(lossy).unwrap(), None);
-        assert!(matches!(
-            resources.read(all),
-            Ok(Some(DataEvent::Message { .. }))
-        ));
-        let registrations = resources.registrations();
-        assert_eq!(registrations.subscribers.len(), 2);
+    }
+    let source = data_set_source("alice", DataDelivery::Reliable);
+    let gap = DataEvent::Gap {
+        participant_id: "alice".into(),
+        publication_id: "first".into(),
+        from: 3,
+        to: 5,
+    };
+    let ready =
+        resources.receive_data_event(&source, Some(source.mode), "first", gap.clone(), |_| false);
+    assert_eq!(ready, vec![reliable.id(), lossy.id()]);
+    assert!(
+        matches!(resources.read(reliable), Err(TrackResourceError::ReceiveFailed(error)) if error.code == crate::ffi::ErrorCode::ContinuityLost)
+    );
+    assert_eq!(resources.read(latest).unwrap(), None);
+    assert_eq!(resources.read(lossy).unwrap(), Some(gap));
+    assert_eq!(resources.read(bob).unwrap(), None);
+    enqueue_message(&mut resources, &source, "first", 5, b"next");
+    for (owner, delivery) in [
+        (latest, DataDelivery::Latest),
+        (lossy, DataDelivery::Unreliable),
+    ] {
         assert!(
-            registrations
-                .subscribers
-                .iter()
-                .all(|subscriber| subscriber.participant_id == "alice")
+            matches!(resources.read(owner), Ok(Some(DataEvent::Message {delivery: mode, sequence: 5, ..})) if mode == delivery)
         );
     }
+    assert_eq!(resources.registrations().subscribers.len(), 3);
 }
 
 #[test]
@@ -1648,11 +1630,29 @@ fn discontinuity_precedes_replacement_messages_even_under_queue_pressure() {
                 },
             )
             .unwrap();
-        resources.notify(&message(mode, "alice", "first", 0, &[]));
+        enqueue_message(
+            &mut resources,
+            &data_set_source("alice", mode),
+            "first",
+            0,
+            &[],
+        );
         resources.read(owner).unwrap().unwrap();
-        resources.notify(&message(mode, "alice", "intermediate", 0, &[]));
+        enqueue_message(
+            &mut resources,
+            &data_set_source("alice", mode),
+            "intermediate",
+            0,
+            &[],
+        );
         for sequence in 0..=DATA_RECEIVE_CAPACITY as u64 {
-            resources.notify(&message(mode, "alice", "current", sequence, &[]));
+            enqueue_message(
+                &mut resources,
+                &data_set_source("alice", mode),
+                "current",
+                sequence,
+                &[],
+            );
         }
         assert_eq!(
             resources.read(owner).unwrap(),

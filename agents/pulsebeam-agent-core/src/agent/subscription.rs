@@ -765,10 +765,6 @@ impl From<wire::ExecutionStatus> for PublicationExecution {
 fn receive_failure(failure: &crate::TrackResourceError) -> Option<ErrorInfo> {
     match failure {
         crate::TrackResourceError::ReceiveFailed(error) => Some(error.clone()),
-        crate::TrackResourceError::ReceiveChannelFailed(_) => Some(ErrorInfo::new(
-            crate::ffi::ErrorCode::ConnectionFailed,
-            "Data receive channel failed",
-        )),
         crate::TrackResourceError::ReceiveOverflow => Some(ErrorInfo::new(
             crate::ffi::ErrorCode::CapacityExceeded,
             "Data receive buffer capacity was exceeded",

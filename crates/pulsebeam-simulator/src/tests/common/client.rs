@@ -9,8 +9,8 @@ use crate::tests::http_client::HttpClient;
 use anyhow::Context;
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, AudioSubscription, ConnectionState, DataDelivery, DataEvent, DataUpdate,
-    DesiredState, MediaKind, Publication as CatalogPublication, TopicMessage, TopicNotification,
-    TopicPublisher, TopicSubscriber, TrackSelector, VideoObservation, VideoSubscription,
+    DesiredState, MediaKind, Publication as CatalogPublication, TopicPublisher, TopicSubscriber,
+    TrackSelector, VideoObservation, VideoSubscription,
 };
 use pulsebeam_agent_native::{
     Agent, AgentEvent, AsyncHttpClient, AudioInput, Config, DataPublication, DataReceiver,
@@ -3587,7 +3587,7 @@ impl ClientObservation {
 
 #[derive(Default)]
 struct NativeEventLog {
-    topics: Vec<TopicNotification>,
+    topics: Vec<(String, DataEvent)>,
     failure: Option<String>,
     closed: bool,
 }
@@ -3681,7 +3681,7 @@ pub struct ClientContext {
     catalog_participants: BTreeMap<String, pulsebeam_agent_native::agent_core::Participant>,
     pub discovered_tracks: HashSet<String>,
     pub remote_tracks: HashMap<String, String>,
-    pub topic_events: Vec<TopicNotification>,
+    pub topic_events: Vec<(String, DataEvent)>,
     data_publishers: BTreeMap<TopicPublisher, DataPublication>,
     data_subscribers: BTreeMap<TopicSubscriber, DataReceiver>,
     data_catalog: BTreeMap<(String, TopicPublisher), String>,
@@ -4427,39 +4427,20 @@ impl ClientContext {
                 let mut log = output.lock().unwrap();
                 match update {
                     Ok(DataUpdate::Event {
-                        event:
-                            DataEvent::Message {
-                                participant_id,
-                                publication_id,
-                                sequence,
-                                data,
-                                ..
-                            },
-                    }) => log.topics.push(TopicNotification::Message(TopicMessage {
-                        room: registration.room.clone(),
-                        topic: registration.topic.clone(),
-                        mode: registration.mode,
-                        participant_id,
-                        publication_id,
-                        sequence,
-                        payload: data,
-                    })),
-                    Ok(DataUpdate::Event {
-                        event:
-                            DataEvent::Gap {
-                                participant_id,
-                                publication_id,
-                                from,
-                                to,
-                            },
-                    }) => log.topics.push(TopicNotification::RecoveryGap {
-                        subscriber: registration.clone(),
-                        publication_id,
-                        participant_id,
-                        expected_sequence: from,
-                        available_sequence: to,
-                    }),
-                    // This compatibility log counts payloads and gaps, not source changes.
+                        event: event @ (DataEvent::Message { .. } | DataEvent::Gap { .. }),
+                    }) => {
+                        if let DataEvent::Message {
+                            track_id, delivery, ..
+                        } = &event
+                            && (track_id != &registration.topic || *delivery != registration.mode)
+                        {
+                            log.failure.get_or_insert_with(|| {
+                                format!("received {track_id} ({delivery:?}) on {registration:?}")
+                            });
+                            break;
+                        }
+                        log.topics.push((registration.topic.clone(), event));
+                    }
                     Ok(DataUpdate::Event {
                         event: DataEvent::Discontinuity { .. },
                     }) => (),

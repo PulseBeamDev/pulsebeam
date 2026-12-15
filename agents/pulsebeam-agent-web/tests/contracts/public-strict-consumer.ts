@@ -113,7 +113,13 @@ const event = await messages.next();
 if (event && DataEvent.Message.instanceOf(event)) {
   const bytes: Uint8Array = event.inner.data;
   const sequence: bigint = event.inner.sequence;
-  void [bytes, sequence];
+  const publication: string = event.inner.publicationId;
+  const participant: string = event.inner.participantId;
+  // @ts-expect-error no parallel publisher identity
+  event.inner.publisherId;
+  // @ts-expect-error no stream incarnation identity
+  event.inner.streamId;
+  void [bytes, sequence, publication, participant];
 }
 const updates = agent.updates();
 await updates.next();
