@@ -19,7 +19,6 @@ pub(crate) struct Handoff {
 pub(crate) struct TcpFrame {
     pub handoff: Handoff,
     pub grant: Option<crate::route::fabric::subscriber::Subscriber>,
-    pub cutoff: Option<crate::shard_update::PacketCutoff>,
 }
 
 struct MediaWrite {

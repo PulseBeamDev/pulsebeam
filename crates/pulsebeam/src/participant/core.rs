@@ -356,7 +356,6 @@ pub(crate) struct EndpointTurn {
     pub(crate) udp: UdpWork,
     pub(crate) deadline: Option<Instant>,
     pub(crate) installs: std::vec::IntoIter<crate::fabric::InstallReport>,
-    pub(crate) settled: Option<crate::shard_update::PacketCutoff>,
 }
 
 pub(crate) enum DirectInput {
@@ -631,7 +630,6 @@ impl Connection {
                 super::batcher::TcpFrame {
                     handoff,
                     grant: submission.grant,
-                    cutoff: None,
                 },
                 submission.completion,
             )
@@ -640,17 +638,20 @@ impl Connection {
         }
     }
 
-    fn poll_tcp_receipt(&mut self) -> Option<crate::shard_update::PacketCutoff> {
-        let live = self.authorizes(self.transport.writes.ticket()?.handoff);
+    fn poll_tcp_receipt(&mut self) {
+        let Some(frame) = self.transport.writes.ticket() else {
+            return;
+        };
+        let live = self.authorizes(frame.handoff);
         let mut settled = None;
         self.transport.writes.poll(
             &mut std::task::Context::from_waker(&self.wake),
             |_| live,
-            |frame, accepted| settled = Some((frame, accepted)),
+            |frame, accepted| settled = Some((frame.handoff.id, accepted)),
         );
-        let (frame, accepted) = settled?;
-        self.transport.resolve_handoff(frame.handoff.id, accepted);
-        frame.cutoff
+        if let Some((id, accepted)) = settled {
+            self.transport.resolve_handoff(id, accepted);
+        }
     }
 
     fn tcp_deadline(&self, now: Instant) -> Option<Instant> {
@@ -772,8 +773,8 @@ impl Connection {
             udp: UdpWork::default(),
             deadline: None,
             installs: self.take_direct_install_reports(),
-            settled: self.poll_tcp_receipt(),
         };
+        self.poll_tcp_receipt();
         if self.transport.writes.frame_pending() {
             turn.deadline = self.tcp_deadline(now);
             return turn;
@@ -794,8 +795,7 @@ impl Connection {
             self.dispatch_staged_media();
             // Register the receipt wake before yielding the protected work. An
             // immediate refusal or completion instead needs a continuation.
-            let immediate = self.poll_tcp_receipt();
-            debug_assert!(immediate.is_none());
+            self.poll_tcp_receipt();
             turn.deadline = self.tcp_deadline(now);
             if !self.transport.writes.frame_pending() && self.poll_udp_receipt() {
                 self.wake.wake_by_ref();

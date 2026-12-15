@@ -575,7 +575,6 @@ impl DirectRtpFixture {
                     TcpFrame {
                         handoff,
                         grant: Some(exact.clone()),
-                        cutoff: None,
                     },
                     offered,
                 )
@@ -658,6 +657,7 @@ impl DirectRtpFixture {
         assert_eq!(execution.registry.begin(now, 64), 1);
         assert_eq!(execution.registry.schedule.pop(), Some(self.receiver));
         execution.poll_rtc(self.receiver, now);
+        execution.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
         assert!(retired.try_recv().is_ok());
         assert!(repeated.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());

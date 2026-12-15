@@ -6,7 +6,7 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_runtime::{
     net,
     rt::{EndpointWrites, Retirement},
-    sync::oneshot,
+    sync::{FuturesUnordered, oneshot},
 };
 use std::collections::HashMap;
 use std::task::Context;
@@ -49,8 +49,27 @@ type TcpRetirement = Retirement<TcpFrame, crate::ice_tcp::TcpFlowId, Option<Endp
 
 #[derive(Default)]
 struct PacketDrain {
-    outstanding: usize,
+    pending: usize,
+    failed: bool,
     completed: Vec<oneshot::Sender<()>>,
+}
+
+struct PacketFence {
+    key: PacketCutoff,
+    receipt: oneshot::Receiver<()>,
+}
+
+impl Future for PacketFence {
+    type Output = (PacketCutoff, bool);
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.receipt)
+            .poll(cx)
+            .map(|outcome| (self.key, outcome.is_ok()))
+    }
 }
 
 pub(crate) struct ShardExecution {
@@ -60,6 +79,7 @@ pub(crate) struct ShardExecution {
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     retiring: HashMap<ConnectionId, TcpRetirement>,
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
+    packet_fences: FuturesUnordered<PacketFence>,
     pub(super) runtime: ShardRuntime,
     events: std::collections::VecDeque<ShardEvent>,
     udp_tx: pulsebeam_queue::Sender<UdpWork>,
@@ -212,6 +232,7 @@ impl ShardExecution {
             pending_replacements: std::collections::VecDeque::new(),
             retiring: HashMap::new(),
             packet_drains: Default::default(),
+            packet_fences: FuturesUnordered::new(),
             runtime,
             events: std::collections::VecDeque::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
@@ -244,30 +265,36 @@ impl ShardExecution {
         std::pin::pin!(self.registry.wait_ready()).poll(cx)
     }
 
-    fn settle_frame(drains: &mut HashMap<PacketCutoff, PacketDrain>, cutoff: Option<PacketCutoff>) {
-        if let Some(key) = cutoff
-            && let std::collections::hash_map::Entry::Occupied(mut entry) = drains.entry(key)
-        {
-            if entry.get().outstanding > 1 {
-                entry.get_mut().outstanding = entry.get().outstanding.saturating_sub(1);
-            } else {
-                for ack in entry.remove().completed {
-                    let _ = ack.send(());
-                }
-            }
-        }
-    }
-
     fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
         let drained: Vec<_> = self
             .retiring
-            .extract_if(|_, retirement| {
-                retirement.poll(cx, |frame, _| {
-                    Self::settle_frame(&mut self.packet_drains, frame.cutoff);
-                })
-            })
+            .extract_if(|_, retirement| retirement.poll(cx, |_, _| {}))
             .collect();
-        let progressed = !drained.is_empty();
+        let mut progressed = !drained.is_empty();
+        use futures_lite::Stream;
+        for _ in 0..super::worker::SHARD_UPDATE_OP_BUDGET {
+            let std::task::Poll::Ready(Some((key, ok))) =
+                std::pin::Pin::new(&mut self.packet_fences).poll_next(cx)
+            else {
+                break;
+            };
+            progressed = true;
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.packet_drains.entry(key)
+            {
+                let drain = entry.get_mut();
+                drain.failed |= !ok;
+                drain.pending = drain.pending.saturating_sub(1);
+                if drain.pending == 0 {
+                    let drain = entry.remove();
+                    if !drain.failed {
+                        for ack in drain.completed {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            }
+        }
         for (_, retirement) in drained {
             retirement.finish(|endpoint| {
                 if let Some(endpoint) = endpoint {
@@ -471,23 +498,21 @@ impl ShardExecution {
                 && let Some(writes) =
                     Self::writes_for(&mut self.registry, &mut self.retiring, connection)
             {
-                writes.withdraw_frame(|frame| {
-                    if !frame
+                let matches = |frame: &TcpFrame| {
+                    frame
                         .grant
                         .as_ref()
                         .is_some_and(|current| current.same_grant(grant))
-                    {
-                        return false;
-                    }
-                    if frame.cutoff.is_none()
-                        && let Some(key) = change.cutoff
-                    {
-                        frame.cutoff = Some(key);
-                        let drain = self.packet_drains.entry(key).or_default();
-                        drain.outstanding = drain.outstanding.saturating_add(1);
-                    }
-                    true
-                });
+                };
+                if let Some(key) = change.cutoff {
+                    let (tx, receipt) = oneshot::channel();
+                    let drain = self.packet_drains.entry(key).or_default();
+                    drain.pending = drain.pending.saturating_add(1);
+                    self.packet_fences.push(PacketFence { key, receipt });
+                    writes.fence_frame(|_, frame| matches(frame), tx);
+                } else {
+                    writes.withdraw_frame(|frame| matches(frame));
+                }
             }
             if let Some(destination) = self.registry.resolve_connection(connection) {
                 if !grant.is_live()
@@ -718,7 +743,6 @@ impl ShardExecution {
         let turn = participant.turn(now, &mut events);
         self.events
             .extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
-        Self::settle_frame(&mut self.packet_drains, turn.settled);
         if let Some(deadline) = turn.deadline {
             self.registry.schedule.arm(key, deadline);
         }
@@ -1060,7 +1084,6 @@ mod wrong_owner_tests {
                                 id: 1,
                             },
                             grant: None,
-                            cutoff: None,
                         },
                         completion,
                     )

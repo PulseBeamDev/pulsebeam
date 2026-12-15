@@ -113,7 +113,7 @@ mod primitives {
         pub use tokio::task::coop::poll_proceed;
     }
 
-    pub use futures::task::AtomicWaker;
+    pub use futures::{stream::FuturesUnordered, task::AtomicWaker};
 }
 
 pub use primitives::*;
