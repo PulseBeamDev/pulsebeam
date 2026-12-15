@@ -434,7 +434,10 @@ impl RtcDriver {
                 match tx.target {
                     TransmitTarget::Udp { remote, .. } => {
                         let len = tx.payload.len();
-                        if !self.udp_packets.push_back(remote, tx.payload.into()) {
+                        if !self
+                            .udp_packets
+                            .push_control(&self.input, remote, tx.payload.into())
+                        {
                             metrics::counter!("participant_udp_egress_dropped_bytes", "reason" => "queue_full")
                                 .increment(len as u64);
                         }
@@ -1189,9 +1192,17 @@ mod tests {
             );
             assert_eq!(replacement_output.try_recv().unwrap().payload, b"new");
             for _ in 0..pulsebeam_runtime::net::BATCH_SIZE {
-                assert!(transport.udp_packets.push_back(remote, vec![1]));
+                assert!(
+                    transport
+                        .udp_packets
+                        .push_control(&transport.input, remote, vec![1])
+                );
             }
-            assert!(!transport.udp_packets.push_back(remote, vec![2]));
+            assert!(
+                !transport
+                    .udp_packets
+                    .push_control(&transport.input, remote, vec![2])
+            );
             assert!(matches!(
                 transport.poll_output(None),
                 TransportPollOutput::Pending

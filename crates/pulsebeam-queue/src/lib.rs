@@ -27,6 +27,10 @@ impl<T> Sender<T> {
         self.inner.close();
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     /// Immediately accepts the value or returns ownership as Full/Closed.
     ///
     /// Does not wait for receiver progress. Use this on realtime paths.

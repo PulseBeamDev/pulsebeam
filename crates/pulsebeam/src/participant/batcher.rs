@@ -1,10 +1,11 @@
+use super::transport::Ingress;
 use arrayvec::ArrayVec;
 use pulsebeam_runtime::{net, sync::oneshot};
 use std::{collections::VecDeque, net::SocketAddr};
 
 #[derive(Default)]
 pub(crate) struct UdpWork {
-    control: VecDeque<(SocketAddr, Vec<u8>)>,
+    control: VecDeque<(SocketAddr, Vec<u8>, Ingress)>,
     // A protected media handoff ends the RTC turn until its receipt is resolved.
     media: Option<(pulsebeam_udp::SendEntry, MediaWrite)>,
 }
@@ -27,11 +28,16 @@ struct MediaWrite {
 }
 
 impl UdpWork {
-    pub fn push_back(&mut self, dst: SocketAddr, contents: Vec<u8>) -> bool {
+    pub(super) fn push_control(
+        &mut self,
+        owner: &Ingress,
+        dst: SocketAddr,
+        contents: Vec<u8>,
+    ) -> bool {
         if !self.admits(&contents) {
             return false;
         }
-        self.control.push_back((dst, contents));
+        self.control.push_back((dst, contents, owner.clone()));
         true
     }
 
@@ -73,13 +79,27 @@ impl UdpWork {
     #[cfg(test)]
     pub(crate) fn into_control(self) -> impl Iterator<Item = (SocketAddr, Vec<u8>)> {
         assert!(self.media.is_none());
-        self.control.into_iter()
+        self.control.into_iter().map(|(dst, bytes, _)| (dst, bytes))
+    }
+}
+
+enum Submission {
+    Control(Ingress),
+    Media(MediaWrite),
+}
+
+impl Submission {
+    fn live(&self) -> bool {
+        match self {
+            Self::Control(endpoint) => !endpoint.is_closed(),
+            Self::Media(write) => !write.done.is_closed() && write.permit.is_live(),
+        }
     }
 }
 
 pub(crate) struct UdpBatch {
     max_segments: usize,
-    packets: ArrayVec<(pulsebeam_udp::SendEntry, Option<MediaWrite>), { net::BATCH_SIZE }>,
+    packets: ArrayVec<(pulsebeam_udp::SendEntry, Submission), { net::BATCH_SIZE }>,
 }
 
 impl UdpBatch {
@@ -96,19 +116,19 @@ impl UdpBatch {
 
     pub(crate) fn fill(&mut self, work: &mut UdpWork) -> bool {
         while !self.packets.is_full() {
-            let Some((dst, contents)) = work.control.pop_front() else {
+            let Some((dst, contents, owner)) = work.control.pop_front() else {
                 if let Some((entry, write)) = work.media.take() {
-                    self.packets.push((entry, Some(write)));
+                    self.packets.push((entry, Submission::Media(write)));
                 }
                 return true;
             };
             let mut entry = pulsebeam_udp::SendEntry::new(dst, contents);
-            while let Some((dst, payload)) = work.control.front()
+            while let Some((dst, payload, _)) = work.control.front()
                 && entry.try_append(*dst, payload, self.max_segments)
             {
                 work.control.pop_front();
             }
-            self.packets.push((entry, None));
+            self.packets.push((entry, Submission::Control(owner)));
         }
         work.is_empty()
     }
@@ -135,10 +155,7 @@ impl UdpBatch {
         let mut packets = ArrayVec::<pulsebeam_udp::SendDatagram<'_>, { net::BATCH_SIZE }>::new();
         let mut offered = [None; net::BATCH_SIZE];
         for ((entry, handoff), included) in self.packets.iter().zip(&mut offered) {
-            if handoff
-                .as_ref()
-                .is_none_or(|write| !write.done.is_closed() && write.permit.is_live())
-            {
+            if handoff.live() {
                 *included = Some(packets.len());
                 packets.push(entry.datagram());
             }
@@ -151,7 +168,7 @@ impl UdpBatch {
         drop(packets);
         for ((_entry, handoff), index) in self.packets.drain(..).zip(offered) {
             let committed = index.is_some_and(|i| i < accepted);
-            if let Some(write) = handoff {
+            if let Submission::Media(write) = handoff {
                 let _ = write.done.send(committed);
                 #[cfg(feature = "sim")]
                 if committed {
@@ -190,8 +207,14 @@ mod tests {
         let cancelled = stage(0, current.clone());
         let mut third = stage(3, current);
         let mut work = UdpWork::default();
-        assert!(work.push_back(addr, vec![4; 400]));
-        assert!(work.push_back(addr, vec![5; 400]));
+        let (old, inbox) = crate::participant::transport::ingress(std::task::Waker::noop().clone());
+        assert!(work.push_control(&old, addr, vec![0; 400]));
+        assert!(batch.fill(&mut work));
+        drop(inbox);
+        let (live, _inbox) =
+            crate::participant::transport::ingress(std::task::Waker::noop().clone());
+        assert!(work.push_control(&live, addr, vec![4; 400]));
+        assert!(work.push_control(&live, addr, vec![5; 400]));
         assert!(batch.fill(&mut work));
         revoked.authority.revoke();
         controller.stop_execution();

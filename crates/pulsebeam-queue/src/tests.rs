@@ -191,7 +191,9 @@ fn control_send_cancellation_space_and_receiver_drop() {
             .is_pending()
     );
     let before = wakes.0.load(Ordering::Relaxed);
+    assert!(!tx.is_closed());
     drop(rx);
+    assert!(tx.is_closed());
     assert!(wakes.0.load(Ordering::Relaxed) > before);
     let Poll::Ready(Err(SendError(value))) = send.as_mut().poll(&mut Context::from_waker(&waker))
     else {

@@ -47,6 +47,10 @@ impl<U, T> Clone for EndpointPort<U, T> {
 }
 
 impl<U, T> EndpointPort<U, T> {
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
     pub fn offer(&self, input: EndpointInput<U, T>) -> bool {
         let available = self.credits.lane(&input);
         if available
