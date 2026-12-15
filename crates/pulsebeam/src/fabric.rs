@@ -634,17 +634,15 @@ impl Publisher {
         }
     }
 
-    pub(crate) fn emission(&self) -> Emission {
-        self.source.emission()
-    }
-
     pub(crate) fn source(&self) -> Source {
         self.source.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn successor(&self) -> Self {
-        self.actor.publisher(self.emission(), None, None).unwrap()
+        self.actor
+            .publisher(self.source.emission(), None, None)
+            .unwrap()
     }
 
     pub(crate) fn fence(&self) {

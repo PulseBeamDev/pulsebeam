@@ -264,12 +264,9 @@ impl std::fmt::Display for NodeTransportAddress {
     }
 }
 
-/// Destination-owned semantic dispatch. Link owns
-/// transport receipt, loss and transmission identity.
 #[derive(Debug)]
 pub(crate) struct RouteRuntimeEntry {
     pub epoch: u16,
-    pub target: crate::keys::TrackHandle,
 }
 
 /// Hands out `(slot, epoch)` pairs within one shard's slot namespace.
@@ -437,7 +434,7 @@ impl RouteRuntime {
         }
     }
 
-    pub fn install(&mut self, address: NodeRouteAddress, target: crate::keys::TrackHandle) {
+    pub fn install(&mut self, address: NodeRouteAddress) {
         debug_assert_eq!(
             address.shard(),
             self.shard_id,
@@ -451,7 +448,6 @@ impl RouteRuntime {
         };
         *slot = Some(RouteRuntimeEntry {
             epoch: address.epoch,
-            target,
         });
     }
 
@@ -482,6 +478,7 @@ impl RouteRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn entry(&self, address: NodeRouteAddress) -> Option<&RouteRuntimeEntry> {
         if address.shard() != self.shard_id {
             return None;
@@ -490,10 +487,6 @@ impl RouteRuntime {
             Some(Some(entry)) if entry.epoch == address.epoch => Some(entry),
             _ => None,
         }
-    }
-
-    pub fn resolve(&self, address: NodeRouteAddress) -> Option<crate::keys::TrackHandle> {
-        self.entry(address).map(|entry| entry.target)
     }
 
     #[cfg(test)]
@@ -648,11 +641,11 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn accounting_is_scoped_to_one_incarnation() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 1), crate::keys::TrackHandle::default());
+        runtime.install(address(0, 0, 1));
 
         assert!(runtime.entry_mut(address(0, 0, 1)).is_some());
         assert!(!runtime.retire(address(1, 0, 1)));
-        assert!(runtime.resolve(address(0, 0, 1)).is_some());
+        assert!(runtime.entry(address(0, 0, 1)).is_some());
         assert!(
             runtime.entry_mut(address(0, 0, 2)).is_none(),
             "a different epoch is a different route"
@@ -667,10 +660,10 @@ mod tests {
     async fn a_new_epoch_hides_superseded_dispatch() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let old = address(0, 0, 7);
-        runtime.install(old, crate::keys::TrackHandle::default());
+        runtime.install(old);
 
         let replacement = address(0, 0, 8);
-        runtime.install(replacement, crate::keys::TrackHandle::default());
+        runtime.install(replacement);
 
         assert!(runtime.entry(replacement).is_some());
         assert!(runtime.entry(old).is_none());
@@ -679,7 +672,7 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn retiring_accounting_is_idempotent_and_epoch_checked() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 4), crate::keys::TrackHandle::default());
+        runtime.install(address(0, 0, 4));
 
         assert!(
             !runtime.retire(address(0, 0, 3)),

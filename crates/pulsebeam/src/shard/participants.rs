@@ -369,6 +369,7 @@ impl ParticipantRegistry {
         }
     }
 
+    #[cfg(test)]
     pub fn ingress_for(&self, handle: ParticipantHandle) -> Option<NodeTransportAddress> {
         Some(self.participants.get(handle)?.ingress)
     }

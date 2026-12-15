@@ -434,16 +434,16 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         assert_eq!(media.receive_publication, Some(expected));
     }
     actor.commit_materialization(pending, wall).unwrap();
-    let mut forwarded = Vec::new();
-    while let Ok(update) = updates.try_recv() {
-        forwarded.extend(update.interests.iter().filter_map(|change| {
-            change
-                .subscribe
-                .iter()
-                .any(|subscriber| subscriber.connection() == listener_connection)
-                .then_some(change.publication)
-        }));
-    }
+    let forwarded: Vec<_> = publications
+        .iter()
+        .copied()
+        .filter(|publication| {
+            actor.lifecycle.viewers(*publication).any(|grant| {
+                grant.connection() == listener_connection
+                    && actor.lifecycle.is_current_fabric_grant(grant)
+            })
+        })
+        .collect();
     assert_eq!(forwarded, [publications[1], publications[3]]);
     let (_, receiver) = actor
         .core

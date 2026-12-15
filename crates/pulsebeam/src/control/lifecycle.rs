@@ -371,6 +371,13 @@ impl TrackLifecycle {
         Some(self.reconcile(identity, registry, now))
     }
 
+    pub(super) fn viewers(
+        &self,
+        publication: PublicationKey,
+    ) -> impl Iterator<Item = &crate::route::fabric::subscriber::Subscriber> {
+        self.fabric_subscribers.viewers(publication)
+    }
+
     pub(super) fn is_current_fabric_grant(
         &self,
         grant: &crate::route::fabric::subscriber::Subscriber,
@@ -3169,7 +3176,7 @@ mod tests {
                 publication: identity.publication_id,
                 connection,
                 incarnation: audio.source().incarnation(),
-                emission: audio.emission(),
+                emission: audio.source().emission(),
             })
         );
         assert!(

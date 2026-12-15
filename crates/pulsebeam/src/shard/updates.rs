@@ -122,11 +122,7 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            for install in delta.fabric_children.drain(..) {
-                let _ = install
-                    .result
-                    .send(execution.install_live_network_child(install.child, install.lifetime));
-            }
+
             for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
                 execution.fence_retirement(connection, ack);
             }

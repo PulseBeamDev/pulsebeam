@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::fabric::LiveNetworkChild;
+
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
@@ -35,32 +35,6 @@ pub(crate) struct FabricInterests {
     pub revoke: Vec<crate::route::fabric::subscriber::Subscriber>,
     pub cutoff: Option<PacketCutoff>,
     pub subscribe: Vec<crate::route::fabric::subscriber::Subscriber>,
-}
-
-#[cfg(any(test, feature = "transport-conformance"))]
-impl FabricInterests {
-    pub(crate) fn fixture(
-        publication: PublicationKey,
-        revoke: Vec<ConnectionId>,
-        subscribe: Vec<ConnectionId>,
-    ) -> Self {
-        Self {
-            publication,
-            revoke: revoke
-                .into_iter()
-                .map(|connection| {
-                    crate::route::fabric::subscriber::Subscriber::new(connection, publication)
-                })
-                .collect(),
-            cutoff: None,
-            subscribe: subscribe
-                .into_iter()
-                .map(|connection| {
-                    crate::route::fabric::subscriber::Subscriber::new(connection, publication)
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -96,13 +70,6 @@ pub(crate) enum ShardUpdateOp {
 }
 
 #[derive(Debug)]
-pub(crate) struct InstallNetworkChild<T, B = pulsebeam_link::BindingCutoff> {
-    pub child: T,
-    pub lifetime: B,
-    pub result: oneshot::Sender<Option<T>>,
-}
-
-#[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
@@ -110,8 +77,6 @@ pub(crate) struct ShardUpdate {
     pub lifecycle: Vec<ShardUpdateOp>,
     pub plans: Vec<TrackPlanUpdate>,
     pub interests: Vec<FabricInterests>,
-    pub fabric_children:
-        Vec<InstallNetworkChild<LiveNetworkChild, crate::link::wan_host::LiveBinding>>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
@@ -127,7 +92,6 @@ impl ShardUpdate {
             lifecycle: Vec::new(),
             plans: Vec::new(),
             interests: Vec::new(),
-            fabric_children: Vec::new(),
 
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
@@ -140,7 +104,6 @@ impl ShardUpdate {
             && self.lifecycle.is_empty()
             && self.plans.is_empty()
             && self.interests.is_empty()
-            && self.fabric_children.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -150,10 +113,6 @@ impl ShardUpdate {
         self.shard == shard
             && self.generation > current_revision
             && self.lifecycle.iter().all(|op| op.is_owned_by(shard))
-            && self
-                .fabric_children
-                .iter()
-                .all(|install| install.child.destination.shard() == shard)
     }
 }
 
@@ -168,27 +127,6 @@ pub(crate) struct ShardUpdateWriter {
 impl ShardUpdateWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    pub(crate) fn stage_live_network_child(
-        &mut self,
-        generation: u64,
-        child: LiveNetworkChild,
-        lifetime: crate::link::wan_host::LiveBinding,
-    ) -> oneshot::Receiver<Option<LiveNetworkChild>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || child.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!("a Fabric child must be installed at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.fabric_children.push(InstallNetworkChild {
-            child,
-            lifetime,
-            result,
-        });
-        receipt
     }
 
     pub(crate) fn stage_packet_cutoff(

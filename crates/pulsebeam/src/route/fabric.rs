@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use crate::{entity::PublicationKey, route::NodeRouteAddress};
+use crate::entity::PublicationKey;
 
 pub(crate) mod relay;
 pub(crate) mod subscriber;
@@ -11,12 +11,6 @@ pub(crate) struct RtpSourceEncoding {
     pub primary: crate::media::Ssrc,
     pub rid: Option<crate::media::Rid>,
     pub payload_type: crate::media::Pt,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiveNetworkChild {
-    pub input: LiveInput,
-    pub destination: NodeRouteAddress,
 }
 
 /// Authenticated receive coordinates, independent of local delivery.

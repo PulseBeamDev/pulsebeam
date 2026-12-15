@@ -403,11 +403,7 @@ async fn open_data(
     let ack = time::timeout(Duration::from_secs(2), async {
         loop {
             let staged = receiver
-                .stage_wan_live_receive(Instant::now(), spec(), |child, _| {
-                    let (install, receipt) = oneshot::channel();
-                    install.send(Some(child)).unwrap();
-                    receipt
-                })
+                .stage_wan_live_receive(Instant::now(), spec())
                 .unwrap();
             loop {
                 if let Some(ack) = receiver.wan_offers(receiver_peer).first() {

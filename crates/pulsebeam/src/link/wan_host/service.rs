@@ -144,7 +144,7 @@ impl Service {
                 else {
                     return Ok(());
                 };
-                let mut host = WanHost::attach(socket, id, origin, driver, LIMITS.active_windows);
+                let mut host = WanHost::attach(socket, id, origin, driver);
                 host.commands = Some(commands);
                 host.egress.inbox = Some(media);
                 host.egress.protected_egress_bps = protected_egress_bps;

@@ -2941,6 +2941,31 @@ impl ControllerActor {
                     self.stage_plans_at(shard, outcome.generation, plans);
                 }
                 TrackLifecycleOperation::Interests { shard, change } => {
+                    if !change.subscribe.is_empty()
+                        && let Some(source) = self.links.as_ref().and_then(|links| {
+                            links.imported_source(
+                                change.publication,
+                                pulsebeam_runtime::time::Instant::now(),
+                            )
+                        })
+                    {
+                        for grant in &change.subscribe {
+                            self.stage_update_at(
+                                shard,
+                                outcome.generation,
+                                crate::shard_update::ShardUpdateOp::InstallDirectRtp {
+                                    shard,
+                                    grant: grant.clone(),
+                                    source: source.clone(),
+                                    selected_encoding: None,
+                                },
+                                None,
+                            );
+                        }
+                    }
+                    if change.revoke.is_empty() {
+                        continue;
+                    }
                     let Some(writer) = self.updates.get_mut(shard.index()) else {
                         debug_assert!(false, "Fabric interests must target a live shard");
                         continue;
@@ -3016,29 +3041,31 @@ impl ControllerActor {
         now: pulsebeam_runtime::time::Instant,
         spec: super::link::wan::WanLiveReceiveSpec,
     ) -> Option<peer_ownership::relay::fabric::WanLiveRouteAck> {
+        let publication = spec.source.publisher.publication;
         let links = self.links.as_mut()?;
-        let updates = &mut self.updates;
-        let generation = self.lifecycle.next_generation();
-        let mut staged = Vec::new();
-        let receive = links.stage_wan_live_receive(now, spec, |child, lifetime| {
-            let shard = child.destination.shard();
-            if let Some(writer) = updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                staged.push(shard);
-                writer.stage_live_network_child(generation, child, lifetime)
-            } else {
-                let (tx, receipt) = oneshot::channel();
-                let _ = tx.send(None);
-                receipt
+        let ack = links.stage_wan_live_receive(now, spec).ok()?;
+        if let Some(source) = links.imported_source(publication, now) {
+            let generation = self.lifecycle.next_generation();
+            let grants: Vec<_> = self.lifecycle.viewers(publication).cloned().collect();
+            for grant in grants {
+                if let Some((_, owner)) = self.core.registry.get_connection(grant.connection()) {
+                    let shard = owner.shard_id;
+                    self.stage_update_at(
+                        shard,
+                        generation,
+                        crate::shard_update::ShardUpdateOp::InstallDirectRtp {
+                            shard,
+                            grant,
+                            source: source.clone(),
+                            selected_encoding: None,
+                        },
+                        None,
+                    );
+                }
             }
-        });
-        for shard in staged {
-            self.mark_update_touched(shard);
+            self.publish_staged();
         }
-        self.publish_staged();
-        receive.ok()
+        Some(ack)
     }
 
     fn receive_wan_video_budget(

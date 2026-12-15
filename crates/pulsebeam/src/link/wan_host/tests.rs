@@ -8,8 +8,6 @@ use super::*;
 use crate::{
     entity::{ConnectionId, TrackKind},
     fabric::Emission,
-    id::ShardId,
-    route::{NodeRouteAddress, RouteId},
 };
 
 impl Commands {
@@ -353,7 +351,8 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
                 timing: None,
                 activity: Some(activity.clone()),
                 rtx,
-                target: LiveTarget::Transit(Box::new(input), cutoff.clone()),
+                input,
+                cutoff: cutoff.clone(),
                 report,
             })
             .unwrap();
@@ -723,39 +722,29 @@ async fn submit_paced(
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_windows() {
+async fn protected_boundary_datagrams_reach_only_activated_publication_windows() {
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
     let start = (1 << 32) | 0x18000;
     let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+
     let cutoff = control.reserve_wan_binding(right.id).unwrap();
-    let child = LiveNetworkChild {
-        destination: address,
-        input: crate::route::fabric::LiveInput {
-            ingress: pulsebeam_link::FabricIngress {
-                association: right.id,
-                key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-            },
-            publication: ConnectionId::from_bytes([7; 16])
-                .fixture_publication(TrackKind::Video, "wan"),
-            incarnation: NonZeroU64::MIN,
-            sequence_anchor: 0,
-            emission: Emission::new(Profile::H264, &[]).unwrap(),
-            window,
+    let input = crate::route::fabric::LiveInput {
+        ingress: pulsebeam_link::FabricIngress {
+            association: right.id,
+            key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
         },
+        publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
+        incarnation: NonZeroU64::MIN,
+        sequence_anchor: 0,
+        emission: Emission::new(Profile::H264, &[]).unwrap(),
+        window,
     };
     let mut now = Instant::now();
     let expires = now.checked_add(Duration::from_secs(2)).unwrap();
-    let (installed, receipt) = oneshot::channel();
+
     let (report, mut active) = oneshot::channel();
-    let sibling = LiveNetworkChild {
-        destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
-        ..child
-    };
-    let sibling_cutoff = control.reserve_wan_binding(right.id).unwrap();
-    let (ready, other_receipt) = oneshot::channel();
-    ready.send(Some(sibling)).unwrap();
+
     let activity = ReceiveActivity::default();
     let (commands, inbox, _media) = command_channel(right.id, crate::fabric::Control::new());
     right.commands = Some(inbox);
@@ -763,9 +752,9 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut spawned = fabric.capture_publication_actor();
     let owner = crate::fabric::Import::new(
         &fabric,
-        child.input.publication,
-        child.input.emission,
-        child.input.incarnation,
+        input.publication,
+        input.emission,
+        input.incarnation,
         None,
     )
     .unwrap();
@@ -777,39 +766,23 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             .try_install(
                 &owner.publisher().source(),
                 &sink,
-                crate::route::fabric::subscriber::Subscriber::new(
-                    connection,
-                    child.input.publication,
-                ),
+                crate::route::fabric::subscriber::Subscriber::new(connection, input.publication),
             )
             .unwrap()
     };
     let viewer = subscribe();
-    right.install(
-        now,
-        ReceiveCommand {
-            publication: commands.import(owner.clone()),
-            deadline: wan::LiveDeadline::new(expires.into_std()),
-            timing: None,
-            activity: Some(activity.clone()),
-            rtx: None,
-            target: LiveTarget::Local(vec![
-                ChildInstall {
-                    child,
-                    cutoff: cutoff.clone(),
-                    receipt,
-                },
-                ChildInstall {
-                    child: sibling,
-                    cutoff: sibling_cutoff.clone(),
-                    receipt: other_receipt,
-                },
-            ]),
-            report,
-        },
-    );
+    let install = ReceiveCommand {
+        publication: commands.import(owner.clone()),
+        deadline: wan::LiveDeadline::new(expires.into_std()),
+        timing: None,
+        activity: Some(activity.clone()),
+        rtx: None,
+        input,
+        cutoff: cutoff.clone(),
+        report,
+    };
     let spec = WindowSpec {
-        authority: child.input.incarnation,
+        authority: input.incarnation,
         direction: Direction::Send,
         start,
         ssrc,
@@ -857,7 +830,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         active.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    installed.send(Some(child)).unwrap();
+    right.install(now, install);
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), window);
     actor.apply_changes();
@@ -890,22 +863,16 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         right.poll(now).unwrap();
         let image = actor.try_import().unwrap();
         assert!(actor.try_import().is_none());
-        if delta == 1 {
-            assert_ne!(cutoff.id(), sibling_cutoff.id());
-            sibling_cutoff.fence();
-            assert!(cutoff.is_live());
-        }
+        assert!(cutoff.is_live());
         let expected = u64::try_from(sealed_len).unwrap();
         assert_eq!(left.socket.counters().submitted_bytes - submitted, expected);
         assert_eq!(right.socket.counters().received_bytes - received, expected);
 
         assert!(
             image.position == position
-                && image
-                    .parent()
-                    .is_some_and(|p| p.ingress == child.input.ingress
-                        && p.window == window
-                        && p.path.cutoff.id() == cutoff.id())
+                && image.parent().is_some_and(|p| p.ingress == input.ingress
+                    && p.window == window
+                    && p.path.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
                 && image
                     .image
@@ -928,19 +895,16 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let next_start = start + pulsebeam_core::fabric::wan::WINDOW_SPAN;
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
     let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
-    let next_child = LiveNetworkChild {
-        destination: child.destination,
-        input: crate::route::fabric::LiveInput {
-            ingress: pulsebeam_link::FabricIngress {
-                key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
-                ..child.input.ingress
-            },
-            window: next_window,
-            ..child.input
+    let next_input = crate::route::fabric::LiveInput {
+        ingress: pulsebeam_link::FabricIngress {
+            key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
+            ..input.ingress
         },
+        window: next_window,
+        ..input
     };
     let next_cutoff = control.reserve_wan_binding(right.id).unwrap();
-    let (installed, receipt) = oneshot::channel();
+
     let (report, mut active) = oneshot::channel();
     right.install(
         now,
@@ -950,11 +914,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             timing: None,
             activity: None,
             rtx: None,
-            target: LiveTarget::Local(vec![ChildInstall {
-                child: next_child,
-                cutoff: next_cutoff.clone(),
-                receipt,
-            }]),
+            input: next_input,
+            cutoff: next_cutoff.clone(),
             report,
         },
     );
@@ -971,7 +932,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         left.prepare(now, next, next_start, &packet(0x20000, 16).unwrap())
             .is_err()
     );
-    installed.send(Some(next_child)).unwrap();
+
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), next_window);
     left.driver
@@ -1042,7 +1003,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     right.commands = Some(commands);
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+
     let mut fabric = crate::fabric::Control::new();
     let mut spawned = fabric.capture_publication_actor();
     let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "wan");
@@ -1067,21 +1028,18 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
         let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
-        let child = LiveNetworkChild {
-            destination: address,
-            input: crate::route::fabric::LiveInput {
-                ingress: pulsebeam_link::FabricIngress {
-                    association: right.id,
-                    key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                },
-                publication,
-                incarnation: NonZeroU64::MIN,
-                sequence_anchor: start,
-                emission,
-                window,
+        let input = crate::route::fabric::LiveInput {
+            ingress: pulsebeam_link::FabricIngress {
+                association: right.id,
+                key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
             },
+            publication,
+            incarnation: NonZeroU64::MIN,
+            sequence_anchor: start,
+            emission,
+            window,
         };
-        let (installed, receipt) = oneshot::channel();
+
         let (report, mut active) = oneshot::channel();
         right.install(
             now,
@@ -1091,19 +1049,16 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 timing: None,
                 activity: None,
                 rtx: None,
-                target: LiveTarget::Local(vec![ChildInstall {
-                    child,
-                    cutoff: parent.clone(),
-                    receipt,
-                }]),
+                input,
+                cutoff: parent.clone(),
                 report,
             },
         );
-        installed.send(Some(child)).unwrap();
+
         right.poll(now).unwrap();
         assert_eq!(active.try_recv().unwrap().unwrap(), window);
         let spec = WindowSpec {
-            authority: child.input.incarnation,
+            authority: input.incarnation,
             direction: Direction::Send,
             start,
             ssrc,
@@ -1134,7 +1089,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 },
                 SendPolicy::Fixed,
                 Some(SendParent::transit(inbound.upstream(
-                    child.input,
+                    input,
                     parent.clone(),
                     wan::LiveDeadline::new(expires.into_std()),
                 ))),

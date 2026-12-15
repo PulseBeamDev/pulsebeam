@@ -106,6 +106,13 @@ pub(crate) struct Change {
 }
 
 impl Interests {
+    pub(crate) fn viewers(&self, publication: PublicationKey) -> impl Iterator<Item = &Subscriber> {
+        self.active
+            .get(&publication)
+            .into_iter()
+            .flat_map(|grants| grants.values())
+    }
+
     pub(crate) fn has_viewers(&self, publication: PublicationKey) -> bool {
         self.active.contains_key(&publication)
     }

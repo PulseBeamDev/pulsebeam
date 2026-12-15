@@ -14,12 +14,11 @@ use std::collections::HashMap;
 use std::task::Context;
 
 use crate::clock::WallAnchor;
-#[cfg(test)]
-use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
 use crate::shard_update::PacketCutoff;
+#[cfg(test)]
+use crate::{fabric::Emission, keys::ParticipantHandle};
 use crate::{
-    keys::ParticipantHandle,
     participant::{ConnectionConfig, batcher::UdpWork},
     shard::{
         participants::{Closing, EndpointChange, ParticipantRegistry, WriterFence},
@@ -313,19 +312,6 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn install_live_network_child(
-        &mut self,
-        child: crate::route::fabric::LiveNetworkChild,
-        lifetime: crate::link::wan_host::LiveBinding,
-    ) -> Option<crate::route::fabric::LiveNetworkChild> {
-        let track = self.runtime.track_handle(child.input.publication)?;
-        // The import belongs to the publication. Each endpoint independently
-        // checks its own authority when installing and writing its branch.
-        let installed = self.runtime.install_live_network_child(child, lifetime)?;
-        self.bind_import_receivers(track);
-        Some(installed)
-    }
-
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
@@ -333,11 +319,11 @@ impl ShardExecution {
                 address,
                 publication_id,
             } => {
-                let Some(handle) = self.runtime.track_handle(*publication_id) else {
+                if self.runtime.track_handle(*publication_id).is_none() {
                     debug_assert!(false, "a route must target a live shard track");
                     return;
                 };
-                self.runtime.routes.install(*address, handle);
+                self.runtime.routes.install(*address);
             }
             crate::shard_update::ShardUpdateOp::InstallDirectRtp {
                 grant,
@@ -352,7 +338,11 @@ impl ShardExecution {
                     receiver,
                     EndpointChange::Install {
                         source: source.clone(),
-                        input: crate::participant::DirectInput::Local(*selected_encoding),
+                        input: if source.is_imported() {
+                            crate::participant::DirectInput::Link
+                        } else {
+                            crate::participant::DirectInput::Local(*selected_encoding)
+                        },
                         grant: grant.clone(),
                     },
                     #[cfg(test)]
@@ -361,7 +351,6 @@ impl ShardExecution {
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
-                self.runtime.retire_fabric_route(*address);
             }
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
                 self.socket.retire_transport(*address);
@@ -374,14 +363,7 @@ impl ShardExecution {
                 self.pending_replacements.retain(|pending| {
                     pending.transport != *address || pending.config.connection_id != *connection
                 });
-                if let Some(handle) = self.registry.resolve_connection(*connection)
-                    && self
-                        .registry
-                        .ingress_for(handle)
-                        .is_some_and(|ingress| ingress == *address)
-                {
-                    self.runtime.retire_fabric_participant(handle);
-                }
+
                 if let Some(removed) = self.registry.remove(*connection, *address) {
                     self.socket.retire_transport(*address);
                     self.retiring.insert(*connection, removed);
@@ -440,8 +422,6 @@ impl ShardExecution {
         &mut self,
         change: &crate::shard_update::FabricInterests,
     ) -> usize {
-        let track = self.runtime.track_handle(change.publication);
-        let mut revoke = Vec::new();
         for grant in &change.revoke {
             if grant.publication() != change.publication {
                 continue;
@@ -457,65 +437,9 @@ impl ShardExecution {
                 });
                 self.fence_writer(connection, WriterFence::Revoke(grant.clone(), drained));
             }
-            if let Some(track) = track
-                && let Some(destination) = self.registry.resolve_connection(connection)
-                && self.runtime.fabric_grant_matches(track, destination, grant)
-            {
-                revoke.push((destination, grant.target()));
-            }
         }
-        let Some(track) = track else {
-            return change.revoke.len();
-        };
-        let subscribe: Vec<_> = change
-            .subscribe
-            .iter()
-            .filter(|subscriber| {
-                subscriber.is_live() && subscriber.publication() == change.publication
-            })
-            .filter_map(|subscriber| {
-                let handle = self.registry.resolve_connection(subscriber.connection())?;
-                Some((handle, subscriber.clone()))
-            })
-            .collect();
-        self.runtime
-            .change_fabric_interests(track, &revoke, &subscribe);
-        for (destination, _) in subscribe {
-            self.bind_import_receiver(track, destination);
-        }
-        change.revoke.len().saturating_add(change.subscribe.len())
+        change.revoke.len()
     }
-
-    fn bind_import_receivers(&mut self, track: crate::keys::TrackHandle) {
-        let mut destinations = Vec::new();
-        destinations.extend(self.runtime.fabric_subscribers(track));
-        for destination in destinations {
-            self.bind_import_receiver(track, destination);
-        }
-    }
-
-    fn bind_import_receiver(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        destination: ParticipantHandle,
-    ) {
-        let Some(source) = self.runtime.imported_source(track) else {
-            return;
-        };
-        for grant in self.runtime.fabric_grants(track, destination) {
-            self.registry.change(
-                destination,
-                EndpointChange::Install {
-                    source: source.clone(),
-                    input: crate::participant::DirectInput::Link,
-                    grant: grant.clone(),
-                },
-                #[cfg(test)]
-                &mut self.events,
-            );
-        }
-    }
-
     fn deliver_udp(&mut self, frame: ShardFrame) {
         let ShardFrame {
             batch,
@@ -738,7 +662,7 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(core.execution.runtime.routes.entry(route).is_some());
         let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
         assert!(core.execution.runtime.fabric_plan(track_handle).is_some());
     }
@@ -1005,35 +929,7 @@ mod wrong_owner_tests {
                 core.execution.registry.resolve_connection(old_id),
                 Some(old_handle)
             );
-            let publication_id = crate::entity::ConnectionId::new()
-                .fixture_publication(crate::entity::TrackKind::Audio, "mic");
-            writer.stage(
-                1,
-                ShardUpdateOp::InsertTrackRuntime {
-                    publication_id,
-                    origin: None,
-                },
-            );
-            writer.stage_interests(
-                1,
-                crate::shard_update::FabricInterests::fixture(
-                    publication_id,
-                    Vec::new(),
-                    vec![old_id],
-                ),
-            );
-            writer.publish();
-            assert_eq!(core.apply_updates(1), 1);
-            let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
-            assert_eq!(
-                core.execution
-                    .runtime
-                    .fabric_subscribers(track_handle)
-                    .collect::<Vec<_>>(),
-                vec![old_handle]
-            );
-
-            // A rejected candidate and its successor arrive before plan cleanup.
+            // A rejected candidate and its successor arrive before retirement.
             let rejected_address = NodeTransportAddress::new(TransportRoute::new(shard, 53), 1);
             let rejected = config();
             let rejected_id = rejected.connection_id;
@@ -1059,22 +955,7 @@ mod wrong_owner_tests {
                 Some(old_handle)
             );
             assert_eq!(core.execution.socket.resolve_transport(new_address), None);
-            assert_eq!(
-                core.execution
-                    .runtime
-                    .fabric_subscribers(track_handle)
-                    .collect::<Vec<_>>(),
-                vec![old_handle]
-            );
 
-            writer.stage_interests(
-                2,
-                crate::shard_update::FabricInterests::fixture(
-                    publication_id,
-                    vec![old_id],
-                    Vec::new(),
-                ),
-            );
             writer.stage(
                 2,
                 ShardUpdateOp::RemoveParticipant {
@@ -1152,13 +1033,6 @@ mod wrong_owner_tests {
                 Some(new_handle)
             );
             assert!(core.execution.registry.resolve_mut(old_handle).is_none());
-            assert!(
-                core.execution
-                    .runtime
-                    .fabric_subscribers(track_handle)
-                    .next()
-                    .is_none()
-            );
 
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + Duration::from_millis(1));
@@ -1214,24 +1088,6 @@ mod wrong_owner_tests {
                 Some(new_handle)
             );
             assert!(core.execution.pending_replacements.is_empty());
-
-            writer.stage_interests(
-                4,
-                crate::shard_update::FabricInterests::fixture(
-                    publication_id,
-                    Vec::new(),
-                    vec![replacement_id],
-                ),
-            );
-            writer.publish();
-            assert_eq!(core.apply_updates(1), 1);
-            assert_eq!(
-                core.execution
-                    .runtime
-                    .fabric_subscribers(track_handle)
-                    .collect::<Vec<_>>(),
-                [new_handle]
-            );
         });
     }
 
@@ -1310,7 +1166,7 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(core.execution.runtime.routes.entry(route).is_some());
         assert!(matches!(
             retirement.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -1329,7 +1185,7 @@ mod wrong_owner_tests {
         ));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.resolve(route).is_none());
+        assert!(core.execution.runtime.routes.entry(route).is_none());
         assert_eq!(retirement.try_recv(), Ok(()));
         assert!(matches!(
             cutoff.try_recv(),
@@ -1377,7 +1233,7 @@ mod wrong_owner_tests {
                 .count(),
             1
         );
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(core.execution.runtime.routes.entry(route).is_some());
         assert!(
             track_ids
                 .iter()
@@ -1385,7 +1241,7 @@ mod wrong_owner_tests {
         );
 
         assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.resolve(route).is_none());
+        assert!(core.execution.runtime.routes.entry(route).is_none());
         assert!(
             track_ids
                 .iter()

@@ -23,10 +23,7 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
 use super::fabric_codec::FabricWanCodec;
-use crate::{
-    fabric::{InputDomain, MAX_BRANCHES},
-    route::fabric::{LiveInput, LiveNetworkChild},
-};
+use crate::{fabric::InputDomain, route::fabric::LiveInput};
 
 mod egress;
 mod installation;
@@ -38,10 +35,8 @@ pub(crate) use egress::{ParentSend, SendFixture};
 pub(crate) use egress::{
     PeerRepair, PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx,
 };
-pub(crate) use installation::{
-    ChildInstall, Commands, LiveBinding, LiveTarget, ReceiveCommand, RefreshPort, ReturnPath,
-};
-use installation::{Command, Pending};
+use installation::Command;
+pub(crate) use installation::{Commands, ReceiveCommand, RefreshPort, ReturnPath};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
 
 const RECEIVE_BUDGET: usize = 32;
@@ -81,12 +76,6 @@ impl From<wan::Error> for Error {
     }
 }
 
-struct Destination {
-    input: LiveInput,
-    path: ReturnPath,
-    address: Option<crate::route::NodeRouteAddress>,
-}
-
 #[derive(Clone)]
 pub(crate) struct ReceiveActivity {
     last: pulsebeam_runtime::sync::watch::Sender<Option<Instant>>,
@@ -124,7 +113,8 @@ struct LiveReceive {
     deadline: wan::LiveDeadline,
     activity: Option<ReceiveActivity>,
     timing: Option<pulsebeam_clock::deadline::PacketTiming>,
-    destinations: Vec<Destination>,
+    input: LiveInput,
+    path: ReturnPath,
     repair: Option<ReceiveRepair>,
 }
 
@@ -228,8 +218,7 @@ pub(crate) struct WanHost {
     socket: UdpSocket,
     driver: wan::Driver<FabricWanCodec, Window>,
     receives: BTreeMap<NonZeroU32, LiveReceive>,
-    pending: BTreeMap<NonZeroU32, Pending>,
-    pending_capacity: usize,
+
     commands: Option<pulsebeam_queue::Receiver<Command>>,
     egress: egress::Egress,
     lease: Option<Lease>,
@@ -266,13 +255,10 @@ impl WanHost {
         {
             return Err(Error::Binding);
         }
-        let pending_capacity = config.limits.active_windows;
+
         let (driver, control) =
             wan::Driver::with_control(config, FabricWanCodec, origin.into_std())?;
-        Ok((
-            Self::attach(socket, id, origin, driver, pending_capacity),
-            control,
-        ))
+        Ok((Self::attach(socket, id, origin, driver), control))
     }
 
     fn attach(
@@ -280,7 +266,6 @@ impl WanHost {
         id: NetworkId,
         origin: Instant,
         driver: wan::Driver<FabricWanCodec, Window>,
-        pending_capacity: usize,
     ) -> Self {
         Self {
             id,
@@ -288,8 +273,7 @@ impl WanHost {
             socket,
             driver,
             receives: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            pending_capacity,
+
             commands: None,
             egress: egress::Egress::default(),
             lease: None,
@@ -298,71 +282,6 @@ impl WanHost {
 
     pub(crate) fn binding(&self) -> Binding {
         self.driver.binding()
-    }
-
-    fn stage_live_receive(
-        &mut self,
-        now: Instant,
-        deadline: wan::LiveDeadline,
-        timing: Option<pulsebeam_clock::deadline::PacketTiming>,
-        destinations: &mut Vec<Destination>,
-        publication: installation::BoundImport,
-        activity: Option<ReceiveActivity>,
-    ) -> Result<LiveReceive, Error> {
-        let first = destinations.first().ok_or(Error::Binding)?.input;
-        let window = first.window;
-        let source = publication.owner.publisher().source();
-        let protected = activity.as_ref().is_some_and(|activity| activity.protected);
-        if (protected
-            && (window.profile() != pulsebeam_core::fabric::Profile::H264
-                || !first.emission.carries_video_dd()))
-            || !first.valid_window()
-            || first.ingress.association != self.id
-            || source.publication() != first.publication
-            || source.emission() != first.emission
-            || destinations.len() > MAX_BRANCHES
-            || destinations.iter().enumerate().any(|(i, destination)| {
-                destination.input != first
-                    || !destination.path.cutoff.is_live()
-                    || (destination.address.is_none() && (!protected || destinations.len() != 1))
-                    || destinations.iter().take(i).any(|earlier| {
-                        earlier.address == destination.address
-                            || earlier.path.cutoff.id() == destination.path.cutoff.id()
-                    })
-            })
-        {
-            return Err(Error::Binding);
-        }
-        let spec = WindowSpec {
-            authority: first.incarnation,
-            direction: Direction::Receive,
-            start: window.start(),
-            ssrc: window.ssrc(),
-            purpose: Purpose::Live,
-            expires: deadline.expires(),
-        };
-        let staged = self.driver.stage_with_deadline(
-            now.into_std(),
-            self.binding(),
-            spec,
-            window,
-            Some(deadline.clone()),
-        )?;
-        Ok(LiveReceive {
-            publication,
-            window: staged,
-            last_pli: None,
-            domain: if protected {
-                InputDomain::Protected
-            } else {
-                InputDomain::Full
-            },
-            deadline,
-            activity,
-            timing: timing.filter(|point| point.position() == first.sequence_anchor),
-            destinations: std::mem::take(destinations),
-            repair: None,
-        })
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -416,7 +335,7 @@ impl WanHost {
                 Ok(Command::CheckLease(receipt)) => {
                     let _ = receipt.send(self.lease.is_some());
                 }
-                Ok(Command::Receive(command)) => self.install(now, command),
+                Ok(Command::Receive(command)) => self.install(now, *command),
                 Ok(Command::Send(install)) => self.install_send(now, *install),
                 Ok(Command::Pli(request)) => self.send_pli(now, *request),
                 Ok(Command::NackUpstream(miss)) => self.coalesce_upstream(now, *miss),
@@ -424,7 +343,7 @@ impl WanHost {
                 Err(pulsebeam_queue::TryRecvError::Closed) => return Err(Error::ControllerClosed),
             }
         }
-        self.advance_installations(now);
+
         let binding = self.binding();
         let local = self.socket.local_addr();
         let input = match self.socket.try_recv_batch() {
@@ -492,12 +411,10 @@ impl WanHost {
         matches: impl Fn(LiveInput) -> bool,
     ) -> Option<&mut LiveReceive> {
         receives.get_mut(&primary).filter(|route| {
-            route.destinations.iter().any(|destination| {
-                destination.path.cutoff.id() == binding
-                    && destination.path.cutoff.is_live()
-                    && destination.input.window == route.window.descriptor()
-                    && matches(destination.input)
-            })
+            route.path.cutoff.id() == binding
+                && route.path.cutoff.is_live()
+                && route.input.window == route.window.descriptor()
+                && matches(route.input)
         })
     }
 
@@ -568,12 +485,7 @@ impl WanHost {
             .receives
             .values_mut()
             .filter_map(|route| {
-                if now >= route.expires()
-                    || route
-                        .destinations
-                        .iter()
-                        .all(|destination| !destination.path.cutoff.is_live())
-                {
+                if now >= route.expires() || !route.path.cutoff.is_live() {
                     return None;
                 }
                 Some((route.window, route.repair.as_mut()?.poll(now)?))
@@ -739,7 +651,6 @@ impl WanHost {
         self.driver
             .next_deadline()
             .into_iter()
-            .chain(self.pending.values().map(Pending::expires))
             .chain(self.egress.next_deadline())
             .chain(self.receives.values().map(LiveReceive::expires))
             .chain(
@@ -775,24 +686,14 @@ impl WanHost {
                 std::future::pending::<()>().await;
             }
         };
-        let receipts = std::future::poll_fn(|cx| {
-            if self
-                .pending
-                .values_mut()
-                .any(|pending| pending.poll_ready(cx).is_ready())
-            {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        });
+
         pulsebeam_runtime::select! {
             result = self.socket.readable() => result.map_err(Error::from),
             result = writable => result.map_err(Error::from),
             _ = self.driver.control_readable() => Ok(()),
             _ = commands => Ok(()),
             _ = self.egress.readable() => Ok(()),
-            _ = receipts => Ok(()),
+
             _ = timer => Ok(()),
         }
     }
@@ -853,20 +754,13 @@ impl WanHost {
         let capture = route
             .timing
             .and_then(|timing| timing.capture_for(image.position, packet.header().timestamp));
-        let Some(destination) = route
-            .destinations
-            .iter()
-            .find(|dest| dest.path.cutoff.is_live())
-        else {
+        if !route.path.cutoff.is_live() {
             return;
-        };
+        }
         if !image.repaired {
-            route.publication.activate(
-                destination.input,
-                &destination.path.cutoff,
-                &route.deadline,
-                true,
-            );
+            route
+                .publication
+                .activate(route.input, &route.path.cutoff, &route.deadline, true);
         }
         #[cfg(feature = "sim")]
         if image.repaired && route.domain == InputDomain::Protected {
@@ -879,9 +773,9 @@ impl WanHost {
         }
         let parent = crate::fabric::Parent {
             domain: route.domain,
-            ingress: destination.input.ingress,
+            ingress: route.input.ingress,
             window: route.window.descriptor(),
-            path: destination.path.clone(),
+            path: route.path.clone(),
             expires: deadline,
             capture,
         };
@@ -919,13 +813,7 @@ impl WanHost {
         let changed = before.is_some() && before != lease;
         self.egress.fence_stale(&mut self.driver, now, changed);
         self.receives.retain(|_, route| {
-            if changed
-                || now.into_std() >= route.expires()
-                || route
-                    .destinations
-                    .iter()
-                    .all(|destination| !destination.path.cutoff.is_live())
-            {
+            if changed || now.into_std() >= route.expires() || !route.path.cutoff.is_live() {
                 fence_receive(route);
                 self.driver.retire(route.window);
                 false
@@ -954,9 +842,7 @@ fn command_channel(
 }
 
 fn fence_receive(route: &LiveReceive) {
-    for destination in &route.destinations {
-        destination.path.cutoff.fence();
-    }
+    route.path.cutoff.fence();
 }
 
 fn send(

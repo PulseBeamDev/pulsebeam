@@ -1,9 +1,3 @@
-use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
-
 use pulsebeam_runtime::sync::oneshot;
 
 use super::*;
@@ -248,19 +242,6 @@ impl RefreshPort {
     }
 }
 
-pub(crate) struct LiveBinding {
-    pub source: crate::fabric::Source,
-    pub cutoff: pulsebeam_link::BindingCutoff,
-}
-
-impl std::fmt::Debug for LiveBinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LiveBinding")
-            .field("cutoff", &self.cutoff)
-            .finish()
-    }
-}
-
 pub(crate) struct Pli {
     pub(super) input: LiveInput,
     pub(super) binding: pulsebeam_link::BindingId,
@@ -320,16 +301,10 @@ impl UpstreamMiss {
     }
 }
 
-pub(crate) struct ChildInstall {
-    pub child: LiveNetworkChild,
-    pub cutoff: pulsebeam_link::BindingCutoff,
-    pub receipt: oneshot::Receiver<Option<LiveNetworkChild>>,
-}
-
 pub(crate) enum Command {
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     CheckLease(oneshot::Sender<bool>),
-    Receive(ReceiveCommand),
+    Receive(Box<ReceiveCommand>),
     Send(Box<super::egress::Install>),
     NackUpstream(Box<UpstreamMiss>),
     Pli(Box<Pli>),
@@ -337,56 +312,7 @@ pub(crate) enum Command {
 
 impl From<ReceiveCommand> for Command {
     fn from(command: ReceiveCommand) -> Self {
-        Self::Receive(command)
-    }
-}
-
-pub(crate) enum LiveTarget {
-    Local(Vec<ChildInstall>),
-    Transit(Box<LiveInput>, pulsebeam_link::BindingCutoff),
-}
-
-impl LiveTarget {
-    fn prepare(
-        self,
-        feedback: Option<&pulsebeam_queue::Sender<Command>>,
-    ) -> (Vec<Destination>, Receipts) {
-        let path = |cutoff| {
-            ReceiveGate {
-                cutoff,
-                sender: feedback.cloned(),
-            }
-            .into()
-        };
-        match self {
-            Self::Transit(input, cutoff) => (
-                vec![Destination {
-                    input: *input,
-                    path: path(cutoff),
-                    address: None,
-                }],
-                Vec::new(),
-            ),
-            Self::Local(children) => children
-                .into_iter()
-                .map(
-                    |ChildInstall {
-                         child,
-                         cutoff,
-                         receipt,
-                     }| {
-                        (
-                            Destination {
-                                input: child.input,
-                                path: path(cutoff),
-                                address: Some(child.destination),
-                            },
-                            (child, receipt),
-                        )
-                    },
-                )
-                .unzip(),
-        }
+        Self::Receive(Box::new(command))
     }
 }
 
@@ -396,236 +322,136 @@ pub(crate) struct ReceiveCommand {
     pub timing: Option<pulsebeam_clock::deadline::PacketTiming>,
     pub activity: Option<ReceiveActivity>,
     pub rtx: Option<NonZeroU32>,
-    pub target: LiveTarget,
+    pub input: LiveInput,
+    pub cutoff: pulsebeam_link::BindingCutoff,
     pub report: Report,
 }
 
-type Receipts = Vec<(
-    LiveNetworkChild,
-    oneshot::Receiver<Option<LiveNetworkChild>>,
-)>;
-
-pub(super) struct Pending {
-    path: Lease,
-    report: Report,
-    route: LiveReceive,
-    receipts: Receipts,
-    outcome: Poll<bool>,
-}
-
-fn poll_receipt<T: Copy + Eq>(
-    expected: T,
-    receipt: &mut oneshot::Receiver<Option<T>>,
-    cx: Option<&mut Context<'_>>,
-) -> Poll<bool> {
-    if let Some(cx) = cx {
-        return Pin::new(receipt)
-            .poll(cx)
-            .map(|result| result.ok() == Some(Some(expected)));
-    }
-    match receipt.try_recv() {
-        Ok(ack) => Poll::Ready(ack == Some(expected)),
-        Err(oneshot::error::TryRecvError::Empty) => Poll::Pending,
-        Err(oneshot::error::TryRecvError::Closed) => Poll::Ready(false),
-    }
-}
-
-impl Pending {
-    pub(super) fn expires(&self) -> std::time::Instant {
-        self.route.window.spec().expires
-    }
-
-    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
-        if self.outcome.is_pending() {
-            let mut cx = cx;
-            let mut accepted = true;
-            self.receipts.retain_mut(|(expected, receipt)| {
-                match poll_receipt(*expected, receipt, cx.as_deref_mut()) {
-                    Poll::Pending => true,
-                    Poll::Ready(acknowledged) => {
-                        accepted &= acknowledged;
-                        false
-                    }
-                }
-            });
-            if !accepted || self.receipts.is_empty() {
-                self.outcome = Poll::Ready(accepted);
-            }
-        }
-        self.outcome
-    }
-
-    pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.report.poll_closed(cx).is_ready() {
-            return Poll::Ready(());
-        }
-        self.poll(Some(cx)).map(|_| ())
-    }
-}
-
 impl WanHost {
-    /// The controller sends actual shard-update receipt receivers here. No
-    /// transport route becomes usable until all exact child installs commit.
     pub(crate) fn install(&mut self, now: Instant, command: ReceiveCommand) {
         self.fence_stale(now);
+        if self
+            .receives
+            .values()
+            .any(|route| route.path.cutoff.id() == command.cutoff.id())
+        {
+            let _ = command.report.send(Err(Error::Binding));
+            return;
+        }
+        let ticket = self.stage_live_receive(now, &command);
         let ReceiveCommand {
             publication,
             deadline,
             timing,
             activity,
             rtx,
-            target,
+            input,
+            cutoff,
             report,
         } = command;
-        let (mut destinations, receipts) = target.prepare(rtx.map(|_| &publication.sender));
-        let reject = |error| {
-            for destination in &destinations {
-                if !self.owns_cutoff(destination.path.cutoff.id()) {
-                    destination.path.cutoff.fence();
-                }
-            }
-            error
-        };
-        let Some(path) = self.driver.lease(now.into_std()) else {
-            let _ = report.send(Err(reject(Error::Binding)));
-            return;
-        };
-        if self.pending.len() == self.pending_capacity {
-            let _ = report.send(Err(reject(Error::Capacity)));
-            return;
-        }
-        let Some(first) = destinations.first() else {
-            let _ = report.send(Err(Error::Binding));
-            return;
-        };
-        let ssrc = first.input.window.ssrc();
-        if self.pending.contains_key(&ssrc)
-            || self.receives.contains_key(&ssrc)
-            || destinations
-                .iter()
-                .any(|d| self.owns_cutoff(d.path.cutoff.id()))
-        {
-            let _ = report.send(Err(reject(Error::Binding)));
-            return;
-        }
-        match self.stage_live_receive(
-            now,
-            deadline,
-            timing,
-            &mut destinations,
-            publication,
-            activity,
-        ) {
-            Ok(mut route) => {
-                // Whole streams can still fill settled holes. A DD projection
-                // loses its reference chain at settlement, so leave time for RTX.
-                let reorder = if route
-                    .publication
-                    .owner
-                    .publisher()
-                    .emission()
-                    .selects_dd_encoding()
-                {
-                    super::Timing::REORDER
-                } else {
-                    crate::fabric::REORDER_WAIT
-                };
-                route.repair = rtx.map(|alias| super::ReceiveRepair::new(alias, reorder));
-                self.pending.insert(
-                    ssrc,
-                    Pending {
-                        path,
-                        report,
-                        route,
-                        receipts,
-                        outcome: Poll::Pending,
-                    },
-                );
-            }
+        let ticket = match ticket {
+            Ok(ticket) => ticket,
             Err(error) => {
-                for destination in destinations {
-                    destination.path.cutoff.fence();
-                }
+                cutoff.fence();
                 let _ = report.send(Err(error));
+                return;
             }
-        }
-    }
-
-    fn owns_cutoff(&self, binding: pulsebeam_link::BindingId) -> bool {
-        self.receives
-            .values()
-            .chain(self.pending.values().map(|pending| &pending.route))
-            .any(|route| {
-                route
-                    .destinations
-                    .iter()
-                    .any(|destination| destination.path.cutoff.id() == binding)
-            })
-    }
-
-    pub(super) fn advance_installations(&mut self, now: Instant) {
-        let lease = self.driver.lease(now.into_std());
-        let mut finished = Vec::new();
-        for (&ssrc, pending) in &mut self.pending {
-            let ready = if lease != Some(pending.path)
-                || now.into_std() >= pending.expires()
-                || pending.report.is_closed()
-            {
-                Poll::Ready(false)
-            } else {
-                pending.poll(None)
-            };
-            if let Poll::Ready(accepted) = ready {
-                finished.push((ssrc, accepted));
-            }
-        }
-        for (ssrc, acknowledged) in finished {
-            let Some(pending) = self.pending.remove(&ssrc) else {
-                continue;
-            };
-            self.finish_install(now, pending, acknowledged);
-        }
-    }
-
-    fn finish_install(&mut self, now: Instant, pending: Pending, acknowledged: bool) {
-        let Pending { route, report, .. } = pending;
-        let ticket = route.window;
-        let live = route
-            .destinations
-            .iter()
-            .all(|destination| destination.path.cutoff.is_live());
-        let rtx = route
-            .repair
-            .as_ref()
-            .map(|repair| (repair.alias, ticket.descriptor().payload_types()));
-        let window = ticket.descriptor();
-        let activation = if acknowledged && live {
-            self.driver
-                .activate(now.into_std(), ticket, window, ticket.spec(), rtx)
-                .map_err(Error::from)
-        } else {
-            Err(Error::Binding)
         };
-        if let Err(error) = activation {
-            drop(route);
+
+        let window = ticket.descriptor();
+        // DD projection loses its reference chain at settlement. Leave time for RTX.
+        let reorder = if input.emission.selects_dd_encoding() {
+            super::Timing::REORDER
+        } else {
+            crate::fabric::REORDER_WAIT
+        };
+        let repair = rtx.map(|alias| super::ReceiveRepair::new(alias, reorder));
+        let pair = repair.as_ref().map(|r| (r.alias, window.payload_types()));
+        if let Err(error) =
+            self.driver
+                .activate(now.into_std(), ticket, window, ticket.spec(), pair)
+        {
             self.driver.retire(ticket);
-            let _ = report.send(Err(error));
+            cutoff.fence();
+            let _ = report.send(Err(error.into()));
             return;
         }
-        let ssrc = ticket.spec().ssrc;
-        self.receives.insert(ssrc, route);
-        if report.send(Ok(window)).is_err() {
-            self.receives.remove(&ssrc);
+
+        if !cutoff.is_live() || report.send(Ok(window)).is_err() {
+            cutoff.fence();
             self.driver.retire(ticket);
-        } else if let Some(route) = self.receives.get(&ssrc)
-            && let Some(destination) = route.destinations.first()
-        {
-            route.publication.activate(
-                destination.input,
-                &destination.path.cutoff,
-                &route.deadline,
-                false,
-            );
+            return;
         }
+        publication.activate(input, &cutoff, &deadline, false);
+        let path = ReturnPath::new(ReceiveGate {
+            cutoff,
+            sender: rtx.map(|_| publication.sender.clone()),
+        });
+        let domain = if activity.as_ref().is_some_and(|activity| activity.protected) {
+            InputDomain::Protected
+        } else {
+            InputDomain::Full
+        };
+        self.receives.insert(
+            window.ssrc(),
+            LiveReceive {
+                publication,
+                window: ticket,
+                last_pli: None,
+                domain,
+                deadline,
+                activity,
+                timing: timing.filter(|point| point.position() == input.sequence_anchor),
+                input,
+                path,
+                repair,
+            },
+        );
+    }
+
+    fn stage_live_receive(
+        &mut self,
+        now: Instant,
+        command: &ReceiveCommand,
+    ) -> Result<Staged<Window>, Error> {
+        let input = command.input;
+        let window = input.window;
+        let source = command.publication.owner.publisher().source();
+        let protected = command
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.protected);
+        if self.lease.is_none()
+            || command.report.is_closed()
+            || self.receives.contains_key(&window.ssrc())
+            || (protected
+                && (window.profile() != pulsebeam_core::fabric::Profile::H264
+                    || !input.emission.carries_video_dd()))
+            || !input.valid_window()
+            || input.ingress.association != self.id
+            || source.publication() != input.publication
+            || source.emission() != input.emission
+            || source.incarnation() != input.incarnation
+            || !command.cutoff.is_live()
+        {
+            return Err(Error::Binding);
+        }
+        let spec = WindowSpec {
+            authority: input.incarnation,
+            direction: Direction::Receive,
+            start: window.start(),
+            ssrc: window.ssrc(),
+            purpose: Purpose::Live,
+            expires: command.deadline.expires(),
+        };
+        self.driver
+            .stage_with_deadline(
+                now.into_std(),
+                self.binding(),
+                spec,
+                window,
+                Some(command.deadline.clone()),
+            )
+            .map_err(Error::from)
     }
 }

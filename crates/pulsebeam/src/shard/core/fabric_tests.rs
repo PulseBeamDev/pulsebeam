@@ -3,33 +3,21 @@ use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
 use super::*;
 use crate::entity::PublicationKey;
 use crate::{
-    control::{NegotiatedResources, controller::SignalingProtocol},
-    entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
+    entity::{ConnectionId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{FabricInterests, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
+    shard_update::{FabricInterests, ShardUpdateOp},
 };
 
 #[test]
-fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
-    use crate::route::fabric::LiveNetworkChild;
-    use crate::route::{NodeRouteAddress, RouteId};
-    use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::new_shard_update;
+fn imported_images_retain_their_exact_parent_across_window_rollover() {
     use pulsebeam_link::{FabricIngress, LinkControl, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let shard = ShardId::new(0);
     let now = Instant::now();
-    let mut execution = ShardExecution::new(
-        shard,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (receiver, _, _) = participant(&mut execution, 1, "receiver");
+    let receiver = ConnectionId::new();
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
-    execution.runtime.install_track(publication, None);
-    let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
+
     let mut link = LinkControl::new().unwrap();
     let association = link.reserve_network_id().unwrap();
     let binding = link.reserve_wan_binding(association).unwrap();
@@ -42,27 +30,24 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         0,
     )
     .unwrap();
-    let child = LiveNetworkChild {
-        destination,
-        input: crate::route::fabric::LiveInput {
-            ingress: FabricIngress {
-                association,
-                key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
-            },
-            publication,
-            incarnation: std::num::NonZeroU64::MIN,
-            sequence_anchor: 0,
-            emission: Emission::new(Profile::Opus, &[]).unwrap(),
-            window,
+    let input = crate::route::fabric::LiveInput {
+        ingress: FabricIngress {
+            association,
+            key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
         },
+        publication,
+        incarnation: std::num::NonZeroU64::MIN,
+        sequence_anchor: 0,
+        emission: Emission::new(Profile::Opus, &[]).unwrap(),
+        window,
     };
     let mut control = crate::fabric::Control::new();
     let mut launched = control.capture_publication_actor();
     let import = crate::fabric::Import::new(
         &control,
         publication,
-        child.input.emission,
-        child.input.incarnation,
+        input.emission,
+        input.incarnation,
         None,
     )
     .unwrap();
@@ -77,58 +62,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             crate::route::fabric::subscriber::Subscriber::new(receiver, publication),
         )
         .unwrap();
-    let live = |cutoff| crate::link::wan_host::LiveBinding {
-        cutoff,
-        source: publisher.source(),
-    };
-    let lifetime = || live(binding.clone());
-    let (mut writer, rx) = new_shard_update(shard);
-    let mut updates = ShardUpdateApplication::new(shard, rx);
-    writer.stage(
-        1,
-        ShardUpdateOp::InstallRoute {
-            address: destination,
-            publication_id: publication,
-        },
-    );
-    let mut without_plan = writer.stage_live_network_child(1, child, lifetime());
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(without_plan.try_recv(), Ok(None));
 
-    writer.stage_interests(
-        2,
-        FabricInterests::fixture(publication, Vec::new(), vec![receiver]),
-    );
-    writer.stage_plans(
-        2,
-        vec![TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::default()),
-        }],
-    );
-    let mut installed = writer.stage_live_network_child(2, child, lifetime());
-    let mut conflicting = writer.stage_live_network_child(
-        2,
-        LiveNetworkChild {
-            destination: child.destination,
-            input: crate::route::fabric::LiveInput {
-                incarnation: std::num::NonZeroU64::new(2).unwrap(),
-                ..child.input
-            },
-        },
-        lifetime(),
-    );
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(installed.try_recv(), Ok(Some(child)));
-    assert_eq!(conflicting.try_recv(), Ok(None));
-    assert_eq!(
-        execution
-            .runtime
-            .install_live_network_child(child, live(adjacent.clone()),),
-        None
-    );
     let packet = || {
         FabricPacket::new(
             Header {
@@ -155,7 +89,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             crate::fabric::Parent {
                 ingress: FabricIngress {
                     key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-                    ..child.input.ingress
+                    ..input.ingress
                 },
                 expires: now + std::time::Duration::from_millis(50),
                 window,
@@ -174,7 +108,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     };
     let timing = pulsebeam_clock::deadline::PacketTiming::new(
         position,
-        child.input.emission.capture_rate().unwrap(),
+        input.emission.capture_rate().unwrap(),
         capture,
     )
     .unwrap();
@@ -201,17 +135,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let next_window =
         pulsebeam_core::fabric::wan::Window::new(Profile::Opus, next_start, 0, next_ssrc, 0)
             .unwrap();
-    let next = LiveNetworkChild {
-        destination: child.destination,
-        input: crate::route::fabric::LiveInput {
-            ingress: FabricIngress {
-                key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
-                ..child.input.ingress
-            },
-            window: next_window,
-            ..child.input
-        },
-    };
+
     let next_image = |position, sequence| {
         received(
             FabricPacket::new(
@@ -228,16 +152,11 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             adjacent.clone(),
         )
     };
-    let mut receipt = writer.stage_live_network_child(3, next, live(adjacent.clone()));
     let incoming = next_image(next_start, 0x8000);
-    assert!(receipt.try_recv().is_err());
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(receipt.try_recv(), Ok(Some(next)));
     publisher.publish(incoming);
     crate::fabric::turn(&mut actor);
     assert_eq!(inbox.try_receive().unwrap().packet.position, next_start);
-    lifetime().cutoff.fence();
+    binding.fence();
     let following = next_image(next_start + 1, 0x8001);
     assert!(!image().live(now));
     assert!(following.live(now));
@@ -251,17 +170,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         adjacent.id()
     );
     assert!(inbox.try_receive().is_none());
-
-    writer.stage(
-        4,
-        ShardUpdateOp::RetireRoute {
-            address: destination,
-        },
-    );
-    let mut delayed = writer.stage_live_network_child(4, child, lifetime());
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(delayed.try_recv(), Ok(None));
 }
 
 pub(crate) struct DirectRtpOrigin {
@@ -957,35 +865,6 @@ impl FabricRtpFixture {
         self.udp.submit(send);
         assert!(self.receiver().poll_udp_receipt());
     }
-}
-
-fn participant(
-    execution: &mut ShardExecution,
-    slot: u32,
-    name: &str,
-) -> (ConnectionId, NodeTransportAddress, ParticipantHandle) {
-    let connection_id = ConnectionId::new();
-    let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, slot), 1);
-    assert!(execution.add_participant(
-        address,
-        ConnectionConfig {
-            scope: ProjectRoomKey::fixture(RoomId::new("fabric-candidate").unwrap()).into(),
-            participant_id: ParticipantId::new(name).unwrap(),
-            connection_id,
-            profile: SignalingProtocol::State,
-            authorization_expiry: None,
-            rtc: crate::control::application_only_test_connection().into(),
-            resources: NegotiatedResources::empty_for_test(),
-        }
-    ));
-    (
-        connection_id,
-        address,
-        execution
-            .registry
-            .resolve_connection(connection_id)
-            .unwrap(),
-    )
 }
 
 #[test]
