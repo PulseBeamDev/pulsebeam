@@ -98,7 +98,7 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
                 timestamp: 1000,
             },
             dd.as_slice(),
-            std::sync::Arc::from([0xff, 0x00, 0x17]),
+            bytes::Bytes::from_static(&[0xff, 0x00, 0x17]),
         )
         .unwrap(),
         u64::from(position),
@@ -343,7 +343,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
                     kind: dd,
                     value: &raw[..len],
                 }],
-                std::sync::Arc::from(&b"opaque"[..]),
+                bytes::Bytes::from_static(b"opaque"),
             )
             .unwrap();
 

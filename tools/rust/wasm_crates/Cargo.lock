@@ -966,6 +966,7 @@ name = "wasm_crates"
 version = "0.0.0"
 dependencies = [
  "arrayvec",
+ "bytes",
  "futures-channel",
  "getrandom 0.4.2",
  "js-sys",

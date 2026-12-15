@@ -70,7 +70,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
                 timestamp: 0,
             },
             &[],
-            std::sync::Arc::<[u8]>::from([1]),
+            bytes::Bytes::from_static(&[1]),
         )
         .unwrap()
     };
@@ -142,7 +142,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
                     ..packet().header()
                 },
                 &[],
-                std::sync::Arc::<[u8]>::from([2]),
+                bytes::Bytes::from_static(&[2]),
             )
             .unwrap(),
             next_window,

@@ -2692,7 +2692,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     const GCM_TAG: usize = 16;
     const RTX_OSN: usize = 2;
     const PAYLOAD_CAP: usize = WIRE_CAP as usize - RTP_HEADER - GCM_TAG - RTX_OSN;
-    let packets: Vec<(std::sync::Arc<[u8]>, bool)> = if filtered {
+    let packets: Vec<(bytes::Bytes, bool)> = if filtered {
         let mut source = crate::stock_rtc::PeerFixture::connected_video_with_rfc8888();
         assert!(matches!(
             source.native_media_srtp_profile(&source.sender_mid.clone()),
@@ -2701,7 +2701,12 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
         source
             .send_stock_h264_keyframe_with_sizes()
             .into_iter()
-            .map(|(rtp, _)| (rtp.payload.as_ref().into(), rtp.header.marker))
+            .map(|(rtp, _)| {
+                (
+                    bytes::Bytes::copy_from_slice(&rtp.payload),
+                    rtp.header.marker,
+                )
+            })
             .collect()
     } else {
         // Repacketize the stock encoder's unchanged access unit rather than
@@ -3926,7 +3931,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                 marker: true,
             },
             &[],
-            std::sync::Arc::<[u8]>::from(vec![u8::try_from(sequence).unwrap(); 800]),
+            bytes::Bytes::from(vec![u8::try_from(sequence).unwrap(); 800]),
         )
         .unwrap();
         let packet: crate::fabric::SharedPacket = crate::fabric::Packet::imported(
@@ -4269,7 +4274,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
                 timestamp,
             },
             &[],
-            std::sync::Arc::from(payload(sequence).as_slice()),
+            bytes::Bytes::copy_from_slice(payload(sequence).as_slice()),
         )
         .unwrap()
     };

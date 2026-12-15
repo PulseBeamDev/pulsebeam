@@ -205,7 +205,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
                     value: &[9; 16],
                 },
             ],
-            payload.into(),
+            bytes::Bytes::copy_from_slice(payload),
         )
         .unwrap();
         assert_eq!(portable.emission().accepts(&image), expected);

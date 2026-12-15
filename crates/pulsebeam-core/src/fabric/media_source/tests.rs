@@ -185,9 +185,14 @@ fn canonical_primary_resumes_idle_without_reopening_old_positions() {
 fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
     let now = Instant::now();
     let mut source = source(4, Anchors::default());
-    let first = source
-        .admit(now, now, u16::MAX, media(true, 500, &[]))
-        .unwrap();
+    let mut slab = vec![0; 64 * 1024];
+    let Input::Media(mut copy) = media(true, 500, &[]) else {
+        unreachable!()
+    };
+    slab[..copy.payload.len()].copy_from_slice(copy.payload);
+    copy.payload = &slab[..copy.payload.len()];
+    let input = Input::Media(copy);
+    let first = source.admit(now, now, u16::MAX, input).unwrap();
     let Admission::Media {
         first: true,
         packet,
@@ -199,18 +204,24 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
     };
     assert_eq!(arrival, now);
     let frozen = packet;
+    assert_ne!(frozen.payload().as_ptr(), slab.as_ptr());
     let retry = now + Duration::from_millis(1);
     let with_dd = [dd(&[0x80, 0, 1])];
     for (repair, extensions) in [(false, with_dd.as_slice()), (true, &[]), (false, &with_dd)] {
-        assert_eq!(
-            source.admit(retry, retry, u16::MAX, media(repair, 500, extensions)),
-            Ok(Admission::Media {
-                first: false,
-                sequence: 65535,
-                arrival: now,
-                packet: frozen.clone()
-            })
-        );
+        let Admission::Media {
+            first: false,
+            sequence: 65535,
+            arrival,
+            packet,
+        } = source
+            .admit(retry, retry, u16::MAX, media(repair, 500, extensions))
+            .unwrap()
+        else {
+            panic!("retry should reuse the first image");
+        };
+        assert_eq!(arrival, now);
+        assert_eq!(packet, frozen);
+        assert_eq!(packet.payload().as_ptr(), frozen.payload().as_ptr());
     }
     assert_eq!(frozen.extensions().count(), 0);
     assert!(matches!(

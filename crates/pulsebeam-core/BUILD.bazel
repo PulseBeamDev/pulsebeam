@@ -31,7 +31,7 @@ rust_library(
 )
 
 # Neither the protocol engines nor the SDK wire codec enables optional I/O adapters.
-_PORTABLE_DEPS = crate_deps(["arrayvec", "data-encoding", "ed25519-dalek", "http", "serde", "serde_json", "sha3", "thiserror", "uuid"]) + ["//crates/pulsebeam-auth"]
+_PORTABLE_DEPS = crate_deps(["arrayvec", "bytes", "data-encoding", "ed25519-dalek", "http", "serde", "serde_json", "sha3", "thiserror", "uuid"]) + ["//crates/pulsebeam-auth"]
 
 rust_library(
     name = "pulsebeam-core-portable",

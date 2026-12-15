@@ -689,7 +689,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let opaque = OwnedPacket::new(
         packet.header(),
         &[],
-        std::sync::Arc::from(&b"arbitrary bytes"[..]),
+        bytes::Bytes::from_static(b"arbitrary bytes"),
     )
     .unwrap();
     let _replacement = replacement_source

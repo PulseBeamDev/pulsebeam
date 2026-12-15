@@ -82,7 +82,7 @@ struct DirectDataSource {
 
 impl DirectDataSource {
     fn publish(&mut self, packet: pulsebeam_rtc::ChannelPacket<'_>, at: Instant) {
-        use pulsebeam_core::fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile};
+        use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
         let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
         if let Some(value) = packet.descriptor {
             extensions.push(Extension {
@@ -103,7 +103,7 @@ impl DirectDataSource {
             return;
         };
         let [a, b, c, d, ..] = position.to_le_bytes();
-        let Ok(image) = OwnedPacket::new(
+        let Ok(image) = FabricPacket::new(
             Header {
                 profile: Profile::Opaque,
                 sequence: u32::from_le_bytes([a, b, c, d]),
@@ -111,7 +111,7 @@ impl DirectDataSource {
                 timestamp: packet.timestamp,
             },
             &extensions,
-            packet.payload.into(),
+            packet.payload,
         ) else {
             return;
         };
@@ -126,7 +126,7 @@ impl DirectDataSource {
                 .observe_primary(at, position, packet.payload.len());
         }
         self.publisher
-            .publish(crate::fabric::Packet::local(image, position, at).into());
+            .publish(crate::fabric::Packet::local(image.copy_payload(), position, at).into());
     }
 }
 

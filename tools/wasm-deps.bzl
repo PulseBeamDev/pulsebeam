@@ -32,6 +32,7 @@ WASM_DEPS = {
     ],
     "crates/pulsebeam-core": [
         "@wasm_crates//:arrayvec",
+        "@wasm_crates//:bytes",
         "@wasm_crates//:thiserror"
     ]
 }

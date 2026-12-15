@@ -21,6 +21,7 @@ test-utils = []
 
 [dependencies]
 arrayvec = "0.7.6"
+bytes.workspace = true
 pulsebeam-auth = { version = "0.1.0", path = "../pulsebeam-auth" }
 thiserror = { workspace = true }
 

@@ -415,7 +415,7 @@ pub(super) fn retry_entry(
                         let (delivery, mut evidence) = candidate?;
                         let packet = &delivery.packet;
                         parents.qualify(packet, &mut evidence)?;
-                        Some((packet.position, packet.image.as_view(), evidence))
+                        Some((packet.position, &packet.image, evidence))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 owner
@@ -581,7 +581,7 @@ async fn one_publication_projects_independent_targets_across_wrap() {
                     kind: ExtensionKind::DependencyDescriptor,
                     value: &raw[..len],
                 }],
-                std::sync::Arc::from(&b"opaque"[..]),
+                bytes::Bytes::from_static(b"opaque"),
             )
             .unwrap();
             images.push(std::sync::Arc::new(Packet::local(image, seq.into(), now)));
@@ -715,7 +715,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                 kind,
                 value: &raw[..size],
             }],
-            std::sync::Arc::<[u8]>::from([1]),
+            bytes::Bytes::from_static(&[1]),
         )
         .unwrap();
         publisher.publish(

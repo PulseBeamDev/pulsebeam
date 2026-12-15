@@ -16,7 +16,7 @@ use pulsebeam_core::dd::{
     evidence::Qualified,
     output::{self, Mode, OutputMapper, Retention},
 };
-use pulsebeam_core::fabric::{BorrowedPacket as PacketView, ExtensionKind, FabricPacket, Profile};
+use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, OwnedPacket, Profile};
 use pulsebeam_rtc::MediaScope;
 
 use super::fabric_ingress::{ExtensionForm, extension_kind};
@@ -72,7 +72,11 @@ pub struct Mapping<'a> {
 struct Hint {
     id: u8,
     kind: ExtensionKind,
-    uri: Box<str>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "RTC writes retain the immutable negotiated URI after this leg is retired"
+    )]
+    uri: std::sync::Arc<str>,
 }
 
 #[derive(Clone)]
@@ -136,8 +140,7 @@ pub struct OutputEvidence {
     pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
 }
 
-pub(crate) type CandidatePacket<'a, 'p> = (u64, &'a PacketView<'p>, OutputEvidence);
-pub(crate) type EntryPacket<'p> = (u64, PacketView<'p>, OutputEvidence);
+pub(crate) type CandidatePacket<'a> = (u64, &'a OwnedPacket, OutputEvidence);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum AdmissionError {
@@ -212,7 +215,7 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
-        packet: CandidatePacket<'_, '_>,
+        packet: CandidatePacket<'_>,
     ) -> Result<(), AdmissionError> {
         let OutputLeg { mid, primary, .. } = self.output;
         let answer_fid = self.answer_fid;
@@ -252,7 +255,7 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
-        packets: impl ExactSizeIterator<Item = EntryPacket<'p>>,
+        packets: impl ExactSizeIterator<Item = CandidatePacket<'p>>,
     ) -> Result<(), AdmissionError> {
         if !self.projection.strict_dd
             || packets.len() == 0
@@ -274,7 +277,7 @@ impl SenderLeg {
                 at,
                 scope,
                 source,
-                (position, &image, evidence),
+                (position, image, evidence),
                 |_, write, policy| {
                     writes.push((write, policy));
                     Ok(())
@@ -314,7 +317,7 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
-        (position, packet, evidence): CandidatePacket<'_, '_>,
+        (position, packet, evidence): CandidatePacket<'_>,
         mut offer_write: impl FnMut(
             &mut pulsebeam_rtc::RtcConnection,
             pulsebeam_rtc::RtpWrite,
@@ -356,6 +359,7 @@ impl SenderLeg {
                     leg,
                     packet,
                 )?;
+                debug_assert_eq!(write.payload.as_ptr(), packet.payload().as_ptr());
                 offer_write(rtc, write, policy)
             },
         )
@@ -617,9 +621,9 @@ impl EndpointHints {
     /// successful admission. This performs no subscriber or path selection.
     #[allow(
         clippy::disallowed_types,
-        reason = "copy into the destination's RTC-owned immutable storage; Bytes never cross a service handoff"
+        reason = "per-leg extension bytes belong to the queued write; only the frozen primary is shared"
     )]
-    fn materialize_rtp<P: AsRef<[u8]>, E: AsRef<[u8]>>(
+    fn materialize_rtp(
         &self,
         rtc: &pulsebeam_rtc::RtcConnection,
         WriteLayout {
@@ -631,7 +635,7 @@ impl EndpointHints {
         scope: MediaScope,
         source: SourceMetadata,
         leg: OutputLeg,
-        packet: &FabricPacket<P, E>,
+        packet: &OwnedPacket,
     ) -> Result<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp), pulsebeam_rtc::WriteError>
     {
         use pulsebeam_rtc::{BoundedRtp, RtpClockAnchor, RtpExtension, RtpWrite, WriteError};
@@ -656,7 +660,7 @@ impl EndpointHints {
                 return Err(WriteError::InvalidRtp);
             }
             extensions.push(RtpExtension {
-                uri: hint.uri.as_ref().into(),
+                uri: hint.uri.clone(),
                 value: bytes::Bytes::copy_from_slice(value),
             });
         }
@@ -670,7 +674,7 @@ impl EndpointHints {
                 return Err(WriteError::InvalidRtp);
             }
             extensions.push(RtpExtension {
-                uri: hint.uri.as_ref().into(),
+                uri: hint.uri.clone(),
                 value: bytes::Bytes::copy_from_slice(value),
             });
         }
@@ -682,7 +686,7 @@ impl EndpointHints {
             sequence: output.sequence,
             timestamp: output.timestamp,
             marker,
-            payload: bytes::Bytes::copy_from_slice(packet.payload()),
+            payload: packet.shared_payload(),
             extensions,
         };
         let policy = BoundedRtp {

@@ -170,7 +170,7 @@ impl Output {
                 owner.queue_bound_fabric_rtp(
                     *mid,
                     scope(delivery.authority.id()),
-                    (position, &delivery.packet.image.as_view(), output),
+                    (position, &delivery.packet.image, output),
                     now,
                 )?;
                 #[cfg(feature = "sim")]

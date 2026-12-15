@@ -21,7 +21,7 @@ fn packet(sequence: u32, bytes: &[u8]) -> OwnedPacket {
             timestamp: 90,
         },
         &[],
-        bytes.into(),
+        bytes::Bytes::copy_from_slice(bytes),
     )
     .unwrap()
 }
@@ -39,7 +39,7 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
             kind: ExtensionKind::VideoOrientation,
             value: &[0],
         }],
-        std::sync::Arc::<[u8]>::from(&b"payload"[..]),
+        bytes::Bytes::from_static(b"payload"),
     )
     .unwrap();
 
@@ -115,7 +115,7 @@ fn write_dd_test_packet(
             kind: ExtensionKind::DependencyDescriptor,
             value: &raw[..len],
         }],
-        std::sync::Arc::from(&b"opaque"[..]),
+        bytes::Bytes::from_static(b"opaque"),
     )
     .unwrap()
 }
@@ -413,7 +413,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     };
     let requested = demand(91);
     let mut projection = SendProjection::default();
-    let held: std::sync::Arc<[u8]> = vec![1; 100].into();
+    let held: bytes::Bytes = vec![1; 100].into();
     let mut offer = |position, excluded: bool, length, requested| {
         let packet = FabricPacket::new(
             Header {
@@ -469,7 +469,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     assert_eq!(offer(105, false, 100, requested).0, 0);
     let (position, packet) = fixture.take_packet().unwrap();
     assert_eq!(position, 102);
-    assert!(std::sync::Arc::ptr_eq(&held, &packet.shared_payload()));
+    assert_eq!(held.as_ptr(), packet.payload().as_ptr());
     assert_eq!(fixture.take(), Some(104));
 
     offer(106, true, 100, requested);

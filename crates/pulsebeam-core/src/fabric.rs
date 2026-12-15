@@ -187,12 +187,12 @@ pub struct FabricPacket<P, E = Box<[u8]>> {
 }
 
 impl FabricPacket<&[u8]> {
-    fn copy_payload(self) -> OwnedPacket {
+    pub fn copy_payload(self) -> OwnedPacket {
         FabricPacket {
             header: self.header,
             form: self.form,
             optional: self.optional,
-            payload: self.payload.into(),
+            payload: bytes::Bytes::copy_from_slice(self.payload),
             source_protected_bytes: self.source_protected_bytes,
             wan_received_bytes: self.wan_received_bytes,
         }
@@ -261,10 +261,10 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
 
 /// Fanout can give one authenticated payload to independent destinations
 /// with different metadata and cutoff lifetimes.
-pub type OwnedPacket = FabricPacket<std::sync::Arc<[u8]>>;
+pub type OwnedPacket = FabricPacket<bytes::Bytes>;
 
 impl OwnedPacket {
-    pub fn shared_payload(&self) -> std::sync::Arc<[u8]> {
+    pub fn shared_payload(&self) -> bytes::Bytes {
         self.payload.clone()
     }
 }
@@ -282,7 +282,7 @@ impl<'a> BorrowedPacket<'a> {
             header: self.header,
             form: self.form,
             optional: self.optional.into(),
-            payload: self.payload.into(),
+            payload: bytes::Bytes::copy_from_slice(self.payload),
             source_protected_bytes: self.source_protected_bytes,
             wan_received_bytes: self.wan_received_bytes,
         }

@@ -1273,7 +1273,7 @@ impl Connection {
         &mut self,
         mid: Mid,
         scope: pulsebeam_rtc::MediaScope,
-        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::EntryPacket<'p>>,
+        packets: impl ExactSizeIterator<Item = CandidatePacket<'p>>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
         self.transport.advance_clock(now);
@@ -1310,7 +1310,7 @@ impl Connection {
         &mut self,
         mid: Mid,
         scope: pulsebeam_rtc::MediaScope,
-        packet: CandidatePacket<'_, '_>,
+        packet: CandidatePacket<'_>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
         self.transport.advance_clock(now);

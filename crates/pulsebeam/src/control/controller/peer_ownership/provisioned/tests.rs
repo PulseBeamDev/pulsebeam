@@ -232,7 +232,7 @@ async fn prove_regional_lanes() {
             timestamp: 1,
         },
         &[],
-        std::sync::Arc::<[u8]>::from(b"regional data delivery".as_slice()),
+        bytes::Bytes::from_static(b"regional data delivery"),
     )
     .unwrap();
     let _export = source.export_fixture(tx, packet.clone()).unwrap();

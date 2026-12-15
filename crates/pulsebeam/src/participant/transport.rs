@@ -792,7 +792,7 @@ impl RtcDriver {
         leg: &mut crate::rtp::fabric_egress::SenderLeg,
         scope: pulsebeam_rtc::MediaScope,
         source: crate::rtp::fabric_egress::SourceMetadata,
-        packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
+        packet: crate::rtp::fabric_egress::CandidatePacket<'_>,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
         use crate::rtp::fabric_egress::AdmissionError;
 
@@ -811,7 +811,7 @@ impl RtcDriver {
         leg: &mut crate::rtp::fabric_egress::SenderLeg,
         scope: pulsebeam_rtc::MediaScope,
         source: crate::rtp::fabric_egress::SourceMetadata,
-        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::EntryPacket<'p>>,
+        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::CandidatePacket<'p>>,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
         if leg.changes_epoch(scope) && !self.udp_packets.is_empty() {
             return Err(crate::rtp::fabric_egress::AdmissionError::Rtc(
