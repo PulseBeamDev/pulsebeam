@@ -22,7 +22,7 @@ WITNESSES = {
         "auth::grants_tests::selector_admission_and_resolved_subscribe_are_separate",
     ),
     "proto": (
-        "state::codec::tests::selector_slices_bound_geometry_and_validate_membership",
+        "state::validation::tests::selector_slices_bound_geometry_and_validate_membership",
     ),
     "agent": (
         "agent::selectors::tests::exact_and_collection_video_share_the_established_slot_in_both_release_orders",
@@ -30,7 +30,7 @@ WITNESSES = {
         "agent::native::source_failure::tests::data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership",
         "agent::subscription::tests::unresolved_and_denied_selector_never_inherits_another_receiver",
         "agent::subscription::tests::closing_live_catalog_preserves_independently_owned_subscription",
-        "catalog::tests::agent_emits_raw_open_observes_partial_page_and_closes_without_receive_demand",
+        "catalog::tests::agent_observes_partial_catalog_without_receive_demand",
     ),
 }
 
