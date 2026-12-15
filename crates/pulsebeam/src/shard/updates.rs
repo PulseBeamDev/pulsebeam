@@ -7,7 +7,7 @@ use crate::participant::ParticipantEffect;
 use crate::shard_update::{ShardUpdate, ShardUpdateOp};
 
 use super::core::ShardExecution;
-use super::worker::SHARD_PLAN_OPERATION_BUDGET;
+use super::worker::INTEREST_BUDGET;
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
@@ -15,7 +15,7 @@ pub(crate) struct ShardUpdateApplication {
     update_rx: mailbox::Receiver<Box<ShardUpdate>>,
     pending_update: Option<Box<ShardUpdate>>,
     pending_update_lifecycle: bool,
-    pending_plan_index: usize,
+    next_interest: usize,
     pending_participant_effects: VecDeque<(
         ConnectionId,
         ParticipantEffect,
@@ -34,7 +34,7 @@ impl ShardUpdateApplication {
             update_rx,
             pending_update: None,
             pending_update_lifecycle: false,
-            pending_plan_index: 0,
+            next_interest: 0,
             pending_participant_effects: VecDeque::new(),
         }
     }
@@ -72,51 +72,26 @@ impl ShardUpdateApplication {
                         ));
                     }
                 }
-                for op in delta
-                    .lifecycle
-                    .iter()
-                    .filter(|op| matches!(op, ShardUpdateOp::InsertTrackRuntime { .. }))
-                {
-                    self.apply_lifecycle_op(execution, op);
-                }
-                for op in delta.lifecycle.iter().filter(|op| {
-                    !is_retire(op)
-                        && !is_fabric_binding(op)
-                        && !matches!(op, ShardUpdateOp::InsertTrackRuntime { .. })
-                }) {
-                    self.apply_lifecycle_op(execution, op);
-                }
                 self.pending_update_lifecycle = true;
             }
             let mut touched = 0usize;
-            let interests = delta.interests.len();
-            let operations = interests.saturating_add(delta.plans.len());
+            let operations = delta.interests.len();
             let end = self
-                .pending_plan_index
-                .saturating_add(SHARD_PLAN_OPERATION_BUDGET)
+                .next_interest
+                .saturating_add(INTEREST_BUDGET)
                 .min(operations);
             for interest in delta
                 .interests
-                .get(self.pending_plan_index.min(interests)..end.min(interests))
+                .get(self.next_interest..end)
                 .unwrap_or_default()
             {
                 touched = touched.saturating_add(execution.apply_fabric_interests(interest));
             }
-            for plan in delta
-                .plans
-                .get(
-                    self.pending_plan_index.saturating_sub(interests)
-                        ..end.saturating_sub(interests),
-                )
-                .unwrap_or_default()
-            {
-                touched = touched.saturating_add(execution.apply_plan(plan));
-            }
-            self.pending_plan_index = end;
+            self.next_interest = end;
             #[cfg(not(feature = "sim"))]
             let _ = touched;
             #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_work("plan_entries_touched", touched);
+            crate::sim_metrics::record_routing_work("grant_revocations", touched);
             if end < operations {
                 self.pending_update = Some(delta);
                 break;
@@ -170,7 +145,7 @@ impl ShardUpdateApplication {
     fn reset_pending(&mut self) {
         self.pending_update = None;
         self.pending_update_lifecycle = false;
-        self.pending_plan_index = 0;
+        self.next_interest = 0;
     }
 }
 
@@ -181,9 +156,6 @@ fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
 fn is_retire(op: &ShardUpdateOp) -> bool {
     matches!(
         op,
-        ShardUpdateOp::RetireRoute { .. }
-            | ShardUpdateOp::RetireTransport { .. }
-            | ShardUpdateOp::RemoveParticipant { .. }
-            | ShardUpdateOp::RemoveTrackRuntime { .. }
+        ShardUpdateOp::RetireTransport { .. } | ShardUpdateOp::RemoveParticipant { .. }
     )
 }

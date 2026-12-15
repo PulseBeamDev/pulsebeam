@@ -797,7 +797,7 @@ impl ControllerActor {
             update_queued: vec![false; shard_count],
             egress_ready: false,
             updates,
-            lifecycle: TrackLifecycle::new(shard_count),
+            lifecycle: TrackLifecycle::new(),
             command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
             deletion_tx,
@@ -2306,7 +2306,6 @@ impl ControllerActor {
                         encoding,
                         source,
                         &self.core.registry,
-                        pulsebeam_runtime::time::Instant::now(),
                     )
                 {
                     self.publish_track_lifecycle(outcome);
@@ -2316,11 +2315,7 @@ impl ControllerActor {
                 if !self.owns_local_publication(shard, track.meta()) {
                     return;
                 }
-                if let Some(outcome) = self.lifecycle.publish(
-                    track.clone(),
-                    &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
-                ) {
+                if let Some(outcome) = self.lifecycle.publish(track.clone(), &self.core.registry) {
                     self.observe_native_source(track.meta(), true);
                     self.publish_track_lifecycle(outcome);
                 }
@@ -2341,7 +2336,6 @@ impl ControllerActor {
                     },
                     meta.id,
                     &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
                 ) {
                     self.observe_native_source(&meta, false);
                     self.apply_track_lifecycle(outcome);
@@ -2365,7 +2359,6 @@ impl ControllerActor {
                     connection_id,
                     request,
                     &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
                 );
                 for outcome in outcomes {
                     self.publish_track_lifecycle(outcome);
@@ -2397,7 +2390,6 @@ impl ControllerActor {
                     track.id,
                     endpoint,
                     &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
                 );
                 self.publish_track_lifecycle(outcome);
             }
@@ -2421,7 +2413,6 @@ impl ControllerActor {
                     track.id,
                     endpoint,
                     &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
                 );
                 self.publish_track_lifecycle(outcome);
             }
@@ -2442,7 +2433,6 @@ impl ControllerActor {
                     selector,
                     selection,
                     &self.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
                 );
                 for outcome in outcomes {
                     self.publish_track_lifecycle(outcome);
@@ -2475,7 +2465,6 @@ impl ControllerActor {
                     source_shard,
                     ShardCommand::AuthenticateTransport { flow, address },
                 ));
-                self.emit_placeholder(owner_shard);
             }
             ShardEvent::ParticipantClosed {
                 participant,
@@ -2588,7 +2577,6 @@ impl ControllerActor {
                 },
                 meta.id,
                 &self.core.registry,
-                pulsebeam_runtime::time::Instant::now(),
             );
             if outcome.is_some() {
                 self.observe_native_source(&meta, false);
@@ -2600,7 +2588,6 @@ impl ControllerActor {
                 super::topology::Subscriber::Connection(connection_id),
                 reference,
                 &self.core.registry,
-                pulsebeam_runtime::time::Instant::now(),
             )
         };
         let generation = outcomes
@@ -2630,7 +2617,6 @@ impl ControllerActor {
                         (*shard, Fence::Packet)
                     }
                     TrackLifecycleOperation::Update { shard, .. }
-                    | TrackLifecycleOperation::Plans { shard, .. }
                     | TrackLifecycleOperation::Interests { shard, .. }
                     | TrackLifecycleOperation::ParticipantEffect { shard, .. } => {
                         (*shard, Fence::Applied)
@@ -2937,9 +2923,6 @@ impl ControllerActor {
                 TrackLifecycleOperation::Update { shard, op } => {
                     self.stage_update_at(shard, outcome.generation, op);
                 }
-                TrackLifecycleOperation::Plans { shard, plans } => {
-                    self.stage_plans_at(shard, outcome.generation, plans);
-                }
                 TrackLifecycleOperation::Interests { shard, change } => {
                     if !change.subscribe.is_empty()
                         && let Some(source) = self.links.as_ref().and_then(|links| {
@@ -3005,20 +2988,6 @@ impl ControllerActor {
             return;
         };
         update.stage(generation, op);
-        self.mark_update_touched(shard);
-    }
-
-    fn stage_plans_at(
-        &mut self,
-        shard: ShardId,
-        generation: u64,
-        plans: Vec<crate::shard_update::TrackPlanUpdate>,
-    ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "plans must target a live shard");
-            return;
-        };
-        update.stage_plans(generation, plans);
         self.mark_update_touched(shard);
     }
 
@@ -3215,17 +3184,6 @@ impl ControllerActor {
         if !std::mem::replace(queued, true) {
             self.pending_updates.push_back(shard);
         }
-    }
-
-    fn emit_placeholder(&mut self, shard: ShardId) {
-        let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "shard update targeted an unknown shard");
-            return;
-        };
-        update.stage(generation, crate::shard_update::ShardUpdateOp::Placeholder);
-        self.mark_update_touched(shard);
-        self.publish_staged();
     }
 
     fn flush_command_backlog(&mut self) -> bool {
@@ -3840,7 +3798,6 @@ impl ControllerActor {
             );
         }
         self.publish_staged();
-        let now = pulsebeam_runtime::time::Instant::now();
         for (_, &(source_room, track)) in pending.whep_bindings.iter() {
             let Some(reference) = whep_reference(track.kind()) else {
                 continue;
@@ -3855,7 +3812,6 @@ impl ControllerActor {
                     enabled: true,
                 },
                 &self.core.registry,
-                now,
             );
             for outcome in outcomes {
                 self.publish_track_lifecycle(outcome);
@@ -4143,7 +4099,6 @@ impl ControllerActor {
             meta.endpoint(),
             meta.connection_id,
             &self.core.registry,
-            pulsebeam_runtime::time::Instant::now(),
         );
         for source in sources {
             self.observe_native_source(&source, false);
@@ -4472,7 +4427,6 @@ mod replacement_tests {
                     },
                     origin.source(),
                     &actor.core.registry,
-                    now,
                 )
                 .is_some()
         );
@@ -4534,7 +4488,7 @@ mod replacement_tests {
                 pending_updates: VecDeque::new(),
                 update_queued: vec![false; shard_count],
                 egress_ready: false,
-                lifecycle: TrackLifecycle::new(shard_count),
+                lifecycle: TrackLifecycle::new(),
                 command_backlog: CommandBacklog::new(shard_count),
                 authorization_expiries: BTreeSet::new(),
                 deletion_tx,
@@ -5106,7 +5060,7 @@ mod replacement_tests {
             );
             let outcome = actor
                 .lifecycle
-                .publish(source, &actor.core.registry, now)
+                .publish(source, &actor.core.registry)
                 .unwrap();
             actor.publish_track_lifecycle(outcome);
             assert_eq!(
@@ -7009,12 +6963,10 @@ mod replacement_tests {
                 reference: 2,
             },
         ));
-        let mut origin = receivers[0].try_recv().unwrap();
+        assert!(receivers[0].try_recv().is_err());
         let mut destination = receivers[1].try_recv().unwrap();
         assert!(receivers[2].try_recv().is_err());
-        for ack in origin.cutoff_acks.drain(..) {
-            ack.send(()).unwrap();
-        }
+        assert_eq!(destination.packet_cutoffs.len(), 1);
         pulsebeam_runtime::task::yield_now().await;
         assert!(actor.deletion_rx.try_recv().is_err());
         for (_, ack) in destination.packet_cutoffs.drain(..) {
@@ -7073,7 +7025,6 @@ mod replacement_tests {
                     },
                     rejected.id(),
                     &actor.core.registry,
-                    pulsebeam_runtime::time::Instant::now()
                 )
                 .is_none()
         );
@@ -7827,35 +7778,8 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
-        let (writer, reader) = new_shard_update(subscriber_shard);
+        let (writer, mut receiver_updates) = new_shard_update(subscriber_shard);
         left.updates[1] = writer;
-        let mut route_shard = crate::shard::core::ShardCore::new(
-            subscriber_shard,
-            2,
-            crate::clock::WallAnchor::new(wall_now, now),
-            reader,
-        );
-        let mut resources = crate::control::NegotiatedResources::empty_for_test();
-        let _handoff = crate::control::native::fixture::execution_handoff(
-            &mut resources,
-            subscriber_connection,
-        );
-        let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-        route_shard.on_command(ShardCommand::MaterializeParticipant {
-            transport: address,
-            config: Box::new(crate::participant::ConnectionConfig {
-                scope: ProjectRoomKey::fixture(room).into(),
-                participant_id: subscriber,
-                connection_id: subscriber_connection,
-                profile: SignalingProtocol::State,
-                authorization_expiry: None,
-                rtc: crate::control::application_only_test_connection().into(),
-                resources,
-            }),
-            ack,
-            installed: None,
-        });
-        assert!(received.await.unwrap());
         let shutdown = CancellationToken::new();
         let shard = ShardId::new(0);
         let start = |mut actor: ControllerActor| {
@@ -7931,12 +7855,18 @@ mod replacement_tests {
         let fresh_until = now + Duration::from_secs(10);
         let from_left = right.open(left_node, one).await.unwrap();
         let from_right = left.open(right_node, one).await.unwrap();
-        route_shard.apply_updates(16);
-        assert_eq!(
-            route_shard.installed_route_count(),
-            1,
-            "forwarding route must exist before defeat"
-        );
+        use crate::participant::ParticipantEffect;
+        let mut subscribed = None;
+        while let Ok(update) = receiver_updates.try_recv() {
+            for (connection, effect, lifetime) in update.participant_effects {
+                if connection == subscriber_connection
+                    && matches!(effect,ParticipantEffect::TrackSubscribed {publication_id} if publication_id==low_publication)
+                {
+                    assert!(subscribed.replace(lifetime).is_none());
+                }
+            }
+        }
+        let lifetime = subscribed.expect("subscriber must be bound before defeat");
         use crate::shard_update::ShardUpdateOp;
         for (updates, publication) in [
             (&mut left_updates, low_publication),
@@ -7944,7 +7874,7 @@ mod replacement_tests {
         ] {
             let mut installed = false;
             while let Ok(update) = updates.try_recv() {
-                installed |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::InsertTrackRuntime { publication_id, .. } if *publication_id == publication));
+                installed |= update.participant_effects.iter().any(|(_,effect,_)| matches!(effect, ParticipantEffect::TrackPublished {publication_id} if *publication_id == publication));
             }
             assert!(
                 installed,
@@ -7985,16 +7915,22 @@ mod replacement_tests {
             .await
             .unwrap();
         assert!(left.read().await.unwrap().is_empty());
-        route_shard.apply_updates(16);
-        assert_eq!(
-            route_shard.installed_route_count(),
-            0,
-            "local forwarding route survived defeat"
-        );
+        let mut withdrawn = false;
+        while let Ok(update) = receiver_updates.try_recv() {
+            withdrawn |= update.participant_effects.iter().any(|(connection,effect,held)| *connection == subscriber_connection && *held == lifetime && matches!(effect, ParticipantEffect::TrackUnsubscribed {publication_id} if *publication_id==low_publication));
+            assert!(
+                update
+                    .interests
+                    .iter()
+                    .flat_map(|change| &change.revoke)
+                    .all(|grant| !grant.is_live())
+            );
+        }
+        assert!(withdrawn, "local binding survived defeat");
         let mut removed_track = false;
         let mut retired_transport = false;
         while let Ok(update) = left_updates.try_recv() {
-            removed_track |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::RemoveTrackRuntime { publication_id } if *publication_id == low_publication));
+            removed_track |= update.participant_effects.iter().any(|(_,effect,_)| matches!(effect, ParticipantEffect::TrackUnpublished {publication_id} if *publication_id == low_publication));
             retired_transport |= update
                 .lifecycle
                 .iter()
@@ -8005,10 +7941,21 @@ mod replacement_tests {
             "defeat publishes a cutoff for the local publication and transport"
         );
         while let Ok(update) = right_updates.try_recv() {
-            assert!(!update.lifecycle.iter().any(|op| matches!(
-                op,
-                ShardUpdateOp::RemoveTrackRuntime { .. } | ShardUpdateOp::RetireTransport { .. }
-            )));
+            assert!(
+                !update
+                    .participant_effects
+                    .iter()
+                    .any(|(_, effect, _)| matches!(
+                        effect,
+                        ParticipantEffect::TrackUnpublished { .. }
+                    ))
+            );
+            assert!(
+                !update
+                    .lifecycle
+                    .iter()
+                    .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }))
+            );
         }
 
         left.close(from_right).await.unwrap();
@@ -8732,7 +8679,7 @@ mod replacement_tests {
         assert!(
             actor
                 .lifecycle
-                .publish(track, &actor.core.registry, now)
+                .publish(track, &actor.core.registry)
                 .is_some()
         );
         let standby = |actor: &mut ControllerActor, subject, operation| {
@@ -9828,12 +9775,7 @@ mod replacement_tests {
         assert!(
             actor
                 .lifecycle
-                .unpublish(
-                    endpoint,
-                    stale_meta.id,
-                    &actor.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
-                )
+                .unpublish(endpoint, stale_meta.id, &actor.core.registry,)
                 .is_none(),
             "a retired connection cannot add a publication"
         );
@@ -9865,12 +9807,7 @@ mod replacement_tests {
         assert!(
             actor
                 .lifecycle
-                .unpublish(
-                    endpoint,
-                    publication_id,
-                    &actor.core.registry,
-                    pulsebeam_runtime::time::Instant::now(),
-                )
+                .unpublish(endpoint, publication_id, &actor.core.registry,)
                 .is_some(),
             "the replacement's publication must survive stale teardown"
         );

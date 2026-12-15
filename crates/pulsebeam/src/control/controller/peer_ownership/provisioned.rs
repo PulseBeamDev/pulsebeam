@@ -1554,9 +1554,8 @@ impl ControllerActor {
                             source.room,
                             publication,
                             canonical,
-                            Some(wan_transit::SHARD),
+                            true,
                             &self.core.registry,
-                            now,
                         )
                     {
                         self.publish_track_lifecycle(outcome);
@@ -1614,9 +1613,8 @@ impl ControllerActor {
                 room,
                 publication,
                 network,
-                None,
+                false,
                 &self.core.registry,
-                now,
             ) {
                 self.publish_track_lifecycle(outcome);
             }

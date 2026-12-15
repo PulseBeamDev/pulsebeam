@@ -31,7 +31,7 @@ Semantic meaning wins over storage mechanics. An `Id` stored in a map remains
 an `Id`; a shard `Handle` implemented with a slot map remains a `Handle`.
 Private indices and slots remain representation details unless the component
 needs a distinct `Key`. Natural domain nouns such as `MetricSeries`,
-`TrackPlan`, and `RouteEnvelope` need no suffix.
+`PublicationLifetime`, and `Subscriber` need no suffix.
 
 ## Identity and routing flow
 
@@ -45,13 +45,13 @@ connection admission
 publication admission on the owning connection
     -> PublicationId
 
-PublicationId + current placement
-    -> RouteAddress
-    -> destination shard resolves TrackHandle
+publication lifetime + installed encoding
+    -> Fabric source
+    -> sink with a live subscriber grant
 ```
 
 `ConnectionId` is minted UUIDv7. The controller tracks the scoped endpoint
-alongside its current connection ID. A shard's `Connection` owns media
+alongside its current connection ID. The endpoint service's `Connection` owns media
 execution for one incarnation; replacing that incarnation constructs a new
 runtime. Its `RtcDriver` drives the lower-level `pulsebeam_rtc::RtcConnection`
 WebRTC engine.
@@ -75,8 +75,6 @@ connection's canonical text form is `conn_0...`.
 Address scope is explicit:
 
 ```text
-NodeRouteAddress       = shard + private slot + epoch
-RouteAddress           = node + NodeRouteAddress
 NodeTransportAddress   = shard + private slot + epoch
 TransportAddress       = cluster + node + NodeTransportAddress
 ```

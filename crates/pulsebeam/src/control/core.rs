@@ -7,7 +7,7 @@ use crate::{
     entity::{ParticipantId, ProjectRoomKey},
     id::ShardId,
     participant::{ConnectionConfig, EndpointRtc},
-    route::{NodeTransportAddress, PackedRoute, SlotAllocator, TransportRoute},
+    route::{NodeTransportAddress, SlotAllocator, TransportRoute},
 };
 
 pub const DEFAULT_ROOM_PARTITION_SIZE: usize = 16;
@@ -29,7 +29,7 @@ impl TransportAddressAllocator {
                 .map(|index| {
                     SlotAllocator::with_max_slots(
                         ShardId::new(index),
-                        PackedRoute::MAX_SLOT.saturating_add(1),
+                        TransportRoute::MAX_SLOT.saturating_add(1),
                     )
                 })
                 .collect(),
@@ -45,7 +45,7 @@ impl TransportAddressAllocator {
             .shards
             .get_mut(shard.index())
             .expect("transport allocation must target a configured shard");
-        let (slot, epoch) = allocator.allocate_transport(now);
+        let (slot, epoch) = allocator.allocate(now);
         NodeTransportAddress::new(TransportRoute::new(shard, slot), epoch)
     }
 

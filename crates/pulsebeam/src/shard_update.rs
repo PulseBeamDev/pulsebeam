@@ -6,22 +6,11 @@ use std::collections::VecDeque;
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 
-use crate::route::{NodeRouteAddress, NodeTransportAddress};
+use crate::route::NodeTransportAddress;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
 pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TrackPlan {
-    pub wan_transit: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TrackPlanUpdate {
-    pub publication_id: PublicationKey,
-    pub plan: Option<TrackPlan>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PacketCutoff {
@@ -39,18 +28,11 @@ pub(crate) struct FabricInterests {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ShardUpdateOp {
-    InstallRoute {
-        address: NodeRouteAddress,
-        publication_id: PublicationKey,
-    },
     InstallDirectRtp {
         shard: ShardId,
         grant: crate::route::fabric::subscriber::Subscriber,
         source: crate::fabric::Source,
         selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    },
-    RetireRoute {
-        address: NodeRouteAddress,
     },
     RetireTransport {
         address: NodeTransportAddress,
@@ -59,14 +41,6 @@ pub(crate) enum ShardUpdateOp {
         connection: ConnectionId,
         address: NodeTransportAddress,
     },
-    InsertTrackRuntime {
-        publication_id: PublicationKey,
-        origin: Option<ConnectionId>,
-    },
-    RemoveTrackRuntime {
-        publication_id: PublicationKey,
-    },
-    Placeholder,
 }
 
 #[derive(Debug)]
@@ -79,7 +53,6 @@ pub(crate) struct ShardUpdate {
         crate::keys::PublicationLifetime,
     )>,
     pub lifecycle: Vec<ShardUpdateOp>,
-    pub plans: Vec<TrackPlanUpdate>,
     pub interests: Vec<FabricInterests>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
@@ -94,7 +67,6 @@ impl ShardUpdate {
             generation,
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
-            plans: Vec::new(),
             interests: Vec::new(),
 
             cutoff_acks: Vec::new(),
@@ -106,7 +78,6 @@ impl ShardUpdate {
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
-            && self.plans.is_empty()
             && self.interests.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
@@ -205,19 +176,6 @@ impl ShardUpdateWriter {
         commit
             .participant_effects
             .push((connection, effect, lifetime));
-    }
-
-    pub fn stage_plans(&mut self, generation: u64, plans: Vec<TrackPlanUpdate>) {
-        if plans.is_empty() {
-            return;
-        }
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a shard generation cannot mix plan generations");
-        }
-        commit.plans.extend(plans);
     }
 
     pub fn stage_interests(&mut self, generation: u64, interests: FabricInterests) {
@@ -334,15 +292,9 @@ impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
             Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
-            Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
-                address.shard() == shard
-            }
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::InsertTrackRuntime { .. }
-            | Self::RemoveTrackRuntime { .. }
-            | Self::Placeholder => true,
         }
     }
 }
@@ -351,38 +303,12 @@ impl ShardUpdateOp {
 mod tests {
     use super::*;
 
-    fn track_plan() -> (PublicationKey, Vec<TrackPlanUpdate>) {
-        let publication_id = crate::entity::ConnectionId::new()
-            .fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        let plans = vec![TrackPlanUpdate {
-            publication_id,
-            plan: Some(TrackPlan::default()),
-        }];
-        (publication_id, plans)
-    }
-
-    #[test]
-    fn lifecycle_and_plan_are_one_ordered_generation_without_shared_interpretation() {
-        let shard = ShardId::new(1);
-        let (mut writer, mut rx) = new_shard_update(shard);
-        let (_, plans) = track_plan();
-        writer.stage(7, ShardUpdateOp::Placeholder);
-        writer.stage_plans(7, plans);
-        assert_eq!(writer.publish(), Some(7));
-
-        let commit = rx.try_recv().unwrap();
-        assert_eq!(commit.shard, shard);
-        assert_eq!(commit.generation, 7);
-        assert_eq!(commit.lifecycle.len(), 1);
-        assert_eq!(commit.plans.len(), 1);
-    }
-
     #[test]
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
-            writer.stage(generation, ShardUpdateOp::Placeholder);
+            drop(writer.stage_cutoff(generation));
             assert_eq!(writer.publish(), Some(generation));
         }
         let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
@@ -417,9 +343,9 @@ mod tests {
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        writer.stage(1, ShardUpdateOp::Placeholder);
+        drop(writer.stage_cutoff(1));
         assert_eq!(writer.enqueue(), Some(1));
-        writer.stage(2, ShardUpdateOp::Placeholder);
+        drop(writer.stage_cutoff(2));
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());

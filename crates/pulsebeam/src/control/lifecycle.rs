@@ -3,7 +3,6 @@ use std::{
     num::NonZeroUsize,
 };
 
-use pulsebeam_runtime::time::Instant;
 use vstd::prelude::*;
 
 use crate::{
@@ -11,17 +10,14 @@ use crate::{
         controller::SignalingProtocol,
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
-        topology::{
-            NamedTrack, Subscriber, TrackAncestry, TrackPlacement, TrackPlacementAllocator,
-            TrackTopology,
-        },
+        topology::{NamedTrack, Subscriber, TrackAncestry, TrackTopology},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     fabric::Emission,
     id::ShardId,
     participant::ParticipantEffect,
     route::fabric::{RtpSourceEncoding, subscriber::Target},
-    shard_update::{FabricInterests, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
+    shard_update::{FabricInterests, ShardUpdateOp},
     track::{Track, TrackSelector},
 };
 
@@ -90,36 +86,10 @@ impl BoundParticipantLocation {
     }
 }
 
-/// Routable placement held for one track on one shard.
-///
-/// Candidate shards reserve a placement before they become active. `resident`
-/// means the shard currently has the track runtime/plan installed.
-/// Only active remote destinations need a forwarding route.
-#[derive(Debug, Clone, Copy)]
-struct TrackDestination {
-    placement: TrackPlacement,
-    resident: bool,
-    route_installed: bool,
-}
-
-impl TrackDestination {
-    fn reserved(placement: TrackPlacement) -> Self {
-        Self {
-            placement,
-            resident: false,
-            route_installed: false,
-        }
-    }
-}
-
 pub(super) enum TrackLifecycleOperation {
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
-    },
-    Plans {
-        shard: ShardId,
-        plans: Vec<TrackPlanUpdate>,
     },
     Interests {
         shard: ShardId,
@@ -159,23 +129,6 @@ impl TrackLifecycleStager {
             .push(TrackLifecycleOperation::Update { shard, op });
     }
 
-    fn plans(&mut self, shard: ShardId, plans: Vec<TrackPlanUpdate>) {
-        if !plans.is_empty() {
-            self.operations
-                .push(TrackLifecycleOperation::Plans { shard, plans });
-        }
-    }
-
-    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: Option<TrackPlan>) {
-        self.plans(
-            shard,
-            vec![TrackPlanUpdate {
-                publication_id,
-                plan,
-            }],
-        );
-    }
-
     fn participant(
         &mut self,
         topology: &TrackTopology,
@@ -205,7 +158,6 @@ impl TrackLifecycleStager {
 struct DesiredTrackState {
     track: Track,
     origin: Option<BoundParticipantLocation>,
-    transit: Option<ShardId>,
     candidates: HashSet<Subscriber>,
     bindings: HashSet<Subscriber>,
     locations: HashMap<Subscriber, BoundParticipantLocation>,
@@ -241,47 +193,7 @@ impl DesiredTrackState {
                 location.profile == SignalingProtocol::Whep && self.direct_rtp(*location)
             })
     }
-
-    fn candidate_remote_shards(&self) -> Vec<ShardId> {
-        let mut shards = self
-            .candidates
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| !self.direct_rtp(**location))
-            .map(|location| location.shard)
-            .chain(self.transit)
-            .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        shards.sort_by_key(|shard| shard.index());
-        shards
-    }
-
-    fn active_remote_shards(&self) -> Vec<ShardId> {
-        let mut shards = self
-            .bindings
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| !self.direct_rtp(**location))
-            .map(|location| location.shard)
-            .chain(self.transit)
-            .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        shards.sort_by_key(|shard| shard.index());
-        shards
-    }
 }
-
-struct RuntimePlan {
-    shard: ShardId,
-    origin: Option<ConnectionId>,
-    publication_id: PublicationKey,
-    wan_transit: bool,
-}
-
 #[derive(Clone)]
 pub(super) struct LocalRtpSource {
     encoding: RtpSourceEncoding,
@@ -292,7 +204,7 @@ pub(super) struct LocalRtpSource {
 struct RoutedIngress {
     // Absent when this branch borrows an independently owned ingress track.
     receivers: Option<HashSet<ConnectionId>>,
-    transit: Option<ShardId>,
+    transit: bool,
 }
 
 fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
@@ -305,15 +217,13 @@ fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
 
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
-    allocator: TrackPlacementAllocator,
     ingress: HashMap<TrackAncestry, pulsebeam_link::NetworkId>,
-    transit: HashMap<TrackAncestry, ShardId>,
+    transit: HashSet<TrackAncestry>,
     routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
     local_rtp_sources: HashMap<
         TrackAncestry,
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
-    placements: HashMap<(TrackAncestry, ShardId), TrackDestination>,
     candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
     bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
     fabric_subscribers: crate::route::fabric::subscriber::Interests,
@@ -323,15 +233,13 @@ pub(crate) struct TrackLifecycle {
 }
 
 impl TrackLifecycle {
-    pub(crate) fn new(shard_count: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             topology: TrackTopology::default(),
-            allocator: TrackPlacementAllocator::new(shard_count),
             ingress: HashMap::new(),
-            transit: HashMap::new(),
+            transit: HashSet::new(),
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
-            placements: HashMap::new(),
             candidates: HashMap::new(),
             bindings: HashMap::new(),
             fabric_subscribers: Default::default(),
@@ -354,7 +262,6 @@ impl TrackLifecycle {
         &mut self,
         track: Track,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let connection = track.meta().connection_id;
         let identity = self.topology.publish(track)?;
@@ -364,7 +271,7 @@ impl TrackLifecycle {
             identity.publication_id,
             None,
         );
-        Some(self.reconcile(identity, registry, now))
+        Some(self.reconcile(identity, registry))
     }
 
     pub(super) fn viewers(
@@ -405,7 +312,6 @@ impl TrackLifecycle {
         encoding: RtpSourceEncoding,
         capability: crate::fabric::Source,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let incarnation = capability.incarnation();
         let emission = capability.emission();
@@ -458,7 +364,7 @@ impl TrackLifecycle {
                 capability,
             })
             .ok()?;
-        Some(self.reconcile(identity, registry, now))
+        Some(self.reconcile(identity, registry))
     }
 
     pub(super) fn publish_ingress(
@@ -466,7 +372,6 @@ impl TrackLifecycle {
         track: Track,
         peer: pulsebeam_link::NetworkId,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry::from_track(&track);
         if let Some(routed) = self.routed_ingress.get_mut(&identity)
@@ -482,7 +387,7 @@ impl TrackLifecycle {
             self.topology.publish(track)?;
             self.ingress.insert(identity, peer);
         }
-        Some(self.reconcile(identity, registry, now))
+        Some(self.reconcile(identity, registry))
     }
 
     /// A routed track is visible only to the connections with verified demand.
@@ -492,17 +397,16 @@ impl TrackLifecycle {
         track: Track,
         peer: pulsebeam_link::NetworkId,
         receivers: HashSet<ConnectionId>,
-        relay: Option<ShardId>,
+        transit: bool,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry::from_track(&track);
         let endpoint = EndpointKey {
             room: identity.room_id,
             participant: identity.publisher,
         };
-        if registry.get_endpoint(endpoint).is_some() || (receivers.is_empty() && relay.is_none()) {
-            return self.withdraw_routed_ingress(endpoint, identity.publication_id, registry, now);
+        if registry.get_endpoint(endpoint).is_some() || (receivers.is_empty() && !transit) {
+            return self.withdraw_routed_ingress(endpoint, identity.publication_id, registry);
         }
         let scoped = if let Some(existing) = self.topology.track(identity) {
             if self.ingress.get(&identity) != Some(&peer) || !same_ingress_track(existing, &track) {
@@ -518,13 +422,13 @@ impl TrackLifecycle {
         };
         let desired = RoutedIngress {
             receivers: scoped.then_some(receivers),
-            transit: relay,
+            transit,
         };
         if self.routed_ingress.get(&identity) == Some(&desired) {
             return None;
         }
         self.routed_ingress.insert(identity, desired);
-        Some(self.reconcile(identity, registry, now))
+        Some(self.reconcile(identity, registry))
     }
 
     pub(super) fn has_routed_ingress(
@@ -552,7 +456,6 @@ impl TrackLifecycle {
         endpoint: EndpointKey,
         publication: PublicationKey,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry {
             room_id: endpoint.room,
@@ -561,9 +464,9 @@ impl TrackLifecycle {
         };
         let routed = self.routed_ingress.remove(&identity)?;
         if routed.receivers.is_some() {
-            self.unpublish(endpoint, publication, registry, now)
+            self.unpublish(endpoint, publication, registry)
         } else {
-            Some(self.reconcile(identity, registry, now))
+            Some(self.reconcile(identity, registry))
         }
     }
 
@@ -589,11 +492,11 @@ impl TrackLifecycle {
             })
     }
 
-    fn transit_shard(&self, identity: TrackAncestry) -> Option<ShardId> {
+    fn has_transit(&self, identity: TrackAncestry) -> bool {
         self.routed_ingress
             .get(&identity)
-            .and_then(|routed| routed.transit)
-            .or_else(|| self.transit.get(&identity).copied())
+            .is_some_and(|routed| routed.transit)
+            || self.transit.contains(&identity)
     }
 
     /// Add or remove transit demand for an already authorized network source.
@@ -602,35 +505,32 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
         upstream: pulsebeam_link::NetworkId,
-        shard: Option<ShardId>,
+        enabled: bool,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
         if self.routed_ingress.contains_key(&identity)
             || self.ingress.get(&identity) != Some(&upstream)
-            || self.transit.get(&identity).copied() == shard
+            || self.transit.contains(&identity) == enabled
         {
             return None;
         }
-        if let Some(shard) = shard {
-            if self.transit.len() >= super::controller::peer_ownership::relay::LIMIT
-                && !self.transit.contains_key(&identity)
-            {
+        if enabled {
+            if self.transit.len() >= super::controller::peer_ownership::relay::LIMIT {
                 return None;
             }
-            self.transit.insert(identity, shard);
+            self.transit.insert(identity);
         } else {
             self.transit.remove(&identity);
         }
-        Some(self.reconcile(identity, registry, now))
+        Some(self.reconcile(identity, registry))
     }
 
     pub(super) fn wan_transit_demands(
         &self,
     ) -> impl Iterator<Item = (ProjectRoomKey, PublicationKey, pulsebeam_link::NetworkId)> + '_
     {
-        self.transit.keys().filter_map(|identity| {
+        self.transit.iter().filter_map(|identity| {
             Some((
                 identity.room_id,
                 identity.publication_id,
@@ -673,9 +573,7 @@ impl TrackLifecycle {
         publication: PublicationKey,
     ) -> Option<super::link::wan::ImportScope> {
         let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
-        if !self.fabric_subscribers.has_viewers(publication)
-            && self.transit_shard(identity).is_none()
-        {
+        if !self.fabric_subscribers.has_viewers(publication) && !self.has_transit(identity) {
             return None;
         }
         self.ingress_scope(identity)
@@ -695,7 +593,6 @@ impl TrackLifecycle {
         endpoint: EndpointKey,
         publication_id: PublicationKey,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry {
             room_id: endpoint.room,
@@ -730,7 +627,6 @@ impl TrackLifecycle {
                 Some("unpublished"),
             );
         }
-        self.release_placements(identity, now);
         Some(TrackLifecycleOutcome {
             withdraw_import,
             ..stager.finish()
@@ -744,7 +640,6 @@ impl TrackLifecycle {
         publication_id: PublicationKey,
         subscriber: impl Into<Subscriber>,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> TrackLifecycleOutcome {
         let identity = TrackAncestry {
             room_id,
@@ -752,7 +647,7 @@ impl TrackLifecycle {
             publication_id,
         };
         let _ = self.topology.activate(identity, subscriber);
-        self.reconcile(identity, registry, now)
+        self.reconcile(identity, registry)
     }
 
     pub(crate) fn deactivate(
@@ -762,7 +657,6 @@ impl TrackLifecycle {
         publication_id: PublicationKey,
         subscriber: impl Into<Subscriber>,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> TrackLifecycleOutcome {
         let identity = TrackAncestry {
             room_id,
@@ -770,7 +664,7 @@ impl TrackLifecycle {
             publication_id,
         };
         let _ = self.topology.deactivate(identity, subscriber);
-        self.reconcile(identity, registry, now)
+        self.reconcile(identity, registry)
     }
 
     #[cfg(test)]
@@ -781,13 +675,12 @@ impl TrackLifecycle {
         selector: TrackSelector,
         selection: crate::track::SelectionPolicy,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let identities = self.topology.matching_tracks(room_id, &selector);
         let _ = self
             .topology
             .subscribe(room_id, subscriber, selector, selection);
-        self.reconcile_all(identities, registry, now)
+        self.reconcile_all(identities, registry)
     }
 
     #[cfg(test)]
@@ -797,7 +690,6 @@ impl TrackLifecycle {
         subscriber: ParticipantId,
         selector: TrackSelector,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let identities = self.topology.matching_tracks(room_id, &selector);
         if self
@@ -807,7 +699,7 @@ impl TrackLifecycle {
         {
             return Vec::new();
         }
-        self.reconcile_all(identities, registry, now)
+        self.reconcile_all(identities, registry)
     }
 
     pub(super) fn catalog_version(&self) -> u64 {
@@ -856,7 +748,7 @@ impl TrackLifecycle {
         room_id: ProjectRoomKey,
         track: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<ShardId> {
+    ) -> Option<&Track> {
         let source = self.topology.source(room_id, track)?;
         if self
             .ingress
@@ -866,8 +758,7 @@ impl TrackLifecycle {
         }
         let meta = source.meta();
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.materialized && publisher.scope.joined_room() == Some(room_id))
-            .then_some(publisher.shard_id)
+        (publisher.materialized && publisher.scope.joined_room() == Some(room_id)).then_some(source)
     }
 
     pub(super) fn network_publisher(
@@ -876,8 +767,7 @@ impl TrackLifecycle {
         publication: PublicationKey,
         registry: &RoomRegistry,
     ) -> Option<crate::fabric::NetworkPublisher<'_>> {
-        self.network_source(room, publication, registry)?;
-        let track = self.source_exact(room, publication)?;
+        let track = self.network_source(room, publication, registry)?;
         let installed = self.local_network_source(track)?;
         let source = &installed.capability;
         Some(crate::fabric::NetworkPublisher {
@@ -1160,7 +1050,6 @@ impl TrackLifecycle {
         connection: ConnectionId,
         request: super::topology::OwnedSubscription,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let Some(meta) = registry.get_incarnation(request.subscriber, connection) else {
             return Vec::new();
@@ -1203,7 +1092,7 @@ impl TrackLifecycle {
                 None,
             );
         }
-        self.reconcile_all(identities, registry, now)
+        self.reconcile_all(identities, registry)
     }
 
     pub(crate) fn unsubscribe_owned(
@@ -1212,7 +1101,6 @@ impl TrackLifecycle {
         subscriber: impl Into<Subscriber>,
         reference: u64,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let Some(subscription) = self.topology.remove_owned(room_id, subscriber, reference) else {
             return Vec::new();
@@ -1220,7 +1108,7 @@ impl TrackLifecycle {
         let identities = self
             .topology
             .matching_tracks(room_id, &subscription.selector);
-        self.reconcile_all(identities, registry, now)
+        self.reconcile_all(identities, registry)
     }
 
     #[cfg(test)]
@@ -1228,12 +1116,11 @@ impl TrackLifecycle {
         &mut self,
         endpoint: EndpointKey,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let connection = registry
             .get_endpoint(endpoint)
             .map(|meta| meta.connection_id);
-        self.remove_owner(Some(endpoint), connection, registry, now)
+        self.remove_owner(Some(endpoint), connection, registry)
     }
 
     pub(crate) fn remove_connection(
@@ -1241,9 +1128,8 @@ impl TrackLifecycle {
         endpoint: Option<EndpointKey>,
         connection: ConnectionId,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        self.remove_owner(endpoint, Some(connection), registry, now)
+        self.remove_owner(endpoint, Some(connection), registry)
     }
 
     fn remove_owner(
@@ -1251,7 +1137,6 @@ impl TrackLifecycle {
         endpoint: Option<EndpointKey>,
         connection: Option<ConnectionId>,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         let retires = |identity: TrackAncestry| {
             !self.ingress.contains_key(&identity)
@@ -1310,11 +1195,10 @@ impl TrackLifecycle {
                     Some("connection_ended"),
                 );
             }
-            self.release_placements(identity, now);
         }
 
         affected.retain(|identity| self.topology.contains(*identity));
-        outcomes.extend(self.reconcile_all(affected, registry, now));
+        outcomes.extend(self.reconcile_all(affected, registry));
         outcomes
     }
 
@@ -1322,11 +1206,10 @@ impl TrackLifecycle {
         &mut self,
         identities: impl IntoIterator<Item = TrackAncestry>,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
         identities
             .into_iter()
-            .map(|identity| self.reconcile(identity, registry, now))
+            .map(|identity| self.reconcile(identity, registry))
             .collect()
     }
 
@@ -1334,22 +1217,24 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         registry: &RoomRegistry,
-        now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
         let desired = self.desired_state(identity, registry);
-
-        if let Some(origin) = desired.origin {
-            self.ensure_destination(identity, origin.shard, now);
-        }
-        self.reserve_candidate_destinations(identity, &desired, now);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
         let publication_id = identity.publication_id;
         let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
         self.stage_fabric_interests(identity, registry, Some(&desired), &mut stager);
-        self.reconcile_remote_residency(identity, &desired, &mut stager);
-        self.stage_active_views(identity, &desired, &mut stager);
+        if let Some(origin) = desired.origin
+            && !self.candidates.contains_key(&identity)
+        {
+            stager.participant(
+                &self.topology,
+                origin,
+                ParticipantEffect::TrackPublished { publication_id },
+            );
+        }
+        self.stage_local_matches(identity, &desired, &mut stager);
         if let Some(origin) = desired.origin.filter(|owner| owner.native_rtc) {
             let active = self.fabric_subscribers.has_viewers(publication_id);
             if active != had_viewers {
@@ -1363,7 +1248,6 @@ impl TrackLifecycle {
                 );
             }
         }
-        self.release_unused_destinations(identity, &desired, now);
 
         self.candidates.insert(identity, desired.candidates);
         self.bindings.insert(identity, desired.bindings);
@@ -1371,7 +1255,7 @@ impl TrackLifecycle {
         #[cfg(debug_assertions)]
         self.assert_committed_track(identity, registry);
         let withdraw_import = self.ingress_scope(identity).filter(|_| {
-            !self.fabric_subscribers.has_viewers(publication_id) && desired.transit.is_none()
+            !self.fabric_subscribers.has_viewers(publication_id) && !self.has_transit(identity)
         });
         TrackLifecycleOutcome {
             withdraw_import,
@@ -1385,7 +1269,7 @@ impl TrackLifecycle {
         reason = "a completed reconciliation retains the published track and its bound participants"
     )]
     fn assert_committed_track(&self, identity: TrackAncestry, registry: &RoomRegistry) {
-        let track = self.topology.track(identity).expect("committed track");
+        debug_assert!(self.topology.contains(identity));
         let candidates = self
             .candidates
             .get(&identity)
@@ -1399,44 +1283,15 @@ impl TrackLifecycle {
             room: identity.room_id,
             participant: identity.publisher,
         })));
-        let origin_location = self.local_origin(identity, registry);
-        let origin = origin_location.map(|origin| origin.shard);
-        let mut candidate_shards = origin.into_iter().collect::<HashSet<_>>();
-        let mut active_shards = HashSet::new();
-        if let Some(shard) = self.transit_shard(identity) {
-            debug_assert!(origin.is_none());
-            candidate_shards.insert(shard);
-            active_shards.insert(shard);
-        }
         for participant in candidates {
             let location = BoundParticipantLocation::for_subscriber(registry, *participant)
                 .expect("retained candidate must remain bound in its admitted room");
-            if is_direct_rtp(track, origin_location, location) {
-                continue;
-            }
-            candidate_shards.insert(location.shard);
-            if bindings.contains(participant) {
-                active_shards.insert(location.shard);
-            }
-        }
-        for shard in candidate_shards {
-            let destination = self
-                .placements
-                .get(&(identity, shard))
-                .expect("committed candidate shard must retain its placement");
             debug_assert_eq!(
-                destination.placement.publication_id,
-                identity.publication_id
-            );
-            debug_assert_eq!(destination.placement.route.shard(), shard);
-            debug_assert!(
-                destination.resident,
-                "candidate runtime must remain resident"
-            );
-            debug_assert_eq!(
-                destination.route_installed,
-                Some(shard) != origin && active_shards.contains(&shard),
-                "route residency must match origin semantics or active bindings"
+                self.locations
+                    .get(&identity)
+                    .and_then(|held| held.get(participant))
+                    .map(|held| held.connection),
+                Some(location.connection)
             );
         }
     }
@@ -1535,40 +1390,9 @@ impl TrackLifecycle {
         DesiredTrackState {
             track,
             origin,
-            transit: self.transit_shard(identity).filter(|_| origin.is_none()),
             candidates,
             bindings,
             locations,
-        }
-    }
-
-    fn ensure_destination(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        now: Instant,
-    ) -> TrackDestination {
-        if let Some(destination) = self.placements.get(&(identity, shard)).copied() {
-            return destination;
-        }
-
-        // Track placement is an internal capacity invariant. Supported shard
-        // capacity must be lower than the route space, so exhaustion is not
-        // a recoverable lifecycle state and is asserted inside TrackPlacementAllocator.
-        let placement = self.allocator.allocate(shard, identity, now);
-        let destination = TrackDestination::reserved(placement);
-        self.placements.insert((identity, shard), destination);
-        destination
-    }
-
-    fn reserve_candidate_destinations(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        now: Instant,
-    ) {
-        for shard in desired.candidate_remote_shards() {
-            let _ = self.ensure_destination(identity, shard, now);
         }
     }
 
@@ -1737,219 +1561,65 @@ impl TrackLifecycle {
             })
     }
 
-    fn reconcile_remote_residency(
-        &mut self,
+    fn stage_local_matches(
+        &self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
         stager: &mut TrackLifecycleStager,
     ) {
-        let candidate_shards = desired.candidate_remote_shards();
-        let active_shards = desired.active_remote_shards();
-        let destinations =
-            self.remote_destinations(identity, desired.origin.map(|origin| origin.shard));
-
-        for (shard, destination) in destinations {
-            let should_be_resident = candidate_shards.contains(&shard);
-            let should_have_route = active_shards.contains(&shard);
-            if destination.resident && !should_be_resident {
-                self.stage_shard_withdrawal(shard, destination, stager);
-                self.set_destination_state(identity, shard, false, false);
-                continue;
-            }
-            if !destination.route_installed && should_have_route {
-                stager.update(
-                    shard,
-                    ShardUpdateOp::InstallRoute {
-                        address: destination.placement.route,
-                        publication_id: destination.placement.publication_id,
-                    },
-                );
-                self.set_route_installed(identity, shard, true);
-            } else if destination.route_installed && !should_have_route {
-                stager.update(
-                    shard,
-                    ShardUpdateOp::RetireRoute {
-                        address: destination.placement.route,
-                    },
-                );
-                self.set_route_installed(identity, shard, false);
-            }
-        }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "active views are staged only after their origin and remote placements are reserved"
-    )]
-    fn stage_origin_view(
-        &mut self,
-        identity: TrackAncestry,
-        origin: BoundParticipantLocation,
-        stager: &mut TrackLifecycleStager,
-    ) {
-        let placement = self
-            .placements
-            .get(&(identity, origin.shard))
-            .copied()
-            .expect("origin placement must exist before staging its track view");
-        let origin_was_resident = placement.resident;
-
-        debug_assert!(!placement.route_installed);
-
-        self.stage_runtime_and_plan(
-            stager,
-            RuntimePlan {
-                shard: origin.shard,
-                origin: Some(origin.connection),
-                publication_id: placement.placement.publication_id,
-                wan_transit: false,
-            },
-        );
-        self.set_resident(identity, origin.shard, true);
-
-        if !origin_was_resident {
-            stager.participant(
-                &self.topology,
-                origin,
-                ParticipantEffect::TrackPublished {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "candidate placements are reserved before staging"
-    )]
-    fn stage_active_views(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        stager: &mut TrackLifecycleStager,
-    ) {
-        if let Some(origin) = desired.origin {
-            self.stage_origin_view(identity, origin, stager);
-        }
-        let active = desired.active_remote_shards();
-        let sources = self
+        let Some(sources) = self
             .local_rtp_sources
             .get(&identity)
-            .cloned()
-            .unwrap_or_default();
-        if desired.origin.is_some() {
-            let whep = desired
-                .direct_whep_locations()
-                .map(|location| (location.connection.into(), location.shard));
-            let native = self
-                .direct_native_targets(identity, desired)
-                .filter_map(|target| {
-                    let location = desired
-                        .locations
-                        .get(&Subscriber::Connection(target.connection))?;
-                    Some((target, location.shard))
-                });
-            for (target, shard) in whep.chain(native) {
-                let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target)
-                else {
-                    continue;
+            .filter(|_| desired.origin.is_some())
+        else {
+            return;
+        };
+        let whep = desired
+            .direct_whep_locations()
+            .map(|location| (location.connection.into(), location.shard));
+        let native = self
+            .direct_native_targets(identity, desired)
+            .filter_map(|target| {
+                let location = desired
+                    .locations
+                    .get(&Subscriber::Connection(target.connection))?;
+                Some((target, location.shard))
+            });
+        for (target, shard) in whep.chain(native) {
+            let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target) else {
+                continue;
+            };
+            for source in sources {
+                let selected_encoding = (target.receiver.is_some()
+                    && desired.track.described()
+                    && source.capability.emission().selects_dd_encoding())
+                .then_some(source.encoding);
+                // WHEP requests a whole stream, not a decode target. Bind the
+                // base encoding regardless of the order sources become ready.
+                let whole = if target.receiver.is_none() && desired.track.layers().len() > 1 {
+                    desired.track.lowest_quality().is_some_and(|layer| {
+                        layer
+                            .encoding
+                            .matches(source.encoding.primary, source.encoding.rid)
+                            && layer.rid == source.encoding.rid
+                    })
+                } else {
+                    sources.len() == 1
                 };
-                for source in &sources {
-                    let selected_encoding = (target.receiver.is_some()
-                        && desired.track.described()
-                        && source.capability.emission().selects_dd_encoding())
-                    .then_some(source.encoding);
-                    // WHEP requests a whole stream, not a decode target. Bind the
-                    // base encoding regardless of the order sources become ready.
-                    let whole = if target.receiver.is_none() && desired.track.layers().len() > 1 {
-                        desired.track.lowest_quality().is_some_and(|layer| {
-                            layer
-                                .encoding
-                                .matches(source.encoding.primary, source.encoding.rid)
-                                && layer.rid == source.encoding.rid
-                        })
-                    } else {
-                        sources.len() == 1
-                    };
-                    if whole || selected_encoding.is_some() {
-                        stager.update(
+                if whole || selected_encoding.is_some() {
+                    stager.update(
+                        shard,
+                        ShardUpdateOp::InstallDirectRtp {
                             shard,
-                            ShardUpdateOp::InstallDirectRtp {
-                                shard,
-                                grant: grant.clone(),
-                                source: source.capability.clone(),
-                                selected_encoding,
-                            },
-                        );
-                    }
+                            grant: grant.clone(),
+                            source: source.capability.clone(),
+                            selected_encoding,
+                        },
+                    );
                 }
             }
         }
-        for shard in desired.candidate_remote_shards() {
-            let destination = self
-                .placements
-                .get(&(identity, shard))
-                .copied()
-                .expect("candidate remote shard must have a reserved placement");
-            debug_assert_eq!(destination.route_installed, active.contains(&shard));
-
-            self.stage_runtime_and_plan(
-                stager,
-                RuntimePlan {
-                    shard,
-                    origin: desired.origin.map(|origin| origin.connection),
-                    publication_id: destination.placement.publication_id,
-                    wan_transit: desired.transit == Some(shard),
-                },
-            );
-            self.set_resident(identity, shard, true);
-        }
     }
-
-    fn stage_runtime_and_plan(&self, stager: &mut TrackLifecycleStager, runtime: RuntimePlan) {
-        stager.update(
-            runtime.shard,
-            ShardUpdateOp::InsertTrackRuntime {
-                publication_id: runtime.publication_id,
-                origin: runtime.origin,
-            },
-        );
-
-        // Keep the generation/update-stream marker between preparing the runtime
-        // and publishing the forwarding plan for that shard.
-        stager.update(runtime.shard, ShardUpdateOp::Placeholder);
-        let plan = TrackPlan {
-            wan_transit: runtime.wan_transit,
-        };
-        stager.plan(runtime.shard, runtime.publication_id, Some(plan));
-    }
-
-    fn stage_shard_withdrawal(
-        &self,
-        shard: ShardId,
-        destination: TrackDestination,
-        stager: &mut TrackLifecycleStager,
-    ) {
-        debug_assert!(destination.resident);
-
-        // Stop publishing the view before retiring anything it references.
-        stager.plan(shard, destination.placement.publication_id, None);
-        if destination.route_installed {
-            stager.update(
-                shard,
-                ShardUpdateOp::RetireRoute {
-                    address: destination.placement.route,
-                },
-            );
-        }
-        stager.update(
-            shard,
-            ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: destination.placement.publication_id,
-            },
-        );
-    }
-
     fn stage_track_effect(
         &self,
         identity: TrackAncestry,
@@ -1974,7 +1644,7 @@ impl TrackLifecycle {
                 .and_then(|meta| BoundParticipantLocation::new(identity.publisher, meta));
             is_direct_rtp(track, origin, location)
         });
-        if direct || !self.placements.contains_key(&(identity, location.shard)) {
+        if direct {
             if location.native_rtc
                 && let ParticipantEffect::TrackCandidateRemoved {
                     publication_id,
@@ -1989,17 +1659,7 @@ impl TrackLifecycle {
                         reason,
                     },
                 );
-                return;
             }
-            debug_assert!(
-                direct
-                    || !matches!(
-                        effect,
-                        ParticipantEffect::TrackCandidateAdded { .. }
-                            | ParticipantEffect::TrackSubscribed { .. }
-                    ),
-                "a live lifecycle participant must have a track placement: identity={identity:?} location={location:?} effect={effect:?}"
-            );
             return;
         }
 
@@ -2065,8 +1725,6 @@ impl TrackLifecycle {
         if !self.ingress.contains_key(&identity)
             && let Some(origin) =
                 BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-            && let Some(destination) = self.placements.get(&(identity, origin.shard))
-            && destination.resident
         {
             stager.participant(
                 &self.topology,
@@ -2076,127 +1734,6 @@ impl TrackLifecycle {
                 },
             );
         }
-
-        let mut placements = self
-            .placements
-            .iter()
-            .filter_map(|((held, shard), destination)| {
-                (*held == identity).then_some((*shard, *destination))
-            })
-            .collect::<Vec<_>>();
-        placements.sort_by_key(|(shard, _)| shard.index());
-
-        for (shard, destination) in placements {
-            if destination.resident {
-                self.stage_shard_withdrawal(shard, destination, stager);
-            } else {
-                debug_assert!(
-                    !destination.route_installed,
-                    "reserved non-resident destination must not have an installed route"
-                );
-            }
-        }
-    }
-
-    fn release_unused_destinations(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        now: Instant,
-    ) {
-        let candidate_shards = desired.candidate_remote_shards();
-        let unused = self
-            .remote_destinations(identity, desired.origin.map(|origin| origin.shard))
-            .into_iter()
-            .filter(|(shard, _)| !candidate_shards.contains(shard))
-            .collect::<Vec<_>>();
-
-        for (shard, destination) in unused {
-            debug_assert!(!destination.resident);
-            debug_assert!(!destination.route_installed);
-            let removed = self.placements.remove(&(identity, shard));
-            debug_assert!(removed.is_some());
-            self.allocator.release(destination.placement, now);
-        }
-    }
-
-    fn release_placements(&mut self, identity: TrackAncestry, now: Instant) {
-        debug_assert!(
-            !self.topology.contains(identity),
-            "placement release follows committed publication removal"
-        );
-        let placements = self
-            .placements
-            .extract_if(|(held, _), _| *held == identity)
-            .map(|(_, destination)| destination.placement)
-            .collect::<Vec<_>>();
-
-        for placement in placements {
-            self.allocator.release(placement, now);
-        }
-
-        self.candidates.remove(&identity);
-        self.bindings.remove(&identity);
-    }
-
-    fn remote_destinations(
-        &self,
-        identity: TrackAncestry,
-        origin_shard: Option<ShardId>,
-    ) -> Vec<(ShardId, TrackDestination)> {
-        let mut destinations = self
-            .placements
-            .iter()
-            .filter_map(|((held, shard), destination)| {
-                (*held == identity && Some(*shard) != origin_shard)
-                    .then_some((*shard, *destination))
-            })
-            .collect::<Vec<_>>();
-        destinations.sort_by_key(|(shard, _)| shard.index());
-        destinations
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "route state is changed only for a placement reserved by this lifecycle"
-    )]
-    fn set_route_installed(&mut self, identity: TrackAncestry, shard: ShardId, installed: bool) {
-        let destination = self
-            .placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        destination.route_installed = installed;
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "residency is changed only for a placement reserved by this lifecycle"
-    )]
-    fn set_resident(&mut self, identity: TrackAncestry, shard: ShardId, resident: bool) {
-        let destination = self
-            .placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        destination.resident = resident;
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "destination state is changed only for a placement reserved by this lifecycle"
-    )]
-    fn set_destination_state(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        resident: bool,
-        route_installed: bool,
-    ) {
-        let destination = self
-            .placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        destination.resident = resident;
-        destination.route_installed = route_installed;
     }
 }
 
@@ -2217,24 +1754,6 @@ mod tests {
         Unsubscribed,
         Published,
         Unpublished,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum OpKind {
-        LocalDemand,
-        CandidateAdded,
-        CandidateRemoved,
-        Subscribed,
-        Unsubscribed,
-        Published,
-        Unpublished,
-        InstallForward,
-        RetireRoute,
-        InsertRuntime,
-        RemoveRuntime,
-        Placeholder,
-        PlanSet,
-        PlanClear,
     }
 
     fn room(seed: u8) -> ProjectRoomKey {
@@ -2289,12 +1808,12 @@ mod tests {
         }
     }
 
-    fn setup(shards: usize, participants: &[(u8, u8, usize)]) -> (TrackLifecycle, RoomRegistry) {
+    fn setup(participants: &[(u8, u8, usize)]) -> (TrackLifecycle, RoomRegistry) {
         let mut registry = RoomRegistry::new();
         for (seed, room_seed, shard) in participants {
             register(&mut registry, *seed, room(*room_seed), *shard);
         }
-        (TrackLifecycle::new(shards), registry)
+        (TrackLifecycle::new(), registry)
     }
 
     fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
@@ -2336,102 +1855,6 @@ mod tests {
             .collect()
     }
 
-    fn op_kinds(outcome: &TrackLifecycleOutcome) -> Vec<OpKind> {
-        operation_kinds(outcome.operations.iter())
-    }
-
-    fn operations_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<OpKind> {
-        let shard = ShardId::new(shard);
-        operation_kinds(outcome.operations.iter().filter(|op| match op {
-            TrackLifecycleOperation::Update { shard: held, .. }
-            | TrackLifecycleOperation::Plans { shard: held, .. }
-            | TrackLifecycleOperation::ParticipantEffect { shard: held, .. }
-            | TrackLifecycleOperation::Interests { shard: held, .. } => *held == shard,
-        }))
-    }
-
-    fn operation_kinds<'a>(
-        operations: impl Iterator<Item = &'a TrackLifecycleOperation>,
-    ) -> Vec<OpKind> {
-        let mut kinds = Vec::new();
-        for operation in operations {
-            match operation {
-                TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
-                    kinds.push(match effect_kind(effect) {
-                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                        EffectKind::Subscribed => OpKind::Subscribed,
-                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                        EffectKind::LocalDemand => OpKind::LocalDemand,
-                        EffectKind::Published => OpKind::Published,
-                        EffectKind::Unpublished => OpKind::Unpublished,
-                    });
-                }
-                TrackLifecycleOperation::Plans { plans, .. } => {
-                    for update in plans {
-                        kinds.push(if update.plan.is_some() {
-                            OpKind::PlanSet
-                        } else {
-                            OpKind::PlanClear
-                        });
-                    }
-                }
-                TrackLifecycleOperation::Interests { .. } => {}
-                TrackLifecycleOperation::Update { op, .. } => match op {
-                    ShardUpdateOp::InstallRoute { .. } => kinds.push(OpKind::InstallForward),
-                    ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
-                    ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
-                    ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
-                    _ => {}
-                },
-            }
-        }
-        kinds
-    }
-
-    fn plan_updates_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-    ) -> Vec<(PublicationKey, bool)> {
-        let shard = ShardId::new(shard);
-        outcome
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                TrackLifecycleOperation::Plans { shard: held, plans } if *held == shard => Some(
-                    plans
-                        .iter()
-                        .map(|update| (update.publication_id, update.plan.is_some())),
-                ),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    }
-
-    fn forward_install_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-    ) -> Option<(crate::route::NodeRouteAddress, PublicationKey)> {
-        let shard = ShardId::new(shard);
-        outcome
-            .operations
-            .iter()
-            .find_map(|operation| match operation {
-                TrackLifecycleOperation::Update {
-                    shard: held,
-                    op:
-                        ShardUpdateOp::InstallRoute {
-                            address,
-                            publication_id,
-                        },
-                    ..
-                } if *held == shard => Some((*address, *publication_id)),
-                _ => None,
-            })
-    }
-
     fn published_track_id(outcome: &TrackLifecycleOutcome) -> Option<PublicationKey> {
         outcome
             .operations
@@ -2445,38 +1868,17 @@ mod tests {
             })
     }
 
-    fn destination(
-        lifecycle: &TrackLifecycle,
-        identity: TrackAncestry,
-        shard: usize,
-    ) -> TrackDestination {
-        *lifecycle
-            .placements
-            .get(&(identity, ShardId::new(shard)))
-            .expect("destination placement must exist")
-    }
-
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "bindings must be candidates")]
     fn committed_track_rejects_a_binding_without_a_candidate() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         lifecycle
             .bindings
             .get_mut(&identity)
             .unwrap()
             .insert(Subscriber::Joined(endpoint(2, 1)));
-        lifecycle.assert_committed_track(identity, &registry);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "committed candidate shard must retain its placement")]
-    fn committed_track_rejects_a_missing_origin_placement() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        lifecycle.placements.remove(&(identity, ShardId::new(0)));
         lifecycle.assert_committed_track(identity, &registry);
     }
 
@@ -2496,60 +1898,11 @@ mod tests {
             for participant in candidates {
                 let location = BoundParticipantLocation::for_subscriber(registry, *participant)
                     .expect("retained candidate must remain bound in its admitted room");
-                assert!(
-                    lifecycle
-                        .placements
-                        .contains_key(&(*identity, location.shard)),
-                    "every retained candidate shard must have a placement"
-                );
-            }
-        }
-
-        for ((identity, shard), destination) in &lifecycle.placements {
-            assert!(
-                lifecycle.topology.contains(*identity),
-                "placements must only be retained for published tracks"
-            );
-            if destination.route_installed {
-                assert!(
-                    destination.resident,
-                    "installed routes must have a resident runtime"
-                );
-            }
-            let origin =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                    .expect("published track must retain a bound publisher");
-            if *shard == origin.shard {
-                assert!(!destination.route_installed);
-            } else {
-                let has_candidate = lifecycle.candidates[identity].iter().any(|participant| {
-                    BoundParticipantLocation::for_subscriber(registry, *participant)
-                        .is_some_and(|location| location.shard == *shard)
-                });
-                let has_binding = lifecycle.bindings[identity].iter().any(|participant| {
-                    BoundParticipantLocation::for_subscriber(registry, *participant)
-                        .is_some_and(|location| location.shard == *shard)
-                });
                 assert_eq!(
-                    destination.resident, has_candidate,
-                    "remote runtime residency must exactly match candidate state"
-                );
-                assert_eq!(
-                    destination.route_installed, has_binding,
-                    "remote forward-route residency must exactly match active binding state"
+                    lifecycle.locations[identity][participant].connection,
+                    location.connection
                 );
             }
-        }
-
-        for identity in lifecycle.topology.identities() {
-            let origin =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                    .expect("published track must retain a bound publisher");
-            let destination = lifecycle
-                .placements
-                .get(&(identity, origin.shard))
-                .expect("published track must retain its origin placement");
-            assert!(destination.resident, "origin runtime must remain resident");
         }
     }
 
@@ -2562,14 +1915,14 @@ mod tests {
         let track = track(TrackKind::Audio, publisher, room_seed, "audio");
         let identity = TrackAncestry::from_track(&track);
         let outcome = lifecycle
-            .publish(track, registry, Instant::now())
+            .publish(track, registry)
             .expect("publication must be new");
         (identity, outcome)
     }
 
     #[test]
     fn generations_are_strictly_monotonic() {
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         assert_eq!(lifecycle.next_generation(), 1);
         assert_eq!(lifecycle.next_generation(), 2);
         assert_eq!(lifecycle.next_generation(), 3);
@@ -2578,49 +1931,33 @@ mod tests {
     #[test]
     #[should_panic(expected = "track lifecycle generation exhausted")]
     fn generation_exhaustion_is_fatal() {
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         lifecycle.generation = u64::MAX;
         let _ = lifecycle.next_generation();
     }
 
     #[test]
-    fn stager_does_not_emit_empty_plan_batches() {
-        let mut stager = TrackLifecycleStager::new(7);
-        stager.plans(ShardId::new(0), Vec::new());
-        assert!(stager.finish().operations.is_empty());
-    }
-
-    #[test]
     fn publish_without_subscribers_installs_only_the_origin_view() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0)]);
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::Published]);
-        assert_eq!(lifecycle.placements.len(), 1);
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
 
-        let origin = destination(&lifecycle, identity, 0);
-        assert!(origin.resident);
-        assert_eq!(
-            published_track_id(&outcome),
-            Some(origin.placement.publication_id)
-        );
-        assert!(operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
-        assert!(operations_on(&outcome, 0).contains(&OpKind::PlanSet));
+        assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn subscription_declared_before_publication_is_applied_on_publish() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let outcomes = lifecycle.subscribe(
             room(1),
             participant(2),
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
         assert!(outcomes.is_empty());
 
@@ -2655,7 +1992,7 @@ mod tests {
 
     #[test]
     fn automatic_local_subscription_adds_candidate_before_binding() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -2665,7 +2002,6 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
@@ -2676,14 +2012,12 @@ mod tests {
         );
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert!(forward_install_on(&outcome, 0).is_none());
-        assert_eq!(lifecycle.placements.len(), 1);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn allocated_local_subscription_stays_candidate_until_activation() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let subscribe = lifecycle
@@ -2693,7 +2027,6 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::Allocated,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
@@ -2707,7 +2040,6 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
@@ -2718,7 +2050,6 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
@@ -2727,48 +2058,40 @@ mod tests {
     }
 
     #[test]
-    fn authorized_transit_reserves_a_forward_route_without_a_subscriber() {
-        let now = Instant::now();
+    fn authorized_transit_retains_import_authority_without_a_subscriber() {
         let mut links = pulsebeam_link::LinkControl::new().unwrap();
         let upstream = links.reserve_network_id().unwrap();
         let unrelated = links.reserve_network_id().unwrap();
         let registry = RoomRegistry::new();
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         let remote = track(TrackKind::Data, 1, 1, "transit");
         let publication = remote.meta().id;
-        let shard = ShardId::new(0);
         let published = lifecycle
-            .publish_ingress(remote, upstream, &registry, now)
+            .publish_ingress(remote, upstream, &registry)
             .unwrap();
         assert!(published.operations.is_empty());
         assert!(
             lifecycle
-                .set_wan_transit(room(1), publication, unrelated, Some(shard), &registry, now)
+                .set_wan_transit(room(1), publication, unrelated, true, &registry)
                 .is_none()
         );
         let installed = lifecycle
-            .set_wan_transit(room(1), publication, upstream, Some(shard), &registry, now)
+            .set_wan_transit(room(1), publication, upstream, true, &registry)
             .unwrap();
         let scope = lifecycle.import_scope(room(1), publication).unwrap();
         assert_eq!(scope.ingress, upstream);
-        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
-            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.wan_transit)))));
-        assert!(!installed.operations.iter().any(|operation| matches!(
-            operation,
-            TrackLifecycleOperation::ParticipantEffect { .. }
-        )));
+        assert!(installed.operations.is_empty());
         let retired = lifecycle
-            .set_wan_transit(room(1), publication, upstream, None, &registry, now)
+            .set_wan_transit(room(1), publication, upstream, false, &registry)
             .unwrap();
         assert_eq!(retired.withdraw_import, Some(scope));
         assert!(lifecycle.import_scope(room(1), publication).is_none());
-        assert!(op_kinds(&retired).contains(&OpKind::RetireRoute));
-        assert!(op_kinds(&retired).contains(&OpKind::RemoveRuntime));
+        assert!(retired.operations.is_empty());
     }
 
     #[test]
-    fn remote_candidate_installs_a_catalog_runtime_without_a_forward_route() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn remote_candidate_has_no_grant_until_activation() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -2778,25 +2101,18 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::Allocated,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
-        let remote = destination(&lifecycle, identity, 1);
-        assert!(remote.resident);
-        assert!(!remote.route_installed);
-        assert!(forward_install_on(&outcome, 1).is_none());
-        assert!(operations_on(&outcome, 1).contains(&OpKind::InsertRuntime));
-        assert!(plan_updates_on(&outcome, 1).contains(&(remote.placement.publication_id, true)));
-        assert_eq!(lifecycle.placements.len(), 2);
+        assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
-    fn remote_activation_installs_forward_route_before_publishing_remote_plan() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn remote_activation_binds_the_exact_candidate() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -2804,7 +2120,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            Instant::now(),
         );
 
         let outcome = lifecycle.activate(
@@ -2813,30 +2128,10 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
 
-        let remote = destination(&lifecycle, identity, 1);
-        assert!(remote.resident);
-        assert!(remote.route_installed);
-        assert_eq!(
-            forward_install_on(&outcome, 1),
-            Some((remote.placement.route, remote.placement.publication_id))
-        );
-        assert_eq!(
-            operations_on(&outcome, 1),
-            vec![
-                OpKind::Subscribed,
-                OpKind::InstallForward,
-                OpKind::InsertRuntime,
-                OpKind::Placeholder,
-                OpKind::PlanSet,
-            ]
-        );
-        assert_eq!(
-            plan_updates_on(&outcome, 1),
-            vec![(remote.placement.publication_id, true)]
-        );
+        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Subscribed]);
+        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2886,7 +2181,7 @@ mod tests {
     ) {
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let mut registry = RoomRegistry::new();
-        let mut lifecycle = TrackLifecycle::new(2);
+        let mut lifecycle = TrackLifecycle::new();
         let mut join = |id, shard, profile| {
             let connection = ConnectionId::new();
             let shard = ShardId::new(shard);
@@ -2928,7 +2223,7 @@ mod tests {
                     expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
                 },
                 std::time::UNIX_EPOCH,
-                Instant::now(),
+                pulsebeam_runtime::time::Instant::now(),
             ).unwrap(),
         );
         let (kind, extensions) = match profile {
@@ -2988,9 +2283,7 @@ mod tests {
         } else {
             crate::control::native::fixture::audio_track(meta.clone())
         };
-        let identity = TrackAncestry::from_track(&source);
-        let now = Instant::now();
-        lifecycle.publish(source, &registry, now).unwrap();
+        lifecycle.publish(source, &registry).unwrap();
         let subscribed = lifecycle.set_owned_subscription(
             receiver,
             super::super::topology::OwnedSubscription {
@@ -3001,7 +2294,6 @@ mod tests {
                 enabled: true,
             },
             &registry,
-            now,
         );
         assert_eq!(subscribed.len(), 1);
         let demand = |outcome: &TrackLifecycleOutcome| {
@@ -3026,11 +2318,6 @@ mod tests {
         };
         let managed = sender_profile == SignalingProtocol::State;
         assert_eq!(demand(&subscribed[0]), managed.then_some(true));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
         let (_fabric, actor, _service) = crate::fabric::Control::fixture(publication);
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
@@ -3052,7 +2339,6 @@ mod tests {
                     },
                     high.source(),
                     &registry,
-                    now,
                 )
                 .unwrap();
             assert!(!staged.operations.iter().any(|op| matches!(
@@ -3066,7 +2352,7 @@ mod tests {
         });
         let publisher = actor.publisher(emission, None, None).unwrap();
         let changes = lifecycle
-            .set_local_rtp_source_ready(&meta, encoding, publisher.source(), &registry, now)
+            .set_local_rtp_source_ready(&meta, encoding, publisher.source(), &registry)
             .unwrap();
         let mut installs = changes
             .operations
@@ -3086,10 +2372,6 @@ mod tests {
                     assert_eq!(*selected_encoding, (native && selected).then_some(encoding));
                     Some(grant.clone())
                 }
-                TrackLifecycleOperation::Update {
-                    op: ShardUpdateOp::InstallRoute { .. },
-                    ..
-                } => panic!("direct RTP must not compile a shard handoff"),
                 _ => None,
             });
         let grant = installs.next().unwrap();
@@ -3098,18 +2380,9 @@ mod tests {
         assert_eq!(grant.publication(), publication);
         assert_eq!(grant.target().receiver, native.then_some(1));
         assert!(grant.is_live());
-        assert!(changes.operations.iter().any(|operation| matches!(operation,
-            TrackLifecycleOperation::Plans { shard, plans } if *shard == ShardId::new(0)
-                && plans.iter().any(|update| update.publication_id == publication && update.plan.is_some())
-        )));
         assert_eq!(demand(&changes), None);
-        let unsubscribed = lifecycle.unsubscribe_owned(
-            room(1),
-            Subscriber::Connection(receiver),
-            1,
-            &registry,
-            now,
-        );
+        let unsubscribed =
+            lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry);
         assert_eq!(demand(&unsubscribed[0]), managed.then_some(false));
         assert!(!grant.is_live());
         if native {
@@ -3123,10 +2396,9 @@ mod tests {
                     enabled: false,
                 },
                 &registry,
-                now,
             );
             let ended = lifecycle
-                .unpublish(endpoint(1, 1), publication, &registry, now)
+                .unpublish(endpoint(1, 1), publication, &registry)
                 .unwrap();
             assert!(ended.operations.iter().any(|operation| matches!(operation,
                 TrackLifecycleOperation::ParticipantEffect {
@@ -3141,14 +2413,13 @@ mod tests {
     #[test]
     fn publisher_anchor_requires_a_committed_source_and_live_publication() {
         use pulsebeam_core::fabric::Profile;
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
         let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
         meta.connection_id = connection;
         let track = Track::audio(meta);
         let identity = TrackAncestry::from_track(&track);
-        let now = Instant::now();
-        lifecycle.publish(track, &registry, now).unwrap();
+        lifecycle.publish(track, &registry).unwrap();
         let anchor = |lifecycle: &TrackLifecycle| {
             lifecycle
                 .network_publisher(room(1), identity.publication_id, &registry)
@@ -3161,7 +2432,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            now,
         );
         lifecycle.activate(
             room(1),
@@ -3169,7 +2439,6 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            now,
         );
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
@@ -3187,12 +2456,12 @@ mod tests {
         let wrong = publisher(Profile::H264);
         assert!(
             lifecycle
-                .set_local_rtp_source_ready(&meta, encoding, wrong.source(), &registry, now)
+                .set_local_rtp_source_ready(&meta, encoding, wrong.source(), &registry)
                 .is_none()
         );
         let audio = publisher(Profile::Opus);
         lifecycle
-            .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry, now)
+            .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry)
             .unwrap();
         assert_eq!(
             anchor(&lifecycle),
@@ -3205,21 +2474,21 @@ mod tests {
         );
         assert!(
             lifecycle
-                .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry, now)
+                .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry)
                 .is_none()
         );
         drop(audio);
         assert!(anchor(&lifecycle).is_none());
         lifecycle
-            .unpublish(endpoint(1, 1), identity.publication_id, &registry, now)
+            .unpublish(endpoint(1, 1), identity.publication_id, &registry)
             .unwrap();
         assert!(lifecycle.local_rtp_sources.is_empty());
         assert!(anchor(&lifecycle).is_none());
     }
 
     #[test]
-    fn remote_deactivation_withdraws_view_but_keeps_candidate_placement() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn remote_deactivation_retains_the_candidate() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -3227,7 +2496,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            Instant::now(),
         );
         let _ = lifecycle.activate(
             room(1),
@@ -3235,9 +2503,7 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
-        let held = destination(&lifecycle, identity, 1).placement;
 
         let outcome = lifecycle.deactivate(
             room(1),
@@ -3245,31 +2511,17 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
 
-        let remote = destination(&lifecycle, identity, 1);
-        assert_eq!(remote.placement, held);
-        assert!(remote.resident);
-        assert!(!remote.route_installed);
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_eq!(
-            operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
-                OpKind::RetireRoute,
-                OpKind::InsertRuntime,
-                OpKind::Placeholder,
-                OpKind::PlanSet,
-            ]
-        );
+        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Unsubscribed]);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn network_branches_require_a_current_publication_in_the_exact_room() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let connection = registry
             .get_participant(&participant(1))
             .unwrap()
@@ -3279,16 +2531,14 @@ mod tests {
             publication.meta_mut().connection_id = connection;
             publication.meta_mut().id = connection.fixture_publication(kind, "network");
             let id = publication.id();
-            assert!(
-                lifecycle
-                    .publish(publication, &registry, Instant::now())
-                    .is_some()
-            );
+            assert!(lifecycle.publish(publication, &registry).is_some());
             assert_eq!(
-                lifecycle.network_source(room(1), id, &registry),
-                Some(ShardId::new(0))
+                lifecycle
+                    .network_source(room(1), id, &registry)
+                    .map(Track::id),
+                Some(id)
             );
-            assert_eq!(lifecycle.network_source(room(2), id, &registry), None);
+            assert!(lifecycle.network_source(room(2), id, &registry).is_none());
             assert!(
                 lifecycle
                     .unpublish(
@@ -3298,17 +2548,16 @@ mod tests {
                         },
                         id,
                         &registry,
-                        Instant::now()
                     )
                     .is_some()
             );
-            assert_eq!(lifecycle.network_source(room(1), id, &registry), None);
+            assert!(lifecycle.network_source(room(1), id, &registry).is_none());
         }
     }
 
     #[test]
-    fn removing_last_remote_candidate_releases_its_reserved_placement() {
-        let (mut lifecycle, mut registry) = setup(2, &[(1, 1, 0), (2, 1, 1), (3, 2, 1)]);
+    fn removing_last_remote_candidate_withdraws_its_interest() {
+        let (mut lifecycle, mut registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 2, 1)]);
         let mut publication = track(TrackKind::Audio, 1, 1, "audio");
         let connection = registry
             .get_participant(&participant(1))
@@ -3317,7 +2566,7 @@ mod tests {
         publication.meta_mut().connection_id = connection;
         publication.meta_mut().id = connection.fixture_publication(TrackKind::Audio, "audio");
         let identity = TrackAncestry::from_track(&publication);
-        let _ = lifecycle.publish(publication, &registry, Instant::now());
+        let _ = lifecycle.publish(publication, &registry);
         assert!(
             lifecycle
                 .source(
@@ -3394,7 +2643,7 @@ mod tests {
         let denied_connection = registry.get_endpoint(endpoint(3, 2)).unwrap().connection_id;
         assert!(
             lifecycle
-                .set_owned_subscription(denied_connection, denied, &registry, Instant::now())
+                .set_owned_subscription(denied_connection, denied, &registry)
                 .is_empty()
         );
         assert!(
@@ -3409,31 +2658,15 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            Instant::now(),
         );
-        let remote_track_id = destination(&lifecycle, identity, 1)
-            .placement
-            .publication_id;
 
         let outcome = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateRemoved]);
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
         assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(plan_updates_on(&outcome, 1).contains(&(remote_track_id, false)));
         assert_internal_invariants(&lifecycle, &registry);
         assert!(
             lifecycle
@@ -3523,7 +2756,6 @@ mod tests {
             },
             identity.publication_id,
             &registry,
-            Instant::now(),
         );
         assert!(
             lifecycle
@@ -3546,7 +2778,7 @@ mod tests {
 
     #[test]
     fn unsubscribing_active_remote_binding_orders_effects_before_teardown() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -3554,41 +2786,24 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
         let outcome = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
 
         assert_eq!(
-            operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
-                OpKind::CandidateRemoved,
-                OpKind::PlanClear,
-                OpKind::RetireRoute,
-                OpKind::RemoveRuntime,
-            ]
+            effect_kinds(&outcome),
+            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
         );
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
-    fn two_remote_subscribers_on_one_shard_share_one_destination() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1), (3, 1, 1)]);
+    fn colocated_subscribers_withdraw_independently() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let _ = lifecycle.subscribe(
@@ -3597,57 +2812,44 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
-        let first = destination(&lifecycle, identity, 1).placement;
         let _ = lifecycle.subscribe(
             room(1),
             participant(3),
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
-        let second = destination(&lifecycle, identity, 1).placement;
-
-        assert_eq!(first, second);
-        assert_eq!(lifecycle.placements.len(), 2);
+        assert_eq!(lifecycle.bindings[&identity].len(), 2);
 
         let first_remove = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
-        assert!(!operations_on(&first_remove, 1).contains(&OpKind::RetireRoute));
-        assert!(destination(&lifecycle, identity, 1).resident);
+        assert_eq!(
+            effect_kinds(&first_remove),
+            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
+        );
+        assert_eq!(
+            lifecycle.bindings[&identity],
+            HashSet::from([endpoint(3, 1).into()])
+        );
 
         let second_remove = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(3),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(3), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
-        assert!(operations_on(&second_remove, 1).contains(&OpKind::RetireRoute));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
+        assert_eq!(
+            effect_kinds(&second_remove),
+            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
         );
+        assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn active_remote_shards_are_independent() {
-        let (mut lifecycle, registry) = setup(3, &[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -3655,7 +2857,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
         let _ = lifecycle.subscribe(
             room(1),
@@ -3663,37 +2864,29 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
-        assert!(destination(&lifecycle, identity, 1).resident);
-        assert!(destination(&lifecycle, identity, 2).resident);
+        assert_eq!(lifecycle.bindings[&identity].len(), 2);
 
         let outcome = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
 
-        assert!(operations_on(&outcome, 1).contains(&OpKind::RetireRoute));
-        assert!(!operations_on(&outcome, 2).contains(&OpKind::RetireRoute));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
+        assert_eq!(
+            effect_kinds(&outcome),
+            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
         );
-        assert!(destination(&lifecycle, identity, 2).resident);
+        assert_eq!(
+            lifecycle.bindings[&identity],
+            HashSet::from([endpoint(3, 1).into()])
+        );
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn overlapping_subscriptions_do_not_duplicate_candidate_or_binding_state() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let exact = TrackSelector::track(identity.publication_id);
 
@@ -3704,7 +2897,6 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
@@ -3733,7 +2925,6 @@ mod tests {
                 exact.clone(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
@@ -3751,7 +2942,7 @@ mod tests {
         assert!(fabric_interest_changes(&stager.finish()).is_empty());
 
         let remove_exact = lifecycle
-            .unsubscribe(room(1), participant(2), exact, &registry, Instant::now())
+            .unsubscribe(room(1), participant(2), exact, &registry)
             .pop()
             .unwrap();
         assert!(effect_kinds(&remove_exact).is_empty());
@@ -3760,13 +2951,7 @@ mod tests {
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
 
         let remove_last = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
+            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
             .pop()
             .unwrap();
         assert!(!held.is_live());
@@ -3790,7 +2975,7 @@ mod tests {
     fn selector_scan_resolves_quiet_sources_in_granted_rooms_but_never_self() {
         use super::super::permissions::Component;
 
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0), (3, 2, 0), (4, 3, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0), (3, 2, 0), (4, 3, 0)]);
         let connection = |seed, room_seed| {
             registry
                 .get_endpoint(endpoint(seed, room_seed))
@@ -3836,9 +3021,7 @@ mod tests {
             let meta = source.meta_mut();
             meta.id = conn.fixture_publication(TrackKind::Data, label);
             meta.connection_id = conn;
-            lifecycle
-                .publish(source, &registry, Instant::now())
-                .unwrap();
+            lifecycle.publish(source, &registry).unwrap();
         }
         // No packet activity is needed for membership, and the same-room match is not self.
         assert_eq!(
@@ -3918,17 +3101,9 @@ mod tests {
         );
         let mut control = LinkControl::new().unwrap();
         let peer = control.reserve_network_id().unwrap();
-        let now = Instant::now();
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         lifecycle
-            .reconcile_routed_ingress(
-                track.clone(),
-                peer,
-                HashSet::from([one]),
-                Some(ShardId::new(0)),
-                &registry,
-                now,
-            )
+            .reconcile_routed_ingress(track.clone(), peer, HashSet::from([one]), true, &registry)
             .unwrap();
         assert!(
             lifecycle
@@ -3943,14 +3118,7 @@ mod tests {
         assert!(lifecycle.ingress_sources(endpoint).next().is_none());
         assert!(lifecycle.wan_transit_demands().next().is_none());
         lifecycle
-            .reconcile_routed_ingress(
-                track.clone(),
-                peer,
-                HashSet::new(),
-                Some(ShardId::new(0)),
-                &registry,
-                now,
-            )
+            .reconcile_routed_ingress(track.clone(), peer, HashSet::new(), true, &registry)
             .unwrap();
         assert!(
             lifecycle
@@ -3959,27 +3127,20 @@ mod tests {
         );
         assert!(lifecycle.source_exact(room, publication).is_some());
         lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &registry, now)
+            .withdraw_routed_ingress(endpoint, publication, &registry)
             .unwrap();
         assert!(lifecycle.source_exact(room, publication).is_none());
 
         lifecycle
-            .publish_ingress(track.clone(), peer, &registry, now)
+            .publish_ingress(track.clone(), peer, &registry)
             .unwrap();
         lifecycle
-            .reconcile_routed_ingress(
-                track,
-                peer,
-                HashSet::new(),
-                Some(ShardId::new(0)),
-                &registry,
-                now,
-            )
+            .reconcile_routed_ingress(track, peer, HashSet::new(), true, &registry)
             .unwrap();
         assert!(lifecycle.uses_routed_receive(room, publication));
         assert!(lifecycle.ingress_sources(endpoint).next().is_some());
         lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &registry, now)
+            .withdraw_routed_ingress(endpoint, publication, &registry)
             .unwrap();
         assert!(!lifecycle.uses_routed_receive(room, publication));
         assert_eq!(lifecycle.ingress_peer(room, publication), Some(peer));
@@ -4030,8 +3191,8 @@ mod tests {
         };
         let first = publication(1);
         let second = publication(2);
-        let mut lifecycle = TrackLifecycle::new(1);
-        lifecycle.publish(first, &registry, Instant::now()).unwrap();
+        let mut lifecycle = TrackLifecycle::new();
+        lifecycle.publish(first, &registry).unwrap();
         for index in 0..65_u32 {
             let external = ParticipantId::new(&format!("other-{index}")).unwrap();
             let other = external;
@@ -4061,7 +3222,7 @@ mod tests {
                 },
                 DataLane::Latest,
             );
-            lifecycle.publish(track, &registry, Instant::now()).unwrap();
+            lifecycle.publish(track, &registry).unwrap();
         }
         let connection_for = |participant| {
             registry
@@ -4122,9 +3283,7 @@ mod tests {
                 .is_none()
         );
 
-        lifecycle
-            .publish(second, &registry, Instant::now())
-            .unwrap();
+        lifecycle.publish(second, &registry).unwrap();
         assert!(
             lifecycle
                 .source_by_address(room_id, subscriber_connection, &address, &registry)
@@ -4156,7 +3315,7 @@ mod tests {
 
     #[test]
     fn publisher_is_never_its_own_candidate() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -4166,7 +3325,6 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
@@ -4179,7 +3337,7 @@ mod tests {
 
     #[test]
     fn subscriber_registered_in_another_room_is_not_compiled_into_the_track() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 2, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 2, 1)]);
         let connection = registry
             .get_participant(&participant(1))
             .unwrap()
@@ -4188,9 +3346,7 @@ mod tests {
         publication.meta_mut().connection_id = connection;
         publication.meta_mut().id = connection.fixture_publication(TrackKind::Audio, "audio");
         let identity = TrackAncestry::from_track(&publication);
-        lifecycle
-            .publish(publication, &registry, Instant::now())
-            .unwrap();
+        lifecycle.publish(publication, &registry).unwrap();
 
         let outcome = lifecycle
             .subscribe(
@@ -4199,18 +3355,12 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
 
         assert!(effect_kinds(&outcome).is_empty());
         assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
         assert_internal_invariants(&lifecycle, &registry);
 
         let connection = registry.get_endpoint(endpoint(2, 2)).unwrap().connection_id;
@@ -4222,8 +3372,7 @@ mod tests {
             track: identity.publication_id,
             enabled: true,
         };
-        let admitted =
-            lifecycle.set_owned_subscription(connection, owned(), &registry, Instant::now());
+        let admitted = lifecycle.set_owned_subscription(connection, owned(), &registry);
         assert!(!admitted.is_empty());
         assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
         assert_eq!(lifecycle.bindings[&identity], HashSet::from([owner]));
@@ -4236,18 +3385,17 @@ mod tests {
                 ..owned()
             },
             &registry,
-            Instant::now(),
         );
         assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
         assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
 
-        lifecycle.unsubscribe_owned(room(1), owner, 1, &registry, Instant::now());
+        lifecycle.unsubscribe_owned(room(1), owner, 1, &registry);
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
 
-        lifecycle.set_owned_subscription(connection, owned(), &registry, Instant::now());
+        lifecycle.set_owned_subscription(connection, owned(), &registry);
         assert!(
             lifecycle
                 .remove_participant(
@@ -4256,7 +3404,6 @@ mod tests {
                         participant: participant(2),
                     },
                     &registry,
-                    Instant::now(),
                 )
                 .iter()
                 .all(|outcome| effect_kinds(outcome).is_empty())
@@ -4268,7 +3415,6 @@ mod tests {
                 participant: participant(2),
             },
             &registry,
-            Instant::now(),
         );
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
@@ -4280,7 +3426,7 @@ mod tests {
         let mut registry = RoomRegistry::new();
         register(&mut registry, 1, room(1), 0);
         registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
-        let mut lifecycle = TrackLifecycle::new(2);
+        let mut lifecycle = TrackLifecycle::new();
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -4290,23 +3436,17 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::All,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
 
         assert!(effect_kinds(&outcome).is_empty());
         assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
     }
 
     #[test]
     fn unpublish_with_local_binding_removes_effects_before_origin_view() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4314,9 +3454,7 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
-        let origin = destination(&lifecycle, identity, 0);
 
         let outcome = lifecycle
             .unpublish(
@@ -4326,52 +3464,25 @@ mod tests {
                 },
                 identity.publication_id,
                 &registry,
-                Instant::now(),
             )
             .unwrap();
 
-        let origin_ops = operations_on(&outcome, 0);
-        let unsubscribed = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::Unsubscribed)
-            .unwrap();
-        let candidate_removed = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::CandidateRemoved)
-            .unwrap();
-        let unpublished = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::Unpublished)
-            .unwrap();
-        let plan_clear = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::PlanClear)
-            .unwrap();
-        let runtime_remove = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::RemoveRuntime)
-            .unwrap();
-
-        assert!(unsubscribed < candidate_removed);
-        assert!(candidate_removed < unpublished);
-        assert!(unpublished < plan_clear);
-        assert!(plan_clear < runtime_remove);
-        if origin.route_installed {
-            let retire = origin_ops
-                .iter()
-                .position(|kind| *kind == OpKind::RetireRoute)
-                .unwrap();
-            assert!(plan_clear < retire && retire < runtime_remove);
-        }
+        assert_eq!(
+            effect_kinds(&outcome),
+            vec![
+                EffectKind::Unsubscribed,
+                EffectKind::CandidateRemoved,
+                EffectKind::Unpublished
+            ]
+        );
         assert!(!lifecycle.topology.contains(identity));
-        assert!(lifecycle.placements.is_empty());
         assert!(!lifecycle.candidates.contains_key(&identity));
         assert!(!lifecycle.bindings.contains_key(&identity));
     }
 
     #[test]
-    fn unpublish_with_remote_binding_tears_down_every_resident_destination() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn unpublish_revokes_the_exact_remote_grant() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4379,7 +3490,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
         let outcome = lifecycle
@@ -4390,7 +3500,6 @@ mod tests {
                 },
                 identity.publication_id,
                 &registry,
-                Instant::now(),
             )
             .unwrap();
 
@@ -4400,16 +3509,6 @@ mod tests {
                 EffectKind::Unsubscribed,
                 EffectKind::CandidateRemoved,
                 EffectKind::Unpublished,
-            ]
-        );
-        assert_eq!(
-            operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
-                OpKind::CandidateRemoved,
-                OpKind::PlanClear,
-                OpKind::RetireRoute,
-                OpKind::RemoveRuntime,
             ]
         );
         let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
@@ -4423,13 +3522,12 @@ mod tests {
         assert_eq!(change.revoke[0].connection(), connection);
         assert!(!change.revoke[0].is_live());
         assert!(change.subscribe.is_empty());
-        assert!(lifecycle.placements.is_empty());
         assert!(!lifecycle.topology.contains(identity));
     }
 
     #[test]
-    fn removing_a_subscriber_reconciles_its_tracks_and_releases_remote_destination() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn removing_a_subscriber_reconciles_its_tracks() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4437,7 +3535,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
         let outcomes = lifecycle.remove_participant(
@@ -4446,17 +3543,11 @@ mod tests {
                 participant: participant(2),
             },
             &registry,
-            Instant::now(),
         );
         assert_eq!(outcomes.len(), 1);
         assert_eq!(
             effect_kinds(&outcomes[0]),
             vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
         );
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
@@ -4465,18 +3556,17 @@ mod tests {
 
     #[test]
     fn removing_a_publisher_retires_all_of_its_tracks_without_empty_generations() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let audio = publish_audio(&mut lifecycle, &registry, 1, 1).0;
         let video = track(TrackKind::Video, 1, 1, "video");
         let video_identity = TrackAncestry::from_track(&video);
-        let _ = lifecycle.publish(video, &registry, Instant::now()).unwrap();
+        let _ = lifecycle.publish(video, &registry).unwrap();
         let _ = lifecycle.subscribe(
             room(1),
             participant(2),
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
         let _ = lifecycle.subscribe(
             room(1),
@@ -4484,7 +3574,6 @@ mod tests {
             TrackSelector::video(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
         let outcomes = lifecycle.remove_participant(
@@ -4493,7 +3582,6 @@ mod tests {
                 participant: participant(1),
             },
             &registry,
-            Instant::now(),
         );
 
         assert_eq!(
@@ -4503,14 +3591,13 @@ mod tests {
         );
         assert!(!lifecycle.topology.contains(audio));
         assert!(!lifecycle.topology.contains(video_identity));
-        assert!(lifecycle.placements.is_empty());
         assert!(lifecycle.candidates.is_empty());
         assert!(lifecycle.bindings.is_empty());
     }
 
     #[test]
     fn removing_unrelated_participant_emits_no_generation() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
         let generation = lifecycle.generation;
 
@@ -4520,7 +3607,6 @@ mod tests {
                 participant: participant(2),
             },
             &registry,
-            Instant::now(),
         );
         assert!(outcomes.is_empty());
         assert_eq!(lifecycle.generation, generation);
@@ -4529,7 +3615,7 @@ mod tests {
 
     #[test]
     fn subscriber_removed_from_registry_before_lifecycle_cleanup_does_not_leave_state() {
-        let (mut lifecycle, mut registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, mut registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4537,7 +3623,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
         registry.remove_participant(&participant(2));
 
@@ -4547,15 +3632,9 @@ mod tests {
                 participant: participant(2),
             },
             &registry,
-            Instant::now(),
         );
         assert_eq!(outcomes.len(), 1);
         assert!(effect_kinds(&outcomes[0]).is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
         assert_internal_invariants(&lifecycle, &registry);
@@ -4563,10 +3642,10 @@ mod tests {
 
     #[test]
     fn generation_advances_once_per_reconciled_track() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
         let video = track(TrackKind::Video, 1, 1, "video");
-        let _ = lifecycle.publish(video, &registry, Instant::now()).unwrap();
+        let _ = lifecycle.publish(video, &registry).unwrap();
         let before = lifecycle.generation;
 
         let outcomes = lifecycle.subscribe(
@@ -4575,7 +3654,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::All,
             &registry,
-            Instant::now(),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -4585,7 +3663,7 @@ mod tests {
 
     #[test]
     fn repeated_activation_and_deactivation_are_idempotent_at_the_lifecycle_boundary() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4593,7 +3671,6 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            Instant::now(),
         );
 
         let first_activate = lifecycle.activate(
@@ -4602,10 +3679,8 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert_eq!(effect_kinds(&first_activate), vec![EffectKind::Subscribed]);
-        assert!(forward_install_on(&first_activate, 1).is_some());
 
         let second_activate = lifecycle.activate(
             room(1),
@@ -4613,10 +3688,8 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert!(effect_kinds(&second_activate).is_empty());
-        assert!(forward_install_on(&second_activate, 1).is_none());
 
         let first_deactivate = lifecycle.deactivate(
             room(1),
@@ -4624,13 +3697,11 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert_eq!(
             effect_kinds(&first_deactivate),
             vec![EffectKind::Unsubscribed]
         );
-        assert!(operations_on(&first_deactivate, 1).contains(&OpKind::RetireRoute));
 
         let second_deactivate = lifecycle.deactivate(
             room(1),
@@ -4638,26 +3709,19 @@ mod tests {
             identity.publication_id,
             endpoint(2, 1),
             &registry,
-            Instant::now(),
         );
         assert!(effect_kinds(&second_deactivate).is_empty());
-        assert!(!operations_on(&second_deactivate, 1).contains(&OpKind::RetireRoute));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn unsubscribing_a_missing_selector_is_a_true_noop() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
         let generation = lifecycle.generation;
 
-        let outcomes = lifecycle.unsubscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            &registry,
-            Instant::now(),
-        );
+        let outcomes =
+            lifecycle.unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry);
 
         assert!(outcomes.is_empty());
         assert_eq!(lifecycle.generation, generation);
@@ -4666,7 +3730,7 @@ mod tests {
 
     #[test]
     fn one_generation_orders_multiple_participant_transitions_by_participant_identity() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0), (3, 1, 0)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0), (3, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         // Add in reverse order so the assertion actually checks compilation order,
@@ -4684,7 +3748,7 @@ mod tests {
             SelectionPolicy::All,
         );
 
-        let outcome = lifecycle.reconcile(identity, &registry, Instant::now());
+        let outcome = lifecycle.reconcile(identity, &registry);
         let targets = outcome
             .operations
             .iter()
@@ -4705,7 +3769,7 @@ mod tests {
     #[test]
     fn deterministic_multi_shard_state_machine_matches_a_simple_reference_model() {
         let (mut lifecycle, registry) =
-            setup(3, &[(1, 1, 0), (2, 1, 1), (3, 1, 1), (4, 1, 2), (5, 1, 2)]);
+            setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 1), (4, 1, 2), (5, 1, 2)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         for subscriber in 2_u8..=5 {
             let _ = lifecycle.subscribe(
@@ -4714,14 +3778,9 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::Allocated,
                 &registry,
-                Instant::now(),
             );
         }
 
-        let placements = [
-            destination(&lifecycle, identity, 1).placement,
-            destination(&lifecycle, identity, 2).placement,
-        ];
         let mut active = HashSet::<ParticipantId>::new();
         let mut state = 0x9e37_79b9_u32;
 
@@ -4741,7 +3800,6 @@ mod tests {
                         participant: subscriber,
                     },
                     &registry,
-                    Instant::now(),
                 );
                 active.insert(subscriber);
             } else {
@@ -4754,7 +3812,6 @@ mod tests {
                         participant: subscriber,
                     },
                     &registry,
-                    Instant::now(),
                 );
                 active.remove(&subscriber);
             }
@@ -4769,31 +3826,13 @@ mod tests {
                     }))
                     .collect::<HashSet<_>>()
             );
-            assert_eq!(
-                destination(&lifecycle, identity, 1).placement,
-                placements[0]
-            );
-            assert_eq!(
-                destination(&lifecycle, identity, 2).placement,
-                placements[1]
-            );
-
-            for shard in [1_usize, 2] {
-                let shard_active = (2_u8..=5).any(|candidate| {
-                    let candidate_shard = if candidate <= 3 { 1 } else { 2 };
-                    candidate_shard == shard && active.contains(&participant(candidate))
-                });
-                let destination = destination(&lifecycle, identity, shard);
-                assert!(destination.resident);
-                assert_eq!(destination.route_installed, shard_active);
-            }
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
 
     #[test]
-    fn long_activation_churn_preserves_placement_and_state_invariants() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+    fn long_activation_churn_preserves_the_publication_lifetime() {
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
             room(1),
@@ -4801,9 +3840,8 @@ mod tests {
             TrackSelector::audio(),
             SelectionPolicy::Allocated,
             &registry,
-            Instant::now(),
         );
-        let placement = destination(&lifecycle, identity, 1).placement;
+        let lifetime = lifecycle.topology.lifetime(identity.publication_id);
 
         for _ in 0..1_000 {
             let activate = lifecycle.activate(
@@ -4812,10 +3850,12 @@ mod tests {
                 identity.publication_id,
                 endpoint(2, 1),
                 &registry,
-                Instant::now(),
             );
             assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
-            assert_eq!(destination(&lifecycle, identity, 1).placement, placement);
+            assert_eq!(
+                lifecycle.topology.lifetime(identity.publication_id),
+                lifetime
+            );
             assert_internal_invariants(&lifecycle, &registry);
 
             let deactivate = lifecycle.deactivate(
@@ -4824,84 +3864,19 @@ mod tests {
                 identity.publication_id,
                 endpoint(2, 1),
                 &registry,
-                Instant::now(),
             );
             assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
-            assert_eq!(destination(&lifecycle, identity, 1).placement, placement);
-            assert_internal_invariants(&lifecycle, &registry);
-        }
-    }
-
-    #[test]
-    fn active_view_updates_never_reference_an_uninstalled_remote_route() {
-        let (mut lifecycle, registry) = setup(3, &[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        for subscriber in [2_u8, 3_u8] {
-            let outcome = lifecycle
-                .subscribe(
-                    room(1),
-                    participant(subscriber),
-                    TrackSelector::audio(),
-                    SelectionPolicy::All,
-                    &registry,
-                    Instant::now(),
-                )
-                .pop()
-                .unwrap();
-            let shard = usize::from(subscriber - 1);
-            let remote = destination(&lifecycle, identity, shard);
-            assert!(remote.route_installed);
             assert_eq!(
-                forward_install_on(&outcome, shard),
-                Some((remote.placement.route, remote.placement.publication_id))
+                lifecycle.topology.lifetime(identity.publication_id),
+                lifetime
             );
             assert_internal_invariants(&lifecycle, &registry);
         }
-    }
-
-    #[test]
-    fn teardown_plan_is_cleared_before_route_and_runtime_are_retired() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
-        let (_identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-            Instant::now(),
-        );
-
-        let outcome = lifecycle
-            .unsubscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                &registry,
-                Instant::now(),
-            )
-            .pop()
-            .unwrap();
-        let ops = operations_on(&outcome, 1);
-        let clear = ops
-            .iter()
-            .position(|kind| *kind == OpKind::PlanClear)
-            .unwrap();
-        let retire = ops
-            .iter()
-            .position(|kind| *kind == OpKind::RetireRoute)
-            .unwrap();
-        let remove = ops
-            .iter()
-            .position(|kind| *kind == OpKind::RemoveRuntime)
-            .unwrap();
-        assert!(clear < retire && retire < remove);
     }
 
     #[test]
     fn every_candidate_effect_carries_the_stable_track_id() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
+        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -4911,11 +3886,9 @@ mod tests {
                 TrackSelector::audio(),
                 SelectionPolicy::Allocated,
                 &registry,
-                Instant::now(),
             )
             .pop()
             .unwrap();
-        let remote = destination(&lifecycle, identity, 1);
         let effect_track_id = outcome
             .operations
             .iter()
@@ -4928,59 +3901,6 @@ mod tests {
                 _ => None,
             });
 
-        assert_eq!(effect_track_id, Some(remote.placement.publication_id));
-        assert_eq!(
-            remote.placement.publication_id,
-            destination(&lifecycle, identity, 0)
-                .placement
-                .publication_id
-        );
-    }
-
-    #[test]
-    fn operation_stream_for_remote_activation_has_one_forward_install_and_two_views() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-            Instant::now(),
-        );
-
-        let outcome = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-            Instant::now(),
-        );
-        let kinds = op_kinds(&outcome);
-
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::InstallForward)
-                .count(),
-            1
-        );
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::InsertRuntime)
-                .count(),
-            2,
-            "origin and destination views are rebuilt in the generation"
-        );
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::PlanSet)
-                .count(),
-            2
-        );
+        assert_eq!(effect_track_id, Some(identity.publication_id));
     }
 }

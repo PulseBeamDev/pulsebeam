@@ -92,19 +92,16 @@ concurrent/multi-node admissions must preserve this invariant.
    nodes* into the room-wide view. It computes the needed cross-node fanout,
    not arbitrary multi-hop publication discovery.
 4. A node's controller translates its authorized forwarding assignments into
-   [compiled TrackPlans](routing.md) on its execution shards. The dataplane
+   [publication and subscriber installations](routing.md). The dataplane
    never calls the coordinator on a packet path.
 5. Media travels directly from the publishing node to each destination node
    that needs it, then fans out to local subscribers. There is no
    forward-a-remote-arrival-again relay chain.
 
 Publication identity and discovery remain room scoped. Selectors (including
-data-topic labels) are resolved by control; media packets use compiled route
-addresses, not publication IDs or topic names. The existing
-[route envelope and epoch rules](routing.md#addresses-and-stale-route-safety)
-remain the node-local forwarding contract. Cross-node routes additionally
-need the destination node and a restart-safe incarnation/freshness check;
-a `NodeRouteAddress` alone cannot locate an endpoint on another node.
+data-topic labels) are resolved by control. [Peer windows](routing.md#peer-boundaries)
+identify the authenticated hop. A node-local transport slot cannot identify
+an endpoint on another node.
 
 ## Coordinator selection and consistency limits
 

@@ -1,20 +1,4 @@
-//! Compiled routes and the wire envelope that addresses them.
-//!
-//! A route id's slot is allocated by the *destination*, because it indexes
-//! that destination's table — but the id also carries which shard that
-//! table belongs to (see [`RouteId`]), so it is a node-scoped address, not
-//! purely a destination-local one. Semantic ids (participant, track, room,
-//! topic) never appear on the wire.
-//!
-//! Overflow is explicit in this module: `#![deny(clippy::arithmetic_side_effects)]`.
-//!
-//! `overflow-checks` is off in release, so a bare `+` or `-` that goes out of
-//! range does not stop — it yields a plausible-looking number that the pacer,
-//! the allocator or the jitter estimator then treats as a measurement. This is
-//! timestamp and sequence arithmetic, where that number is the whole output, so
-//! every operation says which behaviour it wants: `saturating_` to clamp,
-//! `checked_` to fall back, `wrapping_` where an era boundary makes wrapping
-//! the correct answer.
+//! Socket dispatch coordinates for ICE and the associated transport.
 #![deny(clippy::arithmetic_side_effects)]
 
 use pulsebeam_runtime::time::{Duration, Instant};
@@ -24,19 +8,7 @@ use crate::id::ShardId;
 
 pub mod fabric;
 
-/// How long a retired slot waits before it can be handed out again.
-///
-/// `epoch` is the primary guard against a delayed datagram landing on a
-/// recycled slot; this is the second line of defence, and what makes the
-/// "a slot cannot complete 65,536 generations within one stale-datagram
-/// lifetime" invariant trivially true.
-///
-/// 2 seconds, not the 60 a first-cut number lands on: at 60s, slot
-/// consumption under a reconnect storm is `concurrent + installs/sec × 60`,
-/// so the quarantine — not the traffic — is what would exhaust a
-/// preallocated table. 2s still gives an epoch 1,092× the margin a 2-minute
-/// MSL needs (below), which is three orders of magnitude nobody asked for
-/// while costing far less of the working set.
+/// Delay slot reuse so even an epoch wrap cannot alias an in-flight datagram.
 pub const ROUTE_QUARANTINE: Duration = Duration::from_secs(2);
 
 /// A delayed duplicate cannot outlive a TCP-style maximum segment lifetime;
@@ -54,19 +26,9 @@ const _: () = assert!(
         >= ASSUMED_MAX_SEGMENT_LIFETIME_SECS.saturating_mul(500)
 );
 
-/// `shard(12) | slot(20)`, so a packet landing on the wrong shard — which
-/// happens on every node, because `SO_REUSEPORT` picks the shard by 5-tuple
-/// hash and knows nothing about routes — is steered by reading 12 bits
-/// instead of hashing a name back to a shard. 4096 shards, 1M slots per
-/// shard: core counts grow predictably, per-shard route counts don't.
-///
-/// This is the one place route bits are packed and unpacked. The two route
-/// families ([`TransportRoute`] and [`RouteId`]) wrap it rather than
-/// re-deriving the layout, so a change to the widths cannot leave one family
-/// disagreeing with the other. The shared client ufrag layout is independently
-/// pinned by conversion and wire-fixture tests.
+/// ICE username fragment coordinate: 12 socket-owner bits and a 20-bit slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PackedRoute(u32);
+pub struct TransportRoute(u32);
 
 pub const ROUTE_SLOT_BITS: u32 = 20;
 pub const ROUTE_SHARD_BITS: u32 = 12;
@@ -75,7 +37,7 @@ const ROUTE_SHARD_MASK: u32 = (1 << ROUTE_SHARD_BITS) - 1;
 
 const _: () = assert!(ROUTE_SLOT_BITS + ROUTE_SHARD_BITS == u32::BITS);
 
-impl PackedRoute {
+impl TransportRoute {
     pub const MAX_SLOT: u32 = ROUTE_SLOT_MASK;
     pub const MAX_SHARD: u32 = ROUTE_SHARD_MASK;
 
@@ -134,114 +96,11 @@ impl PackedRoute {
     }
 }
 
-/// Declares one route family over [`PackedRoute`].
-///
-/// [`TransportRoute`] and [`RouteId`] are the same 32 bits and deliberately
-/// not the same type: they address different things (a client's ICE
-/// association versus a distributed endpoint), they are allocated from
-/// separate slot namespaces, and they appear at different places on the wire.
-/// A `From` impl between them would make that boundary a typo away from
-/// disappearing, so there is none — crossing it costs an explicit
-/// `from_packed`/`packed` pair that greps.
-macro_rules! route_family {
-    ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(PackedRoute);
-
-        impl $name {
-            pub const fn new(shard: ShardId, slot: u32) -> Self {
-                Self(PackedRoute::new(shard, slot))
-            }
-
-            pub const fn try_new(shard: ShardId, slot: u32) -> Option<Self> {
-                match PackedRoute::try_new(shard, slot) {
-                    Some(packed) => Some(Self(packed)),
-                    None => None,
-                }
-            }
-
-            pub const fn from_raw(bits: u32) -> Self {
-                Self(PackedRoute::from_raw(bits))
-            }
-
-            pub const fn from_packed(packed: PackedRoute) -> Self {
-                Self(packed)
-            }
-
-            pub const fn packed(self) -> PackedRoute {
-                self.0
-            }
-
-            pub const fn shard(self) -> ShardId {
-                self.0.shard()
-            }
-
-            pub const fn slot(self) -> u32 {
-                self.0.slot()
-            }
-
-            pub const fn index(self) -> usize {
-                self.0.index()
-            }
-
-            pub const fn get(self) -> u32 {
-                self.0.get()
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, concat!($prefix, "{}"), self.0.get())
-            }
-        }
-    };
-}
-
-route_family!(
-    /// A client's WebRTC transport association, addressing the shard that owns
-    /// its RTC connection. Travels on the wire inside the ICE ufrag, which is
-    /// what lets the kernel steer a client's very first STUN packet to the
-    /// owning shard before any userspace lookup exists.
-    TransportRoute,
-    "tr"
-);
-
-route_family!(
-    /// A node-local destination for an imported or forwarded publication.
-    RouteId,
-    "rt"
-);
-
-/// The only safe way to name a live [`RouteId`].
-///
-/// A slot is dense and reused, so the u32 alone identifies a *slot*, not an
-/// incarnation. Pairing it with the epoch is what makes a delayed datagram
-/// addressed to the previous tenant fail closed instead of being delivered to
-/// the current one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodeRouteAddress {
-    pub route: RouteId,
-    pub epoch: u16,
-}
-
-impl NodeRouteAddress {
-    pub const fn new(route: RouteId, epoch: u16) -> Self {
-        Self { route, epoch }
-    }
-
-    pub const fn shard(self) -> ShardId {
-        self.route.shard()
-    }
-}
-
-impl std::fmt::Display for NodeRouteAddress {
+impl std::fmt::Display for TransportRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}e{}", self.route, self.epoch)
+        write!(f, "tr{}", self.0)
     }
 }
-
-/// [`NodeRouteAddress`]'s transport-side twin — see [`TransportRoute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeTransportAddress {
     pub route: TransportRoute,
@@ -264,20 +123,7 @@ impl std::fmt::Display for NodeTransportAddress {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct RouteRuntimeEntry {
-    pub epoch: u16,
-}
-
-/// Hands out `(slot, epoch)` pairs within one shard's slot namespace.
-///
-/// Split out from the tables it serves because the two route families need
-/// the identical allocation discipline over *separate* namespaces — a
-/// [`TransportRoute`] slot and a [`RouteId`] slot may collide numerically and
-/// must not share a quarantine queue or an epoch. It is deliberately storage
-/// agnostic: it owns the epochs and the quarantine, the table owns the
-/// entries, and `allocate` returns a slot the table is responsible for making
-/// room for.
+/// Allocates and quarantines socket slots for one writer.
 #[derive(Debug)]
 pub(crate) struct SlotAllocator {
     shard_id: ShardId,
@@ -296,7 +142,7 @@ impl SlotAllocator {
     pub(crate) fn with_max_slots(shard_id: ShardId, max_slots: u32) -> Self {
         let prealloc = usize::try_from(max_slots)
             .unwrap_or(usize::MAX)
-            .min(ROUTE_TABLE_PREALLOCATED_SLOTS);
+            .min(1 << 14);
         Self {
             shard_id,
             epochs: Vec::with_capacity(prealloc),
@@ -306,22 +152,11 @@ impl SlotAllocator {
         }
     }
 
-    /// `(slot, epoch)`. A `slot` equal to the pre-call [`Self::high_water`]
-    /// is fresh and the caller must push one entry; anything lower is a
-    /// quarantined slot coming back, already bumped to a new epoch.
-    pub(crate) fn allocate(&mut self, now: Instant) -> (u32, u16) {
-        self.allocate_inner(now)
-    }
-
-    pub(crate) fn allocate_transport(&mut self, now: Instant) -> (u32, u16) {
-        self.allocate_inner(now)
-    }
-
     #[allow(
         clippy::expect_used,
         reason = "a quarantined slot is allocated from the route table that owns its metadata"
     )]
-    fn allocate_inner(&mut self, now: Instant) -> (u32, u16) {
+    pub(crate) fn allocate(&mut self, now: Instant) -> (u32, u16) {
         // FIFO from the oldest retirement, so a slot is only reused once no
         // datagram addressed to its previous incarnation could still arrive.
         if let Some(&(slot, retired_at)) = self.quarantine.front()
@@ -346,7 +181,7 @@ impl SlotAllocator {
 
         let slot = u32::try_from(self.epochs.len()).unwrap_or(u32::MAX);
         assert!(
-            slot < self.max_slots && slot <= PackedRoute::MAX_SLOT,
+            slot < self.max_slots && slot <= TransportRoute::MAX_SLOT,
             "route table exhausted"
         );
         if self.epochs.len() == self.epochs.capacity() {
@@ -361,15 +196,6 @@ impl SlotAllocator {
         self.quarantined.push(false);
         debug_assert_eq!(self.epochs.len(), self.quarantined.len());
         (slot, 0)
-    }
-
-    /// An asynchronous release can outlive its placement. Only the live
-    /// incarnation owns the right to return the slot to quarantine.
-    pub(crate) fn retire_placement(&mut self, slot: u32, epoch: u16, now: Instant) {
-        let index = slot as usize;
-        if self.epochs.get(index) == Some(&epoch) && self.quarantined.get(index) == Some(&false) {
-            self.retire(slot, now);
-        }
     }
 
     /// Quarantines a slot. Takes the *slot*, never the packed route: the
@@ -402,108 +228,9 @@ impl SlotAllocator {
     }
 }
 
-/// The shard's route table, addressed by slot.
-#[derive(Debug)]
-pub(crate) struct RouteRuntime {
-    shard_id: ShardId,
-    /// Inline, not boxed. One packet touches exactly one entry, so a boxed
-    /// slot would cost a pointer fetch and then a second line for the target;
-    /// at 56 bytes the entry fits a cache line on its own. The counters stay
-    /// beside the timeline state for the same reason — `observe` writes them
-    /// on every packet, so moving them out would touch two lines rather than
-    /// making one colder.
-    slots: Vec<Option<RouteRuntimeEntry>>,
-}
-
-/// Working set preallocated up front so steady-state operation never
-/// allocates.
-const ROUTE_TABLE_PREALLOCATED_SLOTS: usize = 1 << 14;
-
-impl RouteRuntime {
-    pub fn new(shard_id: ShardId) -> Self {
-        Self {
-            shard_id,
-            slots: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
-        }
-    }
-
-    fn ensure_slot(&mut self, index: usize) {
-        if index >= self.slots.len() {
-            let len = index.saturating_add(1);
-            self.slots.resize_with(len, || None);
-        }
-    }
-
-    pub fn install(&mut self, address: NodeRouteAddress) {
-        debug_assert_eq!(
-            address.shard(),
-            self.shard_id,
-            "a route's action only exists at the shard that owns it"
-        );
-        let idx = address.route.index();
-        self.ensure_slot(idx);
-        let Some(slot) = self.slots.get_mut(idx) else {
-            debug_assert!(false, "the resize above guarantees this slot exists");
-            return;
-        };
-        *slot = Some(RouteRuntimeEntry {
-            epoch: address.epoch,
-        });
-    }
-
-    /// Idempotent, and epoch-checked: a redelivered teardown must not drop the
-    /// accounting of the incarnation that replaced the one it names.
-    pub fn retire(&mut self, address: NodeRouteAddress) -> bool {
-        if address.shard() != self.shard_id {
-            return false;
-        }
-        let Some(slot) = self.slots.get_mut(address.route.index()) else {
-            return false;
-        };
-        match slot {
-            Some(entry) if entry.epoch == address.epoch => {}
-            _ => return false,
-        }
-        *slot = None;
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("route_retired");
-        true
-    }
-
-    #[cfg(test)]
-    pub fn entry_mut(&mut self, address: NodeRouteAddress) -> Option<&mut RouteRuntimeEntry> {
-        match self.slots.get_mut(address.route.index()) {
-            Some(Some(entry)) if entry.epoch == address.epoch => Some(entry),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn entry(&self, address: NodeRouteAddress) -> Option<&RouteRuntimeEntry> {
-        if address.shard() != self.shard_id {
-            return None;
-        }
-        match self.slots.get(address.route.index()) {
-            Some(Some(entry)) if entry.epoch == address.epoch => Some(entry),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
-    /// A slot quarantined twice would be handed out twice, at two different
-    /// epochs. Both install into the same `RouteImage` index, so the second
-    /// silently overwrites the first and the first participant's route stops
-    /// resolving with no error anywhere — a control-plane bug becoming silent
-    /// media loss. The allocator refuses the duplicate; in a build with
-    /// assertions on it aborts instead, because a caller doing this is broken.
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     #[should_panic(expected = "already quarantined")]
     async fn a_double_retire_is_refused() {
@@ -538,49 +265,11 @@ mod tests {
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
 
-    #[test]
-    fn route_id_shard_and_slot_round_trip() {
-        let id = RouteId::new(ShardId::new(0xABC), 0xF_FFFF);
-        assert_eq!(id.shard(), ShardId::new(0xABC));
-        assert_eq!(id.slot(), 0xF_FFFF);
-
-        let zero = RouteId::new(ShardId::new(0), 0);
-        assert_eq!(zero.shard(), ShardId::new(0));
-        assert_eq!(zero.slot(), 0);
-    }
-
-    #[test]
-    fn route_id_shard_bits_do_not_bleed_into_the_slot() {
-        let same_slot_different_shards: Vec<RouteId> = (0..8)
-            .map(|shard| RouteId::new(ShardId::new(shard), 42))
-            .collect();
-        for id in &same_slot_different_shards {
-            assert_eq!(id.slot(), 42, "the slot must not depend on the shard bits");
-        }
-        let mut shards: Vec<_> = same_slot_different_shards
-            .iter()
-            .map(|id| id.shard())
-            .collect();
-        shards.dedup();
-        assert_eq!(
-            shards.len(),
-            8,
-            "each shard must decode back to a distinct value"
-        );
-    }
-
-    #[test]
-    fn route_id_wire_value_round_trips_through_from_raw() {
-        let id = RouteId::new(ShardId::new(3), 100);
-        assert_eq!(RouteId::from_raw(id.get()), id);
-    }
-
     fn alloc(shard: usize) -> SlotAllocator {
-        SlotAllocator::with_max_slots(ShardId::new(shard), PackedRoute::MAX_SLOT.saturating_add(1))
-    }
-
-    fn address(shard: usize, slot: u32, epoch: u16) -> NodeRouteAddress {
-        NodeRouteAddress::new(RouteId::new(ShardId::new(shard), slot), epoch)
+        SlotAllocator::with_max_slots(
+            ShardId::new(shard),
+            TransportRoute::MAX_SLOT.saturating_add(1),
+        )
     }
 
     /// An address handed out for a shard must carry that shard, so a
@@ -590,7 +279,7 @@ mod tests {
         let mut allocator = alloc(41);
         let (slot, _) = allocator.allocate(Instant::now());
         assert_eq!(
-            RouteId::new(ShardId::new(41), slot).shard(),
+            TransportRoute::new(ShardId::new(41), slot).shard(),
             ShardId::new(41)
         );
     }
@@ -635,73 +324,18 @@ mod tests {
         assert_ne!(next, slot, "must not reuse a slot still in quarantine");
     }
 
-    /// The accounting behind a route is epoch-checked the same way its
-    /// resolution is: a frame for a superseded incarnation must not fold into
-    /// the counters of the one that replaced it.
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn accounting_is_scoped_to_one_incarnation() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 1));
-
-        assert!(runtime.entry_mut(address(0, 0, 1)).is_some());
-        assert!(!runtime.retire(address(1, 0, 1)));
-        assert!(runtime.entry(address(0, 0, 1)).is_some());
-        assert!(
-            runtime.entry_mut(address(0, 0, 2)).is_none(),
-            "a different epoch is a different route"
-        );
-        assert!(
-            runtime.entry_mut(address(0, 9, 1)).is_none(),
-            "a slot that was never installed has no accounting"
-        );
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_new_epoch_hides_superseded_dispatch() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let old = address(0, 0, 7);
-        runtime.install(old);
-
-        let replacement = address(0, 0, 8);
-        runtime.install(replacement);
-
-        assert!(runtime.entry(replacement).is_some());
-        assert!(runtime.entry(old).is_none());
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn retiring_accounting_is_idempotent_and_epoch_checked() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 4));
-
-        assert!(
-            !runtime.retire(address(0, 0, 3)),
-            "a teardown for a superseded incarnation must not touch this one"
-        );
-        assert!(runtime.entry(address(0, 0, 4)).is_some());
-
-        assert!(runtime.retire(address(0, 0, 4)));
-        assert!(
-            !runtime.retire(address(0, 0, 4)),
-            "a redelivered teardown is a no-op"
-        );
-        assert_eq!(runtime.len(), 0);
-    }
-
-    // ── Phase 1: packed route primitives ─────────────────────────────────
-
     #[test]
-    fn a_packed_route_round_trips_every_corner_of_its_two_fields() {
+    fn a_transport_coordinate_round_trips_every_corner_of_its_two_fields() {
         let corners = [
             (0usize, 0u32),
-            (0, PackedRoute::MAX_SLOT),
-            (PackedRoute::MAX_SHARD as usize, 0),
-            (PackedRoute::MAX_SHARD as usize, PackedRoute::MAX_SLOT),
+            (0, TransportRoute::MAX_SLOT),
+            (TransportRoute::MAX_SHARD as usize, 0),
+            (TransportRoute::MAX_SHARD as usize, TransportRoute::MAX_SLOT),
             (0xa5c, 0x5_a5a5),
             (1, 1),
         ];
         for (shard, slot) in corners {
-            let packed = PackedRoute::new(ShardId::new(shard), slot);
+            let packed = TransportRoute::new(ShardId::new(shard), slot);
             assert_eq!(
                 packed.shard(),
                 ShardId::new(shard),
@@ -709,7 +343,7 @@ mod tests {
             );
             assert_eq!(packed.slot(), slot, "shard {shard} slot {slot}");
             assert_eq!(
-                PackedRoute::from_raw(packed.get()),
+                TransportRoute::from_raw(packed.get()),
                 packed,
                 "raw round trip for shard {shard} slot {slot}"
             );
@@ -720,8 +354,8 @@ mod tests {
     /// and none to neither, or a route would decode as a different one.
     #[test]
     fn the_two_fields_partition_the_whole_word() {
-        let all_slot = PackedRoute::new(ShardId::new(0), PackedRoute::MAX_SLOT);
-        let all_shard = PackedRoute::new(ShardId::new(PackedRoute::MAX_SHARD as usize), 0);
+        let all_slot = TransportRoute::new(ShardId::new(0), TransportRoute::MAX_SLOT);
+        let all_shard = TransportRoute::new(ShardId::new(TransportRoute::MAX_SHARD as usize), 0);
         assert_eq!(
             all_slot.get() & all_shard.get(),
             0,
@@ -736,43 +370,20 @@ mod tests {
 
     #[test]
     fn try_new_rejects_out_of_range_rather_than_truncating() {
-        assert!(PackedRoute::try_new(ShardId::new(0), PackedRoute::MAX_SLOT).is_some());
+        assert!(TransportRoute::try_new(ShardId::new(0), TransportRoute::MAX_SLOT).is_some());
         assert!(
-            PackedRoute::try_new(ShardId::new(0), PackedRoute::MAX_SLOT.saturating_add(1))
+            TransportRoute::try_new(ShardId::new(0), TransportRoute::MAX_SLOT.saturating_add(1))
                 .is_none(),
             "a slot one past the field must fail, not wrap into the shard bits"
         );
-        let max_shard = PackedRoute::MAX_SHARD as usize;
-        assert!(PackedRoute::try_new(ShardId::new(max_shard), 0).is_some());
+        let max_shard = TransportRoute::MAX_SHARD as usize;
+        assert!(TransportRoute::try_new(ShardId::new(max_shard), 0).is_some());
         assert!(
-            PackedRoute::try_new(ShardId::new(max_shard.saturating_add(1)), 0).is_none(),
+            TransportRoute::try_new(ShardId::new(max_shard.saturating_add(1)), 0).is_none(),
             "a shard one past the field must fail, not truncate"
         );
     }
 
-    /// The families share a representation and must not share a meaning: the
-    /// same bits read as a transport route and as a route id decode
-    /// identically, which is exactly why nothing may convert between them
-    /// implicitly.
-    #[test]
-    fn the_two_route_families_share_bits_but_not_identity() {
-        let bits = PackedRoute::new(ShardId::new(9), 1234);
-        let transport = TransportRoute::from_packed(bits);
-        let endpoint = RouteId::from_packed(bits);
-        assert_eq!(transport.shard(), endpoint.shard());
-        assert_eq!(transport.slot(), endpoint.slot());
-        assert_eq!(transport.get(), endpoint.get());
-        assert_ne!(
-            transport.to_string(),
-            endpoint.to_string(),
-            "they must at least be distinguishable in a log line"
-        );
-    }
-
-    /// A retired slot is quarantined by its *slot* number. Storing the packed
-    /// route instead worked only on shard 0, where the shard bits are zero —
-    /// on any other shard the queue held a number far outside the namespace
-    /// and the slot never came back.
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_slot_returns_from_quarantine_on_a_shard_other_than_zero() {
         for shard in [0usize, 1, 41] {
@@ -790,28 +401,10 @@ mod tests {
                 "shard {shard}: reuse must bump the epoch"
             );
             assert_eq!(
-                RouteId::new(ShardId::new(shard), reused).shard(),
+                TransportRoute::new(ShardId::new(shard), reused).shard(),
                 ShardId::new(shard),
                 "shard {shard}: a reused route still carries its owner"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod layout {
-    use super::*;
-
-    /// A packet touches exactly one runtime entry and one view binding. Both
-    /// are indexed inline, so the only way either costs more than a single
-    /// cache line is if it grows past one — which is what this pins.
-    #[test]
-    fn the_per_packet_entries_each_fit_a_cache_line() {
-        const CACHE_LINE: usize = 64;
-        assert!(
-            size_of::<Option<RouteRuntimeEntry>>() <= CACHE_LINE,
-            "route accounting is {} bytes; a packet would straddle two lines",
-            size_of::<Option<RouteRuntimeEntry>>()
-        );
     }
 }

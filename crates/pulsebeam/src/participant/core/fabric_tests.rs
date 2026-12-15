@@ -790,7 +790,6 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         data.facts.require_capture_time,
         options.require_capture_time
     );
-    shard.assert_no_shadow_track(id);
     let (_, encoding, source) = shard
         .publisher()
         .native_data_direct_source(FIRST_RESOURCE)

@@ -22,7 +22,6 @@ use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
     shard::{
         participants::{Closing, EndpointChange, ParticipantRegistry, WriterFence},
-        router::ShardRuntime,
         updates::ShardUpdateApplication,
     },
 };
@@ -75,7 +74,6 @@ pub(crate) struct ShardExecution {
     retiring: HashMap<ConnectionId, Closing>,
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
     packet_fences: FuturesUnordered<PacketFence>,
-    pub(super) runtime: ShardRuntime,
     #[cfg(test)]
     events: std::collections::VecDeque<ShardEvent>,
     udp_tx: pulsebeam_queue::Sender<UdpWork>,
@@ -183,11 +181,6 @@ impl ShardCore {
         self.execution.participant_count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn installed_route_count(&self) -> usize {
-        self.execution.runtime.routes.len()
-    }
-
     pub(super) fn next_udp(&mut self) -> Option<UdpWork> {
         self.execution.udp_rx.try_recv().ok()
     }
@@ -196,13 +189,12 @@ impl ShardCore {
 impl ShardExecution {
     fn new(shard_id: crate::id::ShardId, shard_count: usize, wall: WallAnchor) -> Self {
         debug_assert!(shard_count > 0);
-        // A node cannot bind more sockets than `PackedRoute` can address, and
+        // A node cannot bind more sockets than `TransportRoute` can address, and
         // the route's shard field is 12 bits — so this cannot overflow. Clamp
         // rather than panic: a shard that mis-sizes its own steering table
         // should drop packets it cannot own, not take the process down.
         let shard_count = u16::try_from(shard_count).unwrap_or(u16::MAX);
         debug_assert!(shard_count > 0, "a node always has at least one shard");
-        let runtime = ShardRuntime::new(shard_id);
         let (udp_tx, udp_rx) = pulsebeam_queue::bounded(
             const { std::num::NonZeroUsize::new(super::worker::UDP_WRITE_BUDGET).unwrap() },
         );
@@ -216,7 +208,6 @@ impl ShardExecution {
             retiring: HashMap::new(),
             packet_drains: Default::default(),
             packet_fences: FuturesUnordered::new(),
-            runtime,
             #[cfg(test)]
             events: std::collections::VecDeque::new(),
             wall,
@@ -315,16 +306,6 @@ impl ShardExecution {
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address,
-                publication_id,
-            } => {
-                if self.runtime.track_handle(*publication_id).is_none() {
-                    debug_assert!(false, "a route must target a live shard track");
-                    return;
-                };
-                self.runtime.routes.install(*address);
-            }
             crate::shard_update::ShardUpdateOp::InstallDirectRtp {
                 grant,
                 source,
@@ -349,13 +330,9 @@ impl ShardExecution {
                     &mut self.events,
                 );
             }
-            crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
-                let _ = self.runtime.routes.retire(*address);
-            }
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
                 self.socket.retire_transport(*address);
             }
-            crate::shard_update::ShardUpdateOp::Placeholder => {}
             crate::shard_update::ShardUpdateOp::RemoveParticipant {
                 connection,
                 address,
@@ -368,21 +345,6 @@ impl ShardExecution {
                     self.socket.retire_transport(*address);
                     self.retiring.insert(*connection, removed);
                 }
-            }
-            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin,
-            } => {
-                self.runtime.install_track(*publication_id, *origin);
-            }
-            crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
-                debug_assert!(
-                    self.runtime
-                        .track_handle(*publication_id)
-                        .is_none_or(|handle| self.runtime.fabric_plan(handle).is_none()),
-                    "track plan removal must precede runtime retirement"
-                );
-                self.runtime.retire_track(*publication_id);
             }
         }
     }
@@ -403,14 +365,6 @@ impl ShardExecution {
             &mut self.events,
         );
         true
-    }
-
-    pub(super) fn apply_plan(&mut self, operation: &crate::shard_update::TrackPlanUpdate) -> usize {
-        let Some(track_handle) = self.runtime.track_handle(operation.publication_id) else {
-            return 0;
-        };
-        self.runtime.apply_fabric_plan(track_handle, operation.plan);
-        1
     }
 
     pub(super) fn apply_fabric_interests(
@@ -619,47 +573,6 @@ mod wrong_owner_tests {
         buf.extend_from_slice(value);
         buf.resize(buf.len() + (padded - value.len()), 0);
         buf
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_view_delta_is_applied_as_one_consistent_state_transition() {
-        let shard = ShardId::new(0);
-        let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-        let publication_id = crate::entity::ConnectionId::new()
-            .fixture_publication(crate::entity::TrackKind::Audio, "consistent");
-        let route = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 7), 1);
-
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
-            },
-        );
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                publication_id,
-            },
-        );
-        let plans = vec![crate::shard_update::TrackPlanUpdate {
-            publication_id,
-            plan: Some(crate::shard_update::TrackPlan::default()),
-        }];
-        writer.stage_plans(1, plans);
-        assert_eq!(writer.publish(), Some(1));
-
-        assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.entry(route).is_some());
-        let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
-        assert!(core.execution.runtime.fabric_plan(track_handle).is_some());
     }
 
     #[test]
@@ -1086,33 +999,8 @@ mod wrong_owner_tests {
         });
     }
 
-    #[cfg(debug_assertions)]
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    #[should_panic(expected = "track plan removal must precede runtime retirement")]
-    async fn runtime_retirement_rejects_a_live_plan() {
-        let shard = ShardId::new(0);
-        let (_, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-        let publication_id = crate::entity::ConnectionId::new()
-            .fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        core.execution.runtime.install_track(publication_id, None);
-        core.execution
-            .apply_plan(&crate::shard_update::TrackPlanUpdate {
-                publication_id,
-                plan: Some(crate::shard_update::TrackPlan::default()),
-            });
-        core.execution.apply_lifecycle_op(
-            &crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
-        );
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn route_retirement_waits_for_the_bounded_plan_cursor() {
+    async fn grant_cutoff_waits_for_the_bounded_interest_cursor() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
@@ -1121,47 +1009,29 @@ mod wrong_owner_tests {
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,
         );
-        let route = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 8), 1);
         let connection = crate::entity::ConnectionId::new();
-        let track_ids = (0..=crate::shard::worker::SHARD_PLAN_OPERATION_BUDGET)
-            .map(|index| {
-                connection.fixture_publication(crate::entity::TrackKind::Audio, &index.to_string())
-            })
-            .collect::<Vec<_>>();
-        for publication_id in &track_ids {
-            writer.stage(
+        let publication = connection.fixture_publication(crate::entity::TrackKind::Audio, "audio");
+        for _ in 0..=crate::shard::worker::INTEREST_BUDGET {
+            let mut grants = crate::route::fabric::subscriber::Interests::default();
+            grants.replace(
+                publication,
+                &std::collections::BTreeSet::from([connection.into()]),
+            );
+            let withdrawn = grants.replace(publication, &Default::default());
+            writer.stage_interests(
                 1,
-                crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                    publication_id: *publication_id,
-                    origin: Some(connection),
+                crate::shard_update::FabricInterests {
+                    publication,
+                    revoke: withdrawn.closed,
+                    subscribe: Vec::new(),
+                    cutoff: None,
                 },
             );
         }
-        let plans = track_ids
-            .iter()
-            .map(|publication_id| crate::shard_update::TrackPlanUpdate {
-                publication_id: *publication_id,
-                plan: Some(crate::shard_update::TrackPlan::default()),
-            })
-            .collect();
-
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                publication_id: track_ids[0],
-            },
-        );
-        writer.stage_plans(1, plans);
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
-        );
         let mut retirement = writer.stage_cutoff(1);
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
-        assert!(core.execution.runtime.routes.entry(route).is_some());
         assert!(matches!(
             retirement.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -1180,7 +1050,6 @@ mod wrong_owner_tests {
         ));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.entry(route).is_none());
         assert_eq!(retirement.try_recv(), Ok(()));
         assert!(matches!(
             cutoff.try_recv(),
@@ -1188,59 +1057,5 @@ mod wrong_owner_tests {
         ));
         assert_eq!(core.apply_updates(1), 1);
         assert_eq!(cutoff.await, Ok(()));
-
-        writer.stage(
-            3,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                publication_id: track_ids[0],
-            },
-        );
-        writer.stage_plans(
-            3,
-            track_ids
-                .iter()
-                .map(|publication_id| crate::shard_update::TrackPlanUpdate {
-                    publication_id: *publication_id,
-                    plan: None,
-                })
-                .collect(),
-        );
-        writer.stage(
-            3,
-            crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
-        );
-        for publication_id in &track_ids {
-            writer.stage(
-                3,
-                crate::shard_update::ShardUpdateOp::RemoveTrackRuntime {
-                    publication_id: *publication_id,
-                },
-            );
-        }
-        assert_eq!(writer.publish(), Some(3));
-        assert_eq!(core.apply_updates(1), 0);
-        assert_eq!(
-            track_ids
-                .iter()
-                .filter_map(|id| core.execution.runtime.track_handle(*id))
-                .filter(|&track| core.execution.runtime.fabric_plan(track).is_some())
-                .count(),
-            1
-        );
-        assert!(core.execution.runtime.routes.entry(route).is_some());
-        assert!(
-            track_ids
-                .iter()
-                .all(|id| core.execution.runtime.track_handle(*id).is_some())
-        );
-
-        assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.entry(route).is_none());
-        assert!(
-            track_ids
-                .iter()
-                .all(|id| core.execution.runtime.track_handle(*id).is_none())
-        );
     }
 }

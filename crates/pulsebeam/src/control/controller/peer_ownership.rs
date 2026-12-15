@@ -579,15 +579,15 @@ impl ControllerActor {
         // A publication key is globally unique. Remove precisely the observed
         // raw ingress before presenting that encoder under the delegated label.
         for (publisher, raw) in rehome {
-            if let Some(outcome) =
-                self.lifecycle
-                    .unpublish(publisher, raw.id, &self.core.registry, now)
+            if let Some(outcome) = self
+                .lifecycle
+                .unpublish(publisher, raw.id, &self.core.registry)
             {
                 self.publish_track_lifecycle(outcome);
                 self.notify_scoped_source_changed(&raw);
             }
         }
-        self.apply_peer_source_image(endpoint, install, now);
+        self.apply_peer_source_image(endpoint, install);
     }
 
     fn selected_encoder(
@@ -782,7 +782,6 @@ impl ControllerActor {
         &mut self,
         endpoint: EndpointKey,
         install: Vec<(crate::track::Track, NetworkId)>,
-        now: Instant,
     ) {
         let current: Vec<_> = self
             .lifecycle
@@ -803,7 +802,7 @@ impl ControllerActor {
                 .any(|(track, network)| same(meta, *peer, track, *network))
                 && let Some(outcome) =
                     self.lifecycle
-                        .unpublish(endpoint, meta.id, &self.core.registry, now)
+                        .unpublish(endpoint, meta.id, &self.core.registry)
             {
                 self.publish_track_lifecycle(outcome);
                 self.notify_scoped_source_changed(meta);
@@ -819,7 +818,7 @@ impl ControllerActor {
             let meta = track.meta().clone();
             if let Some(outcome) =
                 self.lifecycle
-                    .publish_ingress(track, network, &self.core.registry, now)
+                    .publish_ingress(track, network, &self.core.registry)
             {
                 self.publish_track_lifecycle(outcome);
                 self.notify_scoped_source_changed(&meta);

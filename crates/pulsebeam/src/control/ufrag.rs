@@ -29,8 +29,7 @@ pub(crate) fn test_credentials() -> IceCredentials {
 /// - **route**        32 bits → the client's ICE association, `shard(12) | slot(20)`
 /// - **epoch**        16 bits → the route's incarnation
 ///
-/// The ufrag carries no identity at all — [`RouteId`] already encodes the
-/// shard, so a separate `shard_id` field would be two sources of truth for
+/// The [`TransportRoute`] already identifies the socket owner. Adding a second field would give
 /// the same fact. `ParticipantId` doesn't appear here either: it is a
 /// control-plane name that signaling uses to recognise the same person
 /// across a reconnect, but the route and the participant's key are minted

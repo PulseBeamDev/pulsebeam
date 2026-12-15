@@ -1,353 +1,71 @@
-# Routing
+# Packet routing
 
-## The model
+A packet follows an installed publication and subscriber grant. The controller
+resolves names, permissions and subscription intent when these change. Packet
+processing does not look up a room, a route to another worker or a service's
+current placement.
 
-This document specifies the currently implemented node-local compiled routing
-contract. The proposed **cross-node authority and room topology** are defined
-in [cluster.md](cluster.md); an execution `Shard` is not a node-owned `RoomShard`.
+## Install a publication and its subscribers
 
+1. The controller admits a track for a specific publisher connection in a
+   project and room. The catalog revision at admission identifies this
+   publication lifetime inside the node. Later catalog changes do not change
+   that lifetime.
+2. A selector can produce a candidate without activating a subscription.
+   The controller reconciles active, authorized receivers with existing grants.
+   An unchanged receiver keeps its grant. Withdrawal closes that grant before
+   queued changes reach the endpoint.
+3. The publishing endpoint reports the installed encoding and its Fabric source.
+   For a peer import, Link supplies the source for an authenticated receive
+   window. A transit demand can retain the import without granting any local
+   viewer access.
+4. The receiving endpoint installs the source, its sink and the exact grant
+   together. WHEP can take a whole base encoding. A selected receiver needs
+   dependency evidence for its target.
 
-The controller is a compiler. A shard is a packet executor.
+See [control/lifecycle.rs](../src/control/lifecycle.rs) for reconciliation and
+[fabric.rs](../src/fabric.rs) for match admission. A change names the affected
+connection and publication lifetime. A later publication cannot inherit a
+queued withdrawal just because a key or SSRC matches.
 
-The controller owns semantic state: rooms, participants, published tracks and
-subscriptions. It resolves that state into stable participant identities,
-route addresses and one forwarding plan per resident track. The destination
-shard resolves participant identities to its own handles while installing the
-plan, then executes it without evaluating room policy, subscription selectors
-or media kind.
+## Follow a packet
 
-```text
-                         control plane
+The socket owner classifies input and offers it to the endpoint inbox.
+The endpoint authenticates and normalizes RTP, including repair, before
+publishing an immutable packet. The publication actor owns history and the
+fanout cursor. A match installed after the actor first observed a packet cannot
+receive it. A blocked sink can lose its copy without blocking other viewers.
 
-  publish Track ─┐
-                 ├─► indexed topology ─► reconcile one Track
-  subscribe ─────┘                              │
-                                               ▼
-                           per-shard ordered generation
-                  lifecycle + participant effects + interests + routes
-                                               │
-                 ┌─────────────────────────────┼─────────────────────────┐
-                 ▼                             ▼                         ▼
-              shard 0                       shard 1                   shard 2
+Each output applies its own selection, sequence projection, extension layout
+and admission budget. The writer checks authority again at submission.
+Admission is not a successful write, and a write is not proof of application
+delivery. Repair uses the emitted position and its original source, not the
+current occupant of a reused binding.
 
-
-                           data plane
-
-  packet + TrackHandle
-          │
-          ▼
-  Fabric publication { local subscriptions, remote routes, refresh capability }
-          │
-          ├─► local ParticipantHandle ─► participant
-          │
-          └─► one envelope per destination shard
-                                      │
-                                      ▼
-                            TrackHandle
-                                      │
-                                      ▼
-                              destination TrackHandle
-                                      │
-                                      ▼
-                        destination-local Fabric publication
-```
-
-The invariant is:
-
-> Routing is unified at Track and Participant level. Audio, video and data may
-> have different publication and subscription policy, but they do not have
-> different shard routing machinery.
-
-## Publish Track, subscribe Track
-
-Every routable publication has one `TrackAncestry`:
-
-```text
-TrackAncestry = RoomId + publisher ParticipantId + TrackId
-```
-
-`TrackKind` remains semantic information for signaling and participant-local
-processing. The control plane uses it to select tracks; it is not compiled into
-a shard route action or a forwarding-plan variant.
-
-Subscriptions are selectors over the same track catalog:
-
-```text
-TrackSelector {
-    track:     exact | any
-    publisher: exact | any
-    kind:      exact | any
-    label:     exact | any
-}
-```
-
-The room is the enclosing catalog, not a selector field. A selector can only
-match publications in that room, so cross-room matching is impossible by
-construction. Constraints are conjunctive and use the same indexed matcher for
-every media kind.
-
-Matching and activation are separate relations:
-
-```text
-room-local Track catalog
-        │ selector matching
-        ▼
-participant candidates
-        │ all-matches policy or participant allocator
-        ▼
-active participant ↔ Track bindings
-        │ compile
-        ▼
-TrackPlan
-```
-
-This expresses the current policies without creating separate selector or
-routing systems:
-
-- audio receivers select `kind = Audio` and activate every match;
-- data receivers subscribe by a topic label, optionally restricted to one
-  publisher, with `kind = Data`, and activate every match;
-- video receivers select `kind = Video`; every match becomes a candidate, while
-  each participant's allocator chooses which tracks and layers its negotiated
-  slots actively consume.
-
-An audio wildcard cannot match a data publication because the selector includes
-`TrackKind::Audio`. A data topic selector cannot accidentally match audio or
-video because only data publications carry a matching publication label.
-
-Selectors belong entirely to the controller. A shard never sees a wildcard,
-topic or room id while forwarding a packet. Stable IDs cross shard boundaries
-only to resolve or validate shard-local handles.
-
-## The unified compiled plan
-
-For each track, the controller groups candidates and active bindings by their
-owning shard. It reserves a `TrackPlacement` containing `TrackId` plus
-`NodeRouteAddress` on every required shard. The destination shard allocates its
-own `TrackHandle` when the runtime becomes resident. A candidate-only placement
-remains dormant: it has no handle, forward route, runtime, plan or origin remote
-entry. Those are installed only while the shard has at least one active binding.
-
-The controller sends authorized subscription additions and revocations by
-`ConnectionId`, independently of the route plan. Fabric resolves those IDs
-into local subscription lifetimes on the publication. Cross-shard ingress
-only authorizes lifetimes present at its exact source installation. Revoking
-and re-adding the same recipient creates a new lifetime.
-
-The route plan supplies one forward route per destination shard, not one per
-remote participant. Fabric on the destination shard performs the local fanout.
-The destination resolves each address and epoch to a local `TrackHandle`.
-Only peer imports need a receive authorization. It becomes usable after the
-destination acknowledges installation for that publication, room and peer.
-
-The participant boundary owns the remaining semantics. A routed packet is
-delivered as a track packet plus `TrackHandle`. Participant-local state maps that
-handle to negotiated audio/video slots or data channels and performs allocation,
-codec handling and reliability work. The shard does not need those decisions
-to fan out the track.
-
-## Forwarding
-
-### Local origin
-
-When a participant emits a packet, the shard pipeline already carries its
-compiled `TrackHandle`. It resolves the track plan, offers the packet to local
-subscribers, and sends any compiled same-node copies to the destination shards.
-The receiving shard validates the publication against its installed route.
-
-### Network arrival
-
-Forward network packets require an explicitly selected Fabric association and
-an acknowledged receive binding that accepts the publication's full emission
-set. The authenticated association and route label select the installed
-children. An eligible compiled relay may forward the image again if its hop
-budget permits. Repair-only receives are separately bound to an acknowledged
-request and an exact branch; they are not live fanout routes.
-
-### Refresh requests
-
-An installed subscriber requests refresh for a live encoding. The publisher
-coalesces requests for that encoding. On a peer hop, authenticated RTCP PLI
-names the primary SSRC of the installed send window. A relay resolves that
-window to the exact upstream binding, including on protected transit paths.
-Retiring either binding fences requests still waiting for submission.
-
-## Publishing plans to shards
-
-Routing plans are not shared-memory snapshots. The controller sends owned
-`ShardUpdate` values through a bounded mailbox. Each update has a strictly
-increasing generation and contains three kinds of work:
-
-```text
-ShardUpdate {
-    participant_effects
-    lifecycle
-    plans
-}
-```
-
-Application is ordered for safety:
-
-1. insert participants and install new transports, track runtimes and routes;
-2. apply participant effects;
-3. replace or remove track plans in bounded chunks;
-4. retire old routes, transports, participants and track runtimes;
-5. advance the shard generation.
-
-This is an ordered generation transaction, not an atomic whole-shard swap.
-Plan entries may become visible incrementally. Installs happen before any plan
-can reference them, and retirements happen only after the plan phase, so a
-partially applied generation can drop a racing packet but cannot reinterpret it
-as another participant or route incarnation.
-
-The controller never waits for the packet path. If the update mailbox is full,
-the writer retains ordered generations in its own backlog and retries. The
-shard applies only a bounded amount of plan work per tick. Forwarding never
-takes a control-plane lock, waits for a generation or helps compile topology.
-
-Large lifecycle batches must remain exceptional. Plan replacement is chunked,
-but lifecycle operations in one update are currently applied as a batch; a
-change that can generate an unbounded lifecycle vector must split it before
-publication or extend the shard's lifecycle cursor. This is a forwarding-tail
-requirement, not merely a control-plane throughput concern.
-
-## Complexity contracts
-
-Let:
-
-- `M` be the number of subscriptions matching one track;
-- `L` be the number of local recipients in a resident plan;
-- `D` be the number of remote destination shards for the origin plan;
-- `C` be the number of plan entries changed by one topology event.
-
-The forwarding path is:
-
-| Operation | Cost | Reason |
-| --- | ---: | --- |
-| resolve `TrackHandle` | O(1) | dense slot-map lookup |
-| resolve route and epoch | O(1) | dense route-table index |
-| local fanout | O(L) | one delivery per required recipient |
-| remote fanout | O(D) | one copy per required destination shard |
-| topology interpretation | O(0) | absent from the shard hot path |
-
-`O(L + D)` is output-sensitive and unavoidable: forwarding to a recipient or a
-destination requires producing that output. Work unrelated to the track's
-actual fanout is not allowed on this path.
-
-The control plane uses room-local hash indexes for exact track ids, publishers,
-kinds and publication labels. Matching a known track is expected O(M), plus the
-work required to compile and materialize its candidates and active bindings.
-Reason sets deduplicate overlapping subscriptions. Route and track-key
-allocation are amortized O(1).
-
-An operation may enumerate a room only when the requested result itself is
-room-wide, such as applying a new kind selector to existing publications.
-Global scans whose output is not global are defects. In particular, cleanup and
-secondary indexes must evolve so track removal, subscription removal and
-destination allocation do not scan all rooms, all subscriptions or all
-allocations as the node grows.
-
-On the shard, applying C plan changes costs O(C) in total and is spread across
-ticks. Lifecycle work has the batching caveat above. The latency requirement is
-not that churn completes in O(1); it is that churn cannot monopolize a shard
-long enough to damage forwarding P99.99 residence time.
-
-The retired shard microbenchmark is intentionally not a routing benchmark.
-Forwarding performance must be measured through a production node and real
-agents, including socket, signaling, negotiation, delivery validation, and
-route churn. Those measurements are informational and environment-dependent;
-their setup and delivery checks are correctness failures.
+An endpoint or publication can move between workers. Its inbox, pending work
+and deadlines move with the service. Socket affinity does not move with it.
 
 ## Addresses and stale-route safety
 
-Stable names are control-plane identities. Packets use compiled addresses.
+The ICE username fragment identifies the socket owner and a private transport
+slot with an epoch. This is a transport coordinate, not a publication identity.
+The demultiplexer checks the installed epoch. The allocator quarantines retired
+slots before reuse.
 
-```text
-31                    20 19                     0
-+-----------------------+------------------------+
-| shard: 12 bits        | slot: 20 bits          |
-+-----------------------+------------------------+
-```
+UDP affinity includes both the source and destination address. A batch that
+lands on another socket owner can be forwarded to the owning inbox.
+Authentication of a flow must still refer to the installed connection.
+ICE-TCP hands off the accepted stream once. The socket owner retains the
+framing cursor across partial writes.
 
-The packed layout supports 4096 shard ids and 1,048,576 slots per shard. Two
-semantic route families wrap it and use separate allocator namespaces:
+See [route.rs](../src/route.rs) and [shard/demux.rs](../src/shard/demux.rs).
 
-- `NodeTransportAddress = TransportRoute + epoch` addresses client ICE, DTLS and
-  SRTP state;
-- `NodeRouteAddress = RouteId + epoch` addresses a forwarded track
-  endpoint.
+## Peer boundaries
 
-The types are intentionally not interchangeable even though their packed bits
-match.
+A peer window binds a source and direction to a live association. Link exports
+projected RTP and imports authenticated packets as a publisher. A relay must
+hold both the ingress authority and its own outgoing grant. Replacing a
+parent cannot renew the authority of packets already held for that parent.
 
-Every live address includes a 16-bit epoch. A destination accepts a handle only
-when both slot and epoch match. Retired slots are quarantined before reuse, and
-their epoch advances when reused. A delayed packet therefore fails closed
-instead of reaching the next occupant. A route never changes shard; migration
-allocates a new handle and retires the old one.
-
-Endpoint routes are allocated by the control plane from the destination
-shard's namespace. The destination owns the table entry and packet accounting.
-The shard does not allocate routes or ask for one while processing a packet.
-
-## Client ingress
-
-The transport route is encoded in the ICE ufrag. A first STUN packet or a flow
-miss may land on an admitting shard selected by `SO_REUSEPORT`; userspace
-decodes the ufrag and forwards the packet once to the transport owner when
-needed. The owner still performs ICE, DTLS and SRTP authentication. A ufrag is
-a steering hint, not a credential.
-
-After authentication, the controller installs a 5-tuple-to-shard entry in the
-eBPF `FLOWS` map when eBPF steering is available. Established packets then land
-on the owner directly. If the eBPF object is unavailable, the userspace path
-remains authoritative and correct.
-
-The owner reports authentication with the shard that admitted the flow. The
-controller installs kernel affinity and sends that admitting shard an explicit
-authentication command so its userspace demux cache protects the established
-entry. NAT rebinding returns through the same STUN bootstrap path. ICE-TCP uses
-the ufrag to hand the whole accepted connection to its owner once.
-
-## Link wire boundaries
-
-Same-node transfers use typed messages in bounded shard mailboxes. Network
-forwarding carries one Fabric image per protected datagram. There is no
-normalized media or DATA envelope on a network peer and no decoder fallback.
-Provisioned and enrolled peers use DTLS-SRTP. The small ownership lane uses
-SRTCP APP; regional stream control uses TLS.
-
-## Invariants
-
-A change that breaks one of these is an architectural regression even when its
-tests pass:
-
-1. The controller owns rooms, track identities, selectors and placement.
-2. The shard routes only by `TrackHandle`, `ParticipantHandle` and node route address.
-3. Every track kind uses the same forwarding plan.
-4. A plan contains exact outputs, never selectors or stable application ids.
-5. A remote origin sends one copy per destination shard; that shard performs
-   local fanout and never forwards the packet again.
-6. Forwarding does no control-plane work, blocking or shared mutable access.
-7. Plan application is bounded; installs precede plans and retirements follow
-   them.
-8. Transport and endpoint routes use separate namespaces.
-9. Every route reference carries an epoch and the destination validates it.
-10. A route never changes shard; migration mints a new route.
-11. The packed route and envelope offsets are shared by production and
-    simulation implementations.
-12. Any O(N) control-plane operation is output-sensitive or has an explicit,
-    documented reason.
-
-## Code map
-
-- `control/topology.rs` owns track identities, selectors and indexed matching.
-- `control/controller.rs` reconciles a track and compiles per-shard plans.
-- `shard_update.rs` defines the unified plan and ordered update message.
-- `shard/core.rs` applies updates and owns the packet loop.
-- `shard/router.rs` executes local and remote track forwarding.
-- `route.rs` resolves node-local routes and checks epochs.
-- `participant` owns audio/video/data interpretation after track delivery.
-
-The wire constants in code are authoritative. The invariants in this document
-are the architecture; a disagreement there must be resolved deliberately.
+Media uses SRTP. Feedback and small peer control messages use SRTCP.
+Regional stream control uses TLS. Local handles never cross the network.

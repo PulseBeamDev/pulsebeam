@@ -8,8 +8,6 @@ use crate::{
 
 use super::wan_source::WanSourceWindow;
 
-pub(in crate::control) const SHARD: crate::id::ShardId = crate::id::ShardId::new(0);
-
 pub(in crate::control) struct Advertisement {
     pub(in crate::control) source: WanSourceWindow,
     pub(in crate::control) endpoint: (EndpointKey, EndpointFact),

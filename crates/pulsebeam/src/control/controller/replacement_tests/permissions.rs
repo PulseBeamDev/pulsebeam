@@ -547,7 +547,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                     selector,
                     selection,
                     &actor.core.registry,
-                    now
                 )
                 .is_empty()
         );
@@ -562,7 +561,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
     for (index, track) in sources.iter().enumerate() {
         let outcome = actor
             .lifecycle
-            .publish(track.clone(), &actor.core.registry, now)
+            .publish(track.clone(), &actor.core.registry)
             .unwrap();
         let effects = subscriber_effects(&outcome, subscriber);
         assert_eq!(
@@ -580,7 +579,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         if index >= 2 {
             assert!(outcome.operations.iter().all(|operation| match operation {
                 TrackLifecycleOperation::Update { shard, .. }
-                | TrackLifecycleOperation::Plans { shard, .. }
                 | TrackLifecycleOperation::Interests { shard, .. }
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),
@@ -608,11 +606,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .as_ref(),
         Some(&lease)
     );
-    let removed = actor.lifecycle.reconcile(
-        TrackAncestry::from_track(&sources[1]),
-        &actor.core.registry,
-        now,
-    );
+    let removed = actor
+        .lifecycle
+        .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
     let effects = subscriber_effects(&removed, subscriber);
     let cutoff = effects
         .iter()
@@ -623,11 +619,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         .position(|effect| matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. }))
         .unwrap();
     assert!(cutoff < removal);
-    let preserved = actor.lifecycle.reconcile(
-        TrackAncestry::from_track(&sources[0]),
-        &actor.core.registry,
-        now,
-    );
+    let preserved = actor
+        .lifecycle
+        .reconcile(TrackAncestry::from_track(&sources[0]), &actor.core.registry);
     assert!(subscriber_effects(&preserved, subscriber).is_empty());
     let denied = actor.lifecycle.activate(
         ProjectRoomKey::fixture(room),
@@ -638,7 +632,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             participant: subscriber,
         },
         &actor.core.registry,
-        now,
     );
     assert!(subscriber_effects(&denied, subscriber).is_empty());
     lease.permissions = permissions(
@@ -662,11 +655,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .as_ref(),
         Some(&lease)
     );
-    let restored = actor.lifecycle.reconcile(
-        TrackAncestry::from_track(&sources[1]),
-        &actor.core.registry,
-        now,
-    );
+    let restored = actor
+        .lifecycle
+        .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
     let effects = subscriber_effects(&restored, subscriber);
     assert!(
         effects

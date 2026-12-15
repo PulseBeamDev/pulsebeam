@@ -14,7 +14,7 @@ use crate::{
         controller::{
             ControllerActor,
             ownership::observations::PublicationFact,
-            peer_ownership::relay::{self, wan_source::WanSourceWindow, wan_transit},
+            peer_ownership::relay::{self, wan_source::WanSourceWindow},
         },
         link::{
             Links as MediaLinks,
@@ -318,16 +318,14 @@ impl Receives {
                 .into_iter()
                 .flat_map(Demand::receivers)
                 .collect::<HashSet<ConnectionId>>();
-            let transit = (!children.is_empty()).then_some(wan_transit::SHARD);
             // Keep the same authority while the signed publisher changes paths.
             let canonical = old.as_ref().map_or(upstream.network, |old| old.canonical);
             if let Some(outcome) = actor.lifecycle.reconcile_routed_ingress(
                 track,
                 canonical,
                 receivers,
-                transit,
+                !children.is_empty(),
                 &actor.core.registry,
-                now,
             ) {
                 actor.publish_track_lifecycle(outcome);
                 actor.notify_scoped_source_changed(&meta);
@@ -498,7 +496,7 @@ fn retire(
     if let Some(outcome) =
         actor
             .lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &actor.core.registry, now)
+            .withdraw_routed_ingress(endpoint, publication, &actor.core.registry)
     {
         actor.publish_track_lifecycle(outcome);
         if let Some(meta) = meta {

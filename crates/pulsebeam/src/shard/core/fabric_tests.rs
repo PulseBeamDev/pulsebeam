@@ -346,12 +346,6 @@ impl DirectRtpFixture {
                     source: self.source.clone(),
                 });
         }
-        assert!(
-            self.execution
-                .runtime
-                .track_handle(self.publication)
-                .is_none()
-        );
     }
 
     pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
@@ -661,7 +655,6 @@ impl FabricRtpFixture {
         let mut driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
         let observer = self.cross_shard.as_ref().map(|_| {
-            assert!(self.execution.runtime.track_handle(publication).is_none());
             let id = ConnectionId::new();
             let (sink, subscriber) = control.subscriber(id, None).unwrap();
             control
@@ -756,13 +749,6 @@ impl FabricRtpFixture {
         assert_eq!(
             sample(anchor, now + std::time::Duration::from_secs(1)),
             None
-        );
-    }
-
-    pub(crate) fn assert_no_shadow_track(&self, publication: PublicationKey) {
-        assert!(
-            self.execution.runtime.track_handle(publication).is_none(),
-            "SCTP source admission must not install a shadow track"
         );
     }
 
