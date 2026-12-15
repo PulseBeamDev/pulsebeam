@@ -1502,6 +1502,16 @@ impl Connection {
             .note_source_admission(output, publication, encoding, target);
     }
 
+    pub(super) fn restore_repair(
+        &mut self,
+        now: Instant,
+        miss: pulsebeam_rtc::RepairMiss,
+        payload: &[u8],
+    ) {
+        self.advance_rtc_clock(now, now);
+        self.transport.restore_repair(miss, payload);
+    }
+
     pub(crate) fn queue_bound_fabric_rtp(
         &mut self,
         mid: Mid,
@@ -1901,6 +1911,16 @@ impl Connection {
                 }
                 self.native_rtp_ended(ssrc);
                 self.transport.retire_encoding(ssrc);
+            }
+            Event::RepairMiss(miss) => {
+                if self.fabric_io_authorized()
+                    && let Some(inbox) = &self.direct_rtp
+                    && let Some(authority) = inbox.authority(miss.scope())
+                    && authority.is_live_at(native_data::unix_now())
+                    && self.direct_native_rtp_active(authority)
+                {
+                    inbox.request_repair(miss);
+                }
             }
             Event::ScopedKeyframeRequested { scope } => {
                 if self.fabric_io_authorized() {

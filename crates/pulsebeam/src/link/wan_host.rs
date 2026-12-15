@@ -34,12 +34,14 @@ use crate::{
 
 mod egress;
 mod installation;
+#[cfg(test)]
+pub(crate) use installation::ReceiveGate;
 mod service;
 #[cfg(test)]
 pub(crate) use egress::{ParentSend, SendFixture};
 pub(crate) use egress::{PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx};
 pub(crate) use installation::{
-    ChildInstall, Commands, LiveBinding, LiveTarget, ReceiveCommand, RefreshPort,
+    ChildInstall, Commands, LiveBinding, LiveTarget, ReceiveCommand, RefreshPort, ReturnPath,
 };
 use installation::{Command, Pending};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
@@ -83,7 +85,7 @@ impl From<wan::Error> for Error {
 
 struct Destination {
     input: LiveInput,
-    cutoff: pulsebeam_link::BindingCutoff,
+    path: ReturnPath,
     address: Option<crate::route::NodeRouteAddress>,
 }
 
@@ -128,11 +130,22 @@ struct LiveReceive {
     repair: Option<ReceiveRepair>,
 }
 
+struct Waiter {
+    cutoff: pulsebeam_link::BindingCutoff,
+    target: egress::RepairTarget,
+}
+
+impl Waiter {
+    fn live(&self, now: Instant) -> bool {
+        self.cutoff.is_live() && self.target.live(now)
+    }
+}
+
 struct ReceiveRepair {
     alias: NonZeroU32,
     bounds: Option<(u64, u64)>,
     schedule: NackSchedule,
-    waiters: Vec<(u64, egress::Waiter)>,
+    waiters: Vec<(u64, Waiter)>,
 }
 
 impl ReceiveRepair {
@@ -156,7 +169,7 @@ impl ReceiveRepair {
         now: Instant,
         position: u64,
         expires: std::time::Instant,
-        waiter: egress::Waiter,
+        waiter: Waiter,
     ) -> bool {
         let Some((first, highest)) = self.bounds else {
             return false;
@@ -170,11 +183,9 @@ impl ReceiveRepair {
         {
             return false;
         }
-        if !self
-            .waiters
-            .iter()
-            .any(|(input, pending)| *input == position && pending.same_output(&waiter))
-        {
+        if !self.waiters.iter().any(|(input, pending)| {
+            *input == position && pending.target.same_output(&waiter.target)
+        }) {
             self.waiters.push((position, waiter));
         }
         true
@@ -188,14 +199,21 @@ impl ReceiveRepair {
         })
     }
 
-    fn return_repair(&mut self, now: Instant, position: u64, packet: &OwnedPacket) -> bool {
+    fn return_repair(
+        &mut self,
+        now: Instant,
+        position: u64,
+        packet: &crate::fabric::SharedPacket,
+    ) -> bool {
         let mut requested = false;
         self.waiters.retain(|(input, waiter)| {
             if *input != position {
                 return true;
             }
             requested = true;
-            waiter.submit(now, packet);
+            if waiter.cutoff.is_live() {
+                waiter.target.submit(now, packet);
+            }
             false
         });
         requested
@@ -333,11 +351,11 @@ impl WanHost {
             || destinations.len() > MAX_BRANCHES
             || destinations.iter().enumerate().any(|(i, destination)| {
                 destination.input != first
-                    || !destination.cutoff.is_live()
+                    || !destination.path.cutoff.is_live()
                     || (destination.address.is_none() && (!protected || destinations.len() != 1))
                     || destinations.iter().take(i).any(|earlier| {
                         earlier.address == destination.address
-                            || earlier.cutoff.id() == destination.cutoff.id()
+                            || earlier.path.cutoff.id() == destination.path.cutoff.id()
                     })
             })
         {
@@ -497,23 +515,27 @@ impl WanHost {
 
     fn feedback_route(
         receives: &mut BTreeMap<NonZeroU32, LiveReceive>,
-        input: LiveInput,
+        primary: NonZeroU32,
         binding: pulsebeam_link::BindingId,
+        matches: impl Fn(LiveInput) -> bool,
     ) -> Option<&mut LiveReceive> {
-        let window = input.window;
-        receives.get_mut(&window.ssrc()).filter(|route| {
-            route.window.descriptor() == window
-                && route.destinations.iter().any(|destination| {
-                    destination.input == input
-                        && destination.cutoff.is_live()
-                        && destination.cutoff.id() == binding
-                })
+        receives.get_mut(&primary).filter(|route| {
+            route.destinations.iter().any(|destination| {
+                destination.path.cutoff.id() == binding
+                    && destination.path.cutoff.is_live()
+                    && destination.input.window == route.window.descriptor()
+                    && matches(destination.input)
+            })
         })
     }
 
     fn send_pli(&mut self, now: Instant, request: installation::Pli) {
-        let Some(route) = Self::feedback_route(&mut self.receives, request.input, request.binding)
-        else {
+        let Some(route) = Self::feedback_route(
+            &mut self.receives,
+            request.input.window.ssrc(),
+            request.binding,
+            |input| input == request.input,
+        ) else {
             return;
         };
         if now.into_std() >= route.expires()
@@ -545,15 +567,20 @@ impl WanHost {
         if !miss.waiter.live(now) {
             return;
         }
-        if !miss.input.window.contains(miss.position) {
+        if !miss.window.contains(miss.position) {
             return;
         }
         #[cfg(feature = "sim")]
         let id = self.id;
-        let Some(route) = Self::feedback_route(&mut self.receives, miss.input, miss.binding) else {
+        let Some(route) = Self::feedback_route(
+            &mut self.receives,
+            miss.window.ssrc(),
+            miss.waiter.cutoff.id(),
+            |input| input.window == miss.window,
+        ) else {
             return;
         };
-        let expires = route.expires().min(miss.waiter.expires().into_std());
+        let expires = route.expires().min(miss.waiter.target.expires().into_std());
         if let Some(repair) = &mut route.repair
             && repair.request(now, miss.position, expires, miss.waiter)
         {
@@ -575,7 +602,7 @@ impl WanHost {
                     || route
                         .destinations
                         .iter()
-                        .all(|destination| !destination.cutoff.is_live())
+                        .all(|destination| !destination.path.cutoff.is_live())
                 {
                     return None;
                 }
@@ -853,9 +880,6 @@ impl WanHost {
         }
         if let Some(repair) = &mut route.repair {
             repair.observe(now.into_std(), image.position, image.expires);
-            if image.repaired && repair.return_repair(now, image.position, &packet) {
-                return;
-            }
         }
         if route.domain == InputDomain::Protected {
             tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, "protected media authenticated");
@@ -863,13 +887,17 @@ impl WanHost {
         let capture = route
             .timing
             .and_then(|timing| timing.capture_for(image.position, &packet));
-        let Some(destination) = route.destinations.iter().find(|dest| dest.cutoff.is_live()) else {
+        let Some(destination) = route
+            .destinations
+            .iter()
+            .find(|dest| dest.path.cutoff.is_live())
+        else {
             return;
         };
         if !image.repaired {
             route.publication.activate(
                 destination.input,
-                &destination.cutoff,
+                &destination.path.cutoff,
                 &route.deadline,
                 true,
             );
@@ -887,13 +915,21 @@ impl WanHost {
             domain: route.domain,
             ingress: destination.input.ingress,
             window: route.window.descriptor(),
-            cutoff: destination.cutoff.clone(),
+            path: destination.path.clone(),
             expires: deadline,
             capture,
         };
-        route.publication.owner.publisher().publish(
-            crate::fabric::Packet::imported(packet, image.position, arrival, parent).into(),
-        );
+        let packet =
+            crate::fabric::Packet::imported(packet, image.position, arrival, parent).into();
+        if image.repaired
+            && route
+                .repair
+                .as_mut()
+                .is_some_and(|repair| repair.return_repair(now, image.position, &packet))
+        {
+            return;
+        }
+        route.publication.owner.publisher().publish(packet);
         if let Some(activity) = &route.activity {
             activity.last.send_replace(Some(now));
         }
@@ -922,7 +958,7 @@ impl WanHost {
                 || route
                     .destinations
                     .iter()
-                    .all(|destination| !destination.cutoff.is_live())
+                    .all(|destination| !destination.path.cutoff.is_live())
             {
                 fence_receive(route);
                 self.driver.retire(route.window);
@@ -948,7 +984,7 @@ fn command_channel(
 
 fn fence_receive(route: &LiveReceive) {
     for destination in &route.destinations {
-        destination.cutoff.fence();
+        destination.path.cutoff.fence();
     }
 }
 

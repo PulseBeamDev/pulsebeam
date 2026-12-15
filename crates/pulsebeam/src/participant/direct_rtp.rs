@@ -45,7 +45,7 @@ pub(super) struct Parents {
 
 struct Receive {
     tag: NonZeroU64,
-    cutoff: pulsebeam_link::BindingCutoff,
+    path: crate::link::wan_host::ReturnPath,
     window: pulsebeam_core::fabric::wan::Window,
 }
 
@@ -62,11 +62,11 @@ impl Parents {
         let tag = if let Some(receive) = self
             .live
             .iter()
-            .find(|old| old.cutoff.id() == parent.cutoff.id())
+            .find(|old| old.path.cutoff.id() == parent.path.cutoff.id())
         {
             (receive.window == parent.window).then_some(receive.tag)?
         } else {
-            self.live.retain(|receive| receive.cutoff.is_live());
+            self.live.retain(|receive| receive.path.cutoff.is_live());
             if self.live.len() >= crate::route::fabric::local::MAX_BRANCHES {
                 return None;
             }
@@ -74,7 +74,7 @@ impl Parents {
             self.last = tag.get();
             self.live.push(Receive {
                 tag,
-                cutoff: parent.cutoff.clone(),
+                path: parent.path.clone(),
                 window: parent.window,
             });
             tag
@@ -84,15 +84,11 @@ impl Parents {
         Some(())
     }
 
-    fn get(
-        &self,
-        tag: NonZeroU64,
-        position: Option<u64>,
-    ) -> Option<&pulsebeam_link::BindingCutoff> {
+    fn get(&self, tag: NonZeroU64, position: Option<u64>) -> Option<&Receive> {
         let receive = self.live.iter().find(|receive| receive.tag == tag)?;
         position
             .is_none_or(|position| receive.window.contains(position))
-            .then_some(&receive.cutoff)
+            .then_some(receive)
     }
 }
 
@@ -340,10 +336,7 @@ impl Inbox {
         Some((scope(id), binding.output))
     }
 
-    fn resolve(
-        &self,
-        scope: MediaScope,
-    ) -> Option<(&Match, Option<&pulsebeam_link::BindingCutoff>)> {
+    fn resolve(&self, scope: MediaScope) -> Option<(&Match, Option<&Receive>)> {
         let binding = self.bindings.get(&direct_id(scope)?)?;
         let parent = if let Some(tag) = scope.provenance() {
             let Output::Media { parents, .. } = &binding.output else {
@@ -359,15 +352,28 @@ impl Inbox {
     pub(super) fn authority(&self, scope: MediaScope) -> Option<&Match> {
         let (authority, parent) = self.resolve(scope)?;
         parent
-            .is_none_or(pulsebeam_link::BindingCutoff::is_live)
+            .is_none_or(|receive| receive.path.cutoff.is_live())
             .then_some(authority)
+    }
+
+    pub(super) fn request_repair(&self, miss: pulsebeam_rtc::RepairMiss) {
+        if let Some((authority, Some(parent))) = self.resolve(miss.scope()) {
+            parent.path.request(
+                parent.window,
+                crate::fabric::ViewerRepair {
+                    miss,
+                    authority: authority.clone(),
+                    sink: self.sink.clone(),
+                },
+            );
+        }
     }
 
     pub(super) fn permit(&self, scope: MediaScope) -> Option<crate::fabric::WritePermit> {
         let (authority, parent) = self.resolve(scope)?;
         Some(crate::fabric::WritePermit {
             authority: authority.clone(),
-            parent: parent.cloned(),
+            parent: parent.map(|receive| receive.path.cutoff.clone()),
             expires: scope.expires(),
         })
     }
@@ -423,6 +429,17 @@ impl Inbox {
                     self.picture_deadline()
                         .map_or(arrival, |due| arrival.min(due)),
                 );
+            }
+            if let Some(miss) = delivery.repair {
+                if let Some((_, Some(parent))) = self.resolve(miss.scope())
+                    && delivery.packet.parent().is_some_and(|input| {
+                        input.path.cutoff.id() == parent.path.cutoff.id()
+                            && input.window == parent.window
+                    })
+                {
+                    owner.restore_repair(now, *miss, delivery.packet.image.payload());
+                }
+                continue;
             }
             // An old primary may fill a whole-stream hole, but cannot
             // re-enter selection against today's dependency context.

@@ -190,7 +190,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 },
                 expires: now + std::time::Duration::from_millis(50),
                 window,
-                cutoff,
+                path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
                 domain: crate::fabric::InputDomain::Full,
                 capture: None,
             },
@@ -218,7 +218,10 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     crate::fabric::turn(&mut actor);
     let delivered = inbox.try_receive().unwrap();
     assert_eq!(delivered.packet.position, position);
-    assert_eq!(delivered.packet.parent().unwrap().cutoff.id(), binding.id());
+    assert_eq!(
+        delivered.packet.parent().unwrap().path.cutoff.id(),
+        binding.id()
+    );
     assert!(inbox.try_receive().is_none());
     let next_ssrc = std::num::NonZeroU32::new(0x0200_0000).unwrap();
     let next_start = window.start() + pulsebeam_core::fabric::wan::WINDOW_SPAN;
@@ -271,7 +274,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let delivered = inbox.try_receive().unwrap();
     assert_eq!(delivered.packet.position, next_start + 1);
     assert_eq!(
-        delivered.packet.parent().unwrap().cutoff.id(),
+        delivered.packet.parent().unwrap().path.cutoff.id(),
         adjacent.id()
     );
     assert!(inbox.try_receive().is_none());

@@ -905,7 +905,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
                     .parent()
                     .is_some_and(|p| p.ingress == child.input.ingress
                         && p.window == window
-                        && p.cutoff.id() == cutoff.id())
+                        && p.path.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
                 && image
                     .image

@@ -45,7 +45,7 @@ impl Commands {
 
     pub(crate) fn import(&self, owner: crate::fabric::Import) -> BoundImport {
         BoundImport {
-            sender: owner.refresh().map(|_| self.sender.clone()),
+            sender: self.sender.clone(),
             owner,
         }
     }
@@ -107,23 +107,84 @@ impl Upstream {
                 .is_ok()
     }
 
-    pub(super) fn request(&self, position: u64, waiter: super::egress::Waiter) {
-        if self.cutoff.is_live() {
-            let _ = self
-                .sender
-                .try_send(Command::NackUpstream(Box::new(UpstreamMiss {
-                    input: self.input,
-                    binding: self.cutoff.id(),
-                    position,
-                    waiter,
-                })));
+    pub(super) fn request(&self, position: u64, waiter: super::egress::RepairTarget) {
+        UpstreamMiss::send(
+            &self.sender,
+            self.input.window,
+            &self.cutoff,
+            position,
+            waiter,
+        );
+    }
+}
+
+/// The same installation gate travels with the packet and its return path.
+/// A feedback request never looks up a publication's current parent.
+#[allow(
+    clippy::disallowed_types,
+    reason = "one immutable return path per staged receive binding"
+)]
+pub(crate) type ReturnPath = std::sync::Arc<ReceiveGate>;
+
+pub(crate) struct ReceiveGate {
+    pub cutoff: pulsebeam_link::BindingCutoff,
+    sender: Option<pulsebeam_queue::Sender<Command>>,
+}
+
+impl std::fmt::Debug for ReceiveGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cutoff.fmt(f)
+    }
+}
+
+impl ReceiveGate {
+    #[cfg(test)]
+    pub(crate) fn fixture(cutoff: pulsebeam_link::BindingCutoff) -> ReturnPath {
+        Self {
+            cutoff,
+            sender: None,
+        }
+        .into()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture(
+        cutoff: pulsebeam_link::BindingCutoff,
+    ) -> (ReturnPath, impl FnMut() -> Option<UpstreamMiss>) {
+        let (sender, mut receiver) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
+        (
+            Self {
+                cutoff,
+                sender: Some(sender),
+            }
+            .into(),
+            move || {
+                let Command::NackUpstream(miss) = receiver.try_recv().ok()? else {
+                    panic!("expected a repair request")
+                };
+                Some(*miss)
+            },
+        )
+    }
+
+    pub(crate) fn request(&self, window: Window, repair: crate::fabric::ViewerRepair) {
+        if let Some(sender) = &self.sender
+            && let Some(position) = repair.miss.scope().source_position()
+        {
+            UpstreamMiss::send(
+                sender,
+                window,
+                &self.cutoff,
+                position,
+                super::egress::RepairTarget::Viewer(repair),
+            );
         }
     }
 }
 
 pub(crate) struct BoundImport {
     pub(super) owner: crate::fabric::Import,
-    sender: Option<pulsebeam_queue::Sender<Command>>,
+    sender: pulsebeam_queue::Sender<Command>,
 }
 
 impl BoundImport {
@@ -138,7 +199,7 @@ impl BoundImport {
         deadline: &wan::LiveDeadline,
         observed: bool,
     ) {
-        let (Some(port), Some(sender)) = (self.owner.refresh(), &self.sender) else {
+        let Some(port) = self.owner.refresh() else {
             return;
         };
         // A prearmed window must carry a primary before taking over from a live parent.
@@ -150,7 +211,7 @@ impl BoundImport {
             port.0.rcu(|current| {
                 if cutoff.is_live() && current.as_deref().is_none_or(replaces) {
                     Some(std::sync::Arc::new(Upstream {
-                        sender: sender.clone(),
+                        sender: self.sender.clone(),
                         input,
                         cutoff: cutoff.clone(),
                         deadline: deadline.clone(),
@@ -209,10 +270,49 @@ pub(crate) struct Pli {
 }
 
 pub(crate) struct UpstreamMiss {
-    pub input: LiveInput,
-    pub binding: pulsebeam_link::BindingId,
+    pub window: Window,
     pub position: u64,
-    pub(super) waiter: super::egress::Waiter,
+    pub(super) waiter: super::Waiter,
+}
+
+impl UpstreamMiss {
+    #[cfg(test)]
+    pub(crate) fn respond(self, now: Instant, packet: &crate::fabric::SharedPacket) -> bool {
+        let parent = packet.parent().unwrap();
+        assert_eq!(parent.window, self.window);
+        assert_eq!(parent.path.cutoff.id(), self.waiter.cutoff.id());
+        assert_eq!(self.position, packet.position);
+        let mut repair = super::ReceiveRepair::new(std::num::NonZeroU32::MIN);
+        repair.observe(
+            packet.arrival.into_std(),
+            packet.position,
+            parent.expires.into_std(),
+        );
+        assert!(repair.request(now, self.position, parent.expires.into_std(), self.waiter));
+        let live = repair.poll(now.into_std()).is_some();
+        assert!(repair.return_repair(now, self.position, packet));
+        live
+    }
+
+    fn send(
+        sender: &pulsebeam_queue::Sender<Command>,
+        window: Window,
+        cutoff: &pulsebeam_link::BindingCutoff,
+        position: u64,
+        target: super::egress::RepairTarget,
+    ) {
+        if cutoff.is_live() && window.contains(position) {
+            let waiter = super::Waiter {
+                cutoff: cutoff.clone(),
+                target,
+            };
+            let _ = sender.try_send(Command::NackUpstream(Box::new(Self {
+                window,
+                position,
+                waiter,
+            })));
+        }
+    }
 }
 
 pub(crate) struct ChildInstall {
@@ -242,12 +342,22 @@ pub(crate) enum LiveTarget {
 }
 
 impl LiveTarget {
-    fn prepare(self) -> (Vec<Destination>, Receipts) {
+    fn prepare(
+        self,
+        feedback: Option<&pulsebeam_queue::Sender<Command>>,
+    ) -> (Vec<Destination>, Receipts) {
+        let path = |cutoff| {
+            ReceiveGate {
+                cutoff,
+                sender: feedback.cloned(),
+            }
+            .into()
+        };
         match self {
             Self::Transit(input, cutoff) => (
                 vec![Destination {
                     input: *input,
-                    cutoff,
+                    path: path(cutoff),
                     address: None,
                 }],
                 Vec::new(),
@@ -263,7 +373,7 @@ impl LiveTarget {
                         (
                             Destination {
                                 input: child.input,
-                                cutoff,
+                                path: path(cutoff),
                                 address: Some(child.destination),
                             },
                             (child, receipt),
@@ -362,11 +472,11 @@ impl WanHost {
             target,
             report,
         } = command;
-        let (mut destinations, receipts) = target.prepare();
+        let (mut destinations, receipts) = target.prepare(rtx.map(|_| &publication.sender));
         let reject = |error| {
             for destination in &destinations {
-                if !self.owns_cutoff(destination.cutoff.id()) {
-                    destination.cutoff.fence();
+                if !self.owns_cutoff(destination.path.cutoff.id()) {
+                    destination.path.cutoff.fence();
                 }
             }
             error
@@ -386,7 +496,9 @@ impl WanHost {
         let ssrc = first.input.window.ssrc();
         if self.pending.contains_key(&ssrc)
             || self.receives.contains_key(&ssrc)
-            || destinations.iter().any(|d| self.owns_cutoff(d.cutoff.id()))
+            || destinations
+                .iter()
+                .any(|d| self.owns_cutoff(d.path.cutoff.id()))
         {
             let _ = report.send(Err(reject(Error::Binding)));
             return;
@@ -414,7 +526,7 @@ impl WanHost {
             }
             Err(error) => {
                 for destination in destinations {
-                    destination.cutoff.fence();
+                    destination.path.cutoff.fence();
                 }
                 let _ = report.send(Err(error));
             }
@@ -429,7 +541,7 @@ impl WanHost {
                 route
                     .destinations
                     .iter()
-                    .any(|destination| destination.cutoff.id() == binding)
+                    .any(|destination| destination.path.cutoff.id() == binding)
             })
     }
 
@@ -463,7 +575,7 @@ impl WanHost {
         let live = route
             .destinations
             .iter()
-            .all(|destination| destination.cutoff.is_live());
+            .all(|destination| destination.path.cutoff.is_live());
         let rtx = route
             .repair
             .as_ref()
@@ -492,7 +604,7 @@ impl WanHost {
         {
             route.publication.activate(
                 destination.input,
-                &destination.cutoff,
+                &destination.path.cutoff,
                 &route.deadline,
                 false,
             );

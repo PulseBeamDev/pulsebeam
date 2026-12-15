@@ -235,38 +235,80 @@ enum MediaMode {
 }
 
 /// Local return capability for one actual submission. It never crosses the wire.
-pub(super) struct Waiter {
-    request: wan::Repair<Window>,
-    upstream: BindingCutoff,
-    downstream: BindingCutoff,
-    expires: Instant,
-    lane: pulsebeam_queue::Sender<Media>,
+pub(super) enum RepairTarget {
+    Peer {
+        request: wan::Repair<Window>,
+        downstream: BindingCutoff,
+        expires: Instant,
+        lane: pulsebeam_queue::Sender<Media>,
+    },
+    Viewer(crate::fabric::ViewerRepair),
 }
 
-impl Waiter {
+impl RepairTarget {
     pub(super) fn live(&self, now: Instant) -> bool {
-        now < self.expires && self.upstream.is_live() && self.downstream.is_live()
+        match self {
+            Self::Peer {
+                downstream,
+                expires,
+                ..
+            } => now < *expires && downstream.is_live(),
+            Self::Viewer(viewer) => {
+                now.into_std() < viewer.miss.expires()
+                    && viewer.authority.is_live_at(crate::clock::unix_now())
+            }
+        }
     }
 
     pub(super) fn same_output(&self, other: &Self) -> bool {
-        self.downstream.id() == other.downstream.id() && self.request == other.request
+        match (self, other) {
+            (
+                Self::Peer {
+                    request,
+                    downstream,
+                    ..
+                },
+                Self::Peer {
+                    request: second,
+                    downstream: other,
+                    ..
+                },
+            ) => downstream.id() == other.id() && request == second,
+            (Self::Viewer(a), Self::Viewer(b)) => {
+                a.miss == b.miss && a.authority.id() == b.authority.id()
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn expires(&self) -> Instant {
-        self.expires
+        match self {
+            Self::Peer { expires, .. } => *expires,
+            Self::Viewer(viewer) => Instant::from_std(viewer.miss.expires()),
+        }
     }
 
-    pub(super) fn submit(&self, now: Instant, packet: &OwnedPacket) {
+    pub(super) fn submit(&self, now: Instant, packet: &crate::fabric::SharedPacket) {
         if !self.live(now) {
             return;
         }
-        let _ = self.lane.try_send(Media::repair(
-            now,
-            self.downstream.id(),
-            self.expires,
-            self.request,
-            packet,
-        ));
+        match self {
+            Self::Peer {
+                request,
+                downstream,
+                expires,
+                lane,
+            } => {
+                let _ = lane.try_send(Media::repair(
+                    now,
+                    downstream.id(),
+                    *expires,
+                    *request,
+                    &packet.image,
+                ));
+            }
+            Self::Viewer(viewer) => viewer.submit(packet),
+        }
     }
 }
 
@@ -636,7 +678,7 @@ impl WanTx {
                         && match (&gate.0.upstream, input) {
                             (None, None) => true,
                             (Some(upstream), Some(parent)) => {
-                                upstream.cutoff.id() == parent.cutoff.id()
+                                upstream.cutoff.id() == parent.path.cutoff.id()
                                     && upstream.input.window == parent.window
                                     && upstream.input.ingress == parent.ingress
                             }
@@ -1192,9 +1234,8 @@ impl WanHost {
                     {
                         upstream.request(
                             sent.origin.position,
-                            Waiter {
+                            RepairTarget::Peer {
                                 request,
-                                upstream: upstream.cutoff.clone(),
                                 downstream: active.cutoff.clone(),
                                 expires: deadline,
                                 lane: inbox.returns.clone(),

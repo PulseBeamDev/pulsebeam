@@ -232,7 +232,7 @@ pub(super) fn deliver(
     if let Some(dd) = dd
         && let Some(parent) = delivery.packet.parent()
     {
-        let input = parent.cutoff.id();
+        let input = parent.path.cutoff.id();
         let attachment = dd.qualified.structure_sequence;
         let attached = attachment == delivery.packet.position
             || selector.context.is_some_and(|(previous, context)| {
@@ -595,7 +595,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                         purpose: pulsebeam_link::FabricPurpose::Live,
                     },
                     window,
-                    cutoff: tx.cutoff().unwrap(),
+                    path: crate::link::wan_host::ReceiveGate::fixture(tx.cutoff().unwrap()),
                     expires: now + crate::route::fabric::local::MAX_AGE,
                     capture: None,
                 },

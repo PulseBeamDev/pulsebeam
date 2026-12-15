@@ -215,11 +215,18 @@ impl NegotiatedResources {
 
 pub struct Negotiator {
     candidates: Vec<LocalCandidate>,
+    #[cfg(test)]
+    pub(crate) max_retransmission_bytes: usize,
 }
 
 impl Negotiator {
     pub fn new(candidates: Vec<LocalCandidate>) -> Self {
-        Self { candidates }
+        Self {
+            candidates,
+            #[cfg(test)]
+            max_retransmission_bytes:
+                pulsebeam_rtc::ConnectionLimits::DEFAULT_MAX_RETRANSMISSION_BYTES,
+        }
     }
 
     pub(super) fn parse_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
@@ -268,6 +275,8 @@ impl Negotiator {
                 local_candidates: self.candidates.clone(),
                 local_ice_credentials: Some(credentials),
                 limits: pulsebeam_rtc::ConnectionLimits {
+                    #[cfg(test)]
+                    max_retransmission_bytes: self.max_retransmission_bytes,
                     allow_dcep: false,
                     max_inbound_data_message_bytes:
                         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),

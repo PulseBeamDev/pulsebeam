@@ -583,7 +583,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
                     purpose,
                 },
                 window,
-                cutoff,
+                path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
                 expires: local.arrival + age,
                 capture: None,
                 domain: crate::fabric::InputDomain::Full,

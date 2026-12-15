@@ -957,6 +957,12 @@ impl RtcDriver {
         leg.bind_sender(&self.rtc).map(|progress| progress.sender)
     }
 
+    pub(super) fn restore_repair(&mut self, miss: pulsebeam_rtc::RepairMiss, payload: &[u8]) {
+        self.rtc_needs_drain |= self
+            .rtc
+            .restore_repair(self.rtc_clock.into(), miss, payload);
+    }
+
     pub(super) fn retire_fabric_rtp_scope(&mut self, scope: pulsebeam_rtc::MediaScope) {
         if self.rtc.retire_rtp_scope(scope).is_ok() {
             self.scoped_media

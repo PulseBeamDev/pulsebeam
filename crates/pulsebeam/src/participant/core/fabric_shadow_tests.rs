@@ -426,9 +426,13 @@ fn endpoint_pair_at(
                         clock_rate: 90_000,
                         channels: None,
                         fmtp,
-                        feedback: ["transport-cc".into(), "nack pli".into()].into(),
+                        feedback: if profile == Profile::Vp8 {
+                            ["transport-cc".into(), "nack pli".into(), "nack".into()].into()
+                        } else {
+                            ["transport-cc".into(), "nack pli".into()].into()
+                        },
                     },
-                    repair: false,
+                    repair: profile == Profile::Vp8,
                 }],
                 extensions: crate::control::rtp::transport_capabilities(
                     &crate::control::rtp::capabilities(),
@@ -493,15 +497,19 @@ fn endpoint_pair_at(
         // The fixture emits early reduced-size feedback from its direct RTP API.
         offer_sdp = offer_sdp.replace("a=rtcp-mux\r\n", "a=rtcp-mux\r\na=rtcp-rsize\r\n");
     }
-    let (mut accepted, answer, mut resources) =
-        crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)])
-            .create_answer(
-                offer_sdp,
-                crate::control::ufrag::test_credentials(),
-                clock,
-                capabilities,
-            )
-            .unwrap();
+    let mut negotiator = crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)]);
+    // Exercise payload eviction on the direct VP8 receiver with two full samples.
+    if video_profile == Some(Profile::Vp8) && direction == str0m::media::Direction::RecvOnly {
+        negotiator.max_retransmission_bytes = 1_232;
+    }
+    let (mut accepted, answer, mut resources) = negotiator
+        .create_answer(
+            offer_sdp,
+            crate::control::ufrag::test_credentials(),
+            clock,
+            capabilities,
+        )
+        .unwrap();
     let (mid, codec) = match direction {
         str0m::media::Direction::SendOnly => {
             let inbound = accepted.session.inbound_media.first().unwrap();
@@ -4153,7 +4161,8 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
     let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
     let (port, _inbox) = link.create_port().unwrap();
     let window = Window::new(Profile::Vp8, 0, 0, std::num::NonZeroU32::MIN, 0).unwrap();
-    for sequence in 1u32..=3 {
+    let mut lost = None;
+    for sequence in 1u32..=7 {
         let (_, tx) = link
             .bind_send(Destination {
                 port,
@@ -4164,6 +4173,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         let arrival = Instant::now().max(rx.clock.monotonic);
         pulsebeam_runtime::time::sleep_until(arrival).await;
         let expires = arrival + Duration::from_millis(50);
+        let (gate, requests) = crate::link::wan_host::ReceiveGate::capture(cutoff.clone());
         let image = OwnedPacket::new(
             Header {
                 profile: Profile::Vp8,
@@ -4172,31 +4182,30 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                 marker: true,
             },
             &[],
-            std::sync::Arc::<[u8]>::from([0xff, 0, 3]),
+            std::sync::Arc::<[u8]>::from(vec![u8::try_from(sequence).unwrap(); 800]),
         )
         .unwrap();
-        publisher.publish(
-            crate::fabric::Packet::imported(
-                image,
-                sequence.into(),
-                arrival,
-                crate::fabric::Parent {
-                    ingress: pulsebeam_link::FabricIngress {
-                        association: link.reserve_network_id().unwrap(),
-                        key: pulsebeam_link::NodeRouteKey::from_bytes(
-                            window.ssrc().get().to_be_bytes(),
-                        ),
-                        purpose: pulsebeam_link::FabricPurpose::Live,
-                    },
-                    window,
-                    cutoff: cutoff.clone(),
-                    expires,
-                    capture: None,
-                    domain: crate::fabric::InputDomain::Full,
+        let packet: crate::fabric::SharedPacket = crate::fabric::Packet::imported(
+            image,
+            sequence.into(),
+            arrival,
+            crate::fabric::Parent {
+                ingress: pulsebeam_link::FabricIngress {
+                    association: link.reserve_network_id().unwrap(),
+                    key: pulsebeam_link::NodeRouteKey::from_bytes(
+                        window.ssrc().get().to_be_bytes(),
+                    ),
+                    purpose: pulsebeam_link::FabricPurpose::Live,
                 },
-            )
-            .into(),
-        );
+                window,
+                path: gate,
+                expires,
+                capture: None,
+                domain: crate::fabric::InputDomain::Full,
+            },
+        )
+        .into();
+        publisher.publish(packet.clone());
         path.drive_fabric();
         rx.clock.monotonic = Instant::now();
         path.receiver().drain_direct_rtp(rx.clock.monotonic);
@@ -4209,9 +4218,46 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         assert!(handoff.scope.provenance().is_some());
         assert_eq!(handoff.scope.source_position(), Some(sequence.into()));
         assert_eq!(handoff.scope.expires(), Some(expires.into_std()));
-        if sequence == 3 {
+        if sequence >= 3 {
+            if matches!(sequence, 4 | 6) {
+                path.submit_udp(handoff, |_| {});
+                lost = Some((tx, packet, requests));
+                continue;
+            }
             submit_direct_video(&mut rx, &mut path, handoff);
-            break;
+            let Some((_parent, packet, mut requests)) = lost.take() else {
+                continue;
+            };
+            let miss = (0..100)
+                .find_map(|_| {
+                    rx.step(path.receiver(), None);
+                    requests()
+                })
+                .expect("viewer loss after eviction must reach the original input");
+            if sequence == 7 {
+                path.set_receivers(&[]);
+                path.install();
+                path.drive_fabric();
+            }
+            let now = rx.clock.monotonic;
+            assert_eq!(miss.respond(now, &packet), sequence == 5);
+            path.receiver().drain_direct_rtp(now);
+            let restored = (0..16).find_map(|_| {
+                rx.step(path.receiver(), None);
+                path.handoff()
+            });
+            if sequence == 7 {
+                assert!(restored.is_none());
+                break;
+            }
+            let handoff = restored.expect("exact submitted projection restored");
+            assert_eq!(handoff.scope.source_position(), Some(4));
+            assert_eq!(
+                handoff.scope.expires(),
+                packet.live_deadline().map(Instant::into_std)
+            );
+            submit_direct_video(&mut rx, &mut path, handoff);
+            continue;
         }
         path.stage_udp(handoff);
         if sequence == 1 {
@@ -4222,8 +4268,11 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         }
         path.assert_udp_refused(handoff);
     }
-    assert_eq!(rx.received.len(), 1);
-    assert_eq!(rx.received[0].payload.as_ref(), [0xff, 0, 3]);
+    rx.received.sort_unstable_by_key(|packet| packet.payload[0]);
+    assert_eq!(rx.received.len(), 4);
+    for (sample, packet) in [3, 4, 5, 7].into_iter().zip(rx.received) {
+        assert_eq!(packet.payload.as_ref(), [sample; 800]);
+    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

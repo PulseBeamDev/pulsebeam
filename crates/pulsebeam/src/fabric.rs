@@ -773,7 +773,7 @@ pub(crate) struct Parent {
     pub domain: InputDomain,
     pub ingress: pulsebeam_link::FabricIngress,
     pub window: pulsebeam_core::fabric::wan::Window,
-    pub cutoff: pulsebeam_link::BindingCutoff,
+    pub path: crate::link::wan_host::ReturnPath,
     pub expires: Instant,
     pub capture: Option<pulsebeam_clock::deadline::Timing>,
 }
@@ -816,7 +816,7 @@ impl Packet {
         let Some(parent) = &self.parent else {
             return Some(expires);
         };
-        (parent.cutoff.is_live()
+        (parent.path.cutoff.is_live()
             && parent.window.contains(self.position)
             && parent.window.profile() == self.image.header().profile)
             .then(|| expires.min(parent.expires))
@@ -1063,7 +1063,30 @@ pub(crate) struct Delivery {
     pub packet: SharedPacket,
     pub projected: u64,
     pub fills_hole: bool,
+    pub repair: Option<Box<pulsebeam_rtc::RepairMiss>>,
     pub dd: Option<Arc<Dd>>,
+}
+
+pub(crate) struct ViewerRepair {
+    pub authority: Match,
+    pub miss: pulsebeam_rtc::RepairMiss,
+    pub sink: Sink,
+}
+
+impl ViewerRepair {
+    pub(crate) fn submit(&self, packet: &SharedPacket) {
+        if self.authority.is_live() && self.miss.scope().source_position() == Some(packet.position)
+        {
+            let _ = self.sink.out.try_send(Delivery {
+                authority: self.authority.clone(),
+                packet: packet.clone(),
+                projected: packet.position,
+                fills_hole: false,
+                repair: Some(Box::new(self.miss)),
+                dd: None,
+            });
+        }
+    }
 }
 
 pub(crate) struct Dd {
@@ -1348,6 +1371,7 @@ impl Fanout {
                 packet: self.packet.clone(),
                 projected: self.projected,
                 fills_hole: self.fills_hole,
+                repair: None,
                 dd: self.dd.clone(),
             });
             #[cfg(feature = "sim")]

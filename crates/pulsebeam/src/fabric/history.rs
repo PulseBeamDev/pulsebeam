@@ -436,7 +436,7 @@ impl Input {
                 range.missing.contains(&position)
                     && packet.arrival < range.expires
                     && match packet.parent() {
-                        Some(parent) => range.parents.contains(&parent.cutoff.id()),
+                        Some(parent) => range.parents.contains(&parent.path.cutoff.id()),
                         None => range.parents.is_empty(),
                     }
             });
@@ -469,7 +469,7 @@ impl Input {
         // Both arms may carry the same preceding primary. A duplicate can
         // establish its own parent, but never a second delivery.
         if let Some(parent) = packet.parent() {
-            let id = parent.cutoff.id();
+            let id = parent.path.cutoff.id();
             if !self.parents.contains(&id) {
                 let _ = self.parents.try_push(id);
             }
@@ -499,7 +499,7 @@ impl Input {
         }
         self.parents.clear();
         if let Some(parent) = packet.parent() {
-            self.parents.push(parent.cutoff.id());
+            self.parents.push(parent.path.cutoff.id());
         }
         let proof = self.descriptor(packet, raw, export_proof, origin.refresh.as_ref())?;
         Ok((proof, false))
