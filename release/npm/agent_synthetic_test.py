@@ -21,11 +21,7 @@ MANIFEST = {
     "engines": {"node": ">=22 <23"},
     "publishConfig": {"access": "public"},
     "dependencies": {"@ubjs/core": "0.31.0-5", "@ubjs/node": "0.31.0-5"},
-    "exports": {
-        ".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"},
-        "./core": {"types": "./dist/core.d.ts", "import": "./dist/core.js"},
-        "./native": {"types": "./dist/native.d.ts", "import": "./dist/native.js"},
-    },
+    "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
 }
 DOCUMENTS = (
     "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "RUST_STANDARD_LIBRARY_NOTICES.html",
@@ -70,17 +66,19 @@ class AgentSyntheticTest(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 release.plan("npm-agent-v" + version, manifests)
 
-    def test_valid_archive_and_all_declared_exports(self):
-        manifest = copy.deepcopy(MANIFEST)
-        manifest["exports"]["./extra"] = {"types": "./dist/extra.d.ts", "import": "./dist/extra.js"}
-        files = contents(manifest)
-        self.assertEqual(validate(manifest, files), manifest)
-        for conditions in manifest["exports"].values():
-            for entry in conditions.values():
-                broken = files.copy()
-                del broken["package/" + entry[2:]]
-                with self.subTest(entry=entry), self.assertRaises(ValueError):
-                    validate(manifest, broken)
+    def test_single_bundled_entry(self):
+        files = contents(MANIFEST)
+        self.assertEqual(validate(MANIFEST, files), MANIFEST)
+        for path in ("package/dist/index.js", "package/dist/index.d.ts"):
+            broken = files.copy()
+            del broken[path]
+            with self.subTest(missing=path), self.assertRaises(ValueError):
+                validate(MANIFEST, broken)
+            with self.subTest(empty=path), self.assertRaises(ValueError):
+                validate(MANIFEST, {**files, path: b""})
+        for extra in ("core.js", "libpulsebeam_agent_core.so"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                validate(MANIFEST, {**files, "package/dist/" + extra: b"extra"})
 
     def test_metadata_and_dependencies_fail_closed(self):
         cases = [
@@ -102,20 +100,17 @@ class AgentSyntheticTest(unittest.TestCase):
             validate(MANIFEST, contents(MANIFEST), expected={**MANIFEST, "version": "1.2.4"})
 
     def test_exports_fail_closed(self):
-        for key in (".", "./core", "./native"):
-            manifest = copy.deepcopy(MANIFEST)
-            del manifest["exports"][key]
-            with self.subTest(missing=key), self.assertRaises(ValueError):
-                validate(manifest, contents(MANIFEST))
-        for entry in ("./dist/../escape.js", "./src/native.js", "./dist/native.node", "./dist//native.js"):
-            manifest = copy.deepcopy(MANIFEST)
-            manifest["exports"]["./native"]["import"] = entry
-            with self.subTest(entry=entry), self.assertRaises(ValueError):
-                validate(manifest, contents(MANIFEST))
-        manifest = copy.deepcopy(MANIFEST)
-        del manifest["exports"]["./core"]["types"]
-        with self.assertRaises(ValueError):
-            validate(manifest, contents(MANIFEST))
+        root = MANIFEST["exports"]["."]
+        for exports in (
+            {}, {".": {"import": root["import"]}},
+            {".": root, "./core": root}, {".": root, "./native": root},
+            {".": {**root, "import": "./dist/../escape.js"}},
+            {".": {**root, "import": "./src/native.js"}},
+            {".": {**root, "import": "./dist/native.node"}},
+            {".": {**root, "import": "./dist//native.js"}},
+        ):
+            with self.subTest(exports=exports), self.assertRaises(ValueError):
+                validate({**MANIFEST, "exports": exports}, contents(MANIFEST))
 
     def test_required_documents_and_native_library(self):
         for document in DOCUMENTS:

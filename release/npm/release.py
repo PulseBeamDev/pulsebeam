@@ -72,20 +72,15 @@ def validate_agent(manifest, files):
             for value in requirements.values()
         ):
             raise ValueError("public dependencies cannot use local workspace paths")
-    exports = manifest.get("exports")
-    if not isinstance(exports, dict) or not {".", "./core", "./native"} <= exports.keys():
-        raise ValueError("agent is missing public exports")
-    for conditions in exports.values():
-        if not isinstance(conditions, dict) or set(conditions) != {"types", "import"}:
-            raise ValueError("agent export must declare types and import")
-        for condition, suffix in (("types", ".d.ts"), ("import", ".js")):
-            entry = conditions[condition]
-            if (
-                not isinstance(entry, str) or not entry.startswith("./dist/")
-                or not entry.endswith(suffix) or any(part in ("", ".", "..") for part in entry[2:].split("/"))
-                or not files.get("package/" + entry[2:])
-            ):
-                raise ValueError("agent public export is missing or invalid")
+    entry = {"types": "./dist/index.d.ts", "import": "./dist/index.js"}
+    if manifest.get("exports") != {".": entry}:
+        raise ValueError("agent must export only the bundled root entry")
+    library = "package/dist/libpulsebeam_agent_native.so"
+    public = {"package/" + path[2:] for path in entry.values()}
+    if {name for name in files if name.startswith("package/dist/")} != public | {library}:
+        raise ValueError("agent dist must contain only the bundle, declarations and native library")
+    if not all(files[name] for name in public):
+        raise ValueError("agent public export is empty")
     for document in (
         "THIRD_PARTY_NOTICES.md", "RUST_STANDARD_LIBRARY_NOTICES.html",
         "NODE_ADDON_SOURCE_MANIFEST.json", "NODE_ADDON_SOURCE_NOTICES.json",
@@ -93,7 +88,7 @@ def validate_agent(manifest, files):
     ):
         if not files.get("package/" + document):
             raise ValueError(f"agent is missing {document}")
-    if not files.get("package/dist/libpulsebeam_agent_native.so", b"").startswith(b"\x7fELF"):
+    if not files[library].startswith(b"\x7fELF"):
         raise ValueError("agent is missing its ELF native library")
 
 
