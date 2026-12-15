@@ -57,6 +57,30 @@ fn submission_stops_at_exact_prefix_for_short_blocked_and_fatal_results() {
 }
 
 #[test]
+fn gso_formation_keeps_the_first_buffer_and_stops_at_a_short_tail() {
+    let to = entry(&[], None).destination;
+    let first = b"DE".to_vec();
+    let ptr = first.as_ptr();
+    let mut group = SendEntry::new(to, first);
+    assert_eq!(group.datagram().payload.as_ptr(), ptr);
+    assert!(group.datagram().gso_segment_size.is_none());
+    assert!(!group.try_append(to, b"FG", 1));
+    assert!(!group.try_append("127.0.0.1:8".parse().unwrap(), b"FG", 3));
+    assert!(!group.try_append(to, b"FGH", 3));
+    assert!(group.try_append(to, b"FG", 3));
+    assert!(!group.try_append(to, b"H", 2));
+    assert!(group.try_append(to, b"H", 3));
+    assert!(!group.try_append(to, b"I", 4));
+    assert_eq!(group.datagram().payload, b"DEFGH");
+    assert_eq!(group.datagram().gso_segment_size, NonZeroU16::new(2));
+    let mut segment = vec![0; 32768];
+    let mut large = SendEntry::new(to, segment.clone());
+    assert!(!large.try_append(to, &segment, 2));
+    segment.pop();
+    assert!(large.try_append(to, &segment, 2));
+}
+
+#[test]
 fn gso_validation_is_whole_input_and_never_implicitly_falls_back() {
     let caps = Capabilities {
         max_batch_messages: BATCH_SIZE,

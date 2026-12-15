@@ -317,7 +317,7 @@ impl ShardExecution {
             writer_cutoffs: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
-            udp_send_batch: GsoSendBatch::preallocated(),
+            udp_send_batch: GsoSendBatch::default(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,

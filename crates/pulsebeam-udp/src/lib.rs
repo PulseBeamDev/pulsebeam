@@ -40,7 +40,7 @@ use simulation as backend;
 pub const BATCH_SIZE: usize = 32;
 pub const MAX_GSO_SEGMENTS: usize = 64;
 pub const MAX_DATAGRAM_BYTES: usize = 65_507;
-const MAX_AGGREGATE_BYTES: usize = u16::MAX as usize;
+pub const MAX_AGGREGATE_BYTES: usize = u16::MAX as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -216,6 +216,60 @@ pub struct SendDatagram<'a> {
     pub destination: SocketAddr,
     pub payload: &'a [u8],
     pub gso_segment_size: Option<NonZeroU16>,
+}
+
+/// One atomic socket submission. The first datagram supplies the storage.
+pub struct SendEntry {
+    destination: SocketAddr,
+    payload: Vec<u8>,
+    stride: usize,
+}
+
+impl SendEntry {
+    pub fn new(destination: SocketAddr, payload: Vec<u8>) -> Self {
+        Self {
+            destination,
+            stride: payload.len(),
+            payload,
+        }
+    }
+
+    /// Only combine datagrams that share a submission outcome. A short
+    /// segment ends the aggregate. Refusal leaves the entry unchanged.
+    pub fn try_append(
+        &mut self,
+        destination: SocketAddr,
+        payload: &[u8],
+        max_segments: usize,
+    ) -> bool {
+        let len = self.payload.len();
+        if destination != self.destination
+            || payload.is_empty()
+            || payload.len() > self.stride
+            || !len.is_multiple_of(self.stride)
+            || len
+                >= self
+                    .stride
+                    .saturating_mul(max_segments.min(MAX_GSO_SEGMENTS))
+            || len.saturating_add(payload.len()) > MAX_AGGREGATE_BYTES
+        {
+            return false;
+        }
+        self.payload.extend_from_slice(payload);
+        true
+    }
+
+    pub fn datagram(&self) -> SendDatagram<'_> {
+        SendDatagram {
+            destination: self.destination,
+            payload: &self.payload,
+            gso_segment_size: if self.payload.len() > self.stride {
+                u16::try_from(self.stride).ok().and_then(NonZeroU16::new)
+            } else {
+                None
+            },
+        }
+    }
 }
 
 #[derive(Debug)]

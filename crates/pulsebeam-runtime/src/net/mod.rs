@@ -23,9 +23,6 @@ pub use tokio::net::UnixListener;
 pub use tokio::net::lookup_host;
 
 pub const CHUNK_SIZE: usize = 64 * 1024;
-pub const MAX_UDP_PAYLOAD_SIZE: usize = 1500;
-pub const MAX_UDP_GSO_PAYLOAD_SIZE: usize = u16::MAX as usize;
-pub const UDP_MAX_GSO_SEGMENTS: usize = pulsebeam_udp::MAX_GSO_SEGMENTS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UdpMode {
@@ -80,30 +77,6 @@ impl RecvPacketBatch {
         self.offset = tail;
         Some(buf)
     }
-}
-
-/// A single outbound packet entry inside a batch.
-#[derive(Debug, Clone, Copy)]
-pub struct SendPacket<'a> {
-    pub dst: SocketAddr,
-    pub buf: &'a [u8],
-    /// GSO segment size. If `segment_size < buf.len()`, the kernel splits
-    /// `buf` into `segment_size`-sized datagrams to `dst` via UDP_SEGMENT.
-    /// If `segment_size == buf.len()` (or `buf` is empty), no GSO is applied
-    /// and this is a single ordinary datagram.
-    pub segment_size: usize,
-}
-
-/// A multi-packet, multi-destination batch for sendmmsg.
-///
-/// Packets do not need to share a destination or segment size — the backend
-/// groups contiguous runs that share a `segment_size` into individual
-/// `sendmmsg()` calls (GSO segment size is applied per-call, not per-packet).
-/// For best syscall efficiency, callers should sort/group packets by
-/// `segment_size` before building a batch.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SendPacketBatch<'a> {
-    pub packets: &'a [SendPacket<'a>],
 }
 
 #[cfg(test)]

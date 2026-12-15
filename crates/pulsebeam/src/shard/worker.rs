@@ -720,8 +720,8 @@ fn append_owned_udp(
         // A binding request can change the owner even on an existing tuple.
         && !pulsebeam_steer::stun::is_stun(datagram.payload)
         && !pulsebeam_steer::stun::is_stun(previous.data())
-        && previous.len.div_ceil(previous.stride) < net::UDP_MAX_GSO_SEGMENTS
-        && previous.len.saturating_add(len) <= net::MAX_UDP_GSO_PAYLOAD_SIZE
+        && previous.len.div_ceil(previous.stride) < pulsebeam_udp::MAX_GSO_SEGMENTS
+        && previous.len.saturating_add(len) <= pulsebeam_udp::MAX_AGGREGATE_BYTES
     {
         previous.buf.extend_from_slice(datagram.payload);
         previous.len = previous.len.saturating_add(len);
@@ -756,15 +756,15 @@ mod tests {
             received_at: net::ReceiveTime::now(),
             ecn: Some(net::Ecn::Ect0),
         };
-        for _ in 0..=net::UDP_MAX_GSO_SEGMENTS {
+        for _ in 0..=pulsebeam_udp::MAX_GSO_SEGMENTS {
             append_owned_udp(&mut out, net::UdpMode::Batch, datagram);
         }
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].len, payload.len() * net::UDP_MAX_GSO_SEGMENTS);
+        assert_eq!(out[0].len, payload.len() * pulsebeam_udp::MAX_GSO_SEGMENTS);
         assert_eq!(out[1].len, payload.len());
         assert_eq!(out[0].received_at, datagram.received_at);
         assert_eq!(out[0].ecn, datagram.ecn);
-        for _ in 0..net::UDP_MAX_GSO_SEGMENTS {
+        for _ in 0..pulsebeam_udp::MAX_GSO_SEGMENTS {
             assert_eq!(out[0].next_packet().unwrap(), payload);
         }
         assert!(out[0].next_packet().is_none());
