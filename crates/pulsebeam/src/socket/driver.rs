@@ -59,7 +59,7 @@ pub(crate) enum SocketCommand {
     },
 }
 
-/// A datagram received on another worker's socket before steering settled.
+/// A datagram classified by a sibling socket for the registered owner.
 #[derive(Clone, Debug)]
 pub(crate) struct ClassifiedBatch {
     pub batch: RecvPacketBatch,
@@ -67,7 +67,7 @@ pub(crate) struct ClassifiedBatch {
     pub source_socket: SocketId,
 }
 
-/// Only datagrams received on a sibling socket before steering settles.
+/// Bounded handoff when reuseport selects a sibling of the binding owner.
 #[allow(
     clippy::disallowed_types,
     reason = "immutable socket inputs shared once at startup; no packet-rate Arc clones"

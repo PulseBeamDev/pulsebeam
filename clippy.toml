@@ -8,7 +8,7 @@ allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
 
-# Architectural lints. See `crates/pulsebeam/docs/shard-owned-dataplane.md`.
+# Architectural lints. See `crates/pulsebeam/docs/service-ownership.md`.
 #
 # Services exclusively own mutable packet state. Flag shared synchronization
 # and blocking calls for review. Keep deadlines and wakes in the runtime.
@@ -33,7 +33,7 @@ disallowed-types = [
     { path = "std::sync::Arc", reason = "shared ownership requires a reviewed boundary. Immutable node-local snapshots may be read across cores; mutable packet state and per-packet refcount churn remain forbidden." },
     { path = "std::sync::Mutex", reason = "a service must never block on another service. Use a bounded message." },
     { path = "std::sync::RwLock", reason = "as Mutex. A reader still takes a cache line other cores want." },
-    { path = "std::sync::atomic::AtomicBool", reason = "use only for an independent flag or genuine single-word state machine. Several atomics read together do not form a consistent snapshot — see crates/pulsebeam/docs/shard-owned-dataplane.md." },
+    { path = "std::sync::atomic::AtomicBool", reason = "use only for an independent flag or genuine single-word state machine. Several atomics read together do not form a consistent snapshot. See crates/pulsebeam/docs/service-ownership.md." },
     { path = "std::sync::atomic::AtomicU8", reason = "use only for an independent value or genuine single-word state machine; do not assemble snapshots from several atomics." },
     { path = "std::sync::atomic::AtomicU32", reason = "use only for an independent value or genuine single-word state machine; do not assemble snapshots from several atomics." },
     { path = "std::sync::atomic::AtomicU64", reason = "use only for an independent value or genuine single-word state machine; do not assemble snapshots from several atomics." },

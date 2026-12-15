@@ -22,7 +22,6 @@ pub use standby_egress::sim::SimStandbyControl;
 use super::api::creation;
 use super::native::handler::StateProtocolHandler;
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
-use crate::control::steering::Steering;
 #[cfg(test)]
 use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
@@ -732,7 +731,6 @@ pub struct ControllerActor {
     publisher_handoffs: publisher_handoffs::PublisherHandoffs,
     standby_outbox: standby_egress::Outbox,
     delivery_budget: creation::DeliveryBudget,
-    steering: Option<Box<dyn Steering>>,
     materializations: VecDeque<MaterializationWork>,
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
     // Removed from the live registry but still retaining a terminal transport.
@@ -796,7 +794,6 @@ impl ControllerActor {
             publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
             standby_outbox: standby_egress::Outbox::default(),
             delivery_budget: creation::DeliveryBudget::new(),
-            steering: None,
             materializations: VecDeque::new(),
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
@@ -875,22 +872,6 @@ impl ControllerActor {
                 }
             }
         }
-    }
-
-    pub(crate) fn set_steering(&mut self, steering: Option<Box<dyn Steering>>) {
-        self.steering = steering;
-    }
-
-    fn pin_flow_to_owner(
-        &mut self,
-        source: std::net::SocketAddr,
-        destination: std::net::SocketAddr,
-        socket: u16,
-    ) {
-        let Some(steering) = self.steering.as_mut() else {
-            return;
-        };
-        steering.pin_flow_to_owner(source, destination, socket);
     }
 
     pub(crate) async fn run(
@@ -2327,11 +2308,12 @@ impl ControllerActor {
                 };
                 let address = endpoint.transport;
                 let owner_socket = address.socket;
-                let Some(owner) = u16::try_from(owner_socket.index()).ok() else {
-                    debug_assert!(false, "socket index must fit in u16");
-                    return;
-                };
-                self.pin_flow_to_owner(flow.source, flow.destination, owner);
+                #[cfg(feature = "sim")]
+                pulsebeam_runtime::net::install_steering_flow(
+                    flow.source,
+                    flow.destination,
+                    owner_socket.get(),
+                );
                 if source_socket != owner_socket {
                     self.command_backlog.push_back((
                         owner_socket,
@@ -4075,7 +4057,6 @@ mod replacement_tests {
                 publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
                 standby_outbox: standby_egress::Outbox::default(),
                 delivery_budget: creation::DeliveryBudget::new(),
-                steering: None,
                 materializations: VecDeque::new(),
                 native_connections: std::collections::HashMap::new(),
                 retiring_native: std::collections::HashMap::new(),
@@ -4954,79 +4935,92 @@ mod replacement_tests {
         assert!(actor.materializations.is_empty());
     }
 
-    struct RecordingSteering(
-        pulsebeam_runtime::sync::mpsc::Sender<(std::net::SocketAddr, std::net::SocketAddr, u16)>,
-    );
-
-    impl Steering for RecordingSteering {
-        fn pin_flow_to_owner(
-            &mut self,
-            source: std::net::SocketAddr,
-            destination: std::net::SocketAddr,
-            socket: u16,
-        ) {
-            self.0.try_send((source, destination, socket)).unwrap();
-        }
-    }
-
+    #[cfg(feature = "sim")]
     #[test]
     fn authentication_pins_only_live_connections_and_updates_each_socket_once() {
-        let source = "203.0.113.7:40000".parse().unwrap();
-        let destination = "198.51.100.1:3478".parse().unwrap();
-        for (owner, ingress) in [(0, 0), (0, 1), (1, 0)] {
-            let mut actor = actor_with_sockets(2);
-            let owner_socket = SocketId::try_from(owner).unwrap();
-            let source_socket = SocketId::try_from(ingress).unwrap();
-            let address = crate::SocketBinding::new(owner_socket, 51);
-            let participant = crate::entity::fixture_participant_id();
-            let room = RoomId::new("steering").unwrap();
-            actor
-                .core
-                .registry
-                .add_participant(participant, room, address);
-            let connection_id = actor
-                .core
-                .registry
-                .get_participant(&participant)
-                .unwrap()
-                .connection_id;
-            let (pins, mut received) = pulsebeam_runtime::sync::mpsc::channel(2);
-            actor.set_steering(Some(Box::new(RecordingSteering(pins))));
-            let authenticated = || {
-                (
-                    connection_id,
-                    EndpointEvent::TransportAuthenticated {
-                        flow: crate::socket::demux::UdpFlow {
-                            source,
-                            destination,
-                        },
-                        source_socket,
-                    },
-                )
+        use pulsebeam_runtime::net::{UdpMode, bind_udp_socket, install_steering_flow};
+
+        let host = pulsebeam_runtime::testing::test_host_ip("198.51.100.1");
+        pulsebeam_runtime::testing::run_local(host, async move {
+            let bind =
+                |port, index| bind_udp_socket((host, port).into(), UdpMode::Scalar, None, index);
+            let mut sockets = [
+                bind(3478, 0).await.unwrap().activate().unwrap(),
+                bind(3478, 1).await.unwrap().activate().unwrap(),
+            ];
+            let mut sender = bind(40000, 0).await.unwrap().activate().unwrap();
+            let source = sender.local_addr();
+            let destination = sockets[0].local_addr();
+            let flow = crate::socket::demux::UdpFlow {
+                source,
+                destination,
             };
-            actor.handle_endpoint_event(authenticated());
-            assert_eq!(
-                received.try_recv().unwrap(),
-                (source, destination, u16::try_from(owner).unwrap())
-            );
-            assert!(received.try_recv().is_err());
-            for expected in std::iter::once(owner_socket)
-                .chain((source_socket != owner_socket).then_some(source_socket))
-            {
-                assert!(matches!(
-                    actor.command_backlog.pop_front(),
-                    Some((target, SocketCommand::AuthenticateTransport { flow, address: actual_address }))
-                        if target == expected && flow.source == source && flow.destination==destination && actual_address == address
-                ));
+            let mut expect_delivery = async |index: u16| {
+                let sent = sender.try_send_one(destination, b"media", None, false);
+                assert_eq!(sent.accepted, 1);
+                let selected = &mut sockets[usize::from(index)];
+                pulsebeam_runtime::time::timeout(Duration::from_secs(1), selected.readable())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let batch = selected.try_recv_batch().unwrap();
+                assert_eq!(batch.iter().next().unwrap().payload, b"media");
+            };
+
+            for (owner, ingress) in [(0, 0), (0, 1), (1, 0)] {
+                let mut actor = actor_with_sockets(2);
+                let owner_socket = SocketId::new(owner);
+                let source_socket = SocketId::new(ingress);
+                let address = crate::SocketBinding::new(owner_socket, 51);
+                let participant = crate::entity::fixture_participant_id();
+                let room = RoomId::new("steering").unwrap();
+                actor
+                    .core
+                    .registry
+                    .add_participant(participant, room, address);
+                let connection = actor
+                    .core
+                    .registry
+                    .get_participant(&participant)
+                    .unwrap()
+                    .connection_id;
+                let authenticated = || {
+                    (
+                        connection,
+                        EndpointEvent::TransportAuthenticated {
+                            flow,
+                            source_socket,
+                        },
+                    )
+                };
+
+                // Start with the opposite hint so a missing pin cannot pass by hash luck.
+                let other = 1 - owner;
+                assert!(install_steering_flow(source, destination, other));
+                actor.handle_endpoint_event(authenticated());
+                expect_delivery(owner).await;
+                for target in std::iter::once(owner_socket)
+                    .chain((source_socket != owner_socket).then_some(source_socket))
+                {
+                    assert!(matches!(
+                        actor.command_backlog.pop_front(),
+                        Some((socket, SocketCommand::AuthenticateTransport { flow: actual, address: binding }))
+                            if socket == target && actual == flow && binding == address
+                    ));
+                }
+                assert!(actor.command_backlog.is_empty());
+
+                let replacement = crate::SocketBinding::new(SocketId::new(other), 52);
+                actor
+                    .core
+                    .registry
+                    .add_participant(participant, room, replacement);
+                assert!(install_steering_flow(source, destination, other));
+                actor.handle_endpoint_event(authenticated());
+                assert!(actor.command_backlog.is_empty());
+                expect_delivery(other).await;
             }
-            actor
-                .core
-                .registry
-                .add_participant(participant, room, address);
-            actor.handle_endpoint_event(authenticated());
-            assert!(received.try_recv().is_err());
-            assert!(actor.command_backlog.is_empty());
-        }
+        });
     }
 
     fn connection_id(sequence: u8) -> ConnectionId {

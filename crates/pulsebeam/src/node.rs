@@ -24,7 +24,6 @@ use crate::control::api;
 use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
-use crate::control::steering::Steering;
 use crate::socket::driver::SocketService;
 
 /// Defines how a service listener is acquired.
@@ -37,9 +36,6 @@ enum ListenerSource {
 
 pub(crate) use pulsebeam_runtime::net::tcp::bind as bind_tcp_listener;
 use pulsebeam_runtime::rt::DataExecutor;
-
-type SteeringFactory =
-    Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
 
 pub use crate::ice_tcp::Limits as IceTcpLimits;
 
@@ -113,7 +109,6 @@ pub struct NodeBuilder {
     http_api: Option<ListenerSource>,
     key_registry: Option<KeyRegistry>,
     internal_metrics: Option<ListenerSource>,
-    steering: Option<SteeringFactory>,
 
     /// When `true`, UDP candidates are suppressed so that clients are forced
     /// to use the TCP path. Used in simulation tests that exercise TCP-only
@@ -176,16 +171,6 @@ impl NodeBuilder {
             http_api: None,
             key_registry: None,
             internal_metrics: None,
-            steering: {
-                #[cfg(feature = "sim")]
-                {
-                    Some(Box::new(crate::control::steering::sim::attach))
-                }
-                #[cfg(not(feature = "sim"))]
-                {
-                    None
-                }
-            },
             tcp_only: false,
             udp_only: false,
             ice_tcp: None,
@@ -342,18 +327,6 @@ impl NodeBuilder {
     /// Configure the Internal Metrics server to use a pre-bound listener.
     pub fn with_internal_metrics_listener(mut self, listener: TcpListener) -> Self {
         self.internal_metrics = Some(ListenerSource::PreBound(listener));
-        self
-    }
-
-    /// Install an optional UDP steering extension after PulseBeam binds its sockets.
-    ///
-    /// The extension owns how steering is implemented; PulseBeam only supplies
-    /// the bound reuseport sockets and consumes the generic `Steering` trait.
-    pub fn with_steering<F>(mut self, attach: F) -> Self
-    where
-        F: FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send + 'static,
-    {
-        self.steering = Some(Box::new(attach));
         self
     }
 
@@ -613,11 +586,6 @@ impl NodeBuilder {
         };
 
         let spare_core = pulsebeam_runtime::rt::spare_core(workers);
-
-        let steering = match self.steering {
-            Some(attach) => Some(attach(&udp_sockets).context("attaching UDP steering")?),
-            None => None,
-        };
 
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
@@ -931,7 +899,6 @@ impl NodeBuilder {
         #[cfg(feature = "sim")]
         anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
         controller.set_execution(executor.migration_handle());
-        controller.set_steering(steering);
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
         }
@@ -1427,10 +1394,6 @@ mod tests {
         assert!(!builder.tcp_only, "UDP candidates are offered by default");
         assert!(!builder.udp_only, "TCP candidates are offered by default");
         assert!(matches!(builder.udp_mode, UdpMode::Batch));
-        #[cfg(feature = "sim")]
-        assert!(builder.steering.is_some());
-        #[cfg(not(feature = "sim"))]
-        assert!(builder.steering.is_none());
     }
 
     #[cfg(feature = "sim")]

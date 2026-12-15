@@ -15,7 +15,7 @@
 //! endpoint services. Publication services own fanout independently of placement.
 //!
 //! Review shared-state primitives and blocking calls against the dataplane
-//! ownership contract in `docs/shard-owned-dataplane.md` and `clippy.toml`.
+//! ownership contract in `docs/service-ownership.md` and `clippy.toml`.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(

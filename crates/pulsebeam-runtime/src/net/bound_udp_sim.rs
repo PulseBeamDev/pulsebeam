@@ -233,7 +233,7 @@ impl SimSteering {
 /// Pin an authenticated flow to the socket that owns its route after ICE
 /// authenticates its source address.
 ///
-/// Returns whether a reuseport group serving `destination` was found. Steering
+/// Returns whether a live member serving `destination` was found. Steering
 /// is a cache, so a miss is not an error: the flow keeps arriving wherever the
 /// tuple hash puts it and userspace keeps forwarding it.
 pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, socket: u16) -> bool {
@@ -254,6 +254,10 @@ pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, socket
             if local.port() != destination.port()
                 || local.is_ipv4() != destination.is_ipv4()
                 || !serves_ip
+                || !matches!(
+                    group.steering.inboxes.borrow().get(usize::from(socket)),
+                    Some(Some(_))
+                )
             {
                 continue;
             }

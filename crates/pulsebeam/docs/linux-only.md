@@ -19,21 +19,15 @@ compile_error!(
 Keeping the gate near the crate root makes unsupported server builds fail
 immediately instead of partway through platform-specific code.
 
-## UDP steering
+## UDP socket selection
 
-PulseBeam OSS owns the generic steering contract, not a specific kernel
-implementation. `NodeBuilder::with_steering` accepts an extension factory after
-the server has bound its UDP sockets, and the extension returns a
-`Box<dyn Steering>`.
+Linux selects a member of the reuseport group. The receiving socket resolves
+the transport binding and redirects a batch to its owner when necessary. No
+privileged setup is required. A STUN username can identify a candidate binding;
+only ICE authentication establishes the flow.
 
-The default OSS server runs without an injected steering extension and retains
-the userspace socket redirection path. A higher layer may provide a
-Linux-specific implementation, including an eBPF-based one, without changing
-the OSS server or routing contracts.
-
-The deterministic simulator provides its own steering implementation so tests
-can exercise the same ownership and flow-pinning behavior without kernel
-dependencies.
+The simulator can pin an authenticated flow to a virtual socket. A missed or
+stale hint must not change which endpoint can receive the packet.
 
 ## Media clock prerequisites
 
@@ -68,7 +62,7 @@ an appropriately configured host/kernel. The tests report unsupported capability
 as a failure and never change sysctls or silently skip it.
 
 Root `./bazel test //:check` includes
-`//crates/pulsebeam-runtime:transport_conformance` for actual packet/offload
+`//crates/pulsebeam-udp:transport_conformance` for actual packet/offload
 contracts and `//crates/pulsebeam:transport_conformance` for concurrent
 dual-family SDK/SFU witnesses over UDP and passive ICE-TCP. Each supplies
 explicit loopback interfaces but retains real native OS sockets. The TCP witness
@@ -79,6 +73,4 @@ and 10 seconds; these are infrastructure limits, not application SLAs.
 
 `//:fast` retains fallback/component/simulation proof and the distinct stock
 production-native media witness. `//:slow` covers browser and broader simulation
-gates; `//:test` includes all three routes. The OSS CI has no privileged kernel
-steering job. Any proprietary steering implementation owns its own build,
-verifier, capability and attach/load tests outside this repository.
+gates; `//:test` includes all three routes.

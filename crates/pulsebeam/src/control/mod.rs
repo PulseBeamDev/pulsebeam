@@ -11,7 +11,6 @@ pub(crate) mod placement;
 mod registry;
 pub(crate) mod rtp;
 pub(crate) mod sdp;
-pub mod steering;
 pub(crate) mod topology;
 pub mod ufrag;
 

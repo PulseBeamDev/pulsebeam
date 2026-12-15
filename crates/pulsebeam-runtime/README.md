@@ -12,7 +12,7 @@ Consumers that only need a queue should depend on that crate directly.
 
 Each service exclusively owns its mutable packet state. A socketless service
 uses the same executor and deadline mechanism as a socket owner. Read the
-[dataplane ownership contract](../pulsebeam/docs/shard-owned-dataplane.md)
+[dataplane ownership contract](../pulsebeam/docs/service-ownership.md)
 before changing an ownership or synchronization boundary.
 
 Each native data worker owns a current-thread runtime. On multi-worker Linux

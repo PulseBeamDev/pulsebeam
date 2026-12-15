@@ -79,13 +79,10 @@ SocketBinding = socket group index + non-reused serial
 IceUfrag      = version + cluster + node + SocketBinding
 ```
 
-Use private lookup and non-identity nouns for their actual roles:
-
-```text
-SubscriptionKey       UpstreamSlotKey       DownstreamSlotKey
-FlowKey               MetricSeries
-ControllerSender      TcpAcceptor
-```
+The socket index selects a member of a fixed group. The serial distinguishes
+successive bindings on that socket. Neither identifies the worker currently
+polling a connection. Use the service lifetime ID for a move, not the socket
+binding, connection ID or worker index. See [service ownership](service-ownership.md).
 
 Room membership describes authority and discovery. It does not determine a
 socket owner or a worker. See [packet routing](routing.md).

@@ -8,7 +8,7 @@ classify input and submit protected output.
 Read these contracts before changing the corresponding subsystem:
 
 - [Naming boundaries](docs/naming.md)
-- [Dataplane ownership and movement](docs/shard-owned-dataplane.md)
+- [Dataplane ownership and movement](docs/service-ownership.md)
 - [Packet routing and subscriber grants](docs/routing.md)
 - [Cluster topology and ownership](docs/cluster.md)
 - [Linux server requirements](docs/linux-only.md)
@@ -230,7 +230,8 @@ bidirectional application topic payloads before, during and after handoff,
 followed by owned graph/node cleanup. UDP descriptors remain once-bound.
 Its explicit loopback interface enumeration is test-only, not qualification of
 default deployed interface discovery. See [Linux host requirements](docs/linux-only.md#ci).
-UDP steering is an extension point: higher layers can provide
-a `Steering` implementation through `NodeBuilder::with_steering`. Server development and profiling entrypoints are documented in
+The socket that receives a UDP datagram may differ from the binding owner.
+It forwards the classified batch through a bounded queue. Moving the endpoint
+does not change its socket binding. See the development and profiling commands in
 [the Bazel workflow](../../docs/build.md). Privileged traffic shaping remains
 an optional manual diagnostic, not package preparation or acceptance.

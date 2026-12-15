@@ -374,6 +374,12 @@ mod tests {
                     assert_ne!(datagram.destination, advertised);
                 }
                 drop(sibling);
+                let destination = SocketAddr::new(host_ip, bind.port());
+                assert!(!super::super::install_steering_flow(
+                    sender.source_for(host_ip)?,
+                    destination,
+                    1
+                ));
                 drop(member().await?);
                 drop(receiver);
                 // No task poll between cancellation and rebinding both interfaces.

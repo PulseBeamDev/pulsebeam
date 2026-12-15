@@ -37,6 +37,10 @@ incumbent usable. Forwarding must not consult a placement map or synchronously
 ask the controller for permission.
 
 A socket binding identifies a transport reservation, not the endpoint's worker.
+Reuseport can select another socket for the entire flow. Redirect at most once
+through the bounded sibling queue. A cached address or STUN username is not
+proof of ownership. Retire aliases with their exact binding.
+
 Deliver input to the registered inbox with its arrival and path facts. On output,
 revalidate the exact authority at submission. Distinguish queue admission,
 actual writer submission, transport feedback and application delivery. A cutoff
@@ -81,5 +85,5 @@ Check costs under fanout and worker changes, not only single-core throughput.
 The architectural lints in `clippy.toml` flag shared types and blocking calls.
 Justify narrow exceptions at the use site. Exercise ownership transfer with
 `//crates/pulsebeam-runtime:unit_tests`, `//crates/pulsebeam:socket_handoff_contract`
-and `//crates/pulsebeam:transport_conformance`. Use the simulator for repeated
+and `//crates/pulsebeam:fabric_install_owner`. Use the simulator for repeated
 placement and impairment histories.
