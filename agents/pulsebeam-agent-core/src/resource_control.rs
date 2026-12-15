@@ -218,6 +218,7 @@ struct Resource {
 #[derive(Debug)]
 struct ResourceImage {
     track: Option<TrackIntent>,
+    enabled_receive: bool,
     version: u64,
     observed: bool,
     retry: Retry,
@@ -657,12 +658,13 @@ impl ResourceControl {
                     return None;
                 }
                 match result.outcome.as_ref()? {
-                    Outcome::Live(live) => {
+                    Outcome::Waiting(_) if !image.enabled_receive => return None,
+                    Outcome::Live(live) | Outcome::Waiting(live) => {
                         if resource.retiring
                             || !image.track.as_ref()?.matches(live)
                             || web && (live.binding_id != result.resource || live.track.is_none())
                             || resource.binding_id.is_some_and(|id| id != live.binding_id)
-                            || resource.managed.as_ref().is_some_and(|m| m.fenced)
+                            || resource.managed.as_ref().is_some_and(|m| !m.accepts(live))
                         {
                             return None;
                         }
@@ -689,7 +691,7 @@ impl ResourceControl {
                     } else {
                         None
                     };
-                if let Some(Outcome::Live(live)) = &result.outcome
+                if let Some(Outcome::Live(live) | Outcome::Waiting(live)) = &result.outcome
                     && let Some(track) = &live.track
                     && let Some(query) = self.queries.get_mut(&track.room_id)
                 {
@@ -777,7 +779,9 @@ impl Resource {
                 Err(Error::Revision)
             };
         }
-        let track = match request.intent.and_then(|intent| intent.action) {
+        let action = request.intent.and_then(|intent| intent.action);
+        let enabled_receive = matches!(&action, Some(Action::Subscription(s)) if s.settings.and_then(|settings| settings.enabled) == Some(true));
+        let track = match action {
             Some(Action::Publication(p)) => Some(TrackIntent::Publish(p.name)),
             Some(Action::Subscription(s)) => Some(TrackIntent::Subscribe {
                 room: s.room,
@@ -790,6 +794,7 @@ impl Resource {
         self.revision = revision;
         self.sent = Some(ResourceImage {
             track,
+            enabled_receive,
             version,
             observed: false,
             retry: Retry::new(bytes, now),

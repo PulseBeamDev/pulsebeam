@@ -712,6 +712,18 @@ fn fabric_confirmation(
     owner: &mut Connection,
     source: Option<&crate::track::Track>,
 ) -> Option<pulsebeam_proto::state::ControlLive> {
+    use pulsebeam_proto::state::control_result::Outcome;
+    match fabric_observation(control, owner, source)? {
+        Outcome::Live(live) => Some(live),
+        other => panic!("expected live resource: {other:?}"),
+    }
+}
+
+fn fabric_observation(
+    control: &mut crate::control::native::fixture::NativeControl,
+    owner: &mut Connection,
+    source: Option<&crate::track::Track>,
+) -> Option<pulsebeam_proto::state::control_result::Outcome> {
     use pulsebeam_proto::state::{control_result::Outcome, datagram};
     control
         .service(|id| source.filter(|track| track.id() == id))
@@ -722,11 +734,10 @@ fn fabric_confirmation(
         .result
         .unwrap();
     assert_eq!(result.revision, 1);
-    let Some(Outcome::Live(live)) = result.outcome else {
-        panic!("expected live resource: {result:?}")
-    };
-    assert_eq!(result.resource, live.binding_id);
-    Some(live)
+    if let Some(Outcome::Live(binding) | Outcome::Waiting(binding)) = &result.outcome {
+        assert_eq!(result.resource, binding.binding_id);
+    }
+    result.outcome
 }
 
 fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
@@ -3102,7 +3113,9 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
             (SECOND_RESOURCE, publication, true)
         ]
     );
-    assert!(fabric_confirmation(&mut control, path.receiver(), Some(&source)).is_none());
+    assert!(
+        matches!(fabric_observation(&mut control, path.receiver(), Some(&source)), Some(pulsebeam_proto::state::control_result::Outcome::Waiting(binding)) if binding.binding_id == FIRST_RESOURCE && binding.publication_id == publication.as_str())
+    );
     let expected = [Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)];
     path.set_receivers(&expected);
     assert!(path.receiver().settle_direct_installs().next().is_none());
@@ -3423,7 +3436,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         let mut sink = MockParticipantSink::new();
         path.receiver()
             .begin_native_control_turn(rx.clock.monotonic, &mut sink);
-        assert!(fabric_confirmation(&mut rx_control, path.receiver(), Some(&source)).is_none());
+        assert!(
+            matches!(fabric_observation(&mut rx_control, path.receiver(), Some(&source)), Some(wire::control_result::Outcome::Waiting(binding)) if binding.binding_id == FIRST_RESOURCE && binding.publication_id == publication.as_str())
+        );
         assert_eq!(
             sink.owned_subscriptions,
             [(FIRST_RESOURCE, publication, true)]

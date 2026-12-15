@@ -322,6 +322,15 @@ fn exact_revision_version_and_retirement_fence_reordered_results() {
     };
     wrong_binding.binding_id += 1;
     for bytes in [
+        result(
+            id,
+            3,
+            100,
+            Outcome::Waiting(ControlLive {
+                binding_id: 11,
+                ..wrong_binding.clone()
+            }),
+        ),
         result(id, 3, 100, Outcome::Live(wrong_binding)),
         result(id, 3, 100, Outcome::Selector(Default::default())),
         result(id, 2, 100, live()),

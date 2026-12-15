@@ -135,12 +135,12 @@ struct Installed {
     rtp: RtpBinding,
     scope: MediaScope,
     next: u64,
-    live: Option<Admission>,
+    admission: Option<Admission>,
 }
 
 struct Admission {
     control: ControlLive,
-    at: Instant,
+    active_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,7 +724,7 @@ impl Bindings {
                 rtp,
                 scope,
                 next: initial.into(),
-                live: None,
+                admission: None,
             })),
         );
         Ok(prepared)
@@ -733,7 +733,7 @@ impl Bindings {
     /// Apply a resource result returned by ResourceControl::receive on this
     /// generation, in the same turn. Do not pass unvalidated wire results.
     /// Returns whether local admission or cutoff changed.
-    pub fn observe_result(
+    fn observe_result(
         &mut self,
         generation: u64,
         result: &ControlResult,
@@ -745,35 +745,45 @@ impl Bindings {
             return Ok(false);
         };
         match &result.outcome {
-            Some(Outcome::Live(live)) => {
+            Some(Outcome::Live(binding) | Outcome::Waiting(binding)) => {
                 let Slot::Installed(installed) = slot else {
                     return Ok(false);
                 };
-                // The first managed submission is revision 1. Warm revisions
-                // cannot create a local binding or change its edge identity.
-                if installed.live.is_some() || result.revision != 1 {
+                let active = matches!(result.outcome, Some(Outcome::Live(_)));
+                if let Some(admission) = &installed.admission {
+                    if admission.active_since.is_some() == active {
+                        return Ok(false);
+                    }
+                } else if result.revision != 1 {
                     return Ok(false);
                 }
                 if installed.rtp.kind == pulsebeam_rtc::MediaKind::Data
-                    && data_facts(live).is_none_or(|facts| {
+                    && data_facts(binding).is_none_or(|facts| {
                         facts.clock_rate != installed.rtp.codec.parameters.clock_rate
                     })
                 {
                     return Err(InvalidProfile.into());
                 }
-                self.session
-                    .rtc
-                    .set_rtp_encoding_active(installed.instance.primary, true)?;
-                installed.live = Some(Admission {
-                    control: live.clone(),
-                    at: now,
+                let primary = installed.instance.primary;
+                if active {
+                    self.session.rtc.set_rtp_encoding_active(primary, true)?;
+                    self.by_primary.insert(primary, resource);
+                } else {
+                    self.by_primary.remove(&primary);
+                }
+                installed.admission = Some(Admission {
+                    control: binding.clone(),
+                    active_since: active.then_some(now),
                 });
-                self.by_primary.insert(installed.instance.primary, resource);
+                if !active {
+                    self.session.rtc.set_rtp_encoding_active(primary, false)?;
+                }
                 Ok(true)
             }
             outcome
                 if matches!(outcome, Some(Outcome::Retired(_) | Outcome::Gone(_)))
-                    || slot.live().is_none() && matches!(outcome, Some(Outcome::Failure(_))) =>
+                    || matches!(outcome, Some(Outcome::Failure(_)))
+                        && !matches!(slot, Slot::Installed(installed) if installed.admission.is_some()) =>
             {
                 self.retire(resource)?;
                 Ok(true)
@@ -891,7 +901,10 @@ impl Bindings {
             .and_then(|slot| match slot {
                 Slot::Installed(installed)
                     if installed.scope == scope
-                        && installed.live.is_some()
+                        && installed
+                            .admission
+                            .as_ref()
+                            .is_some_and(|admission| admission.active_since.is_some())
                         && installed.preparation.direction() == Direction::ClientToEdge =>
                 {
                     Some(SendLeg {
@@ -899,7 +912,7 @@ impl Bindings {
                         instance: &installed.instance,
                         scope,
                         next: &mut installed.next,
-                        facts: data_facts(&installed.live.as_ref()?.control),
+                        facts: data_facts(&installed.admission.as_ref()?.control),
                     })
                 }
                 _ => None,
@@ -976,13 +989,13 @@ impl Slot {
         let Self::Installed(installed) = self else {
             return None;
         };
-        let admission = installed.live.as_ref()?;
+        let admission = installed.admission.as_ref()?;
         Some(LiveBinding {
             preparation: &installed.preparation,
             instance: &installed.instance,
             rtp: &installed.rtp,
             admission: &admission.control,
-            admitted_at: admission.at,
+            admitted_at: admission.active_since?,
             scope: installed.scope,
         })
     }

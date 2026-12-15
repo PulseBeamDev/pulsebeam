@@ -382,7 +382,34 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
     let scope = browser_scope(channel);
     agent.handle(message(scope, 0, 0, 0, true, b"x")).unwrap();
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
-    control.install(&mut agent, &request, 1, track);
+    use crate::ffi::PublicationExecution;
+    use state::control_result::Outcome;
+    let waiting = Outcome::Waiting(state::ControlLive {
+        binding_id: request.intent.as_ref().unwrap().resource,
+        publication_id: track.publication_id.clone(),
+        track: Some(track.clone()),
+        activity: None,
+    });
+    control.observe(&mut agent, &request, 1, waiting.clone());
+    control.install(&mut agent, &request, 2, track.clone());
+    assert_eq!(
+        agent.data_subscription_state(owner).unwrap().execution,
+        PublicationExecution::Installed
+    );
+    control.observe(&mut agent, &request, 3, waiting.clone());
+    control.install(&mut agent, &request, 2, track.clone());
+    let suspended = agent.data_subscription_state(owner).unwrap();
+    assert_eq!(suspended.execution, PublicationExecution::Unavailable);
+    assert_eq!(suspended.source_track_id.as_deref(), Some(REMOTE_SOURCE));
+    assert!(suspended.terminal_error.is_none());
+    agent.handle(message(scope, 0, 0, 0, true, b"x")).unwrap();
+    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    control.install(&mut agent, &request, 4, track);
+    control.observe(&mut agent, &request, 3, waiting);
+    assert_eq!(
+        agent.data_subscription_state(owner).unwrap().execution,
+        PublicationExecution::Installed
+    );
     for wrong in [(scope.0.wrapping_add(1), scope.1), (scope.0, 111)] {
         agent.handle(message(wrong, 0, 0, 0, true, b"x")).unwrap();
         assert_eq!(read(&mut agent), ResourceResult::Event { event: None });

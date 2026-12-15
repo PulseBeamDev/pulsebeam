@@ -194,7 +194,7 @@ impl Reducer {
         };
         if !matches!(
             outcome,
-            Outcome::Live(_) | Outcome::Failure(_) | Outcome::Selector(_)
+            Outcome::Live(_) | Outcome::Waiting(_) | Outcome::Failure(_) | Outcome::Selector(_)
         ) {
             return Err(Refusal::Structure);
         }

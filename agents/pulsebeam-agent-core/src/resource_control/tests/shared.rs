@@ -62,6 +62,83 @@ fn missed_observation_rechecks_the_exact_revision_and_recovers_a_lost_cutoff() {
 }
 
 #[test]
+fn waiting_preserves_recheck_and_rejects_stale_or_ineligible_receives() {
+    let mut client = connected();
+    let id = client.open_resource().unwrap();
+    let subscribe = |revision, enabled| ControlIntent {
+        resource: id,
+        revision,
+        action: Some(Action::Subscription(wire::ControlSubscription {
+            room: ROOM.into(),
+            publication_id: "remote".into(),
+            profile_id: 1,
+            settings: Some(ResourceSettings {
+                enabled: Some(enabled),
+                receive: None,
+            }),
+            binding_id: (revision > 1).then_some(11),
+        })),
+    };
+    let binding = ControlLive {
+        publication_id: "remote".into(),
+        binding_id: 11,
+        ..Default::default()
+    };
+    let waiting =
+        |revision, version| result(id, revision, version, Outcome::Waiting(binding.clone()));
+    client
+        .submit(1, subscribe(1, true), Some(instance(3)), at(0))
+        .unwrap();
+    let sent = offer(&mut client, 0).payload;
+    assert!(client.receive(1, &waiting(1, 1), at(1)).is_some());
+    assert!(client.receive(1, &waiting(1, 1), at(2)).is_none());
+    for wrong in [
+        ControlLive {
+            binding_id: 12,
+            ..binding.clone()
+        },
+        ControlLive {
+            publication_id: "other".into(),
+            ..binding.clone()
+        },
+    ] {
+        assert!(
+            client
+                .receive(1, &result(id, 1, 99, Outcome::Waiting(wrong)), at(2))
+                .is_none()
+        );
+    }
+    // The route recovered, but its unsolicited Live was lost.
+    assert_eq!(offer(&mut client, 5001).payload, sent);
+    let live = result(id, 1, 2, Outcome::Live(binding.clone()));
+    assert!(client.receive(1, &live, at(5002)).is_some());
+    assert!(client.receive(1, &waiting(1, 3), at(5003)).is_some());
+    assert!(client.receive(1, &live, at(5004)).is_none());
+    client
+        .submit(1, subscribe(2, false), None, at(5005))
+        .unwrap();
+    offer(&mut client, 5005);
+    assert!(client.receive(1, &waiting(2, 99), at(5006)).is_none());
+    assert!(
+        client
+            .receive(
+                1,
+                &result(id, 2, 4, Outcome::Live(binding.clone())),
+                at(5006)
+            )
+            .is_some()
+    );
+    client.retire_resource(id, 3, at(5007)).unwrap();
+    offer(&mut client, 5007);
+    assert!(client.receive(1, &waiting(3, 99), at(5008)).is_none());
+    assert!(
+        client
+            .receive(1, &result(id, 3, 5, Outcome::Retired(Retired {})), at(5008))
+            .is_some()
+    );
+}
+
+#[test]
 fn pre_evaluation_refusal_does_not_supply_an_observation_version() {
     use pulsebeam_proto::state::resource_refusal::Reason;
 

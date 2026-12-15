@@ -240,7 +240,8 @@ impl WirePeer {
         let web = self.resources.as_mut().context("Web control")?;
         let generation = web.bootstrap.generation.get();
         let (resource, revision, request) = web.request.take().context("desired resource")?;
-        let version = web.bindings.get(&resource).copied().unwrap_or(0);
+        let mut version = web.bindings.get(&resource).copied().unwrap_or(0);
+        let mut waiting = None;
         let result = self
             .exchange(&request, |payload| {
                 if let Ok(refusal) = datagram::decode_resource_refusal(payload, MAX_CONTROL_BYTES)
@@ -256,9 +257,26 @@ impl WirePeer {
                     return Ok(None);
                 };
                 anyhow::ensure!(observation.generation == generation);
-                Ok(observation.result.filter(|r| {
+                let Some(result) = observation.result.filter(|r| {
                     r.resource == resource && r.revision == revision && r.version > version
-                }))
+                }) else { return Ok(None); };
+                if let Some(Outcome::Waiting(binding)) = &result.outcome {
+                    let intent = datagram::decode_resource_request(&request, MAX_CONTROL_BYTES)
+                        .map_err(|error| anyhow::anyhow!("receive request: {error:?}"))?
+                        .intent.context("receive intent")?;
+                    anyhow::ensure!(matches!(intent.action, Some(Action::Subscription(ref subscription))
+                        if subscription.settings.is_some_and(|s| s.enabled == Some(true))
+                            && subscription.publication_id == binding.publication_id
+                            && binding.track.as_ref().is_some_and(|track| track.room_id == subscription.room)
+                            && binding.binding_id == resource), "invalid waiting receiver");
+                    version = result.version;
+                    waiting = Some(binding.clone());
+                    return Ok(None);
+                }
+                if let (Some(expected), Some(Outcome::Live(binding))) = (&waiting, &result.outcome) {
+                    anyhow::ensure!(expected == binding, "installation changed the waiting binding");
+                }
+                Ok(Some(result))
             })
             .await?;
         let web = self.resources.as_mut().context("Web control")?;

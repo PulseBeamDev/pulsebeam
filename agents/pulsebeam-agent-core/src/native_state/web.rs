@@ -377,6 +377,7 @@ impl NativeState {
         use wire::confirmed_state::Value;
         let mut rejection = None;
         let mut withdrawn = None;
+        let waiting = matches!(outcome, Some(Outcome::Waiting(_)));
         let value = match outcome {
             Some(Outcome::Selector(_))
                 if !owned.retiring
@@ -388,7 +389,7 @@ impl NativeState {
                     .into_iter()
                     .collect());
             }
-            Some(Outcome::Live(live)) => {
+            Some(Outcome::Live(live) | Outcome::Waiting(live)) => {
                 let track = live
                     .track
                     .ok_or(SignalingError::Invalid("missing media metadata"))?;
@@ -406,7 +407,9 @@ impl NativeState {
                     spec: Some(owned.sent.clone()),
                     participant: Some(participant),
                     track: Some(track),
-                    execution: if enabled {
+                    execution: if waiting {
+                        wire::ExecutionStatus::WaitingForSource
+                    } else if enabled {
                         wire::ExecutionStatus::Installed
                     } else {
                         wire::ExecutionStatus::Disabled

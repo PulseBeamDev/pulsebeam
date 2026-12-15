@@ -106,7 +106,10 @@ pub(super) fn check(source: &Track) {
     let first = receiver_spec(id, source.meta().room.room.as_str(), "listen", 321, true);
     pulsebeam_proto::state::validation::validate_spec(&first).expect("valid receiving fixture");
     desire(&mut participant, &mut sink, 1, 1, Some(first.clone()));
-    assert!(participant.result(1).is_none());
+    assert!(
+        matches!(participant.outcome(1, 1), wire::control_result::Outcome::Waiting(binding)
+        if binding.publication_id == id.as_str() && binding.binding_id == resource(1))
+    );
     let mid = Mid::from("listen");
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
     assert_eq!(participant.transport.sender_binding(mid), Some((321, 111)));

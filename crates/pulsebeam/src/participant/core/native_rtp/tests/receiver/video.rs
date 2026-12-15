@@ -96,7 +96,10 @@ pub(super) fn check(
     ] {
         pulsebeam_proto::state::validation::validate_spec(&spec).unwrap();
         desire(participant, sink, reference, reference, Some(spec));
-        assert!(participant.result(reference).is_none());
+        assert!(
+            matches!(participant.outcome(reference, reference), wire::control_result::Outcome::Waiting(binding)
+            if binding.publication_id == id.as_str() && binding.binding_id == resource(reference))
+        );
         if reference == 5 {
             let blocked = Mid::from("blocked");
             assert!(

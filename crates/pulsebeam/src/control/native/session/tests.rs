@@ -1773,6 +1773,21 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
             .unwrap(),
         ExecutionDisposition::Accepted
     ));
+    let paused = session.control_result(1, 100).unwrap();
+    assert!(matches!(
+        paused.outcome,
+        Some(wire::control_result::Outcome::Live(_))
+    ));
+    session
+        .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
+            binding: 1,
+            execution: crate::participant::policy::ReceiverExecution {
+                ready: false,
+                ..execution
+            },
+        })
+        .unwrap();
+    assert_eq!(session.control_result(1, 100), Some(paused));
     assert!(!session.wants_media(1));
     assert!(!session.receives_publication(1, &source_id.as_str()));
     assert!(

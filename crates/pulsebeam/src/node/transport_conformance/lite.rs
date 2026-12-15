@@ -542,7 +542,9 @@ impl Peer {
         let result = self
             .await_update(|update| match update {
                 Update::Resource(result)
-                    if result.resource == resource && result.revision == revision =>
+                    if result.resource == resource
+                        && result.revision == revision
+                        && !matches!(result.outcome, Some(Outcome::Waiting(_))) =>
                 {
                     Some(result)
                 }

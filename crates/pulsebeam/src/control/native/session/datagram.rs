@@ -71,21 +71,34 @@ impl NativeSession {
                 (_, Some(wire::confirmed_state::Value::SubscriptionSelector(_))) => {
                     Some(Outcome::Selector(wire::control_result::SelectorAccepted {}))
                 }
-                (_, Some(wire::confirmed_state::Value::Owned(live))) => match live.execution() {
-                    wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled => {
-                        live.track.as_ref().map(|track| {
-                            Outcome::Live(wire::ControlLive {
-                                publication_id: track.publication_id.clone(),
-                                binding_id: resource,
-                                track: (web
-                                    || matches!(track.kind, Some(wire::track::Kind::Data(_))))
+                (_, Some(wire::confirmed_state::Value::Owned(live))) => {
+                    let project = match live.execution() {
+                        wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled => {
+                            Outcome::Live
+                        }
+                        wire::ExecutionStatus::WaitingForSource
+                            if matches!(
+                                owned.declaration.declaration,
+                                Some(wire::resource_spec::Declaration::Subscription(_))
+                            ) && owned
+                                .declaration
+                                .settings
+                                .is_some_and(|settings| settings.enabled == Some(true)) =>
+                        {
+                            Outcome::Waiting
+                        }
+                        _ => return Err(OutputError::InvalidObservation),
+                    };
+                    live.track.as_ref().map(|track| {
+                        project(wire::ControlLive {
+                            publication_id: track.publication_id.clone(),
+                            binding_id: resource,
+                            track: (web || matches!(track.kind, Some(wire::track::Kind::Data(_))))
                                 .then(|| track.clone()),
-                                activity: live.activity.filter(|_| web),
-                            })
+                            activity: live.activity.filter(|_| web),
                         })
-                    }
-                    _ => None,
-                },
+                    })
+                }
                 _ => None,
             };
             if let Some(outcome) = outcome {
@@ -114,19 +127,8 @@ impl NativeSession {
             .filter(|result| {
                 !matches!(
                     result.outcome,
-                    Some(Outcome::Live(_) | Outcome::Selector(_))
-                ) || (self.authorization_current(unix_now)
-                    && self.owned_may_continue(resource)
-                    && self.rows.get(&Key::Owned(resource)).is_some_and(|row| {
-                        match row.value.value.as_ref() {
-                            Some(wire::confirmed_state::Value::Owned(live)) => matches!(
-                                live.execution(),
-                                wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled
-                            ),
-                            Some(wire::confirmed_state::Value::SubscriptionSelector(_)) => true,
-                            _ => false,
-                        }
-                    }))
+                    Some(Outcome::Live(_) | Outcome::Waiting(_) | Outcome::Selector(_))
+                ) || (self.authorization_current(unix_now) && self.owned_may_continue(resource))
             })
             .cloned()
     }

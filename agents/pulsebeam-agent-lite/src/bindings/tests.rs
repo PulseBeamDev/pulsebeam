@@ -532,7 +532,37 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
         .binding_prepared(&target, actual.clone(), NOW)
         .unwrap();
     control.poll(NOW).unwrap().unwrap();
-    let result = live(resource, "pub_bob");
+    let mut result = live(resource, "pub_bob");
+    let Some(Outcome::Live(binding)) = result.outcome.clone() else {
+        panic!("live byte receiver")
+    };
+    let waiting = |version| ControlResult {
+        resource,
+        revision: 1,
+        version,
+        outcome: Some(Outcome::Waiting(binding.clone())),
+    };
+    let mut foreign = binding.clone();
+    foreign.track.as_mut().unwrap().participant_id = "mallory".into();
+    assert!(!observe(
+        &mut bindings,
+        &mut control,
+        &ControlResult {
+            outcome: Some(Outcome::Waiting(foreign)),
+            ..waiting(90)
+        },
+        at
+    ));
+    assert!(observe(&mut bindings, &mut control, &waiting(1), at));
+    assert!(bindings.live(resource).is_none());
+    assert!(
+        bindings
+            .session()
+            .rtc
+            .rtp_receive_binding(actual.primary)
+            .is_some()
+    );
+    result.version = 2;
     let at = at + Duration::from_millis(10);
     assert!(observe(&mut bindings, &mut control, &result, at));
     assert!(bindings.primary(&early).is_none());
@@ -604,19 +634,38 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
     );
     assert_eq!(receiver.deadline(), Some(Duration::from_secs(1)));
 
+    assert!(observe(&mut bindings, &mut control, &waiting(3), at));
+    assert!(!bindings.authorizes(scope));
+    assert!(bindings.primary(&event).is_none());
+    assert!(bindings.feedback(&report).is_none());
+    assert!(!observe(&mut bindings, &mut control, &result, at));
+    assert!(bindings.live(resource).is_none());
+    assert!(
+        bindings
+            .session()
+            .rtc
+            .rtp_receive_binding(actual.primary)
+            .is_some()
+    );
+    result.version = 4;
+    let at = at + Duration::from_millis(1);
+    assert!(observe(&mut bindings, &mut control, &result, at));
+    assert!(!observe(&mut bindings, &mut control, &waiting(3), at));
+    assert!(bindings.primary(&event).is_none());
+    assert_eq!(bindings.live(resource).unwrap().scope, scope);
     let denied = wire::Failure {
         code: wire::FailureCode::PermissionDenied.into(),
         ..Default::default()
     };
     let refused = ControlResult {
-        version: 2,
+        version: 5,
         outcome: Some(Outcome::Failure(denied.clone())),
         ..result
     };
     assert!(!observe(&mut bindings, &mut control, &refused, at));
     assert!(bindings.authorizes(scope));
     let gone = ControlResult {
-        version: 3,
+        version: 6,
         outcome: Some(Outcome::Gone(denied)),
         ..refused
     };

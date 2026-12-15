@@ -310,27 +310,6 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(crate) fn observe_execution_result(
-        &mut self,
-        reference: u64,
-        execution: wire::ExecutionStatus,
-    ) -> Result<(), OutputError> {
-        let key = Key::Owned(reference);
-        let Some(row) = self.rows.get(&key) else {
-            return Ok(());
-        };
-        if row.owned.as_ref().is_none_or(|owned| owned.retired) {
-            return Ok(());
-        }
-        let mut value = row.value.clone();
-        let Some(wire::confirmed_state::Value::Owned(live)) = &mut value.value else {
-            return Ok(());
-        };
-        live.execution = execution as i32;
-        self.put(key, value)?;
-        self.sync_lookup_interest(reference)
-    }
-
     fn receiver_status(
         execution: &crate::participant::policy::ReceiverExecution,
     ) -> wire::ExecutionStatus {
@@ -347,20 +326,30 @@ impl NativeSession {
         reference: u64,
         execution: &crate::participant::policy::ReceiverExecution,
     ) -> Result<(), OutputError> {
-        let Some(owned) = self
-            .rows
-            .get(&Key::Owned(reference))
-            .and_then(|row| row.owned.as_ref())
-            .filter(|owned| !owned.retired)
-        else {
+        let key = Key::Owned(reference);
+        let Some(row) = self.rows.get(&key) else {
+            return Ok(());
+        };
+        let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired) else {
             return Ok(());
         };
         if !super::receiver_target(&owned.declaration)
             .is_ok_and(|target| target.source == execution.source)
+            || owned
+                .declaration
+                .settings
+                .and_then(|settings| settings.enabled)
+                != Some(execution.enabled)
         {
             return Ok(());
         }
-        self.observe_execution_result(reference, Self::receiver_status(execution))
+        let mut value = row.value.clone();
+        let Some(wire::confirmed_state::Value::Owned(live)) = &mut value.value else {
+            return Ok(());
+        };
+        live.execution = Self::receiver_status(execution) as i32;
+        self.put(key, value)?;
+        self.sync_lookup_interest(reference)
     }
 
     pub(crate) fn observe_resource(

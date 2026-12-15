@@ -3757,27 +3757,44 @@ mod replacement_tests {
             }))
         );
         actor.service_native_connections();
-        assert!(endpoint.output_datagram().is_none());
-        assert!(
-            endpoint.fact(handoff::Fact::Resource(ResourceObservation::Receiver {
-                binding: RECEIVER,
-                execution: ReceiverExecution {
-                    ready: true,
-                    ..execution
-                }
-            }))
-        );
-        actor.service_native_connections();
-        let installed = receiver_result(endpoint);
-        let Some(Outcome::Live(live)) = &installed.outcome else {
-            panic!("installed receiver")
+        let waiting = receiver_result(endpoint);
+        let Some(Outcome::Waiting(binding)) = &waiting.outcome else {
+            panic!("waiting receiver")
         };
-        assert_eq!(live.binding_id, RECEIVER);
-        assert_eq!(live.track, crate::control::native::track_descriptor(track));
-        assert!(endpoint.output_datagram().is_none());
+        assert_eq!(binding.binding_id, RECEIVER);
+        assert_eq!(
+            binding.track,
+            crate::control::native::track_descriptor(track)
+        );
         request_receiver(actor, endpoint, &receiver_request(track));
-        assert_eq!(receiver_result(endpoint), installed);
-        assert!(endpoint.command().is_none());
+        assert_eq!(receiver_result(endpoint), waiting);
+        let mut version = waiting.version;
+        for ready in [true, false, true] {
+            let fact = || {
+                handoff::Fact::Resource(ResourceObservation::Receiver {
+                    binding: RECEIVER,
+                    execution: ReceiverExecution { ready, ..execution },
+                })
+            };
+            assert!(endpoint.fact(fact()));
+            assert!(endpoint.fact(fact()));
+            actor.service_native_connections();
+            let changed = receiver_result(endpoint);
+            assert!(changed.version > version);
+            version = changed.version;
+            assert_eq!(
+                changed.outcome,
+                Some(if ready {
+                    Outcome::Live(binding.clone())
+                } else {
+                    Outcome::Waiting(binding.clone())
+                })
+            );
+            assert!(endpoint.output_datagram().is_none());
+            request_receiver(actor, endpoint, &receiver_request(track));
+            assert_eq!(receiver_result(endpoint), changed);
+            assert!(endpoint.command().is_none());
+        }
     }
 
     fn finish_receiver_revocation(

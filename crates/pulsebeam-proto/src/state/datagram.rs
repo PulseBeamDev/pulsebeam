@@ -453,7 +453,8 @@ fn valid_result(result: &ControlResult) -> bool {
         && result.revision != 0
         && result.version != 0
         && match &result.outcome {
-            Some(Outcome::Live(live)) => {
+            Some(Outcome::Waiting(binding)) if binding.activity.is_some() => false,
+            Some(Outcome::Live(live) | Outcome::Waiting(live)) => {
                 valid_publication_id(&live.publication_id)
                     && live.binding_id != 0
                     && live.track.as_ref().is_none_or(|track| {
@@ -677,6 +678,9 @@ mod tests {
     const LIVE: &[u8] = &[
         0x08, 9, 0x10, 2, 0x30, 1, 0x3a, 6, 0x0a, 2, b'i', b'd', 0x10, 11,
     ];
+    const WAITING: &[u8] = &[
+        0x08, 9, 0x10, 2, 0x30, 2, 0xc2, 0x03, 6, 0x0a, 2, b'i', b'd', 0x10, 11,
+    ];
     const RETIRED: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 2, 0x42, 0];
     const FAILED: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 3, 0x4a, 2, 0x08, 2];
     const GONE: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 4, 0xaa, 0x01, 2, 0x08, 2];
@@ -728,17 +732,18 @@ mod tests {
 
     #[test]
     fn literal_directional_results() {
-        let live = Outcome::Live(ControlLive {
+        let live = ControlLive {
             publication_id: "id".into(),
             binding_id: 11,
             ..Default::default()
-        });
+        };
         let denied = Failure {
             code: FailureCode::PermissionDenied.into(),
             diagnostic: "".into(),
         };
         for (literal, revision, version, outcome) in [
-            (LIVE, 2, 1, live),
+            (LIVE, 2, 1, Outcome::Live(live.clone())),
+            (WAITING, 2, 2, Outcome::Waiting(live)),
             (RETIRED, 4, 2, Outcome::Retired(control_result::Retired {})),
             (FAILED, 4, 3, Outcome::Failure(denied.clone())),
             (GONE, 4, 4, Outcome::Gone(denied)),
@@ -757,7 +762,7 @@ mod tests {
 
     #[test]
     fn rejects_prefixes_merges_and_partial_bodies() {
-        for literal in [PUBLISH, SUBSCRIBE, RETIRE, LIVE, RETIRED, FAILED] {
+        for literal in [PUBLISH, SUBSCRIBE, RETIRE, LIVE, WAITING, RETIRED, FAILED] {
             for end in 0..literal.len() {
                 let prefix = literal.get(..end).unwrap();
                 assert!(decode_intent(prefix, MAX_CONTROL_BYTES).is_err());

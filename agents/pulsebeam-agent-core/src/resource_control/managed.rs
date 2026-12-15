@@ -60,8 +60,25 @@ pub enum BindingChange {
 pub(super) struct Managed {
     target: LiteTarget,
     dirty: bool,
-    pub(super) fenced: bool,
+    fenced: bool,
     fence_pending: bool,
+}
+
+impl Managed {
+    pub(super) fn accepts(&self, binding: &pulsebeam_proto::state::ControlLive) -> bool {
+        use pulsebeam_proto::state::{TrackKind, validation};
+        if self.fenced {
+            return false;
+        }
+        match &self.target.resource {
+            LiteResource::DataSubscription(selector) => {
+                binding.track.as_ref().is_some_and(|track| {
+                    validation::matches_source_address(track, &selector.address(TrackKind::Data))
+                })
+            }
+            _ => true,
+        }
+    }
 }
 
 pub(super) fn fence(managed: &mut Option<Managed>) {

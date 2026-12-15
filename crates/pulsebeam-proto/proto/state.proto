@@ -673,6 +673,7 @@ message ControlResult {
     Failure failure = 9; // Operation refused; does not retire a previous binding.
     Failure gone = 21; // Terminal lifetime loss after any physical cutoff.
     SelectorAccepted selector = 55;
+    ControlLive waiting = 56; // Admitted enabled receive, exact route currently unavailable.
   }
 
   message Retired {}
@@ -681,7 +682,7 @@ message ControlResult {
 
 message ControlLive {
   string publication_id = 1; // Opaque canonical publication ID, 1..128 UTF-8 bytes.
-  uint64 binding_id = 2; // Nonzero exact ready binding.
+  uint64 binding_id = 2; // Nonzero exact binding, preserved across route loss.
   Track track = 3; // Admitted source metadata, when the carrier projects media state.
   optional MediaActivity activity = 4; // Publication demand, not packet progress.
 }
