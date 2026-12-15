@@ -180,6 +180,7 @@ impl Demuxer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_transport(
         &self,
         address: NodeTransportAddress,

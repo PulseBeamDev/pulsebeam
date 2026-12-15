@@ -302,11 +302,8 @@ impl DirectRtpOrigin {
     }
 
     pub(crate) fn take_publication(&mut self) -> Option<crate::track::Track> {
-        while let Some(event) = self.execution.pipeline.pop_participant_event() {
-            if let crate::shard::events::ParticipantEvent::Control(ShardEvent::TrackPublished(
-                track,
-            )) = event
-            {
+        while let Some(event) = self.execution.events.pop_front() {
+            if let ShardEvent::TrackPublished(track) = event {
                 return Some(track);
             }
         }
@@ -377,12 +374,11 @@ impl DirectRtpFixture {
                 publication_id: publication
             }
         ));
-        origin.execution.flush_participant_events(64);
         let (source, emission, encoding) = loop {
             match origin
                 .execution
-                .pipeline
-                .pop_shard_event()
+                .events
+                .pop_front()
                 .expect("applied RTC receive binding must expose the source")
             {
                 ShardEvent::LocalFabricRtpSourceReady {
@@ -925,13 +921,7 @@ impl FabricRtpFixture {
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
         let receiver = execution.registry.resolve_mut(handle).unwrap();
-        let sink = execution
-            .pipeline
-            .participant_sink(crate::shard::events::ParticipantBinding {
-                participant_id: receiver.participant_id,
-                connection_id: receiver.connection_id,
-                handle,
-            });
+        let sink = PipelineSinkRef::new(&mut execution.events, receiver);
         (receiver, sink)
     }
 
@@ -939,7 +929,7 @@ impl FabricRtpFixture {
         &mut self,
         publication: crate::entity::PublicationKey,
     ) -> Option<crate::track::Track> {
-        while let Some(event) = self.execution.pipeline.pop_shard_event() {
+        while let Some(event) = self.execution.events.pop_front() {
             if let ShardEvent::TrackPublished(track) = event
                 && track.id() == publication
             {
@@ -947,10 +937,6 @@ impl FabricRtpFixture {
             }
         }
         None
-    }
-
-    pub(crate) fn flush_receiver_feedback(&mut self) {
-        self.execution.flush_participant_events(64);
     }
 
     pub(crate) fn receiver_handoff_staged(&mut self) -> bool {

@@ -2449,14 +2449,26 @@ impl ControllerActor {
             ShardEvent::TransportAuthenticated {
                 flow,
                 source_shard,
-                address,
+                connection_id,
             } => {
+                let Some((_, endpoint)) = self.core.registry.get_connection(connection_id) else {
+                    return;
+                };
+                let Some(address) = endpoint.transport else {
+                    return;
+                };
                 let owner_shard = address.shard();
                 let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
                     debug_assert!(false, "shard index must fit in u16");
                     return;
                 };
                 self.pin_flow_to_owner(flow.source, flow.destination, owner);
+                if source_shard != owner_shard {
+                    self.command_backlog.push_back((
+                        owner_shard,
+                        ShardCommand::AuthenticateTransport { flow, address },
+                    ));
+                }
                 self.command_backlog.push_back((
                     source_shard,
                     ShardCommand::AuthenticateTransport { flow, address },
@@ -5455,10 +5467,10 @@ mod replacement_tests {
     }
 
     #[test]
-    fn authenticated_transport_pins_the_exact_flow_and_queues_source_authentication() {
+    fn authentication_pins_only_live_connections_and_updates_each_socket_once() {
         let source = "203.0.113.7:40000".parse().unwrap();
         let destination = "198.51.100.1:3478".parse().unwrap();
-        for (owner, ingress) in [(0, 1), (1, 0)] {
+        for (owner, ingress) in [(0, 0), (0, 1), (1, 0)] {
             let mut actor = actor_with_shards(2);
             let owner_shard = ShardId::new(owner);
             let source_shard = ShardId::new(ingress);
@@ -5466,30 +5478,54 @@ mod replacement_tests {
                 crate::route::TransportRoute::new(owner_shard, 51),
                 7,
             );
+            let participant = crate::entity::fixture_participant_id();
+            let room = RoomId::new("steering").unwrap();
+            actor
+                .core
+                .registry
+                .add_participant(participant, room, owner_shard, Some(address));
+            let connection_id = actor
+                .core
+                .registry
+                .get_participant(&participant)
+                .unwrap()
+                .connection_id;
             let (pins, mut received) = pulsebeam_runtime::sync::mpsc::channel(2);
             actor.set_steering(Some(Box::new(RecordingSteering(pins))));
-            actor.handle_shard_event((
-                owner_shard,
-                ShardEvent::TransportAuthenticated {
-                    flow: crate::shard::demux::UdpFlow {
-                        source,
-                        destination,
+            let authenticated = || {
+                (
+                    owner_shard,
+                    ShardEvent::TransportAuthenticated {
+                        flow: crate::shard::demux::UdpFlow {
+                            source,
+                            destination,
+                        },
+                        source_shard,
+                        connection_id,
                     },
-                    source_shard,
-                    address,
-                },
-            ));
-
+                )
+            };
+            actor.handle_shard_event(authenticated());
             assert_eq!(
                 received.try_recv().unwrap(),
                 (source, destination, u16::try_from(owner).unwrap())
             );
-            assert!(received.try_recv().is_err(), "one flow must be pinned once");
-            assert!(matches!(
-                actor.command_backlog.pop_front(),
-                Some((target, ShardCommand::AuthenticateTransport { flow, address: actual_address }))
-                    if target == source_shard && flow.source == source && flow.destination==destination && actual_address == address
-            ));
+            assert!(received.try_recv().is_err());
+            for expected in std::iter::once(owner_shard)
+                .chain((source_shard != owner_shard).then_some(source_shard))
+            {
+                assert!(matches!(
+                    actor.command_backlog.pop_front(),
+                    Some((target, ShardCommand::AuthenticateTransport { flow, address: actual_address }))
+                        if target == expected && flow.source == source && flow.destination==destination && actual_address == address
+                ));
+            }
+            actor
+                .core
+                .registry
+                .add_participant(participant, room, owner_shard, Some(address));
+            actor.handle_shard_event(authenticated());
+            assert!(received.try_recv().is_err());
             assert!(actor.command_backlog.is_empty());
         }
     }

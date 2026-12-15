@@ -4,7 +4,6 @@
 
 use pulsebeam_runtime::rt::{ManagedIo, Service};
 use std::{
-    collections::VecDeque,
     future::Future,
     task::{Context, Poll},
 };
@@ -62,7 +61,6 @@ pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
 pub(crate) const SHARD_FRAME_BUDGET: usize = 256;
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_PLAN_OPERATION_BUDGET: usize = 256;
-pub(crate) const SHARD_PIPELINE_BUDGET: usize = 512;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 pub(crate) const SHARD_PARTICIPANT_BUDGET: usize = 64;
@@ -191,7 +189,7 @@ pub(crate) enum ShardEvent {
     TransportAuthenticated {
         flow: super::demux::UdpFlow,
         source_shard: ShardId,
-        address: crate::route::NodeTransportAddress,
+        connection_id: crate::entity::ConnectionId,
     },
     ParticipantClosed {
         participant: ParticipantId,
@@ -306,7 +304,6 @@ pub(crate) struct ShardWorker {
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
     event_tx: mailbox::Sender<ShardEventMessage>,
-    shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
     router: LinkTransport,
@@ -443,7 +440,6 @@ impl ShardWorker {
             loop_start: Instant::now(),
             command_rx,
             event_tx,
-            shard_event_backlog: VecDeque::new(),
             frame_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             router,
@@ -516,7 +512,7 @@ impl ShardWorker {
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
-        if !self.shard_event_backlog.is_empty() {
+        if !self.core.events().is_empty() {
             return Ok(());
         }
         let deadline = self.next_wait_deadline();
@@ -609,10 +605,6 @@ impl ShardWorker {
         for _ in 0..2 {
             self.drive_endpoints(now, udp_socket);
         }
-        if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
-            self.tick_budget_hit("participant_events");
-        }
-
         // TCP is deliberately last. Charge every item at its configured maximum
         // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.
         if let Some(inbox) = &mut self.tcp_inbox {
@@ -655,11 +647,7 @@ impl ShardWorker {
     /// lifecycle state when the controller mailbox is temporarily full.
     fn flush_shard_events(&mut self) -> Result<(), ShardError> {
         for _ in 0..SHARD_EVENT_BUDGET {
-            let event = self
-                .shard_event_backlog
-                .pop_front()
-                .or_else(|| self.core.pop_shard_event());
-            let Some(event) = event else {
+            let Some(event) = self.core.events().pop_front() else {
                 break;
             };
             match self.event_tx.try_send((self.router.shard_id, event)) {
@@ -669,13 +657,13 @@ impl ShardWorker {
                     return Err(ShardError::ManagerDisconnected);
                 }
                 Err(mailbox::TrySendError::Full(ev)) => {
-                    self.shard_event_backlog.push_front(ev.1);
+                    self.core.events().push_front(ev.1);
                     break;
                 }
             }
         }
 
-        if !self.shard_event_backlog.is_empty() || self.core.has_pending_events() {
+        if !self.core.events().is_empty() {
             self.tick_budget_hit("shard_events");
         }
 

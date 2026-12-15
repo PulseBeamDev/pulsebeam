@@ -15,7 +15,6 @@ use crate::clock::WallAnchor;
 #[cfg(test)]
 use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
-use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::shard_update::PacketCutoff;
 use crate::{
     keys::ParticipantHandle,
@@ -24,7 +23,7 @@ use crate::{
         batcher::{TcpFrame, UdpWork},
     },
     shard::{
-        events::EventPipeline, participants::ParticipantRegistry, router::ShardRuntime,
+        events::PipelineSinkRef, participants::ParticipantRegistry, router::ShardRuntime,
         updates::ShardUpdateApplication,
     },
 };
@@ -62,7 +61,7 @@ pub(crate) struct ShardExecution {
     retiring: HashMap<ConnectionId, TcpRetirement>,
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
     pub(super) runtime: ShardRuntime,
-    pipeline: EventPipeline,
+    events: std::collections::VecDeque<ShardEvent>,
     wall: WallAnchor,
 }
 
@@ -147,16 +146,8 @@ impl ShardCore {
         }
     }
 
-    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
-        self.execution.flush_participant_events(budget)
-    }
-
-    pub(crate) fn has_pending_events(&self) -> bool {
-        self.execution.has_pending_events()
-    }
-
-    pub(crate) fn pop_shard_event(&mut self) -> Option<ShardEvent> {
-        self.execution.pop_shard_event()
+    pub(super) fn events(&mut self) -> &mut std::collections::VecDeque<ShardEvent> {
+        &mut self.execution.events
     }
 
     pub(crate) fn participant_count(&self) -> usize {
@@ -211,7 +202,7 @@ impl ShardExecution {
             retiring: HashMap::new(),
             packet_drains: Default::default(),
             runtime,
-            pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
+            events: std::collections::VecDeque::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
         }
     }
@@ -424,16 +415,8 @@ impl ShardExecution {
         let Some(meta) = self.registry.resolve_mut(handle) else {
             return false;
         };
-        let who = crate::shard::events::ParticipantBinding {
-            participant_id: meta.participant_id,
-            connection_id: connection,
-            handle,
-        };
-        meta.apply(
-            &mut self.pipeline.participant_sink(who),
-            effect,
-            track_handle,
-        );
+        let mut events = PipelineSinkRef::new(&mut self.events, meta);
+        meta.apply(&mut events, effect, track_handle);
         self.registry.wake_rtc(handle);
         true
     }
@@ -590,88 +573,6 @@ impl ShardExecution {
         }
     }
 
-    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
-        debug_assert!(budget > 0);
-        let mut processed = 0;
-        while processed < budget {
-            let Some(event) = self.pipeline.pop_participant_event() else {
-                break;
-            };
-            processed = processed.saturating_add(1);
-            match event {
-                ParticipantEvent::Binding(ev) => match ev {
-                    ParticipantBindingEvent::Activated {
-                        track,
-                        subscriber,
-                        connection_id,
-                    } => self.pipeline.push_shard_event(ShardEvent::TrackSubscribed {
-                        subscriber,
-                        connection_id,
-                        track,
-                    }),
-                    ParticipantBindingEvent::Deactivated {
-                        track,
-                        subscriber,
-                        connection_id,
-                    } => self
-                        .pipeline
-                        .push_shard_event(ShardEvent::TrackUnsubscribed {
-                            subscriber,
-                            connection_id,
-                            track,
-                        }),
-                },
-                ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Connected {
-                    participant_key,
-                    source,
-                    destination,
-                    source_shard,
-                }) => {
-                    let Some(address) = self.registry.ingress_for(participant_key) else {
-                        debug_assert!(false, "authenticated participant must still be registered");
-                        continue;
-                    };
-                    let flow = crate::shard::demux::UdpFlow {
-                        source,
-                        destination,
-                    };
-                    if self.socket.resolve_transport(address) != Some(participant_key) {
-                        continue;
-                    }
-                    self.socket.authenticate(flow, address);
-                    self.pipeline
-                        .push_shard_event(ShardEvent::TransportAuthenticated {
-                            flow,
-                            source_shard,
-                            address,
-                        });
-                }
-                ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Exited {
-                    participant_id,
-                    connection_id,
-                }) => {
-                    self.pipeline
-                        .push_shard_event(ShardEvent::ParticipantClosed {
-                            participant: participant_id,
-                            connection_id,
-                        });
-                }
-                ParticipantEvent::Control(ev) => {
-                    self.pipeline.push_shard_event(ev);
-                }
-            }
-        }
-        processed
-    }
-
-    pub(crate) fn has_pending_events(&self) -> bool {
-        self.pipeline.has_pending()
-    }
-
-    pub(crate) fn pop_shard_event(&mut self) -> Option<ShardEvent> {
-        self.pipeline.pop_shard_event()
-    }
-
     fn on_command(&mut self, cmd: ShardCommand) {
         match cmd {
             ShardCommand::MaterializeParticipant {
@@ -802,16 +703,10 @@ impl ShardExecution {
         let Some(participant) = self.registry.resolve_mut(key) else {
             return UdpWork::default();
         };
-        let who = crate::shard::events::ParticipantBinding {
-            participant_id: participant.participant_id,
-            connection_id: participant.connection_id,
-            handle: key,
-        };
-        let turn = participant.turn(now, &mut self.pipeline.participant_sink(who));
-        for report in turn.installs {
-            self.pipeline
-                .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
-        }
+        let mut events = PipelineSinkRef::new(&mut self.events, participant);
+        let turn = participant.turn(now, &mut events);
+        self.events
+            .extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
         Self::settle_frame(&mut self.packet_drains, turn.settled);
         if let Some(deadline) = turn.deadline {
             self.registry.schedule.arm(key, deadline);
@@ -901,7 +796,6 @@ mod wrong_owner_tests {
     #[test]
     fn forwarded_flow_is_classified_once_and_reports_the_registered_owner() {
         use crate::participant::event::ParticipantSink;
-        use crate::shard::events::ParticipantBinding;
 
         let host_ip = pulsebeam_runtime::testing::test_host_ip("192.168.250.13");
         pulsebeam_runtime::testing::run_local(host_ip, async move {
@@ -1018,25 +912,21 @@ mod wrong_owner_tests {
             assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
             assert_eq!(core.execution.socket.stun_parses(), 0);
             assert_eq!(core.execution.socket.cached(flow), Some(address));
-            core.execution
-                .pipeline
-                .participant_sink(ParticipantBinding {
-                    participant_id,
-                    connection_id,
-                    handle,
-                })
-                .connected(source, destination, ingress);
-            assert_eq!(core.flush_participant_events(1), 1);
+            let participant = core.execution.registry.resolve_mut(handle).unwrap();
+            PipelineSinkRef::new(&mut core.execution.events, participant).connected(
+                source,
+                destination,
+                ingress,
+            );
             assert!(matches!(
-                core.pop_shard_event(),
+                core.events().pop_front(),
                 Some(ShardEvent::TransportAuthenticated {
                     flow: actual_flow,
                     source_shard,
-                    address: actual_address,
-                }) if actual_flow == flow
-                    && source_shard == ingress && actual_address == address && address.shard() == owner
+                    connection_id: actual,
+                }) if actual_flow == flow && source_shard == ingress && actual == connection_id
             ));
-            assert!(core.pop_shard_event().is_none());
+            assert!(core.events().is_empty());
         });
     }
 

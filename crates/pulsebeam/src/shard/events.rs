@@ -2,99 +2,26 @@ use std::collections::VecDeque;
 
 use super::worker::ShardEvent;
 use crate::entity::{ConnectionId, ParticipantId};
-use crate::keys::ParticipantHandle;
-
 use crate::participant::event::ParticipantSink;
 use crate::track::{Track, TrackMeta};
 
-/// The shard-local binding of the participant emitting into the pipeline.
-///
-/// A sink is built per participant in the dirty loop, which already holds
-/// both the handle and stable identity, so carrying both costs nothing and
-/// lets hot events use the handle while lifecycle events keep using the ID.
-#[derive(Clone, Copy)]
-pub(crate) struct ParticipantBinding {
-    pub participant_id: ParticipantId,
-    pub connection_id: ConnectionId,
-    pub handle: ParticipantHandle,
-}
-
-pub(super) enum ParticipantEvent {
-    Binding(ParticipantBindingEvent),
-    Lifecycle(ParticipantLifecycleEvent),
-    Control(ShardEvent),
-}
-
-pub enum ParticipantBindingEvent {
-    Activated {
-        subscriber: ParticipantId,
-        connection_id: ConnectionId,
-        track: TrackMeta,
-    },
-    Deactivated {
-        subscriber: ParticipantId,
-        connection_id: ConnectionId,
-        track: TrackMeta,
-    },
-}
-
-pub enum ParticipantLifecycleEvent {
-    Connected {
-        participant_key: ParticipantHandle,
-        source: std::net::SocketAddr,
-        destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
-    },
-    Exited {
-        participant_id: ParticipantId,
-        connection_id: ConnectionId,
-    },
-}
-
-pub(crate) struct EventPipeline {
-    participant_events: VecDeque<ParticipantEvent>,
-    shard_events: VecDeque<ShardEvent>,
-}
-
-impl EventPipeline {
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            participant_events: VecDeque::with_capacity(cap),
-            shard_events: VecDeque::with_capacity(cap),
-        }
-    }
-
-    pub fn participant_sink(&mut self, who: ParticipantBinding) -> PipelineSinkRef<'_> {
-        PipelineSinkRef {
-            id: who.participant_id,
-            connection_id: who.connection_id,
-            key: who.handle,
-            pipeline: self,
-        }
-    }
-
-    pub(super) fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
-        self.participant_events.pop_front()
-    }
-
-    pub fn push_shard_event(&mut self, ev: ShardEvent) {
-        self.shard_events.push_back(ev);
-    }
-
-    pub fn pop_shard_event(&mut self) -> Option<ShardEvent> {
-        self.shard_events.pop_front()
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.participant_events.is_empty() || !self.shard_events.is_empty()
-    }
-}
-
-pub struct PipelineSinkRef<'a> {
+pub(crate) struct PipelineSinkRef<'a> {
     id: ParticipantId,
     connection_id: ConnectionId,
-    key: ParticipantHandle,
-    pipeline: &'a mut EventPipeline,
+    events: &'a mut VecDeque<ShardEvent>,
+}
+
+impl<'a> PipelineSinkRef<'a> {
+    pub(super) fn new(
+        events: &'a mut VecDeque<ShardEvent>,
+        owner: &crate::participant::Connection,
+    ) -> Self {
+        Self {
+            id: owner.participant_id,
+            connection_id: owner.connection_id,
+            events,
+        }
+    }
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
@@ -105,73 +32,54 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         destination: std::net::SocketAddr,
         source_shard: crate::id::ShardId,
     ) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Lifecycle(
-                ParticipantLifecycleEvent::Connected {
-                    participant_key: self.key,
-                    source,
-                    destination,
-                    source_shard,
-                },
-            ));
+        self.events.push_back(ShardEvent::TransportAuthenticated {
+            connection_id: self.connection_id,
+            flow: super::demux::UdpFlow {
+                source,
+                destination,
+            },
+            source_shard,
+        });
     }
 
     #[inline]
     fn activate_track(&mut self, track: TrackMeta) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Binding(
-                ParticipantBindingEvent::Activated {
-                    subscriber: self.id,
-                    connection_id: self.connection_id,
-                    track,
-                },
-            ));
+        self.events.push_back(ShardEvent::TrackSubscribed {
+            subscriber: self.id,
+            connection_id: self.connection_id,
+            track,
+        });
     }
 
     #[inline]
     fn deactivate_track(&mut self, track: TrackMeta) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Binding(
-                ParticipantBindingEvent::Deactivated {
-                    subscriber: self.id,
-                    connection_id: self.connection_id,
-                    track,
-                },
-            ));
+        self.events.push_back(ShardEvent::TrackUnsubscribed {
+            subscriber: self.id,
+            connection_id: self.connection_id,
+            track,
+        });
     }
 
     #[inline]
     fn publish_track(&mut self, track: Track) {
         debug_assert_eq!(track.meta().origin, self.id);
         debug_assert_eq!(track.meta().connection_id, self.connection_id);
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(ShardEvent::TrackPublished(track)));
+        self.events.push_back(ShardEvent::TrackPublished(track));
     }
 
     #[inline]
     fn unpublish_track(&mut self, meta: TrackMeta) {
         debug_assert_eq!(meta.origin, self.id);
         debug_assert_eq!(meta.connection_id, self.connection_id);
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(ShardEvent::TrackUnpublished(
-                meta,
-            )));
+        self.events.push_back(ShardEvent::TrackUnpublished(meta));
     }
 
     #[inline]
     fn unpublish_owned_track(&mut self, meta: TrackMeta, reference: u64) {
         debug_assert_eq!(meta.origin, self.id);
         debug_assert_eq!(meta.connection_id, self.connection_id);
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedTrackUnpublished { meta, reference },
-            ));
+        self.events
+            .push_back(ShardEvent::OwnedTrackUnpublished { meta, reference });
     }
 
     fn set_owned_subscription(
@@ -181,45 +89,33 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         track: crate::entity::PublicationKey,
         enabled: bool,
     ) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedSubscriptionSet {
-                    connection_id: self.connection_id,
-                    request: crate::control::topology::OwnedSubscription {
-                        source_room,
-                        subscriber: self.id,
-                        reference,
-                        track,
-                        enabled,
-                    },
-                },
-            ));
+        self.events.push_back(ShardEvent::OwnedSubscriptionSet {
+            connection_id: self.connection_id,
+            request: crate::control::topology::OwnedSubscription {
+                source_room,
+                subscriber: self.id,
+                reference,
+                track,
+                enabled,
+            },
+        });
     }
 
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedSubscriptionRemoved {
-                    source_room,
-                    subscriber: self.id,
-                    connection_id: self.connection_id,
-                    reference,
-                },
-            ));
+        self.events.push_back(ShardEvent::OwnedSubscriptionRemoved {
+            source_room,
+            subscriber: self.id,
+            connection_id: self.connection_id,
+            reference,
+        });
     }
 
     #[inline]
     fn exit(&mut self) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Lifecycle(
-                ParticipantLifecycleEvent::Exited {
-                    participant_id: self.id,
-                    connection_id: self.connection_id,
-                },
-            ));
+        self.events.push_back(ShardEvent::ParticipantClosed {
+            participant: self.id,
+            connection_id: self.connection_id,
+        });
     }
 
     fn source_ready(
@@ -228,67 +124,44 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         encoding: crate::route::fabric::RtpSourceEncoding,
         source: crate::fabric::Source,
     ) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Control(
-                ShardEvent::LocalFabricRtpSourceReady {
-                    meta,
-                    encoding,
-                    source,
-                },
-            ));
+        self.events
+            .push_back(ShardEvent::LocalFabricRtpSourceReady {
+                meta,
+                encoding,
+                source,
+            });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn identity() -> ParticipantBinding {
-        ParticipantBinding {
-            participant_id: crate::entity::fixture_participant_id(),
-            connection_id: ConnectionId::new(),
-            handle: ParticipantHandle::default(),
-        }
-    }
 
     #[test]
-    fn exit_carries_the_exact_connection_incarnation() {
-        let mut pipeline = EventPipeline::with_capacity(1);
-        let who = identity();
-
-        pipeline.participant_sink(who).exit();
-
-        assert!(matches!(
-            pipeline.pop_participant_event(),
-            Some(ParticipantEvent::Lifecycle(
-                ParticipantLifecycleEvent::Exited {
-                    participant_id,
-                    connection_id,
-                }
-            )) if participant_id == who.participant_id && connection_id == who.connection_id
-        ));
-    }
-
-    /// `has_pending` decides whether the shard loops again, so it has to agree with every queue.
-    /// One it does not check is work the shard parks on until something else happens to wake it.
-    #[test]
-    fn has_pending_agrees_with_every_queue() {
-        let who = identity();
-
-        let mut pipeline = EventPipeline::with_capacity(2);
-        assert!(!pipeline.has_pending(), "an empty pipeline has no work");
-
-        pipeline.push_shard_event(ShardEvent::ParticipantClosed {
-            participant: who.participant_id,
-            connection_id: who.connection_id,
-        });
-        assert!(pipeline.has_pending(), "a shard event is work");
-        assert!(pipeline.pop_shard_event().is_some());
-        assert!(!pipeline.has_pending());
-
-        pipeline.participant_sink(who).exit();
-        assert!(pipeline.has_pending(), "a participant event is work");
-        assert!(pipeline.pop_participant_event().is_some());
-        assert!(!pipeline.has_pending(), "and draining it clears the flag");
+    fn exit_follows_subscription_with_the_exact_connection_incarnation() {
+        let mut events = VecDeque::new();
+        let id = crate::entity::fixture_participant_id();
+        let connection_id = ConnectionId::new();
+        let mut sink = PipelineSinkRef {
+            id,
+            connection_id,
+            events: &mut events,
+        };
+        let publication =
+            connection_id.fixture_publication(crate::entity::TrackKind::Audio, "voice");
+        sink.set_owned_subscription(
+            1,
+            crate::entity::ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),
+            publication,
+            true,
+        );
+        sink.exit();
+        assert!(
+            matches!(events.pop_front(), Some(ShardEvent::OwnedSubscriptionSet { connection_id: actual, request }) if actual == connection_id && request.track == publication)
+        );
+        assert!(
+            matches!(events.pop_front(), Some(ShardEvent::ParticipantClosed { participant, connection_id: actual }) if participant == id && actual == connection_id)
+        );
+        assert!(events.is_empty());
     }
 }
