@@ -120,10 +120,11 @@ impl BitrateController {
 
         let deadband = self.config.hysteresis.as_f64();
         let step = self.config.quantization_step.as_f64();
-        let target = ((self.down_estimate / step) - 1e-9).max(0.0).ceil() * step;
-
-        if target > self.current_bitrate || self.current_bitrate - target >= deadband {
-            self.current_bitrate = target;
+        // Rounding before hysteresis adds up to another bucket of stale demand.
+        if self.down_estimate > self.current_bitrate
+            || self.current_bitrate - self.down_estimate >= deadband
+        {
+            self.current_bitrate = (self.down_estimate / step).ceil() * step;
         }
 
         self.current()
@@ -187,16 +188,16 @@ mod tests {
         ctrl.update(Bitrate::kbps(650));
         assert_eq!(ctrl.current().as_f64(), 800_000.0 * HEADROOM);
 
-        // A much deeper drop should eventually bypass the deadband.
-        let mut res = ctrl.current();
+        // The smoothed estimate crosses the deadband before it reaches
+        // the next bucket boundary. A deeper drop releases both buckets.
         for _ in 0..40 {
-            res = ctrl.update(Bitrate::kbps(300));
-            if res.as_f64() < 800_000.0 * HEADROOM {
-                break;
-            }
+            ctrl.update(Bitrate::kbps(440));
         }
-
-        assert_eq!(res.as_f64(), 400_000.0 * HEADROOM);
+        assert_eq!(ctrl.current(), Bitrate::kbps(600));
+        for _ in 0..40 {
+            ctrl.update(Bitrate::kbps(300));
+        }
+        assert_eq!(ctrl.current(), Bitrate::kbps(400));
     }
 
     #[test]
