@@ -824,23 +824,11 @@ impl NodeBuilder {
             const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
-        let mut links = pulsebeam_link::LinkControl::new(move || {
+        let links = pulsebeam_link::LinkControl::new(move || {
             pulsebeam_link::LinkTime::from_nanos(u64::try_from(
                 pulsebeam_runtime::time::Instant::now().saturating_duration_since(clock_origin).as_nanos(),
             ).unwrap_or(u64::MAX))
         }).map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
-        let mut frame_txs = Vec::with_capacity(shard_count);
-        let mut frame_rxs = Vec::with_capacity(shard_count);
-        for shard in 0..shard_count {
-            let (port, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
-            let (_, tx) = links.bind_send(pulsebeam_link::Destination {
-                port,
-                tag: pulsebeam_link::DeliveryTag::from_raw(u64::try_from(shard).unwrap_or(u64::MAX)),
-            }).map_err(|error| anyhow::anyhow!("binding Link port: {error:?}"))?;
-            frame_txs.push(tx);
-            frame_rxs.push(rx);
-        }
-
         let mut rng = self.rng.ok_or_else(|| {
             anyhow::anyhow!(
                 "NodeBuilder requires an RNG; call `.rng(...)` when constructing the node"
@@ -881,10 +869,10 @@ impl NodeBuilder {
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
 
-        for (shard_idx, ((udp_sock, tcp_rx), frame_rx)) in udp_sockets
+        for (shard_idx, ((udp_sock, tcp_rx), redirects)) in udp_sockets
             .into_iter()
             .zip(tcp_rxs)
-            .zip(frame_rxs)
+            .zip(crate::shard::worker::Redirects::for_sockets(shard_count))
             .enumerate()
         {
             let shard_id = ShardId::new(shard_idx);
@@ -897,7 +885,6 @@ impl NodeBuilder {
                 },
             );
             let shard_event_tx = shard_event_tx.clone();
-            let frame_txs = frame_txs.clone();
             #[allow(
                 clippy::disallowed_types,
                 reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
@@ -923,9 +910,7 @@ impl NodeBuilder {
                         shard_event_tx,
                         launcher,
                         fabric,
-                        frame_rx,
-                        frame_txs,
-                        clock_origin,
+                        redirects,
                         worker_occupancy,
                         shard_stats_tx,
                         wall_anchor,

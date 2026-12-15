@@ -47,18 +47,9 @@ pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
 /// drift apart at their call sites.
 pub(crate) const SHARD_COMMAND_CAPACITY: usize = 1024;
 
-/// Depth of the shard -> shard media queue, one per receiving shard.
-///
-/// This lane is lossy on purpose: it carries forwarded media, and a receiver
-/// that has fallen this far behind is better off dropping than accumulating
-/// latency it can never pay back. So the depth is a jitter buffer, not a
-/// backlog — deep enough to absorb one scheduling hiccup on the receiving
-/// core, shallow enough that a stalled shard sheds load promptly instead of
-/// holding a second of stale video.
 pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
 
 pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
-pub(crate) const SHARD_FRAME_BUDGET: usize = 256;
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_PLAN_OPERATION_BUDGET: usize = 256;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
@@ -241,57 +232,42 @@ pub(crate) struct ShardContext {
     pub(crate) metrics: Arc<ShardMetrics>,
 }
 
-struct LinkTransport {
-    shard_id: ShardId,
-    frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
-    clock_origin: Instant,
+/// Only datagrams received on a sibling socket before steering settles.
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable socket inputs shared once at startup; no packet-rate Arc clones"
+)]
+pub(crate) struct Redirects {
+    destinations: Arc<[mailbox::Sender<ShardFrame>]>,
+    incoming: mailbox::Receiver<ShardFrame>,
 }
 
-impl LinkTransport {
-    fn enqueue(&self, dst: ShardId, ev: ShardFrame) -> bool {
-        let Some(tx) = self.frame_txs.get(dst.index()) else {
-            debug_assert!(
-                false,
-                "shard {} is not in this node's frame table",
-                dst.index()
-            );
-            return false;
-        };
-        send_link_frame(tx, self.clock_origin, ev)
+impl Redirects {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "build the immutable socket input list once per node"
+    )]
+    pub(crate) fn for_sockets(count: usize) -> impl Iterator<Item = Self> {
+        // The readiness prefetch consumes one of the 1024 holders.
+        let (senders, receivers): (Vec<_>, Vec<_>) = (0..count)
+            .map(|_| mailbox::bounded(const { std::num::NonZeroUsize::new(1023).unwrap() }))
+            .unzip();
+        let destinations: Arc<[_]> = senders.into();
+        receivers.into_iter().map(move |incoming| Self {
+            incoming,
+            destinations: destinations.clone(),
+        })
     }
-}
 
-fn send_link_frame(
-    tx: &pulsebeam_link::LinkTx<ShardFrame>,
-    clock_origin: Instant,
-    ev: ShardFrame,
-) -> bool {
-    let monotonic = ev.batch.received_at.monotonic;
-    let wall = Some(ev.batch.received_at.wall);
-    let received_at = pulsebeam_link::ReceiveTime {
-        monotonic: pulsebeam_link::LinkTime::from_nanos(
-            u64::try_from(monotonic.saturating_duration_since(clock_origin).as_nanos())
-                .unwrap_or(u64::MAX),
-        ),
-        wall,
-    };
-    tx.try_send_received(
-        ev,
-        received_at,
-        pulsebeam_link::LinkTime::from_nanos(u64::MAX),
-    )
-    .is_ok()
-}
-
-impl LinkTransport {
-    fn forward(&self, frame: ShardFrame) {
-        let dst = frame.address.shard();
-        if self.enqueue(dst, frame) {
+    fn offer(&self, frame: ShardFrame) {
+        if let Some(socket) = self.destinations.get(frame.address.shard().index())
+            && socket.try_send(frame).is_ok()
+        {
             metrics::counter!("shard_wrong_owner_forward").increment(1);
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
         } else {
-            tracing::debug!(from = %self.shard_id, %dst,"cross-socket ingress queue full");
+            metrics::counter!("participant_ingress_shed").increment(1);
         }
     }
 }
@@ -303,9 +279,8 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
-    frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
-    router: LinkTransport,
+    shard_id: ShardId,
+    redirects: Redirects,
     #[allow(
         clippy::disallowed_types,
         reason = "Arc<ShardMetrics>, one per shard, see module note"
@@ -414,23 +389,16 @@ impl ShardWorker {
         event_tx: mailbox::Sender<ShardEventMessage>,
         launcher: pulsebeam_runtime::rt::ServiceLauncher,
         fabric: crate::fabric::Control,
-        frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
-        frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
-        clock_origin: Instant,
+        redirects: Redirects,
         metrics: Arc<ShardMetrics>,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
         clock: crate::clock::reference::ClockFeed,
     ) -> Self {
-        let shard_count = frame_txs.len();
+        let shard_count = redirects.destinations.len();
         let mut core = ShardCore::new(shard_id, shard_count, wall, update_rx);
         core.set_clock_feed(clock);
         core.launch_endpoints(fabric, launcher, event_tx);
-        let router = LinkTransport {
-            shard_id,
-            frame_txs,
-            clock_origin,
-        };
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -442,9 +410,8 @@ impl ShardWorker {
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
-            frame_rx,
-            frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
-            router,
+            shard_id,
+            redirects,
             metrics,
             health_metrics,
             recorder,
@@ -487,7 +454,7 @@ impl ShardWorker {
 
         // Dropping is free: the values are cumulative and absolute, so the
         // next report carries everything this one would have.
-        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.router.shard_id)));
+        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.shard_id)));
         self.stats_due = now.checked_add(STATS_REPORT_INTERVAL).unwrap_or(now);
     }
 
@@ -504,7 +471,7 @@ impl ShardWorker {
             biased;
             true = self.core.update_readable() => {}
             ready = io.udp_ready(deadline, false) => { ready?; }
-            true = self.frame_rx.readable() => {}
+            true = self.redirects.incoming.readable() => {}
             true = async {
                 match self.tcp_inbox.as_mut() {
                     Some(inbox) => inbox.receiver.readable().await,
@@ -540,15 +507,11 @@ impl ShardWorker {
             self.tick_budget_hit("shard_update");
         }
         self.core.poll_retirements(cx);
-        self.frame_batch.clear();
-        let frames = self
-            .frame_rx
-            .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
-        for received in self.frame_batch.drain(..) {
-            self.core.deliver_udp(received.packet);
-        }
-        if frames == SHARD_FRAME_BUDGET {
-            self.tick_budget_hit("frames");
+        for _ in 0..SHARD_UDP_BATCH_BUDGET {
+            let Ok(frame) = self.redirects.incoming.try_recv() else {
+                break;
+            };
+            self.core.deliver_udp(frame);
         }
         if self.recv_batch.is_empty() {
             let mode = if udp_socket.capabilities().max_batch_messages > 1 {
@@ -572,10 +535,10 @@ impl ShardWorker {
             let Some(frame) = self.core.classify_udp(batch) else {
                 continue;
             };
-            if frame.address.shard() == self.router.shard_id {
+            if frame.address.shard() == self.shard_id {
                 self.core.deliver_udp(frame);
             } else {
-                self.router.forward(frame);
+                self.redirects.offer(frame);
             }
         }
         if received >= SHARD_UDP_BATCH_BUDGET {
