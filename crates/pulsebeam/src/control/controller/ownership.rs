@@ -34,7 +34,6 @@ use physical_index::{Edit, Phase};
 const FRESH_LIFETIME: Duration = Duration::from_secs(60);
 const RESULT_LIFETIME: Duration = Duration::from_secs(60);
 const IDLE_LIFETIME: Duration = Duration::from_secs(300);
-pub(super) const MAX_WAITERS: usize = 4;
 
 /// Ordering of current joined claims for the same authenticated endpoint.
 /// Physical connection IDs only break ties within the same lineage position.
@@ -657,11 +656,6 @@ impl Authority {
     ) -> Result<Admission, Error> {
         let admission = self.preview(principal, proof, sequence, binding, now)?;
         let Admission::Start(ticket) = admission else {
-            if let Admission::Pending(ref ticket) = admission
-                && !self.book.attach_waiter(ticket, MAX_WAITERS)
-            {
-                return Err(Error::Capacity);
-            }
             return Ok(admission);
         };
         let record = self.ledger().record(principal).ok_or(Error::UnknownProof)?;
@@ -709,10 +703,6 @@ impl Authority {
         {
             family.retryable_materialization = true;
         }
-    }
-
-    pub(crate) fn detach_waiter(&mut self, ticket: &Ticket) {
-        self.book.detach_waiter(ticket);
     }
 
     fn install_cut(
@@ -1401,7 +1391,6 @@ mod tests {
             authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
             Err(Error::QuiescencePending)
         );
-        authority.detach_waiter(&third);
         authority.retire(&third, now);
         authority.retire(&third, now);
         assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
@@ -1440,17 +1429,6 @@ mod tests {
             authority.begin(&principal, rival, sequence(1), rtc_binding(1), now),
             Err(Error::Replaced)
         );
-        for _ in 1..MAX_WAITERS {
-            assert_eq!(
-                authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
-                Ok(Admission::Pending(old.clone()))
-            );
-        }
-        assert_eq!(
-            authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
-            Err(Error::Capacity)
-        );
-        authority.detach_waiter(&old);
         assert_eq!(
             authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
             Ok(Admission::Pending(old.clone()))

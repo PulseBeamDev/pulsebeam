@@ -576,7 +576,6 @@ impl PendingMaterialization {
 
 enum OwnedPreparation {
     Start(ownership::Ticket, Box<PendingMaterialization>),
-    Pending(ownership::Ticket),
     Replay(ownership::Ticket),
 }
 
@@ -655,24 +654,14 @@ type PublisherAnchorSample<T> = (
 
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
 
-struct OwnedWaiter {
+struct OwnedDelivery {
     reply: OwnedReply,
     permit: pulsebeam_runtime::sync::OwnedSemaphorePermit,
 }
 
-type OwnedReplies = arrayvec::ArrayVec<OwnedWaiter, { ownership::MAX_WAITERS }>;
-
 enum MaterializationReply {
     Create(oneshot::Sender<Result<CreateParticipantReply, ControllerError>>),
-    Owned(Box<OwnedReplies>),
-}
-
-impl MaterializationReply {
-    fn owned(reply: OwnedWaiter) -> Self {
-        let mut replies = OwnedReplies::new();
-        replies.push(reply);
-        Self::Owned(Box::new(replies))
-    }
+    Owned(Option<OwnedDelivery>),
 }
 
 struct NativeService {
@@ -1192,26 +1181,19 @@ impl ControllerActor {
         reply: OwnedReply,
         wall_now: SystemTime,
     ) -> Result<ownership::Ticket, (OwnedReply, OwnedAdmissionError)> {
-        self.prune_owned_waiters();
         let Some(permit) = self.delivery_budget.reserve() else {
             return Err((reply, ControllerError::ServiceUnavailable.into()));
         };
-        let waiter = OwnedWaiter { reply, permit };
         let prepared = match self.begin_owned_create(message, attempt, wall_now) {
             Ok(prepared) => prepared,
-            Err(error) => return Err((waiter.reply, error)),
+            Err(error) => return Err((reply, error)),
         };
         match prepared {
             OwnedPreparation::Start(ticket, pending) => {
                 self.start_materialization(RequiredAction::Materialize {
                     pending: *pending,
-                    reply: MaterializationReply::owned(waiter),
+                    reply: MaterializationReply::Owned(Some(OwnedDelivery { reply, permit })),
                 });
-                Ok(ticket)
-            }
-            OwnedPreparation::Pending(ticket) => {
-                self.attach_owned_waiter(&ticket, waiter)
-                    .map_err(|(waiter, error)| (waiter.reply, error.into()))?;
                 Ok(ticket)
             }
             OwnedPreparation::Replay(ticket) => {
@@ -1220,11 +1202,9 @@ impl ControllerActor {
                     .result(&ticket, pulsebeam_runtime::time::Instant::now())
                 {
                     Ok(bytes) => bytes,
-                    Err(error) => return Err((waiter.reply, error.into())),
+                    Err(error) => return Err((reply, error.into())),
                 };
-                let _ = waiter
-                    .reply
-                    .send(Ok(creation::Delivery::new(bytes, waiter.permit)));
+                let _ = reply.send(Ok(creation::Delivery::new(bytes, permit)));
                 Ok(ticket)
             }
         }
@@ -1304,20 +1284,10 @@ impl ControllerActor {
         let preview = self
             .ownership
             .preview(&principal, proof, sequence, binding, now)?;
-        if !matches!(preview, ownership::Admission::Start(_)) {
-            if http && matches!(preview, ownership::Admission::Pending(_)) {
-                return Err(OwnedAdmissionError::PendingHttp);
-            }
-            return match self
-                .ownership
-                .begin(&principal, proof, sequence, binding, now)?
-            {
-                ownership::Admission::Pending(ticket) => Ok(OwnedPreparation::Pending(ticket)),
-                ownership::Admission::Replay(ticket) => Ok(OwnedPreparation::Replay(ticket)),
-                ownership::Admission::Start(_) => {
-                    pulsebeam_runtime::fatal!("ownership preview changed without a transition")
-                }
-            };
+        match preview {
+            ownership::Admission::Pending(_) => return Err(OwnedAdmissionError::PendingHttp),
+            ownership::Admission::Replay(ticket) => return Ok(OwnedPreparation::Replay(ticket)),
+            ownership::Admission::Start(_) => {}
         }
         let endpoint = endpoint_for_authorization(&lease.authority);
         let claim = self.admission_claim(
@@ -1417,51 +1387,6 @@ impl ControllerActor {
             self.publisher_handoffs.consume_target(endpoint);
         }
         Ok(OwnedPreparation::Start(ticket, Box::new(pending)))
-    }
-
-    fn prune_owned_waiters(&mut self) {
-        for work in &mut self.materializations {
-            let Some(owned) = work.pending.owned.as_ref() else {
-                continue;
-            };
-            if let MaterializationReply::Owned(replies) = &mut work.reply {
-                replies.retain(|waiter| {
-                    if waiter.reply.is_closed() {
-                        self.ownership.detach_waiter(&owned.ticket);
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
-    }
-
-    fn attach_owned_waiter(
-        &mut self,
-        ticket: &ownership::Ticket,
-        reply: OwnedWaiter,
-    ) -> Result<(), (OwnedWaiter, ownership::Error)> {
-        let work = self.materializations.iter_mut().find(|work| {
-            work.pending
-                .owned
-                .as_ref()
-                .is_some_and(|owned| &owned.ticket == ticket)
-        });
-        let Some(work) = work else {
-            self.ownership.detach_waiter(ticket);
-            return Err((reply, ownership::Error::ReplayUnavailable));
-        };
-        let MaterializationReply::Owned(replies) = &mut work.reply else {
-            self.ownership.detach_waiter(ticket);
-            return Err((reply, ownership::Error::ReplayUnavailable));
-        };
-        if replies.is_full() {
-            self.ownership.detach_waiter(ticket);
-            return Err((reply, ownership::Error::Capacity));
-        }
-        replies.push(reply);
-        Ok(())
     }
 
     fn admission_claim(
@@ -1737,6 +1662,12 @@ impl ControllerActor {
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         for pending in work {
+            if let MaterializationReply::Owned(slot) = &mut pending.reply
+                && let Some(delivery) = slot
+                && delivery.reply.poll_closed(cx).is_ready()
+            {
+                *slot = None;
+            }
             if pending.awaiting_predecessor_cutoff {
                 continue;
             }
@@ -1982,21 +1913,17 @@ impl ControllerActor {
                     CreateParticipantReply { answer }
                 }));
             }
-            MaterializationReply::Owned(replies) => {
+            MaterializationReply::Owned(None) => {}
+            MaterializationReply::Owned(Some(OwnedDelivery { reply, permit })) => {
                 let result = result
                     .map(|success| {
                         let MaterializationSuccess::Owned(bytes) = success else {
                             pulsebeam_runtime::fatal!("owned creation must return charged bytes");
                         };
-                        bytes
+                        creation::Delivery::new(bytes, permit)
                     })
                     .map_err(|error| super::api::ApiError::JoinError(error).into_problem());
-                for waiter in *replies {
-                    let result = result
-                        .clone()
-                        .map(|image| creation::Delivery::new(image, waiter.permit));
-                    let _ = waiter.reply.send(result);
-                }
+                let _ = reply.send(result);
             }
         }
     }
@@ -5311,16 +5238,6 @@ mod replacement_tests {
             create(message(connection_id(3), &offer), one, reply),
             UNIX_EPOCH,
         );
-        let first_next = actor
-            .materializations
-            .back()
-            .unwrap()
-            .pending
-            .owned
-            .as_ref()
-            .unwrap()
-            .ticket
-            .clone();
         let unsent_transport = actor.materializations.back().unwrap().pending.transport;
         assert_eq!(unsent_transport.socket, SocketId::new(0));
         assert!(
@@ -5331,16 +5248,16 @@ mod replacement_tests {
             actor.materializations.front().unwrap().superseded,
             "claim fences pending work before a client close"
         );
-        let (reply, mut duplicate_response) = oneshot::channel();
-        let duplicate = actor
-            .submit_owned_create(
+        let (reply, _duplicate) = oneshot::channel();
+        assert!(matches!(
+            actor.submit_owned_create(
                 message(connection_id(99), &offer),
                 attempt(proof, one, &offer),
                 reply,
                 UNIX_EPOCH,
-            )
-            .unwrap();
-        assert_eq!(duplicate, first_next);
+            ),
+            Err((_, OwnedAdmissionError::PendingHttp))
+        ));
         let two = std::num::NonZeroU64::new(2).unwrap();
         let (reply, mut next_response) = oneshot::channel();
         let next_ticket = actor
@@ -5355,31 +5272,13 @@ mod replacement_tests {
             unsent_response.try_recv().unwrap().unwrap_err().status(),
             axum::http::StatusCode::CONFLICT
         );
-        assert_eq!(
-            duplicate_response.try_recv().unwrap().unwrap_err().status(),
-            axum::http::StatusCode::CONFLICT
-        );
         let next = &actor.materializations.back().unwrap().pending;
         let next_transport = next.transport;
         assert_eq!(next_transport.socket, SocketId::new(1));
         assert!(!actor.core.reserved(unsent_transport));
         assert!(actor.core.reserved(next_transport));
         let expected_image = next.owned.as_ref().unwrap().image.clone();
-        let mut duplicates = Vec::new();
-        for _ in 1..ownership::MAX_WAITERS {
-            let (reply, response) = oneshot::channel();
-            let ticket = actor
-                .submit_owned_create(
-                    message(connection_id(99), &offer),
-                    attempt(proof, two, &offer),
-                    reply,
-                    UNIX_EPOCH,
-                )
-                .unwrap();
-            assert_eq!(ticket, next_ticket);
-            duplicates.push(response);
-        }
-        let (reply, _rejected) = oneshot::channel();
+        let (reply, _duplicate) = oneshot::channel();
         assert!(matches!(
             actor.submit_owned_create(
                 message(connection_id(99), &offer),
@@ -5387,23 +5286,8 @@ mod replacement_tests {
                 reply,
                 UNIX_EPOCH,
             ),
-            Err((
-                _,
-                OwnedAdmissionError::Authority(ownership::Error::Capacity)
-            ))
+            Err((_, OwnedAdmissionError::PendingHttp))
         ));
-        drop(duplicates.pop().unwrap());
-        let (reply, response) = oneshot::channel();
-        let ticket = actor
-            .submit_owned_create(
-                message(connection_id(99), &offer),
-                attempt(proof, two, &offer),
-                reply,
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        assert_eq!(ticket, next_ticket);
-        duplicates.push(response);
         assert!(actor.command_backlog.is_empty());
         assert_eq!(actor.materializations.len(), 2);
         actor.ownership.retire(&old_ticket, now);
@@ -5548,22 +5432,27 @@ mod replacement_tests {
             Err(ownership::Error::ReplayUnavailable)
         ));
         assert!(!actor.current_incarnation(next_participant, connection_id(2)));
+        let held: Vec<_> = (1..creation::MAX_DELIVERIES)
+            .map(|_| actor.delivery_budget.reserve().unwrap())
+            .collect();
+        assert!(actor.delivery_budget.reserve().is_none());
+        drop(next_response);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            ControllerActor::poll_materializations(&mut actor.materializations, &mut cx)
+                .is_pending()
+        );
+        assert!(actor.delivery_budget.reserve().is_some());
+        drop(held);
         bindings[destination.index()].on_command(next_command);
         assert_eq!(bindings[0].participant_count(), 0);
         assert_eq!(bindings[1].participant_count(), 2);
         actor.advance_materializations();
-        let delivered = next_response.try_recv().unwrap().unwrap();
-        assert_eq!(delivered.as_ref(), expected_image);
-        for response in &mut duplicates {
-            assert_eq!(
-                response.try_recv().unwrap().unwrap().as_ref(),
-                delivered.as_ref()
-            );
-        }
+        let delivered = actor.ownership.result(&next_ticket, now).unwrap();
         assert_eq!(
-            actor.ownership.result(&next_ticket, now).unwrap().as_ref(),
             delivered.as_ref(),
-            "the complete image is cached before the first success is visible"
+            expected_image,
+            "cancellation only releases the delivery, not the admitted result"
         );
         assert!(actor.materializations.is_empty());
         assert!(actor.current_incarnation(next_participant, connection_id(2)));

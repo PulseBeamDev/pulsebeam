@@ -14,7 +14,6 @@ pub const FRESH_PER_PRINCIPAL: usize = 4;
 
 pub struct Work<W> {
     pending: bool,
-    waiters: usize,
     pub(crate) data: W,
 }
 
@@ -28,8 +27,6 @@ pub(crate) struct Record<K, F, R, W> {
 pub enum Change<K, F, R, W> {
     Issue(F, R),
     Start { key: K, data: W, keep_fresh: [bool; FRESH_PER_PRINCIPAL] },
-    Attach(K, usize),
-    Detach(K),
     Commit(K),
     Cancel(K),
     Expire([bool; FRESH_PER_PRINCIPAL]),
@@ -320,7 +317,7 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                     return Outcome::Refused;
                 }
                 self.retain_fresh(keep_fresh);
-                self.insert_work(key, Work { pending: true, waiters: 1, data });
+                self.insert_work(key, Work { pending: true, data });
                 Outcome::Applied
             },
             Change::Expire(keep) => {
@@ -328,17 +325,12 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                 Outcome::Applied
             },
             Change::RemoveEmpty => Outcome::Refused,
-            change => {
-                let (Change::Commit(key) | Change::Cancel(key) | Change::Attach(key, _) | Change::Detach(key)) = change else {
-                    return Outcome::Refused;
-                };
+            Change::Commit(key) | Change::Cancel(key) => {
                 let Some(prior) = self.work(&key) else { return Outcome::Refused; };
                 match change {
-                    Change::Attach(_, limit) if !prior.pending || prior.waiters >= limit => return Outcome::Refused,
-                    Change::Commit(_) if !prior.pending => return Outcome::Refused,
-                    _ => {}
+                    Change::Commit(_) if !prior.pending => Outcome::Refused,
+                    _ => self.update_work(key, change),
                 }
-                self.update_work(key, change)
             },
         }
     }
@@ -363,7 +355,6 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
     fn update_work(&mut self, key: K, change: Change<K, F, R, W>) -> (outcome: Outcome<W>)
         requires
             lawful::<K>(), old(self).wf(), old(self).work@.contains_key(key),
-            change is Attach ==> old(self).work@[key].waiters < usize::MAX,
         ensures
             final(self).wf(), final(self).fresh == old(self).fresh,
             final(self).pending <= old(self).pending,
@@ -385,15 +376,8 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                 Outcome::Removed(work)
             },
             _ => {
-                match change {
-                    Change::Attach(_, _) => work.waiters += 1,
-                    Change::Detach(_) => work.waiters = work.waiters.saturating_sub(1),
-                    Change::Commit(_) => {
-                        if was_pending { self.pending -= 1; }
-                        work.pending = false;
-                    },
-                    _ => {},
-                }
+                if was_pending { self.pending -= 1; }
+                work.pending = false;
                 insert(&mut self.work, key, work);
                 Outcome::Applied
             },

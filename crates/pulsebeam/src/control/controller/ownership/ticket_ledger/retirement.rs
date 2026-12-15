@@ -157,7 +157,7 @@ impl<P, F, S, I> Completion<P, F, S, I> {
                         &&& after[p].work_image().remove(key) == before[p].work_image().remove(key)
                         &&& new_work.data.slot.state() == Some(failed)
                         &&& new_work.data.resources == old_work.data.resources
-                        &&& new_work.pending == old_work.pending && new_work.waiters == old_work.waiters
+                        &&& new_work.pending == old_work.pending
                         &&& after[p].record_data() == before[p].record_data()
                         &&& final(indexes).physicals() == old(indexes).physicals().insert(self.ticket, failed)
                     } else {

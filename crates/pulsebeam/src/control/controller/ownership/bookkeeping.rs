@@ -75,17 +75,6 @@ impl Bookkeeping {
         self.indexes.try_reserve().map_err(|_| Error::Capacity)
     }
 
-    pub(super) fn attach_waiter(&mut self, ticket: &Ticket, limit: usize) -> bool {
-        matches!(
-            self.apply(ticket, Change::Attach(ticket.key(), limit)),
-            Outcome::Applied
-        )
-    }
-
-    pub(super) fn detach_waiter(&mut self, ticket: &Ticket) {
-        self.apply(ticket, Change::Detach(ticket.key()));
-    }
-
     pub(super) fn admission_bytes(&self, limits: &Limits) -> Result<usize, Error> {
         admission_credit::admission_credit(
             self.result_bytes,
