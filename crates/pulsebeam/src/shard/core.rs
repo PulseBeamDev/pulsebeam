@@ -395,19 +395,17 @@ impl ShardExecution {
                 transport,
                 config,
                 ack,
-                installed,
             } => {
                 if transport.shard() != self.shard_id {
-                    let _ = ack.send(false);
                     return;
                 }
                 #[cfg(feature = "sim")]
                 if crate::sim_metrics::take_materialization_failure() {
                     crate::sim_metrics::record_routing_counter("materialization_failed");
-                    let _ = ack.send(false);
                     return;
                 }
                 let candidate = config.connection_id;
+                let participant = config.participant_id;
                 let carrier = match config.profile {
                     crate::control::controller::SignalingProtocol::State
                         if config.rtc.sdp.is_none() =>
@@ -421,10 +419,13 @@ impl ShardExecution {
                 tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
             event = "shard_install", %candidate, shard = self.shard_id.index(),
             %transport, carrier, accepted);
-                if accepted && let Some(installed) = installed {
-                    let _ = installed.send((candidate, transport));
+                if accepted {
+                    let _ = ack.send(crate::control::controller::ownership::Incarnation {
+                        connection: candidate,
+                        participant,
+                        transport,
+                    });
                 }
-                let _ = ack.send(accepted);
             }
             ShardCommand::AuthenticateTransport { flow, address } => {
                 self.socket.authenticate(flow, address);
@@ -552,19 +553,21 @@ mod wrong_owner_tests {
                         resources,
                     }),
                     ack,
-                    installed: None,
                 });
                 received
             };
             #[cfg(feature = "sim")]
             {
                 crate::sim_metrics::fail_next_materialization();
-                assert!(!materialize(&mut core).await.unwrap());
+                assert!(materialize(&mut core).await.is_err());
                 assert_eq!(core.participant_count(), 0);
                 assert!(!core.execution.registry.contains(connection_id));
                 assert!(core.execution.socket.delivery(address).is_none());
             }
-            assert!(materialize(&mut core).await.unwrap());
+            assert_eq!(
+                materialize(&mut core).await.unwrap().connection,
+                connection_id
+            );
             let handle = connection_id;
             assert!(core.execution.socket.delivery(address).is_some());
             let source = "203.0.113.7:40000".parse().unwrap();
@@ -678,14 +681,12 @@ mod wrong_owner_tests {
             };
             let materialize = |core: &mut ShardCore, address, config| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                let (applied, installed) = pulsebeam_runtime::sync::oneshot::channel();
                 core.on_command(ShardCommand::MaterializeParticipant {
                     transport: address,
                     config: Box::new(config),
                     ack,
-                    installed: Some(applied),
                 });
-                (received, installed)
+                received
             };
             let old = config();
             let old_id = old.connection_id;
@@ -695,11 +696,10 @@ mod wrong_owner_tests {
                 .with_span_events(FmtSpan::NEW)
                 .with_writer(trace.try_clone().unwrap())
                 .finish();
-            let (prepared, installed) = tracing::subscriber::with_default(subscriber, || {
+            let installed = tracing::subscriber::with_default(subscriber, || {
                 materialize(&mut core, old_address, old)
             });
-            assert!(prepared.await.unwrap());
-            installed.await.unwrap();
+            assert_eq!(installed.await.unwrap().connection, old_id);
             trace.rewind().unwrap();
             let mut output = String::new();
             trace.read_to_string(&mut output).unwrap();
@@ -749,18 +749,28 @@ mod wrong_owner_tests {
             let rejected_address = NodeTransportAddress::new(TransportRoute::new(shard, 53), 1);
             let rejected = config();
             let rejected_id = rejected.connection_id;
-            let (prepared, rejected_install) = materialize(&mut core, rejected_address, rejected);
-            assert!(prepared.await.unwrap());
+            let rejected_install = materialize(&mut core, rejected_address, rejected);
             let replacement = config();
             let replacement_id = replacement.connection_id;
-            let (prepared, installed) = materialize(&mut core, new_address, replacement);
-            assert!(prepared.await.unwrap());
+            let installed = materialize(&mut core, new_address, replacement);
             use pulsebeam_runtime::sync::oneshot::error::TryRecvError;
-            assert_eq!(
-                rejected_install.await.unwrap(),
-                (rejected_id, rejected_address)
-            );
-            assert_eq!(installed.await.unwrap(), (replacement_id, new_address));
+            for (actual, connection, transport) in [
+                (
+                    rejected_install.await.unwrap(),
+                    rejected_id,
+                    rejected_address,
+                ),
+                (installed.await.unwrap(), replacement_id, new_address),
+            ] {
+                assert_eq!(
+                    actual,
+                    crate::control::controller::ownership::Incarnation {
+                        connection,
+                        participant,
+                        transport
+                    }
+                );
+            }
             assert!(core.execution.registry.contains(old_id));
             assert!(core.execution.socket.delivery(new_address).is_some());
 
@@ -852,9 +862,13 @@ mod wrong_owner_tests {
             other.scope.project = crate::entity::ProjectId::new();
             let other_connection = other.connection_id;
             let other_address = NodeTransportAddress::new(TransportRoute::new(shard, 54), 1);
-            let (prepared, installed) = materialize(&mut core, other_address, other);
-            assert!(prepared.await.unwrap());
-            installed.await.unwrap();
+            assert_eq!(
+                materialize(&mut core, other_address, other)
+                    .await
+                    .unwrap()
+                    .connection,
+                other_connection
+            );
             assert!(core.execution.registry.contains(other_connection));
             assert!(core.execution.registry.contains(replacement_id));
         });

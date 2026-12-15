@@ -4,20 +4,13 @@ use super::physical_index::{Phase, Physical};
 
 verus! {
 
-pub enum InstallObservation<I> {
-    Command(bool),
-    Rtc { prepared: bool, applied: Option<I> },
-}
+pub struct InstallObservation<I>(pub Option<I>);
 
 pub open spec fn observes_install<I>(observation: InstallObservation<I>, expected: I) -> bool {
-    match observation {
-        InstallObservation::Command(installed) => installed,
-        InstallObservation::Rtc { prepared, applied } => prepared && applied == Some(expected),
-    }
+    observation.0 == Some(expected)
 }
 
-// The command branch is scoped by its receiver. RTC has two observations:
-// preparation may succeed before the shard applies the exact installation.
+
 pub(crate) struct Applied<I>(I);
 
 impl<I: Copy> Applied<I> {
@@ -36,11 +29,8 @@ impl<I: Copy + Eq> InstallObservation<I> {
             receipt.is_some() ==> receipt.unwrap().0 == expected,
     {
         proof { reveal(vstd::laws_eq::obeys_concrete_eq); }
-        match self {
-            Self::Command(true) => Some(Applied(expected)),
-            Self::Rtc { prepared: true, applied: Some(actual) } if actual == expected => {
-                Some(Applied(actual))
-            },
+match self.0 {
+Some(actual) if actual == expected => Some(Applied(actual)),
             _ => None,
         }
     }

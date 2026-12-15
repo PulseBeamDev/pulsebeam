@@ -147,9 +147,8 @@ pub(crate) enum ShardCommand {
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
         config: Box<ConnectionConfig>,
-        ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
-        installed: Option<
-            pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+        ack: pulsebeam_runtime::sync::oneshot::Sender<
+            crate::control::controller::ownership::Incarnation,
         >,
     },
     AuthenticateTransport {

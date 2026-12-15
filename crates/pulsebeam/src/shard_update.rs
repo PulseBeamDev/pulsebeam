@@ -10,8 +10,6 @@ use crate::route::NodeTransportAddress;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
-pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PacketCutoff {
     pub connection: ConnectionId,

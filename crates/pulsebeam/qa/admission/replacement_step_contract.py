@@ -46,9 +46,9 @@ if __name__ == "__main__":
         trust=(
             "Bookkeeping supplies selected family and exact ticket/Incarnation slot from the same principal; exact physical removal precedes cancellation of that ticket and release of its pin",
             "the ACK and retirement refinements check exact batch observation and the completion-to-pin transition; async delivery and controller scheduling are outside this cut",
-            "the scoped receiver belongs to the command; owned admission checks the shard-reported connection and transport after preparation",
+            "the scoped receiver belongs to the install command; the socket owner reports the installed participant, connection and transport together",
             "peer pin history and the controller's external authorization and reservation queries are inputs; only the exact recovered rank comparison and receipt-selection/publication code are checked here",
-            "registry application supplies its result to the exact publication token; registry and partition accounting, late result caching and rollback are outside this cut",
+            "registry application supplies its result to the exact publication token; registry and transport accounting, late result caching and rollback are outside this cut",
         ),
     ), fragments=(OWNERSHIP + "physical_index.rs", "crates/pulsebeam/src/control/lifecycle.rs",
                   ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_step_refinement.rs"),

@@ -481,7 +481,7 @@ struct NativeDeletionCompletion {
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
     command: Option<ShardCommand>,
-    ack: Option<oneshot::Receiver<bool>>,
+    ack: Option<oneshot::Receiver<ownership::Incarnation>>,
     participant: ParticipantId,
     claim: ownership::ClaimRank,
     authorization: Option<AuthorizationLease>,
@@ -631,9 +631,8 @@ enum RequiredAction {
 struct MaterializationWork {
     pending: PendingMaterialization,
     reply: MaterializationReply,
-    ack: oneshot::Receiver<bool>,
-    rtc_install: Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>>,
-    ready: Option<bool>,
+    ack: oneshot::Receiver<ownership::Incarnation>,
+    ready: Poll<Option<ownership::install::Applied<ownership::Incarnation>>>,
     awaiting_predecessor_cutoff: bool,
     superseded: bool,
     cutoffs: MaterializationCutoffs,
@@ -641,6 +640,11 @@ struct MaterializationWork {
 }
 
 impl MaterializationWork {
+    fn observe(&mut self, receipt: Option<ownership::Incarnation>) {
+        self.ready = Poll::Ready(
+            ownership::install::InstallObservation(receipt).applied(self.pending.incarnation()),
+        );
+    }
     fn matches_native(
         &self,
         authorization: &VerifiedAuthorization,
@@ -1846,28 +1850,16 @@ impl ControllerActor {
         }
     }
 
-    fn issue_materialization(
-        &mut self,
-        pending: &mut PendingMaterialization,
-    ) -> Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>> {
-        let Some(mut command) = pending.command.take() else {
+    fn issue_materialization(&mut self, pending: &mut PendingMaterialization) {
+        let Some(command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its shard command");
         };
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
             event = "submitted", candidate = %pending.connection_id(),
             shard = pending.transport.shard().index(), transport = %pending.transport,
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
-        let rtc_install = pending.owned.is_some().then(|| {
-            let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
-                pulsebeam_runtime::fatal!("invalid participant installation command");
-            };
-            let (applied, received) = oneshot::channel();
-            *installed = Some(applied);
-            received
-        });
         self.command_backlog
             .push_back((pending.transport.shard(), command));
-        rtc_install
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
@@ -1889,15 +1881,14 @@ impl ControllerActor {
         let Some(ack) = pending.ack.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its acknowledgement receiver");
         };
-        let rtc_install = submitted
-            .then(|| self.issue_materialization(&mut pending))
-            .flatten();
+        if submitted {
+            self.issue_materialization(&mut pending);
+        }
         self.materializations.push_back(MaterializationWork {
             pending,
             reply,
             ack,
-            rtc_install,
-            ready: None,
+            ready: Poll::Pending,
             awaiting_predecessor_cutoff: false,
             superseded: false,
             cutoffs: MaterializationCutoffs::new(),
@@ -1913,11 +1904,11 @@ impl ControllerActor {
             if pending.awaiting_predecessor_cutoff {
                 continue;
             }
-            if pending.ready.is_some() {
+            if pending.ready.is_ready() {
                 return Poll::Ready(());
             }
             if let Poll::Ready(result) = Pin::new(&mut pending.ack).poll(cx) {
-                pending.ready = Some(result.unwrap_or(false));
+                pending.observe(result.ok());
                 return Poll::Ready(());
             }
         }
@@ -1938,7 +1929,7 @@ impl ControllerActor {
                         .as_ref()
                         .is_some_and(|owned| self.ownership.predecessors_retired(&owned.ticket))
                 {
-                    self.finish_materialization(work, true);
+                    self.finish_materialization(work);
                 } else {
                     self.materializations.push_back(work);
                 }
@@ -1960,22 +1951,23 @@ impl ControllerActor {
                         Self::reply_materialization(work.reply, Err(error));
                         continue;
                     }
-                    Ok(true) => work.rtc_install = self.issue_materialization(&mut work.pending),
+                    Ok(true) => self.issue_materialization(&mut work.pending),
                 }
             }
-            let ready = work.ready.or_else(|| match work.ack.try_recv() {
-                Ok(result) => Some(result),
-                Err(oneshot::error::TryRecvError::Closed) => Some(false),
-                Err(oneshot::error::TryRecvError::Empty) => None,
-            });
-            if let Some(materialized) = ready {
-                if materialized && self.begin_predecessor_cutoff(&mut work) {
-                    self.materializations.push_back(work);
-                } else {
-                    self.finish_materialization(work, materialized);
+            if work.ready.is_pending() {
+                match work.ack.try_recv() {
+                    Ok(actual) => work.observe(Some(actual)),
+                    Err(oneshot::error::TryRecvError::Closed) => work.observe(None),
+                    Err(oneshot::error::TryRecvError::Empty) => {}
                 }
-            } else {
+            }
+            if work.ready.is_pending()
+                || (matches!(work.ready, Poll::Ready(Some(_)))
+                    && self.begin_predecessor_cutoff(&mut work))
+            {
                 self.materializations.push_back(work);
+            } else {
+                self.finish_materialization(work);
             }
         }
     }
@@ -2011,11 +2003,11 @@ impl ControllerActor {
         true
     }
 
-    fn finish_materialization(&mut self, work: MaterializationWork, prepared: bool) {
+    fn finish_materialization(&mut self, work: MaterializationWork) {
         let MaterializationWork {
             mut pending,
             reply,
-            rtc_install,
+            ready,
             started,
             superseded,
             cutoffs,
@@ -2023,27 +2015,17 @@ impl ControllerActor {
         } = work;
         // A prepared transport has its own inbox. The predecessor's writer must
         // still retire before ownership can commit the new connection.
-        use ownership::install::{self, Finish, InstallObservation};
+        use ownership::install::{self, Finish};
         let incarnation = pending.incarnation();
-        let observation = match rtc_install {
-            Some(mut receipt) => InstallObservation::Rtc {
-                prepared,
-                applied: receipt.try_recv().ok().map(|(connection, transport)| {
-                    ownership::Incarnation {
-                        participant: incarnation.participant,
-                        connection,
-                        transport,
-                    }
-                }),
-            },
-            None => InstallObservation::Command(prepared && pending.owned.is_none()),
+        let Poll::Ready(applied) = ready else {
+            pulsebeam_runtime::fatal!("installation must resolve before commitment");
         };
         let transport = pending.transport;
         let shard = transport.shard();
         let scope = pending.scope;
         let owned = pending.owned.take();
         let wall_now = SystemTime::now();
-        let applied = observation.applied(incarnation);
+        let prepared = applied.is_some();
         let selected = match (applied, &owned) {
             (Some(receipt), Some(owned)) => {
                 self.ownership
@@ -3594,7 +3576,6 @@ impl ControllerActor {
                 transport: address,
                 config: Box::new(config),
                 ack: ack_tx,
-                installed: None,
             }),
             ack: Some(ack_rx),
             participant: participant_id,
@@ -5175,8 +5156,7 @@ mod replacement_tests {
                 },
                 reply: MaterializationReply::Create(reply),
                 ack: receiver,
-                rtc_install: None,
-                ready: None,
+                ready: Poll::Pending,
                 awaiting_predecessor_cutoff: false,
                 superseded: false,
                 cutoffs: MaterializationCutoffs::new(),
@@ -5188,7 +5168,12 @@ mod replacement_tests {
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx)
                 .is_pending()
         );
-        acknowledgements.pop_back().unwrap().send(true).unwrap();
+        let installed = actor.materializations.back().unwrap().pending.incarnation();
+        acknowledgements
+            .pop_back()
+            .unwrap()
+            .send(installed)
+            .unwrap();
         assert!(
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx).is_ready()
         );
@@ -5640,7 +5625,6 @@ mod replacement_tests {
                     transport,
                     config: old_config,
                     ack,
-                    installed: None,
                 }),
                 ack: Some(received),
                 participant,
@@ -5676,9 +5660,8 @@ mod replacement_tests {
             transport: other_transport,
             config: other_config,
             ack,
-            installed: None,
         });
-        assert!(other_ready.await.unwrap());
+        assert_eq!(other_ready.await.unwrap().transport, other_transport);
         actor
             .core
             .registry
@@ -8010,8 +7993,7 @@ mod replacement_tests {
             pending: prepared(connection_id(2), pending_transport),
             reply: MaterializationReply::Create(reply),
             ack: receiver,
-            rtc_install: None,
-            ready: None,
+            ready: Poll::Pending,
             awaiting_predecessor_cutoff: false,
             superseded: false,
             cutoffs: MaterializationCutoffs::new(),
@@ -8019,7 +8001,8 @@ mod replacement_tests {
         });
         let complete = |actor: &mut ControllerActor, pending: PendingMaterialization| {
             use ownership::install::{self, Finish, InstallObservation};
-            let applied = InstallObservation::Command(true).applied(pending.incarnation());
+            let applied =
+                InstallObservation(Some(pending.incarnation())).applied(pending.incarnation());
             let Finish::Publish(publication) = install::finish(Ok(applied), Ok::<(), ()>(()))
             else {
                 panic!("command applied the prepared incarnation");
@@ -8109,7 +8092,12 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .is_none()
         );
-        ack.send(true).unwrap();
+        ack.send(ownership::Incarnation {
+            participant: participant_id,
+            connection: connection_id(2),
+            transport: pending_transport,
+        })
+        .unwrap();
         actor.advance_materializations();
         assert!(matches!(
             response.try_recv().unwrap(),

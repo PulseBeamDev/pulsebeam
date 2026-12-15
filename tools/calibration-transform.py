@@ -9,10 +9,8 @@ TRANSFORMS = {
                ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take(*budget)",
                ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take((*budget).min(1))"),
     "materialization": ("src/control/controller.rs",
-                        "let observation = match rtc_install {\n            Some(mut receipt) => InstallObservation::Rtc {",
-                        "let observation = match rtc_install {\n"
-                        "            Some(_) if !prepared && pending.command.is_none() => InstallObservation::Command(true),\n"
-                        "            Some(mut receipt) => InstallObservation::Rtc {"),
+                        "InstallObservation(receipt).applied(self.pending.incarnation())",
+                        "InstallObservation(receipt.or_else(|| Some(self.pending.incarnation()))).applied(self.pending.incarnation())"),
 }
 
 
