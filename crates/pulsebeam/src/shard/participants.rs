@@ -7,7 +7,7 @@ use super::{events::PipelineSinkRef, worker::ShardEvent};
 use crate::route::fabric::subscriber::Subscriber;
 
 use crate::{
-    entity::{ConnectionId, EndpointKey},
+    entity::ConnectionId,
     id::ShardId,
     participant::{Connection, ConnectionConfig},
     route::NodeTransportAddress,
@@ -101,12 +101,10 @@ impl EndpointChange {
 type Drain = pulsebeam_runtime::rt::Retirement<
     crate::participant::batcher::TcpFrame,
     crate::ice_tcp::TcpFlowId,
-    Option<EndpointKey>,
 >;
 
 pub(super) enum Closing {
     Stopping {
-        endpoint: Option<Box<EndpointKey>>,
         returned: oneshot::Receiver<crate::participant::transport::Writes>,
         writers: Vec<WriterFence>,
         waiters: Vec<oneshot::Sender<()>>,
@@ -115,13 +113,6 @@ pub(super) enum Closing {
 }
 
 impl Closing {
-    pub(super) fn endpoint(&self) -> Option<EndpointKey> {
-        match self {
-            Self::Stopping { endpoint, .. } => endpoint.as_deref().copied(),
-            Self::Draining(drain) => *drain.outcome(),
-        }
-    }
-
     pub(super) fn fence_writer(&mut self, fence: WriterFence) {
         match self {
             Self::Stopping { writers, .. } => writers.push(fence),
@@ -138,7 +129,6 @@ impl Closing {
 
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         if let Self::Stopping {
-            endpoint,
             returned,
             writers,
             waiters,
@@ -151,7 +141,7 @@ impl Closing {
                 .unwrap_or_else(|_| {
                     pulsebeam_runtime::fatal!("endpoint lost its outstanding writes")
                 })
-                .retire(endpoint.as_deref().copied());
+                .retire();
             for fence in writers.drain(..) {
                 fence.apply(drain.writes());
             }
@@ -168,7 +158,6 @@ impl Closing {
 }
 
 struct ParticipantMeta {
-    endpoint: Option<Box<EndpointKey>>,
     ingress: NodeTransportAddress,
     owner: Owner,
 }
@@ -182,7 +171,6 @@ enum Owner {
 pub(crate) struct ParticipantRegistry {
     shard_id: ShardId,
     participants: HashMap<ConnectionId, ParticipantMeta>,
-    by_endpoint: HashMap<EndpointKey, ConnectionId>,
     pub(super) host: Option<Host>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
     pub(super) fabric: Option<crate::fabric::Control>,
@@ -197,7 +185,6 @@ impl ParticipantRegistry {
         Self {
             shard_id,
             participants: HashMap::new(),
-            by_endpoint: HashMap::new(),
             host: None,
             clock: None,
             fabric: None,
@@ -210,11 +197,8 @@ impl ParticipantRegistry {
         ingress: NodeTransportAddress,
     ) -> Option<crate::participant::transport::Ingress> {
         debug_assert_eq!(ingress.shard(), self.shard_id);
-        let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
-        if endpoint.is_some_and(|key| self.resolve_endpoint(key).is_some())
-            || self.contains(connection_id)
-        {
+        if self.contains(connection_id) {
             return None;
         }
         let (wakes, wake) = EndpointWake::pair();
@@ -233,17 +217,8 @@ impl ParticipantRegistry {
             #[cfg(not(test))]
             None => return None,
         };
-        self.participants.insert(
-            connection_id,
-            ParticipantMeta {
-                endpoint: endpoint.map(Box::new),
-                ingress,
-                owner,
-            },
-        );
-        if let Some(endpoint) = endpoint {
-            self.by_endpoint.insert(endpoint, connection_id);
-        }
+        self.participants
+            .insert(connection_id, ParticipantMeta { ingress, owner });
         tracing::info!(%connection_id, "participant added to shard");
         Some(input)
     }
@@ -288,10 +263,6 @@ impl ParticipantRegistry {
             _ => return None,
         };
         let meta = entry.remove();
-        let endpoint = meta.endpoint;
-        if let Some(key) = endpoint.as_deref() {
-            self.by_endpoint.remove(key);
-        }
         let returned = match meta.owner {
             Owner::Launched(port) => port.returned,
             #[cfg(test)]
@@ -302,16 +273,12 @@ impl ParticipantRegistry {
             }
         };
         Some(Closing::Stopping {
-            endpoint,
             returned,
             writers: Vec::new(),
             waiters: Vec::new(),
         })
     }
 
-    pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
-        self.by_endpoint.get(&endpoint).copied()
-    }
     pub fn contains(&self, connection: ConnectionId) -> bool {
         self.participants.contains_key(&connection)
     }
@@ -332,7 +299,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unjoined_transports_do_not_claim_or_replace_an_endpoint() {
+    fn retirement_requires_the_exact_connection_and_transport() {
         use crate::control::{NegotiatedResources, controller::SignalingProtocol};
         use crate::entity::{ConnectionScope, ProjectRoomKey, RoomId};
         use crate::route::TransportRoute;
@@ -367,13 +334,11 @@ mod tests {
         let (first, first_transport) = install(roomless, 1);
         let (joined, _) = install(room.into(), 2);
         let (second, second_transport) = install(roomless, 3);
-        let endpoint = EndpointKey { room, participant };
         assert_eq!(registry.len(), 3);
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined));
         assert!(registry.remove(first, second_transport).is_none());
         assert!(registry.remove(first, first_transport).is_some());
         assert!(!registry.contains(first));
         assert!(registry.contains(second));
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined));
+        assert!(registry.contains(joined));
     }
 }

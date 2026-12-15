@@ -717,7 +717,7 @@ py_test(
         "control::lifecycle::tests::unpublish_revokes_the_exact_remote_grant",
         "shard_update::tests::queued_generations_remain_in_order",
         "shard::core::wrong_owner_tests::grant_cutoff_waits_for_the_bounded_interest_cursor",
-        "shard::core::wrong_owner_tests::replacement_waits_for_the_old_connections_writer",
+        "shard::core::wrong_owner_tests::prepared_transport_is_independent_of_the_retiring_writer",
         "participant::core::fabric_tests::authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher",
         "participant::core::fabric_tests::imported_primary_retains_its_parent_until_socket_submission",
         "shard::core::fabric_tests::imported_images_retain_their_exact_parent_across_window_rollover",

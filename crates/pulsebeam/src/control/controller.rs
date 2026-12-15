@@ -2021,8 +2021,8 @@ impl ControllerActor {
             cutoffs,
             ..
         } = work;
-        // Immediate insertion precedes the preparation ack. Deferred insertion occurs in
-        // the predecessor removal operation, before that shard acknowledges its cutoff.
+        // A prepared transport has its own inbox. The predecessor's writer must
+        // still retire before ownership can commit the new connection.
         use ownership::install::{self, Finish, InstallObservation};
         let incarnation = pending.incarnation();
         let observation = match rtc_install {

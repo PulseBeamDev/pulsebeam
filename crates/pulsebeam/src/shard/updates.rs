@@ -1,9 +1,5 @@
-use std::collections::VecDeque;
-
 use pulsebeam_queue as mailbox;
 
-use crate::entity::ConnectionId;
-use crate::participant::ParticipantEffect;
 use crate::shard_update::{ShardUpdate, ShardUpdateOp};
 
 use super::core::ShardExecution;
@@ -14,13 +10,7 @@ pub(crate) struct ShardUpdateApplication {
     generation: u64,
     update_rx: mailbox::Receiver<Box<ShardUpdate>>,
     pending_update: Option<Box<ShardUpdate>>,
-    pending_update_lifecycle: bool,
     next_interest: usize,
-    pending_participant_effects: VecDeque<(
-        ConnectionId,
-        ParticipantEffect,
-        crate::keys::PublicationLifetime,
-    )>,
 }
 
 impl ShardUpdateApplication {
@@ -33,9 +23,7 @@ impl ShardUpdateApplication {
             generation: 0,
             update_rx,
             pending_update: None,
-            pending_update_lifecycle: false,
             next_interest: 0,
-            pending_participant_effects: VecDeque::new(),
         }
     }
 
@@ -61,18 +49,8 @@ impl ShardUpdateApplication {
                 debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
-            if !self.pending_update_lifecycle {
-                self.apply_pending_participant_effects(execution);
-                for (connection, effect, lifetime) in &delta.participant_effects {
-                    if !execution.apply_participant_effect(*connection, effect.clone(), *lifetime) {
-                        self.pending_participant_effects.push_back((
-                            *connection,
-                            effect.clone(),
-                            *lifetime,
-                        ));
-                    }
-                }
-                self.pending_update_lifecycle = true;
+            for (connection, effect, lifetime) in delta.participant_effects.drain(..) {
+                execution.apply_participant_effect(connection, effect, lifetime);
             }
             let operations = delta.revocations.len();
             let end = self
@@ -97,13 +75,12 @@ impl ShardUpdateApplication {
                 break;
             }
             for op in delta.lifecycle.iter().filter(|op| is_fabric_binding(op)) {
-                self.apply_lifecycle_op(execution, op);
+                execution.apply_lifecycle_op(op);
             }
             for op in delta.lifecycle.iter().filter(|op| is_retire(op)) {
-                self.apply_lifecycle_op(execution, op);
+                execution.apply_lifecycle_op(op);
             }
             self.generation = delta.generation;
-            self.apply_pending_participant_effects(execution);
 
             for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
                 execution.fence_retirement(connection, ack);
@@ -114,7 +91,7 @@ impl ShardUpdateApplication {
             for ack in delta.cutoff_acks.drain(..) {
                 let _ = ack.send(());
             }
-            self.reset_pending();
+            self.next_interest = 0;
             applied = applied.saturating_add(1);
         }
         applied
@@ -122,30 +99,6 @@ impl ShardUpdateApplication {
 
     pub(crate) async fn readable(&mut self) -> bool {
         self.pending_update.is_some() || self.update_rx.readable().await
-    }
-
-    pub(crate) fn apply_pending_participant_effects(&mut self, execution: &mut ShardExecution) {
-        let pending = std::mem::take(&mut self.pending_participant_effects);
-        for (connection, effect, lifetime) in pending {
-            if !execution.apply_participant_effect(connection, effect.clone(), lifetime) {
-                self.pending_participant_effects
-                    .push_back((connection, effect, lifetime));
-            }
-        }
-    }
-
-    fn apply_lifecycle_op(&mut self, execution: &mut ShardExecution, op: &ShardUpdateOp) {
-        execution.apply_lifecycle_op(op);
-        if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
-            self.pending_participant_effects
-                .retain(|(pending, ..)| *pending != *connection);
-        }
-    }
-
-    fn reset_pending(&mut self) {
-        self.pending_update = None;
-        self.pending_update_lifecycle = false;
-        self.next_interest = 0;
     }
 }
 

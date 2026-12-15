@@ -75,17 +75,12 @@ struct Socket<F> {
 /// After removal the former endpoint retains no media engine. Only the
 /// dispositions and release of its exact sockets can delay replacement.
 #[must_use]
-pub struct Retirement<T, F, V> {
+pub struct Retirement<T, F> {
     writes: EndpointWrites<T, F>,
-    outcome: V,
     cutoffs: Vec<oneshot::Sender<()>>,
 }
 
-impl<T, F: Eq, V> Retirement<T, F, V> {
-    pub fn outcome(&self) -> &V {
-        &self.outcome
-    }
-
+impl<T, F: Eq> Retirement<T, F> {
     pub fn writes(&mut self) -> &mut EndpointWrites<T, F> {
         &mut self.writes
     }
@@ -102,9 +97,8 @@ impl<T, F: Eq, V> Retirement<T, F, V> {
         !self.writes.frame_pending() && self.writes.sockets.is_empty()
     }
 
-    pub fn finish(self, apply: impl FnOnce(V)) {
+    pub fn finish(self) {
         assert!(!self.writes.frame_pending() && self.writes.sockets.is_empty());
-        apply(self.outcome);
         for cutoff in self.cutoffs {
             let _ = cutoff.send(());
         }
@@ -237,11 +231,10 @@ impl<T, F: Eq> EndpointWrites<T, F> {
         self.frame.is_some()
     }
 
-    pub fn retire<V>(mut self, outcome: V) -> Retirement<T, F, V> {
+    pub fn retire(mut self) -> Retirement<T, F> {
         self.withdraw_frame(|_| true);
         Retirement {
             writes: self,
-            outcome,
             cutoffs: Vec::new(),
         }
     }
@@ -431,7 +424,7 @@ mod tests {
         let (unrelated_release, mut unrelated_cancelled) = socket(&mut writes, Flow(2));
         let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(Flow(1), 7, receipt));
-        let mut retiring = writes.retire("old");
+        let mut retiring = writes.retire();
         let (ack, mut endpoint) = oneshot::channel();
         retiring.fence(ack);
         assert!(complete.cancel.is_closed());
@@ -447,10 +440,8 @@ mod tests {
         assert_eq!(endpoint.try_recv(), Err(TryRecvError::Empty));
         unrelated_release.send(()).unwrap();
         assert!(retiring.poll(&mut cx, |_, _| unreachable!()));
-        retiring.finish(|outcome| {
-            assert_eq!(outcome, "old");
-            assert_eq!(endpoint.try_recv(), Err(TryRecvError::Empty));
-        });
+        assert_eq!(endpoint.try_recv(), Err(TryRecvError::Empty));
+        retiring.finish();
         assert_eq!(endpoint.try_recv(), Ok(()));
     }
 }
