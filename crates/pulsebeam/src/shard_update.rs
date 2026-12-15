@@ -69,15 +69,23 @@ impl ShardUpdateWriter {
         generation: u64,
         connection: ConnectionId,
     ) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.fence_endpoint(generation, connection, tx);
+        rx
+    }
+    pub(crate) fn fence_endpoint(
+        &mut self,
+        generation: u64,
+        connection: ConnectionId,
+        tx: oneshot::Sender<()>,
+    ) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("an endpoint cutoff must have its own shard generation");
         }
-        let (tx, rx) = oneshot::channel();
         commit.endpoint_cutoffs.push((connection, tx));
-        rx
     }
 
     pub(crate) fn stage_cutoff(

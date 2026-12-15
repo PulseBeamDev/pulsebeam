@@ -454,7 +454,7 @@ const SHARD_COMMAND_EGRESS_BUDGET: usize = 64;
 const SHARD_UPDATE_EGRESS_BUDGET: usize = 64;
 const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
-type MaterializationCutoffs = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
+type DeleteWaiters = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
 
 enum NativeDeleteReply {
     Http(oneshot::Sender<Result<(), ControllerError>>),
@@ -638,7 +638,7 @@ struct MaterializationWork {
     ready: Poll<Option<ownership::install::Applied<ownership::Incarnation>>>,
     awaiting_predecessor_cutoff: bool,
     superseded: bool,
-    cutoffs: MaterializationCutoffs,
+    cutoffs: DeleteWaiters,
     started: pulsebeam_runtime::time::Instant,
 }
 
@@ -1518,7 +1518,7 @@ impl ControllerActor {
         let prepared = match project.validate(&pending) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.discard_materialization(pending, MaterializationCutoffs::new());
+                self.discard_materialization(pending, DeleteWaiters::new());
                 return Err(error);
             }
         };
@@ -1530,7 +1530,7 @@ impl ControllerActor {
                 .as_ref()
                 .is_none_or(|lease| lease.is_expired_at(wall))
         }) {
-            self.discard_materialization(pending, MaterializationCutoffs::new());
+            self.discard_materialization(pending, DeleteWaiters::new());
             return Err(ControllerError::AuthorizationExpired.into());
         }
         let ticket = match self
@@ -1539,7 +1539,7 @@ impl ControllerActor {
         {
             Ok(ownership::Admission::Start(ticket)) => ticket,
             Err(error) => {
-                self.discard_materialization(pending, MaterializationCutoffs::new());
+                self.discard_materialization(pending, DeleteWaiters::new());
                 return Err(error.into());
             }
             Ok(_) => {
@@ -1558,7 +1558,7 @@ impl ControllerActor {
             .bind(&ticket, &lease.authority, pending.incarnation())
         {
             drop(image);
-            self.discard_materialization(pending, MaterializationCutoffs::new());
+            self.discard_materialization(pending, DeleteWaiters::new());
             self.ownership.retire(&ticket, claim_now);
             return Err(error.into());
         }
@@ -1833,7 +1833,7 @@ impl ControllerActor {
     fn discard_materialization(
         &mut self,
         mut pending: PendingMaterialization,
-        cutoffs: MaterializationCutoffs,
+        cutoffs: DeleteWaiters,
     ) {
         let Some(command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("cannot locally discard an issued materialization");
@@ -1876,7 +1876,7 @@ impl ControllerActor {
         let submitted = match self.submit_materialization(&pending) {
             Ok(submitted) => submitted,
             Err(error) => {
-                self.discard_materialization(pending, MaterializationCutoffs::new());
+                self.discard_materialization(pending, DeleteWaiters::new());
                 Self::reply_materialization(reply, Err(error));
                 return;
             }
@@ -1894,7 +1894,7 @@ impl ControllerActor {
             ready: Poll::Pending,
             awaiting_predecessor_cutoff: false,
             superseded: false,
-            cutoffs: MaterializationCutoffs::new(),
+            cutoffs: DeleteWaiters::new(),
             started: pulsebeam_runtime::time::Instant::now(),
         });
     }
@@ -1939,7 +1939,7 @@ impl ControllerActor {
                 continue;
             }
             if work.pending.command.is_some() {
-                let submitted = if work.superseded {
+                let submitted = if work.superseded || !work.cutoffs.is_empty() {
                     Err(ControllerError::Superseded)
                 } else {
                     self.submit_materialization(&work.pending)
@@ -2107,7 +2107,7 @@ impl ControllerActor {
                 );
             } else if prepared || !cutoffs.is_empty() || self.ownership.has_incarnation(incarnation)
             {
-                self.cleanup_materialization(incarnation, shard, cutoffs);
+                self.retire_transport(incarnation, cutoffs);
             } else {
                 self.core
                     .release_transport(transport, pulsebeam_runtime::time::Instant::now());
@@ -2116,21 +2116,17 @@ impl ControllerActor {
         Self::reply_materialization(reply, result);
     }
 
-    fn cleanup_materialization(
-        &mut self,
-        incarnation: ownership::Incarnation,
-        shard: ShardId,
-        cutoffs: MaterializationCutoffs,
-    ) {
+    fn retire_transport(&mut self, incarnation: ownership::Incarnation, cutoffs: DeleteWaiters) {
         let ownership::Incarnation {
             connection,
             transport,
             ..
         } = incarnation;
+        let shard = transport.shard();
         self.publish_staged();
         let generation = self.lifecycle.next_generation();
         let Some(update) = self.updates.get_mut(shard.index()) else {
-            pulsebeam_runtime::fatal!("materialization cleanup has no owning shard");
+            pulsebeam_runtime::fatal!("transport cleanup has no owning shard");
         };
         update.stage(
             generation,
@@ -2139,29 +2135,14 @@ impl ControllerActor {
                 address: transport,
             },
         );
+        for cutoff in cutoffs {
+            update.fence_endpoint(generation, connection, cutoff);
+        }
         self.mark_update_touched(shard);
         self.publish_staged();
         self.core
             .release_transport(transport, pulsebeam_runtime::time::Instant::now());
         self.ownership.queue_retirement(incarnation);
-        if cutoffs.is_empty() {
-            return;
-        }
-        // The command is finished. Fence its final cleanup, not an earlier empty shard.
-        let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
-        };
-        let ack = update.stage_endpoint_cutoff(generation, connection);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        pulsebeam_runtime::task::spawn(async move {
-            if ack.await.is_ok() {
-                for cutoff in cutoffs {
-                    let _ = cutoff.send(());
-                }
-            }
-        });
     }
 
     fn reply_materialization(
@@ -2609,77 +2590,70 @@ impl ControllerActor {
         ) {
             return Err(ControllerError::AuthorizationExpired);
         }
+        let connection = request.connection_id;
+        let bytes = std::mem::size_of::<ControllerCommand>()
+            .saturating_add(
+                std::mem::size_of::<crate::shard_update::ShardUpdate>().saturating_mul(2),
+            )
+            .saturating_add(std::mem::size_of::<DeleteWaiters>())
+            .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>().saturating_mul(2));
+        if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES {
+            return Err(ControllerError::ServiceUnavailable);
+        }
         let pending = self
             .materializations
-            .iter()
-            .filter(|work| work.matches_native(&verified, request.connection_id))
-            .count();
-        let bytes = self
+            .iter_mut()
+            .find(|work| work.matches_native(&verified, connection));
+        let matches = |meta: &crate::control::registry::ParticipantMeta| {
+            meta.profile == SignalingProtocol::State
+                && meta.scope.room == verified.room_id
+                && meta
+                    .authorization
+                    .as_ref()
+                    .is_some_and(|lease| lease.matches_identity(&verified))
+        };
+        let terminal = self
+            .retiring_native
+            .get_mut(&connection)
+            .filter(|r| matches(&r.meta));
+        let (transport, waiters) = if let Some(work) = pending {
+            (work.pending.transport, Some(&mut work.cutoffs))
+        } else if let Some(retiring) = terminal {
+            (retiring.meta.transport, Some(&mut retiring.cutoffs))
+        } else {
+            let meta = self
+                .core
+                .registry
+                .get_incarnation(verified.participant_id, connection)
+                .filter(|meta| matches(meta))
+                .ok_or(ControllerError::GrantGone)?;
+            (meta.transport, None)
+        };
+        let shard = transport.shard();
+        if self
             .updates
-            .len()
-            .saturating_mul(
-                std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                    .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>()),
-            )
-            .saturating_add(std::mem::size_of::<ControllerCommand>())
-            .saturating_add(
-                pending.saturating_mul(
-                    std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                        .saturating_add(
-                            std::mem::size_of::<oneshot::Receiver<()>>().saturating_mul(2),
-                        )
-                        .saturating_add(std::mem::size_of::<MaterializationCutoffs>()),
-                ),
-            );
-        if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-            || self.materializations.iter().any(|work| {
-                work.matches_native(&verified, request.connection_id) && work.cutoffs.is_full()
-            })
-            || self
-                .updates
-                .iter()
-                .any(crate::shard_update::ShardUpdateWriter::is_closed)
+            .get(shard.index())
+            .is_none_or(crate::shard_update::ShardUpdateWriter::is_closed)
         {
             return Err(ControllerError::ServiceUnavailable);
         }
-        let mut acks = Vec::new();
-        acks.try_reserve_exact(self.updates.len().saturating_add(pending))
-            .map_err(|_| ControllerError::ServiceUnavailable)?;
-        for work in &mut self.materializations {
-            if work.matches_native(&verified, request.connection_id) {
-                let (done, receipt) = oneshot::channel();
-                work.cutoffs.push(done);
-                work.superseded = true;
-                acks.push(receipt);
-            }
-        }
-        if self
-            .core
-            .registry
-            .get_incarnation(verified.participant_id, request.connection_id)
-            .is_some_and(|meta| {
-                meta.scope.room == verified.room_id
-                    && meta
-                        .authorization
-                        .as_ref()
-                        .is_some_and(|lease| lease.matches_identity(&verified))
-                    && meta.profile == SignalingProtocol::State
-            })
-        {
-            self.remove_incarnation(verified.participant_id, request.connection_id);
-        }
-        // Fence every writer: an old Location may already have teardown queued on a former shard.
-        self.publish_staged();
-        let generation = self.lifecycle.next_generation();
-        for (index, writer) in self.updates.iter_mut().enumerate() {
-            acks.push(writer.stage_endpoint_cutoff(generation, request.connection_id));
-            if let Some(touched) = self.update_touched.get_mut(index) {
-                *touched = true;
-            }
+        let (tx, receipt) = oneshot::channel();
+        if let Some(waiters) = waiters {
+            waiters
+                .try_push(tx)
+                .map_err(|_| ControllerError::ServiceUnavailable)?;
+        } else {
+            self.remove_incarnation(verified.participant_id, connection);
+            let generation = self.lifecycle.next_generation();
+            let Some(writer) = self.updates.get_mut(shard.index()) else {
+                pulsebeam_runtime::fatal!("installed endpoint lost its socket owner");
+            };
+            writer.fence_endpoint(generation, connection, tx);
+            self.mark_update_touched(shard);
+            self.publish_staged();
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
-        self.publish_staged();
-        Ok((bytes, acks))
+        Ok((bytes, vec![receipt]))
     }
 
     fn replace_authorization(
@@ -3894,34 +3868,23 @@ impl ControllerActor {
         {
             return;
         }
-        self.retire_participant_transport(participant, &meta);
+        self.retire_participant_transport(participant, &meta, DeleteWaiters::new());
     }
 
     fn retire_participant_transport(
         &mut self,
         participant: ParticipantId,
         meta: &crate::control::registry::ParticipantMeta,
+        cutoffs: DeleteWaiters,
     ) {
-        let address = meta.transport;
-        let generation = self.lifecycle.next_generation();
-        if let Some(update) = self.updates.get_mut(meta.transport.shard().index()) {
-            update.stage(
-                generation,
-                crate::shard_update::ShardUpdateOp::RemoveParticipant {
-                    connection: meta.connection_id,
-                    address,
-                },
-            );
-            self.mark_update_touched(meta.transport.shard());
-            self.publish_staged();
-        }
-        self.core
-            .release_transport(address, pulsebeam_runtime::time::Instant::now());
-        self.ownership.queue_retirement(ownership::Incarnation {
-            participant,
-            connection: meta.connection_id,
-            transport: address,
-        });
+        self.retire_transport(
+            ownership::Incarnation {
+                participant,
+                connection: meta.connection_id,
+                transport: meta.transport,
+            },
+            cutoffs,
+        );
     }
 
     fn expire_authorizations(
@@ -5052,7 +5015,7 @@ mod replacement_tests {
                 ready: Poll::Pending,
                 awaiting_predecessor_cutoff: false,
                 superseded: false,
-                cutoffs: MaterializationCutoffs::new(),
+                cutoffs: DeleteWaiters::new(),
                 started: pulsebeam_runtime::time::Instant::now(),
             });
         }
@@ -5234,18 +5197,46 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
-        let mut actor = actor();
+        let mut actor = actor_with_shards(2);
         let (writer, mut current_rx) = new_shard_update(ShardId::new(0));
         let (former_writer, mut former_rx) = new_shard_update(ShardId::new(1));
         actor.updates = vec![writer, former_writer];
-        actor.update_touched = vec![false; 2];
-        actor.update_queued = vec![false; 2];
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
+        let now = Instant::now();
+        let old_address = actor.core.reserve_transport(ShardId::new(1), now);
+        actor
+            .commit_reserved_candidate(
+                participant_id,
+                room_id,
+                old_address,
+                connection_id(1),
+                Some(authorization_lease(
+                    100,
+                    UNIX_EPOCH,
+                    now,
+                    "delete",
+                    room_id,
+                    participant_id,
+                )),
+                SignalingProtocol::State,
+                UNIX_EPOCH,
+            )
+            .unwrap();
+        let (handoff, _old) =
+            super::super::native::handoff::pair(connection_id(1), actor.native_ready_tx.clone());
+        let handler = StateProtocolHandler::new(participant_id, Some(room_id), None, handoff);
+        actor.native_connections.insert(
+            connection_id(1),
+            NativeService {
+                handler,
+                deadline: None,
+            },
+        );
         let transport = actor
             .core
             .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
-        actor
+        let previous = actor
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
@@ -5262,7 +5253,15 @@ mod replacement_tests {
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
+            .unwrap()
             .unwrap();
+        actor.terminate_incarnation(
+            participant_id,
+            previous,
+            false,
+            ConnectionEnd::Replaced(None),
+        );
+        assert!(actor.retiring_native.contains_key(&connection_id(1)));
         let authorization = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             grants: full_grants("*"),
@@ -5285,29 +5284,17 @@ mod replacement_tests {
             Err(ControllerError::ServiceUnavailable)
         ));
         actor.deletion_bytes = 0;
-        let old_generation = actor.lifecycle.next_generation();
-        let old_address = crate::route::NodeTransportAddress::new(
-            crate::route::TransportRoute::new(ShardId::new(1), 8),
-            1,
-        );
-        actor.updates[1].stage(
-            old_generation,
-            crate::shard_update::ShardUpdateOp::RemoveParticipant {
-                connection: connection_id(1),
-                address: old_address,
-            },
-        );
-        actor.mark_update_touched(ShardId::new(1));
-        actor.publish_staged();
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
-        assert_eq!(acks.len(), 2);
-        let mut current = current_rx.try_recv().unwrap();
-        let old = former_rx.try_recv().unwrap();
+        assert_eq!(acks.len(), 1);
+        assert!(current_rx.try_recv().is_err());
+        assert!(former_rx.try_recv().is_err());
+        pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
+        actor.service_native_connections();
+        let mut old = former_rx.try_recv().unwrap();
         assert!(
             matches!(old.lifecycle.as_slice(), [crate::shard_update::ShardUpdateOp::RemoveParticipant {connection,address }] if *address == old_address && *connection==connection_id(1))
         );
-        let mut former = former_rx.try_recv().unwrap();
-        assert!(former.generation > old.generation);
+        assert!(former_rx.try_recv().is_err());
         let (reply, mut response) = oneshot::channel();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
             acks,
@@ -5315,9 +5302,7 @@ mod replacement_tests {
             actor.deletion_tx.clone(),
             bytes,
         ));
-        for (_, ack) in current.endpoint_cutoffs.drain(..) {
-            ack.send(()).unwrap();
-        }
+        assert!(current_rx.try_recv().is_err());
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
             response.try_recv(),
@@ -5337,7 +5322,7 @@ mod replacement_tests {
                 .unwrap(),
             2
         );
-        for (_, ack) in former.endpoint_cutoffs.drain(..) {
+        for (_, ack) in old.endpoint_cutoffs.drain(..) {
             ack.send(()).unwrap();
         }
         assert!(response.await.unwrap().is_ok());
@@ -5363,7 +5348,9 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .is_none()
         );
-        assert_eq!(acks.len(), 2);
+        assert_eq!(acks.len(), 1);
+        assert!(current_rx.try_recv().is_ok());
+        assert!(former_rx.try_recv().is_err());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -5825,8 +5812,8 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(
             acks.len(),
-            3,
-            "two prior shard fences plus delayed incarnation"
+            1,
+            "only the delayed incarnation owns the cleanup"
         );
         let (reply, mut response) = oneshot::channel();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
@@ -5836,7 +5823,7 @@ mod replacement_tests {
             bytes,
         ));
         for shard in &mut shards {
-            assert_eq!(shard.apply_updates(1), 1);
+            assert_eq!(shard.apply_updates(1), 0);
         }
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
@@ -5850,7 +5837,7 @@ mod replacement_tests {
         assert_eq!(
             shards[0].participant_count(),
             1,
-            "early fence did not prevent delayed install"
+            "an issued install must complete before cleanup"
         );
         actor.advance_materializations();
         assert!(matches!(
@@ -5859,17 +5846,16 @@ mod replacement_tests {
         ));
         assert!(actor.command_backlog.is_empty());
         assert_eq!(shards[1].apply_updates(1), 0);
-        assert_eq!(shards[0].apply_updates(1), 1);
-        assert_eq!(shards[0].participant_count(), 0);
         pulsebeam_runtime::task::yield_now().await;
         assert!(
             matches!(
                 response.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ),
-            "removal alone is not its applied receipt"
+            "queuing cleanup is not an applied receipt"
         );
         assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(shards[0].participant_count(), 0);
         assert!(response.await.unwrap().is_ok());
         task.await.unwrap();
         let completed = actor.deletion_rx.recv().await.unwrap();
@@ -6398,6 +6384,15 @@ mod replacement_tests {
             assert!(actor.current_incarnation(http_participant, http_connection));
             assert_eq!(actor.core.registry.catalog_version(), catalog_version);
 
+            let owner = actor
+                .core
+                .registry
+                .get_connection(http_connection)
+                .unwrap()
+                .1
+                .transport
+                .shard()
+                .index();
             let mut deleting =
                 Box::pin(app.oneshot(mutation("DELETE", &claim_token, http_connection, None)));
             let command = pulsebeam_runtime::select! {
@@ -6411,14 +6406,14 @@ mod replacement_tests {
                     .await
                     .is_none()
             );
-            while shards[0].apply_updates(64) != 0 {}
+            while shards[1 - owner].apply_updates(64) != 0 {}
             pulsebeam_runtime::task::yield_now().await;
             assert!(
                 futures_lite::future::poll_once(&mut deleting)
                     .await
                     .is_none()
             );
-            while shards[1].apply_updates(64) != 0 {}
+            while shards[owner].apply_updates(64) != 0 {}
             assert_eq!(deleting.await.unwrap().status(), StatusCode::NO_CONTENT);
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
@@ -7348,7 +7343,7 @@ mod replacement_tests {
             Err(ControllerError::RecoveryUnavailable)
         ));
         assert!(receiver.core.registry.get_endpoint(endpoint).is_none());
-        receiver.discard_materialization(*pending, MaterializationCutoffs::new());
+        receiver.discard_materialization(*pending, DeleteWaiters::new());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -7855,7 +7850,7 @@ mod replacement_tests {
             ready: Poll::Pending,
             awaiting_predecessor_cutoff: false,
             superseded: false,
-            cutoffs: MaterializationCutoffs::new(),
+            cutoffs: DeleteWaiters::new(),
             started: pulsebeam_runtime::time::Instant::now(),
         });
         let complete = |actor: &mut ControllerActor, pending: PendingMaterialization| {

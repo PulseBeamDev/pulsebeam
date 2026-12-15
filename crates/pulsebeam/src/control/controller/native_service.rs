@@ -307,8 +307,9 @@ impl SourceLookupIndex {
 
 pub(super) struct RetiringNative {
     handler: StateProtocolHandler,
-    meta: crate::control::registry::ParticipantMeta,
+    pub(super) meta: crate::control::registry::ParticipantMeta,
     deadline: pulsebeam_runtime::time::Instant,
+    pub(super) cutoffs: DeleteWaiters,
 }
 
 impl ControllerActor {
@@ -910,6 +911,7 @@ impl ControllerActor {
                 handler,
                 meta,
                 deadline,
+                cutoffs: DeleteWaiters::new(),
             },
         );
         true
@@ -930,7 +932,11 @@ impl ControllerActor {
         if finished {
             self.native_deadlines
                 .remove(&(retiring.deadline, connection));
-            self.retire_participant_transport(retiring.handler.participant, &retiring.meta);
+            self.retire_participant_transport(
+                retiring.handler.participant,
+                &retiring.meta,
+                retiring.cutoffs,
+            );
             return;
         }
         self.retiring_native.insert(connection, retiring);
