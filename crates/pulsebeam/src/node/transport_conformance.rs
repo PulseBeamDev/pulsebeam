@@ -676,17 +676,17 @@ async fn witness(
             Some(handle) => Some((handle, handle.wait_for_snapshot(|snapshot| {
                 use pulsebeam_runtime::rt::ServiceKind;
                 let mut endpoints = Vec::new();
-                let mut publications = 0;
+                let mut publications = Vec::new();
                 for worker in &snapshot.workers {
                     for service in &worker.services {
                         match service.kind {
                             ServiceKind::Endpoint => endpoints.push((service.id, worker.worker)),
-                            ServiceKind::Publication => publications += 1,
+                            ServiceKind::Publication => publications.push((service.id, worker.worker)),
                             ServiceKind::Pinned => (),
                         }
                     }
                 }
-                (publications >= 2 && endpoints.len() == 2).then_some(endpoints)
+                (publications.len() >= 2 && endpoints.len() == 2).then_some((endpoints, publications))
             }).await?)),
             None => None,
         };
@@ -696,7 +696,7 @@ async fn witness(
                 data_a.sender.send(PROBE.to_vec()).await?;
                 received(&data_b.receiver, sender_a, PROBE).await
             };
-            let (handle, rtc) = active.as_ref().context("missing live endpoint observations")?;
+            let (handle, (rtc, _)) = active.as_ref().context("missing live endpoint observations")?;
             let relocate = async {
                 let lite = handle.wait_for_snapshot(|snapshot| {
                     snapshot.workers.iter().flat_map(|worker| {
@@ -722,13 +722,15 @@ async fn witness(
         } else {
             None
         };
-        if let Some((migration, endpoints)) = active {
+        if let Some((migration, (endpoints, publications))) = active {
             let during_a = b"IPv4 application delivery during endpoint handoff";
             let during_b = b"IPv6 application delivery during endpoint handoff";
             pulsebeam_runtime::try_join!(
                 async {
-                    for endpoint in endpoints {
-                        move_and_rollback(migration, endpoint).await?;
+                    // Move publications independently, with both subscriber
+                    // endpoints still resident on their original workers.
+                    for service in publications.into_iter().chain(endpoints) {
+                        move_and_rollback(migration, service).await?;
                     }
                     anyhow::Ok(())
                 },

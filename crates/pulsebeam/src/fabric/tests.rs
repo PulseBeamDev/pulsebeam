@@ -468,10 +468,12 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     assert_eq!(wire.take(), None);
 }
 
+#[cfg(feature = "sim")]
 #[test]
-fn partial_fanout_freezes_eligibility_and_respects_revocation() {
+fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
+    use pulsebeam_runtime::testing::{MoveStamp, Runnable};
     let (control, actor, driver) = Control::fixture(publication());
-    let mut service = ManagedService::without_socket(driver);
+    let mut service = Runnable::initial(1, 0, Box::pin(ManagedService::without_socket(driver)), ());
     let publisher = actor
         .publisher(Emission::new(Profile::H264, &[]).unwrap(), None, None)
         .unwrap();
@@ -499,7 +501,18 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let mut installed = install(tx.clone());
     publisher.publish(packet(1, None));
     publisher.publish(packet(2, None));
-    turn(&mut service);
+    turn(service.future_mut());
+    let outbound = service
+        .depart(
+            MoveStamp {
+                id: 1,
+                source: 0,
+                destination: 1,
+                generation: 1,
+            },
+            (),
+        )
+        .unwrap();
     assert!(installed.try_recv().unwrap());
     tx.retire_publisher();
     let replacement = wire.publisher(peer, &tx);
@@ -513,10 +526,27 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let successor = control
         .try_install(&source, sink, grant(&source, sink))
         .unwrap();
-    turn(&mut service);
+    // Roll back with a pending revoke and a prefetched packet. Move the
+    // next partial fanout without another input or an install replay.
+    let mut service = outbound.rollback().unwrap().install(0, true).unwrap();
+    turn(service.future_mut());
     assert_eq!(successor.install_state(), InstallState::Installed);
     assert!(replaced.try_recv().unwrap());
-    turn(&mut service);
+    let mut adopted = service
+        .depart(
+            MoveStamp {
+                id: 1,
+                source: 0,
+                destination: 1,
+                generation: 2,
+            },
+            (),
+        )
+        .unwrap()
+        .install(1, true)
+        .unwrap();
+    let service = adopted.future_mut();
+    turn(service);
     assert!(wire.take().is_none());
     assert!(subscriber.try_receive().is_none());
     for (_, _, visited) in visited {
@@ -524,8 +554,8 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
         assert!(visited.try_receive().is_none());
     }
     publisher.publish(packet(3, None));
-    turn(&mut service);
-    turn(&mut service);
+    turn(service);
+    turn(service);
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
     assert_eq!(delivery.packet.position, 3);

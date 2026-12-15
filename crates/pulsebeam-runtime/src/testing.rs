@@ -8,6 +8,9 @@
 )] // test / simulation support
 use std::{future::Future, net::IpAddr};
 
+#[cfg(feature = "sim")]
+pub use crate::rt::migration_ownership::{MoveStamp, Runnable};
+
 pub fn test_host_ip(sim_host_ip: &str) -> IpAddr {
     #[cfg(feature = "sim")]
     {

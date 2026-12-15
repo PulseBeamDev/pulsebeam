@@ -7,10 +7,9 @@ mod endpoint_wake;
 mod executor;
 mod managed;
 /// Affine service ownership across native worker handoffs.
-mod migration_ownership {
+pub(crate) mod migration_ownership {
     include!("migration_ownership.rs");
 
-    #[cfg(not(feature = "sim"))]
     mod bootstrap {
         include!("migration_bootstrap.rs");
     }
