@@ -5,7 +5,6 @@ use pulsebeam_runtime::{rt::EndpointWake, sync::oneshot};
 
 use super::{events::PipelineSinkRef, worker::ShardEvent};
 use crate::route::fabric::subscriber::Subscriber;
-use slotmap::SlotMap;
 
 use crate::{
     entity::{ConnectionId, EndpointKey},
@@ -13,8 +12,6 @@ use crate::{
     participant::{Connection, ConnectionConfig},
     route::NodeTransportAddress,
 };
-
-pub(crate) use crate::keys::ParticipantHandle;
 
 pub(super) enum EndpointChange {
     Effect(
@@ -171,7 +168,6 @@ impl Closing {
 }
 
 struct ParticipantMeta {
-    connection_id: ConnectionId,
     endpoint: Option<Box<EndpointKey>>,
     ingress: NodeTransportAddress,
     owner: Owner,
@@ -183,56 +179,10 @@ enum Owner {
     Captured(Box<Connection>, EndpointWake),
 }
 
-/// Carrier-independent identities for live shard owners.
-#[derive(Default)]
-struct ParticipantIndex {
-    by_endpoint: HashMap<EndpointKey, ParticipantHandle>,
-    by_connection: HashMap<ConnectionId, ParticipantHandle>,
-}
-
-impl ParticipantIndex {
-    fn install(
-        &mut self,
-        connection: ConnectionId,
-        endpoint: Option<EndpointKey>,
-        handle: ParticipantHandle,
-    ) {
-        if let Some(endpoint) = endpoint {
-            self.by_endpoint.insert(endpoint, handle);
-        }
-        let prior = self.by_connection.insert(connection, handle);
-        debug_assert!(prior.is_none(), "a connection must be materialized once");
-    }
-
-    fn remove(
-        &mut self,
-        connection: ConnectionId,
-        endpoint: Option<EndpointKey>,
-        handle: ParticipantHandle,
-    ) {
-        if let Some(endpoint) = endpoint
-            && self.resolve_endpoint(endpoint) == Some(handle)
-        {
-            self.by_endpoint.remove(&endpoint);
-        }
-        if self.resolve_connection(connection) == Some(handle) {
-            self.by_connection.remove(&connection);
-        }
-    }
-
-    fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
-        self.by_endpoint.get(&endpoint).copied()
-    }
-
-    fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
-        self.by_connection.get(&connection_id).copied()
-    }
-}
-
 pub(crate) struct ParticipantRegistry {
     shard_id: ShardId,
-    participants: SlotMap<ParticipantHandle, ParticipantMeta>,
-    index: ParticipantIndex,
+    participants: HashMap<ConnectionId, ParticipantMeta>,
+    by_endpoint: HashMap<EndpointKey, ConnectionId>,
     pub(super) host: Option<Host>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
     pub(super) fabric: Option<crate::fabric::Control>,
@@ -246,8 +196,8 @@ impl ParticipantRegistry {
     pub fn new(shard_id: ShardId) -> Self {
         Self {
             shard_id,
-            participants: SlotMap::with_key(),
-            index: ParticipantIndex::default(),
+            participants: HashMap::new(),
+            by_endpoint: HashMap::new(),
             host: None,
             clock: None,
             fabric: None,
@@ -258,12 +208,12 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-    ) -> Option<(ParticipantHandle, crate::participant::transport::Ingress)> {
+    ) -> Option<crate::participant::transport::Ingress> {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
         if endpoint.is_some_and(|key| self.resolve_endpoint(key).is_some())
-            || self.resolve_connection(connection_id).is_some()
+            || self.contains(connection_id)
         {
             return None;
         }
@@ -283,36 +233,42 @@ impl ParticipantRegistry {
             #[cfg(not(test))]
             None => return None,
         };
-        let handle = self.participants.insert(ParticipantMeta {
+        self.participants.insert(
             connection_id,
-            endpoint: endpoint.map(Box::new),
-            ingress,
-            owner,
-        });
-        self.index.install(connection_id, endpoint, handle);
+            ParticipantMeta {
+                endpoint: endpoint.map(Box::new),
+                ingress,
+                owner,
+            },
+        );
+        if let Some(endpoint) = endpoint {
+            self.by_endpoint.insert(endpoint, connection_id);
+        }
         tracing::info!(%connection_id, "participant added to shard");
-        Some((handle, input))
+        Some(input)
     }
 
     pub(super) fn change(
         &mut self,
-        handle: ParticipantHandle,
+        connection: ConnectionId,
         change: EndpointChange,
         #[cfg(test)] events: &mut std::collections::VecDeque<ShardEvent>,
-    ) {
-        let Some(meta) = self.participants.get_mut(handle) else {
-            return;
+    ) -> bool {
+        let Some(meta) = self.participants.get_mut(&connection) else {
+            return false;
         };
         match &mut meta.owner {
             Owner::Launched(port) => port.offer(change),
             #[cfg(test)]
             Owner::Captured(owner, _) => change.apply(owner, events),
         }
+        true
     }
 
     #[cfg(test)]
-    pub(super) fn wake_for(&mut self, handle: ParticipantHandle) -> &mut EndpointWake {
-        let Owner::Captured(_, wake) = &mut self.participants[handle].owner else {
+    pub(super) fn wake_for(&mut self, connection: ConnectionId) -> &mut EndpointWake {
+        let Owner::Captured(_, wake) = &mut self.participants.get_mut(&connection).unwrap().owner
+        else {
             panic!("expected an endpoint controlled by the fixture")
         };
         wake
@@ -323,19 +279,19 @@ impl ParticipantRegistry {
         connection: ConnectionId,
         address: NodeTransportAddress,
     ) -> Option<Closing> {
-        let handle = self.resolve_connection(connection)?;
-        let owner = self.participants.get(handle)?;
-        if owner.ingress != address {
-            return None;
-        }
-        self.remove_handle(handle)
-    }
-
-    fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<Closing> {
-        let meta = self.participants.remove(handle)?;
+        let entry = match self.participants.entry(connection) {
+            std::collections::hash_map::Entry::Occupied(entry)
+                if entry.get().ingress == address =>
+            {
+                entry
+            }
+            _ => return None,
+        };
+        let meta = entry.remove();
         let endpoint = meta.endpoint;
-        self.index
-            .remove(meta.connection_id, endpoint.as_deref().copied(), handle);
+        if let Some(key) = endpoint.as_deref() {
+            self.by_endpoint.remove(key);
+        }
         let returned = match meta.owner {
             Owner::Launched(port) => port.returned,
             #[cfg(test)]
@@ -353,25 +309,19 @@ impl ParticipantRegistry {
         })
     }
 
-    pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
-        self.index.resolve_endpoint(endpoint)
+    pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
+        self.by_endpoint.get(&endpoint).copied()
     }
-
-    pub fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
-        self.index.resolve_connection(connection_id)
+    pub fn contains(&self, connection: ConnectionId) -> bool {
+        self.participants.contains_key(&connection)
     }
 
     #[cfg(test)]
-    pub fn resolve_mut(&mut self, key: ParticipantHandle) -> Option<&mut Connection> {
-        match &mut self.participants.get_mut(key)?.owner {
+    pub fn resolve_mut(&mut self, connection: ConnectionId) -> Option<&mut Connection> {
+        match &mut self.participants.get_mut(&connection)?.owner {
             Owner::Captured(connection, _) => Some(connection),
             Owner::Launched(_) => None,
         }
-    }
-
-    #[cfg(test)]
-    pub fn ingress_for(&self, handle: ParticipantHandle) -> Option<NodeTransportAddress> {
-        Some(self.participants.get(handle)?.ingress)
     }
 }
 
@@ -394,7 +344,7 @@ mod tests {
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
-            let (handle, _) = registry
+            registry
                 .insert(
                     ConnectionConfig {
                         scope,
@@ -408,23 +358,22 @@ mod tests {
                     transport,
                 )
                 .unwrap();
-            (connection_id, transport, handle)
+            (connection_id, transport)
         };
         let roomless = ConnectionScope {
             project: room.project,
             room: None,
         };
-        let (first, first_transport, first_handle) = install(roomless, 1);
-        let (_, _, joined_handle) = install(room.into(), 2);
-        let (second, second_transport, second_handle) = install(roomless, 3);
+        let (first, first_transport) = install(roomless, 1);
+        let (joined, _) = install(room.into(), 2);
+        let (second, second_transport) = install(roomless, 3);
         let endpoint = EndpointKey { room, participant };
         assert_eq!(registry.len(), 3);
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
-        assert_eq!(registry.resolve_connection(first), Some(first_handle));
-        assert_eq!(registry.resolve_connection(second), Some(second_handle));
+        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined));
+        assert!(registry.remove(first, second_transport).is_none());
         assert!(registry.remove(first, first_transport).is_some());
-        assert!(registry.resolve_connection(first).is_none());
-        assert_eq!(registry.ingress_for(second_handle), Some(second_transport));
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
+        assert!(!registry.contains(first));
+        assert!(registry.contains(second));
+        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined));
     }
 }

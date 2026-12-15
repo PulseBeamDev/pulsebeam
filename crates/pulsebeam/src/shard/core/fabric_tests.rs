@@ -174,7 +174,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
 
 pub(crate) struct DirectRtpOrigin {
     execution: ShardExecution,
-    handle: ParticipantHandle,
+    handle: ConnectionId,
 }
 
 impl DirectRtpOrigin {
@@ -185,8 +185,10 @@ impl DirectRtpOrigin {
         let id = sender.connection_id;
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
         assert!(execution.add_participant(address, sender));
-        let handle = execution.registry.resolve_connection(id).unwrap();
-        Self { execution, handle }
+        Self {
+            execution,
+            handle: id,
+        }
     }
 
     pub(crate) fn with_sink(
@@ -221,7 +223,7 @@ pub(crate) struct DirectRtpFixture {
     udp: crate::participant::batcher::UdpBatch,
     pub(crate) origin: DirectRtpOrigin,
     execution: ShardExecution,
-    receiver: ParticipantHandle,
+    receiver: ConnectionId,
     driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
     grants: crate::route::fabric::subscriber::Interests,
     publication: PublicationKey,
@@ -242,21 +244,13 @@ impl DirectRtpFixture {
         receiver.resources.bind_fixture_receiver(publication);
         let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, 1), 1);
         assert!(execution.add_participant(address, receiver));
-        let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
-        assert_eq!(
-            origin.handle, receiver,
-            "arena-local handles must alias for this witness"
-        );
+        let receiver = receiver_id;
+        assert_ne!(origin.handle, receiver);
         let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
         origin.with_sink().0.fabric = Some(control.clone());
         execution.registry.resolve_mut(receiver).unwrap().fabric = Some(control);
-        let owner = origin
-            .execution
-            .registry
-            .resolve_mut(origin.handle)
-            .unwrap()
-            .connection_id;
+        let owner = origin.handle;
 
         assert!(origin.execution.apply_participant_effect(
             owner,
@@ -539,8 +533,8 @@ pub(crate) struct FabricRtpFixture {
     udp: crate::participant::batcher::UdpBatch,
     execution: ShardExecution,
     cross_shard: Option<ShardExecution>,
-    publisher: ParticipantHandle,
-    receiver: ParticipantHandle,
+    publisher: ConnectionId,
+    receiver: ConnectionId,
 }
 
 impl FabricRtpFixture {
@@ -582,16 +576,9 @@ impl FabricRtpFixture {
             NodeTransportAddress::new(TransportRoute::new(receiver_shard, 1), 1),
             receiver,
         ));
-        let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
-        let (cross_shard, publisher) = if split {
-            let handle = origin.registry.resolve_connection(publisher_id).unwrap();
-            (Some(origin), handle)
-        } else {
-            (
-                None,
-                execution.registry.resolve_connection(publisher_id).unwrap(),
-            )
-        };
+        let receiver = receiver_id;
+        let publisher = publisher_id;
+        let cross_shard = split.then_some(origin);
         Self {
             udp: crate::participant::batcher::UdpBatch::new(8),
             execution,
@@ -770,7 +757,7 @@ impl FabricRtpFixture {
 
     fn participant_with_sink(
         execution: &mut ShardExecution,
-        handle: ParticipantHandle,
+        handle: ConnectionId,
     ) -> (
         &mut crate::participant::Connection,
         crate::shard::events::PipelineSinkRef<'_>,

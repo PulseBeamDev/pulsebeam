@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use std::task::Context;
 
 use crate::clock::WallAnchor;
+#[cfg(test)]
+use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
 use crate::shard_update::PacketCutoff;
-#[cfg(test)]
-use crate::{fabric::Emission, keys::ParticipantHandle};
 use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
     shard::{
@@ -164,7 +164,7 @@ impl ShardCore {
     pub(crate) fn adopt_tcp(&mut self, adoption: crate::ice_tcp::Adoption) {
         let route = adoption.flow.route;
         if route.address.shard() == self.execution.shard_id
-            && let Some((_, port)) = self.execution.socket.delivery(route.address)
+            && let Some(port) = self.execution.socket.delivery(route.address)
         {
             port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(
                 crate::ice_tcp::TcpInput::Adopt(Box::new(adoption)),
@@ -215,7 +215,7 @@ impl ShardExecution {
     }
 
     #[cfg(test)]
-    fn bind_tcp_flow(&mut self, key: ParticipantHandle, flow: crate::ice_tcp::TcpFlow) -> bool {
+    fn bind_tcp_flow(&mut self, key: ConnectionId, flow: crate::ice_tcp::TcpFlow) -> bool {
         self.registry
             .resolve_mut(key)
             .is_some_and(|participant| participant.bind_tcp_flow(flow))
@@ -289,9 +289,9 @@ impl ShardExecution {
     }
 
     fn fence_writer(&mut self, connection: ConnectionId, fence: WriterFence) {
-        if let Some(handle) = self.registry.resolve_connection(connection) {
+        if self.registry.contains(connection) {
             self.registry.change(
-                handle,
+                connection,
                 EndpointChange::Fence(fence),
                 #[cfg(test)]
                 &mut self.events,
@@ -312,11 +312,8 @@ impl ShardExecution {
                 selected_encoding,
                 ..
             } => {
-                let Some(receiver) = self.registry.resolve_connection(grant.connection()) else {
-                    return;
-                };
                 self.registry.change(
-                    receiver,
+                    grant.connection(),
                     EndpointChange::Install {
                         source: source.clone(),
                         input: if source.is_imported() {
@@ -355,16 +352,12 @@ impl ShardExecution {
         effect: crate::participant::ParticipantEffect,
         lifetime: crate::keys::PublicationLifetime,
     ) -> bool {
-        let Some(handle) = self.registry.resolve_connection(connection) else {
-            return false;
-        };
         self.registry.change(
-            handle,
+            connection,
             EndpointChange::Effect(effect, lifetime),
             #[cfg(test)]
             &mut self.events,
-        );
-        true
+        )
     }
 
     pub(super) fn revoke(
@@ -396,7 +389,7 @@ impl ShardExecution {
         if address.shard() != self.shard_id {
             return;
         }
-        let Some((_, input)) = self.socket.delivery(address) else {
+        let Some(input) = self.socket.delivery(address) else {
             return;
         };
         let flow = (&batch).into();
@@ -514,10 +507,10 @@ impl ShardExecution {
 
     fn add_participant(&mut self, transport: NodeTransportAddress, cfg: ConnectionConfig) -> bool {
         debug_assert_eq!(transport.shard(), self.shard_id);
-        let Some((key, input)) = self.registry.insert(cfg, transport) else {
+        let Some(input) = self.registry.insert(cfg, transport) else {
             return false;
         };
-        self.socket.install_transport(transport, key, input);
+        self.socket.install_transport(transport, input);
         true
     }
 
@@ -526,7 +519,7 @@ impl ShardExecution {
     }
 
     #[cfg(test)]
-    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> Option<Instant> {
+    fn poll_rtc(&mut self, key: ConnectionId, now: Instant) -> Option<Instant> {
         super::endpoint::turn(
             self.registry.resolve_mut(key)?,
             now,
@@ -634,7 +627,7 @@ mod wrong_owner_tests {
                         })
                         .is_none()
                 );
-                assert!(core.execution.socket.resolve_transport(address).is_none());
+                assert!(core.execution.socket.delivery(address).is_none());
             }
             assert!(materialize(&mut core).await.unwrap());
             let handle = core
@@ -645,10 +638,7 @@ mod wrong_owner_tests {
                     participant: participant_id,
                 })
                 .unwrap();
-            assert_eq!(
-                core.execution.socket.resolve_transport(address),
-                Some(handle)
-            );
+            assert!(core.execution.socket.delivery(address).is_some());
             let source = "203.0.113.7:40000".parse().unwrap();
             let destination = "198.51.100.1:3478".parse().unwrap();
             let ingress = ShardId::new(0);
@@ -709,7 +699,7 @@ mod wrong_owner_tests {
     }
 
     #[test]
-    fn replacement_waits_for_retirement_of_the_old_participant_handle() {
+    fn replacement_waits_for_the_old_connections_writer() {
         use crate::route::NodeTransportAddress;
         use crate::shard_update::ShardUpdateOp;
         use std::io::{Read, Seek};
@@ -831,10 +821,7 @@ mod wrong_owner_tests {
                         completion,
                     )
             );
-            assert_eq!(
-                core.execution.registry.resolve_connection(old_id),
-                Some(old_handle)
-            );
+            assert_eq!(old_handle, old_id);
             // A rejected candidate and its successor arrive before retirement.
             let rejected_address = NodeTransportAddress::new(TransportRoute::new(shard, 53), 1);
             let rejected = config();
@@ -852,15 +839,12 @@ mod wrong_owner_tests {
                 Err(TryRecvError::Empty)
             ));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
-            assert_eq!(
-                core.execution.registry.resolve_connection(replacement_id),
-                None
-            );
+            assert!(!core.execution.registry.contains(replacement_id));
             assert_eq!(
                 core.execution.registry.resolve_endpoint(endpoint),
                 Some(old_handle)
             );
-            assert_eq!(core.execution.socket.resolve_transport(new_address), None);
+            assert!(core.execution.socket.delivery(new_address).is_none());
 
             writer.stage(
                 2,
@@ -899,12 +883,7 @@ mod wrong_owner_tests {
                     .is_ready()
             );
             drop(submitted);
-            assert!(
-                core.execution
-                    .socket
-                    .resolve_transport(old_address)
-                    .is_none()
-            );
+            assert!(core.execution.socket.delivery(old_address).is_none());
             assert!(unrelated_cutoff.try_recv().is_ok());
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
@@ -924,20 +903,11 @@ mod wrong_owner_tests {
             assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();
             assert_ne!(new_handle, old_handle);
-            assert_eq!(core.execution.registry.resolve_connection(old_id), None);
-            assert_eq!(
-                core.execution.registry.resolve_connection(replacement_id),
-                Some(new_handle)
-            );
+            assert!(!core.execution.registry.contains(old_id));
+            assert_eq!(new_handle, replacement_id);
             assert!(core.execution.pending_replacements.is_empty());
-            assert_eq!(
-                core.execution.socket.resolve_transport(rejected_address),
-                None
-            );
-            assert_eq!(
-                core.execution.socket.resolve_transport(new_address),
-                Some(new_handle)
-            );
+            assert!(core.execution.socket.delivery(rejected_address).is_none());
+            assert!(core.execution.socket.delivery(new_address).is_some());
             assert!(core.execution.registry.resolve_mut(old_handle).is_none());
 
             let wall_now = Instant::now();
@@ -985,10 +955,7 @@ mod wrong_owner_tests {
                 .resolve_endpoint(other_endpoint)
                 .unwrap();
             assert_ne!(other_handle, new_handle);
-            assert_eq!(
-                core.execution.registry.resolve_connection(other_connection),
-                Some(other_handle)
-            );
+            assert_eq!(other_handle, other_connection);
             assert_eq!(
                 core.execution.registry.resolve_endpoint(endpoint),
                 Some(new_handle)

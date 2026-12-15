@@ -2,7 +2,6 @@ use pulsebeam_runtime::net;
 use slotmap::{DefaultKey as AliasKey, SlotMap};
 
 use crate::id::ShardId;
-use crate::keys::ParticipantHandle;
 use crate::participant::transport::Ingress;
 use crate::route::{NodeTransportAddress, TransportRoute};
 
@@ -137,7 +136,6 @@ struct DemuxWork {
 
 struct Installation {
     address: NodeTransportAddress,
-    handle: ParticipantHandle,
     input: Ingress,
 }
 
@@ -180,28 +178,12 @@ impl Demuxer {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn resolve_transport(
-        &self,
-        address: NodeTransportAddress,
-    ) -> Option<ParticipantHandle> {
-        self.delivery(address).map(|(key, _)| key)
-    }
-
-    pub(super) fn delivery(
-        &self,
-        address: NodeTransportAddress,
-    ) -> Option<(ParticipantHandle, &Ingress)> {
+    pub(super) fn delivery(&self, address: NodeTransportAddress) -> Option<&Ingress> {
         let installed = self.transports.get(address.route.index())?.as_ref()?;
-        (installed.address == address).then_some((installed.handle, &installed.input))
+        (installed.address == address).then_some(&installed.input)
     }
 
-    pub(super) fn install_transport(
-        &mut self,
-        address: NodeTransportAddress,
-        handle: ParticipantHandle,
-        input: Ingress,
-    ) {
+    pub(super) fn install_transport(&mut self, address: NodeTransportAddress, input: Ingress) {
         let index = address.route.index();
         if index >= self.transports.len() {
             self.transports
@@ -211,11 +193,7 @@ impl Demuxer {
             debug_assert!(false, "transport slot must exist after resize");
             return;
         };
-        *slot = Some(Installation {
-            address,
-            handle,
-            input,
-        });
+        *slot = Some(Installation { address, input });
     }
 
     pub(super) fn retire_transport(&mut self, address: NodeTransportAddress) {
@@ -432,40 +410,31 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn stale_transport_retirement_cannot_remove_a_replacement_handle() {
+    fn stale_retirement_cannot_detach_the_replacement_inbox() {
         let shard = ShardId::new(0);
         let route = crate::route::TransportRoute::new(shard, 7);
         let old_address = NodeTransportAddress::new(route, 1);
         let replacement_address = NodeTransportAddress::new(route, 2);
-        let mut handles = SlotMap::<ParticipantHandle, ()>::with_key();
-        let old_handle = handles.insert(());
-        let replacement_handle = handles.insert(());
         let mut index = Demuxer::new();
 
         let (old, old_inbox) =
             crate::participant::transport::ingress(std::task::Waker::noop().clone());
-        index.install_transport(old_address, old_handle, old);
-        assert_eq!(index.resolve_transport(old_address), Some(old_handle));
-        assert_eq!(index.resolve_transport(replacement_address), None);
+        index.install_transport(old_address, old);
+        assert!(index.delivery(old_address).is_some());
+        assert!(index.delivery(replacement_address).is_none());
 
         let (next, mut inbox) =
             crate::participant::transport::ingress(std::task::Waker::noop().clone());
-        let stale = index.delivery(old_address).unwrap().1.clone();
+        let stale = index.delivery(old_address).unwrap().clone();
         drop(old_inbox);
-        index.install_transport(replacement_address, replacement_handle, next);
+        index.install_transport(replacement_address, next);
         let mut packet = batch(src(5000), vec![1]);
         packet.ecn = Some(net::Ecn::Ce);
         let received_at = packet.received_at.monotonic;
         let offer = || pulsebeam_runtime::rt::EndpointInput::Udp((packet.clone(), shard));
         assert!(!stale.offer(offer()));
         assert!(inbox.pop().is_none());
-        assert!(
-            index
-                .delivery(replacement_address)
-                .unwrap()
-                .1
-                .offer(offer())
-        );
+        assert!(index.delivery(replacement_address).unwrap().offer(offer()));
         let Some(pulsebeam_runtime::rt::EndpointInput::Udp((received, source))) = inbox.pop()
         else {
             panic!()
@@ -474,14 +443,11 @@ mod tests {
         assert_eq!(received.received_at.monotonic, received_at);
         assert_eq!(received.ecn, packet.ecn);
         assert_eq!(UdpFlow::from(&received), src(5000));
-        assert_eq!(index.resolve_transport(old_address), None);
+        assert!(index.delivery(old_address).is_none());
         index.retire_transport(old_address);
-
-        assert_eq!(index.resolve_transport(old_address), None);
-        assert_eq!(
-            index.resolve_transport(replacement_address),
-            Some(replacement_handle)
-        );
+        assert!(index.delivery(old_address).is_none());
+        assert!(index.delivery(replacement_address).unwrap().offer(offer()));
+        assert!(inbox.pop().is_some());
     }
 
     const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
