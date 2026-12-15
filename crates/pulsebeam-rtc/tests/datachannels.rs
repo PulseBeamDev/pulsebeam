@@ -1,32 +1,14 @@
 #![allow(
-    clippy::disallowed_types,
     clippy::expect_used,
     clippy::panic,
-    reason = "integration fixtures exercise the Arc/Bytes public contract and stop at the first violated protocol invariant"
+    reason = "integration fixtures stop at the first violated protocol invariant"
 )]
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
-
-use bytes::Bytes;
-use pulsebeam_rtc::{
-    CloseReason, DataChannelConfig, DataChannelPriority, DataMessage, DataReliability, Output,
-};
-use support::{FixtureCoexistenceEvent, FixtureDataEvent, PeerFixture};
-
-fn config(reliability: DataReliability, ordered: bool) -> DataChannelConfig {
-    DataChannelConfig {
-        id: None,
-        label: Arc::from("pulsebeam"),
-        protocol: Arc::from("events"),
-        ordered,
-        reliability,
-        priority: DataChannelPriority::HIGH,
-        negotiated: false,
-        framing: pulsebeam_rtc::DataChannelFraming::Messages,
-    }
-}
+use pulsebeam_rtc::{CloseReason, DataMessage, Output};
+use std::time::Duration;
+use support::{FixtureCoexistenceEvent, FixtureDataEvent, PeerFixture, control_packet};
 
 #[test]
 fn passive_tcp_peer_exchanges_authenticated_rtp_and_channels() {
@@ -47,16 +29,16 @@ fn passive_tcp_peer_exchanges_authenticated_rtp_and_channels() {
     assert_eq!(fixture.receive_egress().1, b"tcp-media");
     fixture
         .connection
-        .send_data(
+        .send_installed_data(
             fixture.at(),
             channel.expect("opened channel"),
-            DataMessage::Binary(Bytes::from_static(b"tcp-channel")),
+            DataMessage::Binary(control_packet(2, b"tcp-channel")),
         )
         .expect("send TCP data");
     for _ in 0..32 {
         if let FixtureDataEvent::PeerMessage { binary, payload } = fixture.next_data_event() {
             assert!(binary);
-            assert_eq!(payload, b"tcp-channel");
+            assert_eq!(payload, control_packet(2, b"tcp-channel"));
             return;
         }
     }
@@ -78,10 +60,10 @@ fn queued_control_reply_reaches_peer_during_bounded_graceful_close() {
     let channel = channel.expect("control channel opened");
     fixture
         .connection
-        .send_data(
+        .send_installed_data(
             fixture.at(),
             channel,
-            DataMessage::Binary(Bytes::from_static(b"terminal-control-reply")),
+            DataMessage::Binary(control_packet(2, b"terminal-control-reply")),
         )
         .expect("send channel message");
     let deadline = fixture.at() + Duration::from_secs(1);
@@ -92,7 +74,7 @@ fn queued_control_reply_reaches_peer_during_bounded_graceful_close() {
     for _ in 0..32 {
         if let FixtureDataEvent::PeerMessage { binary, payload } = fixture.next_data_event() {
             assert!(binary);
-            assert_eq!(payload, b"terminal-control-reply");
+            assert_eq!(payload, control_packet(2, b"terminal-control-reply"));
             return;
         }
     }
@@ -100,157 +82,74 @@ fn queued_control_reply_reaches_peer_during_bounded_graceful_close() {
 }
 
 #[test]
-fn local_and_remote_channels_preserve_messages_and_close() {
-    const FABRIC_UDP_LIMIT: usize = 1216;
-    let mut fixture = PeerFixture::connected_bounded_udp_datachannels(FABRIC_UDP_LIMIT);
-
-    let mut remote = None;
-    let mut peer_opened = false;
-    while remote.is_none() || !peer_opened {
+fn negotiated_control_exchanges_bounded_packets_and_fences_close() {
+    const LIMIT: usize = 1216;
+    let mut fixture = PeerFixture::connected_bounded_udp_datachannels(LIMIT);
+    let mut installed = None;
+    let mut opened = false;
+    while installed.is_none() || !opened {
         match fixture.next_data_event() {
-            FixtureDataEvent::ConnectionOpened(channel) => remote = Some(channel),
-            FixtureDataEvent::PeerOpened => peer_opened = true,
+            FixtureDataEvent::ConnectionOpened(token) => installed = Some(token),
+            FixtureDataEvent::PeerOpened => opened = true,
             _ => {}
         }
     }
-    let remote = remote.expect("remote channel opened");
-    fixture.peer_send(false, b"from peer");
-    assert!(matches!(
-        fixture.next_data_event(),
-        FixtureDataEvent::ConnectionMessage {
-            channel,
-            message: DataMessage::Text(ref bytes),
-        } if channel == remote && bytes.as_ref() == b"from peer"
-    ));
-
-    let setup_peaks = fixture.take_udp_payload_peaks();
-    assert!(
-        setup_peaks
-            .into_iter()
-            .all(|bytes| (1..=FABRIC_UDP_LIMIT).contains(&bytes)),
-        "protected channel setup peaks: {setup_peaks:?}"
-    );
-
-    let smallest = [0x11; 22];
-    let largest = support::large_binary_message();
-    let multi_packet = [7; 8_000];
-    for payload in [&smallest[..], &largest[..], &multi_packet[..]] {
-        fixture.peer_send(true, payload);
-    }
-    for expected in [&smallest[..], &largest[..], &multi_packet[..]] {
-        assert!(matches!(
-            fixture.next_data_event(),
-            FixtureDataEvent::ConnectionMessage {
-                channel,
-                message: DataMessage::Binary(ref bytes),
-            } if channel == remote && bytes.as_ref() == expected
-        ));
-    }
-
-    fixture
-        .connection
-        .open_data_channel(
-            fixture.at(),
-            config(DataReliability::MaxRetransmits(2), false),
-        )
-        .expect("open channel");
-    let local = loop {
-        if let FixtureDataEvent::ConnectionOpened(channel) = fixture.next_data_event()
-            && channel != remote
-        {
-            break channel;
-        }
-    };
-    for expected in [&largest[..], &multi_packet[..]] {
-        fixture
-            .connection
-            .send_data(
-                fixture.at(),
-                local,
-                DataMessage::Binary(Bytes::copy_from_slice(expected)),
-            )
-            .expect("send channel message");
-        loop {
-            if let FixtureDataEvent::PeerMessage { binary, payload } = fixture.next_data_event() {
-                assert!(binary);
-                assert_eq!(payload, expected);
-                break;
-            }
-        }
-    }
-    let [native_to_edge, edge_to_native] = fixture.take_udp_payload_peaks();
-    for (direction, cap) in [
-        ("native-to-edge", native_to_edge),
-        ("edge-to-native", edge_to_native),
-    ] {
-        assert!(
-            (1_210..=FABRIC_UDP_LIMIT).contains(&cap),
-            "{direction} protected UDP peak during bundled or fragmented writes: {cap}"
-        );
-    }
+    let installation = installed.expect("opened");
     fixture.assert_native_sctp_dtls13();
-
-    fixture
-        .connection
-        .close_data_channel(fixture.at(), local)
-        .expect("close channel");
-    let mut local_closed = 0;
-    let mut peer_closed = 0;
-    while local_closed == 0 || peer_closed == 0 {
-        match fixture.next_data_event() {
-            FixtureDataEvent::ConnectionClosed(channel) if channel == local => local_closed += 1,
-            FixtureDataEvent::PeerClosed => peer_closed += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(local_closed, 1);
-    assert_eq!(peer_closed, 1);
     assert!(
         fixture
             .take_udp_payload_peaks()
             .into_iter()
-            .all(|bytes| bytes <= FABRIC_UDP_LIMIT)
+            .all(|size| (1..=LIMIT).contains(&size))
+    );
+    for body in [&[1][..], &[0xa3; 1024][..]] {
+        let request = control_packet(1, body);
+        fixture.peer_send(true, &request);
+        assert!(
+            matches!(fixture.next_data_event(),FixtureDataEvent::ConnectionMessage{channel,message:DataMessage::Binary(bytes)} if channel==installation && bytes==request)
+        );
+        let response = control_packet(2, body);
+        fixture
+            .connection
+            .send_installed_data(
+                fixture.at(),
+                installation,
+                DataMessage::Binary(response.clone()),
+            )
+            .expect("bounded reply");
+        assert!(
+            matches!(fixture.next_data_event(),FixtureDataEvent::PeerMessage{binary:true,payload} if payload==response)
+        );
+    }
+    assert!(
+        fixture
+            .take_udp_payload_peaks()
+            .into_iter()
+            .all(|size| (1036..=LIMIT).contains(&size))
+    );
+    fixture
+        .connection
+        .cancel_data_channel_installation(fixture.at(), installation)
+        .expect("cancel exact channel");
+    let (mut local, mut peer) = (0, 0);
+    while local == 0 || peer == 0 {
+        match fixture.next_data_event() {
+            FixtureDataEvent::ConnectionClosed(closed) if closed == installation => local += 1,
+            FixtureDataEvent::PeerClosed => peer += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((local, peer), (1, 1));
+    assert!(
+        fixture
+            .take_udp_payload_peaks()
+            .into_iter()
+            .all(|size| size <= LIMIT)
     );
 }
 
 #[test]
-fn all_reliability_modes_open_over_the_runtime_transport_seam() {
-    let mut fixture = PeerFixture::connected_datachannels();
-    let mut initial_connection_opened = false;
-    let mut initial_peer_opened = false;
-    while !initial_connection_opened || !initial_peer_opened {
-        match fixture.next_data_event() {
-            FixtureDataEvent::ConnectionOpened(_) => initial_connection_opened = true,
-            FixtureDataEvent::PeerOpened => initial_peer_opened = true,
-            _ => {}
-        }
-    }
-    for (reliability, ordered) in [
-        (DataReliability::Reliable, true),
-        (DataReliability::MaxRetransmits(0), false),
-        (
-            DataReliability::MaxLifetime(Duration::from_millis(50)),
-            true,
-        ),
-    ] {
-        fixture
-            .connection
-            .open_data_channel(fixture.at(), config(reliability, ordered))
-            .expect("open channel");
-        let mut connection_opened = false;
-        let mut peer_opened = false;
-        while !connection_opened || !peer_opened {
-            match fixture.next_data_event() {
-                FixtureDataEvent::ConnectionOpened(_) => connection_opened = true,
-                FixtureDataEvent::PeerOpened => peer_opened = true,
-                _ => {}
-            }
-        }
-    }
-}
-
-#[test]
-fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
+fn packet_channels_and_rtp_share_service_without_cross_accounting_starvation() {
     let mut fixture = PeerFixture::connected_datachannels();
     let mut channel = None;
     let mut peer_opened = false;
@@ -273,22 +172,22 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
             .timestamp
             .wrapping_add(u32::try_from(index).expect("short trace") * 960);
         fixture.write_rtp(write).expect("queue original RTP");
-        fixture
-            .connection
-            .send_data(
-                fixture.at(),
-                channel,
-                DataMessage::Binary(Bytes::from(vec![
-                    u8::try_from(index).expect("message index");
-                    4_000
-                ])),
-            )
-            .expect("queue fragmented data");
+        for part in 0..4 {
+            let id = u8::try_from(index * 4 + part).expect("packet index");
+            fixture
+                .connection
+                .send_installed_data(
+                    fixture.at(),
+                    channel,
+                    DataMessage::Binary(control_packet(2, &[id; 1024])),
+                )
+                .expect("queue full packet");
+        }
     }
     let mut rtp = 0;
-    let mut data = 0;
+    let mut data = std::collections::BTreeSet::new();
     let expected_rtp = COUNT.saturating_sub(u64::from(REFUSED));
-    while rtp < expected_rtp || data < COUNT {
+    while rtp < expected_rtp || data.len() < 64 {
         match fixture.next_coexistence_event() {
             FixtureCoexistenceEvent::Rtp(payload) => {
                 assert_eq!(payload, b"coexistence");
@@ -297,7 +196,7 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
                     assert!(
                         fixture
                             .connection
-                            .data_channel_queued_payload_bytes(channel)
+                            .data_channel_queued_payload_bytes(channel.channel())
                             .is_some_and(|bytes| bytes > 0),
                         "RTP did not resume until the SCTP send queue drained"
                     );
@@ -306,15 +205,13 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
             }
             FixtureCoexistenceEvent::Data { binary, payload } => {
                 assert!(binary);
-                assert_eq!(
-                    payload,
-                    vec![u8::try_from(data).expect("message index"); 4_000]
-                );
-                data += 1;
+                let id = *payload.last().expect("body");
+                assert!(id < 64 && data.insert(id));
+                assert_eq!(payload, control_packet(2, &[id; 1024]));
             }
         }
     }
-    assert_eq!((rtp, data), (expected_rtp, COUNT));
+    assert_eq!((rtp, data.len()), (expected_rtp, 64));
     let stats = fixture.connection.stats().connection;
     assert!(stats.transmitted_sctp_bytes > stats.transmitted_rtp_bytes);
     assert!(
@@ -327,10 +224,10 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
     let at = fixture.at();
     fixture
         .connection
-        .send_data(
+        .send_installed_data(
             at,
             channel,
-            DataMessage::Binary(Bytes::from_static(b"pending")),
+            DataMessage::Binary(control_packet(2, b"pending")),
         )
         .expect("queue work before closing");
     assert!(fixture.connection.stats().connection.buffered_data_bytes >= b"pending".len());

@@ -900,7 +900,7 @@ rust_test(
         "regional_control_is_ready_before_pinned_wan_media_delivery",
         "h264_dd_repair_and_structure_change_decode_on_nonfragmenting_udp",
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
-        "large_binary_message_crosses_capped_dtls13_udp",
+        "maximum_control_packets_cross_capped_dtls13_udp",
         "stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth",
         "stock_av1_crosses_workers_and_decodes_without_primary_growth",
         "stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth",

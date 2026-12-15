@@ -19,7 +19,7 @@ WITNESSES = {
         "ingress::tests::retirement_fences_queued_delivery_and_reclaims_receiver_without_rid_reassociation",
         "sctp::tests::stopped_association_reclaims_pending_installations_in_bounded_turns",
     ),
-    "datachannels": ("fragmented_data_and_rtp_share_service_without_cross_accounting_starvation",),
+    "datachannels": ("packet_channels_and_rtp_share_service_without_cross_accounting_starvation",),
     "connection_lifecycle": ("graceful_close_is_idempotent_and_honors_an_immediate_deadline",),
 }
 
@@ -48,7 +48,7 @@ def main():
     )
     write_receipt(
         Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]), identity,
-        domain="Bounded sender, event and termination witnesses plus native RTP and fragmented SCTP over a simulated path.",
+        domain="Bounded sender, event and termination witnesses plus native RTP and sustained packet-channel SCTP over a simulated path.",
         trust=(
             "Fair calls and an accepting sink after finite local media refusals; no progress promised with withheld peer credit.",
             "Refusals are delivered at the RTC adapter handoff, not a kernel socket or remote-delivery claim.",

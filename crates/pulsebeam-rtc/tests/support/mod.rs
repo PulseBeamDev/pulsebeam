@@ -93,7 +93,6 @@ pub struct PeerFixture<M = MediaFixture> {
     audio_sink: Option<SessionReceiverId>,
     video_sink: Option<SessionReceiverId>,
     peer_channel: Option<SessionChannelId>,
-    remote_channels: Vec<SessionChannelId>,
     network_adapter: ControlledSimulatedNetwork,
     tcp_streams: Vec<FixtureTcpStream>,
     socket: SimulatedUdpSocket,
@@ -370,11 +369,7 @@ impl PeerFixture<()> {
         let mut fixture = Self::build(
             FixtureTransport::Udp,
             None,
-            Some(DataChannelConfiguration {
-                negotiated: true,
-                id: Some(0),
-                ..DataChannelConfiguration::default()
-            }),
+            true,
             0,
             MediaKind::Audio,
             PeerFixture::default_start(),
@@ -450,7 +445,7 @@ impl PeerFixture {
         let mut fixture = Self::build_with_trials(
             FixtureTransport::Udp,
             None,
-            None,
+            false,
             1,
             media,
             Self::default_start(),
@@ -539,7 +534,7 @@ impl PeerFixture {
         Self::build_with_trials(
             FixtureTransport::Udp,
             None,
-            None,
+            false,
             1,
             MediaKind::Audio,
             Self::default_start(),
@@ -558,7 +553,7 @@ impl PeerFixture {
         Self::build_with_trials(
             FixtureTransport::Udp,
             None,
-            Some(DataChannelConfiguration::default()),
+            true,
             0,
             MediaKind::Audio,
             Self::default_start(),
@@ -649,7 +644,7 @@ impl PeerFixture {
         Self::build_with_trials(
             FixtureTransport::Udp,
             None,
-            None,
+            false,
             1,
             media,
             Instant::now(),
@@ -801,7 +796,7 @@ impl PeerFixture {
         Self::build(
             transport,
             limits,
-            datachannels.then(DataChannelConfiguration::default),
+            datachannels,
             sender_count,
             media,
             start,
@@ -819,7 +814,7 @@ impl<M> PeerFixture<M> {
     fn build(
         transport: FixtureTransport,
         limits: Option<ConnectionLimits>,
-        datachannels: Option<DataChannelConfiguration>,
+        datachannels: bool,
         sender_count: usize,
         media: MediaKind,
         start: Instant,
@@ -847,7 +842,7 @@ impl<M> PeerFixture<M> {
     fn build_with_trials(
         transport: FixtureTransport,
         limits: Option<ConnectionLimits>,
-        datachannels: Option<DataChannelConfiguration>,
+        datachannels: bool,
         sender_count: usize,
         media: MediaKind,
         start: Instant,
@@ -858,7 +853,7 @@ impl<M> PeerFixture<M> {
         media_state: impl FnOnce(&[pulsebeam_rtc::SenderInfo]) -> M,
     ) -> Self {
         assert!(sender_count <= 128);
-        assert!(sender_count != 0 || datachannels.is_some());
+        assert!(sender_count != 0 || datachannels);
         let world = SimulationWorld::acquire();
         world.bind_clock(start);
         let network = world
@@ -917,7 +912,7 @@ impl<M> PeerFixture<M> {
             .is_some_and(|trials| trials.is_enabled("WebRTC-RFC8888CongestionControlFeedback"));
         let mut config = PeerConfiguration {
             field_trials: trials,
-            always_negotiate_data_channels: datachannels.is_some(),
+            always_negotiate_data_channels: datachannels,
             ..PeerConfiguration::default()
         };
         if let Some(crypto) = crypto {
@@ -1010,9 +1005,19 @@ impl<M> PeerFixture<M> {
             }
             transceivers.push(transceiver);
         }
-        let peer_channel = datachannels.as_ref().map(|config| {
+        let peer_channel = datachannels.then(|| {
             session
-                .create_channel(peer, "peer-opened", config.clone())
+                .create_channel(
+                    peer,
+                    "resource",
+                    DataChannelConfiguration {
+                        negotiated: true,
+                        id: Some(1),
+                        ordered: false,
+                        max_retransmits: Some(0),
+                        ..Default::default()
+                    },
+                )
                 .expect("native DataChannel")
         });
         let offer = explicit_offer(&world.controlled, &mut session, peer);
@@ -1030,28 +1035,30 @@ impl<M> PeerFixture<M> {
         }
         let now = world.monotonic_now();
         let mut accepted = accept(config, SdpOffer::new(offer.sdp), now);
-        if let Some(config) = datachannels.filter(|config| config.negotiated) {
-            assert_eq!(config.id, Some(0));
-            assert!(config.ordered);
-            assert_eq!(config.max_retransmits, None);
-            assert_eq!(config.max_retransmit_time_ms, None);
+        if datachannels {
             assert_eq!(accepted.connection.data_channel_capacity(), None);
             accepted
                 .connection
-                .open_data_channel(
+                .install_data_channel(
                     now,
                     DataChannelConfig {
-                        id: Some(DataChannelId::from_value(0)),
-                        label: Arc::from("peer-opened"),
+                        id: Some(DataChannelId::from_value(1)),
+                        framing: pulsebeam_rtc::DataChannelFraming::Resource(
+                            pulsebeam_rtc::SctpResourceRtp::new(
+                                pulsebeam_rtc::ResourceSender::Client,
+                                1024,
+                            )
+                            .expect("resource budget"),
+                        ),
+                        label: Arc::from("resource"),
                         protocol: Arc::from(""),
-                        ordered: true,
-                        reliability: DataReliability::Reliable,
-                        priority: DataChannelPriority::MEDIUM,
+                        ordered: false,
                         negotiated: true,
-                        framing: pulsebeam_rtc::DataChannelFraming::Messages,
+                        priority: DataChannelPriority::LOW,
+                        reliability: DataReliability::MaxRetransmits(0),
                     },
                 )
-                .expect("reserve negotiated channel zero before transport readiness");
+                .expect("reserve control stream before transport readiness");
         }
         let senders = accepted
             .session
@@ -1140,7 +1147,6 @@ impl<M> PeerFixture<M> {
             audio_sink,
             video_sink,
             peer_channel,
-            remote_channels: Vec::new(),
             network_adapter: network,
             tcp_streams: Vec::new(),
             socket,
@@ -1979,28 +1985,27 @@ impl<M> PeerFixture<M> {
             });
             return None;
         }
-        for channel in self.peer_channel.iter().chain(self.remote_channels.iter()) {
-            if let Some(event) = self
+        if let Some(channel) = self.peer_channel
+            && let Some(event) = self
                 .session
-                .try_channel_event(*channel)
+                .try_channel_event(channel)
                 .expect("native channel")
-            {
-                return match event {
-                    pulsebeam_rtc_simulation::DataChannelEvent::StateChanged(
-                        DataChannelState::Open,
-                    ) => Some(PeerEvent::PeerOpened),
-                    pulsebeam_rtc_simulation::DataChannelEvent::StateChanged(
-                        DataChannelState::Closed,
-                    ) => Some(PeerEvent::PeerClosed),
-                    pulsebeam_rtc_simulation::DataChannelEvent::Message(message) => {
-                        Some(PeerEvent::PeerMessage {
-                            binary: message.kind == DataChannelMessageKind::Binary,
-                            payload: message.bytes,
-                        })
-                    }
-                    _ => None,
-                };
-            }
+        {
+            return match event {
+                pulsebeam_rtc_simulation::DataChannelEvent::StateChanged(
+                    DataChannelState::Open,
+                ) => Some(PeerEvent::PeerOpened),
+                pulsebeam_rtc_simulation::DataChannelEvent::StateChanged(
+                    DataChannelState::Closed,
+                ) => Some(PeerEvent::PeerClosed),
+                pulsebeam_rtc_simulation::DataChannelEvent::Message(message) => {
+                    Some(PeerEvent::PeerMessage {
+                        binary: message.kind == DataChannelMessageKind::Binary,
+                        payload: message.bytes,
+                    })
+                }
+                _ => None,
+            };
         }
         if self.observe_egress
             && let Some(sink) = self.audio_sink
@@ -2031,10 +2036,7 @@ impl<M> PeerFixture<M> {
                     self.peer_connected = true;
                     Some(PeerEvent::Connected)
                 }
-                SessionEvent::DataChannel { channel, .. } => {
-                    self.remote_channels.push(channel);
-                    None
-                }
+                SessionEvent::DataChannel { .. } => panic!("unexpected in-band channel"),
                 _ => None,
             };
         }
@@ -2657,17 +2659,17 @@ impl PeerEvent {
     fn into_data(self) -> Option<FixtureDataEvent> {
         match self {
             Self::ConnectionData(DataChannelEvent::Opened { installation, .. }) => {
-                Some(FixtureDataEvent::ConnectionOpened(installation.channel()))
+                Some(FixtureDataEvent::ConnectionOpened(installation))
             }
             Self::ConnectionData(DataChannelEvent::Message {
                 installation,
                 message,
             }) => Some(FixtureDataEvent::ConnectionMessage {
-                channel: installation.channel(),
+                channel: installation,
                 message,
             }),
             Self::ConnectionData(DataChannelEvent::Closed { installation }) => {
-                Some(FixtureDataEvent::ConnectionClosed(installation.channel()))
+                Some(FixtureDataEvent::ConnectionClosed(installation))
             }
             Self::PeerOpened => Some(FixtureDataEvent::PeerOpened),
             Self::PeerMessage { binary, payload } => {
@@ -2681,12 +2683,12 @@ impl PeerEvent {
 
 #[derive(Debug)]
 pub enum FixtureDataEvent {
-    ConnectionOpened(DataChannelId),
+    ConnectionOpened(pulsebeam_rtc::DataChannelInstallation),
     ConnectionMessage {
-        channel: DataChannelId,
+        channel: pulsebeam_rtc::DataChannelInstallation,
         message: DataMessage,
     },
-    ConnectionClosed(DataChannelId),
+    ConnectionClosed(pulsebeam_rtc::DataChannelInstallation),
     PeerOpened,
     PeerMessage {
         binary: bool,
@@ -2920,9 +2922,10 @@ impl NativeMediaEndpoint {
     }
 }
 
-// Exercises SCTP fragmentation near the protected datagram limit, independent of the application protocol.
-pub fn large_binary_message() -> [u8; 1_186] {
-    [0xa3; 1_186]
+pub fn control_packet(ssrc: u8, body: &[u8]) -> Bytes {
+    let mut packet = vec![0x80, 0xef, 0, 1, 0, 0, 0, 0, 0, 0, 0, ssrc];
+    packet.extend_from_slice(body);
+    Bytes::from(packet)
 }
 
 pub fn stock_opus_packet() -> Vec<u8> {

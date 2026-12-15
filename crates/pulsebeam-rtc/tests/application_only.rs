@@ -19,13 +19,13 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
     while channel.is_none() || !peer_opened {
         match fixture.next_data_event() {
             FixtureDataEvent::ConnectionOpened(opened) => {
-                assert_eq!(opened.value(), 0);
+                assert_eq!(opened.channel().value(), 1);
                 assert!(channel.replace(opened).is_none());
             }
             FixtureDataEvent::PeerOpened => {
                 assert!(!peer_opened);
                 peer_opened = true;
-                fixture.peer_send(true, b"from peer");
+                fixture.peer_send(true, &support::control_packet(1, b"from peer"));
             }
             FixtureDataEvent::ConnectionMessage {
                 channel: received,
@@ -39,10 +39,10 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
     }
     fixture
         .connection
-        .send_data(
+        .send_installed_data(
             fixture.at(),
             channel.expect("application-only channel"),
-            DataMessage::Binary(b"from connection".to_vec().into()),
+            DataMessage::Binary(support::control_packet(2, b"from connection")),
         )
         .expect("send application-only message");
     let mut peer_received = false;
@@ -50,7 +50,7 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
         match fixture.next_data_event() {
             FixtureDataEvent::PeerMessage { binary, payload } => {
                 assert!(binary);
-                assert_eq!(payload, b"from connection");
+                assert_eq!(payload, support::control_packet(2, b"from connection"));
                 peer_received = true;
             }
             FixtureDataEvent::ConnectionMessage {
@@ -69,7 +69,10 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
         if peer_received && connection_received.is_some() {
             assert_eq!(
                 connection_received,
-                Some(DataMessage::Binary(b"from peer".to_vec().into()))
+                Some(DataMessage::Binary(support::control_packet(
+                    1,
+                    b"from peer"
+                )))
             );
             return;
         }

@@ -400,7 +400,9 @@ fn run(scenario: Scenario) {
     }
 
     if matches!(scenario.transport, Transport::Data) {
-        fixture.peer_send(true, &vec![0xa5; 64 * 1024]);
+        for index in 0..64 {
+            fixture.peer_send(true, &support::control_packet(1, &[index; 1024]));
+        }
     }
 
     if scenario.name == "overload-malformed" {

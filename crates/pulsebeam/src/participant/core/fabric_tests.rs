@@ -2154,8 +2154,8 @@ fn native_loopback_admission(
 
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn large_binary_message_crosses_capped_dtls13_udp() {
-    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, large_binary_message};
+async fn maximum_control_packets_cross_capped_dtls13_udp() {
+    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, control_packet};
     use pulsebeam_rtc::{
         DataChannelEvent, DataMessage, Event, NetworkInput, Output, TransmitTarget,
     };
@@ -2184,13 +2184,17 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
 
     // Qualify the complete envelope in both directions on the exact local pair.
     // These probes do not enter either DTLS association.
-    let probe = [0x5a; 1_216];
-    send_capped_fixture_udp(&mut edge, client_addr, &probe);
-    send_capped_fixture_udp(&mut client, edge_addr, &probe);
-    receive_capped_fixture_udp(&mut edge, client_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
-    receive_capped_fixture_udp(&mut client, edge_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
-
-    let record = large_binary_message();
+    for size in [1_206, 1_210, 1_216] {
+        let probe = vec![0x5a; size];
+        send_capped_fixture_udp(&mut edge, client_addr, &probe);
+        send_capped_fixture_udp(&mut client, edge_addr, &probe);
+        receive_capped_fixture_udp(&mut edge, client_addr, 1, |bytes| assert_eq!(bytes, probe))
+            .await;
+        receive_capped_fixture_udp(&mut client, edge_addr, 1, |bytes| assert_eq!(bytes, probe))
+            .await;
+    }
+    let record = control_packet(1, &[0xa3; 1024]);
+    let response = control_packet(2, &[0xa3; 1024]);
     assert_eq!(
         native
             .session
@@ -2204,12 +2208,8 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
             .unwrap(),
         DataChannelSendResult::Sent
     );
-    rtc.send_data(
-        now,
-        channel,
-        DataMessage::Binary(bytes::Bytes::copy_from_slice(&record)),
-    )
-    .unwrap();
+    rtc.send_installed_data(now, channel, DataMessage::Binary(response.clone()))
+        .unwrap();
 
     let (mut native_peak, mut edge_peak) = (0, 0);
     let (mut edge_received, mut native_received) = (false, false);
@@ -2252,7 +2252,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
                     message: DataMessage::Binary(payload),
                     ..
                 })) => {
-                    assert_eq!(received.channel(), channel);
+                    assert_eq!(received, channel);
                     assert_eq!(payload.as_ref(), record);
                     assert!(!std::mem::replace(&mut edge_received, true));
                 }
@@ -2266,7 +2266,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
         while let Some(event) = native.session.try_channel_event(data).unwrap() {
             if let NativeDataEvent::Message(message) = event {
                 assert_eq!(message.kind, DataChannelMessageKind::Binary);
-                assert_eq!(message.bytes, record);
+                assert_eq!(message.bytes, response);
                 assert!(!std::mem::replace(&mut native_received, true));
             }
         }
@@ -2274,7 +2274,7 @@ async fn large_binary_message_crosses_capped_dtls13_udp() {
             assert!(
                 [native_peak, edge_peak]
                     .into_iter()
-                    .all(|bytes| matches!(bytes, 1_206 | 1_210)),
+                    .all(|bytes| (1_036..=1_216).contains(&bytes)),
                 "protected binary writes on the qualified local pair: {native_peak}, {edge_peak}"
             );
             return;
