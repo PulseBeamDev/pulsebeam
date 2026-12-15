@@ -497,12 +497,6 @@ verus_proof_test(
     source = "src/control/controller/ownership/result/credit.rs",
 )
 
-verus_proof_test(
-    name = "partition_hold_capacity",
-    main = "qa/admission/partition_hold_contract.py",
-    source = "src/control/room/holds.rs",
-)
-
 test_suite(
     name = "result_credit_proof",
     # The arithmetic proof composes with the real reservation and held-frame

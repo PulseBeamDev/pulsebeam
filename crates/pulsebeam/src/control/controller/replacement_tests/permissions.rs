@@ -52,8 +52,6 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
         .commit_reserved_candidate(
             participant,
             room,
-            ShardId::new(0),
-            0,
             transport,
             connection_id(1),
             Some(previous.clone()),
@@ -110,8 +108,6 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
             actor.commit_reserved_candidate(
                 participant,
                 room,
-                ShardId::new(0),
-                0,
                 candidate_transport,
                 connection_id(2),
                 Some(lease),
@@ -194,13 +190,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         "{rejected:?}"
     );
     assert!(actor.core.registry.get_participant(&participant).is_none());
-    assert!(
-        actor
-            .core
-            .registry
-            .get_room_shard(&ProjectRoomKey::fixture(room))
-            .is_none()
-    );
+    assert!(!actor.core.registry.has_room(&ProjectRoomKey::fixture(room)));
     assert_eq!(
         actor
             .lifecycle
@@ -244,13 +234,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
             Negotiator::parse_offer(publishing_offer()).unwrap(),
         )
         .unwrap();
-    assert!(actor.core.registry.partition_reserved(
-        pending.scope.joined_room().unwrap(),
-        participant,
-        connection_id(1),
-        pending.shard,
-        pending.partition_index.unwrap()
-    ));
+    assert!(actor.core.reserved(pending.transport));
     let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {
         panic!("authorized materialization")
     };
@@ -264,11 +248,6 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
             Some("mic" | "camera")
         ));
     }
-    actor.core.registry.release_partition(
-        pending.scope.joined_room().unwrap(),
-        participant,
-        connection_id(1),
-    );
     actor.core.release_transport(pending.transport, now);
 }
 
@@ -328,8 +307,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             .commit_reserved_candidate(
                 owner,
                 room,
-                shard,
-                0,
                 address,
                 connection,
                 Some(publisher),
@@ -519,8 +496,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .commit_reserved_candidate(
                 participant,
                 room,
-                shard,
-                index,
                 transport,
                 connection_id(u8::try_from(index + 1).unwrap()),
                 (participant == subscriber).then(|| lease.clone()),

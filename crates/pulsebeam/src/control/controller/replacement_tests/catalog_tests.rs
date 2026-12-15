@@ -82,8 +82,6 @@ fn register_viewer_at(
                 project,
                 room: viewer_room,
             },
-            ShardId::new(0),
-            0,
             transport,
             connection,
             SignalingProtocol::State,
@@ -129,14 +127,13 @@ fn publish_catalog_audio(
     actor: &mut ControllerActor,
     room_key: ProjectRoomKey,
 ) -> crate::track::Track {
-    publish_catalog_audio_at(actor, room_key, "publisher", 0, connection_id(80))
+    publish_catalog_audio_at(actor, room_key, "publisher", connection_id(80))
 }
 
 fn publish_catalog_audio_at(
     actor: &mut ControllerActor,
     room_key: ProjectRoomKey,
     name: &str,
-    slot: usize,
     connection: ConnectionId,
 ) -> crate::track::Track {
     let ProjectRoomKey { project, room } = room_key;
@@ -150,8 +147,6 @@ fn publish_catalog_audio_at(
         .commit_candidate(
             publisher,
             room_key,
-            ShardId::new(0),
-            slot,
             transport,
             connection,
             SignalingProtocol::State,
@@ -516,9 +511,9 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         .unwrap(),
     };
     authorize(&mut viewer, participant, connection, &lease);
-    let a = publish_catalog_audio_at(&mut owner, room, "a", 0, connection_id(80));
-    let b = publish_catalog_audio_at(&mut viewer, room, "b", 0, connection_id(81));
-    let c = publish_catalog_audio_at(&mut owner, room, "c", 1, connection_id(82));
+    let a = publish_catalog_audio_at(&mut owner, room, "a", connection_id(80));
+    let b = publish_catalog_audio_at(&mut viewer, room, "b", connection_id(81));
+    let c = publish_catalog_audio_at(&mut owner, room, "c", connection_id(82));
     let hidden = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
         id: a.meta().connection_id.fixture_publication_at(
             crate::entity::TrackKind::Audio,
@@ -678,11 +673,10 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
             &mut earlier,
             room,
             &format!("a{index:03}"),
-            usize::from(index),
             connection_id(index + 1),
         );
     }
-    publish_catalog_audio_at(&mut later, room, "z", 0, connection_id(150));
+    publish_catalog_audio_at(&mut later, room, "z", connection_id(150));
     let (mut viewer_to_earlier, mut earlier_stream) = connect(&mut viewer, &mut earlier);
     let (mut viewer_to_later, mut later_stream) = connect(&mut viewer, &mut later);
     lite::use_lite(&mut viewer, connection);
@@ -1161,8 +1155,6 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
                     project,
                     room: source_room,
                 },
-                ShardId::new(0),
-                usize::from(index).saturating_sub(1),
                 transport,
                 connection_id(index),
                 SignalingProtocol::State,

@@ -13,13 +13,10 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 
 use crate::{
     cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
-    control::{
-        core::RoomPartitionPlacement,
-        link::{
-            Links,
-            wan::ImportScope,
-            wan::{ReceivePath, WanLiveReceiveSpec},
-        },
+    control::link::{
+        Links,
+        wan::ImportScope,
+        wan::{ReceivePath, WanLiveReceiveSpec},
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     fabric::Emission,
@@ -292,15 +289,13 @@ fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
 fn actor() -> ControllerActor {
     let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     let (update, _updates) = crate::shard_update::new_shard_update(ShardId::new(0));
-    ControllerActor::with_placement(
+    ControllerActor::new(
         pulsebeam_runtime::rand::seeded_rng(50),
         vec![ShardContext {
             command_tx,
             metrics: std::sync::Arc::new(ShardMetrics::new()),
         }],
         vec![],
-        1,
-        RoomPartitionPlacement::Balanced,
         vec![update],
     )
 }

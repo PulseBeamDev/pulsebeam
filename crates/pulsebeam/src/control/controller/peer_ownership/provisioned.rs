@@ -1182,7 +1182,7 @@ impl Association {
                         room: declaration.room,
                     };
                     match declaration.kind {
-                        Kind::Queryable => actor.core.registry.get_room_shard(&room).is_some(),
+                        Kind::Queryable => actor.core.registry.has_room(&room),
                         Kind::Subscriber => actor.lifecycle.has_local_subscriber(room),
                     }
                 },

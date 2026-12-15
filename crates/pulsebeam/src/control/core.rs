@@ -4,28 +4,22 @@ use crate::{
     control::{
         controller::ParticipantState, negotiator::NegotiatedResources, registry::RoomRegistry,
     },
-    entity::{ParticipantId, ProjectRoomKey},
+    entity::ParticipantId,
     id::ShardId,
     participant::{ConnectionConfig, EndpointRtc},
     route::{NodeTransportAddress, SlotAllocator, TransportRoute},
 };
 
-pub const DEFAULT_ROOM_PARTITION_SIZE: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoomPartitionPlacement {
-    Balanced,
-    RoundRobin,
+pub struct ControllerCore {
+    pub(crate) registry: RoomRegistry,
+    sockets: Vec<SlotAllocator>,
 }
 
-struct TransportAddressAllocator {
-    shards: Vec<SlotAllocator>,
-}
-
-impl TransportAddressAllocator {
-    fn new(shard_count: usize) -> Self {
+impl ControllerCore {
+    pub fn with_shards(shard_count: usize) -> Self {
         Self {
-            shards: (0..shard_count)
+            registry: RoomRegistry::new(),
+            sockets: (0..shard_count)
                 .map(|index| {
                     SlotAllocator::with_max_slots(
                         ShardId::new(index),
@@ -35,81 +29,38 @@ impl TransportAddressAllocator {
                 .collect(),
         }
     }
+    pub(super) fn socket_load(&self) -> Vec<usize> {
+        self.sockets.iter().map(SlotAllocator::live).collect()
+    }
 
+    pub(super) fn reserved(&self, address: NodeTransportAddress) -> bool {
+        self.sockets
+            .get(address.shard().index())
+            .is_some_and(|socket| socket.owns(address))
+    }
     #[allow(
         clippy::expect_used,
         reason = "a transport allocation for an unconfigured shard is a controller invariant violation"
     )]
-    fn allocate(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
+    pub fn reserve_transport(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
         let allocator = self
-            .shards
+            .sockets
             .get_mut(shard.index())
             .expect("transport allocation must target a configured shard");
         let (slot, epoch) = allocator.allocate(now);
         NodeTransportAddress::new(TransportRoute::new(shard, slot), epoch)
     }
 
-    fn retire(&mut self, address: NodeTransportAddress, now: Instant) {
-        let Some(allocator) = self.shards.get_mut(address.shard().index()) else {
+    pub fn release_transport(&mut self, address: NodeTransportAddress, now: Instant) {
+        let Some(allocator) = self.sockets.get_mut(address.shard().index()) else {
             debug_assert!(false, "transport retirement targeted an unknown shard");
             return;
         };
-        allocator.retire(address.route.slot(), now);
-    }
-}
-
-pub struct ControllerCore {
-    pub(crate) registry: RoomRegistry,
-    room_partition_size: usize,
-    placement: RoomPartitionPlacement,
-    transport: TransportAddressAllocator,
-}
-
-impl ControllerCore {
-    pub fn with_placement(room_partition_size: usize, placement: RoomPartitionPlacement) -> Self {
-        debug_assert!(room_partition_size > 0);
-        Self {
-            registry: RoomRegistry::new(),
-            room_partition_size,
-            placement,
-            transport: TransportAddressAllocator::new(0),
+        if allocator.owns(address) {
+            allocator.retire(address.route.slot(), now);
         }
     }
-
-    pub fn with_shards(
-        shard_count: usize,
-        room_partition_size: usize,
-        placement: RoomPartitionPlacement,
-    ) -> Self {
-        debug_assert!(shard_count > 0);
-        let mut core = Self::with_placement(room_partition_size, placement);
-        core.transport = TransportAddressAllocator::new(shard_count);
-        core
-    }
-
-    pub fn next_room_partition(
-        &self,
-        room_id: &ProjectRoomKey,
-        participant_id: &ParticipantId,
-    ) -> (usize, RoomPartitionPlacement) {
-        let index = self
-            .registry
-            .get_room_shard(room_id)
-            .map(|room| room.next_partition_index(participant_id, self.room_partition_size))
-            .unwrap_or(0);
-        (index, self.placement)
-    }
-
-    pub fn reserve_transport(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
-        self.transport.allocate(shard, now)
-    }
-
-    pub fn release_transport(&mut self, address: NodeTransportAddress, now: Instant) {
-        self.transport.retire(address, now);
-    }
-
     pub fn prepare_participant(
-        &self,
         rtc: EndpointRtc,
         resources: NegotiatedResources,
         state: ParticipantState,

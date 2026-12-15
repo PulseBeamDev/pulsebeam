@@ -816,10 +816,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     } else {
         1
     };
-    let builder = builder
-        .workers(shards)
-        .room_partition_size(1)
-        .round_robin_rooms();
+    let builder = builder.workers(shards);
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),

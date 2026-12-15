@@ -2312,11 +2312,7 @@ mod rtc_clock_tests {
                 };
                 let offered = rtc.session.offered_media.clone();
                 let room_id = entity::RoomId::new("sdp-bootstrap").unwrap();
-                let config = crate::control::core::ControllerCore::with_placement(
-                    16,
-                    crate::control::core::RoomPartitionPlacement::Balanced,
-                )
-                .prepare_participant(
+                let config = crate::control::core::ControllerCore::prepare_participant(
                     rtc.into(),
                     resources,
                     crate::control::controller::ParticipantState {

@@ -7,11 +7,8 @@ use std::{
     time::Duration,
 };
 
-use super::core::{ControllerCore, RoomPartitionPlacement};
-use crate::{
-    entity::{EndpointKey, ParticipantId, ProjectRoomKey},
-    id::ShardId,
-};
+use super::core::ControllerCore;
+use crate::id::ShardId;
 
 pub(super) const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_secs(2);
@@ -127,50 +124,14 @@ pub(super) struct Placement {
 }
 
 impl Placement {
-    /// Admissions serialize through materialization; there is no separate reservation ledger.
-    pub fn admit(
+    pub(super) fn admit(
         &self,
         core: &ControllerCore,
-        room: &ProjectRoomKey,
-        participant: &ParticipantId,
-        shards: usize,
-        execution: Option<&ExecutionSnapshot>,
-        now: Instant,
-    ) -> Option<(usize, ShardId)> {
-        let (slot, mode) = core.next_room_partition(room, participant);
-        if let Some(current) = core.registry.get_endpoint(EndpointKey {
-            room: *room,
-            participant: *participant,
-        }) {
-            return Some((slot, current.shard_id));
-        }
-        if let Some(owner) = core
-            .registry
-            .get_room_shard(room)
-            .and_then(|room| room.partition_owner(slot))
-        {
-            return Some((slot, owner));
-        }
-        if mode == RoomPartitionPlacement::RoundRobin {
-            return Some((slot, ShardId::new(slot.checked_rem(shards)?)));
-        }
-        self.admit_without_partition(core, shards, execution, now)
-            .map(|shard| (slot, shard))
-    }
-
-    pub(super) fn admit_without_partition(
-        &self,
-        core: &ControllerCore,
-        shards: usize,
         execution: Option<&ExecutionSnapshot>,
         now: Instant,
     ) -> Option<ShardId> {
-        let mut counts = vec![0usize; shards];
-        for connection in core.registry.connections() {
-            if let Some(count) = counts.get_mut(connection.shard_id.index()) {
-                *count = count.saturating_add(1);
-            }
-        }
+        let counts = core.socket_load();
+        let shards = counts.len();
         let execution = execution.filter(|snapshot| observed(now, snapshot, shards).is_some());
         let measured = execution.and_then(|snapshot| self.estimates(now, snapshot));
         let worker_counts: Vec<_> = execution

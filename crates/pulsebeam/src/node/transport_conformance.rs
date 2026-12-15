@@ -908,14 +908,6 @@ async fn run(candidate: DataWitness) -> Result<()> {
             sockets.len()
         })
         .adaptive(if candidate.crosses_shards() { 2 } else { 1 })
-        .room_partition_size(
-            if candidate.needs_migration() || candidate.crosses_shards() {
-                1
-            } else {
-                2
-            },
-        )
-        .round_robin_rooms()
         .local_addr(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
         .external_addrs(vec![Family::V4.address(port), Family::V6.address(port)])
         .rng(pulsebeam_runtime::rand::os_rng())

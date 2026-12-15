@@ -2189,8 +2189,6 @@ mod tests {
                 .commit_candidate(
                     participant(id),
                     room(1),
-                    shard,
-                    shard.index(),
                     crate::route::NodeTransportAddress::new(
                         crate::route::TransportRoute::new(shard, 1),
                         1,
@@ -3166,8 +3164,6 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                ShardId::new(0),
-                1,
                 NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 7), 1),
                 connection,
                 SignalingProtocol::State,
@@ -3201,8 +3197,6 @@ mod tests {
                 .commit_candidate(
                     other,
                     room_id,
-                    ShardId::new(0),
-                    index as usize + 2,
                     NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), index + 9), 1),
                     connection,
                     SignalingProtocol::State,
@@ -3299,8 +3293,6 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                ShardId::new(0),
-                1,
                 NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 8), 1),
                 replacement,
                 SignalingProtocol::State,

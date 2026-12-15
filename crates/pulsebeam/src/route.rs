@@ -139,6 +139,16 @@ pub(crate) struct SlotAllocator {
 }
 
 impl SlotAllocator {
+    pub(crate) fn live(&self) -> usize {
+        self.epochs.len().saturating_sub(self.quarantine.len())
+    }
+
+    pub(crate) fn owns(&self, address: NodeTransportAddress) -> bool {
+        let slot = address.route.index();
+        address.shard() == self.shard_id
+            && self.epochs.get(slot) == Some(&address.epoch)
+            && self.quarantined.get(slot) == Some(&false)
+    }
     pub(crate) fn with_max_slots(shard_id: ShardId, max_slots: u32) -> Self {
         let prealloc = usize::try_from(max_slots)
             .unwrap_or(usize::MAX)
@@ -206,12 +216,6 @@ impl SlotAllocator {
             (slot as usize) < self.epochs.len(),
             "retired a slot that was never allocated"
         );
-        // A slot quarantined twice is handed out twice, at two different
-        // epochs. Both incarnations install into the same `RouteImage` index,
-        // so the second silently overwrites the first and the first
-        // participant's route stops resolving with no error anywhere — the one
-        // place in this model where a control-plane bug becomes silent media
-        // loss instead of a visible failure. Refuse the duplicate.
         match self.quarantined.get_mut(slot as usize) {
             Some(flag) if !*flag => *flag = true,
             Some(_) => {

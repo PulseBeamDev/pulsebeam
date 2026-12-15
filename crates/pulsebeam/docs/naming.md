@@ -87,9 +87,8 @@ FlowKey               MetricSeries
 ControllerSender      TcpAcceptor           TransportAddressAllocator
 ```
 
-For the distinction between a node-owned `RoomShard`, a local `RoomPartition`,
-and an execution `Shard`, see [cluster topology and ownership](cluster.md).
-These are placement and ownership concepts, not alternate identity suffixes.
+Room membership describes authority and discovery. It does not determine a
+socket owner or a worker. See [packet routing](routing.md).
 
 ## HTTP signaling
 

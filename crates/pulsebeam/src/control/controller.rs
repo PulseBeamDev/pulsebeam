@@ -27,7 +27,7 @@ use crate::control::steering::Steering;
 use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
     control::{
-        core::{ControllerCore, RoomPartitionPlacement},
+        core::ControllerCore,
         lifecycle::{TrackLifecycle, TrackLifecycleOperation, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
         ufrag::IceUfrag,
@@ -480,8 +480,6 @@ struct NativeDeletionCompletion {
 
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
-    shard: ShardId,
-    partition_index: Option<usize>,
     command: Option<ShardCommand>,
     ack: Option<oneshot::Receiver<bool>>,
     participant: ParticipantId,
@@ -522,12 +520,6 @@ impl PendingMaterialization {
 
     fn endpoint(&self) -> Option<EndpointKey> {
         self.scope.endpoint(self.participant)
-    }
-
-    fn release_partition(&self, registry: &mut super::registry::RoomRegistry) {
-        if let Some(room) = self.scope.joined_room() {
-            registry.release_partition(room, self.participant, self.connection_id());
-        }
     }
 
     fn incarnation(&self) -> ownership::Incarnation {
@@ -768,12 +760,10 @@ impl ControllerActor {
         }
     }
 
-    pub(crate) fn with_placement(
+    pub(crate) fn new(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         shard_contexts: Vec<ShardContext>,
         candidates: Vec<LocalCandidate>,
-        room_partition_size: usize,
-        placement: RoomPartitionPlacement,
         updates: Vec<crate::shard_update::ShardUpdateWriter>,
     ) -> Self {
         let shard_count = shard_contexts.len();
@@ -784,7 +774,7 @@ impl ControllerActor {
         Self {
             links: None,
             router: crate::control::router::ShardRouter::new(shard_contexts),
-            core: ControllerCore::with_shards(shard_count, room_partition_size, placement),
+            core: ControllerCore::with_shards(shard_count),
             placement: placement::Placement::default(),
             execution: None,
             migration: None,
@@ -1565,10 +1555,10 @@ impl ControllerActor {
             self.ownership.retire(&ticket, claim_now);
             return Err(error.into());
         }
-        if let Some(slot) = pending.partition_index {
+        if pending.endpoint().is_some() {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
-                candidate = %pending.connection_id(), shard = pending.shard.index(), slot,
+                candidate = %pending.connection_id(), shard = pending.transport.shard().index(),
                 transport = %pending.transport, sequence = ticket.sequence().get(),
                 predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
         }
@@ -1802,7 +1792,7 @@ impl ControllerActor {
             }
             _ => false,
         };
-        if !matches_identity || pending.shard != pending.transport.shard() {
+        if !matches_identity || !self.core.reserved(pending.transport) {
             return Err(ControllerError::ServiceUnavailable);
         }
         if pending.owned.is_some()
@@ -1849,7 +1839,6 @@ impl ControllerActor {
                 pulsebeam_runtime::time::Instant::now(),
             );
         }
-        pending.release_partition(&mut self.core.registry);
         self.core
             .release_transport(pending.transport, pulsebeam_runtime::time::Instant::now());
         for cutoff in cutoffs {
@@ -1866,7 +1855,7 @@ impl ControllerActor {
         };
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
             event = "submitted", candidate = %pending.connection_id(),
-            shard = pending.shard.index(), transport = %pending.transport,
+            shard = pending.transport.shard().index(), transport = %pending.transport,
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
         let rtc_install = pending.owned.is_some().then(|| {
             let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
@@ -1876,18 +1865,17 @@ impl ControllerActor {
             *installed = Some(applied);
             received
         });
-        self.command_backlog.push_back((pending.shard, command));
+        self.command_backlog
+            .push_back((pending.transport.shard(), command));
         rtc_install
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
         let RequiredAction::Materialize { mut pending, reply } = action;
-        if pending.owned.is_none()
-            && let Some(slot) = pending.partition_index
-        {
+        if pending.owned.is_none() && pending.endpoint().is_some() {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
-                candidate = %pending.connection_id(), shard = pending.shard.index(), slot,
+                candidate = %pending.connection_id(), shard = pending.transport.shard().index(),
                 transport = %pending.transport);
         }
         let submitted = match self.submit_materialization(&pending) {
@@ -1994,10 +1982,9 @@ impl ControllerActor {
 
     fn begin_predecessor_cutoff(&mut self, work: &mut MaterializationWork) -> bool {
         let pending = &work.pending;
-        let (Some(owned), Some(endpoint), Some(slot), Some(lease)) = (
+        let (Some(owned), Some(endpoint), Some(lease)) = (
             pending.owned.as_ref(),
             pending.endpoint(),
-            pending.partition_index,
             pending.authorization.as_ref(),
         ) else {
             return false;
@@ -2015,13 +2002,7 @@ impl ControllerActor {
             || !lease.allows_current_room()
             || (pending.profile == SignalingProtocol::State && lease.native_expiry().is_err())
             || !self.candidate_is_newer(endpoint, pending.claim)
-            || !self.core.registry.partition_reserved(
-                endpoint.room,
-                endpoint.participant,
-                pending.connection_id(),
-                pending.shard,
-                slot,
-            )
+            || !self.core.reserved(pending.transport)
         {
             return false;
         }
@@ -2057,8 +2038,9 @@ impl ControllerActor {
             },
             None => InstallObservation::Command(prepared && pending.owned.is_none()),
         };
-        let (shard, transport) = (pending.shard, pending.transport);
-        let (scope, slot) = (pending.scope, pending.partition_index);
+        let transport = pending.transport;
+        let shard = transport.shard();
+        let scope = pending.scope;
         let owned = pending.owned.take();
         let wall_now = SystemTime::now();
         let applied = observation.applied(incarnation);
@@ -2087,16 +2069,12 @@ impl ControllerActor {
                 self.complete_materialization(pending, publication, wall_now)
             }
             Finish::Retry => {
-                pending.release_partition(&mut self.core.registry);
                 if let Some(owned) = &owned {
                     self.ownership.retry_failed_materialization(&owned.ticket);
                 }
                 Err(ControllerError::ServiceUnavailable)
             }
-            Finish::Reject(error) => {
-                pending.release_partition(&mut self.core.registry);
-                Err(error)
-            }
+            Finish::Reject(error) => Err(error),
         };
         let committed = result.is_ok();
         let result = result.and_then(|(published, answer)| {
@@ -2118,10 +2096,10 @@ impl ControllerActor {
             } else {
                 (MaterializationSuccess::Answer(answer), None)
             };
-            if let Some(slot) = slot {
+            if scope.joined_room().is_some() {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "committed", project = %scope.project,
-                    candidate = %installed.connection, shard = shard.index(), slot,
+                    candidate = %installed.connection, shard = shard.index(),
                     transport = %installed.transport, sequence);
             }
             Ok(success)
@@ -3345,23 +3323,13 @@ impl ControllerActor {
         Ok(())
     }
 
-    fn select_placement(
-        &self,
-        scope: crate::entity::ConnectionScope,
-        participant: ParticipantId,
-    ) -> Result<(Option<usize>, ShardId), ControllerError> {
+    fn select_socket(&self) -> Result<ShardId, ControllerError> {
         let choose = |snapshot: Option<&pulsebeam_runtime::rt::ExecutionSnapshot>| {
-            let now = pulsebeam_runtime::time::Instant::now();
-            let shards = self.router.shard_count();
-            if let Some(room) = scope.joined_room() {
-                self.placement
-                    .admit(&self.core, &room, &participant, shards, snapshot, now)
-                    .map(|(slot, shard)| (Some(slot), shard))
-            } else {
-                self.placement
-                    .admit_without_partition(&self.core, shards, snapshot, now)
-                    .map(|shard| (None, shard))
-            }
+            self.placement.admit(
+                &self.core,
+                snapshot,
+                pulsebeam_runtime::time::Instant::now(),
+            )
         };
         let selected = if let Some(execution) = self.execution.as_ref() {
             execution.with_snapshot(choose)
@@ -3582,7 +3550,7 @@ impl ControllerActor {
         >,
     ) -> Result<PendingMaterialization, ControllerError> {
         let participant_id = state.participant_id;
-        let (slot, shard) = self.select_placement(scope, participant_id)?;
+        let shard = self.select_socket()?;
         let at = self
             .clock
             .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
@@ -3654,17 +3622,10 @@ impl ControllerActor {
         } else {
             None
         };
-        let config = self.core.prepare_participant(rtc, resources, state, scope);
+        let config = ControllerCore::prepare_participant(rtc, resources, state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
-        if let (Some(room), Some(slot)) = (scope.joined_room(), slot) {
-            self.core
-                .registry
-                .reserve_partition(room, participant_id, connection_id, shard, slot);
-        }
         Ok(PendingMaterialization {
             native,
-            shard,
-            partition_index: slot,
             command: Some(ShardCommand::MaterializeParticipant {
                 transport: address,
                 config: Box::new(config),
@@ -3696,16 +3657,8 @@ impl ControllerActor {
         ),
         ControllerError,
     > {
-        let endpoint = pending.endpoint();
         let installed = publication.target();
         let result = self.commit_applied_materialization(pending, installed, wall_now);
-        if let Some(endpoint) = endpoint {
-            self.core.registry.release_partition(
-                endpoint.room,
-                endpoint.participant,
-                installed.connection,
-            );
-        }
         publication.record(result)
     }
 
@@ -3725,6 +3678,9 @@ impl ControllerActor {
         installed: ownership::Incarnation,
         wall_now: SystemTime,
     ) -> Result<String, ControllerError> {
+        if pending.incarnation() != installed || !self.core.reserved(installed.transport) {
+            return Err(ControllerError::Superseded);
+        }
         let participant_id = installed.participant;
         for (_, &(room, publication)) in pending.whep_bindings.iter() {
             if self
@@ -3739,10 +3695,6 @@ impl ControllerActor {
             self.commit_candidate(
                 participant_id,
                 room,
-                pending.shard,
-                pending.partition_index.unwrap_or_else(|| {
-                    pulsebeam_runtime::fatal!("joined placement reserves a partition")
-                }),
                 installed.transport,
                 pending.claim,
                 pending.authorization.take(),
@@ -3765,7 +3717,6 @@ impl ControllerActor {
                 .commit_unjoined(
                     pending.scope.project,
                     participant_id,
-                    pending.shard,
                     installed.transport,
                     installed.connection,
                     pending.profile,
@@ -3831,8 +3782,6 @@ impl ControllerActor {
         &mut self,
         participant_id: ParticipantId,
         room: ProjectRoomKey,
-        shard: ShardId,
-        partition_index: usize,
         transport: crate::route::NodeTransportAddress,
         claim: ownership::ClaimRank,
         authorization: Option<AuthorizationLease>,
@@ -3867,29 +3816,10 @@ impl ControllerActor {
         if !self.candidate_is_newer(endpoint, claim) {
             return Err(ControllerError::Superseded);
         }
-        // The exact claim holds the room slot and its shard through concurrent
-        // joins and departures. A fresh placement choice is not a reservation.
-        if !self.core.registry.partition_reserved(
-            room,
-            participant_id,
-            connection_id,
-            shard,
-            partition_index,
-        ) {
-            return Err(ControllerError::ServiceUnavailable);
-        }
         let previous = self
             .core
             .registry
-            .commit_ranked_candidate(
-                participant_id,
-                room,
-                shard,
-                partition_index,
-                transport,
-                claim,
-                profile,
-            )
+            .commit_ranked_candidate(participant_id, room, transport, claim, profile)
             .map_err(|_| ControllerError::Superseded)?;
         if let Some(lease) = authorization {
             self.record_admitted_authorization(participant_id, connection_id, lease);
@@ -4311,8 +4241,6 @@ mod replacement_tests {
             &mut self,
             participant_id: ParticipantId,
             room_id: RoomId,
-            shard: ShardId,
-            partition_index: usize,
             transport: crate::route::NodeTransportAddress,
             connection_id: ConnectionId,
             authorization: Option<AuthorizationLease>,
@@ -4320,28 +4248,15 @@ mod replacement_tests {
             wall_now: SystemTime,
         ) -> Result<Option<crate::control::registry::ParticipantMeta>, ControllerError> {
             let room = Self::admission_room(room_id, authorization.as_ref())?;
-            self.core.registry.reserve_partition(
-                room,
-                participant_id,
-                connection_id,
-                shard,
-                partition_index,
-            );
-            let result = self.commit_candidate(
+            self.commit_candidate(
                 participant_id,
                 room,
-                shard,
-                partition_index,
                 transport,
                 ownership::ClaimRank::root(connection_id),
                 authorization,
                 profile,
                 wall_now,
-            );
-            self.core
-                .registry
-                .release_partition(room, participant_id, connection_id);
-            result
+            )
         }
     }
 
@@ -4378,8 +4293,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant,
                 room,
-                shard,
-                0,
                 transport,
                 connection,
                 Some(authorization_lease(
@@ -4475,7 +4388,7 @@ mod replacement_tests {
             ControllerActor {
                 links: None,
                 router: crate::control::router::ShardRouter::new(contexts),
-                core: ControllerCore::with_shards(shard_count, 1, RoomPartitionPlacement::Balanced),
+                core: ControllerCore::with_shards(shard_count),
                 placement: placement::Placement::default(),
                 execution: None,
                 migration: None,
@@ -4690,15 +4603,9 @@ mod replacement_tests {
             let source_room = RoomId::new("source-authority").unwrap();
             let publisher = ParticipantId::new("server-publisher").unwrap();
             let subscriber = ParticipantId::new("subscriber").unwrap();
-            for (participant, connection, shard, partition, participant_room) in [
-                (publisher, connection_id(1), 0, 0, source_room),
-                (
-                    subscriber,
-                    connection_id(3),
-                    1,
-                    usize::from(same_room),
-                    room,
-                ),
+            for (participant, connection, shard, participant_room) in [
+                (publisher, connection_id(1), 0, source_room),
+                (subscriber, connection_id(3), 1, room),
             ] {
                 let address = actor.core.reserve_transport(
                     ShardId::new(shard),
@@ -4710,8 +4617,6 @@ mod replacement_tests {
                     .commit_candidate(
                         participant,
                         ProjectRoomKey::fixture(participant_room),
-                        ShardId::new(shard),
-                        partition,
                         address,
                         connection,
                         SignalingProtocol::State,
@@ -4944,8 +4849,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant,
                 room,
-                shard,
-                0,
                 transport,
                 connection,
                 None,
@@ -5004,8 +4907,6 @@ mod replacement_tests {
                 .commit_reserved_candidate(
                     participant,
                     room,
-                    shard,
-                    0,
                     transport,
                     old,
                     Some(lease.clone()),
@@ -5146,8 +5047,6 @@ mod replacement_tests {
                     .commit_reserved_candidate(
                         participant,
                         room,
-                        shard,
-                        0,
                         replacement,
                         winner,
                         None,
@@ -5311,22 +5210,9 @@ mod replacement_tests {
             let (reply, response) = oneshot::channel();
             acknowledgements.push_back(ack);
             replies.push(response);
-            let partition_index = actor
-                .core
-                .next_room_partition(&ProjectRoomKey::fixture(room_id), &participant)
-                .0;
-            actor.core.registry.reserve_partition(
-                ProjectRoomKey::fixture(room_id),
-                participant,
-                connection_id(1),
-                shard,
-                partition_index,
-            );
             actor.materializations.push_back(MaterializationWork {
                 pending: PendingMaterialization {
                     native: None,
-                    shard,
-                    partition_index: Some(partition_index),
                     command: None,
                     ack: None,
                     participant,
@@ -5539,8 +5425,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 transport,
                 connection_id(2),
                 Some(authorization_lease(
@@ -5661,7 +5545,7 @@ mod replacement_tests {
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
         let now = pulsebeam_runtime::time::Instant::now();
         let (mut actor, _commands) = actor_with_receivers(2);
-        actor.core = ControllerCore::with_shards(2, 4, RoomPartitionPlacement::Balanced);
+        actor.core = ControllerCore::with_shards(2);
         actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
@@ -5753,16 +5637,6 @@ mod replacement_tests {
         );
         let original = proofs[0];
         let transport = actor.core.reserve_transport(ShardId::new(0), now);
-        actor.core.registry.reserve_partition(
-            ProjectRoomKey {
-                project: authorization.project_id,
-                room,
-            },
-            participant,
-            connection,
-            ShardId::new(0),
-            0,
-        );
         let binding = ownership::RequestBinding::for_request(
             SignalingProtocol::State,
             authorization.room_id.as_ref().unwrap(),
@@ -5815,8 +5689,6 @@ mod replacement_tests {
         actor.start_materialization(RequiredAction::Materialize {
             pending: PendingMaterialization {
                 native: None,
-                shard: ShardId::new(0),
-                partition_index: Some(0),
                 command: Some(ShardCommand::MaterializeParticipant {
                     transport,
                     config: old_config,
@@ -5970,13 +5842,12 @@ mod replacement_tests {
                 .preview(&principal, original, one, binding, now),
             Ok(ownership::Admission::Pending(old_ticket.clone()))
         );
-        assert!(!actor.core.registry.partition_reserved(
-            ProjectRoomKey::fixture(room),
-            next_participant,
-            connection_id(3),
-            ShardId::new(0),
-            0
-        ));
+        assert!(
+            !actor
+                .materializations
+                .iter()
+                .any(|work| work.pending.connection_id() == connection_id(3))
+        );
 
         let (reply, canceled) = oneshot::channel();
         drop(canceled);
@@ -6026,10 +5897,8 @@ mod replacement_tests {
             .unwrap()
             .ticket
             .clone();
-        assert_eq!(
-            actor.materializations.back().unwrap().pending.shard,
-            ShardId::new(0)
-        );
+        let unsent_transport = actor.materializations.back().unwrap().pending.transport;
+        assert_eq!(unsent_transport.shard(), ShardId::new(0));
         assert!(
             actor.command_backlog.is_empty(),
             "old physical work blocks new shard commands"
@@ -6066,16 +5935,12 @@ mod replacement_tests {
             duplicate_response.try_recv().unwrap().unwrap_err().status(),
             axum::http::StatusCode::CONFLICT
         );
-        let expected_image = actor
-            .materializations
-            .back()
-            .unwrap()
-            .pending
-            .owned
-            .as_ref()
-            .unwrap()
-            .image
-            .clone();
+        let next = &actor.materializations.back().unwrap().pending;
+        let next_transport = next.transport;
+        assert_eq!(next_transport.shard(), ShardId::new(1));
+        assert!(!actor.core.reserved(unsent_transport));
+        assert!(actor.core.reserved(next_transport));
+        let expected_image = next.owned.as_ref().unwrap().image.clone();
         let mut duplicates = Vec::new();
         for _ in 1..ownership::MAX_WAITERS {
             let (reply, response) = oneshot::channel();
@@ -6247,7 +6112,7 @@ mod replacement_tests {
             .finish_retirement(&old_ticket, incarnation, true, now);
         actor.advance_materializations();
         let (destination, next_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(destination, ShardId::new(0));
+        assert_eq!(destination, next_transport.shard());
         assert_eq!(shards[0].participant_count(), 0);
         assert!(matches!(
             next_response.try_recv(),
@@ -6258,9 +6123,9 @@ mod replacement_tests {
             Err(ownership::Error::ReplayUnavailable)
         ));
         assert!(!actor.current_incarnation(next_participant, connection_id(2)));
-        shards[0].on_command(next_command);
-        assert_eq!(shards[0].participant_count(), 1);
-        assert_eq!(shards[1].participant_count(), 1);
+        shards[destination.index()].on_command(next_command);
+        assert_eq!(shards[0].participant_count(), 0);
+        assert_eq!(shards[1].participant_count(), 2);
         actor.advance_materializations();
         let delivered = next_response.try_recv().unwrap().unwrap();
         assert_eq!(delivered.as_ref(), expected_image);
@@ -6312,8 +6177,8 @@ mod replacement_tests {
             actor.ownership.result(&next_ticket, now).unwrap().as_ref(),
             delivered.as_ref()
         );
-        assert_eq!(shards[0].participant_count(), 1);
-        assert_eq!(shards[1].participant_count(), 1);
+        assert_eq!(shards[0].participant_count(), 0);
+        assert_eq!(shards[1].participant_count(), 2);
 
         {
             use axum::{
@@ -6807,8 +6672,6 @@ mod replacement_tests {
                 .commit_candidate(
                     participant,
                     ProjectRoomKey::fixture(room_id),
-                    ShardId::new(shard),
-                    shard,
                     address,
                     connection,
                     SignalingProtocol::State,
@@ -7054,8 +6917,6 @@ mod replacement_tests {
             .commit_candidate(
                 publisher,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
-                0,
                 address,
                 connection_id(2),
                 SignalingProtocol::State,
@@ -7136,8 +6997,6 @@ mod replacement_tests {
         let result = actor.commit_reserved_candidate(
             participant_id,
             room_id,
-            ShardId::new(0),
-            0,
             transport,
             connection_id(1),
             Some(lease),
@@ -7175,8 +7034,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 transport,
                 connection_id(1),
                 Some(lease),
@@ -7254,8 +7111,6 @@ mod replacement_tests {
                     .commit_reserved_candidate(
                         participant,
                         room,
-                        shard,
-                        0,
                         transport,
                         conn,
                         Some(lease.clone()),
@@ -7268,8 +7123,6 @@ mod replacement_tests {
                         .commit_reserved_candidate(
                             participant,
                             room,
-                            shard,
-                            0,
                             transport,
                             conn,
                             Some(lease),
@@ -7360,8 +7213,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 transport,
                 connection,
                 Some(old_lease.clone()),
@@ -7597,19 +7448,10 @@ mod replacement_tests {
             .unwrap();
         let shard = ShardId::new(0);
         let transport = actor.core.reserve_transport(shard, now);
-        actor.core.registry.reserve_partition(
-            endpoint.room,
-            participant,
-            successor.connection(),
-            shard,
-            0,
-        );
         actor
             .commit_candidate(
                 participant,
                 endpoint.room,
-                shard,
-                0,
                 transport,
                 successor,
                 Some(lease),
@@ -7746,8 +7588,6 @@ mod replacement_tests {
                 .commit_reserved_candidate(
                     participant,
                     room,
-                    shard,
-                    0,
                     address,
                     conn,
                     Some(lease),
@@ -7769,8 +7609,6 @@ mod replacement_tests {
         left.commit_reserved_candidate(
             subscriber,
             room,
-            subscriber_shard,
-            1,
             address,
             subscriber_connection,
             None,
@@ -8000,8 +7838,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 old_transport,
                 old_id,
                 Some(old_lease),
@@ -8023,8 +7859,6 @@ mod replacement_tests {
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 current_transport,
                 current_id,
                 Some(current_lease),
@@ -8079,8 +7913,6 @@ mod replacement_tests {
                 .commit_reserved_candidate(
                     participant_id,
                     room_id,
-                    ShardId::new(0),
-                    0,
                     transport,
                     connection_id(sequence),
                     Some(lease),
@@ -8172,8 +8004,6 @@ mod replacement_tests {
             actor.commit_reserved_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
-                0,
                 transport,
                 connection_id(101),
                 Some(unrepresentable),
@@ -8212,8 +8042,6 @@ mod replacement_tests {
             .commit_candidate(
                 participant_id,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
-                0,
                 old_transport,
                 old,
                 SignalingProtocol::State,
@@ -8221,8 +8049,6 @@ mod replacement_tests {
             .unwrap();
         let prepared = |connection_id, transport| PendingMaterialization {
             native: None,
-            shard: ShardId::new(0),
-            partition_index: Some(0),
             command: None,
             ack: None,
             participant: participant_id,
@@ -8241,20 +8067,6 @@ mod replacement_tests {
             .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
         let (ack, receiver) = oneshot::channel();
         let (reply, mut response) = oneshot::channel();
-        actor.core.registry.reserve_partition(
-            ProjectRoomKey::fixture(room_id),
-            participant_id,
-            connection_id(2),
-            ShardId::new(0),
-            0,
-        );
-        actor.core.registry.reserve_partition(
-            ProjectRoomKey::fixture(room_id),
-            participant_id,
-            current,
-            ShardId::new(0),
-            0,
-        );
         actor.materializations.push_back(MaterializationWork {
             pending: prepared(connection_id(2), pending_transport),
             reply: MaterializationReply::Create(reply),
@@ -8290,8 +8102,6 @@ mod replacement_tests {
             actor.core.registry.commit_candidate(
                 participant_id,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
-                0,
                 old_transport,
                 old,
                 SignalingProtocol::State,
@@ -8517,8 +8327,6 @@ mod replacement_tests {
             .commit_candidate(
                 participant,
                 room,
-                shard,
-                0,
                 transport,
                 connection,
                 SignalingProtocol::State,
@@ -9741,8 +9549,6 @@ mod replacement_tests {
                 .commit_candidate(
                     participant,
                     ProjectRoomKey::fixture(room_id),
-                    ShardId::new(0),
-                    0,
                     address,
                     connection_id,
                     SignalingProtocol::State,

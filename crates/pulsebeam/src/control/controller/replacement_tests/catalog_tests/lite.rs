@@ -176,7 +176,7 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     first.query = 21;
     first.request = 21;
     let previous_view = page(exchange(&mut actor, &mut endpoint, &first).1).view_revision;
-    publish_catalog_audio_at(&mut actor, room, "new-publisher", 1, connection_id(81));
+    publish_catalog_audio_at(&mut actor, room, "new-publisher", connection_id(81));
     continuation.query = 20;
     continuation.request = 31;
     failure(

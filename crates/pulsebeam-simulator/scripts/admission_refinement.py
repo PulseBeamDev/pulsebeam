@@ -42,8 +42,7 @@ def install_chain(records, candidate, carrier):
             "install changed the selected attempt")
     require(len({(e["shard"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
             "install changed the reserved shard or transport incarnation")
-    require(reserve["slot"] == commit["slot"] >= 0 and reserve["project"] == commit["project"],
-            "commit did not consume the selected reservation")
+    require(reserve["project"] == commit["project"], "commit changed the reserved project")
     require(install["accepted"] is True and install["carrier"] == carrier,
             f"missing {carrier} shard installation")
     require(records.index(reserve) < records.index(submit) < records.index(install) < records.index(commit),

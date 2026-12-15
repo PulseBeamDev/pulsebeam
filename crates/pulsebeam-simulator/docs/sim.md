@@ -21,7 +21,7 @@ The shared harness default is:
 
 | Dimension | Default |
 |---|---|
-| Node topology | Four worker shards with round-robin participant placement |
+| Node topology | Four socket owners with production admission balancing |
 | Transport | UDP batch by default; TCP covered by a named transport profile |
 | Address family | IPv4 by default; `.with_ipv6()` runs the same production-shaped scenario over IPv6 |
 | Link | `LinkProfile::wifi()`: 8–13 ms latency, burst loss, occasional reorder and duplicate, impaired feedback, 100 µs GRO window |

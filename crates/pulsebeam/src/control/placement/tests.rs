@@ -1,54 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::{
-    control::controller::SignalingProtocol,
-    entity::{ConnectionId, RoomId},
-};
 use pulsebeam_runtime::rt::WorkerSnapshot;
-
-fn room_id(name: &str) -> RoomId {
-    RoomId::new(name).unwrap()
-}
-
-fn commit(
-    core: &mut ControllerCore,
-    room: RoomId,
-    participant: ParticipantId,
-    slot: usize,
-    shard: ShardId,
-) {
-    let transport = core.reserve_transport(shard, Instant::now());
-    core.registry
-        .commit_candidate(
-            participant,
-            ProjectRoomKey::fixture(room),
-            shard,
-            slot,
-            transport,
-            ConnectionId::new(),
-            SignalingProtocol::State,
-        )
-        .unwrap();
-}
-
-fn admit(
-    core: &ControllerCore,
-    room: &RoomId,
-    participant: &ParticipantId,
-    shards: usize,
-    snapshot: Option<&ExecutionSnapshot>,
-) -> Option<(usize, ShardId)> {
-    let now = snapshot.map_or_else(Instant::now, |snapshot| snapshot.at);
-    Placement::default().admit(
-        core,
-        &ProjectRoomKey::fixture(*room),
-        participant,
-        shards,
-        snapshot,
-        now,
-    )
-}
 
 // Rates are thousandths of one worker. Counters use microseconds, timestamps milliseconds.
 fn cohort(base: Instant, millis: u64, layout: &[&[(usize, u64)]]) -> ExecutionSnapshot {
@@ -82,139 +35,55 @@ fn cohort(base: Instant, millis: u64, layout: &[&[(usize, u64)]]) -> ExecutionSn
 }
 
 #[test]
-fn admission_uses_the_registry_preserves_bindings_and_reuses_empty_partitions() {
-    let mut core = ControllerCore::with_shards(4, 2, RoomPartitionPlacement::Balanced);
-    let room = room_id("placement");
-    let mut participants = Vec::new();
-    for index in 0..8 {
-        let participant = crate::entity::fixture_participant_id();
-        let (slot, shard) = admit(&core, &room, &participant, 4, None).unwrap();
-        assert_eq!((slot, shard.index()), (index / 2, index / 2));
-        commit(&mut core, room, participant, slot, shard);
-        participants.push(participant);
-    }
-    assert_eq!(
-        admit(&core, &room, &participants[0], 4, None),
-        Some((0, ShardId::new(0)))
-    );
-    for participant in &participants[..2] {
-        core.registry.remove_participant(participant);
-    }
-    for _ in 0..4 {
-        core.registry.add_participant(
-            crate::entity::fixture_participant_id(),
-            room_id("other"),
-            ShardId::new(0),
-            None,
-        );
-    }
-    assert_eq!(
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            4,
-            None
-        ),
-        Some((0, ShardId::new(1)))
-    );
-}
-
-#[test]
-fn uncommitted_admission_leaves_no_reservation_and_explicit_round_robin_is_preserved() {
-    let mut core = ControllerCore::with_shards(3, 1, RoomPartitionPlacement::RoundRobin);
-    let room = room_id("explicit");
-    let first = admit(
-        &core,
-        &room,
-        &crate::entity::fixture_participant_id(),
-        3,
-        None,
-    );
-    assert_eq!(
-        first,
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            3,
-            None
-        )
-    );
-    assert_eq!(core.registry.connections().count(), 0);
+fn admission_counts_live_transports_including_uncommitted_reservations() {
+    let mut core = ControllerCore::with_shards(3);
+    let now = Instant::now();
+    let policy = Placement::default();
+    let admit = |core: &ControllerCore| policy.admit(core, None, now).unwrap();
+    let mut addresses = Vec::new();
     for index in 0..7 {
-        let participant = crate::entity::fixture_participant_id();
-        let (slot, shard) = admit(&core, &room, &participant, 3, None).unwrap();
-        assert_eq!((slot, shard.index()), (index, index % 3));
-        commit(&mut core, room, participant, slot, shard);
+        let shard = admit(&core);
+        assert_eq!(shard.index(), index % 3);
+        addresses.push(core.reserve_transport(shard, now));
     }
-    assert!(
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            0,
-            None
-        )
-        .is_none()
-    );
+    let released = addresses[2];
+    core.release_transport(released, now);
+    assert!(!core.reserved(released));
+    assert_eq!(admit(&core), released.shard());
+    let reused = core.reserve_transport(released.shard(), now + crate::route::ROUTE_QUARANTINE);
+    assert_eq!(released.route, reused.route);
+    assert_ne!(released.epoch, reused.epoch);
+    core.release_transport(released, now);
+    assert!(core.reserved(reused));
+    assert_eq!(admit(&core), ShardId::new(1));
     assert_eq!(initial_worker(ShardId::new(5), 2), Some(1));
     assert_eq!(initial_worker(ShardId::new(5), 0), None);
 }
 
 #[test]
 fn fallback_reads_actual_residency_without_keeping_a_second_map() {
-    let mut core = ControllerCore::with_shards(4, 1, RoomPartitionPlacement::Balanced);
-    let room = room_id("cores");
-    core.registry.add_participant(
-        crate::entity::fixture_participant_id(),
-        room,
-        ShardId::new(0),
-        None,
-    );
+    let mut core = ControllerCore::with_shards(4);
+    core.reserve_transport(ShardId::new(0), Instant::now());
     let now = Instant::now();
     let snapshot = cohort(now, 0, &[&[(0, 0), (1, 0)], &[(2, 0), (3, 0)]]);
     assert_eq!(
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            4,
-            Some(&snapshot)
-        ),
-        Some((1, ShardId::new(2)))
+        Placement::default().admit(&core, Some(&snapshot), snapshot.at),
+        Some(ShardId::new(2))
     );
     let moved = cohort(now, 1, &[&[(0, 0), (2, 0)], &[(1, 0), (3, 0)]]);
     assert_eq!(
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            4,
-            Some(&moved)
-        ),
-        Some((1, ShardId::new(1)))
+        Placement::default().admit(&core, Some(&moved), moved.at),
+        Some(ShardId::new(1))
     );
 }
 
 #[test]
 fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
-    let mut core = ControllerCore::with_shards(4, 1, RoomPartitionPlacement::Balanced);
-    let existing = room_id("existing");
-    core.registry.add_participant(
-        crate::entity::fixture_participant_id(),
-        existing,
-        ShardId::new(0),
-        None,
-    );
+    let mut core = ControllerCore::with_shards(4);
+    core.reserve_transport(ShardId::new(0), Instant::now());
     for shard in [2, 3] {
         for _ in 0..10 {
-            core.registry.add_participant(
-                crate::entity::fixture_participant_id(),
-                existing,
-                ShardId::new(shard),
-                None,
-            );
+            core.reserve_transport(ShardId::new(shard), Instant::now());
         }
     }
     let base = Instant::now();
@@ -225,39 +94,18 @@ fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
         assert!(policy.rebalance(snapshot.at, &snapshot, 4).is_none());
     }
     let snapshot = cohort(base, 10_000, layout);
-    let room = room_id("incoming");
     assert_eq!(
-        admit(
-            &core,
-            &room,
-            &crate::entity::fixture_participant_id(),
-            4,
-            Some(&snapshot)
-        ),
-        Some((0, ShardId::new(1)))
+        Placement::default().admit(&core, Some(&snapshot), snapshot.at),
+        Some(ShardId::new(1))
     );
     assert_eq!(
-        policy.admit(
-            &core,
-            &ProjectRoomKey::fixture(room),
-            &crate::entity::fixture_participant_id(),
-            4,
-            Some(&snapshot),
-            snapshot.at
-        ),
-        Some((0, ShardId::new(2)))
+        policy.admit(&core, Some(&snapshot), snapshot.at),
+        Some(ShardId::new(2))
     );
     let stale_at = snapshot.at + MAX_OBSERVATION_AGE + Duration::from_millis(1);
     assert_eq!(
-        policy.admit(
-            &core,
-            &ProjectRoomKey::fixture(room),
-            &crate::entity::fixture_participant_id(),
-            4,
-            Some(&snapshot),
-            stale_at
-        ),
-        Some((0, ShardId::new(1)))
+        policy.admit(&core, Some(&snapshot), stale_at),
+        Some(ShardId::new(1))
     );
 }
 

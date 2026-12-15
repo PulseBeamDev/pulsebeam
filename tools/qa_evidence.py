@@ -251,9 +251,6 @@ PROOFS = {
         "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
-    "//crates/pulsebeam:partition_hold_capacity": verus(
-        "crates/pulsebeam/src/control/room/holds.rs",
-        "replace_hold: exact disjoint live/reserved-only deltas and strict partition capacity"),
     "//crates/pulsebeam:ownership_physical_index_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),

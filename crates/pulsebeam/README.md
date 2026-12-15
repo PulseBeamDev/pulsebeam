@@ -33,12 +33,11 @@ to one shard per worker and rejects an explicit incompatible `--shards` value.
 Profiles cannot change in a running process. Control and optional TCP roles
 remain separate from dataplane execution.
 
-The node controller owns initial placement and conservative continuous balancing.
-Its placement module reads the existing room registry and runtime observations,
-without a second placement registry. Existing room partitions keep their logical
-shard. New partitions prefer measured worker occupancy, with participant counts
-as a fallback or tie-breaker, not an assumption of equal media cost. Explicit
-round-robin placement remains available for simulations.
+The controller chooses a socket owner for each connection independently of
+room membership. It prefers lower measured worker load. When measurements are
+absent or comparable, it counts occupied transport slots, including pending
+installs. Retiring a transport releases its load immediately while its slot
+remains quarantined.
 
 A publication starts beside its endpoint or Link host when capacity permits.
 When an endpoint moves, existing publications can follow independently after
