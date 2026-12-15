@@ -274,8 +274,8 @@ fn elapsed_time_not_sample_count_controls_demand_and_candidate_persistence() {
             } else {
                 assert_eq!(
                     movement,
-                    Some(ShardMove {
-                        shard: 1,
+                    Some(ServiceMove {
+                        id: 1,
                         source: 0,
                         destination: 1
                     })
@@ -287,7 +287,68 @@ fn elapsed_time_not_sample_count_controls_demand_and_candidate_persistence() {
 }
 
 #[test]
-fn lone_hot_shards_weak_gains_and_busy_destinations_do_not_qualify() {
+fn a_publication_follows_its_moved_endpoint_only_after_settling_with_headroom() {
+    let base = Instant::now();
+    let endpoint = usize::MAX - 1;
+    let publication = usize::MAX;
+    for competing in [50, 270] {
+        let mut policy = Placement::default();
+        for millis in (0..=70_000).step_by(500) {
+            let moved = millis > 20_000;
+            let mut snapshot = if moved {
+                cohort(
+                    base,
+                    millis,
+                    &[
+                        &[(0, 450), (publication, 100)],
+                        &[(1, competing), (endpoint, 350)],
+                    ],
+                )
+            } else {
+                cohort(
+                    base,
+                    millis,
+                    &[&[(0, 450), (publication, 100), (endpoint, 350)], &[(1, 50)]],
+                )
+            };
+            for sample in snapshot.workers.iter_mut().flat_map(|w| &mut w.services) {
+                if sample.id == publication {
+                    sample.kind = ServiceKind::Publication;
+                    sample.affinity = Some(endpoint);
+                } else if sample.id == endpoint {
+                    sample.generation = u64::from(moved);
+                } else {
+                    sample.kind = ServiceKind::Pinned;
+                }
+            }
+            let decision = policy.rebalance(snapshot.at, &snapshot, 2);
+            let expected = match millis {
+                20_000 => Some(endpoint),
+                70_000 if competing == 50 => Some(publication),
+                _ => None,
+            };
+            assert_eq!(
+                decision,
+                expected.map(|id| ServiceMove {
+                    id,
+                    source: 0,
+                    destination: 1
+                }),
+                "at {millis}ms, competing={competing}"
+            );
+            if millis == 20_000 {
+                policy.attempted(snapshot.at);
+            }
+        }
+        let retired = cohort(base, 70_500, &[&[(0, 450)], &[(1, competing)]]);
+        assert!(policy.rebalance(retired.at, &retired, 2).is_none());
+        assert_eq!(policy.history.len(), 2);
+        assert!(policy.candidate.is_none());
+    }
+}
+
+#[test]
+fn lone_hot_services_weak_gains_and_busy_destinations_do_not_qualify() {
     let base = Instant::now();
     let cases: &[&[&[(usize, u64)]]] = &[
         &[&[(0, 900)], &[(1, 50)]],

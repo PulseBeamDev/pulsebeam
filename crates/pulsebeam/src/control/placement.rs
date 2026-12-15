@@ -1,9 +1,9 @@
 use pulsebeam_runtime::{
-    rt::{ExecutionSnapshot, ServiceSnapshot},
+    rt::{ExecutionSnapshot, ServiceKind, ServiceSnapshot},
     time::Instant,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     time::Duration,
 };
 
@@ -31,8 +31,8 @@ pub(crate) fn initial_worker(shard: ShardId, workers: usize) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ShardMove {
-    pub shard: usize,
+pub(super) struct ServiceMove {
+    pub id: usize,
     pub source: usize,
     pub destination: usize,
 }
@@ -122,7 +122,7 @@ impl Demand {
 pub(super) struct Placement {
     history: HashMap<usize, Demand>,
     last_epoch: u64,
-    candidate: Option<(ShardMove, Instant)>,
+    candidate: Option<(ServiceMove, Instant)>,
     hold_until: Option<Instant>,
 }
 
@@ -171,8 +171,8 @@ impl Placement {
                 *count = count.saturating_add(1);
             }
         }
-        let execution = execution.filter(|snapshot| usable(now, snapshot, shards));
-        let measured = execution.and_then(|snapshot| self.estimates(now, snapshot, shards, true));
+        let execution = execution.filter(|snapshot| observed(now, snapshot, shards).is_some());
+        let measured = execution.and_then(|snapshot| self.estimates(now, snapshot));
         let worker_counts: Vec<_> = execution
             .into_iter()
             .flat_map(|snapshot| &snapshot.workers)
@@ -228,15 +228,18 @@ impl Placement {
         now: Instant,
         snapshot: &ExecutionSnapshot,
         shards: usize,
-    ) -> Option<ShardMove> {
+    ) -> Option<ServiceMove> {
         if snapshot.epoch == self.last_epoch {
             return None;
         }
-        if snapshot.epoch < self.last_epoch || !usable(now, snapshot, shards) {
+        let Some(live) =
+            observed(now, snapshot, shards).filter(|_| snapshot.epoch > self.last_epoch)
+        else {
             self.history.clear();
             self.candidate = None;
             return None;
-        }
+        };
+        self.history.retain(|id, _| live.contains_key(id));
         self.last_epoch = snapshot.epoch;
         if let Some(until) = self.hold_until {
             if now < until
@@ -277,48 +280,66 @@ impl Placement {
                 self.history.insert(sample.id, Demand::new(sample));
             }
         }
-        let Some(loads) = self.estimates(now, snapshot, shards, false) else {
+        let Some(loads) = self.estimates(now, snapshot) else {
             self.candidate = None;
             return None;
         };
-        let mut best: Option<(ShardMove, f64)> = None;
+        let mut best: Option<(ServiceMove, f64)> = None;
         for source in &snapshot.workers {
-            let Some(source_load) = loads.get(source.worker) else {
-                continue;
-            };
-            if source_load.lower < MIN_SOURCE {
-                continue;
-            }
+            let source_load = loads.get(source.worker)?;
             for sample in &source.services {
-                let Some(shard_load) = self.history.get(&sample.id).and_then(Demand::bounds) else {
+                if sample.kind == ServiceKind::Pinned {
                     continue;
-                };
+                }
+                let local =
+                    sample
+                        .affinity
+                        .and_then(|id| live.get(&id))
+                        .and_then(|&(worker, kind)| {
+                            (sample.kind == ServiceKind::Publication
+                                && kind == ServiceKind::Endpoint)
+                                .then_some(worker)
+                        });
+                if source_load.lower < MIN_SOURCE
+                    && local.is_none_or(|worker| worker == source.worker)
+                {
+                    continue;
+                }
+                let demand = self.history.get(&sample.id)?;
+                let load = demand.bounds()?;
                 for destination in &snapshot.workers {
                     if source.worker == destination.worker {
                         continue;
                     }
-                    let Some(destination_load) = loads.get(destination.worker) else {
-                        continue;
-                    };
+                    let destination_load = loads.get(destination.worker)?;
                     let destination_after =
-                        destination_load.upper + shard_load.upper + MOVE_RESERVE;
-                    let source_after = (source_load.upper - shard_load.upper).max(0.0);
-                    let gain = source_load.lower - source_after.max(destination_after);
-                    if destination_after > MAX_DESTINATION
-                        || gain < MIN_GAIN.max(RELATIVE_GAIN * source_load.lower)
-                    {
+                        destination_load.upper + load.upper.max(demand.latest) + MOVE_RESERVE;
+                    if destination_after > MAX_DESTINATION {
                         continue;
                     }
-                    let movement = ShardMove {
-                        shard: sample.id,
+                    let source_after = (source_load.upper - load.upper).max(0.0);
+                    let gain = source_load.lower - source_after.max(destination_after);
+                    // Relieving overload has priority. Otherwise prefer the
+                    // publishing endpoint, but never spend its reserve.
+                    let score = if source_load.lower >= MIN_SOURCE
+                        && gain >= MIN_GAIN.max(RELATIVE_GAIN * source_load.lower)
+                    {
+                        gain
+                    } else if local == Some(destination.worker) {
+                        0.0
+                    } else {
+                        continue;
+                    };
+                    let movement = ServiceMove {
+                        id: sample.id,
                         source: source.worker,
                         destination: destination.worker,
                     };
-                    if best.is_none_or(|(previous, previous_gain)| {
-                        gain.total_cmp(&previous_gain).is_gt()
-                            || (gain.total_cmp(&previous_gain).is_eq() && movement < previous)
+                    if best.is_none_or(|(previous, previous_score)| {
+                        score.total_cmp(&previous_score).is_gt()
+                            || (score.total_cmp(&previous_score).is_eq() && movement < previous)
                     }) {
-                        best = Some((movement, gain));
+                        best = Some((movement, score));
                     }
                 }
             }
@@ -341,14 +362,8 @@ impl Placement {
         self.candidate = None;
     }
 
-    fn estimates(
-        &self,
-        now: Instant,
-        snapshot: &ExecutionSnapshot,
-        shards: usize,
-        admission: bool,
-    ) -> Option<Vec<Bounds>> {
-        if self.hold_until.is_some_and(|until| now < until) || !usable(now, snapshot, shards) {
+    fn estimates(&self, now: Instant, snapshot: &ExecutionSnapshot) -> Option<Vec<Bounds>> {
+        if self.hold_until.is_some_and(|until| now < until) {
             return None;
         }
         snapshot
@@ -369,17 +384,15 @@ impl Placement {
                             return None;
                         }
                         let mut bounds = demand.bounds()?;
-                        if admission {
-                            bounds.upper = bounds.upper.max(demand.latest);
-                            let busy = sample.busy.checked_sub(demand.busy)?;
-                            let elapsed = sample.at.saturating_duration_since(demand.at);
-                            if !elapsed.is_zero() {
-                                if busy > elapsed {
-                                    return None;
-                                }
-                                bounds.upper =
-                                    bounds.upper.max(busy.as_secs_f64() / elapsed.as_secs_f64());
+                        bounds.upper = bounds.upper.max(demand.latest);
+                        let busy = sample.busy.checked_sub(demand.busy)?;
+                        let elapsed = sample.at.saturating_duration_since(demand.at);
+                        if !elapsed.is_zero() {
+                            if busy > elapsed {
+                                return None;
                             }
+                            bounds.upper =
+                                bounds.upper.max(busy.as_secs_f64() / elapsed.as_secs_f64());
                         }
                         Some(total.add(bounds))
                     },
@@ -389,24 +402,35 @@ impl Placement {
     }
 }
 
-fn usable(now: Instant, snapshot: &ExecutionSnapshot, shards: usize) -> bool {
+fn observed(
+    now: Instant,
+    snapshot: &ExecutionSnapshot,
+    sockets: usize,
+) -> Option<HashMap<usize, (usize, ServiceKind)>> {
     if snapshot.at > now
         || now.saturating_duration_since(snapshot.at) > MAX_OBSERVATION_AGE
         || snapshot.workers.is_empty()
     {
-        return false;
+        return None;
     }
-    let mut seen = HashSet::with_capacity(shards);
-    snapshot.workers.iter().enumerate().all(|(index, worker)| {
-        worker.worker == index
-            && worker.epoch == snapshot.epoch
-            && worker.services.iter().all(|sample| {
-                sample.id < shards
-                    && sample.at <= snapshot.at
-                    && now.saturating_duration_since(sample.at) <= MAX_OBSERVATION_AGE
-                    && seen.insert(sample.id)
-            })
-    }) && seen.len() == shards
+    let mut live = HashMap::with_capacity(sockets);
+    for (index, worker) in snapshot.workers.iter().enumerate() {
+        if worker.worker != index || worker.epoch != snapshot.epoch {
+            return None;
+        }
+        for sample in &worker.services {
+            if sample.at > snapshot.at
+                || now.saturating_duration_since(sample.at) > MAX_OBSERVATION_AGE
+                || live.insert(sample.id, (index, sample.kind)).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    // Fixed socket owners are the required minimum, not the whole cohort.
+    (0..sockets)
+        .all(|id| live.contains_key(&id))
+        .then_some(live)
 }
 
 #[cfg(test)]

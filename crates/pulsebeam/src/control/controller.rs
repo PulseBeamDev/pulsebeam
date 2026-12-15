@@ -714,7 +714,7 @@ pub struct ControllerActor {
     core: ControllerCore,
     placement: placement::Placement,
     execution: Option<MigrationHandle>,
-    migration: Option<(placement::ShardMove, Migration)>,
+    migration: Option<(placement::ServiceMove, Migration)>,
     negotiator: Negotiator,
     clock: crate::clock::WallAnchor,
     cluster_id: u16,
@@ -863,7 +863,7 @@ impl ControllerActor {
                     if let Some((movement, _)) = self.migration.take() {
                         self.placement.attempted(now);
                         if let Err(error) = result {
-                            tracing::warn!(?movement, %error, "shard move failed");
+                            tracing::warn!(?movement, %error, "service move failed");
                         }
                     }
                 }
@@ -889,11 +889,11 @@ impl ControllerActor {
             })
         });
         if let Some((movement, adopt_by)) = decision {
-            match execution.try_move_service(movement.shard, movement.destination, adopt_by) {
+            match execution.try_move_service(movement.id, movement.destination, adopt_by) {
                 Ok(migration) => self.migration = Some((movement, migration)),
                 Err(error) => {
                     self.placement.attempted(now);
-                    tracing::warn!(?movement, %error, "shard move unavailable");
+                    tracing::warn!(?movement, %error, "service move unavailable");
                 }
             }
         }
