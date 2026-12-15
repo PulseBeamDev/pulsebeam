@@ -22,6 +22,10 @@ fn interpret(member: &[u8], final_member: bool) -> Result<Body<'_>, PacketError>
     if member[0] / 64 != 2 {
         return Err(PacketError::InvalidVersion);
     }
+    // RFC 5761 assigns muxed RTCP the second-octet prefix 110.
+    if member[1] >> 5 != 0b110 {
+        return Err(PacketError::InvalidValue);
+    }
     let padding = if member[0] / 32 % 2 == 1 {
         let count = member[member.len() - 1];
         if !final_member || count == 0 || HEADER + usize::from(count) > member.len() {
@@ -93,8 +97,8 @@ fn compound_iteration() {
                         continued |= rejected_member;
                     } else {
                         rejected_member = true;
-                        nonfinal_padding |= !final_member && member[0] / 64 == 2
-                            && member[0] / 32 % 2 == 1;
+                        nonfinal_padding |= !final_member
+                            && matches!(projected, Err(PacketError::InvalidPadding));
                     }
                     projected
                 }
