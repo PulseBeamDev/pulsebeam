@@ -1,106 +1,158 @@
-use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::sync::atomic::Ordering::Relaxed;
 
-/// Accepted input for one endpoint lifetime. The sole consumer owns this inbox;
-/// socket aliases resolve the lifetime before offering to it. No executor
-/// context or socket is stored with the input.
-pub struct EndpointInbox<T> {
-    inputs: VecDeque<T>,
-    capacity: usize,
+use pulsebeam_queue::{Receiver, Sender, bounded};
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "per-endpoint credits include the receiver's partially consumed datagram batch"
+)]
+use std::sync::{Arc, atomic::AtomicUsize};
+
+#[derive(Debug, PartialEq)]
+pub enum EndpointInput<U, T> {
+    Udp(U),
+    Tcp(T),
 }
 
-impl<T> EndpointInbox<T> {
-    pub fn new(capacity: usize) -> Self {
+struct Credits {
+    udp: AtomicUsize,
+    tcp: AtomicUsize,
+}
+
+impl Credits {
+    fn lane<U, T>(&self, input: &EndpointInput<U, T>) -> &AtomicUsize {
+        match input {
+            EndpointInput::Udp(_) => &self.udp,
+            EndpointInput::Tcp(_) => &self.tcp,
+        }
+    }
+}
+
+/// Socket admission for one physical lifetime, never redirected on replacement.
+pub struct EndpointPort<U, T> {
+    queue: Sender<EndpointInput<U, T>>,
+    credits: Arc<Credits>,
+}
+
+impl<U, T> Clone for EndpointPort<U, T> {
+    fn clone(&self) -> Self {
         Self {
-            inputs: VecDeque::new(),
-            capacity,
+            queue: self.queue.clone(),
+            credits: self.credits.clone(),
         }
     }
+}
 
-    pub fn preallocated(capacity: usize) -> Self {
-        Self {
-            inputs: VecDeque::with_capacity(capacity),
-            capacity,
-        }
-    }
-
-    pub fn offer(&mut self, input: T) -> Result<(), T> {
-        if self.is_full() {
-            return Err(input);
-        }
-        self.inputs.push_back(input);
-        Ok(())
-    }
-
-    pub fn offer_with(&mut self, input: impl FnOnce() -> T) -> bool {
-        if self.is_full() {
+impl<U, T> EndpointPort<U, T> {
+    pub fn offer(&self, input: EndpointInput<U, T>) -> bool {
+        let available = self.credits.lane(&input);
+        if available
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
+        {
             return false;
         }
-        self.inputs.push_back(input());
+        if self.queue.try_send(input).is_err() {
+            available.fetch_add(1, Relaxed);
+            return false;
+        }
         true
     }
+}
 
-    pub fn front(&self) -> Option<&T> {
-        self.inputs.front()
+/// One FIFO with independent carrier reservations. The sole consumer moves
+/// with its current batch, including its exact datagram cursor.
+pub struct EndpointInbox<U, T> {
+    queue: Option<Receiver<EndpointInput<U, T>>>,
+    credits: Arc<Credits>,
+    head: Option<EndpointInput<U, T>>,
+}
+
+impl<U, T> EndpointInbox<U, T> {
+    pub fn pair<const UDP: usize, const TCP: usize>() -> (EndpointPort<U, T>, Self) {
+        let size = const {
+            assert!(UDP > 0 && TCP > 0 && UDP + TCP <= usize::MAX / 2 + 1);
+            NonZeroUsize::new(UDP + TCP).unwrap()
+        };
+        let (send, receive) = bounded(size);
+        let credits = Arc::new(Credits {
+            udp: AtomicUsize::new(UDP),
+            tcp: AtomicUsize::new(TCP),
+        });
+        (
+            EndpointPort {
+                queue: send,
+                credits: credits.clone(),
+            },
+            Self {
+                queue: Some(receive),
+                credits,
+                head: None,
+            },
+        )
     }
 
-    pub fn front_mut(&mut self) -> Option<&mut T> {
-        self.inputs.front_mut()
+    fn fill(&mut self) -> Option<&mut EndpointInput<U, T>> {
+        if self.head.is_none() {
+            self.head = self.queue.as_mut()?.try_recv().ok();
+        }
+        self.head.as_mut()
     }
 
-    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
-        self.inputs.iter()
+    pub fn front_mut(&mut self) -> Option<EndpointInput<&mut U, &mut T>> {
+        Some(match self.fill()? {
+            EndpointInput::Udp(batch) => EndpointInput::Udp(batch),
+            EndpointInput::Tcp(frame) => EndpointInput::Tcp(frame),
+        })
     }
 
-    pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, T> {
-        self.inputs.iter_mut()
+    pub fn pop(&mut self) -> Option<EndpointInput<U, T>> {
+        self.fill()?;
+        let input = self.head.take()?;
+        self.credits.lane(&input).fetch_add(1, Relaxed);
+        Some(input)
     }
 
-    pub fn pop(&mut self) -> Option<T> {
-        self.inputs.pop_front()
+    pub fn close(&mut self) {
+        self.head = None;
+        if let Some(mut queue) = self.queue.take() {
+            // A stale port may outlive the receiver. Release TCP permits now.
+            queue.close();
+            while queue.try_recv().is_ok() {}
+        }
     }
+}
 
-    pub fn shed_oldest(&mut self, matches: impl FnMut(&T) -> bool) -> Option<T> {
-        self.inputs
-            .iter()
-            .position(matches)
-            .and_then(|position| self.inputs.remove(position))
-    }
-
-    pub fn len(&self) -> usize {
-        self.inputs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inputs.is_empty()
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.len() >= self.capacity
-    }
-
-    pub fn clear(&mut self) {
-        self.inputs.clear();
+impl<U, T> Drop for EndpointInbox<U, T> {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::EndpointInbox;
+    use super::{EndpointInbox, EndpointInput::*};
 
     #[test]
-    fn capacity_and_selective_shedding_preserve_the_surviving_input_order() {
-        let mut inbox = EndpointInbox::preallocated(3);
-        assert_eq!(inbox.offer(1), Ok(()));
-        assert_eq!(inbox.offer(2), Ok(()));
-        assert_eq!(inbox.offer(3), Ok(()));
-        assert_eq!(inbox.offer(4), Err(4));
-        assert!(!inbox.offer_with(|| panic!("full inbox must not materialize work")));
-        assert_eq!(inbox.front(), Some(&1));
-        assert_eq!(inbox.shed_oldest(|n| *n % 2 == 0), Some(2));
-        assert_eq!(inbox.offer(4), Ok(()));
-        assert_eq!(inbox.pop(), Some(1));
-        assert_eq!(inbox.pop(), Some(3));
-        assert_eq!(inbox.pop(), Some(4));
-        assert_eq!(inbox.pop(), None);
+    fn held_batch_counts_against_its_lane_and_moves_with_the_receiver() {
+        let (socket, mut inbox) = EndpointInbox::pair::<1, 1>();
+        assert!(socket.offer(Udp(1)));
+        let Some(Udp(cursor)) = inbox.front_mut() else {
+            panic!()
+        };
+        *cursor += 1;
+        assert!(!socket.offer(Udp(3)));
+        assert!(socket.offer(Tcp(4)));
+        assert!(!socket.offer(Tcp(5)));
+        let mut adopted = inbox;
+        assert_eq!(adopted.pop(), Some(Udp(2)));
+        assert!(socket.offer(Udp(6)));
+        assert_eq!(adopted.pop(), Some(Tcp(4)));
+        assert_eq!(adopted.pop(), Some(Udp(6)));
+        assert!(socket.offer(Tcp(7)));
+        adopted.close();
+        assert_eq!(adopted.pop(), None);
+        assert!(!socket.offer(Udp(8)));
     }
 }

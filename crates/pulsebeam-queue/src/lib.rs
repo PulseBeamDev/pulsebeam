@@ -51,6 +51,11 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Stops producer admission without discarding already accepted values.
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
     /// Returns the next value, Empty, or Closed after closure and draining.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         self.prefetched

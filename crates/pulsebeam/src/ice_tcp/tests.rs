@@ -406,7 +406,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
                 .is_err()
         );
         let (accepted, _, _) = crate::control::application_only_test_connection_and_binding();
-        let mut transport = crate::participant::transport::RtcDriver::new(
+        let (mut transport, ingress) = crate::participant::transport::RtcDriver::new(
             accepted.into(),
             8,
             pulsebeam_runtime::time::Instant::now(),
@@ -414,7 +414,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
             tracing::Span::none(),
         );
         assert!(transport.bind_tcp_flow(flow));
-        assert!(transport.enqueue_tcp(packet));
+        assert!(ingress.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(packet)));
         // Removing an inbox item does not free its frame quota before RTC consumes it.
         assert!(
             sender
@@ -422,6 +422,11 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
                 .is_err()
         );
         transport.receive_pending(pulsebeam_runtime::time::Instant::now());
+        let queued = sender
+            .packet(route, b"deferred", ReceiveTime::now())
+            .unwrap();
+        assert!(ingress.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(queued)));
+        transport.disconnect();
         assert!(
             sender
                 .packet(route, b"released", ReceiveTime::now())

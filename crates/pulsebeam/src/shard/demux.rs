@@ -3,6 +3,7 @@ use slotmap::{DefaultKey as AliasKey, SlotMap};
 
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
+use crate::participant::transport::Ingress;
 use crate::route::{NodeTransportAddress, TransportRoute};
 
 use ahash::{HashMap, HashMapExt};
@@ -134,8 +135,14 @@ struct DemuxWork {
     cache_entries_examined: usize,
 }
 
+struct Installation {
+    address: NodeTransportAddress,
+    handle: ParticipantHandle,
+    input: Ingress,
+}
+
 pub struct Demuxer {
-    transports: Vec<Option<(NodeTransportAddress, ParticipantHandle)>>,
+    transports: Vec<Option<Installation>>,
     flows: HashMap<UdpFlow, AliasKey>,
     aliases: Aliases,
     global: Recency,
@@ -177,16 +184,22 @@ impl Demuxer {
         &self,
         address: NodeTransportAddress,
     ) -> Option<ParticipantHandle> {
-        match self.transports.get(address.route.index()) {
-            Some(Some((installed, handle))) if *installed == address => Some(*handle),
-            _ => None,
-        }
+        self.delivery(address).map(|(key, _)| key)
+    }
+
+    pub(super) fn delivery(
+        &self,
+        address: NodeTransportAddress,
+    ) -> Option<(ParticipantHandle, &Ingress)> {
+        let installed = self.transports.get(address.route.index())?.as_ref()?;
+        (installed.address == address).then_some((installed.handle, &installed.input))
     }
 
     pub(super) fn install_transport(
         &mut self,
         address: NodeTransportAddress,
         handle: ParticipantHandle,
+        input: Ingress,
     ) {
         let index = address.route.index();
         if index >= self.transports.len() {
@@ -197,7 +210,11 @@ impl Demuxer {
             debug_assert!(false, "transport slot must exist after resize");
             return;
         };
-        *slot = Some((address, handle));
+        *slot = Some(Installation {
+            address,
+            handle,
+            input,
+        });
     }
 
     pub(super) fn retire_transport(&mut self, address: NodeTransportAddress) {
@@ -205,7 +222,10 @@ impl Demuxer {
         let Some(slot) = self.transports.get_mut(address.route.index()) else {
             return;
         };
-        if slot.is_some_and(|(installed, _)| installed == address) {
+        if slot
+            .as_ref()
+            .is_some_and(|installed| installed.address == address)
+        {
             *slot = None;
         }
     }
@@ -421,11 +441,36 @@ mod tests {
         let replacement_handle = handles.insert(());
         let mut index = Demuxer::new();
 
-        index.install_transport(old_address, old_handle);
+        let (old, old_inbox) = crate::participant::transport::ingress();
+        index.install_transport(old_address, old_handle, old);
         assert_eq!(index.resolve_transport(old_address), Some(old_handle));
         assert_eq!(index.resolve_transport(replacement_address), None);
 
-        index.install_transport(replacement_address, replacement_handle);
+        let (next, mut inbox) = crate::participant::transport::ingress();
+        let stale = index.delivery(old_address).unwrap().1.clone();
+        drop(old_inbox);
+        index.install_transport(replacement_address, replacement_handle, next);
+        let mut packet = batch(src(5000), vec![1]);
+        packet.ecn = Some(net::Ecn::Ce);
+        let received_at = packet.received_at.monotonic;
+        let offer = || pulsebeam_runtime::rt::EndpointInput::Udp((packet.clone(), shard));
+        assert!(!stale.offer(offer()));
+        assert!(inbox.pop().is_none());
+        assert!(
+            index
+                .delivery(replacement_address)
+                .unwrap()
+                .1
+                .offer(offer())
+        );
+        let Some(pulsebeam_runtime::rt::EndpointInput::Udp((received, source))) = inbox.pop()
+        else {
+            panic!()
+        };
+        assert_eq!(source, shard);
+        assert_eq!(received.received_at.monotonic, received_at);
+        assert_eq!(received.ecn, packet.ecn);
+        assert_eq!(UdpFlow::from(&received), src(5000));
         assert_eq!(index.resolve_transport(old_address), None);
         index.retire_transport(old_address);
 

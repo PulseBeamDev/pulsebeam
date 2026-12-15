@@ -118,10 +118,6 @@ fn describe_shard_metrics() {
         "how long one shard loop iteration took"
     );
     metrics::describe_counter!(
-        "routing_drop",
-        "recoverable packet or topology drops by lane, stage, and origin"
-    );
-    metrics::describe_counter!(
         "fabric_rtp_branch_admissions",
         "Fabric RTP branches committed by their first successful bounded RTC enqueue"
     );

@@ -27,18 +27,6 @@ use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
 
-fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static str) {
-    metrics::counter!(
-        "routing_drop",
-        "lane" => lane,
-        "stage" => stage,
-        "origin" => origin
-    )
-    .increment(1);
-    #[cfg(feature = "sim")]
-    crate::sim_metrics::record_routing_drop(lane, stage, origin);
-}
-
 struct ShardNetworkEgress<'a> {
     udp: &'a mut GsoSendBatch,
 }
@@ -208,35 +196,47 @@ impl ShardCore {
         if route.address.shard() != self.execution.shard_id {
             return;
         }
-        let Some(key) = self.execution.socket.resolve_transport(route.address) else {
+        let Some((key, port)) = self.execution.socket.delivery(route.address) else {
             return;
         };
-        match event {
+        let (accepted, reply) = match event {
             TcpIngress::Adopt {
                 flow,
                 first_stun,
                 reply,
             } => {
-                let accepted = self.execution.bind_tcp_flow(key, *flow)
-                    && self
-                        .execution
-                        .registry
-                        .resolve_mut(key)
-                        .is_some_and(|participant| participant.enqueue_tcp(first_stun));
-                let _ = reply.send(accepted);
-            }
-            TcpIngress::Frame(packet) => {
-                if let Some(participant) = self.execution.registry.resolve_mut(key) {
-                    participant.enqueue_tcp(packet);
+                let port = port.clone();
+                if first_stun.route != route || !self.execution.bind_tcp_flow(key, *flow) {
+                    let _ = reply.send(false);
+                    return;
                 }
+                (
+                    port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(first_stun)),
+                    Some(reply),
+                )
             }
+            TcpIngress::Frame(packet) => (
+                port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(packet)),
+                None,
+            ),
             TcpIngress::Closed { .. } => {
                 if let Some(participant) = self.execution.registry.resolve_mut(key) {
                     participant.retire_tcp_flow(route);
                 }
+                return;
             }
+        };
+        if accepted {
+            self.execution.registry.wake_rtc(key);
+        } else {
+            if let Some(participant) = self.execution.registry.resolve_mut(key) {
+                participant.retire_tcp_flow(route);
+            }
+            metrics::counter!("participant_tcp_ingress_close", "reason" => "full").increment(1);
         }
-        self.execution.registry.wake_rtc(key);
+        if let Some(reply) = reply {
+            let _ = reply.send(accepted);
+        }
     }
 
     pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
@@ -1407,24 +1407,23 @@ impl ShardExecution {
         if address.shard() != self.shard_id {
             return;
         }
-        let Some(key) = self.socket.resolve_transport(address) else {
+        let Some((key, input)) = self.socket.delivery(address) else {
             return;
         };
+        let flow = (&batch).into();
+        if !input.offer(pulsebeam_runtime::rt::EndpointInput::Udp((
+            batch,
+            source_shard,
+        ))) {
+            metrics::counter!("participant_ingress_shed").increment(1);
+            return;
+        }
         if source_shard != self.shard_id {
-            // Learn the exact alias before steering moves this flow to its owner.
-            self.socket.learn((&batch).into(), address);
+            self.socket.learn(flow, address);
             metrics::counter!("shard_ingress_forwarded").increment(1);
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
         }
-        let Some(participant) = self.registry.resolve_mut(key) else {
-            record_routing_drop("transport", "runtime", "local");
-            return;
-        };
-        participant.input(crate::participant::ParticipantInput::Network {
-            batch,
-            source_shard,
-        });
         self.registry.wake_rtc(key);
     }
 
@@ -1671,8 +1670,8 @@ impl ShardExecution {
         {
             return false;
         }
-        let key = self.registry.insert(cfg, transport);
-        self.socket.install_transport(transport, key);
+        let (key, input) = self.registry.insert(cfg, transport);
+        self.socket.install_transport(transport, key, input);
         self.registry.wake_rtc(key);
         true
     }

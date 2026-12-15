@@ -1171,7 +1171,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         false,
     );
     let mut sink = MockParticipantSink::new();
-    let mut connection = Connection::new(config, ShardId::new(0), 8);
+    let mut connection = Connection::new(config, 8).0;
     pair.connect(&mut connection);
     assert!(
         connection

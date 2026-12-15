@@ -9,12 +9,14 @@ mod topic_tests;
 use crate::media::{Direction, MediaKind, Mid, Ssrc};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_rtc::{DataChannelEvent, DataMessage, Event};
-use pulsebeam_runtime::net::{self};
+#[cfg(test)]
+use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
 use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
+#[cfg(test)]
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_info};
@@ -137,19 +139,9 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
-    Network {
-        batch: net::RecvPacketBatch,
-        source_shard: crate::id::ShardId,
-    },
     Timeout(Instant),
-    PublicationCutoff {
-        reference: u64,
-        success: bool,
-    },
-    Authorization {
-        revision: u64,
-        expiry: Option<i64>,
-    },
+    PublicationCutoff { reference: u64, success: bool },
+    Authorization { revision: u64, expiry: Option<i64> },
 }
 
 impl ConnectionConfig {
@@ -283,7 +275,10 @@ pub(crate) enum DirectInput {
 }
 
 impl Connection {
-    pub fn new(mut cfg: ConnectionConfig, _shard_id: ShardId, udp_gso_size: usize) -> Self {
+    pub(crate) fn new(
+        mut cfg: ConnectionConfig,
+        udp_gso_size: usize,
+    ) -> (Self, super::transport::Ingress) {
         let rtc = cfg.rtc;
         let ctx = LogCtx {
             connection_id: cfg.connection_id,
@@ -292,14 +287,15 @@ impl Connection {
         let now = Instant::now();
         #[cfg(feature = "sim")]
         let sim_span = tracing::info_span!("peer", connection_id = %cfg.connection_id);
+        let (transport, ingress) = RtcDriver::new(
+            rtc,
+            udp_gso_size,
+            now,
+            #[cfg(feature = "sim")]
+            sim_span,
+        );
         let mut participant = Self {
-            transport: RtcDriver::new(
-                rtc,
-                udp_gso_size,
-                now,
-                #[cfg(feature = "sim")]
-                sim_span,
-            ),
+            transport,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),
@@ -340,7 +336,7 @@ impl Connection {
         for media in participant.negotiated.media_sections().to_vec() {
             participant.install_sdp_media(media);
         }
-        participant
+        (participant, ingress)
     }
 
     fn log_ctx(&self) -> LogCtx {
@@ -433,10 +429,6 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
-            ParticipantInput::Network {
-                batch,
-                source_shard,
-            } => self.on_ingress(batch, source_shard),
             ParticipantInput::Timeout(now) => self.on_timeout(now),
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
@@ -519,20 +511,12 @@ impl Connection {
         }
     }
 
-    fn on_ingress(&mut self, batch: net::RecvPacketBatch, source_shard: crate::id::ShardId) {
-        self.transport.enqueue_ingress(batch, source_shard);
-    }
-
     pub(crate) fn bind_tcp_flow(&mut self, flow: crate::ice_tcp::TcpFlow) -> bool {
         self.transport.bind_tcp_flow(flow)
     }
 
     pub(crate) fn retire_tcp_flow(&mut self, route: crate::ice_tcp::FlowRoute) {
         self.transport.retire_tcp_flow(route);
-    }
-
-    pub(crate) fn enqueue_tcp(&mut self, packet: crate::ice_tcp::TcpPacket) -> bool {
-        self.transport.enqueue_tcp(packet)
     }
 
     pub(crate) fn staged_handoff(
@@ -2152,7 +2136,7 @@ mod rtc_clock_tests {
                         media.len()
                     }
                 );
-                let mut connection = Connection::new(config, ShardId::new(0), 8);
+                let mut connection = Connection::new(config, 8).0;
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
@@ -2213,7 +2197,7 @@ mod rtc_clock_tests {
                 assert_eq!(valid.get(4..8), Some([0x21, 0x12, 0xa4, 0x42].as_slice()));
                 let mut invalid = valid.clone();
                 invalid.get_mut(20..).unwrap().fill(0);
-                let mut participant = Connection::new(
+                let (mut participant, ingress) = Connection::new(
                     ConnectionConfig {
                         scope: crate::entity::ProjectRoomKey::fixture(
                             entity::RoomId::new("route-proof").unwrap(),
@@ -2226,27 +2210,29 @@ mod rtc_clock_tests {
                         rtc: rtc.into(),
                         resources,
                     },
-                    ShardId::new(0),
                     8,
                 );
-                let input = |payload: &[u8], source_shard| ParticipantInput::Network {
-                    batch: net::RecvPacketBatch {
-                        src: remote,
-                        dst: local,
-                        buf: payload.to_vec(),
-                        stride: payload.len(),
-                        len: payload.len(),
-                        offset: 0,
-                        transport: net::Transport::Udp(net::UdpMode::Scalar),
-                        received_at,
-                        ecn: None,
-                    },
-                    source_shard,
+                let input = |payload: &[u8], source_shard| {
+                    pulsebeam_runtime::rt::EndpointInput::Udp((
+                        net::RecvPacketBatch {
+                            src: remote,
+                            dst: local,
+                            buf: payload.to_vec(),
+                            stride: payload.len(),
+                            len: payload.len(),
+                            offset: 0,
+                            transport: net::Transport::Udp(net::UdpMode::Scalar),
+                            received_at,
+                            ecn: None,
+                        },
+                        source_shard,
+                    ))
                 };
                 for _ in 1..super::super::transport::MAX_PENDING_INGRESS {
-                    participant.input(input(&invalid, ShardId::new(1)));
+                    assert!(ingress.offer(input(&invalid, ShardId::new(1))));
                 }
-                participant.input(input(&valid, ShardId::new(2)));
+                assert!(ingress.offer(input(&valid, ShardId::new(2))));
+                assert!(!ingress.offer(input(&valid, ShardId::new(3))));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
                 let mut next = participant.poll(now, &mut sink).unwrap();
                 assert!(sink.connected_calls.is_empty());
@@ -2275,7 +2261,7 @@ mod rtc_clock_tests {
         sender.try_send(unrelated).unwrap();
         let (controller, endpoint) = crate::control::native::handoff::pair(connection_id, sender);
         resources.native_handoff = Some(endpoint);
-        let mut participant = Connection::new(
+        let (mut participant, _) = Connection::new(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("native-overflow").unwrap(),
@@ -2288,7 +2274,6 @@ mod rtc_clock_tests {
                 rtc: rtc.into(),
                 resources,
             },
-            ShardId::new(0),
             8,
         );
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
@@ -2312,7 +2297,7 @@ mod rtc_clock_tests {
         let (rtc, mut resources, _) =
             crate::control::application_only_test_connection_and_binding();
         let (connection_id, _controller, _ready) = execution_handoff(&mut resources);
-        let mut participant = Connection::new(
+        let (mut participant, _) = Connection::new(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("grant-proof").unwrap(),
@@ -2327,7 +2312,6 @@ mod rtc_clock_tests {
                 rtc: rtc.into(),
                 resources,
             },
-            ShardId::new(0),
             8,
         );
         assert!(!participant.renewal_pending);
@@ -2492,7 +2476,7 @@ mod upstream_route_table_tests {
     fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {
         let participant_id = crate::entity::fixture_participant_id();
         let connection_id = entity::ConnectionId::new();
-        let mut connection = Connection::new(
+        let (mut connection, _) = Connection::new(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("late-rid").unwrap(),
@@ -2505,7 +2489,6 @@ mod upstream_route_table_tests {
                 rtc: crate::control::application_only_test_connection().into(),
                 resources: NegotiatedResources::empty_for_test(),
             },
-            ShardId::new(0),
             8,
         );
         let mid = Mid::from("video");

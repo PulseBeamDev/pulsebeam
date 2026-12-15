@@ -279,7 +279,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
     signaling.web_profiles(Vec::new());
     config.resources.native_handoff = Some(endpoint);
     let mut participant = NativeParticipant {
-        endpoint: Connection::new(config, ShardId::new(0), 8),
+        endpoint: Connection::new(config, 8).0,
         signaling,
         sources: BTreeMap::new(),
     };

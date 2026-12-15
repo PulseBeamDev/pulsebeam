@@ -107,7 +107,7 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-    ) -> ParticipantHandle {
+    ) -> (ParticipantHandle, crate::participant::transport::Ingress) {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
@@ -116,14 +116,14 @@ impl ParticipantRegistry {
                 .and_then(|endpoint| self.resolve_endpoint(endpoint))
                 .is_none()
         );
-        let connection = Connection::new(cfg, self.shard_id, self.max_gso_segments);
+        let (connection, port) = Connection::new(cfg, self.max_gso_segments);
         let handle = self.participants.insert(Box::new(ParticipantMeta {
             connection,
             ingress,
         }));
         self.index.install(connection_id, endpoint, handle);
         tracing::info!(%connection_id, "participant added to shard");
-        handle
+        (handle, port)
     }
 
     pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
@@ -218,7 +218,7 @@ mod tests {
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
-            let handle = registry.insert(
+            let (handle, _) = registry.insert(
                 ConnectionConfig {
                     scope,
                     participant_id: participant,

@@ -423,13 +423,6 @@ pub fn record_routing_work(name: &'static str, amount: usize) {
     });
 }
 
-pub fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static str) {
-    SAMPLES.with_borrow_mut(|s| {
-        let key = format!("routing_drop:{lane}:{stage}:{origin}");
-        *s.routing_counters.entry(key).or_default() += 1;
-    });
-}
-
 pub fn routing_counter(name: &'static str) -> u64 {
     SAMPLES.with_borrow(|s| s.routing_counters.get(name).copied().unwrap_or(0))
 }

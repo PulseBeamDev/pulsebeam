@@ -4,7 +4,7 @@ use crate::participant::event::test_utils::MockParticipantSink;
 
 #[test]
 fn unowned_topic_channels_cannot_create_routes() {
-    let mut connection = Connection::new(
+    let (mut connection, _) = Connection::new(
         ConnectionConfig {
             scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("topics").unwrap())
                 .into(),
@@ -15,7 +15,6 @@ fn unowned_topic_channels_cannot_create_routes() {
             rtc: crate::control::application_only_test_connection().into(),
             resources: NegotiatedResources::empty_for_test(),
         },
-        ShardId::new(0),
         8,
     );
     let mut sink = MockParticipantSink::new();

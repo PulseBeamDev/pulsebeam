@@ -189,7 +189,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
     };
     let (_upstream, track) =
         crate::track::new_layered_ssrcs(meta, vec![(encoding.primary, None)], Some(facts));
-    let mut owner = Connection::new(config, ShardId::new(0), 8);
+    let mut owner = Connection::new(config, 8).0;
     peer.connect(&mut owner);
     peer.send_resource(
         &mut owner,
