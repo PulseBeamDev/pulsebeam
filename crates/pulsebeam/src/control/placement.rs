@@ -13,7 +13,7 @@ use crate::{
     id::ShardId,
 };
 
-const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(1);
+pub(super) const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_secs(2);
 const HISTORY_WINDOWS: usize = 5;
 const PERSISTENCE: Duration = Duration::from_secs(10);

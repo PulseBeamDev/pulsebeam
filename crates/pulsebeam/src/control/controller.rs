@@ -874,15 +874,22 @@ impl ControllerActor {
         };
         let decision = execution.with_snapshot(|snapshot| {
             snapshot.and_then(|snapshot| {
-                self.placement.rebalance(
-                    pulsebeam_runtime::time::Instant::now(),
-                    snapshot,
-                    self.router.shard_count(),
-                )
+                self.placement
+                    .rebalance(
+                        pulsebeam_runtime::time::Instant::now(),
+                        snapshot,
+                        self.router.shard_count(),
+                    )
+                    .and_then(|movement| {
+                        Some((
+                            movement,
+                            snapshot.at.checked_add(placement::MAX_OBSERVATION_AGE)?,
+                        ))
+                    })
             })
         });
-        if let Some(movement) = decision {
-            match execution.try_move_service(movement.shard, movement.destination) {
+        if let Some((movement, adopt_by)) = decision {
+            match execution.try_move_service(movement.shard, movement.destination, adopt_by) {
                 Ok(migration) => self.migration = Some((movement, migration)),
                 Err(error) => {
                     self.placement.attempted(now);

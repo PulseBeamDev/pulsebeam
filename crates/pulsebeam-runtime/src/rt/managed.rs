@@ -27,10 +27,6 @@ pub struct ManagedIo {
     deadline: Option<Instant>,
     runnable_since: Option<Instant>,
     scheduling_wait: std::time::Duration,
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    fail_detach: bool,
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    fail_activations: usize,
 }
 
 impl ManagedIo {
@@ -45,10 +41,6 @@ impl ManagedIo {
             deadline: None,
             runnable_since: None,
             scheduling_wait: std::time::Duration::ZERO,
-            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-            fail_detach: false,
-            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-            fail_activations: 0,
         }
     }
 
@@ -121,24 +113,10 @@ impl ManagedIo {
 
     #[cfg(not(feature = "sim"))]
     fn detach(&mut self) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-        if std::mem::take(&mut self.fail_detach) {
-            return Err(io::Error::other("injected detach failure"));
-        }
         if self.primary.is_some() {
             return Err(io::Error::other("socket owners cannot move"));
         }
         self.timer = None;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "sim"))]
-    fn attach(&mut self) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-        if self.fail_activations > 0 {
-            self.fail_activations = self.fail_activations.saturating_sub(1);
-            return Err(io::Error::other("injected registration failure"));
-        }
         Ok(())
     }
 }
@@ -150,13 +128,6 @@ pub struct ManagedService<S> {
 }
 
 impl<S: Service> ManagedService<S> {
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(super) fn inject_failures(mut self, detach: bool, activations: usize) -> Self {
-        self.io.fail_detach = detach;
-        self.io.fail_activations = activations;
-        self
-    }
-
     pub fn new(service: S, socket: pulsebeam_udp::UdpSocket) -> Self {
         Self {
             service,
@@ -186,7 +157,6 @@ impl<S: Service> Future for ManagedService<S> {
 
 pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
-    fn attach(self: Pin<&mut Self>) -> io::Result<()>;
     fn kind(&self) -> ServiceKind;
     fn scheduling_wait(&self) -> std::time::Duration;
 }
@@ -195,9 +165,6 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
 impl<S: Service + Send> Transferable for ManagedService<S> {
     fn detach(self: Pin<&mut Self>) -> io::Result<()> {
         self.get_mut().io.detach()
-    }
-    fn attach(self: Pin<&mut Self>) -> io::Result<()> {
-        self.get_mut().io.attach()
     }
     fn kind(&self) -> ServiceKind {
         if self.io.primary.is_some() {

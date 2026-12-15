@@ -30,6 +30,7 @@ pub(super) async fn witness(
     endpoint: &str,
     certificate: &[u8],
     rtc_probe: impl Future<Output = Result<()>>,
+    relocate: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     const SOURCE: &str = "lite-source";
     const SINK: &str = "lite-sink";
@@ -120,9 +121,12 @@ pub(super) async fn witness(
     }
     let result = tx.await_result(camera.resource, 2).await?;
     ensure!(matches!(result.outcome, Some(Outcome::Retired(_))));
-    verify_byte_record(&mut tx, &mut rx, byte_source.scope, &byte_sink)
-        .await
-        .context("qualify the installed Lite byte route")?;
+    // Keep driving both packet pumps while the worker observation changes.
+    pulsebeam_runtime::try_join!(
+        verify_byte_record(&mut tx, &mut rx, byte_source.scope, &byte_sink),
+        relocate
+    )
+    .context("qualify the installed Lite byte route across handoff")?;
 
     tx.verify_owned_byte_publication().await?;
     let predecessor = rx.client.agent.snapshot().connection_id.clone();

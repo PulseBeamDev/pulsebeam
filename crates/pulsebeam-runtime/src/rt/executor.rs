@@ -90,23 +90,36 @@ impl MigrationHandle {
         }
     }
 
-    pub fn try_move_service(&self, id: usize, destination: usize) -> io::Result<Migration> {
+    /// Reserve both paths before departure. Only the destination may commit
+    /// the move, and only while the placement decision is still valid.
+    pub fn try_move_service(
+        &self,
+        id: usize,
+        destination: usize,
+        adopt_by: Instant,
+    ) -> io::Result<Migration> {
         let (reply, completed) = oneshot::channel();
         self.requests
             .try_send(Relocation {
                 id,
                 destination,
+                adopt_by,
                 reply,
             })
             .map_err(|_| io::Error::other("runtime relocation control unavailable"))?;
         Ok(Migration { completed })
     }
 
-    pub async fn move_service(&self, id: usize, destination: usize) -> io::Result<()> {
+    pub async fn move_service(
+        &self,
+        id: usize,
+        destination: usize,
+        adopt_by: Instant,
+    ) -> io::Result<()> {
         let mut observed = self.observed.clone();
         loop {
             observed.borrow_and_update();
-            let migration = self.try_move_service(id, destination)?;
+            let migration = self.try_move_service(id, destination, adopt_by)?;
             match migration.completed.await.map_err(io::Error::other)? {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     observed.changed().await.map_err(io::Error::other)?;
@@ -119,6 +132,7 @@ impl MigrationHandle {
 
 struct Relocation {
     id: usize,
+    adopt_by: Instant,
     destination: usize,
     reply: oneshot::Sender<io::Result<()>>,
 }
@@ -227,6 +241,7 @@ async fn run_local_services(
 
 struct MoveRequest {
     stamp: MoveStamp,
+    adopt_by: Instant,
     slot: OwnedSemaphorePermit,
     delivery: mpsc::OwnedPermit<Command>,
     rollback: mpsc::OwnedPermit<Command>,
@@ -242,7 +257,7 @@ type ServiceTransit = Transit<ServiceFuture, OwnedSemaphorePermit>;
 
 struct Arrival {
     owner: ServiceTransit,
-    rollback: Option<mpsc::OwnedPermit<Command>>,
+    rollback: Option<(Instant, mpsc::OwnedPermit<Command>)>,
 }
 
 enum Command {
@@ -262,6 +277,7 @@ enum Event {
     Snapshot(WorkerSnapshot),
     Moved(MoveStamp),
     Rejected(MoveStamp),
+    RolledBack(MoveStamp),
 }
 
 struct Resident {
@@ -400,25 +416,12 @@ async fn worker_loop(
                     let Some(owner) = departure.owner.depart(stamp, request.slot) else {
                         break Err(io::Error::other("departing owner does not match the move"));
                     };
-                    if let Err(error) = departure.result {
-                        let Some(mut owner) = owner.rollback() else {
-                            break Err(io::Error::other("invalid source restoration"));
-                        };
-                        if let Err(restore) = owner.future_mut().as_mut().attach() {
-                            break Err(io::Error::other(format!("source detach failed ({error}) and restoration failed: {restore}")));
-                        }
-                        let Some(owner) = owner.install(worker, true) else {
-                            break Err(io::Error::other("restored owner does not belong to the source"));
-                        };
-                        install(owner, &mut residents, &mut tasks, &shutdown);
-                        let _ = events.send(Event::Rejected(stamp)).await;
-                    } else {
-                        departed = Some(stamp);
-                        request.delivery.send(Command::Arrive(Arrival {
-                            owner,
-                            rollback: Some(request.rollback),
-                        }));
-                    }
+                    if let Err(error) = departure.result { break Err(error); }
+                    departed = Some(stamp);
+                    request.delivery.send(Command::Arrive(Arrival {
+                        owner,
+                        rollback: Some((request.adopt_by, request.rollback)),
+                    }));
                 } else {
                     departure.owner.retire();
                     if let Err(error) = departure.result { break Err(error); }
@@ -461,7 +464,7 @@ async fn worker_loop(
                         }
                     }
                 }
-                Some(Command::Arrive(mut arrival)) => {
+                Some(Command::Arrive(arrival)) => {
                     let stamp = arrival.owner.route();
                     let id = stamp.id;
                     let returning = arrival.owner.is_returning();
@@ -469,26 +472,22 @@ async fn worker_loop(
                         break Err(io::Error::other("invalid service handoff route"));
                     }
                     if residents.contains_key(&id) { break Err(io::Error::other("duplicate service owner at destination")); }
-                    match arrival.owner.future_mut().as_mut().attach() {
-                        Ok(()) => {
-                            let Some(owner) = arrival.owner.install(worker, true) else {
-                                break Err(io::Error::other("arrived owner does not belong to this worker"));
-                            };
-                            let event = if returning { Event::Rejected(stamp) } else { Event::Moved(stamp) };
-                            drop(arrival.rollback);
-                            if events.send(event).await.is_err() {
-                                break Err(io::Error::other("execution coordinator stopped during handoff"));
-                            }
-                            install(owner, &mut residents, &mut tasks, &shutdown);
-                        }
-                        Err(error) => {
-                            if let Some(rollback) = arrival.rollback {
-                                let Some(owner) = arrival.owner.rollback() else {
-                                    break Err(io::Error::other("service cannot roll back twice"));
-                                };
-                                rollback.send(Command::Arrive(Arrival { owner, rollback: None }));
-                            } else { break Err(io::Error::other(format!("service registration and rollback failed: {error}"))); }
-                        }
+                    if let Some((adopt_by, rollback)) = arrival.rollback
+                        && Instant::now() >= adopt_by
+                    {
+                        let Some(owner) = arrival.owner.rollback() else {
+                            break Err(io::Error::other("service cannot roll back twice"));
+                        };
+                        rollback.send(Command::Arrive(Arrival { owner, rollback: None }));
+                        continue;
+                    }
+                    let Some(owner) = arrival.owner.install(worker, true) else {
+                        break Err(io::Error::other("arrived owner does not belong to this worker"));
+                    };
+                    install(owner, &mut residents, &mut tasks, &shutdown);
+                    let event = if returning { Event::RolledBack(stamp) } else { Event::Moved(stamp) };
+                    if events.send(event).await.is_err() {
+                        break Err(io::Error::other("execution coordinator stopped during handoff"));
                     }
                 }
                 Some(Command::Move(request)) => {
@@ -905,6 +904,7 @@ fn request_move(
     source: usize,
     destination: usize,
     generation: u64,
+    adopt_by: Instant,
     commands: &[mpsc::Sender<Command>],
     slots: &[std::sync::Arc<Semaphore>],
 ) -> io::Result<()> {
@@ -932,6 +932,7 @@ fn request_move(
             destination,
             generation,
         },
+        adopt_by,
         slot,
         delivery,
         rollback,
@@ -958,7 +959,7 @@ async fn coordinate_execution(
             biased;
             _ = shutdown.cancelled() => return Ok(()),
             relocation = relocations.recv(), if !relocations.is_closed() => {
-                if let Some(Relocation {id, destination, reply}) = relocation {
+                if let Some(Relocation {id, destination, adopt_by, reply}) = relocation {
                     if pending.is_some() {
                         let _ = reply.send(Err(io::Error::other("a service move is already outstanding")));
                         continue;
@@ -984,7 +985,7 @@ async fn coordinate_execution(
                         let _ = reply.send(Err(io::Error::other("migration generation exhausted")));
                         continue;
                     };
-                    match request_move(id, source, destination, generation, &commands, &slots) {
+                    match request_move(id, source, destination, generation, adopt_by, &commands, &slots) {
                         Ok(()) => {
                             pending = Some(Pending { stamp: MoveStamp { id, source, destination, generation }, reply });
                             observations.send_replace(None);
@@ -1017,10 +1018,13 @@ async fn coordinate_execution(
                     let _ = move_request.reply.send(Ok(()));
                     metrics::counter!("runtime_shard_moves").increment(1);
                 }
-                Some(Event::Rejected(stamp)) => {
+                Some(event @ (Event::Rejected(stamp) | Event::RolledBack(stamp))) => {
                     if !pending.as_ref().is_some_and(|request| matches_move(request.stamp, stamp)) { continue; }
                     if let Some(request) = pending.take() {
-                        let _ = request.reply.send(Err(io::Error::other("service relocation rejected or rolled back")));
+                        let error = if matches!(event, Event::RolledBack(_)) {
+                            io::Error::new(io::ErrorKind::TimedOut, "service returned to source after adoption deadline")
+                        } else { io::Error::other("service relocation rejected") };
+                        let _ = request.reply.send(Err(error));
                     }
                     snapshots.clear();
                     observations.send_replace(None);

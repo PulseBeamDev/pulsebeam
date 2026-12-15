@@ -23,7 +23,7 @@ if __name__ == "__main__":
         exec_checks=(
             "MoveStamp::clone", "next_generation", "matches_move", "accepts_move",
             "Runnable::initial", "Runnable::stamp", "Runnable::future", "Runnable::future_mut",
-            "Runnable::depart", "Runnable::retire", "Transit::route", "Transit::future_mut",
+            "Runnable::depart", "Runnable::retire", "Transit::route",
             "Transit::rollback", "Transit::target", "Transit::is_returning",
         ),
         source_attributes=("#[derive(Clone, Copy)]",),
@@ -34,5 +34,5 @@ if __name__ == "__main__":
         trust=("executor reserves each enqueued start identity before awaiting acknowledgement",
                "the start factory supplies the sole pinned future and its owned slot",
                "mailbox consumes the sent owner; failed send drops it",
-               "attach/detach report actual native registration outcome; drop stops polling"),
+               "the worker validates destination and adoption deadline before install; drop stops polling"),
     ), fragments=(BOOTSTRAP,), compose=compose)

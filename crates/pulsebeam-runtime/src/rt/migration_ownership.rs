@@ -110,12 +110,6 @@ impl<F, P> Transit<F, P> {
         self.route
     }
 
-    pub fn future_mut(&mut self) -> (future: &mut F)
-        ensures final(self).route_spec() == old(self).route_spec(), final(self).legs() == old(self).legs(),
-    {
-        &mut self.future
-    }
-
     // Consumes the outbound token and releases the unused destination slot.
     // A return leg cannot be rolled back again.
     pub fn rollback(self) -> (returning: Option<Self>)

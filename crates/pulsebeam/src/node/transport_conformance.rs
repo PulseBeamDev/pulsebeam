@@ -616,6 +616,40 @@ async fn connect_data(
     })
 }
 
+async fn move_and_rollback(
+    control: &pulsebeam_runtime::rt::MigrationHandle,
+    (id, source): (usize, usize),
+) -> Result<()> {
+    let destination = 1 - source;
+    let observed = |snapshot: &pulsebeam_runtime::rt::ExecutionSnapshot| {
+        snapshot.workers.iter().find_map(|worker| {
+            worker
+                .services
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (worker.worker, s.generation))
+        })
+    };
+    let expired = control
+        .move_service(id, destination, Instant::now())
+        .await
+        .err()
+        .context("expired placement was adopted")?;
+    ensure!(expired.kind() == std::io::ErrorKind::TimedOut);
+    ensure!(control.wait_for_snapshot(observed).await? == (source, 1));
+    control
+        .move_service(id, destination, Instant::now() + DELIVERY)
+        .await?;
+    ensure!(control.wait_for_snapshot(observed).await? == (destination, 2));
+    tracing::info!(
+        id,
+        source,
+        destination,
+        "rolled back then adopted the same live service"
+    );
+    Ok(())
+}
+
 async fn witness(
     a: &Agent,
     b: &Agent,
@@ -662,7 +696,18 @@ async fn witness(
                 data_a.sender.send(PROBE.to_vec()).await?;
                 received(&data_b.receiver, sender_a, PROBE).await
             };
-            Box::pin(lite::witness(endpoint, certificate.as_ref(), rtc_probe)).await?;
+            let (handle, rtc) = active.as_ref().context("missing live endpoint observations")?;
+            let relocate = async {
+                let lite = handle.wait_for_snapshot(|snapshot| {
+                    snapshot.workers.iter().flat_map(|worker| {
+                        worker.services.iter().map(move |service| (worker.worker, service))
+                    }).find(|(_, service)| service.kind == pulsebeam_runtime::rt::ServiceKind::Endpoint
+                        && !rtc.iter().any(|(id, _)| *id == service.id))
+                    .map(|(worker, service)| (service.id, worker))
+                }).await?;
+                move_and_rollback(handle, lite).await
+            };
+            Box::pin(lite::witness(endpoint, certificate.as_ref(), rtc_probe, relocate)).await?;
         }
         let lossy = if matches!(candidate, DataWitness::LiveUdp { .. }) {
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
@@ -682,15 +727,9 @@ async fn witness(
             let during_b = b"IPv6 application delivery during endpoint handoff";
             pulsebeam_runtime::try_join!(
                 async {
-                    for (id, source) in &endpoints {
-                        let destination = 1 - source;
-                        migration.move_service(*id, destination).await.context("move live endpoint")?;
-                        tracing::info!(?protocol, id, destination, "completed endpoint move");
+                    for endpoint in endpoints {
+                        move_and_rollback(migration, endpoint).await?;
                     }
-                    migration.wait_for_snapshot(|snapshot| endpoints.iter().all(|&(id, source)| {
-                        snapshot.workers.iter().any(|worker| worker.worker != source
-                            && worker.services.iter().any(|s| s.id == id && s.generation == 1))
-                    }).then_some(())).await?;
                     anyhow::Ok(())
                 },
                 async {

@@ -77,9 +77,9 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     blocked.try_send(Command::Snapshot(0)).unwrap();
     let commands = [source.clone(), blocked.clone()];
     let slots = [source_slots.clone(), dest_slots.clone()];
-    assert!(request_move(7, 0, 1, 1, &commands, &slots).is_err());
+    assert!(request_move(7, 0, 1, 1, Instant::now(), &commands, &slots).is_err());
     drop(blocked_receiver);
-    assert!(request_move(7, 0, 1, 1, &commands, &slots).is_err());
+    assert!(request_move(7, 0, 1, 1, Instant::now(), &commands, &slots).is_err());
     send.send(8).await.unwrap();
     assert_eq!(reports.recv().await.unwrap(), (address, 8));
     assert_eq!(dest_slots.available_permits(), 2);
@@ -88,6 +88,7 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     let rollback = source.clone().try_reserve_owned().unwrap();
     source
         .send(Command::Move(MoveRequest {
+            adopt_by: Instant::now() + Duration::from_secs(10),
             stamp: MoveStamp {
                 id: 7,
                 source: 0,
@@ -102,6 +103,7 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
         .unwrap();
     source
         .send(Command::Move(MoveRequest {
+            adopt_by: Instant::now() + Duration::from_secs(10),
             stamp: MoveStamp {
                 id: 7,
                 source: 0,
@@ -136,6 +138,7 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     assert_eq!(source_slots.available_permits(), 2);
     destination
         .send(Command::Move(MoveRequest {
+            adopt_by: Instant::now() + Duration::from_secs(10),
             stamp: MoveStamp {
                 id: 7,
                 source: 1,
@@ -183,6 +186,7 @@ async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
     let rollback = source.clone().try_reserve_owned().unwrap();
     source
         .send(Command::Move(MoveRequest {
+            adopt_by: Instant::now() + Duration::from_secs(10),
             stamp: MoveStamp {
                 id: 100,
                 source: 0,
@@ -204,76 +208,122 @@ async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
-    for (fail_detach, fail_activations, fatal) in
-        [(true, 0, false), (false, 1, false), (false, 2, true)]
-    {
+async fn adoption_and_rollback_resume_prefetch_due_timer_and_fenced_writer() {
+    use crate::rt::{EndpointInbox, EndpointInput, EndpointWake, EndpointWrites, FrameReceipt};
+    struct Busy {
+        wake: EndpointWake,
+        inbox: EndpointInbox<u8, u8>,
+        writes: EndpointWrites<u8, u8>,
+        deadline: Instant,
+        parked: Option<oneshot::Sender<()>>,
+        resumed: Option<oneshot::Sender<()>>,
+    }
+    impl Service for Busy {
+        const KIND: ServiceKind = ServiceKind::Endpoint;
+        fn poll_service(
+            &mut self,
+            io: &mut ManagedIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(parked) = self.parked.take() {
+                assert!(matches!(
+                    self.inbox.front_mut(),
+                    Some(EndpointInput::Udp(1))
+                ));
+                self.wake.take();
+                assert!(self.wake.poll(cx).is_pending());
+                assert!(io.poll_deadline(cx, Some(self.deadline)).is_pending());
+                assert!(!self.writes.poll(cx, |_| false, |_, _| unreachable!()));
+                parked.send(()).unwrap();
+            } else if let Some(resumed) = self.resumed.take() {
+                assert!(io.poll_deadline(cx, Some(self.deadline)).is_ready());
+                assert!(matches!(self.inbox.pop(), Some(EndpointInput::Udp(1))));
+                assert!(matches!(self.inbox.pop(), Some(EndpointInput::Tcp(2))));
+                assert!(self.inbox.pop().is_none());
+                assert!(self.writes.poll(
+                    cx,
+                    |_| false,
+                    |ticket, sent| assert_eq!((ticket, sent), (8, true))
+                ));
+                resumed.send(()).unwrap();
+            }
+            Poll::Pending
+        }
+    }
+
+    for expires in [false, true] {
         let shutdown = CancellationToken::new();
         let (events, mut completed) = mpsc::channel(8);
         let (source, source_rx) = mpsc::channel(8);
-        let (destination, destination_rx) = mpsc::channel(8);
+        let (destination, mut destination_rx) = mpsc::channel(8);
         let source_task = tokio::spawn(worker_loop(0, source_rx, events.clone(), shutdown.clone()));
-        let dest_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown.clone()));
-        let source_slots = Arc::new(Semaphore::new(2));
-        let dest_slots = Arc::new(Semaphore::new(2));
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let (send, inbox) = mpsc::channel(8);
-        let (observed, mut reports) = mpsc::unbounded_channel();
-        let drop_counter = dropped.clone();
-        let deadline = Instant::now() + Duration::from_secs(3600);
-        let (ready, started) = oneshot::channel();
+        let slots = Arc::new(Semaphore::new(2));
+        let (wake, input) = EndpointWake::pair();
+        let (port, inbox) = EndpointInbox::pair::<1, 1>(input);
+        assert!(port.offer(EndpointInput::Udp(1)));
+        let mut writes = EndpointWrites::default();
+        let (_release, drained) = oneshot::channel();
+        writes.track_flow_socket(3, drained, || {});
+        let (writer, receipt) = FrameReceipt::channel();
+        assert!(writes.track_flow_frame(3, 8, receipt));
+        let (cutoff, mut fenced) = oneshot::channel();
+        writes.fence_frame(|_, _| true, cutoff);
+        let (parked, ready) = oneshot::channel();
+        let (resumed, done) = oneshot::channel();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let service = Busy {
+            wake,
+            inbox,
+            writes,
+            deadline,
+            parked: Some(parked),
+            resumed: Some(resumed),
+        };
         source
             .send(Command::Start {
-                id: 0,
-                ready: Some(ready),
-                slot: source_slots.clone().try_acquire_owned().unwrap(),
-                factory: Box::new(move || {
-                    Ok(Box::pin(
-                        ManagedService::without_socket(Probe {
-                            inbox,
-                            observed,
-                            dropped: drop_counter,
-                            deadline,
-                            timer_fired: false,
-                        })
-                        .inject_failures(fail_detach, fail_activations),
-                    ))
-                }),
+                id: SCOPED_ID_START,
+                ready: None,
+                slot: slots.clone().try_acquire_owned().unwrap(),
+                factory: Box::new(move || Ok(Box::pin(ManagedService::without_socket(service)))),
             })
             .await
             .unwrap();
-        started.await.unwrap().unwrap();
-        send.send(1).await.unwrap();
-        let (address, _) = reports.recv().await.unwrap();
-        source
-            .send(Command::Move(MoveRequest {
-                stamp: MoveStamp {
-                    id: 0,
-                    source: 0,
-                    destination: 1,
-                    generation: 1,
-                },
-                slot: dest_slots.clone().try_acquire_owned().unwrap(),
-                delivery: destination.clone().try_reserve_owned().unwrap(),
-                rollback: source.clone().try_reserve_owned().unwrap(),
-            }))
-            .await
-            .unwrap();
-        if fatal {
-            shutdown.cancelled().await;
-        } else {
-            assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
-            assert!(!shutdown.is_cancelled());
-            send.send(2).await.unwrap();
-            assert_eq!(reports.recv().await.unwrap(), (address, 2));
-            assert_eq!(dest_slots.available_permits(), 2);
-        }
+        ready.await.unwrap();
+        request_move(
+            SCOPED_ID_START,
+            0,
+            1,
+            1,
+            deadline + Duration::from_millis(1),
+            &[source.clone(), destination.clone()],
+            &[slots.clone(), slots.clone()],
+        )
+        .unwrap();
+        let handoff = destination_rx.recv().await.unwrap();
+        assert!(!port.offer(EndpointInput::Udp(9)));
+        assert!(port.offer(EndpointInput::Tcp(2)));
+        assert!(!port.offer(EndpointInput::Tcp(9)));
+        writer.finish(true);
+        tokio::time::advance(Duration::from_millis(if expires { 11 } else { 10 })).await;
+        assert!(matches!(
+            fenced.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        destination.send(handoff).await.unwrap();
+        let dest_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown.clone()));
+        let event = completed.recv().await.unwrap();
+        assert!(matches!(
+            (expires, event),
+            (false, Event::Moved(_)) | (true, Event::RolledBack(_))
+        ));
+        done.await.unwrap();
+        fenced.await.unwrap();
+        assert_eq!(slots.available_permits(), 1);
         shutdown.cancel();
-        assert_eq!(source_task.await.unwrap().is_err(), fatal);
+        source_task.await.unwrap().unwrap();
         dest_task.await.unwrap().unwrap();
-        assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(source_slots.available_permits(), 2);
-        assert_eq!(dest_slots.available_permits(), 2);
+        assert_eq!(slots.available_permits(), 2);
+        assert!(port.is_closed());
     }
 }
 
@@ -313,6 +363,7 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     reports.recv().await.unwrap();
     source
         .send(Command::Move(MoveRequest {
+            adopt_by: Instant::now() + Duration::from_secs(10),
             stamp: MoveStamp {
                 id: 0,
                 source: 0,
@@ -505,9 +556,16 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
             tokio::time::advance(SAMPLE_INTERVAL).await;
         }
     }
-    assert!(handle.move_service(0, 1).await.is_err());
+    assert!(
+        handle
+            .move_service(0, 1, Instant::now() + Duration::from_secs(1))
+            .await
+            .is_err()
+    );
     assert!(source_rx.try_recv().is_err());
-    let mut migration = handle.try_move_service(1, 1).unwrap();
+    let mut migration = handle
+        .try_move_service(1, 1, Instant::now() + Duration::from_secs(1))
+        .unwrap();
     assert!(!migration.try_complete().unwrap());
     let Some(Command::Move(request)) = source_rx.recv().await else {
         panic!("missing explicit move");
@@ -641,7 +699,10 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         control.wait_for_snapshot(locate).await.unwrap(),
         (1, ServiceKind::Endpoint, 0)
     );
-    control.move_service(id, 0).await.unwrap();
+    control
+        .move_service(id, 0, Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
     sample().await;
     assert_eq!(
         control.wait_for_snapshot(locate).await.unwrap(),
@@ -669,7 +730,11 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         .unwrap();
     assert_ne!(replacement, id);
     assert_eq!(
-        control.move_service(id, 0).await.unwrap_err().kind(),
+        control
+            .move_service(id, 0, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::NotFound
     );
     stop.send(()).unwrap();
