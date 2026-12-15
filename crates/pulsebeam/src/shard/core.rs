@@ -976,49 +976,39 @@ impl ShardExecution {
         ingress: crate::rtp::fabric_ingress::RtpIngress,
     ) -> Option<(FabricSourceHandle, crate::fabric::Source)> {
         let emission = ingress.emission();
-        let primary = ingress.primary_ssrc();
-        let refresh = ingress.refreshable();
-        let repair = ingress.repairable();
-        if self.runtime.fabric.is_none() || !self.fabric_io_authorized(publisher) {
+        let encoding = ingress.source_encoding()?;
+        let owner = self.registry.resolve_mut(publisher)?;
+        if !owner.fabric_io_authorized() {
             return None;
         }
-        let encoding = ingress.source_encoding()?;
+        let now = Instant::now();
+        let reference = self
+            .global_clock
+            .as_mut()
+            .and_then(|clock| clock.now(now))
+            .map(|estimate| (now, estimate));
+        let refresh = ingress.refreshable();
+        let repair = ingress.repairable();
+        let measure = emission.selects_dd_encoding();
+        let (signal, inbox) = (refresh || measure || repair)
+            .then(|| {
+                crate::fabric::RefreshInbox::channel(owner.wake.clone(), refresh, measure, repair)
+            })
+            .unzip();
         let source =
             self.runtime
                 .install_fabric_source(track, publisher, emission, Some(encoding))?;
-        if !self.attach_fabric_ingress(source, publisher, ingress) {
-            self.runtime.retire_fabric_source(source);
-            return None;
-        }
-        if let Some(owner) = self.registry.resolve_mut(publisher) {
-            let measure = emission.selects_dd_encoding();
-            let (signal, inbox) = (refresh || measure || repair)
-                .then(|| {
-                    crate::fabric::RefreshInbox::channel(
-                        owner.wake.clone(),
-                        refresh,
-                        measure,
-                        repair,
-                    )
-                })
-                .unzip();
-            if self
-                .runtime
+        if let Some(port) =
+            self.runtime
                 .attach_direct_publisher(source, owner.authorization_expiry(), signal)
-                .is_some()
-                && let Some(inbox) = inbox
-            {
-                owner.bind_direct_refresh(primary, inbox);
+        {
+            let installed = port.source().clone();
+            if owner.attach_fabric_media_source(port, inbox, ingress, source, reference) {
+                return Some((source, installed));
             }
         }
-        let Some(installed) = self.runtime.direct_source(source) else {
-            if let Some(owner) = self.registry.resolve_mut(publisher) {
-                owner.detach_fabric_media_source(source);
-            }
-            self.runtime.retire_fabric_source(source);
-            return None;
-        };
-        Some((source, installed))
+        self.runtime.retire_fabric_source(source);
+        None
     }
 
     #[cfg(test)]
@@ -1039,26 +1029,6 @@ impl ShardExecution {
         });
         self.runtime
             .install_fabric_source(track, publisher, emission, encoding)
-    }
-
-    fn attach_fabric_ingress(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
-    ) -> bool {
-        let Some(publication) = self.runtime.local_fabric_publication(source, publisher) else {
-            return false;
-        };
-        let now = Instant::now();
-        let reference = self
-            .global_clock
-            .as_mut()
-            .and_then(|clock| clock.now(now))
-            .map(|estimate| (now, estimate));
-        self.registry.resolve_mut(publisher).is_some_and(|owner| {
-            owner.attach_fabric_media_source(publication, ingress, source, reference)
-        })
     }
 
     fn complete_fabric_publisher_stage(
@@ -1508,7 +1478,7 @@ impl ShardExecution {
             handle: key,
         };
         let refresh_deadline = participant.poll_direct_refreshes(now);
-        let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
+        let mut sink = self.pipeline.participant_sink(who);
         sink.media_clock = self.global_clock.as_mut();
         let direct_deadline = participant.drain_direct_rtp(now);
         let deadline = participant

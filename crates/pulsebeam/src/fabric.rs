@@ -472,7 +472,7 @@ impl Import {
     // A transit permit may share execution but never the viewer's playout,
     // receipt history or refresh target.
     pub(crate) fn independent(&self, initial_sequence: Option<u16>) -> Option<Self> {
-        let source = &self.1.source.0;
+        let source = &self.1.input.source.0;
         let publisher =
             self.0
                 .imported_publisher(source.emission, source.upstream?, initial_sequence)?;
@@ -488,16 +488,16 @@ impl Import {
         parent: pulsebeam_link::BindingId,
     ) -> oneshot::Receiver<Option<Projection>> {
         let (reply, receipt) = oneshot::channel();
-        let _ = self
-            .0
-            .lifecycle
-            .queue
-            .try_send(Change::Sample(self.1.source.0.key, parent, reply));
+        let _ = self.0.lifecycle.queue.try_send(Change::Sample(
+            self.1.input.source.0.key,
+            parent,
+            reply,
+        ));
         receipt
     }
 
     pub(crate) fn refresh(&self) -> Option<&crate::link::wan_host::RefreshPort> {
-        match &self.publisher().source.0.refresh {
+        match &self.publisher().input.source.0.refresh {
             Some(RefreshSignal::Link(port)) => Some(port),
             _ => None,
         }
@@ -562,21 +562,23 @@ impl PublicationActor {
             return None;
         }
         Some(Publisher {
-            source: Source(Arc::new(Origin {
-                key: scope.gate.fabric.allocate()?,
-                exports: AtomicUsize::new(0),
-                publication: self.publication,
-                emission,
-                upstream,
-                initial_sequence,
-                packet_budget,
-                expiry,
-                refresh,
-                gate: Gate::new(scope.gate.fabric.clone()),
-                scope: scope.clone(),
-                lifecycle: Arc::downgrade(&self.lifecycle),
-            })),
-            ingress: self.ingress.clone(),
+            input: PublishPort {
+                source: Source(Arc::new(Origin {
+                    key: scope.gate.fabric.allocate()?,
+                    exports: AtomicUsize::new(0),
+                    publication: self.publication,
+                    emission,
+                    upstream,
+                    initial_sequence,
+                    packet_budget,
+                    expiry,
+                    refresh,
+                    gate: Gate::new(scope.gate.fabric.clone()),
+                    scope: scope.clone(),
+                    lifecycle: Arc::downgrade(&self.lifecycle),
+                })),
+                ingress: self.ingress.clone(),
+            },
             lifecycle: self.lifecycle.clone(),
         })
     }
@@ -595,36 +597,56 @@ impl Drop for PublicationActor {
     reason = "the unique encoding owner issues retirement on drop"
 )]
 pub(crate) struct Publisher {
-    source: Source,
-    ingress: Sender<Ingress>,
+    input: PublishPort,
     lifecycle: Arc<LifecycleSender>,
 }
 
-impl Publisher {
+/// Submission only. Dropping the publisher fences every outstanding port.
+#[derive(Clone)]
+pub(crate) struct PublishPort {
+    source: Source,
+    ingress: Sender<Ingress>,
+}
+
+impl PublishPort {
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_live()
             && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
-            && self.emission().accepts(&packet.image)
+            && self.source.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self.ingress.try_send(Ingress { slot, packet });
         }
     }
+}
+
+impl Publisher {
+    pub(crate) fn input(&self) -> PublishPort {
+        self.input.clone()
+    }
+
+    pub(crate) fn publish(&self, packet: SharedPacket) {
+        self.input.publish(packet);
+    }
 
     pub(crate) fn emission(&self) -> Emission {
-        self.source.emission()
+        self.input.source.emission()
     }
 
     pub(crate) fn source(&self) -> Source {
-        self.source.clone()
+        self.input.source.clone()
     }
 }
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        self.source.0.gate.close();
+        self.input.source.0.gate.close();
         self.lifecycle
-            .retire(Change::RetireSource(self.source.0.key));
+            .retire(Change::RetireSource(self.input.source.0.key));
     }
 }
 

@@ -24,11 +24,6 @@ pub(crate) trait ParticipantSink {
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn exit(&mut self);
 
-    fn publish_fabric_media(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        packet: crate::fabric::SharedPacket,
-    ) -> Result<(), crate::fabric::Rejection>;
     fn media_clock(&mut self) -> Option<&mut crate::clock::reference::ShardClock> {
         None
     }
@@ -62,7 +57,6 @@ pub mod test_utils {
         pub owned_subscriptions: Vec<(u64, PublicationKey, bool)>,
         pub owned_unsubscribes: Vec<u64>,
         pub exit_count: usize,
-        pub fabric_media: Vec<(crate::shard::router::FabricSourceHandle, usize)>,
         pub fabric_publications: Vec<(crate::control::native::Preparation, PublicationKey)>,
     }
 
@@ -122,16 +116,6 @@ pub mod test_utils {
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);
-        }
-
-        fn publish_fabric_media(
-            &mut self,
-            source: crate::shard::router::FabricSourceHandle,
-            packet: crate::fabric::SharedPacket,
-        ) -> Result<(), crate::fabric::Rejection> {
-            self.fabric_media
-                .push((source, packet.image.payload().len()));
-            Ok(())
         }
 
         fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {

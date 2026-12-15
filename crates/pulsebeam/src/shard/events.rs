@@ -87,19 +87,8 @@ impl EventPipeline {
             connection_id: who.connection_id,
             key: who.handle,
             pipeline: self,
-            runtime: None,
             media_clock: None,
         }
-    }
-
-    pub(super) fn polling_sink<'a>(
-        &'a mut self,
-        who: ParticipantBinding,
-        runtime: &'a mut super::router::ShardRuntime,
-    ) -> PipelineSinkRef<'a> {
-        let mut sink = self.participant_sink(who);
-        sink.runtime = Some(runtime);
-        sink
     }
 
     pub(super) fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
@@ -129,7 +118,6 @@ pub struct PipelineSinkRef<'a> {
     connection_id: ConnectionId,
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
-    runtime: Option<&'a mut super::router::ShardRuntime>,
     pub(super) media_clock: Option<&'a mut crate::clock::reference::ShardClock>,
 }
 
@@ -260,17 +248,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
                     connection_id: self.connection_id,
                 },
             ));
-    }
-
-    fn publish_fabric_media(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        packet: crate::fabric::SharedPacket,
-    ) -> Result<(), crate::fabric::Rejection> {
-        self.runtime
-            .as_ref()
-            .ok_or(crate::fabric::Rejection::Binding)?
-            .publish_media(source, self.key, packet)
     }
 
     fn stage_local_rtp_receiver(&mut self, reference: u64) {

@@ -1211,22 +1211,37 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     let ingress = ingress.unwrap();
     assert_eq!(qualified.primary_ssrc(), ingress.primary_ssrc());
     let source = FabricSourceHandle::allocate().unwrap();
-    assert!(connection.attach_fabric_media_source(publication_id, ingress, source, None));
+    let (control, actor, driver) = crate::fabric::Control::fixture(publication_id);
+    let publisher = actor.publisher(ingress.emission(), None, None).unwrap();
+    let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let viewer = crate::entity::ConnectionId::new();
+    let (port, mut subscriber) = control.subscriber(viewer, None).unwrap();
+    let _installed = control
+        .try_install(
+            &publisher.source(),
+            &port,
+            crate::route::fabric::subscriber::Subscriber::new(viewer, publication_id),
+        )
+        .unwrap();
+    assert!(connection.attach_fabric_media_source(publisher.input(), None, ingress, source, None));
+    crate::fabric::turn(&mut driver);
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
-    for _ in 0..200 {
-        pair.step_with_sink(&mut connection, None, &mut sink);
-        if !sink.fabric_media.is_empty() {
-            break;
-        }
-    }
-    assert_eq!(sink.fabric_media, [(source, 3)]);
+    let received = (0..200)
+        .find_map(|_| {
+            pair.step_with_sink(&mut connection, None, &mut sink);
+            crate::fabric::turn(&mut driver);
+            subscriber.try_receive()
+        })
+        .unwrap();
+    assert_eq!(received.packet.image.payload(), &[0xf8, 0xff, 0xfe]);
     connection.fence_fabric_media(source);
     assert!(!connection.fabric_source_authorized(source));
     write(&mut pair, 80, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
     }
-    assert_eq!(sink.fabric_media, [(source, 3)]);
+    crate::fabric::turn(&mut driver);
+    assert!(subscriber.try_receive().is_none());
 }
 
 async fn drive_publication_at(

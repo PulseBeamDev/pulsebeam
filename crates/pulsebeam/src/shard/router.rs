@@ -1,4 +1,4 @@
-use crate::fabric::{Emission, MAX_BRANCHES, Rejection};
+use crate::fabric::{Emission, MAX_BRANCHES};
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
@@ -333,7 +333,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<crate::fabric::RefreshSignal>,
-    ) -> Option<()> {
+    ) -> Option<crate::fabric::PublishPort> {
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.direct_publisher.is_some() {
             return None;
@@ -344,7 +344,10 @@ impl ShardRuntime {
         bound.direct_publisher = track
             .publication_actor(control)?
             .publisher(emission, expiry, refresh);
-        bound.direct_publisher.as_ref().map(|_| ())
+        bound
+            .direct_publisher
+            .as_ref()
+            .map(crate::fabric::Publisher::input)
     }
 
     pub(super) fn direct_data_publisher(
@@ -650,22 +653,6 @@ impl ShardRuntime {
             .emission
             .selects_dd_encoding()
             .then_some((source.track, source.encoding?))
-    }
-
-    pub(super) fn publish_media(
-        &self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        packet: crate::fabric::SharedPacket,
-    ) -> Result<(), Rejection> {
-        let actor = self
-            .fabric_sources
-            .get(&source)
-            .filter(|bound| bound.ingress.publisher() == Some(publisher))
-            .and_then(|bound| bound.direct_publisher.as_ref())
-            .ok_or(Rejection::Binding)?;
-        actor.publish(packet);
-        Ok(())
     }
 
     pub(super) fn publisher_primary(&self, source: FabricSourceHandle) -> Option<u32> {
