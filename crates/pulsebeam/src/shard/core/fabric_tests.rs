@@ -357,7 +357,7 @@ impl DirectRtpFixture {
         let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
         origin.with_sink().0.fabric = Some(control.clone());
-        execution.runtime.fabric = Some(control);
+        execution.registry.resolve_mut(receiver).unwrap().fabric = Some(control);
         let owner = origin
             .execution
             .registry
@@ -417,7 +417,7 @@ impl DirectRtpFixture {
     pub(crate) fn install_import(
         &mut self,
     ) -> (crate::fabric::PublicationActor, crate::fabric::Publisher) {
-        let fabric = self.execution.runtime.fabric.as_mut().unwrap();
+        let mut fabric = self.receiver().fabric.clone().unwrap();
         let mut launched = fabric.capture_publication_actor();
         let actor = fabric.publication_actor(self.publication, None).unwrap();
         let publisher = actor.publisher(self.source.emission(), None, None).unwrap();
@@ -684,8 +684,7 @@ pub(crate) struct FabricRtpFixture {
 impl FabricRtpFixture {
     pub(crate) fn set_fabric(&mut self, fabric: crate::fabric::Control) {
         self.publisher().fabric = Some(fabric.clone());
-        self.receiver().fabric = Some(fabric.clone());
-        self.execution.runtime.fabric = Some(fabric);
+        self.receiver().fabric = Some(fabric);
     }
 
     pub(crate) fn anchor_clock(
@@ -781,7 +780,7 @@ impl FabricRtpFixture {
                 .unwrap();
             subscriber
         });
-        self.execution.runtime.fabric = Some(control);
+        self.receiver().fabric = Some(control);
         self.install_receiver(publication, source);
         crate::fabric::turn(&mut driver);
         (driver, observer)

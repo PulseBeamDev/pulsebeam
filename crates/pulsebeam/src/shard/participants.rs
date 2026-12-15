@@ -87,6 +87,7 @@ pub(crate) struct ParticipantRegistry {
     pub(super) schedule: EndpointSchedule<ParticipantHandle>,
     wakes: EndpointWakes<ParticipantHandle>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
+    pub(super) fabric: Option<crate::fabric::Control>,
 }
 
 impl ParticipantRegistry {
@@ -101,6 +102,7 @@ impl ParticipantRegistry {
             index: ParticipantIndex::default(),
             schedule: EndpointSchedule::default(),
             clock: None,
+            fabric: None,
             wakes: EndpointWakes::new(
                 const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
             ),
@@ -111,7 +113,6 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-        fabric: Option<&crate::fabric::Control>,
     ) -> Option<(ParticipantHandle, crate::participant::transport::Ingress)> {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
@@ -127,7 +128,7 @@ impl ParticipantRegistry {
             .try_insert_with_key(|key| {
                 let wake = self.wakes.register(key).ok_or(())?;
                 let (mut connection, port) = Connection::new(cfg, wake);
-                connection.fabric = fabric.cloned();
+                connection.fabric.clone_from(&self.fabric);
                 connection.media_clock = self
                     .clock
                     .clone()
@@ -266,7 +267,6 @@ mod tests {
                         resources: NegotiatedResources::empty_for_test(),
                     },
                     transport,
-                    None,
                 )
                 .unwrap();
             (connection_id, transport, handle)

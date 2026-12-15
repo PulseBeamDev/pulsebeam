@@ -125,7 +125,7 @@ impl ShardCore {
     }
 
     pub(super) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
-        self.execution.runtime.fabric = Some(fabric);
+        self.execution.registry.fabric = Some(fabric);
     }
 
     pub(crate) async fn update_readable(&mut self) -> bool {
@@ -337,13 +337,8 @@ impl ShardExecution {
         lifetime: crate::link::wan_host::LiveBinding,
     ) -> Option<crate::route::fabric::LiveNetworkChild> {
         let track = self.runtime.track_handle(child.input.publication)?;
-        if !self.runtime.fabric_subscribers(track).all(|member| {
-            self.registry
-                .resolve_mut(member)
-                .is_some_and(|receiver| receiver.fabric_io_authorized())
-        }) {
-            return None;
-        }
+        // The import belongs to the publication. Each endpoint independently
+        // checks its own authority when installing and writing its branch.
         let installed = self.runtime.install_live_network_child(child, lifetime)?;
         self.bind_import_receivers(track);
         Some(installed)
@@ -368,15 +363,11 @@ impl ShardExecution {
                 selected_encoding,
                 ..
             } => {
-                let Some(fabric) = self.runtime.fabric.as_ref() else {
-                    return;
-                };
                 let Some(receiver) = self.registry.resolve_connection(grant.connection()) else {
                     return;
                 };
                 if self.registry.resolve_mut(receiver).is_some_and(|owner| {
                     owner.install_direct_rtp(
-                        fabric,
                         source,
                         crate::participant::DirectInput::Local(*selected_encoding),
                         grant.clone(),
@@ -563,13 +554,11 @@ impl ShardExecution {
         destination: ParticipantHandle,
     ) {
         if let Some(source) = self.runtime.imported_source(track)
-            && let Some(control) = &self.runtime.fabric
             && let Some(receiver) = self.registry.resolve_mut(destination)
         {
             let mut installed = false;
             for grant in self.runtime.fabric_grants(track, destination) {
                 installed |= receiver.install_direct_rtp(
-                    control,
                     source,
                     crate::participant::DirectInput::Link,
                     grant.clone(),
@@ -716,10 +705,7 @@ impl ShardExecution {
         {
             return false;
         }
-        let Some((key, input)) = self
-            .registry
-            .insert(cfg, transport, self.runtime.fabric.as_ref())
-        else {
+        let Some((key, input)) = self.registry.insert(cfg, transport) else {
             return false;
         };
         self.socket.install_transport(transport, key, input);

@@ -961,13 +961,11 @@ fn exercise_direct_data_match(
     let wrong = crate::fabric::Import::new(&fabric, id, source.emission(), wrong_incarnation, None)
         .unwrap();
     assert!(!shard.receiver().install_direct_rtp(
-        &fabric,
         &wrong.publisher().source(),
         crate::participant::DirectInput::Link,
         grant.clone(),
     ));
     assert!(shard.receiver().install_direct_rtp(
-        &fabric,
         &source,
         crate::participant::DirectInput::Link,
         grant.clone(),

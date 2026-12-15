@@ -227,8 +227,8 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         .opened
         .pop()
         .unwrap();
+    owner.fabric = Some(fabric);
     assert!(owner.install_direct_rtp(
-        &fabric,
         &publisher.source(),
         crate::participant::DirectInput::Local(Some(encoding)),
         grant,

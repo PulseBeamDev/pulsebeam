@@ -1105,7 +1105,6 @@ impl Connection {
 
     pub(crate) fn install_direct_rtp(
         &mut self,
-        control: &crate::fabric::Control,
         source: &crate::fabric::Source,
         input: DirectInput,
         grant: crate::route::fabric::subscriber::Subscriber,
@@ -1192,6 +1191,9 @@ impl Connection {
                 return false;
             }
         }
+        let Some(control) = &self.fabric else {
+            return false;
+        };
         if self.direct_rtp.is_none() {
             let wake = self.wake.clone();
             let Some((sink, subscriber)) =
@@ -1803,7 +1805,7 @@ impl Connection {
         deadline
     }
 
-    pub(crate) fn fabric_io_authorized(&self) -> bool {
+    fn fabric_io_authorized(&self) -> bool {
         !self.native_terminal
             && !self
                 .native_handoff

@@ -58,7 +58,6 @@ struct LocalSubscription {
 }
 
 pub(crate) struct ShardRuntime {
-    pub(super) fabric: Option<crate::fabric::Control>,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
     imports: HashMap<TrackHandle, Import>,
@@ -71,7 +70,6 @@ impl ShardRuntime {
             tracks: SlotMap::with_key(),
             track_handles: HashMap::new(),
             imports: HashMap::new(),
-            fabric: None,
             routes: RouteRuntime::new(shard_id),
         }
     }
