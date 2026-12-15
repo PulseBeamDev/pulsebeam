@@ -570,7 +570,7 @@ impl DirectRtpFixture {
             crate::ice_tcp::fixture_with_drain(address, local, "127.0.0.1:5001".parse().unwrap());
         let other_stop = other.cancellation();
         assert!(execution.bind_tcp_flow(self.receiver, other));
-        let (write, offered) = oneshot::channel();
+        let (mut write, offered) = pulsebeam_runtime::rt::FrameReceipt::channel();
         // Hold the writer at the socket boundary for this actual RTC ticket. The
         // ICE-TCP scripted writer test exercises the partial bytes at that boundary.
         assert!(execution.writes.track_flow_frame(
@@ -608,8 +608,13 @@ impl DirectRtpFixture {
         updates.publish();
         assert_eq!(application.apply(execution, 1), 1);
         assert!(applied.try_recv().is_ok());
-        assert!(stop.is_cancelled());
-        assert!(write.is_closed());
+        assert!(!stop.is_cancelled());
+        assert!(
+            write
+                .poll_cancelled(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        );
+        drop(write);
         assert!(!other_stop.is_cancelled());
         assert!(matches!(retired.try_recv(), Err(Empty)));
 
@@ -647,6 +652,7 @@ impl DirectRtpFixture {
         assert!(matches!(retired.try_recv(), Err(Empty)));
         assert!(matches!(repeated.try_recv(), Err(Empty)));
         assert!(unrelated.try_recv().is_ok());
+        assert!(stop.is_cancelled());
         drained.send(()).unwrap();
         assert!(execution.poll_writer_completions(&mut cx));
         assert!(retired.try_recv().is_ok());

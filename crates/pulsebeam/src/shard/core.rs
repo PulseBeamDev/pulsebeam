@@ -1967,7 +1967,7 @@ mod wrong_owner_tests {
             for flow in [old_flow, live_flow] {
                 assert!(core.execution.bind_tcp_flow(old_handle, flow));
             }
-            let (submitted, completion) = oneshot::channel();
+            let (mut submitted, completion) = pulsebeam_runtime::rt::FrameReceipt::channel();
             assert!(core.execution.writes.track_flow_frame(
                 old_id,
                 live_id,
@@ -2087,7 +2087,12 @@ mod wrong_owner_tests {
                 Err(TryRecvError::Closed)
             ));
             assert!(live_cancel.is_cancelled());
-            assert!(submitted.is_closed());
+            assert!(
+                submitted
+                    .poll_cancelled(&mut Context::from_waker(std::task::Waker::noop()))
+                    .is_ready()
+            );
+            drop(submitted);
             assert!(
                 core.execution
                     .socket

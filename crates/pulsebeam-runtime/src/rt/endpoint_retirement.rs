@@ -23,14 +23,54 @@ struct Writers<T, V, F> {
 struct Frame<T, F> {
     ticket: T,
     socket: Socket<F>,
-    state: FrameState,
+    receipt: Option<FrameReceipt>,
     cutoffs: Vec<oneshot::Sender<()>>,
 }
 
-enum FrameState {
-    Pending(oneshot::Receiver<()>),
-    Accepted,
-    Stopping,
+/// Withdrawal wakes the writer without closing its return path. Only the
+/// socket knows whether a byte was already committed.
+pub struct FrameReceipt {
+    cancel: Option<oneshot::Receiver<()>>,
+    result: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+pub struct FrameCompletion {
+    cancel: oneshot::Sender<()>,
+    result: oneshot::Sender<bool>,
+}
+
+impl FrameReceipt {
+    pub fn channel() -> (FrameCompletion, Self) {
+        let (withdrawn, cancel) = oneshot::channel();
+        let (result, receipt) = oneshot::channel();
+        (
+            FrameCompletion {
+                cancel: withdrawn,
+                result,
+            },
+            Self {
+                cancel: Some(cancel),
+                result: receipt,
+            },
+        )
+    }
+
+    pub fn try_recv(&mut self) -> Result<bool, oneshot::error::TryRecvError> {
+        self.result.try_recv()
+    }
+}
+
+impl FrameCompletion {
+    pub fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.cancel.poll_closed(cx)
+    }
+
+    /// Report a complete frame (true) or a skip before byte zero (false).
+    /// Drop without reporting if the stream cannot be reused.
+    pub fn finish(self, accepted: bool) {
+        let _ = self.result.send(accepted);
+    }
 }
 
 struct Socket<F> {
@@ -91,44 +131,34 @@ impl<T, V, F: Eq> Writers<T, V, F> {
 }
 
 impl<T, F> Frame<T, F> {
-    fn stop(&mut self) {
-        if let FrameState::Pending(receipt) = &mut self.state {
-            // Close before inspecting so already recorded completion wins,
-            // but a producer cannot record acceptance after cancellation.
-            receipt.close();
-            self.state = if receipt.try_recv().is_ok() {
-                FrameState::Accepted
-            } else {
-                FrameState::Stopping
-            };
-        }
-        if matches!(self.state, FrameState::Stopping)
-            && let Some(cancel) = self.socket.cancel.take()
-        {
-            cancel();
+    fn withdraw(&mut self) {
+        if let Some(receipt) = &mut self.receipt {
+            receipt.cancel = None;
         }
     }
 
     fn poll(&mut self, cx: &mut Context<'_>, live: impl FnOnce(&T) -> bool) -> Option<bool> {
-        if let FrameState::Pending(receipt) = &mut self.state {
-            match Pin::new(receipt).poll(cx) {
-                Poll::Ready(Ok(())) => self.state = FrameState::Accepted,
+        if let Some(receipt) = &mut self.receipt {
+            match Pin::new(&mut receipt.result).poll(cx) {
+                Poll::Ready(Ok(accepted)) => return Some(accepted),
                 Poll::Ready(Err(_)) => {
-                    self.state = FrameState::Stopping;
-                    self.stop();
+                    self.receipt = None;
+                    if let Some(cancel) = self.socket.cancel.take() {
+                        cancel();
+                    }
                 }
-                Poll::Pending if !live(&self.ticket) => self.stop(),
-                Poll::Pending => {}
+                Poll::Pending => {
+                    if receipt.cancel.is_some() && !live(&self.ticket) {
+                        self.withdraw();
+                    }
+                    return None;
+                }
             }
         }
-        match self.state {
-            FrameState::Pending(_) => None,
-            FrameState::Accepted => Some(true),
-            FrameState::Stopping => Pin::new(&mut self.socket.drained)
-                .poll(cx)
-                .is_ready()
-                .then_some(false),
-        }
+        Pin::new(&mut self.socket.drained)
+            .poll(cx)
+            .is_ready()
+            .then_some(false)
     }
 }
 
@@ -160,7 +190,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         key: K,
         flow: F,
         ticket: T,
-        completed: oneshot::Receiver<()>,
+        completed: FrameReceipt,
     ) -> bool {
         let Some(writers) = self.entries.get_mut(&key) else {
             return false;
@@ -178,7 +208,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         writers.frame = Some(Frame {
             ticket,
             socket: writers.sockets.swap_remove(index),
-            state: FrameState::Pending(completed),
+            receipt: Some(completed),
             cutoffs: Vec::new(),
         });
         true
@@ -197,7 +227,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
             && &frame.ticket == ticket
         {
             frame.cutoffs.push(cutoff);
-            frame.stop();
+            frame.withdraw();
         } else {
             let _ = cutoff.send(());
         }
@@ -224,7 +254,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         let writers = self.entries.entry(key).or_default();
         assert!(writers.retirement.is_none());
         if let Some(frame) = writers.frame.as_mut() {
-            frame.stop();
+            frame.withdraw();
         }
         writers.retirement = Some(Retirement {
             outcome,
@@ -251,9 +281,8 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         }
     }
 
-    /// Check submission authority and report dispositions. A scoped frame
-    /// without recorded acceptance stops on authority loss or an abandoned
-    /// receipt, then waits for its socket release before reporting rejection.
+    /// Withdraw on authority loss. An abandoned frame waits for socket release;
+    /// an explicit skip is safe without closing the stream.
     pub fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -270,7 +299,7 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
                 .and_then(|frame| frame.poll(cx, &mut live))
                 && let Some(settled) = writers.frame.take()
             {
-                if accepted {
+                if settled.receipt.is_some() {
                     writers.sockets.push(settled.socket);
                 }
                 frame(settled.ticket, accepted);
@@ -321,14 +350,14 @@ mod tests {
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (unrelated_release, mut unrelated_cancelled) = socket(&mut writes, 1, Flow(2));
         let (_sibling_release, mut sibling_cancelled) = socket(&mut writes, 2, Flow(3));
-        let (stale, receipt) = oneshot::channel();
+        let (stale, receipt) = FrameReceipt::channel();
         assert!(!writes.track_flow_frame(1, Flow(3), 7, receipt));
-        assert!(stale.is_closed());
-        let (late, receipt) = oneshot::channel();
+        assert!(stale.cancel.is_closed());
+        let (late, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(2, Flow(3), 8, receipt));
-        complete.send(()).unwrap();
+        complete.finish(true);
 
         // The sibling settles while the affected writer is still held.
         let mut settled = Vec::new();
@@ -339,7 +368,9 @@ mod tests {
             |_, _| unreachable!()
         ));
         assert_eq!(settled, [(8, true)]);
-        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(late.cancel.is_closed());
+        assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
+        drop(late);
         assert_eq!(unrelated_cancelled.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(sibling_cancelled.try_recv(), Err(TryRecvError::Empty));
         assert!(writes.frame_pending(1));
@@ -357,6 +388,7 @@ mod tests {
             |_, _| unreachable!(),
             |_, _| unreachable!()
         ));
+        assert_eq!(cancelled.try_recv(), Ok(()));
         assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
 
@@ -377,12 +409,11 @@ mod tests {
         assert!(!writes.frame_pending(1));
 
         let (_replacement_release, mut replacement_cancelled) = socket(&mut writes, 1, Flow(4));
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(4), 7, receipt));
         let (ack, mut stale) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
         assert_eq!(stale.try_recv(), Ok(()));
-        assert!(late.send(()).is_err());
         unrelated_release.send(()).unwrap();
         assert!(!writes.poll(
             &mut cx,
@@ -392,7 +423,7 @@ mod tests {
         ));
         assert!(writes.frame_pending(1));
         assert_eq!(replacement_cancelled.try_recv(), Err(TryRecvError::Empty));
-        complete.send(()).unwrap();
+        complete.finish(true);
         assert!(writes.poll(
             &mut cx,
             |_| false,
@@ -406,9 +437,9 @@ mod tests {
         let mut writes = EndpointWrites::default();
         let mut cx = Context::from_waker(Waker::noop());
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
-        complete.send(()).unwrap();
+        complete.finish(true);
         let (ack, mut accepted) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
         assert!(writes.poll(
@@ -420,7 +451,7 @@ mod tests {
         assert_eq!(accepted.try_recv(), Ok(()));
         assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
 
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 8, receipt));
         let (ack, mut stale) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &7, ack);
@@ -428,8 +459,8 @@ mod tests {
         assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
         let (ack, mut rejected) = oneshot::channel();
         writes.fence_frame(1, &Flow(1), &8, ack);
-        assert_eq!(cancelled.try_recv(), Ok(()));
-        assert!(complete.send(()).is_err());
+        assert!(complete.cancel.is_closed());
+        assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
         assert!(!writes.poll(
             &mut cx,
             |_| unreachable!(),
@@ -437,7 +468,7 @@ mod tests {
             |_, _| unreachable!()
         ));
         assert_eq!(rejected.try_recv(), Err(TryRecvError::Empty));
-        drop(release);
+        complete.finish(false);
         assert!(writes.poll(
             &mut cx,
             |_| unreachable!(),
@@ -445,6 +476,17 @@ mod tests {
             |_, _| unreachable!()
         ));
         assert_eq!(rejected.try_recv(), Ok(()));
+        assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
+        let (next, receipt) = FrameReceipt::channel();
+        assert!(writes.track_flow_frame(1, Flow(1), 9, receipt));
+        next.finish(true);
+        assert!(writes.poll(
+            &mut cx,
+            |_| true,
+            |t, ok| assert_eq!((t, ok), (9, true)),
+            |_, _| unreachable!()
+        ));
+        drop(release);
     }
 
     #[test]
@@ -453,7 +495,7 @@ mod tests {
         let (waker, wakes) = futures_test::task::new_count_waker();
         let mut cx = Context::from_waker(&waker);
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         drop(complete);
 
@@ -481,20 +523,21 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let (release, mut cancelled) = socket(&mut writes, 1, Flow(1));
         let (unrelated_release, mut unrelated_cancelled) = socket(&mut writes, 1, Flow(2));
-        let (complete, receipt) = oneshot::channel();
+        let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         writes.retire(1, "old");
         let (ack, mut endpoint) = oneshot::channel();
         writes.fence(1, ack);
-        assert_eq!(cancelled.try_recv(), Ok(()));
-        assert_eq!(unrelated_cancelled.try_recv(), Err(TryRecvError::Empty));
-        assert!(complete.is_closed());
+        assert!(complete.cancel.is_closed());
+        drop(complete);
         assert!(!writes.poll(
             &mut cx,
             |_| unreachable!(),
             |_, _| unreachable!(),
             |_, _| unreachable!()
         ));
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert_eq!(unrelated_cancelled.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(endpoint.try_recv(), Err(TryRecvError::Empty));
 
         release.send(()).unwrap();

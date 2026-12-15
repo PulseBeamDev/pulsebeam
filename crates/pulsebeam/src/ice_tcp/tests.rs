@@ -246,10 +246,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     .try_send_tracked(b"abc".to_vec(), permit.clone())
                     .unwrap();
                 assert!(old_owner.as_mut().poll(&mut cx).is_pending());
-                assert!(matches!(
-                    expired.try_recv(),
-                    Err(oneshot::error::TryRecvError::Closed)
-                ));
+                assert_eq!(expired.try_recv(), Ok(false));
                 if cut < old_frame.len() {
                     assert!(matches!(
                         old_receipt.try_recv(),
@@ -287,7 +284,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     .try_send_tracked(b"new".to_vec(), permit.clone())
                     .unwrap();
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
-                assert!(fresh_receipt.try_recv().is_ok());
+                assert_eq!(fresh_receipt.try_recv(), Ok(true));
                 assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
                 assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
 
@@ -334,21 +331,33 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         let fully_written = cut == old_frame.len();
                         assert_eq!(fenced.try_recv().is_ok(), fully_written);
                         assert!(!old_closed.get());
-                        // Completed writes need no scoped drain. All other dispositions
-                        // need the release from this exact writer, not its queue receipt.
-                        if fully_written {
-                            old.cancel.cancel();
+                        if cut == 0 {
+                            assert!(old_owner.as_mut().poll(&mut cx).is_pending());
+                            assert!(poll(&mut writes, &mut cx));
+                            assert!(fenced.try_recv().is_ok());
+                            assert!(!old_closed.get());
                         }
-                        assert!(matches!(
-                            old_owner.as_mut().poll(&mut cx),
-                            Poll::Ready(Ok(()))
-                        ));
-                        assert!(old_closed.get());
-                        closed.send(()).unwrap();
-                        if !fully_written {
+                        if fully_written || cut == 0 {
+                            old.cancel.cancel();
+                            assert!(matches!(
+                                old_owner.as_mut().poll(&mut cx),
+                                Poll::Ready(Ok(()))
+                            ));
+                            drop(closed);
+                        } else {
+                            assert!(
+                                matches!(old_owner.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+                            );
+                            assert!(!poll(&mut writes, &mut cx));
+                            assert!(matches!(
+                                fenced.try_recv(),
+                                Err(oneshot::error::TryRecvError::Empty)
+                            ));
+                            closed.send(()).unwrap();
                             assert!(poll(&mut writes, &mut cx));
                             assert!(fenced.try_recv().is_ok());
                         }
+                        assert!(old_closed.get());
                         assert_eq!(outcome, Some(fully_written));
                         &old_frame[..cut]
                     }
@@ -385,12 +394,12 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 assert_eq!(*old_wire.borrow(), expected, "{ending:?} at {cut}");
                 if let Some(mut receipt) = old_receipt {
                     assert_eq!(
-                        receipt.try_recv().is_ok(),
+                        receipt.try_recv() == Ok(true),
                         cut == old_frame.len() || matches!(ending, Ending::Resume)
                     );
                 }
                 assert_eq!(
-                    queued_receipt.try_recv().is_ok(),
+                    queued_receipt.try_recv() == Ok(true),
                     matches!(ending, Ending::Resume)
                         || cut == 0 && matches!(ending, Ending::Revoke)
                 );

@@ -13,6 +13,7 @@ use pulsebeam_runtime::{
         tcp::{self, TcpListener, TcpStream},
     },
     role::{self, IdleRole},
+    rt::{FrameCompletion, FrameReceipt},
     sync::{self, CancellationToken, Semaphore, mpsc, oneshot},
     task::{self, JoinSet},
     time,
@@ -161,14 +162,14 @@ pub(crate) struct TcpFlow {
 
 pub(crate) struct SubmittedWrite {
     pub flow: TcpFlowId,
-    pub completion: oneshot::Receiver<()>,
+    pub completion: FrameReceipt,
     pub grant: Option<crate::route::fabric::subscriber::Subscriber>,
 }
 
 #[derive(Debug)]
 pub(crate) struct TcpWrite {
     pub payload: Vec<u8>,
-    done: Option<oneshot::Sender<()>>,
+    done: Option<FrameCompletion>,
     direct: Option<crate::fabric::WritePermit>,
 }
 
@@ -193,8 +194,8 @@ impl TcpFlow {
         &self,
         packet: Vec<u8>,
         direct: crate::fabric::WritePermit,
-    ) -> Option<oneshot::Receiver<()>> {
-        let (done, receipt) = oneshot::channel();
+    ) -> Option<FrameReceipt> {
+        let (done, receipt) = FrameReceipt::channel();
         self.enqueue(packet, Some(done), Some(direct))
             .then_some(receipt)
     }
@@ -202,7 +203,7 @@ impl TcpFlow {
     fn enqueue(
         &self,
         packet: Vec<u8>,
-        done: Option<oneshot::Sender<()>>,
+        done: Option<FrameCompletion>,
         direct: Option<crate::fabric::WritePermit>,
     ) -> bool {
         if packet.len() > self.max_frame_bytes
@@ -662,22 +663,20 @@ async fn drive_adopted<W: pulsebeam_runtime::io::AsyncWrite + Unpin>(
                 !cancel.is_cancelled()
                     && !done
                         .as_mut()
-                        .is_some_and(|done| done.poll_closed(cx).is_ready())
+                        .is_some_and(|done| done.poll_cancelled(cx).is_ready())
                     && direct
                         .as_ref()
                         .is_none_or(crate::fabric::WritePermit::is_live)
             });
-            match time::timeout(stalled_io_timeout, write).await {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => continue,
-                Ok(Err(error)) => return Err(error),
+            let accepted = match time::timeout(stalled_io_timeout, write).await {
+                Ok(result) => result?,
                 Err(error) => {
                     metrics::counter!("ice_tcp_stalled_write_close").increment(1);
                     return Err(io::Error::other(error));
                 }
-            }
+            };
             if let Some(done) = done {
-                let _ = done.send(());
+                done.finish(accepted);
             }
         }
         Ok::<(), io::Error>(())
