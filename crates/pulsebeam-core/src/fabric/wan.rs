@@ -29,21 +29,9 @@ pub const WINDOW_REVISION: u8 = 2;
 const RTX_PT_OFFSET: u8 = 8;
 const GCM_TAG_BYTES: usize = 16;
 
-fn primary_budget(profile: Profile) -> usize {
-    // DATA has one managed envelope across lanes, including the RTX OSN.
-    match profile {
-        Profile::Data => const { MAX_GCM_RTP_BYTES - size_of::<u16>() },
-        _ => MAX_GCM_RTP_BYTES,
-    }
-}
-
-fn check_size(
-    profile: Profile,
-    optional_len: usize,
-    payload_len: usize,
-) -> Result<usize, WireError> {
+fn check_size(optional_len: usize, payload_len: usize) -> Result<usize, WireError> {
     let len = rtp_size(optional_len, payload_len);
-    (len <= primary_budget(profile))
+    (len <= MAX_GCM_RTP_BYTES)
         .then_some(len)
         .ok_or(WireError::Oversize)
 }
@@ -86,7 +74,6 @@ impl Window {
             1 => Profile::Opus,
             2 => Profile::H264,
             3 => Profile::Av1,
-            4 => Profile::Data,
             5 => Profile::Vp8,
             6 => Profile::Vp9,
             7 => Profile::Opaque,
@@ -133,7 +120,6 @@ impl Window {
             Profile::Opus => 1,
             Profile::H264 => 2,
             Profile::Av1 => 3,
-            Profile::Data => 4,
             Profile::Vp8 => 5,
             Profile::Vp9 => 6,
             Profile::Opaque => 7,
@@ -202,7 +188,7 @@ impl Window {
 
     /// Decode one authenticated RTP plaintext under the exact window binding.
     pub fn decode(self, bytes: &[u8]) -> Result<(u64, BorrowedPacket<'_>), WireError> {
-        if bytes.len() > primary_budget(self.profile) {
+        if bytes.len() > MAX_GCM_RTP_BYTES {
             return Err(WireError::Oversize);
         }
         let [
@@ -268,12 +254,10 @@ impl Window {
     pub fn protected_len<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         packet: &FabricPacket<P, E>,
     ) -> Result<usize, WireError> {
-        Ok(check_size(
-            packet.header().profile,
-            packet.optional.as_ref().len(),
-            packet.payload().len(),
-        )?
-        .saturating_add(GCM_TAG_BYTES))
+        Ok(
+            check_size(packet.optional.as_ref().len(), packet.payload().len())?
+                .saturating_add(GCM_TAG_BYTES),
+        )
     }
 
     /// Serialize a primary RTP image. SRTP index ownership is separate.
@@ -299,7 +283,7 @@ impl Window {
             return Err(WireError::ExtensionLayout);
         }
         let payload = packet.payload();
-        let len = check_size(self.profile, optional_len, payload.len())?;
+        let len = check_size(optional_len, payload.len())?;
         let header_len = rtp_size(optional_len, 0);
         let (rtp, payload_out) = output
             .get_mut(..len)
@@ -356,22 +340,16 @@ impl Window {
         }
         let mut rest = block;
         let mut last = 1;
-        let mut needs_two = false;
         while rest.first().is_some_and(|byte| *byte != 0) {
             let (id, value, next) = form.read_element(rest)?;
             if id <= last {
                 return Err(WireError::ExtensionLayout);
             }
             self.check_extension(id, value)?;
-            needs_two |= value.len() > 16;
             last = id;
             rest = next;
         }
-        if last == 1
-            || rest.len() > 3
-            || rest.iter().any(|byte| *byte != 0)
-            || (self.profile == Profile::Data && form == Form::Two && !needs_two)
-        {
+        if last == 1 || rest.len() > 3 || rest.iter().any(|byte| *byte != 0) {
             return Err(WireError::ExtensionLayout);
         }
         block

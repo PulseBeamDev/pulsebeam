@@ -68,8 +68,9 @@ pub struct Emission {
 }
 
 impl Emission {
-    pub(crate) const DATA: Self = Self {
-        profile: Profile::Data,
+    #[cfg(test)]
+    pub(crate) const OPAQUE: Self = Self {
+        profile: Profile::Opaque,
         clock_rate: 90_000,
         service: pulsebeam_core::fabric::PacketService::Normal,
         require_capture_time: false,
@@ -77,12 +78,6 @@ impl Emission {
         mask: 0,
         minimum_revision: 0,
         selectable: false,
-    };
-
-    #[cfg(test)]
-    pub(crate) const OPAQUE: Self = Self {
-        profile: Profile::Opaque,
-        ..Self::DATA
     };
 
     pub fn new(profile: Profile, extensions: &[ExtensionKind]) -> Option<Self> {
@@ -167,7 +162,6 @@ impl Emission {
             Profile::Av1 => !self.selectable,
             Profile::Vp8 => !self.carries_video_dd(),
             Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data => false,
         }
     }
 

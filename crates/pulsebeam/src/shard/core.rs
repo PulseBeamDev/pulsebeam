@@ -913,8 +913,7 @@ impl ShardExecution {
                         .runtime
                         .install_shard_fabric_source(*binding, *encoding, *emission, generation)
                         .is_some()
-                    && (emission.profile() == pulsebeam_core::fabric::Profile::Data
-                        || Self::local_rtp_profile_enabled(emission.profile()))
+                    && Self::local_rtp_profile_enabled(emission.profile())
                 {
                     self.wake_installed_fabric_receivers(track, binding.publication);
                 }
@@ -1602,13 +1601,10 @@ impl ShardExecution {
         if !self.fabric_publisher_authorized(publisher, source) {
             return Err(Rejection::Binding);
         }
-        let data = packet.header().profile == pulsebeam_core::fabric::Profile::Data;
         let report = self
             .runtime
             .offer_fabric(source, publisher, now, arrival, sequence, packet)?;
-        if !data {
-            self.drain_fabric_rtp(source, now);
-        }
+        self.drain_fabric_rtp(source, now);
         self.refresh_after_fabric_offer(source, now, &report);
         Ok(report)
     }
@@ -2519,8 +2515,7 @@ impl ShardExecution {
             }
             ShardFrame::Fabric(offer) => {
                 let binding = offer.binding;
-                if offer.packet.header().profile != pulsebeam_core::fabric::Profile::Data
-                    && let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
+                if let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
                     && let Some(source) = self.runtime.shard_fabric_source(binding)
                 {
                     self.drain_fabric_rtp(source, now);

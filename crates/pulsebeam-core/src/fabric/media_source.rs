@@ -121,7 +121,7 @@ impl<T: Clone> MediaIdentity<T> {
     }
 
     pub fn new(profile: Profile, anchors: Anchors, limits: Limits) -> Option<Self> {
-        if profile == Profile::Data || limits.positions.get() > MAX_POSITIONS {
+        if limits.positions.get() > MAX_POSITIONS {
             return None;
         }
         Some(Self {

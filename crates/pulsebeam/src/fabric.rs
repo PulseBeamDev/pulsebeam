@@ -515,9 +515,6 @@ impl PublicationActor {
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
-        if emission.profile() == Profile::Data {
-            return None;
-        }
         self.create_publisher(
             emission,
             None,

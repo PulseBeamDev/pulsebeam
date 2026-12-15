@@ -649,7 +649,6 @@ impl EndpointHints {
         use pulsebeam_rtc::{BoundedRtp, RtpClockAnchor, RtpExtension, RtpWrite, WriteError};
         let mid = leg.mid.as_str();
         if packet.header().profile != self.profile
-            || self.profile == Profile::Data
             || rtc.rtp_egress_extension_form(mid, leg.primary) != Some(self.form)
         {
             return Err(WriteError::InvalidRtp);

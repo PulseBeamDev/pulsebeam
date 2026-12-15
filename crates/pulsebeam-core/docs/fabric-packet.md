@@ -26,7 +26,6 @@ most 1,216 bytes for the complete plaintext RTP packet.
 | 96 | Opus RTP payload | 48 kHz |
 | 97 | H.264 RTP payload | 90 kHz |
 | 98 | AV1 RTP payload | 90 kHz |
-| 99 | Peer Data | 90 kHz |
 | 100 | VP8 RTP payload | 90 kHz |
 | 101 | VP9 RTP payload | 90 kHz |
 | 102 | Opaque application bytes | 48 or 90 kHz, as installed |
@@ -43,7 +42,7 @@ Use only enough zero padding to align the block to a four-byte boundary.
 
 | ID | Minimum revision | Profiles | Value |
 | --- | --- | --- | --- |
-| 2 | 0 | All | Dependency Descriptor, 3 to 255 bytes for media and 3 to 96 for DATA |
+| 2 | 0 | All | Dependency Descriptor, 3 to 255 bytes |
 | 3 | 0 | All | Absolute Capture Time, 8 or 16 bytes |
 | 4 | 1 | Opus | RFC 6464 audio level, 1 byte |
 | 5 | 1 | Video | Video orientation, low four bits of one byte |

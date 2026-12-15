@@ -47,7 +47,7 @@ fn projections_preserve_every_legal_extension_subset() {
     let mut rtp = [0xff; MAX_GCM_RTP_BYTES];
     for (profile, permitted) in [
         (Opus, 0b0000_0111),
-        (Data, 0b0000_0011),
+        (Opaque, 0b0000_0011),
         (H264, 0b1111_1011),
         (Av1, 0b1111_1011),
         (Vp8, 0b1111_1011),
@@ -133,7 +133,7 @@ fn projections_preserve_every_legal_extension_subset() {
 fn wan_rejects_duplicate_or_descending_ids_in_both_forms() {
     use std::num::NonZeroU32;
 
-    let window = wan::Window::new(Data, 0, 3, NonZeroU32::MIN, 0x000c).unwrap();
+    let window = wan::Window::new(Opaque, 0, 3, NonZeroU32::MIN, 0x000c).unwrap();
     for (two, block) in [
         (false, &[0x22, 0, 0, 0, 0x22, 0, 0, 0][..]),
         (false, &[0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0, 0, 0][..]),
@@ -154,11 +154,9 @@ fn wan_rejects_duplicate_or_descending_ids_in_both_forms() {
                 .chain([0; 17])
                 .collect::<Vec<_>>(),
         ),
-        // An otherwise valid short DD is non-minimal in DATA, not in media.
-        (true, &[2, 3, 0, 0, 0][..]),
     ] {
         let words = block.len().div_ceil(4);
-        let mut rtp = vec![0x90, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut rtp = vec![0x90, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         rtp.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
         rtp.extend(u16::try_from(words).unwrap().to_be_bytes());
         rtp.extend_from_slice(block);

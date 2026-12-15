@@ -62,9 +62,6 @@ pub(crate) struct WindowTiming {
 
 impl local::Emission {
     pub(crate) fn capture_rate(self) -> Option<pulsebeam_clock::time::ClockRate> {
-        if self.profile() == pulsebeam_core::fabric::Profile::Data {
-            return None;
-        }
         pulsebeam_clock::time::ClockRate::new(self.clock_rate)
     }
 }

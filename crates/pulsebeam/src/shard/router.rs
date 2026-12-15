@@ -44,16 +44,13 @@ impl FabricSourceHandle {
     }
 }
 
-// Peer receive and topic export reservations are independent of local publications.
+// Peer receive reservations are independent of local publications.
 const MAX_RESERVED_FABRIC_SOURCES: usize = 4;
 
 fn fabric_reservations_full(sources: &IndexMap<FabricSourceHandle, FabricSource>) -> bool {
     sources
         .values()
-        .filter(|source| {
-            matches!(source.ingress, FabricIngress::Network { .. })
-                || source.fanout.emission().profile() == pulsebeam_core::fabric::Profile::Data
-        })
+        .filter(|source| matches!(source.ingress, FabricIngress::Network { .. }))
         .take(MAX_RESERVED_FABRIC_SOURCES)
         .count()
         == MAX_RESERVED_FABRIC_SOURCES
@@ -274,7 +271,7 @@ fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bo
     use pulsebeam_core::fabric::Profile;
     matches!(
         (kind, emission.profile()),
-        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Data | Profile::Opaque)
+        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Opaque)
     ) || (kind == TrackKind::Video && emission.profile().is_video())
 }
 
@@ -419,11 +416,6 @@ impl ShardRuntime {
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         incarnation: NonZeroU64,
     ) -> Option<FabricSourceHandle> {
-        if emission.profile() == pulsebeam_core::fabric::Profile::Data
-            && fabric_reservations_full(&self.fabric_sources)
-        {
-            return None;
-        }
         let bound = self.tracks.get_mut(track)?;
         if bound.origin.or(bound.publisher) != Some(publisher)
             || !admits_fabric_encoding(
@@ -623,9 +615,7 @@ impl ShardRuntime {
             encoding,
             emission,
             |ingress| matches!(ingress, FabricIngress::Shard { binding: existing, .. } if existing.origin == binding.origin && existing.destination == binding.destination && existing.incarnation != binding.incarnation),
-        ) || (emission.profile() == pulsebeam_core::fabric::Profile::Data
-            && fabric_reservations_full(&self.fabric_sources))
-        {
+        ) {
             return None;
         }
         let source = FabricSourceHandle::allocate()?;

@@ -125,11 +125,8 @@ fn timing_revision_does_not_restore_the_retired_opus_budget_extension() {
 
 #[test]
 fn accepts_through_envelope_and_rejects_next_byte() {
-    for (profile, cap) in [
-        (Profile::H264, MAX_GCM_RTP_BYTES),
-        (Profile::Data, MAX_GCM_RTP_BYTES - 2),
-    ] {
-        check_envelope(profile, cap);
+    for profile in [Profile::H264, Profile::Opaque] {
+        check_envelope(profile, MAX_GCM_RTP_BYTES);
     }
 }
 
@@ -185,7 +182,7 @@ fn each_profile_has_a_fixed_mux_safe_primary_and_rtx_mapping() {
         (Profile::Opus, 1, 96, 104),
         (Profile::H264, 2, 97, 105),
         (Profile::Av1, 3, 98, 106),
-        (Profile::Data, 4, 99, 107),
+        (Profile::Opaque, 7, 102, 110),
         (Profile::Vp8, 5, 100, 108),
         (Profile::Vp9, 6, 101, 109),
     ] {
@@ -211,6 +208,10 @@ fn each_profile_has_a_fixed_mux_safe_primary_and_rtx_mapping() {
 
 #[test]
 fn window_and_packet_reject_unselected_or_malformed_wire() {
+    let mut unknown = H264;
+    unknown[3] = 4;
+    assert_eq!(Window::from_tuple(unknown, 0), Err(WireError::PayloadType));
+    assert_eq!(Profile::from_pt(99), Err(WireError::PayloadType));
     for (at, value) in [(0, 2), (1, 1), (2, 0), (2, 2), (11, 1), (12, 4)] {
         let mut tuple = H264;
         tuple[at] = value;

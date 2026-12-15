@@ -261,8 +261,7 @@ impl RtpIngress {
             .profile
             .and_then(crate::control::rtp::packet_profile)
             .ok_or(BindError::Codec)?;
-        if profile == Profile::Data
-            || codec.channels != (profile == Profile::Opus).then_some(2)
+        if codec.channels != (profile == Profile::Opus).then_some(2)
             || if profile == Profile::Opaque {
                 !matches!(codec.clock_rate, 48_000 | 90_000)
             } else {

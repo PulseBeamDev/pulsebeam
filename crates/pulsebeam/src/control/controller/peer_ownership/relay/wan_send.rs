@@ -214,10 +214,7 @@ impl Sends {
     ) -> Option<&WanTx> {
         let entry = self.entries.get(&label)?;
         let ack = entry.route.ack;
-        if entry.peer != peer
-            || ack.incarnation != incarnation
-            || ack.window.profile() == pulsebeam_core::fabric::Profile::Data
-        {
+        if entry.peer != peer || ack.incarnation != incarnation {
             return None;
         }
         if let Parent::Publisher {

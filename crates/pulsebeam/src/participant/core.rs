@@ -1537,18 +1537,14 @@ impl Connection {
         if previous != Some(scope) {
             use pulsebeam_core::fabric::Profile;
             let profile = match profile {
-                Profile::Opus => Some("opus"),
-                Profile::H264 => Some("h264"),
-                Profile::Av1 => Some("av1"),
-                Profile::Vp8 => Some("vp8"),
-                Profile::Vp9 => Some("vp9"),
-                Profile::Opaque => Some("opaque"),
-                Profile::Data => None,
+                Profile::Opus => "opus",
+                Profile::H264 => "h264",
+                Profile::Av1 => "av1",
+                Profile::Vp8 => "vp8",
+                Profile::Vp9 => "vp9",
+                Profile::Opaque => "opaque",
             };
-            if let Some(profile) = profile {
-                metrics::counter!("fabric_rtp_branch_admissions", "profile" => profile)
-                    .increment(1);
-            }
+            metrics::counter!("fabric_rtp_branch_admissions", "profile" => profile).increment(1);
         }
         if let Some((source, target)) = video_source.zip(target) {
             self.downstream

@@ -791,7 +791,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     let now = super::native_data::unix_now();
     let mut control = fabric_native_control(&mut config, now);
     let mut subscriber_control = fabric_native_control(&mut receiver, now);
-    let mut shard = FabricRtpFixture::new(config, receiver, Profile::Data, None);
+    let mut shard = FabricRtpFixture::new(config, receiver, Profile::Opaque, None);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
     shard.set_fabric(fabric.clone());

@@ -1878,12 +1878,6 @@ impl TrackLifecycle {
             self.stage_origin_view(identity, desired, origin, stager);
         }
         let active = desired.active_remote_shards();
-        let data = match &desired.track {
-            Track::Data(data) => data
-                .fabric_source
-                .map(|incarnation| (incarnation, None, Emission::DATA)),
-            _ => None,
-        };
         let sources = self
             .local_rtp_sources
             .get(&identity)
@@ -1956,7 +1950,7 @@ impl TrackLifecycle {
             let Some(origin) = desired.origin.filter(|_| active.contains(&shard)) else {
                 continue;
             };
-            for (incarnation, encoding, emission) in data.into_iter().chain(rtp.clone()) {
+            for (incarnation, encoding, emission) in rtp.clone() {
                 let binding = crate::route::fabric::ShardBinding {
                     destination: destination.placement.route,
                     publication: destination.placement.publication_id,

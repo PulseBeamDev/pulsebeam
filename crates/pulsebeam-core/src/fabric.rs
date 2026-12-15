@@ -16,7 +16,6 @@ pub enum Profile {
     Opus = 96,
     H264 = 97,
     Av1 = 98,
-    Data = 99,
     Vp8 = 100,
     Vp9 = 101,
     Opaque = 102,
@@ -32,16 +31,14 @@ impl Profile {
     pub const fn default_service(self) -> PacketService {
         match self {
             Self::Opus => PacketService::LowDelay,
-            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Data | Self::Opaque => {
-                PacketService::Normal
-            }
+            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Opaque => PacketService::Normal,
         }
     }
 
     pub const fn clock_rate(self) -> u32 {
         match self {
             Self::Opus => 48_000,
-            Self::H264 | Self::Av1 | Self::Data | Self::Vp8 | Self::Vp9 | Self::Opaque => 90_000,
+            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Opaque => 90_000,
         }
     }
 
@@ -50,7 +47,6 @@ impl Profile {
             96 => Ok(Self::Opus),
             97 => Ok(Self::H264),
             98 => Ok(Self::Av1),
-            99 => Ok(Self::Data),
             100 => Ok(Self::Vp8),
             101 => Ok(Self::Vp9),
             102 => Ok(Self::Opaque),
@@ -116,9 +112,6 @@ impl ExtensionKind {
             return Err(WireError::ExtensionProfile);
         }
         let valid = match self {
-            Self::DependencyDescriptor if profile == Profile::Data => {
-                (3..=96).contains(&value.len())
-            }
             Self::DependencyDescriptor => (3..=255).contains(&value.len()),
             Self::AbsoluteCaptureTime => crate::rtp_wire::valid_absolute_capture_time(value),
             Self::AudioLevel => value.len() == 1,
@@ -340,7 +333,6 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
     /// before it becomes visible to any branch or repair store.
     #[must_use]
     pub fn with_admitted_media_timestamp(mut self, timestamp: u32) -> Self {
-        debug_assert!(self.header.profile != Profile::Data);
         self.header.timestamp = timestamp;
         self
     }
@@ -353,7 +345,6 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         timestamp: u32,
         marker: bool,
     ) -> Self {
-        debug_assert!(self.header.profile != Profile::Data);
         self.header.sequence = sequence;
         self.header.timestamp = timestamp;
         self.header.marker = marker;
