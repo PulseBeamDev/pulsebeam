@@ -84,10 +84,13 @@ async fn prove_regional_lanes() {
     }))
     .unwrap();
 
-    let (edge_media, edge_port) = wan_host::Service::bind(loopback, origin, None)
-        .await
-        .unwrap();
-    let (router_media, router_port) = wan_host::Service::bind(loopback, origin, None)
+    let (edge_media, edge_port) =
+        wan_host::Service::bind(loopback, origin, None, crate::fabric::Control::new())
+            .await
+            .unwrap();
+    let mut fabric = crate::fabric::Control::new();
+    let mut imports = fabric.capture_publication_actor();
+    let (router_media, router_port) = wan_host::Service::bind(loopback, origin, None, fabric)
         .await
         .unwrap();
     let media_addr = [edge_media.local_addr(), router_media.local_addr()];
@@ -105,10 +108,8 @@ async fn prove_regional_lanes() {
     };
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], vec![], origin);
-    let mut fabric = crate::fabric::Control::new();
-    let mut imports = fabric.capture_publication_actor();
-    router.set_links(router_links, vec![port], vec![fabric], origin);
+    edge.set_links(link_control(origin), vec![], origin);
+    router.set_links(router_links, vec![port], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -222,8 +223,8 @@ async fn prove_regional_lanes() {
 
     let (sender, edge_control) = open_media(edge);
     let (receiver, router_control) = open_media(router);
-    let edge_task = task::spawn(edge_media.run(stop.child_token()));
-    let router_task = task::spawn(router_media.run(stop.child_token()));
+    let edge_task = task::spawn(edge_media.activate(stop.child_token()).unwrap());
+    let router_task = task::spawn(router_media.activate(stop.child_token()).unwrap());
     let (source, tx, window) = open_data(
         edge.links.as_mut().unwrap(),
         router.links.as_mut().unwrap(),

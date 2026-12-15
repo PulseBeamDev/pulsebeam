@@ -30,9 +30,10 @@ counters. No shared packet-rate polling registry is required.
 one bounded poll/tick using runtime-owned UDP readiness and absolute deadlines.
 Socket owners stay on their original worker. For a socketless endpoint or
 publication, `ServiceLauncher::try_launch` returns a lifetime ID. Look it up
-in the executor's observations and pass it to `MigrationHandle` to request a
-move. A handoff drops reactor-bound waits and transfers the same pinned box
-through reserved control capacity. Adoption failure permits one rollback.
+in the executor's observations. Pass the ID, destination and adoption deadline
+to `MigrationHandle`. A handoff drops reactor-bound waits and transfers the
+same pinned box through reserved control capacity. If the deadline passes
+before adoption, the service returns to its source once, with a new generation.
 A retired ID cannot address a new service, even if it uses the same worker slot.
 `DataExecutor::finish` joins owned workers and accounts for queued handoffs.
 

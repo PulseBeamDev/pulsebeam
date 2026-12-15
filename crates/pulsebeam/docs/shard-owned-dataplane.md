@@ -24,13 +24,14 @@ not another room or residency registry. The runtime executes explicit worker
 assignments and move requests, without an autonomous balancing policy.
 Busy time is normalized by each service's actual sampling interval, then
 aggregated over multiple settled windows. Participant counts are only an admission
-fallback or tie-breaker; room costs are not assumed equal. Candidate moves must
-provide substantial relief across the observed demand range while retaining
-destination headroom. A fixed reserve is a heuristic, not a measured warmup bound.
+fallback or tie-breaker. Overload relief takes priority over reuniting a
+publication with its publishing endpoint. Both require destination headroom,
+including a fixed reserve. Pinned socket and Link work counts toward load
+but cannot move.
 Continuous balancing permits only one outstanding move. Every attempt fences
 history through an observation-only hold, followed by fresh windows and candidate
-persistence. It moves only an independently useful whole service, not a lone
-indivisible hot shard. Every bounded tick explicitly yields before
+persistence. A publication follows a moved endpoint by its lifetime ID, not
+by the worker's slot. Forwarding never reads placement. Every bounded tick explicitly yields before
 another tick, even when input remains ready.
 
 Native Linux handoff drops the reactor timer but keeps the absolute deadline.

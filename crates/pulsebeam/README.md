@@ -39,11 +39,13 @@ without a second placement registry. Existing room partitions keep their logical
 shard. New partitions prefer measured worker occupancy, with participant counts
 as a fallback or tie-breaker, not an assumption of equal media cost. Explicit
 round-robin placement remains available for simulations.
-Only socketless services can move. Each endpoint owns its connection and
-input queue. Each publication owns its history and fanout cursor. A move
-transfers one service between bounded polls, preserving its allocation,
-logical identity, queued input and absolute deadlines. UDP sockets and
-ICE-TCP writers stay on their original workers.
+
+A publication starts beside its endpoint or Link host when capacity permits.
+When an endpoint moves, existing publications can follow independently after
+load settles. They stay separate if the destination lacks headroom. A move
+transfers one socketless service between polls, preserving its identity, input,
+history, fanout cursor and deadlines. UDP sockets, Link hosts and ICE-TCP
+writers stay on their original workers.
 
 Simulation retains `with_current_runtime()` with synthetic thread-local sockets
 and virtual time, without launching native dataplane threads. Cross-reactor

@@ -74,9 +74,14 @@ async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
     let control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
     let mut links = Links::new(control, Vec::new(), origin);
-    let (_host, provisioner) = wan_host::Service::bind("[::1]:0".parse().unwrap(), origin, None)
-        .await
-        .unwrap();
+    let (_host, provisioner) = wan_host::Service::bind(
+        "[::1]:0".parse().unwrap(),
+        origin,
+        None,
+        crate::fabric::Control::new(),
+    )
+    .await
+    .unwrap();
     let network = links.reserve_wan_peer().unwrap();
     let boot = member();
     let remote = LocalIdentity::generate().unwrap();
@@ -110,12 +115,16 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (port, _mailbox) = control.create_port().unwrap();
     let mut links = Links::new(control, vec![port], origin);
     let address = "127.0.0.1:0".parse().unwrap();
-    let (sender_host, sender) = wan_host::Service::bind(address, origin, None)
-        .await
-        .unwrap();
-    let (receiver_host, provisioner) = wan_host::Service::bind(address, origin, None)
-        .await
-        .unwrap();
+    let (sender_host, sender) =
+        wan_host::Service::bind(address, origin, None, crate::fabric::Control::new())
+            .await
+            .unwrap();
+    let mut fabric = crate::fabric::Control::new();
+    let mut spawned = fabric.capture_publication_actor();
+    let (receiver_host, provisioner) =
+        wan_host::Service::bind(address, origin, None, fabric.clone())
+            .await
+            .unwrap();
     let left = LocalIdentity::generate().unwrap();
     let right = LocalIdentity::generate().unwrap();
     let outbound = NetworkPeer {
@@ -164,8 +173,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.is_wan_peer(refused));
     links.close_peer(refused);
     let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
-    let sender_task = pulsebeam_runtime::task::spawn(sender_host.run(shutdown.child_token()));
-    let receiver_task = pulsebeam_runtime::task::spawn(receiver_host.run(shutdown.child_token()));
+    let sender_task =
+        pulsebeam_runtime::task::spawn(sender_host.activate(shutdown.child_token()).unwrap());
+    let receiver_task =
+        pulsebeam_runtime::task::spawn(receiver_host.activate(shutdown.child_token()).unwrap());
     let timeout = Duration::from_secs(2);
     pulsebeam_runtime::time::timeout(timeout, async {
         while !sender_lane.is_ready() || !receiver_lane.is_ready() {
@@ -280,9 +291,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             Err(BindError::Closed)
         ));
     }
-    let mut fabric = crate::fabric::Control::new();
-    let mut spawned = fabric.capture_publication_actor();
-    links.publications.push(fabric.clone());
     let mut gate = None;
     let live_window = links
         .stage_wan_live_receive(now, spec(), |child, cutoff| {

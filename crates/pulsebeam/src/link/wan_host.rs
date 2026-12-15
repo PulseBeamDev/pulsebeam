@@ -237,7 +237,7 @@ pub(crate) struct WanHost {
     lease: Option<Lease>,
 }
 
-pub(crate) async fn bind_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+async fn bind_socket(address: SocketAddr) -> io::Result<pulsebeam_udp::BoundUdpSocket> {
     let mut options = BindOptions::new(address);
     options.max_datagram_bytes = wan::MAX_DATAGRAM_BYTES;
     options.receive_ecn = true;
@@ -248,7 +248,7 @@ pub(crate) async fn bind_socket(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = pulsebeam_runtime::net::bind_directed_udp_socket(options).await?;
     #[cfg(not(feature = "sim"))]
     let socket = pulsebeam_udp::bind(options).await?;
-    socket.activate()
+    Ok(socket)
 }
 
 impl WanHost {
@@ -940,6 +940,7 @@ impl WanHost {
 
 fn command_channel(
     id: NetworkId,
+    publications: crate::fabric::Control,
 ) -> (
     Commands,
     pulsebeam_queue::Receiver<Command>,
@@ -947,7 +948,11 @@ fn command_channel(
 ) {
     let (sender, receiver) = pulsebeam_queue::bounded(const { NonZeroUsize::new(16).unwrap() });
     let (media, inbox, budget) = egress::media_channels();
-    (Commands::new(id, sender, media, budget), receiver, inbox)
+    (
+        Commands::new(id, publications, sender, media, budget),
+        receiver,
+        inbox,
+    )
 }
 
 fn fence_receive(route: &LiveReceive) {

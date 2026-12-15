@@ -760,7 +760,6 @@ impl NodeBuilder {
         }
 
         let mut tcp_service = None;
-        let mut link_results = Vec::new();
         let mut boot_results = Vec::new();
         let result: Result<()> = async {
         let mut tcp_rxs = Vec::with_capacity(shard_count);
@@ -880,7 +879,6 @@ impl NodeBuilder {
         };
 
         let mut view_writers = Vec::with_capacity(shard_count);
-        let mut publications = Vec::with_capacity(shard_count);
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -915,7 +913,6 @@ impl NodeBuilder {
             let fabric = fabric.on_worker(worker);
             let launcher = fabric.launcher().context("missing endpoint worker")?;
 
-            publications.push(fabric.clone());
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let udp_sock = udp_sock.activate()?;
@@ -979,11 +976,11 @@ impl NodeBuilder {
         if let Some(peer) = self.sim_ownership_peer.as_ref() {
             controller.set_sim_ownership_peer(peer.clone());
         }
-        controller.set_links(links, frame_ports, publications, clock_origin);
+        controller.set_links(links, frame_ports, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }
-        let mut hosts = Vec::new();
+        let mut link_ids = shard_count..usize::MAX;
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
         if let Some(tree) = &self.region_tree {
             let identity = self.provisioned_peers.first().map(|local| (member(local.local), &local.receipt_key));
@@ -1036,9 +1033,10 @@ impl NodeBuilder {
                 };
                 #[cfg(feature = "sim")]
                 let remote = peer.remote.0;
-                let (host, provisioner) = crate::link::wan_host::Service::bind(peer.listen, clock_origin, peer.protected_egress_bps)
-                    .await.context("binding enrolled Fabric WAN UDP")?;
-                hosts.push(Box::new(host));
+                let provisioner = crate::link::wan_host::Service::launch(
+                    &mut shard_executor, link_ids.next().context("Link identity exhausted")?, &fabric,
+                    peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
+                ).await.context("starting enrolled Fabric WAN UDP")?;
                 let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
                 if scope.is_border() {
                     controller.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
@@ -1107,10 +1105,10 @@ impl NodeBuilder {
                 }
                 port
             };
-            let (host, provisioner) = crate::link::wan_host::Service::bind(
-                peer.listen, clock_origin, peer.protected_egress_bps,
-            ).await.context("binding nonfragmenting Fabric WAN UDP")?;
-            hosts.push(Box::new(host));
+            let provisioner = crate::link::wan_host::Service::launch(
+                &mut shard_executor, link_ids.next().context("Link identity exhausted")?, &fabric,
+                peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
+            ).await.context("starting provisioned Fabric WAN UDP")?;
             if scope.is_some_and(|scope| scope.is_border()) {
                 let remote = member(peer.remote);
                 controller.add_regional_border(remote, regional.context("region border requires regional control")?)?;
@@ -1121,21 +1119,6 @@ impl NodeBuilder {
         }
         #[cfg(feature = "sim")]
         anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
-        for host in hosts {
-            let cancellation = shutdown.child_token();
-            let node_shutdown = shutdown.clone();
-            let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
-            link_results.push(result);
-            let task = async move {
-                let result = host.run(cancellation).await;
-                if result.is_err() { node_shutdown.cancel(); }
-                let _ = report.send(result);
-            };
-            #[cfg(feature = "sim")]
-            control_tasks.spawn_local(task);
-            #[cfg(not(feature = "sim"))]
-            control_tasks.spawn(task);
-        }
         controller.set_execution(shard_executor.migration_handle());
         controller.set_steering(steering);
         if let Some(ready) = self.link_control {
@@ -1250,12 +1233,6 @@ impl NodeBuilder {
         result?;
         tcp_result?;
         data_result?;
-        for result in link_results {
-            result
-                .await
-                .context("Link host task stopped without reporting")?
-                .context("Link UDP host failed")?;
-        }
         for result in boot_results {
             result
                 .await

@@ -1,4 +1,10 @@
-use std::num::NonZeroU64;
+use pulsebeam_runtime::rt::{self, DataExecutor, ManagedService};
+use std::{
+    future::Future,
+    num::NonZeroU64,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use pulsebeam_link::{LinkError, NetworkPeer, PeerControl};
 use pulsebeam_runtime::sync::CancellationToken;
@@ -15,14 +21,33 @@ const LIMITS: wan::Limits = wan::Limits {
 /// One fixed-address, nonfragmenting socket, reused only by fresh WAN
 /// associations. Closing a session drops its key epoch and shard destinations.
 pub(crate) struct Service {
-    socket: UdpSocket,
+    socket: pulsebeam_udp::BoundUdpSocket,
     opens: pulsebeam_queue::Receiver<Open>,
     origin: Instant,
     protected_egress_bps: Option<NonZeroU64>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Provisioner(pulsebeam_queue::Sender<Open>);
+pub(crate) struct Provisioner {
+    opens: pulsebeam_queue::Sender<Open>,
+    publications: crate::fabric::Control,
+}
+
+// The association waits on socket readiness, control and repair deadlines
+// together. Its suspended future must stay on the activating reactor.
+struct Pinned<F>(Pin<Box<F>>);
+
+impl<F: Future<Output = io::Result<()>> + 'static> rt::Service for Pinned<F> {
+    const KIND: rt::ServiceKind = rt::ServiceKind::Pinned;
+
+    fn poll_service(
+        &mut self,
+        _: &mut rt::ManagedIo,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0.as_mut().poll(cx)
+    }
+}
 
 struct Open {
     id: NetworkId,
@@ -32,10 +57,39 @@ struct Open {
 }
 
 impl Service {
+    pub(crate) async fn launch(
+        executor: &mut DataExecutor,
+        id: usize,
+        control: &crate::fabric::Control,
+        address: SocketAddr,
+        origin: Instant,
+        protected_egress_bps: Option<NonZeroU64>,
+        shutdown: CancellationToken,
+    ) -> io::Result<Provisioner> {
+        let worker = id
+            .checked_rem(executor.worker_count())
+            .ok_or_else(|| io::Error::other("missing Link worker"))?;
+        let (host, port) = Self::bind(
+            address,
+            origin,
+            protected_egress_bps,
+            control.on_worker(worker),
+        )
+        .await?;
+        executor
+            .spawn_on(id, worker, move || {
+                let task = host.activate(shutdown)?;
+                Ok(ManagedService::without_socket(Pinned(Box::pin(task))))
+            })
+            .await?;
+        Ok(port)
+    }
+
     pub(crate) async fn bind(
         address: SocketAddr,
         origin: Instant,
         protected_egress_bps: Option<NonZeroU64>,
+        publications: crate::fabric::Control,
     ) -> io::Result<(Self, Provisioner)> {
         if address.ip().is_unspecified() {
             return Err(io::Error::new(
@@ -52,7 +106,10 @@ impl Service {
                 origin,
                 protected_egress_bps,
             },
-            Provisioner(sender),
+            Provisioner {
+                opens: sender,
+                publications,
+            },
         ))
     }
 
@@ -61,43 +118,49 @@ impl Service {
         self.socket.local_addr()
     }
 
-    pub(crate) async fn run(self, shutdown: CancellationToken) -> io::Result<()> {
+    pub(crate) fn activate(
+        self,
+        shutdown: CancellationToken,
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
         let Self {
-            mut socket,
+            socket,
             mut opens,
             origin,
             protected_egress_bps,
         } = self;
-        loop {
-            let request = pulsebeam_runtime::select! {
-                _ = shutdown.cancelled() => return Ok(()),
-                request = opens.recv() => request,
-            };
-            let Some(Open {
-                id,
-                driver,
-                commands,
-                media,
-            }) = request
-            else {
-                return Ok(());
-            };
-            let mut host = WanHost::attach(socket, id, origin, driver, LIMITS.active_windows);
-            host.commands = Some(commands);
-            host.egress.inbox = Some(media);
-            host.egress.protected_egress_bps = protected_egress_bps;
-            let endpoint = host.binding().peer;
-            tracing::debug!(epoch = id.epoch(), %endpoint, "Fabric WAN association opened");
-            let result = host.drive(&shutdown).await;
-            socket = host.socket;
-            match result {
-                Ok(()) => {}
-                Err(Error::Io(error)) => return Err(error),
-                Err(error) => {
-                    tracing::debug!(epoch = id.epoch(), %endpoint, ?error, "Fabric WAN association closed");
+        let mut socket = socket.activate()?;
+        Ok(async move {
+            loop {
+                let request = pulsebeam_runtime::select! {
+                    _ = shutdown.cancelled() => return Ok(()),
+                    request = opens.recv() => request,
+                };
+                let Some(Open {
+                    id,
+                    driver,
+                    commands,
+                    media,
+                }) = request
+                else {
+                    return Ok(());
+                };
+                let mut host = WanHost::attach(socket, id, origin, driver, LIMITS.active_windows);
+                host.commands = Some(commands);
+                host.egress.inbox = Some(media);
+                host.egress.protected_egress_bps = protected_egress_bps;
+                let endpoint = host.binding().peer;
+                tracing::debug!(epoch = id.epoch(), %endpoint, "Fabric WAN association opened");
+                let result = host.drive(&shutdown).await;
+                socket = host.socket;
+                match result {
+                    Ok(()) => {}
+                    Err(Error::Io(error)) => return Err(error),
+                    Err(error) => {
+                        tracing::debug!(epoch = id.epoch(), %endpoint, ?error, "Fabric WAN association closed");
+                    }
                 }
             }
-        }
+        })
     }
 }
 
@@ -145,8 +208,8 @@ impl Provisioner {
         id: NetworkId,
         driver: wan::Driver<FabricWanCodec, Window>,
     ) -> Result<Commands, LinkError> {
-        let (port, commands, media) = command_channel(id);
-        self.0
+        let (port, commands, media) = command_channel(id, self.publications.clone());
+        self.opens
             .try_send(Open {
                 id,
                 driver,

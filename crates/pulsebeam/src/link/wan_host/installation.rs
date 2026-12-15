@@ -13,6 +13,7 @@ type Report = oneshot::Sender<Result<Window, Error>>;
 
 pub(crate) struct Commands {
     peer: NetworkId,
+    pub(crate) publications: crate::fabric::Control,
     pub(super) sender: pulsebeam_queue::Sender<Command>,
     pub(super) media: super::egress::MediaSenders,
     budget: super::egress::BudgetReader,
@@ -21,12 +22,14 @@ pub(crate) struct Commands {
 impl Commands {
     pub(super) fn new(
         peer: NetworkId,
+        publications: crate::fabric::Control,
         sender: pulsebeam_queue::Sender<Command>,
         media: super::egress::MediaSenders,
         budget: super::egress::BudgetReader,
     ) -> Self {
         Self {
             peer,
+            publications,
             sender,
             media,
             budget,

@@ -633,20 +633,19 @@ impl Links {
                     .publication
                     .independent(initial)
                     .ok_or(BindError::Capacity)?,
-                None => {
-                    let worker = addresses
-                        .first()
-                        .map_or(0, |address| address.shard().index());
-                    let control = self.publications.get(worker).ok_or(BindError::Closed)?;
-                    crate::fabric::Import::new(
-                        control,
-                        publisher.publication,
-                        publisher.emission,
-                        publisher.incarnation,
-                        initial,
-                    )
-                    .ok_or(BindError::Capacity)?
-                }
+                None => crate::fabric::Import::new(
+                    &self
+                        .wan
+                        .get(&network)
+                        .ok_or(BindError::Closed)?
+                        .commands
+                        .publications,
+                    publisher.publication,
+                    publisher.emission,
+                    publisher.incarnation,
+                    initial,
+                )
+                .ok_or(BindError::Capacity)?,
             }
         };
         let input = LiveInput {

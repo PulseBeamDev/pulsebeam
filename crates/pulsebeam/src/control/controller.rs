@@ -758,12 +758,9 @@ impl ControllerActor {
         &mut self,
         links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
         ports: Vec<pulsebeam_link::PortId>,
-        publications: Vec<crate::fabric::Control>,
         origin: pulsebeam_runtime::time::Instant,
     ) {
-        let mut links = super::link::Links::new(links, ports, origin);
-        links.publications = publications;
-        self.links = Some(links);
+        self.links = Some(super::link::Links::new(links, ports, origin));
     }
 
     pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
