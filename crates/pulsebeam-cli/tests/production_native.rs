@@ -351,7 +351,7 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
     }
     let (server, lite) =
         if receiver_room == ROOM && std::env::var_os("PULSEBEAM_FOREIGN_SMOKE").is_none() {
-            destination::DestinationServer::with_lite(Ok)
+            destination::DestinationServer::with_lite()
                 .await
                 .map(|(server, endpoint)| (server, Some(endpoint)))
         } else {

@@ -1378,23 +1378,8 @@ impl Connection {
         let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
             pulsebeam_rtc::WriteError::UnknownStream,
         ))?;
-        let previous = output.leg.projected_epoch();
-        let profile = packet.1.header().profile;
         self.transport
-            .queue_fabric_rtp(&mut output.leg, scope, output.source, packet)?;
-        if previous != Some(scope) {
-            use pulsebeam_core::fabric::Profile;
-            let profile = match profile {
-                Profile::Opus => "opus",
-                Profile::H264 => "h264",
-                Profile::Av1 => "av1",
-                Profile::Vp8 => "vp8",
-                Profile::Vp9 => "vp9",
-                Profile::Opaque => "opaque",
-            };
-            metrics::counter!("fabric_rtp_branch_admissions", "profile" => profile).increment(1);
-        }
-        Ok(())
+            .queue_fabric_rtp(&mut output.leg, scope, output.source, packet)
     }
 
     fn prepare_whip_rtp_ingress(

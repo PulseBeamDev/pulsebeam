@@ -6,11 +6,7 @@ pub struct LiteEndpoint {
 }
 
 impl DestinationServer {
-    pub async fn with_lite(
-        configure: impl FnOnce(pulsebeam::node::NodeBuilder) -> TestResult<pulsebeam::node::NodeBuilder>
-        + Send
-        + 'static,
-    ) -> TestResult<(Self, LiteEndpoint)> {
+    pub async fn with_lite() -> TestResult<(Self, LiteEndpoint)> {
         let tls = lite_fixture::placement::tls()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -26,7 +22,7 @@ impl DestinationServer {
                 address,
                 tokio_util::sync::CancellationToken::new(),
             ));
-            configure(node)
+            Ok(node)
         })
         .await?;
         Ok((server, endpoint))

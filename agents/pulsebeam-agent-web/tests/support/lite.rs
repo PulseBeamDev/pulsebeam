@@ -1,12 +1,4 @@
-use std::{
-    cell::Cell,
-    net::{Ipv4Addr, SocketAddr},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-};
+use std::{cell::Cell, net::Ipv4Addr, time::Duration};
 
 use agent_core::{
     AgentCommand, AgentConfig, DataDelivery, DesiredState, LiteResource, MediaKind, MediaSlot,
@@ -30,50 +22,6 @@ use crate::{destination::DestinationServer, placement::LiteEndpoint};
 const ROOM: &str = "lite-browser-smoke";
 const BROWSER: &str = "shipped-browser";
 const NATIVE: &str = "linux-lite";
-
-pub async fn start_destination() -> TestResult<(DestinationServer, LiteEndpoint, SocketAddr)> {
-    // Only the admission witness opens the process-global metrics exporter.
-    let metrics = std::net::TcpListener::bind("127.0.0.1:0")?;
-    metrics.set_nonblocking(true)?;
-    let metrics_address = metrics.local_addr()?;
-    let (destination, endpoint) = DestinationServer::with_lite(move |node| {
-        let metrics = TcpListener::from_std(metrics)?;
-        Ok(node.with_internal_metrics_listener(metrics))
-    })
-    .await?;
-    Ok((destination, endpoint, metrics_address))
-}
-
-pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<()> {
-    tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let mut stream = TcpStream::connect(address).await?;
-            stream
-                .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                .await?;
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await?;
-            let admitted = |prefix: &str| {
-                response.lines().any(|line| {
-                    line.strip_prefix(prefix)
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .is_some_and(|count| count > 0)
-                })
-            };
-            if admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"h264\"}")
-                && admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"opus\"}")
-            {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .map_err(
-        |_| "no committed H.264 and Opus Fabric RTP branches in the connected browser smoke",
-    )??;
-    Ok(())
-}
 
 pub async fn witness(
     bidi: &BiDi,
