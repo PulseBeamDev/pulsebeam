@@ -1223,7 +1223,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
             crate::route::fabric::subscriber::Subscriber::new(viewer, publication_id),
         )
         .unwrap();
-    assert!(connection.attach_fabric_media_source(publisher.input(), None, ingress, source, None));
+    assert!(connection.attach_fabric_media_source(publisher.input(), None, ingress, source));
     crate::fabric::turn(&mut driver);
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
     let received = (0..200)

@@ -239,7 +239,7 @@ impl BoundFabricIngress {
         &mut self,
         now: Instant,
         rtp: pulsebeam_rtc::AuthenticatedRtp<'_>,
-        events: &mut impl ParticipantSink,
+        clock: Option<&mut crate::clock::reference::MediaClock>,
     ) -> Result<(), crate::fabric::Rejection> {
         if !rtp.is_repair && !rtp.wire_payload().is_empty() {
             self.loss_measurement
@@ -253,7 +253,7 @@ impl BoundFabricIngress {
         let Ok(Some(input)) = self.ingress.prepare(rtp) else {
             return Ok(());
         };
-        let reference = events.media_clock().and_then(|clock| clock.now(now));
+        let reference = clock.and_then(|clock| clock.now(now));
         let mut timing = None;
         let admission = self.ingress.admit(&input, now, |arrival, timestamp| {
             let Some(clock) = &mut self.clock else {
@@ -305,6 +305,7 @@ pub struct Connection {
     pub(crate) writes:
         pulsebeam_runtime::rt::EndpointWrites<super::batcher::TcpFrame, crate::ice_tcp::TcpFlowId>,
     pub(crate) wake: std::task::Waker,
+    pub(crate) media_clock: Option<crate::clock::reference::MediaClock>,
     downstream: DownstreamAllocator,
     // Warm: touched per poll cycle
     upstream: UpstreamAllocator,
@@ -371,6 +372,7 @@ impl Connection {
             transport,
             writes: Default::default(),
             wake,
+            media_clock: None,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),
@@ -777,6 +779,9 @@ impl Connection {
         #[cfg(feature = "sim")]
         let _sim_guard = sim_span.enter();
 
+        if let Some(clock) = &mut self.media_clock {
+            clock.refresh();
+        }
         self.transport.advance_clock(now);
         self.begin_native_control_turn(now, events);
         // A due egress deadline or a new media handoff can end each drain
@@ -1461,7 +1466,6 @@ impl Connection {
         direct_refresh: Option<crate::fabric::RefreshInbox>,
         ingress: RtpIngress,
         publisher_source: FabricSourceHandle,
-        reference: Option<(Instant, crate::clock::reference::Estimate)>,
     ) -> bool {
         let publication = publisher.source().publication();
         if !self.fabric_source_authorized(publisher_source)
@@ -1498,7 +1502,10 @@ impl Connection {
         };
         let primary_ssrc = ingress.primary_ssrc();
         let deferred = self.transport.claim_fabric_sender_report(primary_ssrc, mid);
-        let clock = reference.and_then(|(now, reference)| {
+        let clock = self.media_clock.as_mut().and_then(|clock| {
+            let now = Instant::now();
+            clock.refresh();
+            let reference = clock.now(now)?;
             crate::rtp::publisher_clock::PublisherClock::admit(
                 publisher_source.clock_binding(),
                 primary_ssrc,
@@ -1682,7 +1689,7 @@ impl Connection {
         now: Instant,
         events: &mut impl ParticipantSink,
     ) -> TransportPollOutput {
-        if let Some(clock) = events.media_clock() {
+        if let Some(clock) = &self.media_clock {
             self.transport.set_sender_report_time(clock);
         }
         if self.media_ingress.is_empty() || !self.fabric_io_authorized() {
@@ -1717,7 +1724,8 @@ impl Connection {
                         .is_some_and(|(_, publication)| publication == binding.publication())
             };
             if authorized
-                && let Err(crate::fabric::Rejection::Conflict) = binding.input(now, rtp, events)
+                && let Err(crate::fabric::Rejection::Conflict) =
+                    binding.input(now, rtp, self.media_clock.as_mut())
             {
                 fenced.insert(binding.publisher_source);
                 events.fence_fabric_source(binding.publisher_source);
@@ -2682,23 +2690,20 @@ mod upstream_route_table_tests {
             publisher.input(),
             None,
             ingress(),
-            source(),
-            None
+            source()
         ));
         connection.authorization_expiry = None;
         assert!(connection.attach_fabric_media_source(
             publisher.input(),
             None,
             ingress(),
-            source(),
-            None
+            source()
         ));
         assert!(!connection.attach_fabric_media_source(
             publisher.input(),
             None,
             ingress(),
-            source(),
-            None
+            source()
         ));
         connection.apply(
             ParticipantEffect::TrackPublished { publication_id },
@@ -2716,8 +2721,7 @@ mod upstream_route_table_tests {
             publisher.input(),
             None,
             ingress(),
-            source(),
-            None
+            source()
         ));
         connection.apply(
             ParticipantEffect::TrackUnpublished { publication_id },

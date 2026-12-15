@@ -87,7 +87,6 @@ impl EventPipeline {
             connection_id: who.connection_id,
             key: who.handle,
             pipeline: self,
-            media_clock: None,
         }
     }
 
@@ -118,14 +117,9 @@ pub struct PipelineSinkRef<'a> {
     connection_id: ConnectionId,
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
-    pub(super) media_clock: Option<&'a mut crate::clock::reference::ShardClock>,
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
-    fn media_clock(&mut self) -> Option<&mut crate::clock::reference::ShardClock> {
-        self.media_clock.as_deref_mut()
-    }
-
     #[inline]
     fn connected(
         &mut self,

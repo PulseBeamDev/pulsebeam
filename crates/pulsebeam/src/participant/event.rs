@@ -24,10 +24,6 @@ pub(crate) trait ParticipantSink {
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn exit(&mut self);
 
-    fn media_clock(&mut self) -> Option<&mut crate::clock::reference::ShardClock> {
-        None
-    }
-
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn stage_fabric_publisher(

@@ -318,7 +318,6 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
@@ -435,12 +434,11 @@ impl ShardWorker {
         metrics: Arc<ShardMetrics>,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
-        global_clock: crate::clock::reference::Snapshot,
-        clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
+        clock: crate::clock::reference::ClockFeed,
     ) -> Self {
         let shard_count = frame_txs.len();
         let mut core = ShardCore::new(shard_id, shard_count, wall, update_rx);
-        core.set_global_clock(global_clock);
+        core.set_clock_feed(clock);
         let router = LinkTransport {
             shard_id,
             frame_txs,
@@ -457,7 +455,6 @@ impl ShardWorker {
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
-            clock_rx,
             event_tx,
             shard_event_backlog: VecDeque::new(),
             frame_rx,
@@ -540,7 +537,6 @@ impl ShardWorker {
         pulsebeam_runtime::select! {
             biased;
             true = self.core.update_readable() => {}
-            true = self.clock_rx.readable() => {}
             ready = io.udp_ready(deadline, false) => { ready?; }
             true = self.frame_rx.readable() => {}
             true = async {
@@ -562,9 +558,6 @@ impl ShardWorker {
         cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
         self.core.observe_execution_time(at);
-        if let Ok(snapshot) = self.clock_rx.try_recv() {
-            self.core.set_global_clock(snapshot);
-        }
         // phase 1: input
         let mut commands: usize = 0;
         for _ in 0..SHARD_COMMAND_BUDGET {

@@ -7,7 +7,7 @@ use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    clock::reference::Snapshot,
+    clock::reference::ClockFeed,
     cluster::{
         RegionTree,
         admission::DiscoveryPort,
@@ -59,8 +59,7 @@ pub(super) struct Discovery {
     scope: Scope,
     key: ApiSigningKey,
     direct: BTreeSet<NodeId>,
-    clock: Snapshot,
-    clocks: pulsebeam_queue::Receiver<Snapshot>,
+    clock: ClockFeed,
     port: DiscoveryPort,
     records: BTreeMap<NodeId, Record>,
     current: BTreeMap<NodeId, Current>,
@@ -77,8 +76,7 @@ impl Discovery {
         scope: Scope,
         key: ApiSigningKey,
         direct: BTreeSet<NodeId>,
-        clock: Snapshot,
-        clocks: pulsebeam_queue::Receiver<Snapshot>,
+        clock: ClockFeed,
         port: DiscoveryPort,
     ) -> Self {
         Self {
@@ -87,7 +85,6 @@ impl Discovery {
             key,
             direct,
             clock,
-            clocks,
             port,
             records: BTreeMap::new(),
             current: BTreeMap::new(),
@@ -100,10 +97,7 @@ impl Discovery {
     }
 
     fn time(&mut self, now: Instant) -> Option<u64> {
-        while let Ok(clock) = self.clocks.try_recv() {
-            self.clock = clock;
-        }
-        let estimate = self.clock.at(now)?;
+        let estimate = self.clock.borrow().at(now)?;
         if estimate.uncertainty_ns? > MAX_UNCERTAINTY_NS {
             return None;
         }

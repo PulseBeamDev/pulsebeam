@@ -86,6 +86,7 @@ pub(crate) struct ParticipantRegistry {
     index: ParticipantIndex,
     pub(super) schedule: EndpointSchedule<ParticipantHandle>,
     wakes: EndpointWakes<ParticipantHandle>,
+    pub(super) clock: Option<crate::clock::reference::ClockFeed>,
 }
 
 impl ParticipantRegistry {
@@ -99,6 +100,7 @@ impl ParticipantRegistry {
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
             schedule: EndpointSchedule::default(),
+            clock: None,
             wakes: EndpointWakes::new(
                 const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
             ),
@@ -123,7 +125,11 @@ impl ParticipantRegistry {
             .participants
             .try_insert_with_key(|key| {
                 let wake = self.wakes.register(key).ok_or(())?;
-                let (connection, port) = Connection::new(cfg, wake);
+                let (mut connection, port) = Connection::new(cfg, wake);
+                connection.media_clock = self
+                    .clock
+                    .clone()
+                    .map(crate::clock::reference::MediaClock::new);
                 input = Some(port);
                 Ok::<_, ()>(Box::new(ParticipantMeta {
                     connection,

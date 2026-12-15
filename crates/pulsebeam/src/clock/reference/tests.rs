@@ -226,21 +226,25 @@ fn step_invalidates_lock_and_recovery_slews_in_both_directions() {
 }
 
 #[test]
-fn delayed_negative_slew_never_regresses_a_shard_execution_clock() {
+fn delayed_negative_slew_never_regresses_an_endpoint_clock() {
     let start = Instant::now();
     let base = 1_700_000_000_000_000_000;
     let mut authority = Authority::start(
         Policy::parse(TABLE).unwrap(),
         sample(start, 0, base, 0, Some(100)),
     );
-    let mut late = ShardClock::new(authority.snapshot.clone());
+    let (updates, feed) = pulsebeam_runtime::sync::watch::channel(authority.snapshot.clone());
+    let mut late = MediaClock::new(feed.clone());
     for second in 1..=2 {
         let s = sample(start, second, base, -2_000_000, Some(100));
         authority.refresh(s.at, None, Some(s));
     }
     let at = start + Duration::from_millis(2_900);
     let previous = late.now(at).unwrap();
-    late.update(authority.snapshot.clone());
+    updates.send_replace(authority.snapshot.clone());
+    late.refresh();
+    let mut fresh = MediaClock::new(feed);
+    assert_eq!(fresh.now(at), authority.snapshot.at(at));
     let clamped = late.now(at + Duration::from_micros(20)).unwrap();
     assert_eq!(clamped.global, previous.global);
     assert_eq!(clamped.uncertainty_ns, None);
@@ -274,17 +278,16 @@ fn leap_labels_and_policy_expiry_do_not_stop_continuous_time() {
     );
 
     let start = Instant::now();
-    let leap_clock = ShardClock::new(
-        Authority::start(
-            Policy::parse(TABLE).unwrap(),
-            Sample {
-                at: start,
-                global: inserted,
-                error_ns: Some(0),
-            },
-        )
-        .snapshot,
-    );
+    let snapshot = Authority::start(
+        Policy::parse(TABLE).unwrap(),
+        Sample {
+            at: start,
+            global: inserted,
+            error_ns: Some(0),
+        },
+    )
+    .snapshot;
+    let leap_clock = MediaClock::new(pulsebeam_runtime::sync::watch::channel(snapshot).1);
     assert!(leap_clock.sender_report_time(start).is_none());
     assert!(
         leap_clock

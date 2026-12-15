@@ -171,7 +171,7 @@ fn elapsed(now: Instant, earlier: Instant) -> Option<i64> {
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
-    // Immutable and cloned only on the control refresh and shard handoff.
+    // Shared immutable policy. Each consumer caches the latest observed snapshot.
     #[allow(
         clippy::disallowed_types,
         reason = "immutable UTC policy, not shared packet state"
@@ -216,15 +216,17 @@ impl Snapshot {
     }
 }
 
-/// Shard-owned view of the authority. A delayed mailbox delivery may replace
-/// one extrapolation with another that is slightly behind it. Do not send the
-/// execution clock backwards or claim locked quality until it catches up.
-pub(crate) struct ShardClock {
+pub(crate) type ClockFeed = pulsebeam_runtime::sync::watch::Receiver<Snapshot>;
+
+/// A new snapshot may project slightly behind the last one. Keep the
+/// monotonic floor with the endpoint, including across worker transfers.
+pub(crate) struct MediaClock {
+    feed: ClockFeed,
     snapshot: Snapshot,
     last: Option<(Instant, GlobalInstant)>,
 }
 
-impl ShardClock {
+impl MediaClock {
     #[cfg(test)]
     pub(crate) fn fixture(at: Instant, global: GlobalInstant) -> Self {
         let policy = Policy::new(
@@ -239,18 +241,24 @@ impl ShardClock {
             global,
             error_ns: None,
         };
-        Self::new(Authority::start(policy, sample).snapshot)
+        Self::new(
+            pulsebeam_runtime::sync::watch::channel(Authority::start(policy, sample).snapshot).1,
+        )
     }
 
-    pub(crate) fn new(snapshot: Snapshot) -> Self {
+    pub(crate) fn new(mut feed: ClockFeed) -> Self {
+        let snapshot = feed.borrow_and_update().clone();
         Self {
+            feed,
             snapshot,
             last: None,
         }
     }
 
-    pub(crate) fn update(&mut self, snapshot: Snapshot) {
-        self.snapshot = snapshot;
+    pub(crate) fn refresh(&mut self) {
+        if self.feed.has_changed().unwrap_or(false) {
+            self.snapshot = self.feed.borrow_and_update().clone();
+        }
     }
 
     pub(crate) fn sender_report_time(
@@ -489,7 +497,7 @@ impl ClockService {
 
     pub(crate) async fn run(
         mut self,
-        senders: Vec<pulsebeam_queue::Sender<Snapshot>>,
+        updates: pulsebeam_runtime::sync::watch::Sender<Snapshot>,
         shutdown: CancellationToken,
     ) {
         let mut timer = interval(SAMPLE_INTERVAL);
@@ -516,9 +524,7 @@ impl ClockService {
                         None => (None, self.source.sample(&self.authority.snapshot.policy)),
                     };
                     self.authority.refresh(Instant::now(), replacement, sample);
-                    for sender in &senders {
-                        let _ = sender.try_send(self.snapshot());
-                    }
+                    updates.send_replace(self.snapshot());
                 }
             }
         }

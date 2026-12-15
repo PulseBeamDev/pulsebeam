@@ -12,7 +12,7 @@ use pulsebeam_link::{LinkTime, NetworkId, NetworkPeer, PeerControl};
 use pulsebeam_runtime::{sync::mpsc, time::Instant};
 
 use crate::{
-    clock::reference::Snapshot,
+    clock::reference::ClockFeed,
     cluster::{
         RegionTree,
         admission::{AdmittedBoot, BootSession, DiscoveryPort, MediaCredentials},
@@ -789,8 +789,7 @@ impl ControllerActor {
         epoch: [u8; 16],
         key: ApiSigningKey,
         direct: BTreeSet<NodeId>,
-        clock: Snapshot,
-        clocks: pulsebeam_queue::Receiver<Snapshot>,
+        clock: ClockFeed,
         port: DiscoveryPort,
     ) -> anyhow::Result<()> {
         let routing = self
@@ -815,7 +814,6 @@ impl ControllerActor {
             key,
             direct,
             clock,
-            clocks,
             port,
         ));
         Ok(())

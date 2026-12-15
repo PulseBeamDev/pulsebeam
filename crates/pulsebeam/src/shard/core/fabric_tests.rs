@@ -703,9 +703,10 @@ impl FabricRtpFixture {
         at: Instant,
         global: pulsebeam_clock::time::GlobalInstant,
     ) {
-        for execution in self.cross_shard.iter_mut().chain([&mut self.execution]) {
-            execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(at, global));
-        }
+        self.publisher().media_clock =
+            Some(crate::clock::reference::MediaClock::fixture(at, global));
+        self.receiver().media_clock =
+            Some(crate::clock::reference::MediaClock::fixture(at, global));
     }
 
     pub(crate) fn new(
@@ -947,15 +948,13 @@ impl FabricRtpFixture {
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
         let receiver = execution.registry.resolve_mut(handle).unwrap();
-        let mut sink =
-            execution
-                .pipeline
-                .participant_sink(crate::shard::events::ParticipantBinding {
-                    participant_id: receiver.participant_id,
-                    connection_id: receiver.connection_id,
-                    handle,
-                });
-        sink.media_clock = execution.global_clock.as_mut();
+        let sink = execution
+            .pipeline
+            .participant_sink(crate::shard::events::ParticipantBinding {
+                participant_id: receiver.participant_id,
+                connection_id: receiver.connection_id,
+                handle,
+            });
         (receiver, sink)
     }
 

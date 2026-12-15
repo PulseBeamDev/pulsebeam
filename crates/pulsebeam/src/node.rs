@@ -852,13 +852,7 @@ impl NodeBuilder {
         // One NTP<->Instant anchor for the whole node: read the wall clock once,
         // here, so every shard shares a timeline and nothing reads it again.
         let wall_anchor = WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now());
-        let initial_global_clock = global_clock.snapshot();
-        let mut clock_senders = Vec::with_capacity(shard_count);
-        let discovery_clock = self.enrolled_boot.as_ref().map(|_| {
-            let (tx, rx) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-            clock_senders.push(tx);
-            rx
-        });
+        let (clock_updates, clock) = pulsebeam_runtime::sync::watch::channel(global_clock.snapshot());
 
         let mut shard_contexts = Vec::with_capacity(shard_count);
 
@@ -911,9 +905,7 @@ impl NodeBuilder {
             let occupancy = Arc::new(ShardMetrics::new());
             let worker_occupancy = occupancy.clone();
             let shard_stats_tx = stats_tx.clone();
-            let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
-            clock_senders.push(clock_tx);
-            let initial_global_clock = initial_global_clock.clone();
+            let clock = clock.clone();
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
             let fabric = fabric.clone().with_launcher(
@@ -937,8 +929,7 @@ impl NodeBuilder {
                         worker_occupancy,
                         shard_stats_tx,
                         wall_anchor,
-                        initial_global_clock,
-                        clock_rx,
+                        clock,
                     );
                     shard.enable_fabric(fabric);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
@@ -952,7 +943,7 @@ impl NodeBuilder {
             });
         }
 
-        control_tasks.spawn(global_clock.run(clock_senders, shutdown.child_token()));
+        control_tasks.spawn(global_clock.run(clock_updates, shutdown.child_token()));
 
         if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
             control_tasks.spawn(ignore(ctx.serve_internal_http(
@@ -1020,7 +1011,7 @@ impl NodeBuilder {
             let first = enrolled.first().context("no enrolled control lanes")?;
             controller.set_regional_discovery(
                 first.authority_epoch, first.receipt_key.clone(), enrolled.iter().map(|peer| peer.remote.0).collect(),
-                initial_global_clock, discovery_clock.context("missing regional discovery clock")?, port,
+                clock, port,
             )?;
             for mut peer in enrolled {
                 let scope = tree.enrolled_adjacency(boot.member.node, peer.remote.0).context("missing enrolled adjacency")?;

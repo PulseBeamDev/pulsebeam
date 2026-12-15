@@ -76,7 +76,6 @@ pub(crate) struct ShardExecution {
     publisher_interests: Vec<ActivePublisherInterest>,
     pipeline: EventPipeline,
     wall: WallAnchor,
-    global_clock: Option<crate::clock::reference::ShardClock>,
 }
 
 impl ShardCore {
@@ -93,11 +92,8 @@ impl ShardCore {
         }
     }
 
-    pub(crate) fn set_global_clock(&mut self, snapshot: crate::clock::reference::Snapshot) {
-        match &mut self.execution.global_clock {
-            Some(clock) => clock.update(snapshot),
-            clock @ None => *clock = Some(crate::clock::reference::ShardClock::new(snapshot)),
-        }
+    pub(crate) fn set_clock_feed(&mut self, clock: crate::clock::reference::ClockFeed) {
+        self.execution.registry.clock = Some(clock);
     }
 
     pub(crate) fn observe_execution_time(&mut self, at: net::ReceiveTime) -> net::ReceiveTime {
@@ -271,7 +267,6 @@ impl ShardExecution {
             publisher_interests: Vec::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
-            global_clock: None,
         }
     }
 
@@ -981,12 +976,6 @@ impl ShardExecution {
         if !owner.fabric_io_authorized() {
             return None;
         }
-        let now = Instant::now();
-        let reference = self
-            .global_clock
-            .as_mut()
-            .and_then(|clock| clock.now(now))
-            .map(|estimate| (now, estimate));
         let refresh = ingress.refreshable();
         let repair = ingress.repairable();
         let measure = emission.selects_dd_encoding();
@@ -1003,7 +992,7 @@ impl ShardExecution {
                 .attach_direct_publisher(source, owner.authorization_expiry(), signal)
         {
             let installed = port.source().clone();
-            if owner.attach_fabric_media_source(port, inbox, ingress, source, reference) {
+            if owner.attach_fabric_media_source(port, inbox, ingress, source) {
                 return Some((source, installed));
             }
         }
@@ -1479,7 +1468,6 @@ impl ShardExecution {
         };
         let refresh_deadline = participant.poll_direct_refreshes(now);
         let mut sink = self.pipeline.participant_sink(who);
-        sink.media_clock = self.global_clock.as_mut();
         let direct_deadline = participant.drain_direct_rtp(now);
         let deadline = participant
             .poll(now, &mut sink)

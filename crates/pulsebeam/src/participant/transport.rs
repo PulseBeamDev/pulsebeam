@@ -359,7 +359,7 @@ impl RtcDriver {
         resolved
     }
 
-    pub(super) fn set_sender_report_time(&mut self, clock: &crate::clock::reference::ShardClock) {
+    pub(super) fn set_sender_report_time(&mut self, clock: &crate::clock::reference::MediaClock) {
         let at = self.rtc_clock.into_std();
         if self.rtc.sender_report_due(at) {
             self.rtc
