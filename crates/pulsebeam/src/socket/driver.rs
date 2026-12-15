@@ -10,47 +10,29 @@ use std::{
 )]
 use std::sync::Arc;
 
-use crate::clock::WallAnchor;
-
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net::{self, RecvPacketBatch};
 
-use crate::{SocketId, entity::ParticipantId, participant::ConnectionConfig, track::Track};
+use crate::{SocketId, participant::ConnectionConfig};
 
-use super::core::ShardCore;
+use super::bindings::Bindings;
 
-/// Depth of the shard -> controller topology queue.
-///
-/// Deliberately large and preallocated. Every entry is one topology change
-/// (publish, subscribe, teardown, participant lifecycle) — control-rate events,
-/// not per-packet — so a healthy node never comes close.
-pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
-
-/// Depth of the controller -> shard command queue.
+/// Depth of the controller -> socket command queue.
 ///
 /// Both directions are non-blocking; the controller requeues a full command
 /// mailbox and retries on a later tick.
 ///
 /// Both directions read these capacities from here so the queue bounds do not
 /// drift apart at their call sites.
-pub(crate) const SHARD_COMMAND_CAPACITY: usize = 1024;
+pub(crate) const SOCKET_COMMAND_CAPACITY: usize = 1024;
 
-pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
-pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
-pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
+pub(crate) const SOCKET_COMMAND_BUDGET: usize = 64;
+pub(crate) const UDP_BATCH_BUDGET: usize = 256;
 pub(super) const UDP_WRITE_BUDGET: usize = 64;
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ShardError {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error),
-    #[error("Manager hung up")]
-    ManagerDisconnected,
-}
 
 /// One FIFO per socket owner orders installation, removal and drain receipts.
 #[derive(Debug)]
-pub(crate) enum ShardCommand {
+pub(crate) enum SocketCommand {
     MaterializeParticipant {
         transport: crate::SocketBinding,
         config: Box<ConnectionConfig>,
@@ -79,58 +61,10 @@ pub(crate) enum ShardCommand {
 
 /// A datagram received on another worker's socket before steering settled.
 #[derive(Clone, Debug)]
-pub(crate) struct ShardFrame {
+pub(crate) struct ClassifiedBatch {
     pub batch: RecvPacketBatch,
     pub address: crate::SocketBinding,
-    pub source_shard: SocketId,
-}
-
-pub(crate) type ShardEventMessage = (crate::entity::ConnectionId, ShardEvent);
-
-/// Observations from a single endpoint lifetime.
-#[derive(Debug)]
-pub(crate) enum ShardEvent {
-    LocalFabricRtpSourceReady {
-        meta: crate::track::TrackMeta,
-        encoding: crate::fabric::RtpSourceEncoding,
-        source: crate::fabric::Source,
-    },
-    TransportAuthenticated {
-        flow: super::demux::UdpFlow,
-        source_shard: SocketId,
-    },
-    ParticipantClosed {
-        participant: ParticipantId,
-    },
-    TrackSubscribed {
-        subscriber: ParticipantId,
-        track: crate::track::TrackMeta,
-    },
-    TrackUnsubscribed {
-        subscriber: ParticipantId,
-        track: crate::track::TrackMeta,
-    },
-    OwnedSubscriptionSet {
-        request: crate::control::topology::OwnedSubscription,
-    },
-    OwnedSubscriptionRemoved {
-        source_room: crate::entity::ProjectRoomKey,
-        subscriber: ParticipantId,
-        reference: u64,
-    },
-    #[cfg(test)]
-    TrackSubscriptionAdded {
-        room_id: crate::entity::ProjectRoomKey,
-        subscriber: ParticipantId,
-        selector: crate::track::TrackSelector,
-        selection: crate::track::SelectionPolicy,
-    },
-    TrackPublished(Track),
-    TrackUnpublished(crate::track::TrackMeta),
-    OwnedTrackUnpublished {
-        meta: crate::track::TrackMeta,
-        reference: u64,
-    },
+    pub source_socket: SocketId,
 }
 
 /// Only datagrams received on a sibling socket before steering settles.
@@ -139,8 +73,8 @@ pub(crate) enum ShardEvent {
     reason = "immutable socket inputs shared once at startup; no packet-rate Arc clones"
 )]
 pub(crate) struct Redirects {
-    destinations: Arc<[mailbox::Sender<ShardFrame>]>,
-    incoming: mailbox::Receiver<ShardFrame>,
+    destinations: Arc<[mailbox::Sender<ClassifiedBatch>]>,
+    incoming: mailbox::Receiver<ClassifiedBatch>,
     forwarded: metrics::Counter,
     shed: metrics::Counter,
 }
@@ -164,7 +98,7 @@ impl Redirects {
         })
     }
 
-    fn offer(&self, frame: ShardFrame) {
+    fn offer(&self, frame: ClassifiedBatch) {
         if let Some(socket) = self.destinations.get(frame.address.socket.index())
             && socket.try_send(frame).is_ok()
         {
@@ -175,19 +109,18 @@ impl Redirects {
     }
 }
 
-pub(crate) struct ShardWorker {
-    core: ShardCore,
+pub(crate) struct SocketService {
+    bindings: Bindings,
     udp_send_batch: crate::participant::batcher::UdpBatch,
     recv_batch: Vec<RecvPacketBatch>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
-    command_rx: mailbox::Receiver<ShardCommand>,
-    shard_id: SocketId,
+    command_rx: mailbox::Receiver<SocketCommand>,
     redirects: Redirects,
     commands_full: metrics::Counter,
     udp_full: metrics::Counter,
 }
 
-impl Service for ShardWorker {
+impl Service for SocketService {
     const KIND: pulsebeam_runtime::rt::ServiceKind = pulsebeam_runtime::rt::ServiceKind::Pinned;
 
     fn poll_service(
@@ -195,65 +128,50 @@ impl Service for ShardWorker {
         io: &mut ManagedIo,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let ready = {
+        if self.recv_batch.is_empty() {
             let wait = self.wait_for_inputs(io);
             pulsebeam_runtime::pin!(wait);
-            wait.as_mut().poll(cx)
-        };
-        match ready {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(std::io::Error::other(error))),
-            Poll::Ready(Ok(())) => {}
+            std::task::ready!(wait.as_mut().poll(cx))?;
         }
-        let at = pulsebeam_runtime::net::ReceiveTime::now();
-        if let Err(error) = self.tick(at, io.socket(), cx) {
-            return Poll::Ready(Err(error));
-        }
+        self.tick(io.socket(), cx);
         // End every bounded tick at an explicit poll boundary, even under permanent readiness.
         io.yield_after_tick(cx);
         Poll::Pending
     }
 }
 
-impl ShardWorker {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the socket owns these independent inputs for its lifetime"
-    )]
+impl SocketService {
     pub(crate) fn new(
-        shard_id: SocketId,
+        socket_id: SocketId,
         max_gso_segments: usize,
         tcp_inbox: Option<crate::ice_tcp::Inbox>,
-        command_rx: mailbox::Receiver<ShardCommand>,
-        event_tx: mailbox::Sender<ShardEventMessage>,
-        launcher: pulsebeam_runtime::rt::ServiceLauncher,
-        fabric: crate::fabric::Control,
+        command_rx: mailbox::Receiver<SocketCommand>,
+        host: super::endpoint::Host,
         redirects: Redirects,
-        wall: WallAnchor,
-        clock: crate::clock::reference::ClockFeed,
-    ) -> Self {
-        let shard_count = redirects.destinations.len();
-        let mut core = ShardCore::new(shard_id, shard_count, wall);
-        core.set_clock_feed(clock);
-        core.launch_endpoints(fabric, launcher, event_tx);
-        Self {
-            core,
+    ) -> std::io::Result<Self> {
+        let bindings = Bindings::new(
+            socket_id,
+            u16::try_from(redirects.destinations.len())
+                .map_err(|_| std::io::ErrorKind::InvalidInput)?,
+            super::participants::Endpoints::Launch(host),
+        );
+        Ok(Self {
+            bindings,
             udp_send_batch: crate::participant::batcher::UdpBatch::new(max_gso_segments),
             recv_batch: Vec::with_capacity(net::BATCH_SIZE),
             tcp_inbox,
             command_rx,
-            shard_id,
             redirects,
             commands_full: metrics::counter!("socket_turn_budget_hit","phase"=>"commands"),
             udp_full: metrics::counter!("socket_turn_budget_hit","phase"=>"udp"),
-        }
+        })
     }
 
-    async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
+    async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> std::io::Result<()> {
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
             biased;
-            () = self.core.wait_for_work() => {}
+            () = self.bindings.wait_for_work() => {}
             ready = io.udp_ready(None, false) => { ready?; }
             true = self.redirects.incoming.readable() => {}
             true = async {
@@ -262,32 +180,28 @@ impl ShardWorker {
                     None => false,
                 }
             }, if self.tcp_inbox.is_some() => {}
-            true = self.command_rx.readable() => {}
-            else => return Err(ShardError::ManagerDisconnected),
+            open = self.command_rx.readable() => {
+                if !open {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
         }
         Ok(())
     }
 
-    fn tick(
-        &mut self,
-        at: pulsebeam_runtime::net::ReceiveTime,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
-        cx: &mut Context<'_>,
-    ) -> std::io::Result<()> {
-        self.core.observe_execution_time(at);
-        // phase 1: input
+    fn tick(&mut self, udp_socket: &mut pulsebeam_udp::UdpSocket, cx: &mut Context<'_>) {
         if self
-            .core
-            .apply_commands(&mut self.command_rx, SHARD_COMMAND_BUDGET, cx)
-            == SHARD_COMMAND_BUDGET
+            .bindings
+            .apply_commands(&mut self.command_rx, SOCKET_COMMAND_BUDGET, cx)
+            == SOCKET_COMMAND_BUDGET
         {
             self.commands_full.increment(1);
         }
-        for _ in 0..SHARD_UDP_BATCH_BUDGET {
+        for _ in 0..UDP_BATCH_BUDGET {
             let Ok(frame) = self.redirects.incoming.try_recv() else {
                 break;
             };
-            self.core.deliver_udp(frame);
+            self.bindings.deliver_udp(frame);
         }
         if self.recv_batch.is_empty() {
             let mode = if udp_socket.capabilities().max_batch_messages > 1 {
@@ -304,20 +218,17 @@ impl ShardWorker {
             }
         }
         let received = self.recv_batch.len();
-        for batch in self
-            .recv_batch
-            .drain(..SHARD_UDP_BATCH_BUDGET.min(received))
-        {
-            let Some(frame) = self.core.classify_udp(batch) else {
+        for batch in self.recv_batch.drain(..UDP_BATCH_BUDGET.min(received)) {
+            let Some(frame) = self.bindings.classify_udp(batch) else {
                 continue;
             };
-            if frame.address.socket == self.shard_id {
-                self.core.deliver_udp(frame);
+            if frame.address.socket == self.bindings.socket_id {
+                self.bindings.deliver_udp(frame);
             } else {
                 self.redirects.offer(frame);
             }
         }
-        if received >= SHARD_UDP_BATCH_BUDGET {
+        if received >= UDP_BATCH_BUDGET {
             self.udp_full.increment(1);
         }
 
@@ -333,15 +244,14 @@ impl ShardWorker {
                 let Ok(event) = inbox.receiver.try_recv() else {
                     break;
                 };
-                self.core.adopt_tcp(event);
+                self.bindings.adopt_tcp(event);
             }
         }
-        Ok(())
     }
 
     fn write_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
         for _ in 0..UDP_WRITE_BUDGET {
-            let Some(mut work) = self.core.next_udp() else {
+            let Some(mut work) = self.bindings.next_udp() else {
                 break;
             };
             while !self.udp_send_batch.fill(&mut work) {

@@ -235,7 +235,8 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         )
         .unwrap();
     assert!(actor.core.reserved(pending.transport));
-    let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {
+    let Some(SocketCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref()
+    else {
         panic!("authorized materialization")
     };
     assert_eq!(config.resources.media_sections().len(), 2);
@@ -334,7 +335,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 Track::Data(_) => unreachable!(),
             }
             publications.push(track.id());
-            actor.handle_shard_event((connection, ShardEvent::TrackPublished(track)));
+            actor.handle_endpoint_event((connection, EndpointEvent::TrackPublished(track)));
         }
     }
 
@@ -395,7 +396,8 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         .begin_create_participant(state(selection), Negotiator::parse_offer(offer).unwrap())
         .unwrap();
     assert!(pending.scope.room.is_none());
-    let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {
+    let Some(SocketCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref()
+    else {
         panic!("authorized WHEP materialization")
     };
     for (media, expected) in config

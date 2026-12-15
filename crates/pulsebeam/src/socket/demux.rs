@@ -151,8 +151,8 @@ impl Demuxer {
         Self::for_node(0, 0, u16::MAX)
     }
 
-    pub fn for_node(cluster_id: u16, node_id: u16, shard_count: u16) -> Self {
-        debug_assert!(shard_count > 0);
+    pub fn for_node(cluster_id: u16, node_id: u16, socket_count: u16) -> Self {
+        debug_assert!(socket_count > 0);
 
         Self {
             transports: HashMap::new(),
@@ -165,7 +165,7 @@ impl Demuxer {
             scope: pulsebeam_steer::NodeScope {
                 cluster_id,
                 node_id,
-                socket_count: shard_count,
+                socket_count,
             },
             #[cfg(test)]
             work: DemuxWork::default(),

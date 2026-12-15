@@ -34,10 +34,11 @@ use crate::{
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
     log::{self, ConnectionEnd},
-    shard::{
+    socket::{
+        driver::SocketCommand,
         endpoint::Control as EndpointControl,
+        events::{ENDPOINT_EVENT_BUDGET, EndpointEvent, EndpointReport},
         participants::{EndpointChange, WriterFence},
-        worker::{ShardCommand, ShardEvent, ShardEventMessage},
     },
 };
 use pulsebeam_core::auth::{
@@ -444,11 +445,10 @@ pub enum ControllerError {
     Unknown(String),
 }
 
-const SHARD_LOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const SHARD_EVENT_BUDGET: usize = 1_024;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const API_COMMAND_BUDGET: usize = 16;
 const MAX_PENDING_MATERIALIZATIONS: usize = API_COMMAND_BUDGET;
-const SHARD_COMMAND_EGRESS_BUDGET: usize = 64;
+const SOCKET_COMMAND_EGRESS_BUDGET: usize = 64;
 const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 type DeleteWaiters = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
@@ -479,7 +479,7 @@ struct NativeDeletionCompletion {
 
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
-    command: Option<ShardCommand>,
+    command: Option<SocketCommand>,
     control: EndpointControl,
     ack: Option<oneshot::Receiver<ownership::Incarnation>>,
     participant: ParticipantId,
@@ -761,10 +761,10 @@ impl ControllerActor {
 
     pub(crate) fn new(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_contexts: Vec<mailbox::Sender<ShardCommand>>,
+        socket_commands: Vec<mailbox::Sender<SocketCommand>>,
         candidates: Vec<LocalCandidate>,
     ) -> Self {
-        let shard_count = shard_contexts.len();
+        let shard_count = socket_commands.len();
         let (native_ready_tx, native_ready_rx) =
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
@@ -780,7 +780,7 @@ impl ControllerActor {
             node_id: 0,
             egress_ready: false,
             lifecycle: TrackLifecycle::new(),
-            command_backlog: CommandBacklog::new(shard_contexts),
+            command_backlog: CommandBacklog::new(socket_commands),
             authorization_expiries: BTreeSet::new(),
             deletion_tx,
             deletion_rx,
@@ -896,10 +896,10 @@ impl ControllerActor {
     pub(crate) async fn run(
         mut self,
         mut command_rx: mailbox::Receiver<ControllerCommand>,
-        mut shard_event_rx: mailbox::Receiver<ShardEventMessage>,
+        mut endpoint_event_rx: mailbox::Receiver<EndpointReport>,
         shutdown: CancellationToken,
     ) {
-        let mut poll_interval = pulsebeam_runtime::time::interval(SHARD_LOAD_POLL_INTERVAL);
+        let mut poll_interval = pulsebeam_runtime::time::interval(MAINTENANCE_INTERVAL);
         poll_interval.set_missed_tick_behavior(pulsebeam_runtime::time::MissedTickBehavior::Skip);
 
         describe_controller_metrics();
@@ -932,7 +932,7 @@ impl ControllerActor {
                     _ = pulsebeam_runtime::time::sleep_until(
                         authorization_deadline.unwrap_or_else(pulsebeam_runtime::time::Instant::now)
                     ), if authorization_deadline.is_some() => false,
-                    true = shard_event_rx.readable() => false,
+                    true = endpoint_event_rx.readable() => false,
                     true = self.native_ready_rx.readable() => false,
                     () = poll_fn(|cx| Self::poll_materializations(&mut self.materializations, cx)) => false,
                     () = poll_fn(|cx| {
@@ -964,14 +964,14 @@ impl ControllerActor {
             #[cfg(feature = "sim")]
             crate::sim_metrics::wait_controller_stall().await;
 
-            self.tick(&mut command_rx, &mut shard_event_rx, maintenance_due);
+            self.tick(&mut command_rx, &mut endpoint_event_rx, maintenance_due);
         }
     }
 
     fn tick(
         &mut self,
         command_rx: &mut mailbox::Receiver<ControllerCommand>,
-        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
+        endpoint_event_rx: &mut mailbox::Receiver<EndpointReport>,
         maintenance_due: bool,
     ) {
         let started = pulsebeam_runtime::time::Instant::now();
@@ -989,15 +989,15 @@ impl ControllerActor {
         if let Some(links) = &mut self.links {
             links.reap();
         }
-        let mut shard_events: usize = 0;
-        for _ in 0..SHARD_EVENT_BUDGET {
-            let Ok(event) = shard_event_rx.try_recv() else {
+        let mut endpoint_events: usize = 0;
+        for _ in 0..ENDPOINT_EVENT_BUDGET {
+            let Ok(event) = endpoint_event_rx.try_recv() else {
                 break;
             };
-            shard_events = shard_events.saturating_add(1);
-            self.handle_shard_event(event);
+            endpoint_events = endpoint_events.saturating_add(1);
+            self.handle_endpoint_event(event);
         }
-        self.record_budget_hit("shard_events", shard_events, SHARD_EVENT_BUDGET);
+        self.record_budget_hit("endpoint_events", endpoint_events, ENDPOINT_EVENT_BUDGET);
 
         if maintenance_due {
             self.ownership.expire(started, API_COMMAND_BUDGET);
@@ -1770,7 +1770,7 @@ impl ControllerActor {
         pending: &PendingMaterialization,
     ) -> Result<bool, ControllerError> {
         let matches_identity = match pending.command.as_ref() {
-            Some(ShardCommand::MaterializeParticipant {
+            Some(SocketCommand::MaterializeParticipant {
                 transport, config, ..
             }) => {
                 *transport == pending.transport
@@ -2105,14 +2105,14 @@ impl ControllerActor {
         let shard = transport.socket;
         self.command_backlog.push_back((
             shard,
-            ShardCommand::Retire {
+            SocketCommand::Retire {
                 connection,
                 address: transport,
             },
         ));
         for ack in cutoffs {
             self.command_backlog
-                .push_back((shard, ShardCommand::FenceEndpoint { connection, ack }));
+                .push_back((shard, SocketCommand::FenceEndpoint { connection, ack }));
         }
         self.core.release_transport(transport);
         self.ownership.queue_retirement(incarnation);
@@ -2189,9 +2189,9 @@ impl ControllerActor {
             })
     }
 
-    fn handle_shard_event(&mut self, (connection_id, event): ShardEventMessage) {
+    fn handle_endpoint_event(&mut self, (connection_id, event): EndpointReport) {
         match event {
-            ShardEvent::LocalFabricRtpSourceReady {
+            EndpointEvent::LocalFabricRtpSourceReady {
                 meta,
                 encoding,
                 source,
@@ -2207,7 +2207,7 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::TrackPublished(track) => {
+            EndpointEvent::TrackPublished(track) => {
                 if !self.owns_local_publication(connection_id, track.meta()) {
                     return;
                 }
@@ -2216,12 +2216,12 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedTrackUnpublished { meta, reference } => {
+            EndpointEvent::OwnedTrackUnpublished { meta, reference } => {
                 if self.owns_local_publication(connection_id, &meta) {
                     self.begin_owned_unpublish(meta, reference);
                 }
             }
-            ShardEvent::TrackUnpublished(meta) => {
+            EndpointEvent::TrackUnpublished(meta) => {
                 if !self.owns_local_publication(connection_id, &meta) {
                     return;
                 }
@@ -2237,7 +2237,7 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedSubscriptionSet { request } => {
+            EndpointEvent::OwnedSubscriptionSet { request } => {
                 if request.reference == 0
                     || !self
                         .core
@@ -2256,12 +2256,12 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedSubscriptionRemoved {
+            EndpointEvent::OwnedSubscriptionRemoved {
                 source_room,
                 subscriber,
                 reference,
             } => self.begin_owned_cutoff(subscriber, connection_id, reference, source_room, None),
-            ShardEvent::TrackSubscribed { subscriber, track } => {
+            EndpointEvent::TrackSubscribed { subscriber, track } => {
                 let Some(endpoint) = self
                     .core
                     .registry
@@ -2279,7 +2279,7 @@ impl ControllerActor {
                 );
                 self.publish_track_lifecycle(outcome);
             }
-            ShardEvent::TrackUnsubscribed { subscriber, track } => {
+            EndpointEvent::TrackUnsubscribed { subscriber, track } => {
                 let Some(endpoint) = self
                     .core
                     .registry
@@ -2298,7 +2298,7 @@ impl ControllerActor {
                 self.publish_track_lifecycle(outcome);
             }
             #[cfg(test)]
-            ShardEvent::TrackSubscriptionAdded {
+            EndpointEvent::TrackSubscriptionAdded {
                 room_id,
                 subscriber,
                 selector,
@@ -2318,29 +2318,32 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::TransportAuthenticated { flow, source_shard } => {
+            EndpointEvent::TransportAuthenticated {
+                flow,
+                source_socket,
+            } => {
                 let Some((_, endpoint)) = self.core.registry.get_connection(connection_id) else {
                     return;
                 };
                 let address = endpoint.transport;
-                let owner_shard = address.socket;
-                let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
+                let owner_socket = address.socket;
+                let Some(owner) = u16::try_from(owner_socket.index()).ok() else {
                     debug_assert!(false, "shard index must fit in u16");
                     return;
                 };
                 self.pin_flow_to_owner(flow.source, flow.destination, owner);
-                if source_shard != owner_shard {
+                if source_socket != owner_socket {
                     self.command_backlog.push_back((
-                        owner_shard,
-                        ShardCommand::AuthenticateTransport { flow, address },
+                        owner_socket,
+                        SocketCommand::AuthenticateTransport { flow, address },
                     ));
                 }
                 self.command_backlog.push_back((
-                    source_shard,
-                    ShardCommand::AuthenticateTransport { flow, address },
+                    source_socket,
+                    SocketCommand::AuthenticateTransport { flow, address },
                 ));
             }
-            ShardEvent::ParticipantClosed { participant } => {
+            EndpointEvent::ParticipantClosed { participant } => {
                 self.remove_incarnation(participant, connection_id);
             }
         }
@@ -2565,7 +2568,7 @@ impl ControllerActor {
         }
         let connection = request.connection_id;
         let bytes = std::mem::size_of::<ControllerCommand>()
-            .saturating_add(std::mem::size_of::<ShardCommand>().saturating_mul(2))
+            .saturating_add(std::mem::size_of::<SocketCommand>().saturating_mul(2))
             .saturating_add(std::mem::size_of::<DeleteWaiters>())
             .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>().saturating_mul(2));
         if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES {
@@ -2613,7 +2616,7 @@ impl ControllerActor {
             self.remove_incarnation(verified.participant_id, connection);
             self.command_backlog.push_back((
                 shard,
-                ShardCommand::FenceEndpoint {
+                SocketCommand::FenceEndpoint {
                     connection,
                     ack: tx,
                 },
@@ -2907,8 +2910,8 @@ impl ControllerActor {
     }
 
     fn flush_command_backlog(&mut self) -> bool {
-        let (attempts, progressed) = self.command_backlog.flush(SHARD_COMMAND_EGRESS_BUDGET);
-        self.record_budget_hit("shard_commands", attempts, SHARD_COMMAND_EGRESS_BUDGET);
+        let (attempts, progressed) = self.command_backlog.flush(SOCKET_COMMAND_EGRESS_BUDGET);
+        self.record_budget_hit("socket_commands", attempts, SOCKET_COMMAND_EGRESS_BUDGET);
         progressed
     }
 
@@ -3328,7 +3331,7 @@ impl ControllerActor {
         Ok(PendingMaterialization {
             native,
             control,
-            command: Some(ShardCommand::MaterializeParticipant {
+            command: Some(SocketCommand::MaterializeParticipant {
                 transport: address,
                 inbox,
                 config: Box::new(config),
@@ -3983,9 +3986,11 @@ mod replacement_tests {
             track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
         };
         let publication = meta.id;
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection,
-            ShardEvent::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
+            EndpointEvent::TrackPublished(crate::control::native::fixture::audio_track(
+                meta.clone(),
+            )),
         ));
         let (_control, publication_actor, _driver) = crate::fabric::Control::fixture(publication);
         let origin = publication_actor
@@ -4029,7 +4034,7 @@ mod replacement_tests {
 
     fn actor_with_receivers(
         shard_count: usize,
-    ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
+    ) -> (ControllerActor, Vec<mailbox::Receiver<SocketCommand>>) {
         let (native_ready_tx, native_ready_rx) =
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
@@ -4298,9 +4303,9 @@ mod replacement_tests {
                 .registry
                 .update_authorization(&publisher, connection_id(1), publisher_lease);
             if source_published {
-                actor.handle_shard_event((
+                actor.handle_endpoint_event((
                     connection_id(1),
-                    ShardEvent::TrackPublished(track.clone()),
+                    EndpointEvent::TrackPublished(track.clone()),
                 ));
             }
             let (controller, mut endpoint) =
@@ -4794,8 +4799,8 @@ mod replacement_tests {
         let (mut actor, mut receivers) = actor_with_receivers(2);
         let blocked = SocketId::new(0);
         let ready = SocketId::new(1);
-        let command = |epoch| ShardCommand::AuthenticateTransport {
-            flow: crate::shard::demux::UdpFlow {
+        let command = |epoch| SocketCommand::AuthenticateTransport {
+            flow: crate::socket::demux::UdpFlow {
                 source: "127.0.0.1:5000".parse().unwrap(),
                 destination: "127.0.0.1:6000".parse().unwrap(),
             },
@@ -4813,7 +4818,7 @@ mod replacement_tests {
         assert!(actor.flush_command_backlog());
         for expected in [7, 8] {
             assert!(
-                matches!(receivers[1].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
+                matches!(receivers[1].try_recv(), Ok(SocketCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(receivers[1].try_recv().is_err());
@@ -4824,13 +4829,13 @@ mod replacement_tests {
         );
         for expected in 1..=4 {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
+                matches!(receivers[0].try_recv(), Ok(SocketCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(actor.flush_command_backlog());
         for expected in [5, 6] {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
+                matches!(receivers[0].try_recv(), Ok(SocketCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(actor.command_backlog.is_empty());
@@ -4968,9 +4973,9 @@ mod replacement_tests {
         let destination = "198.51.100.1:3478".parse().unwrap();
         for (owner, ingress) in [(0, 0), (0, 1), (1, 0)] {
             let mut actor = actor_with_shards(2);
-            let owner_shard = SocketId::try_from(owner).unwrap();
-            let source_shard = SocketId::try_from(ingress).unwrap();
-            let address = crate::SocketBinding::new(owner_shard, 51);
+            let owner_socket = SocketId::try_from(owner).unwrap();
+            let source_socket = SocketId::try_from(ingress).unwrap();
+            let address = crate::SocketBinding::new(owner_socket, 51);
             let participant = crate::entity::fixture_participant_id();
             let room = RoomId::new("steering").unwrap();
             actor
@@ -4988,27 +4993,27 @@ mod replacement_tests {
             let authenticated = || {
                 (
                     connection_id,
-                    ShardEvent::TransportAuthenticated {
-                        flow: crate::shard::demux::UdpFlow {
+                    EndpointEvent::TransportAuthenticated {
+                        flow: crate::socket::demux::UdpFlow {
                             source,
                             destination,
                         },
-                        source_shard,
+                        source_socket,
                     },
                 )
             };
-            actor.handle_shard_event(authenticated());
+            actor.handle_endpoint_event(authenticated());
             assert_eq!(
                 received.try_recv().unwrap(),
                 (source, destination, u16::try_from(owner).unwrap())
             );
             assert!(received.try_recv().is_err());
-            for expected in std::iter::once(owner_shard)
-                .chain((source_shard != owner_shard).then_some(source_shard))
+            for expected in std::iter::once(owner_socket)
+                .chain((source_socket != owner_socket).then_some(source_socket))
             {
                 assert!(matches!(
                     actor.command_backlog.pop_front(),
-                    Some((target, ShardCommand::AuthenticateTransport { flow, address: actual_address }))
+                    Some((target, SocketCommand::AuthenticateTransport { flow, address: actual_address }))
                         if target == expected && flow.source == source && flow.destination==destination && actual_address == address
                 ));
             }
@@ -5016,7 +5021,7 @@ mod replacement_tests {
                 .core
                 .registry
                 .add_participant(participant, room, address);
-            actor.handle_shard_event(authenticated());
+            actor.handle_endpoint_event(authenticated());
             assert!(received.try_recv().is_err());
             assert!(actor.command_backlog.is_empty());
         }
@@ -5148,9 +5153,9 @@ mod replacement_tests {
         actor.service_native_connections();
         assert!(actor.flush_command_backlog());
         assert!(
-            matches!(former_rx.try_recv().unwrap(),ShardCommand::Retire{connection,address} if address==old_address && connection==connection_id(1))
+            matches!(former_rx.try_recv().unwrap(),SocketCommand::Retire{connection,address} if address==old_address && connection==connection_id(1))
         );
-        let ShardCommand::FenceEndpoint { connection, ack } = former_rx.try_recv().unwrap() else {
+        let SocketCommand::FenceEndpoint { connection, ack } = former_rx.try_recv().unwrap() else {
             panic!("missing endpoint cutoff")
         };
         assert_eq!(connection, connection_id(1));
@@ -5223,14 +5228,10 @@ mod replacement_tests {
         let mut shards = Vec::new();
         for index in 0..2 {
             let shard = SocketId::try_from(index).unwrap();
-            shards.push(crate::shard::core::ShardCore::new(
-                shard,
-                2,
-                crate::clock::WallAnchor::new(UNIX_EPOCH, now),
-            ));
+            shards.push(crate::socket::bindings::Bindings::fixture(shard, 2));
         }
-        let apply = |socket: &mut crate::shard::core::ShardCore,
-                     rx: &mut mailbox::Receiver<ShardCommand>| {
+        let apply = |socket: &mut crate::socket::bindings::Bindings,
+                     rx: &mut mailbox::Receiver<SocketCommand>| {
             socket.apply_commands(rx, 64, &mut Context::from_waker(std::task::Waker::noop()))
         };
         let config = |participant_id, connection_id, room_id| {
@@ -5362,7 +5363,7 @@ mod replacement_tests {
             pending: PendingMaterialization {
                 control,
                 native: None,
-                command: Some(ShardCommand::MaterializeParticipant {
+                command: Some(SocketCommand::MaterializeParticipant {
                     transport,
                     inbox,
                     config: old_config,
@@ -5398,7 +5399,7 @@ mod replacement_tests {
         let other_transport = actor.core.reserve_transport(SocketId::new(1));
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
-        shards[1].on_command(ShardCommand::MaterializeParticipant {
+        shards[1].on_command(SocketCommand::MaterializeParticipant {
             transport: other_transport,
             inbox: EndpointControl::pair().1,
             config: other_config,
@@ -6383,29 +6384,32 @@ mod replacement_tests {
         };
         let mut subscriber_input = actor.core.registry.capture(connection_id(3));
         let first = make_track(1);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(3),
-            ShardEvent::TrackSubscriptionAdded {
+            EndpointEvent::TrackSubscriptionAdded {
                 room_id: ProjectRoomKey::fixture(room_id),
                 subscriber,
                 selector: TrackSelector::track(first.id()),
                 selection: SelectionPolicy::All,
             },
         ));
-        actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(first.clone())));
-        let control = actor.native_connections.remove(&connection_id(1)).unwrap();
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::TrackPublished(first.clone()),
+        ));
+        let control = actor.native_connections.remove(&connection_id(1)).unwrap();
+        actor.handle_endpoint_event((
+            connection_id(1),
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
             },
         ));
         assert_eq!(actor.deletion_bytes, 0);
         actor.native_connections.insert(connection_id(1), control);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
             },
@@ -6423,9 +6427,9 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(grant.connection(), connection_id(3));
         assert!(!grant.is_live());
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
             },
@@ -6457,13 +6461,13 @@ mod replacement_tests {
         assert_eq!(actor.deletion_bytes, 0);
 
         let received = make_track(2);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::TrackPublished(received.clone()),
+            EndpointEvent::TrackPublished(received.clone()),
         ));
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(3),
-            ShardEvent::OwnedSubscriptionSet {
+            EndpointEvent::OwnedSubscriptionSet {
                 request: super::super::topology::OwnedSubscription {
                     source_room: ProjectRoomKey::fixture(room_id),
                     subscriber,
@@ -6473,9 +6477,9 @@ mod replacement_tests {
                 },
             },
         ));
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(3),
-            ShardEvent::OwnedSubscriptionRemoved {
+            EndpointEvent::OwnedSubscriptionRemoved {
                 source_room: ProjectRoomKey::fixture(room_id),
                 subscriber,
                 reference: 2,
@@ -6504,20 +6508,20 @@ mod replacement_tests {
             }
         ));
         assert_eq!(actor.deletion_bytes, 0);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::TrackUnpublished(received.meta().clone()),
+            EndpointEvent::TrackUnpublished(received.meta().clone()),
         ));
 
         let rejected = make_track(3);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::TrackPublished(rejected.clone()),
+            EndpointEvent::TrackPublished(rejected.clone()),
         ));
         actor.deletion_bytes = PENDING_NATIVE_DELETE_BYTES;
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: rejected.meta().clone(),
                 reference: 3,
             },
@@ -6547,10 +6551,13 @@ mod replacement_tests {
         actor.deletion_bytes = 0;
 
         let second = make_track(5);
-        actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(second.clone())));
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::TrackPublished(second.clone()),
+        ));
+        actor.handle_endpoint_event((
+            connection_id(1),
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
             },
@@ -6579,9 +6586,9 @@ mod replacement_tests {
         actor.service_native_connections();
         assert!(endpoints[0].command().is_none());
         assert_eq!(actor.deletion_bytes, 0);
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             connection_id(1),
-            ShardEvent::OwnedTrackUnpublished {
+            EndpointEvent::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
             },
@@ -7284,7 +7291,7 @@ mod replacement_tests {
         assert_eq!(endpoint, same_endpoint);
         assert!(low.claim < high.claim);
         let endpoint = *endpoint;
-        let publish = |events: &mailbox::Sender<ShardEventMessage>, connection: ConnectionId| {
+        let publish = |events: &mailbox::Sender<EndpointReport>, connection: ConnectionId| {
             let publication = connection.fixture_publication_at(
                 crate::entity::TrackKind::Data,
                 "feed",
@@ -7302,7 +7309,7 @@ mod replacement_tests {
             );
             assert!(
                 events
-                    .try_send((connection, ShardEvent::TrackPublished(track)))
+                    .try_send((connection, EndpointEvent::TrackPublished(track)))
                     .is_ok()
             );
             publication
@@ -7313,7 +7320,7 @@ mod replacement_tests {
             left_events
                 .try_send((
                     subscriber_connection,
-                    ShardEvent::TrackSubscriptionAdded {
+                    EndpointEvent::TrackSubscriptionAdded {
                         room_id: endpoint.room,
                         subscriber,
                         selector: TrackSelector::track(low_publication),
@@ -7398,7 +7405,7 @@ mod replacement_tests {
         let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
         let mut retired_transport = false;
         while let Ok(command) = left_commands.try_recv() {
-            retired_transport |= matches!(command,ShardCommand::Retire{connection,..} if connection==connection_id(1));
+            retired_transport |= matches!(command,SocketCommand::Retire{connection,..} if connection==connection_id(1));
         }
         assert!(
             removed_track && retired_transport,
@@ -7410,7 +7417,7 @@ mod replacement_tests {
                 .any(|(effect, _)| matches!(effect, ParticipantEffect::TrackUnpublished { .. }))
         );
         while let Ok(command) = right_commands.try_recv() {
-            assert!(!matches!(command, ShardCommand::Retire { .. }));
+            assert!(!matches!(command, SocketCommand::Retire { .. }));
         }
 
         left.close(from_right).await.unwrap();
@@ -7731,9 +7738,9 @@ mod replacement_tests {
             .into(),
         );
         for _ in 0..3 {
-            actor.handle_shard_event((
+            actor.handle_endpoint_event((
                 old,
-                ShardEvent::ParticipantClosed {
+                EndpointEvent::ParticipantClosed {
                     participant: participant_id,
                 },
             ));
@@ -9191,7 +9198,7 @@ mod replacement_tests {
         };
         let publication_id = current.fixture_publication(crate::entity::TrackKind::Data, "rt/chat");
 
-        actor.handle_shard_event((stale, ShardEvent::TrackPublished(stale_track)));
+        actor.handle_endpoint_event((stale, EndpointEvent::TrackPublished(stale_track)));
         assert!(
             actor
                 .lifecycle
@@ -9209,7 +9216,7 @@ mod replacement_tests {
                 room: track.meta().room,
                 participant,
             };
-            actor.handle_shard_event((origin, ShardEvent::TrackPublished(track)));
+            actor.handle_endpoint_event((origin, EndpointEvent::TrackPublished(track)));
             assert!(
                 actor
                     .lifecycle
@@ -9221,9 +9228,9 @@ mod replacement_tests {
 
         let track = make_track(room_id, current);
         let live_meta = track.meta().clone();
-        actor.handle_shard_event((current, ShardEvent::TrackPublished(track)));
-        actor.handle_shard_event((stale, ShardEvent::TrackUnpublished(stale_meta)));
-        actor.handle_shard_event((stale, ShardEvent::TrackUnpublished(live_meta)));
+        actor.handle_endpoint_event((current, EndpointEvent::TrackPublished(track)));
+        actor.handle_endpoint_event((stale, EndpointEvent::TrackUnpublished(stale_meta)));
+        actor.handle_endpoint_event((stale, EndpointEvent::TrackUnpublished(live_meta)));
         assert!(
             actor
                 .lifecycle

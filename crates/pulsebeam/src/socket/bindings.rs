@@ -1,69 +1,46 @@
 #[cfg(test)]
-use super::{events::PipelineSinkRef, worker::ShardEvent};
+use super::events::{EndpointEvent, PipelineSinkRef};
 use crate::entity::ConnectionId;
 #[cfg(test)]
 use crate::participant::batcher::{Handoff, TcpFrame};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net;
+use pulsebeam_runtime::sync::{FuturesUnordered, oneshot};
 #[cfg(test)]
 use pulsebeam_runtime::time::Instant;
 use std::collections::HashMap;
 use std::task::Context;
 
 use crate::SocketBinding;
-use crate::clock::WallAnchor;
 #[cfg(test)]
 use crate::fabric::Emission;
 use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
-    shard::participants::{Closing, ParticipantRegistry},
+    socket::participants::{Closing, ParticipantRegistry},
 };
 
 use super::demux::Demuxer;
+use super::driver::{ClassifiedBatch, SocketCommand};
 #[cfg(test)]
 use super::participants::{EndpointChange, WriterFence};
-use super::worker::{ShardCommand, ShardFrame};
 
-pub(crate) struct ShardCore {
-    execution: ShardExecution,
-}
-
-pub(crate) struct ShardExecution {
-    pub(crate) shard_id: crate::SocketId,
+pub(crate) struct Bindings {
+    pub(crate) socket_id: crate::SocketId,
     socket: Demuxer,
     registry: ParticipantRegistry,
     shed: metrics::Counter,
-    retiring: HashMap<ConnectionId, Closing>,
+    retiring: HashMap<ConnectionId, Vec<oneshot::Sender<()>>>,
+    drains: FuturesUnordered<Closing>,
     #[cfg(test)]
-    events: std::collections::VecDeque<ShardEvent>,
+    events: std::collections::VecDeque<EndpointEvent>,
     udp_tx: pulsebeam_queue::Sender<UdpWork>,
     udp_rx: pulsebeam_queue::Receiver<UdpWork>,
-    wall: WallAnchor,
 }
 
-impl ShardCore {
-    pub(crate) fn new(
-        shard_id: impl Into<crate::SocketId>,
-        shard_count: usize,
-        wall: WallAnchor,
-    ) -> Self {
-        let shard_id = shard_id.into();
-        Self {
-            execution: ShardExecution::new(shard_id, shard_count, wall),
-        }
-    }
-
-    pub(crate) fn set_clock_feed(&mut self, clock: crate::clock::reference::ClockFeed) {
-        self.execution.registry.clock = Some(clock);
-    }
-
-    pub(crate) fn observe_execution_time(&mut self, at: net::ReceiveTime) -> net::ReceiveTime {
-        self.execution.wall.observe_execution(at)
-    }
-
+impl Bindings {
     pub(crate) fn apply_commands(
         &mut self,
-        commands: &mut mailbox::Receiver<ShardCommand>,
+        commands: &mut mailbox::Receiver<SocketCommand>,
         budget: usize,
         cx: &mut Context<'_>,
     ) -> usize {
@@ -79,49 +56,23 @@ impl ShardCore {
         applied
     }
 
-    pub(super) fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
-        self.execution.poll_retirements(cx)
-    }
-
-    pub(super) fn launch_endpoints(
-        &mut self,
-        fabric: crate::fabric::Control,
-        launcher: pulsebeam_runtime::rt::ServiceLauncher,
-        events: mailbox::Sender<super::worker::ShardEventMessage>,
-    ) {
-        self.execution.registry.host = Some(super::endpoint::Host {
-            launcher,
-            events,
-            udp: self.execution.udp_tx.clone(),
-        });
-        self.execution.registry.fabric = Some(fabric);
-    }
-
     pub(super) async fn wait_for_work(&mut self) {
-        std::future::poll_fn(|cx| self.execution.poll_other_inputs(cx)).await;
+        std::future::poll_fn(|cx| self.poll_other_inputs(cx)).await;
     }
 
-    pub(crate) fn on_command(&mut self, cmd: ShardCommand) {
-        self.execution.on_command(cmd);
-    }
-
-    pub(super) fn classify_udp(&mut self, batch: net::RecvPacketBatch) -> Option<ShardFrame> {
-        let address = self.execution.socket.demux(&batch)?;
-        Some(ShardFrame {
+    pub(super) fn classify_udp(&mut self, batch: net::RecvPacketBatch) -> Option<ClassifiedBatch> {
+        let address = self.socket.demux(&batch)?;
+        Some(ClassifiedBatch {
             address,
             batch,
-            source_shard: self.execution.shard_id,
+            source_socket: self.socket_id,
         })
-    }
-
-    pub(super) fn deliver_udp(&mut self, frame: ShardFrame) {
-        self.execution.deliver_udp(frame);
     }
 
     pub(crate) fn adopt_tcp(&mut self, adoption: crate::ice_tcp::Adoption) {
         let route = adoption.flow.route;
-        if route.address.socket == self.execution.shard_id
-            && let Some(port) = self.execution.socket.delivery(route.address)
+        if route.address.socket == self.socket_id
+            && let Some(port) = self.socket.delivery(route.address)
         {
             port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(
                 crate::ice_tcp::TcpInput::Adopt(Box::new(adoption)),
@@ -130,39 +81,38 @@ impl ShardCore {
     }
 
     #[cfg(test)]
-    pub(super) fn events(&mut self) -> &mut std::collections::VecDeque<ShardEvent> {
-        &mut self.execution.events
-    }
-
-    #[cfg(test)]
-    pub(crate) fn participant_count(&self) -> usize {
-        self.execution.participant_count()
+    pub(super) fn events(&mut self) -> &mut std::collections::VecDeque<EndpointEvent> {
+        &mut self.events
     }
 
     pub(super) fn next_udp(&mut self) -> Option<UdpWork> {
-        self.execution.udp_rx.try_recv().ok()
+        self.udp_rx.try_recv().ok()
     }
-}
 
-impl ShardExecution {
-    fn new(shard_id: crate::SocketId, shard_count: usize, wall: WallAnchor) -> Self {
-        debug_assert!(shard_count > 0);
-        let shard_count = u16::try_from(shard_count).unwrap_or(u16::MAX);
-        debug_assert!(shard_count > 0, "a node always has at least one shard");
+    #[cfg(test)]
+    pub(crate) fn fixture(socket_id: crate::SocketId, count: u16) -> Self {
+        Self::new(socket_id, count, super::participants::Endpoints::Capture)
+    }
+
+    pub(super) fn new(
+        socket_id: crate::SocketId,
+        socket_count: u16,
+        endpoints: super::participants::Endpoints,
+    ) -> Self {
         let (udp_tx, udp_rx) = pulsebeam_queue::bounded(
-            const { std::num::NonZeroUsize::new(super::worker::UDP_WRITE_BUDGET).unwrap() },
+            const { std::num::NonZeroUsize::new(super::driver::UDP_WRITE_BUDGET).unwrap() },
         );
         Self {
             udp_tx,
             udp_rx,
-            shard_id,
-            registry: ParticipantRegistry::new(shard_id),
+            socket_id,
+            registry: ParticipantRegistry::new(socket_id, endpoints),
             shed: metrics::counter!("participant_ingress_shed"),
-            socket: Demuxer::for_node(0, 0, shard_count),
+            socket: Demuxer::for_node(0, 0, socket_count),
             retiring: HashMap::new(),
+            drains: FuturesUnordered::new(),
             #[cfg(test)]
             events: std::collections::VecDeque::new(),
-            wall,
         }
     }
 
@@ -182,13 +132,21 @@ impl ShardExecution {
     }
 
     fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
+        use futures_lite::Stream;
         let mut progressed = false;
-        for (_, retirement) in self
-            .retiring
-            .extract_if(|_, retirement| retirement.poll(cx))
-        {
+        for _ in 0..super::driver::SOCKET_COMMAND_BUDGET {
+            let std::task::Poll::Ready(Some(connection)) =
+                std::pin::Pin::new(&mut self.drains).poll_next(cx)
+            else {
+                break;
+            };
+            let Some(waiters) = self.retiring.remove(&connection) else {
+                pulsebeam_runtime::fatal!("unexpected endpoint drain receipt");
+            };
+            for ack in waiters {
+                let _ = ack.send(());
+            }
             progressed = true;
-            retirement.finish();
         }
         progressed
     }
@@ -216,13 +174,13 @@ impl ShardExecution {
         )
     }
 
-    fn deliver_udp(&mut self, frame: ShardFrame) {
-        let ShardFrame {
+    pub(super) fn deliver_udp(&mut self, frame: ClassifiedBatch) {
+        let ClassifiedBatch {
             batch,
             address,
-            source_shard,
+            source_socket,
         } = frame;
-        if address.socket != self.shard_id {
+        if address.socket != self.socket_id {
             return;
         }
         let Some(input) = self.socket.delivery(address) else {
@@ -231,25 +189,25 @@ impl ShardExecution {
         let flow = (&batch).into();
         if !input.offer(pulsebeam_runtime::rt::EndpointInput::Udp((
             batch,
-            source_shard,
+            source_socket,
         ))) {
             self.shed.increment(1);
             return;
         }
-        if source_shard != self.shard_id {
+        if source_socket != self.socket_id {
             self.socket.learn(flow, address);
         }
     }
 
-    fn on_command(&mut self, cmd: ShardCommand) {
+    pub(crate) fn on_command(&mut self, cmd: SocketCommand) {
         match cmd {
-            ShardCommand::MaterializeParticipant {
+            SocketCommand::MaterializeParticipant {
                 transport,
                 config,
                 inbox,
                 ack,
             } => {
-                if transport.socket != self.shard_id {
+                if transport.socket != self.socket_id {
                     return;
                 }
                 #[cfg(feature = "sim")]
@@ -270,7 +228,7 @@ impl ShardExecution {
                 };
                 let accepted = self.add_participant(transport, *config, inbox);
                 tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
-            event = "shard_install", %candidate, shard = self.shard_id.index(),
+            event = "shard_install", %candidate, shard = self.socket_id.index(),
             %transport, carrier, accepted);
                 if accepted {
                     let _ = ack.send(crate::control::controller::ownership::Incarnation {
@@ -280,30 +238,31 @@ impl ShardExecution {
                     });
                 }
             }
-            ShardCommand::Retire {
+            SocketCommand::Retire {
                 connection,
                 address,
             } => {
-                if address.socket == self.shard_id
+                if address.socket == self.socket_id
                     && let Some(removed) = self.registry.remove(connection, address)
                 {
                     self.socket.retire_transport(address);
-                    self.retiring.insert(connection, removed);
+                    self.retiring.insert(connection, Vec::new());
+                    self.drains.push(removed);
                 }
             }
-            ShardCommand::FenceSocket { address, ack } => {
-                if address.socket == self.shard_id && self.socket.delivery(address).is_none() {
+            SocketCommand::FenceSocket { address, ack } => {
+                if address.socket == self.socket_id && self.socket.delivery(address).is_none() {
                     let _ = ack.send(());
                 }
             }
-            ShardCommand::FenceEndpoint { connection, ack } => {
-                if let Some(retiring) = self.retiring.get_mut(&connection) {
-                    retiring.fence(ack);
+            SocketCommand::FenceEndpoint { connection, ack } => {
+                if let Some(waiters) = self.retiring.get_mut(&connection) {
+                    waiters.push(ack);
                 } else if !self.registry.contains(connection) {
                     let _ = ack.send(());
                 }
             }
-            ShardCommand::AuthenticateTransport { flow, address } => {
+            SocketCommand::AuthenticateTransport { flow, address } => {
                 self.socket.authenticate(flow, address);
                 metrics::counter!("demux_flow_authenticated").increment(1);
             }
@@ -316,13 +275,13 @@ impl ShardExecution {
         cfg: ConnectionConfig,
         inbox: super::endpoint::Inbox,
     ) -> bool {
-        debug_assert_eq!(transport.socket, self.shard_id);
+        debug_assert_eq!(transport.socket, self.socket_id);
         if self.retiring.contains_key(&cfg.connection_id)
             || self.socket.delivery(transport).is_some()
         {
             return false;
         }
-        let Some(input) = self.registry.insert(cfg, transport, inbox) else {
+        let Some(input) = self.registry.insert(cfg, transport, inbox, &self.udp_tx) else {
             return false;
         };
         self.socket.install_transport(transport, input);
@@ -352,8 +311,6 @@ pub(crate) use fabric_tests::{DirectRtpFixture, DirectRtpOrigin, FabricRtpFixtur
 
 #[cfg(test)]
 mod wrong_owner_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
     use crate::SocketId;
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport, UdpMode};
@@ -390,17 +347,13 @@ mod wrong_owner_tests {
             pulsebeam_runtime::time::pause();
 
             let owner = SocketId::new(2);
-            let mut core = ShardCore::new(
-                owner,
-                1,
-                WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            );
+            let mut core = Bindings::fixture(owner, 3);
             let participant_id = crate::entity::fixture_participant_id();
             let connection_id = crate::entity::ConnectionId::new();
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
             let address = SocketBinding::new(owner, 51);
             let handoffs = std::cell::RefCell::new(Vec::new());
-            let materialize = |core: &mut ShardCore| {
+            let materialize = |core: &mut Bindings| {
                 let mut resources = crate::control::NegotiatedResources::empty_for_test();
                 handoffs
                     .borrow_mut()
@@ -409,9 +362,9 @@ mod wrong_owner_tests {
                         connection_id,
                     ));
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(ShardCommand::MaterializeParticipant {
+                core.on_command(SocketCommand::MaterializeParticipant {
                     transport: address,
-                    inbox: crate::shard::endpoint::Control::pair().1,
+                    inbox: crate::socket::endpoint::Control::pair().1,
                     config: Box::new(ConnectionConfig {
                         scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
                         participant_id,
@@ -430,27 +383,23 @@ mod wrong_owner_tests {
                 crate::sim_metrics::fail_next_materialization();
                 assert!(materialize(&mut core).await.is_err());
                 assert_eq!(core.participant_count(), 0);
-                assert!(!core.execution.registry.contains(connection_id));
-                assert!(core.execution.socket.delivery(address).is_none());
+                assert!(!core.registry.contains(connection_id));
+                assert!(core.socket.delivery(address).is_none());
             }
             assert_eq!(
                 materialize(&mut core).await.unwrap().connection,
                 connection_id
             );
             let handle = connection_id;
-            assert!(core.execution.socket.delivery(address).is_some());
+            assert!(core.socket.delivery(address).is_some());
             let source = "203.0.113.7:40000".parse().unwrap();
             let destination = "198.51.100.1:3478".parse().unwrap();
             let ingress = SocketId::new(0);
-            let flow = crate::shard::demux::UdpFlow {
+            let flow = crate::socket::demux::UdpFlow {
                 source,
                 destination,
             };
-            let mut sibling = ShardCore::new(
-                ingress,
-                3,
-                WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            );
+            let mut sibling = Bindings::fixture(ingress, 3);
             let data =
                 stun_binding_request(&crate::control::ufrag::credentials(0, 0, address).ufrag);
             let packet = RecvPacketBatch {
@@ -467,29 +416,29 @@ mod wrong_owner_tests {
             let frame = sibling.classify_udp(packet).unwrap();
             assert_eq!(sibling.participant_count(), 0);
             assert_eq!(frame.address, address);
-            assert_eq!(frame.source_shard, ingress);
-            assert_eq!(sibling.execution.socket.stun_parses(), 1);
+            assert_eq!(frame.source_socket, ingress);
+            assert_eq!(sibling.socket.stun_parses(), 1);
             let mut stale = frame.clone();
             stale.address.serial += 1;
             core.deliver_udp(stale);
-            assert!(!core.execution.registry.wake_for(handle).take());
+            assert!(!core.registry.wake_for(handle).take());
             core.deliver_udp(frame);
-            assert!(core.execution.registry.wake_for(handle).take());
-            assert!(!core.execution.registry.wake_for(handle).take());
-            assert_eq!(core.execution.socket.stun_parses(), 0);
-            assert_eq!(core.execution.socket.cached(flow), Some(address));
-            let participant = core.execution.registry.resolve_mut(handle).unwrap();
-            PipelineSinkRef::new(&mut core.execution.events, participant).connected(
+            assert!(core.registry.wake_for(handle).take());
+            assert!(!core.registry.wake_for(handle).take());
+            assert_eq!(core.socket.stun_parses(), 0);
+            assert_eq!(core.socket.cached(flow), Some(address));
+            let participant = core.registry.resolve_mut(handle).unwrap();
+            PipelineSinkRef::new(&mut core.events, participant).connected(
                 source,
                 destination,
                 ingress,
             );
             assert!(matches!(
                 core.events().pop_front(),
-                Some(ShardEvent::TransportAuthenticated {
+                Some(EndpointEvent::TransportAuthenticated {
                     flow: actual_flow,
-                    source_shard,
-                }) if actual_flow == flow && source_shard == ingress
+                    source_socket,
+                }) if actual_flow == flow && source_socket == ingress
             ));
             assert!(core.events().is_empty());
         });
@@ -511,11 +460,7 @@ mod wrong_owner_tests {
             pulsebeam_runtime::time::pause();
 
             let shard = SocketId::new(0);
-            let mut core = ShardCore::new(
-                shard,
-                1,
-                WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            );
+            let mut core = Bindings::fixture(shard, 1);
             let participant = crate::entity::ParticipantId::new(PARTICIPANT).unwrap();
             let old_address = SocketBinding::new(shard, 51);
             let new_address = SocketBinding::new(shard, 52);
@@ -542,11 +487,11 @@ mod wrong_owner_tests {
                     resources,
                 }
             };
-            let materialize = |core: &mut ShardCore, address, config| {
+            let materialize = |core: &mut Bindings, address, config| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(ShardCommand::MaterializeParticipant {
+                core.on_command(SocketCommand::MaterializeParticipant {
                     transport: address,
-                    inbox: crate::shard::endpoint::Control::pair().1,
+                    inbox: crate::socket::endpoint::Control::pair().1,
                     config: Box::new(config),
                     ack,
                 });
@@ -567,18 +512,12 @@ mod wrong_owner_tests {
             trace.rewind().unwrap();
             let mut output = String::new();
             trace.read_to_string(&mut output).unwrap();
-            assert!(output.contains("participant added to shard"));
+            assert!(output.contains("endpoint attached to socket"));
             assert!(output.contains(&format!("connection_id={old_id}")));
             assert!(!output.contains(ROOM));
             assert!(!output.contains(PARTICIPANT));
             let old_handle = old_id;
-            let late_wake = core
-                .execution
-                .registry
-                .resolve_mut(old_handle)
-                .unwrap()
-                .wake
-                .clone();
+            let late_wake = core.registry.resolve_mut(old_handle).unwrap().wake.clone();
             let local = "127.0.0.1:6000".parse().unwrap();
             let remote = "127.0.0.1:5000".parse().unwrap();
             let (old_flow, _outgoing, old_drained) =
@@ -588,12 +527,11 @@ mod wrong_owner_tests {
             let live_cancel = live_flow.cancellation();
             let live_id = live_flow.route.id;
             for flow in [old_flow, live_flow] {
-                assert!(core.execution.bind_tcp_flow(old_handle, flow));
+                assert!(core.bind_tcp_flow(old_handle, flow));
             }
             let (mut submitted, completion) = pulsebeam_runtime::rt::FrameReceipt::channel();
             assert!(
-                core.execution
-                    .registry
+                core.registry
                     .resolve_mut(old_handle)
                     .unwrap()
                     .writes()
@@ -635,12 +573,12 @@ mod wrong_owner_tests {
                     }
                 );
             }
-            assert!(core.execution.registry.contains(old_id));
-            assert!(core.execution.socket.delivery(new_address).is_some());
+            assert!(core.registry.contains(old_id));
+            assert!(core.socket.delivery(new_address).is_some());
 
             let (tx, mut rx) = mailbox::bounded(std::num::NonZeroUsize::new(6).unwrap());
             for (connection, address) in [(rejected_id, rejected_address), (old_id, old_address)] {
-                tx.try_send(ShardCommand::Retire {
+                tx.try_send(SocketCommand::Retire {
                     connection,
                     address,
                 })
@@ -648,13 +586,13 @@ mod wrong_owner_tests {
             }
             let [mut socket, mut still_live] = [old_address, new_address].map(|address| {
                 let (ack, receipt) = oneshot::channel();
-                tx.try_send(ShardCommand::FenceSocket { address, ack })
+                tx.try_send(SocketCommand::FenceSocket { address, ack })
                     .unwrap();
                 receipt
             });
             let [mut cutoff, mut unrelated_cutoff] = [old_id, rejected_id].map(|connection| {
                 let (ack, receipt) = oneshot::channel();
-                tx.try_send(ShardCommand::FenceEndpoint { connection, ack })
+                tx.try_send(SocketCommand::FenceEndpoint { connection, ack })
                     .unwrap();
                 receipt
             });
@@ -662,7 +600,7 @@ mod wrong_owner_tests {
             pulsebeam_runtime::time::sleep(Duration::from_millis(50)).await;
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert_eq!(core.apply_commands(&mut rx, 6, &mut cx), 6);
-            assert!(!core.execution.registry.contains(rejected_id));
+            assert!(!core.registry.contains(rejected_id));
             assert!(live_cancel.is_cancelled());
             assert!(
                 submitted
@@ -670,36 +608,37 @@ mod wrong_owner_tests {
                     .is_ready()
             );
             drop(submitted);
-            assert!(core.execution.socket.delivery(old_address).is_none());
+            assert!(core.socket.delivery(old_address).is_none());
             assert!(unrelated_cutoff.try_recv().is_ok());
             assert!(socket.try_recv().is_ok());
             assert!(matches!(still_live.try_recv(), Err(TryRecvError::Closed)));
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
-            assert!(core.execution.registry.contains(replacement_id));
+            assert!(core.registry.contains(replacement_id));
 
             old_drained.send(()).unwrap();
             core.poll_retirements(&mut cx);
-            let Some(Closing::Draining(drain)) = core.execution.retiring.get_mut(&old_id) else {
+            let Some(Closing::Draining(id, drain)) = core.drains.iter_mut().next() else {
                 panic!("old endpoint must still be draining")
             };
+            assert_eq!(*id, old_id);
             assert!(drain.writes().frame_pending());
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             live_drained.send(()).unwrap();
             assert!(core.poll_retirements(&mut cx));
             assert!(cutoff.try_recv().is_ok());
             let new_handle = replacement_id;
-            assert!(!core.execution.registry.contains(old_id));
-            assert!(core.execution.socket.delivery(rejected_address).is_none());
-            assert!(core.execution.socket.delivery(new_address).is_some());
-            assert!(core.execution.registry.resolve_mut(old_handle).is_none());
+            assert!(!core.registry.contains(old_id));
+            assert!(core.socket.delivery(rejected_address).is_none());
+            assert!(core.socket.delivery(new_address).is_some());
+            assert!(core.registry.resolve_mut(old_handle).is_none());
 
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + Duration::from_millis(1));
             let mut deadline = None;
             for _ in 0..4 {
-                deadline = core.execution.poll_rtc(new_handle, wall_now);
+                deadline = core.poll_rtc(new_handle, wall_now);
                 assert!(core.next_udp().is_none());
-                if !core.execution.registry.wake_for(new_handle).take() {
+                if !core.registry.wake_for(new_handle).take() {
                     break;
                 }
             }
@@ -707,15 +646,15 @@ mod wrong_owner_tests {
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
             late_wake.wake();
-            assert!(!core.execution.registry.wake_for(new_handle).take());
+            assert!(!core.registry.wake_for(new_handle).take());
 
-            core.on_command(ShardCommand::Retire {
+            core.on_command(SocketCommand::Retire {
                 connection: old_id,
                 address: new_address,
             });
-            assert!(core.execution.registry.contains(replacement_id));
-            assert!(core.execution.socket.delivery(new_address).is_some());
-            assert!(!core.execution.registry.wake_for(new_handle).take());
+            assert!(core.registry.contains(replacement_id));
+            assert!(core.socket.delivery(new_address).is_some());
+            assert!(!core.registry.wake_for(new_handle).take());
 
             let mut other = config();
             other.scope.project = crate::entity::ProjectId::new();
@@ -728,8 +667,8 @@ mod wrong_owner_tests {
                     .connection,
                 other_connection
             );
-            assert!(core.execution.registry.contains(other_connection));
-            assert!(core.execution.registry.contains(replacement_id));
+            assert!(core.registry.contains(other_connection));
+            assert!(core.registry.contains(replacement_id));
         });
     }
 }

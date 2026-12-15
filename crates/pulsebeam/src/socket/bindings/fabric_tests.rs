@@ -171,21 +171,20 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
 }
 
 pub(crate) struct DirectRtpOrigin {
-    execution: ShardExecution,
+    execution: Bindings,
     handle: ConnectionId,
 }
 
 impl DirectRtpOrigin {
     pub(crate) fn new(sender: ConnectionConfig) -> Self {
         let shard = SocketId::new(1);
-        let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now());
-        let mut execution = ShardExecution::new(shard, 2, anchor);
+        let mut execution = Bindings::fixture(shard, 2);
         let id = sender.connection_id;
         let address = SocketBinding::new(shard, 1);
         assert!(execution.add_participant(
             address,
             sender,
-            crate::shard::endpoint::Control::pair().1
+            crate::socket::endpoint::Control::pair().1
         ));
         Self {
             execution,
@@ -197,14 +196,14 @@ impl DirectRtpOrigin {
         &mut self,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::socket::events::PipelineSinkRef<'_>,
     ) {
         FabricRtpFixture::participant_with_sink(&mut self.execution, self.handle)
     }
 
     pub(crate) fn take_publication(&mut self) -> Option<crate::track::Track> {
         while let Some(event) = self.execution.events.pop_front() {
-            if let ShardEvent::TrackPublished(track) = event {
+            if let EndpointEvent::TrackPublished(track) = event {
                 return Some(track);
             }
         }
@@ -224,7 +223,7 @@ impl DirectRtpOrigin {
 pub(crate) struct DirectRtpFixture {
     udp: crate::participant::batcher::UdpBatch,
     pub(crate) origin: DirectRtpOrigin,
-    execution: ShardExecution,
+    execution: Bindings,
     receiver: ConnectionId,
     driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
     grants: crate::fabric::subscriber::Interests,
@@ -239,16 +238,14 @@ impl DirectRtpFixture {
         mut receiver: ConnectionConfig,
         publication: PublicationKey,
     ) -> Self {
-        let now = Instant::now();
-        let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut execution = ShardExecution::new(SocketId::new(0), 2, anchor);
+        let mut execution = Bindings::fixture(SocketId::new(0), 2);
         let receiver_id = receiver.connection_id;
         receiver.resources.bind_fixture_receiver(publication);
-        let address = SocketBinding::new(execution.shard_id, 1);
+        let address = SocketBinding::new(execution.socket_id, 1);
         assert!(execution.add_participant(
             address,
             receiver,
-            crate::shard::endpoint::Control::pair().1
+            crate::socket::endpoint::Control::pair().1
         ));
         let receiver = receiver_id;
         assert_ne!(origin.handle, receiver);
@@ -272,7 +269,7 @@ impl DirectRtpFixture {
                 .pop_front()
                 .expect("applied RTC receive binding must expose the source")
             {
-                ShardEvent::LocalFabricRtpSourceReady {
+                EndpointEvent::LocalFabricRtpSourceReady {
                     meta,
                     encoding,
                     source,
@@ -428,7 +425,7 @@ impl DirectRtpFixture {
             )
             .unwrap();
         let execution = &mut self.execution;
-        let shard = execution.shard_id;
+        let shard = execution.socket_id;
         let address = SocketBinding::new(shard, 1);
         let local = "127.0.0.1:6000".parse().unwrap();
         let remote = "127.0.0.1:5000".parse().unwrap();
@@ -462,7 +459,7 @@ impl DirectRtpFixture {
         let revoked = self.grants.replace(self.publication, &Default::default());
         assert!(revoked.closed[0].same_grant(&exact));
         let (done, mut retired) = oneshot::channel();
-        let revoke = |execution: &mut ShardExecution, grant, done| {
+        let revoke = |execution: &mut Bindings, grant, done| {
             if let Some(reference) = receiver {
                 execution.fence_writer(connection, WriterFence::Revoke(grant, None));
                 execution.fence_writer(connection, WriterFence::Receiver(reference, done));
@@ -521,8 +518,8 @@ impl DirectRtpFixture {
 
 pub(crate) struct FabricRtpFixture {
     udp: crate::participant::batcher::UdpBatch,
-    execution: ShardExecution,
-    cross_shard: Option<ShardExecution>,
+    execution: Bindings,
+    cross_shard: Option<Bindings>,
     publisher: ConnectionId,
     receiver: ConnectionId,
 }
@@ -547,26 +544,24 @@ impl FabricRtpFixture {
     pub(crate) fn new(
         publisher: ConnectionConfig,
         receiver: ConnectionConfig,
-        now: Instant,
         split: bool,
     ) -> Self {
         let origin_id = SocketId::new(1);
         let receiver_shard = SocketId::new(0);
-        let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut origin = ShardExecution::new(origin_id, 2, anchor);
-        let mut execution = ShardExecution::new(receiver_shard, 2, anchor);
+        let mut origin = Bindings::fixture(origin_id, 2);
+        let mut execution = Bindings::fixture(receiver_shard, 2);
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
         let sender = if split { &mut origin } else { &mut execution };
         assert!(sender.add_participant(
-            SocketBinding::new(sender.shard_id, 2),
+            SocketBinding::new(sender.socket_id, 2),
             publisher,
-            crate::shard::endpoint::Control::pair().1,
+            crate::socket::endpoint::Control::pair().1,
         ));
         assert!(execution.add_participant(
             SocketBinding::new(receiver_shard, 1),
             receiver,
-            crate::shard::endpoint::Control::pair().1,
+            crate::socket::endpoint::Control::pair().1,
         ));
         let receiver = receiver_id;
         let publisher = publisher_id;
@@ -649,7 +644,7 @@ impl FabricRtpFixture {
         owner.poll_direct_refreshes(now);
     }
 
-    fn publisher_execution(&mut self) -> &mut ShardExecution {
+    fn publisher_execution(&mut self) -> &mut Bindings {
         if let Some(cross) = &mut self.cross_shard {
             return cross;
         }
@@ -710,8 +705,8 @@ impl FabricRtpFixture {
     }
 
     #[cfg(feature = "transport-conformance")]
-    pub(crate) fn publisher_shard(&mut self) -> SocketId {
-        self.publisher_execution().shard_id
+    pub(crate) fn publisher_socket(&mut self) -> SocketId {
+        self.publisher_execution().socket_id
     }
 
     pub(crate) fn publisher(&mut self) -> &mut crate::participant::Connection {
@@ -730,7 +725,7 @@ impl FabricRtpFixture {
         &mut self,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::socket::events::PipelineSinkRef<'_>,
     ) {
         let publisher = self.publisher;
         Self::participant_with_sink(self.publisher_execution(), publisher)
@@ -740,17 +735,17 @@ impl FabricRtpFixture {
         &mut self,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::socket::events::PipelineSinkRef<'_>,
     ) {
         Self::participant_with_sink(&mut self.execution, self.receiver)
     }
 
     fn participant_with_sink(
-        execution: &mut ShardExecution,
+        execution: &mut Bindings,
         handle: ConnectionId,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::socket::events::PipelineSinkRef<'_>,
     ) {
         let receiver = execution.registry.resolve_mut(handle).unwrap();
         let sink = PipelineSinkRef::new(&mut execution.events, receiver);
@@ -762,7 +757,7 @@ impl FabricRtpFixture {
         publication: crate::entity::PublicationKey,
     ) -> Option<crate::track::Track> {
         while let Some(event) = self.execution.events.pop_front() {
-            if let ShardEvent::TrackPublished(track) = event
+            if let EndpointEvent::TrackPublished(track) = event
                 && track.id() == publication
             {
                 return Some(track);

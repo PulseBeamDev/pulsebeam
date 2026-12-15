@@ -1849,11 +1849,11 @@ impl Connection {
         }
         match e {
             Event::AuthenticatedPath(path) => {
-                if let Some(source_shard) = self.transport.authenticated_source(path)
+                if let Some(source_socket) = self.transport.authenticated_source(path)
                     && path.protocol == pulsebeam_rtc::NetworkProtocol::Udp
                 {
                     // TCP is already bound to its owner at stream adoption, not UDP steering.
-                    events.connected(path.remote, path.local, source_shard);
+                    events.connected(path.remote, path.local, source_socket);
                 }
             }
             Event::Rtp { mid, rid, packet } => {
@@ -2407,7 +2407,7 @@ mod rtc_clock_tests {
                     },
                     wake,
                 );
-                let input = |payload: &[u8], source_shard| {
+                let input = |payload: &[u8], source_socket| {
                     pulsebeam_runtime::rt::EndpointInput::Udp((
                         net::RecvPacketBatch {
                             src: remote,
@@ -2420,7 +2420,7 @@ mod rtc_clock_tests {
                             received_at,
                             ecn: None,
                         },
-                        source_shard,
+                        source_socket,
                     ))
                 };
                 for _ in 1..super::super::transport::MAX_PENDING_INGRESS {

@@ -101,9 +101,9 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         meta.track_id = Some(crate::entity::TrackId::new(&name).unwrap());
         let track = crate::control::native::fixture::audio_track(meta);
         expected.insert(track.id().as_str());
-        actor.handle_shard_event((
+        actor.handle_endpoint_event((
             track.meta().connection_id,
-            ShardEvent::TrackPublished(track),
+            EndpointEvent::TrackPublished(track),
         ));
     }
     let mut request = first_request();

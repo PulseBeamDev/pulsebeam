@@ -102,7 +102,7 @@ struct ScopedMedia {
 
 struct InputObservation {
     path: AuthenticatedPath,
-    source_shard: crate::SocketId,
+    source_socket: crate::SocketId,
     tcp_flow: Option<TcpFlowId>,
 }
 struct Encoding {
@@ -236,8 +236,8 @@ impl RtcDriver {
     }
 
     #[cfg(test)]
-    pub(crate) fn enqueue_ingress(&self, batch: RecvPacketBatch, source_shard: crate::SocketId) {
-        assert!(self.input.offer(EndpointInput::Udp((batch, source_shard))));
+    pub(crate) fn enqueue_ingress(&self, batch: RecvPacketBatch, source_socket: crate::SocketId) {
+        assert!(self.input.offer(EndpointInput::Udp((batch, source_socket))));
     }
     pub(super) fn staged_handoff(&self) -> Option<Handoff> {
         let scoped = self.scoped_media.as_ref()?;
@@ -657,7 +657,7 @@ impl RtcDriver {
         self.input_observation
             .as_ref()
             .filter(|observation| observation.path == path)
-            .map(|observation| observation.source_shard)
+            .map(|observation| observation.source_socket)
     }
     pub(crate) fn register_encoding(&mut self, info: pulsebeam_rtc::EncodingInfo) {
         if self.encodings.len() >= MAX_ENCODINGS && !self.encodings.contains_key(&info.ssrc.into())
@@ -936,10 +936,10 @@ impl RtcDriver {
     }
 
     pub(crate) fn receive_pending(&mut self) -> IngressResult {
-        let (protocol, local, remote, received_at, tcp_flow, source_shard, input) =
+        let (protocol, local, remote, received_at, tcp_flow, source_socket, input) =
             match self.pending_ingress.front_mut() {
-                Some(EndpointInput::Udp((batch, source_shard))) => {
-                    let source_shard = *source_shard;
+                Some(EndpointInput::Udp((batch, source_socket))) => {
+                    let source_socket = *source_socket;
                     let (remote, local, received_at) = (batch.src, batch.dst, batch.received_at);
                     let batch_ecn = batch.ecn.map(|ecn| match ecn {
                         Ecn::NotEct => EcnCodepoint::NotEct,
@@ -961,7 +961,7 @@ impl RtcDriver {
                         remote,
                         received_at,
                         None,
-                        source_shard,
+                        source_socket,
                         NetworkInput::Udp {
                             local,
                             remote,
@@ -1036,7 +1036,7 @@ impl RtcDriver {
                 remote,
                 arrival: arrival.into(),
             },
-            source_shard,
+            source_socket,
             tcp_flow,
         });
         // Another worker can enqueue after our turn sampled its clock.

@@ -59,7 +59,7 @@ Authentication of a flow must still refer to the installed connection.
 ICE-TCP hands off the accepted stream once. The socket owner retains the
 framing cursor across partial writes.
 
-See [reservation](../src/control/core.rs) and [demultiplexing](../src/shard/demux.rs).
+See [reservation](../src/control/core.rs) and [demultiplexing](../src/socket/demux.rs).
 
 ## Peer boundaries
 

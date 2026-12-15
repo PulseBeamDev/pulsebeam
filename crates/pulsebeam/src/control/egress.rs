@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::{SocketId, shard::worker::ShardCommand};
+use crate::{SocketId, socket::driver::SocketCommand};
 use pulsebeam_queue as mailbox;
 
 pub(super) struct CommandBacklog {
@@ -9,8 +9,8 @@ pub(super) struct CommandBacklog {
 }
 
 struct SocketQueue {
-    tx: mailbox::Sender<ShardCommand>,
-    pending: VecDeque<ShardCommand>,
+    tx: mailbox::Sender<SocketCommand>,
+    pending: VecDeque<SocketCommand>,
 }
 
 impl CommandBacklog {
@@ -24,7 +24,7 @@ impl CommandBacklog {
             .is_none_or(|queue| queue.tx.is_closed())
     }
 
-    pub(super) fn new(sockets: Vec<mailbox::Sender<ShardCommand>>) -> Self {
+    pub(super) fn new(sockets: Vec<mailbox::Sender<SocketCommand>>) -> Self {
         assert!(!sockets.is_empty());
         Self {
             queues: sockets
@@ -38,7 +38,7 @@ impl CommandBacklog {
         }
     }
 
-    pub(super) fn push_back(&mut self, (shard, command): (SocketId, ShardCommand)) {
+    pub(super) fn push_back(&mut self, (shard, command): (SocketId, SocketCommand)) {
         let Some(queue) = self.queues.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("command must target a configured shard");
         };
@@ -88,7 +88,7 @@ impl CommandBacklog {
     }
 
     #[cfg(test)]
-    pub(super) fn pop_front(&mut self) -> Option<(SocketId, ShardCommand)> {
+    pub(super) fn pop_front(&mut self) -> Option<(SocketId, SocketCommand)> {
         let shard = self.pending.pop_front()?;
         let queue = self.queues.get_mut(shard.index())?;
         let command = queue.pending.pop_front()?;

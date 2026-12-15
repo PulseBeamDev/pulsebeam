@@ -13,8 +13,7 @@
 
 //! # Thread-per-core
 //!
-//! A shard owns its participants, routes and packet buffers outright and reaches
-//! other shards only by message.
+//! Pinned sockets exchange bounded inputs and write receipts with movable endpoint services.
 //!
 //! Denied here, each with a reason in `clippy.toml` and a level in
 //! `[workspace.lints]`: shared-state primitives (`Arc`, `Mutex`, `RwLock`, bare
@@ -46,9 +45,9 @@ pub mod message;
 pub mod node;
 pub mod participant;
 pub mod rtp;
-pub mod shard;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
+mod socket;
 pub mod track;
 
 #[cfg(all(test, feature = "transport-conformance"))]

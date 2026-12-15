@@ -8,7 +8,7 @@ use crate::{
     SocketBinding,
     control::controller::{SignalingProtocol, ownership::ClaimRank},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
-    shard::endpoint::Control,
+    socket::endpoint::Control,
 };
 
 /// Control-plane state owned by one physical connection.
@@ -127,7 +127,7 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    pub(super) fn capture(&mut self, connection: ConnectionId) -> crate::shard::endpoint::Inbox {
+    pub(super) fn capture(&mut self, connection: ConnectionId) -> crate::socket::endpoint::Inbox {
         let (control, inbox) = Control::pair();
         self.connections.get_mut(&connection).unwrap().control = control;
         inbox

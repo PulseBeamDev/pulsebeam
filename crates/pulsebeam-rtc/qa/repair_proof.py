@@ -27,9 +27,11 @@ WITNESSES = {
         "discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering",
     ),
     "//crates/pulsebeam:unit_tests": (
-        "participant::downstream::video::slot_switch_tests::stable_receiver_retries_until_a_fresh_usable_keyframe_arrives",
-        "participant::downstream::video::slot_switch_tests::withdrawing_a_publication_fences_the_old_encoder_and_rebases_on_the_new_keyframe",
-        "shard::core::fabric_tests::fabric_refresh_budget_is_shared_by_live_branches_of_one_source",
+        "participant::downstream::video::assignment_tests::retry_waits_for_the_installed_encoding",
+        "participant::core::fabric_tests::installed_fabric_match_projects_authenticated_rtp_across_wrap_and_replacement",
+        "participant::core::fabric_tests::native_video_uses_exact_matches_and_selected_entry_is_atomic",
+        "track::fabric_video_monitor_tests::wan_ladder_refresh_is_shared_and_lease_bounded",
+        "socket::bindings::fabric_tests::wan_publisher_refresh_requires_a_live_exact_route_and_budget",
     ),
     "//crates/pulsebeam-rtc/simulation:interop": (
         "sdpless::sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp",
@@ -51,7 +53,7 @@ def run_witness(binary, case, *, env, log):
     result = subprocess.run(
         [binary, "--exact", case, "--test-threads=1"],
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
         timeout=60,
@@ -59,6 +61,10 @@ def run_witness(binary, case, *, env, log):
     )
     elapsed_ms = (monotonic_ns() - start) // 1_000_000
     print(result.stdout, flush=True)
+    # Native decoder diagnostics can arrive between the libtest name and status.
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, flush=True)
+        log.write(result.stderr)
     log.write(result.stdout)
     if result.returncode or not re.search(
         rf"^test {re.escape(case)} \.\.\. ok$", result.stdout, re.M

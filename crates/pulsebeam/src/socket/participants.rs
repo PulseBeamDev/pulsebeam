@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use pulsebeam_runtime::{rt::EndpointWake, sync::oneshot};
 
-use super::{events::PipelineSinkRef, worker::ShardEvent};
+use super::events::{EndpointEvent, PipelineSinkRef};
 use crate::fabric::subscriber::Subscriber;
 
 use crate::{
@@ -79,7 +79,7 @@ impl EndpointChange {
     pub(super) fn apply(
         self,
         owner: &mut Connection,
-        events: &mut std::collections::VecDeque<ShardEvent>,
+        events: &mut std::collections::VecDeque<EndpointEvent>,
     ) {
         match self {
             Self::Effect(effect, track) => {
@@ -112,45 +112,34 @@ pub(super) type Drain = pulsebeam_runtime::rt::Retirement<
 >;
 
 pub(super) enum Closing {
-    Waiting {
-        drained: oneshot::Receiver<()>,
-        waiters: Vec<oneshot::Sender<()>>,
-    },
+    Waiting(ConnectionId, oneshot::Receiver<()>),
     #[cfg(test)]
-    Draining(Box<Drain>),
+    Draining(ConnectionId, Box<Drain>),
 }
 
-impl Closing {
-    pub(super) fn fence(&mut self, ack: oneshot::Sender<()>) {
-        match self {
-            Self::Waiting { waiters, .. } => waiters.push(ack),
-            #[cfg(test)]
-            Self::Draining(drain) => drain.fence(ack),
-        }
-    }
+impl Future for Closing {
+    type Output = ConnectionId;
 
-    pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        match self {
-            Self::Waiting { drained, .. } => match std::pin::Pin::new(drained).poll(cx) {
-                std::task::Poll::Ready(Ok(())) => true,
-                std::task::Poll::Ready(Err(_)) => {
-                    pulsebeam_runtime::fatal!("endpoint lost its outstanding writes")
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        use std::task::{Poll, ready};
+        match self.get_mut() {
+            Self::Waiting(id, drained) => {
+                if ready!(std::pin::Pin::new(drained).poll(cx)).is_err() {
+                    pulsebeam_runtime::fatal!("endpoint lost its outstanding writes");
                 }
-                std::task::Poll::Pending => false,
-            },
-            #[cfg(test)]
-            Self::Draining(drain) => drain.poll(cx, |_, _| {}),
-        }
-    }
-    pub(super) fn finish(self) {
-        match self {
-            Self::Waiting { waiters, .. } => {
-                for ack in waiters {
-                    let _ = ack.send(());
-                }
+                Poll::Ready(*id)
             }
             #[cfg(test)]
-            Self::Draining(drain) => drain.finish(),
+            Self::Draining(id, drain) => {
+                if drain.poll(cx, |_, _| {}) {
+                    Poll::Ready(*id)
+                } else {
+                    Poll::Pending
+                }
+            }
         }
     }
 }
@@ -166,13 +155,17 @@ enum Owner {
     Captured(Box<Connection>, EndpointWake),
 }
 
+pub(super) enum Endpoints {
+    Launch(Host),
+    #[cfg(test)]
+    Capture,
+}
+
 pub(crate) struct ParticipantRegistry {
-    shard_id: SocketId,
+    socket_id: SocketId,
     live: metrics::Gauge,
     participants: HashMap<ConnectionId, ParticipantMeta>,
-    pub(super) host: Option<Host>,
-    pub(super) clock: Option<crate::clock::reference::ClockFeed>,
-    pub(super) fabric: Option<crate::fabric::Control>,
+    endpoints: Endpoints,
 }
 
 impl ParticipantRegistry {
@@ -181,14 +174,12 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: SocketId) -> Self {
+    pub(super) fn new(socket_id: SocketId, endpoints: Endpoints) -> Self {
         Self {
-            shard_id,
-            live: metrics::gauge!("pulsebeam_endpoints_live","socket"=>shard_id.get().to_string()),
+            socket_id,
+            live: metrics::gauge!("pulsebeam_endpoints_live","socket"=>socket_id.get().to_string()),
             participants: HashMap::new(),
-            host: None,
-            clock: None,
-            fabric: None,
+            endpoints,
         }
     }
 
@@ -197,30 +188,26 @@ impl ParticipantRegistry {
         cfg: ConnectionConfig,
         ingress: SocketBinding,
         inbox: super::endpoint::Inbox,
+        udp: &pulsebeam_queue::Sender<crate::participant::batcher::UdpWork>,
     ) -> Option<crate::participant::transport::Ingress> {
-        debug_assert_eq!(ingress.socket, self.shard_id);
+        debug_assert_eq!(ingress.socket, self.socket_id);
         let connection_id = cfg.connection_id;
         if self.contains(connection_id) {
             return None;
         }
         let (wakes, wake) = EndpointWake::pair();
-        let (mut connection, input) = Connection::new(cfg, wake);
-        connection.fabric.clone_from(&self.fabric);
-        connection.media_clock = self
-            .clock
-            .clone()
-            .map(crate::clock::reference::MediaClock::new);
-        let owner = match &self.host {
-            Some(host) => Owner::Launched(host.launch(Box::new(connection), wakes, inbox)?),
+        let (connection, input) = Connection::new(cfg, wake);
+        let owner = match &self.endpoints {
+            Endpoints::Launch(host) => {
+                Owner::Launched(host.launch(Box::new(connection), wakes, inbox, udp)?)
+            }
             #[cfg(test)]
-            None => Owner::Captured(Box::new(connection), wakes),
-            #[cfg(not(test))]
-            None => return None,
+            Endpoints::Capture => Owner::Captured(Box::new(connection), wakes),
         };
         self.participants
             .insert(connection_id, ParticipantMeta { ingress, owner });
         self.live.set(self.participants.len() as f64);
-        tracing::info!(%connection_id, "participant added to shard");
+        tracing::info!(%connection_id, "endpoint attached to socket");
         Some(input)
     }
 
@@ -229,7 +216,7 @@ impl ParticipantRegistry {
         &mut self,
         connection: ConnectionId,
         change: EndpointChange,
-        events: &mut std::collections::VecDeque<ShardEvent>,
+        events: &mut std::collections::VecDeque<EndpointEvent>,
     ) -> bool {
         let Some(meta) = self.participants.get_mut(&connection) else {
             return false;
@@ -266,14 +253,12 @@ impl ParticipantRegistry {
         let meta = entry.remove();
         self.live.set(self.participants.len() as f64);
         Some(match meta.owner {
-            Owner::Launched(port) => Closing::Waiting {
-                drained: port.retire(),
-                waiters: Vec::new(),
-            },
+            Owner::Launched(port) => Closing::Waiting(connection, port.retire()),
             #[cfg(test)]
-            Owner::Captured(mut connection, _) => {
-                Closing::Draining(Box::new(std::mem::take(connection.writes()).retire()))
-            }
+            Owner::Captured(mut owner, _) => Closing::Draining(
+                connection,
+                Box::new(std::mem::take(owner.writes()).retire()),
+            ),
         })
     }
 
@@ -303,8 +288,9 @@ mod tests {
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let mut registry =
-            metrics::with_local_recorder(&recorder, || ParticipantRegistry::new(shard));
+        let mut registry = metrics::with_local_recorder(&recorder, || {
+            ParticipantRegistry::new(shard, Endpoints::Capture)
+        });
         let expect_live = |count| {
             let line = format!(r#"pulsebeam_endpoints_live{{socket="0"}} {count}"#);
             assert!(
@@ -315,6 +301,7 @@ mod tests {
                     .any(|sample| sample == line)
             );
         };
+        let (udp, _rx) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = SocketBinding::new(shard, index);
@@ -330,7 +317,8 @@ mod tests {
                         resources: NegotiatedResources::empty_for_test(),
                     },
                     transport,
-                    crate::shard::endpoint::Control::pair().1,
+                    crate::socket::endpoint::Control::pair().1,
+                    &udp,
                 )
                 .unwrap();
             (connection_id, transport)

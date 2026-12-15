@@ -7,7 +7,7 @@ pub(crate) trait ParticipantSink {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::SocketId,
+        source_socket: crate::SocketId,
     );
     fn activate_track(&mut self, track: TrackMeta);
     fn deactivate_track(&mut self, track: TrackMeta);
@@ -63,10 +63,10 @@ pub mod test_utils {
             &mut self,
             source: std::net::SocketAddr,
             destination: std::net::SocketAddr,
-            source_shard: crate::SocketId,
+            source_socket: crate::SocketId,
         ) {
             self.connected_calls
-                .push((source, destination, source_shard));
+                .push((source, destination, source_socket));
         }
 
         fn activate_track(&mut self, track: TrackMeta) {

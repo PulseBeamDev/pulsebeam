@@ -4,7 +4,7 @@ use super::{
     API_COMMAND_BUDGET, ControllerActor, NativeDeletionCompletion, PENDING_NATIVE_DELETE_BYTES,
     ownership::{Authority, Incarnation, RetirementCompletion, Ticket},
 };
-use crate::{log, shard::worker::ShardCommand};
+use crate::{log, socket::driver::SocketCommand};
 use ack::AckSlot;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
@@ -70,7 +70,7 @@ impl ControllerActor {
                 break;
             };
             let shard = incarnation.transport.socket;
-            let bytes = std::mem::size_of::<[ShardCommand; 2]>()
+            let bytes = std::mem::size_of::<[SocketCommand; 2]>()
                 .saturating_add(std::mem::size_of::<[Receipt; 2]>())
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
                 .saturating_add(ticket.retained_bytes());
@@ -85,11 +85,11 @@ impl ControllerActor {
             let issued = [Part::Socket, Part::Endpoint].map(|part| {
                 let (ack, applied) = oneshot::channel();
                 let command = match part {
-                    Part::Socket => ShardCommand::FenceSocket {
+                    Part::Socket => SocketCommand::FenceSocket {
                         address: incarnation.transport,
                         ack,
                     },
-                    Part::Endpoint => ShardCommand::FenceEndpoint {
+                    Part::Endpoint => SocketCommand::FenceEndpoint {
                         connection: incarnation.connection,
                         ack,
                     },

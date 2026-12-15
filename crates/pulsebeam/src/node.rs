@@ -12,7 +12,6 @@ use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::clock::WallAnchor;
 use pulsebeam_rtc::LocalCandidate;
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::task::JoinSet;
@@ -26,7 +25,7 @@ use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::steering::Steering;
-use crate::shard::worker::ShardWorker;
+use crate::socket::driver::SocketService;
 
 /// Defines how a service listener is acquired.
 enum ListenerSource {
@@ -775,8 +774,8 @@ impl NodeBuilder {
         };
 
 
-        let (shard_event_tx, shard_event_rx) = mailbox::bounded(
-            const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_EVENT_CAPACITY).unwrap() },
+        let (endpoint_event_tx, endpoint_event_rx) = mailbox::bounded(
+            const { core::num::NonZeroUsize::new(crate::socket::events::ENDPOINT_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
         let links = pulsebeam_link::LinkControl::new().map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
@@ -789,58 +788,56 @@ impl NodeBuilder {
         // Ownership proofs must retain the full seed entropy, not a u64 child seed.
         let controller_rng = rand::Rng::from_rng(&mut rng);
 
-        // One NTP<->Instant anchor for the whole node: read the wall clock once,
-        // here, so every shard shares a timeline and nothing reads it again.
-        let wall_anchor = WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now());
         let (clock_updates, clock) = pulsebeam_runtime::sync::watch::channel(global_clock.snapshot());
 
-        let mut shard_contexts = Vec::with_capacity(shard_count);
+        let mut socket_commands = Vec::with_capacity(shard_count);
 
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
 
-        for (shard_idx, ((udp_sock, tcp_rx), redirects)) in udp_sockets
+        for (socket_index, ((udp_sock, tcp_rx), redirects)) in udp_sockets
             .into_iter()
             .zip(tcp_rxs)
-            .zip(crate::shard::worker::Redirects::for_sockets(shard_count))
+            .zip(crate::socket::driver::Redirects::for_sockets(shard_count))
             .enumerate()
         {
-            let shard_id = SocketId::try_from(shard_idx)?;
-            let (shard_command_tx, shard_command_rx) = mailbox::bounded(
+            let socket_id = SocketId::try_from(socket_index)?;
+            let (socket_command_tx, socket_command_rx) = mailbox::bounded(
                 const {
-                    core::num::NonZeroUsize::new(crate::shard::worker::SHARD_COMMAND_CAPACITY)
+                    core::num::NonZeroUsize::new(crate::socket::driver::SOCKET_COMMAND_CAPACITY)
                         .unwrap()
                 },
             );
-            let shard_event_tx = shard_event_tx.clone();
+            let endpoint_event_tx = endpoint_event_tx.clone();
             let clock = clock.clone();
-            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
+            let worker = crate::control::placement::initial_worker(socket_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
             let fabric = fabric.on_worker(worker);
             let launcher = fabric.launcher().context("missing endpoint worker")?;
 
             let launch =
-                move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
+                move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<SocketService>> {
                     let udp_sock = udp_sock.activate()?;
-                    let shard = ShardWorker::new(
-                        shard_id,
+                    let socket = SocketService::new(
+                        socket_id,
                         udp_sock.capabilities().max_gso_segments,
                         tcp_rx,
-                        shard_command_rx,
-                        shard_event_tx,
-                        launcher,
-                        fabric,
+                        socket_command_rx,
+                        crate::socket::endpoint::Host {
+                            events: endpoint_event_tx,
+                            launcher,
+                            fabric,
+                            clock,
+                        },
                         redirects,
-                        wall_anchor,
-                        clock,
-                    );
-                    Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
+                    )?;
+                    Ok(pulsebeam_runtime::rt::ManagedService::new(socket, udp_sock))
                 };
 
-            shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
+            shard_executor.spawn_on(socket_id.index(), worker, launch).await?;
 
-            shard_contexts.push(shard_command_tx);
+            socket_commands.push(socket_command_tx);
         }
 
         control_tasks.spawn(global_clock.run(clock_updates, shutdown.child_token()));
@@ -857,7 +854,7 @@ impl NodeBuilder {
 
         let mut controller = ControllerActor::new(
             controller_rng,
-            shard_contexts,
+            socket_commands,
             candidates,
         );
         controller.set_ownership_mode(ownership_mode);
@@ -1034,7 +1031,7 @@ impl NodeBuilder {
 
         control_tasks.spawn(ignore(controller.run(
             controller_command_rx,
-            shard_event_rx,
+            endpoint_event_rx,
             shutdown.child_token(),
         )));
 

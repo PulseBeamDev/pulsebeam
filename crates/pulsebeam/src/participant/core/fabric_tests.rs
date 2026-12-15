@@ -72,7 +72,7 @@ struct ScopedTestUdp {
 impl ScopedTestUdp {
     fn flush(
         &mut self,
-        shard: &mut crate::shard::core::FabricRtpFixture,
+        shard: &mut crate::socket::bindings::FabricRtpFixture,
         receive: impl FnMut(&[u8]),
     ) {
         let accepted = shard.flush_receiver_udp(&mut self.local);
@@ -119,7 +119,7 @@ impl ScopedTestUdp {
 }
 
 impl Pair {
-    fn stage_receiver_handoff(&mut self, shard: &mut crate::shard::core::FabricRtpFixture) {
+    fn stage_receiver_handoff(&mut self, shard: &mut crate::socket::bindings::FabricRtpFixture) {
         for _ in 0..200 {
             self.step(shard.receiver(), None);
             if shard.receiver_handoff_staged() {
@@ -130,7 +130,7 @@ impl Pair {
         panic!("receiver did not stage a protected handoff");
     }
 
-    fn step_receiver(&mut self, shard: &mut crate::shard::core::FabricRtpFixture) {
+    fn step_receiver(&mut self, shard: &mut crate::socket::bindings::FabricRtpFixture) {
         let now = self.clock.monotonic;
         let (receiver, mut sink) = shard.receiver_with_sink();
         self.step_with_sink(receiver, None, &mut sink);
@@ -730,7 +730,7 @@ fn fabric_confirmation(
 }
 
 fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
-    use crate::shard::core::FabricRtpFixture;
+    use crate::socket::bindings::FabricRtpFixture;
     use str0m::media::{Direction, MediaKind};
 
     let sid = NonZeroU16::new(2).unwrap();
@@ -751,7 +751,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     let now = super::native_data::unix_now();
     let mut control = fabric_native_control(&mut config, now);
     let mut subscriber_control = fabric_native_control(&mut receiver, now);
-    let mut shard = FabricRtpFixture::new(config, receiver, Instant::now(), false);
+    let mut shard = FabricRtpFixture::new(config, receiver, false);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
     shard.set_fabric(fabric.clone());
@@ -923,7 +923,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
 }
 
 fn exercise_direct_data_match(
-    shard: &mut crate::shard::core::FabricRtpFixture,
+    shard: &mut crate::socket::bindings::FabricRtpFixture,
     subscriber_control: &mut crate::control::native::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, subscriber_channel, reference): (&mut Pair, str0m::channel::ChannelId, u64),
@@ -935,7 +935,7 @@ fn exercise_direct_data_match(
         crate::fabric::Source,
         pulsebeam_rtc::DataChannelInstallation,
     ),
-    mut send: impl FnMut(&mut crate::shard::core::FabricRtpFixture, u16, &[u8]),
+    mut send: impl FnMut(&mut crate::socket::bindings::FabricRtpFixture, u16, &[u8]),
 ) {
     let id = track.id();
     let channel = foreign.channel();
@@ -1135,7 +1135,7 @@ fn fabric_native_control_with_capabilities(
 }
 
 fn prepare_fabric_test_subscription(
-    shard: &mut crate::shard::core::FabricRtpFixture,
+    shard: &mut crate::socket::bindings::FabricRtpFixture,
     control: &mut crate::control::native::fixture::NativeControl,
     subscriber: &mut Pair,
     track: &crate::track::Track,
@@ -1307,7 +1307,7 @@ async fn drive_publication_at(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
-    use crate::shard::core::FabricRtpFixture;
+    use crate::socket::bindings::FabricRtpFixture;
     use pulsebeam_core::fabric::{Profile, wan::Window};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
@@ -1319,7 +1319,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         let stream = direct.stream_tx_by_mid(tx_mid, None).unwrap();
         (stream.ssrc(), stream.rtx().expect("negotiated RTX"))
     };
-    let mut shard = FabricRtpFixture::new(tx_config, rx_config, Instant::now(), true);
+    let mut shard = FabricRtpFixture::new(tx_config, rx_config, true);
     tx.connect(shard.publisher());
     rx.connect(shard.receiver());
     let now = tx.clock.monotonic.max(rx.clock.monotonic);
@@ -1763,7 +1763,7 @@ async fn prove_stock_video_on_capped_udp(
     )
     .await;
     assert!(publisher.native.dd_id.is_none() && endpoint.native.dd_id.is_none());
-    publisher.ingress_shard = endpoint.shard.publisher_shard();
+    publisher.ingress_shard = endpoint.shard.publisher_socket();
     let mut binding = None;
     let mut publisher_repair = None;
     let mut initialized = false;
@@ -2491,7 +2491,7 @@ async fn bind_fixture_udp(addr: SocketAddr, cap: u16) -> pulsebeam_udp::UdpSocke
 
 #[cfg(feature = "transport-conformance")]
 struct NativeParticipantUdp {
-    shard: crate::shard::core::FabricRtpFixture,
+    shard: crate::socket::bindings::FabricRtpFixture,
     driver: Option<pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>>,
     native: crate::stock_rtc::NativeMediaEndpoint,
     udp: ScopedTestUdp,
@@ -2522,7 +2522,7 @@ impl NativeParticipantUdp {
         cap: u16,
         cross_shard: bool,
     ) -> Self {
-        use crate::shard::core::FabricRtpFixture;
+        use crate::socket::bindings::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
         use str0m::media::{Direction, MediaKind};
         let kind = match media {
@@ -2584,7 +2584,7 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, now, cross_shard);
+        let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, cross_shard);
         if let Some(mut peer) = control_peer {
             peer.connect(shard.publisher());
             now = now.max(peer.clock.monotonic);
@@ -2883,12 +2883,12 @@ struct DirectVideo {
     tx_pt: u8,
     rx: Pair,
     rx_mid: str0m::media::Mid,
-    path: crate::shard::core::DirectRtpFixture,
+    path: crate::socket::bindings::DirectRtpFixture,
     publication: entity::PublicationKey,
 }
 
 fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
-    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use str0m::media::{Direction, MediaKind};
 
     let pair_for = |direction| {
@@ -2984,7 +2984,7 @@ fn write_direct_fragment(
 
 async fn publish_direct_video(
     tx: &mut Pair,
-    path: &mut crate::shard::core::DirectRtpFixture,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
     mid: str0m::media::Mid,
     pt: u8,
     sequence: u32,
@@ -2996,7 +2996,7 @@ async fn publish_direct_video(
 
 async fn flush_direct_video(
     tx: &mut Pair,
-    path: &mut crate::shard::core::DirectRtpFixture,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
     sequence: u32,
 ) {
     let before = path.available_ingress();
@@ -3024,7 +3024,7 @@ async fn flush_direct_video(
 
 fn submit_direct_video(
     pair: &mut Pair,
-    path: &mut crate::shard::core::DirectRtpFixture,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
     handoff: crate::participant::batcher::Handoff,
 ) {
     let now = pair.clock.monotonic;
@@ -3040,7 +3040,7 @@ fn submit_direct_video(
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     use crate::control::native::fixture::audio_receiver_parameters;
-    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use str0m::media::{Direction, MediaKind};
 
     let (mut tx, mut sender, _, tx_mid, tx_pt, _) =
@@ -3187,7 +3187,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
-    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use pulsebeam_core::{
         dd::{
             DecodeTargetIndication::{NotPresent, Switch},
@@ -3928,7 +3928,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
-    use crate::shard::core::DirectRtpFixture;
+    use crate::socket::bindings::DirectRtpFixture;
     use pulsebeam_core::fabric::Profile;
     use std::sync::{
         Arc,
@@ -4131,7 +4131,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
 }
 
 async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
-    use crate::shard::core::FabricRtpFixture;
+    use crate::socket::bindings::FabricRtpFixture;
     use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
 
     use str0m::media::{Direction, MediaKind};
@@ -4162,7 +4162,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     id[10..12].copy_from_slice(&500u16.to_be_bytes());
     id[12..].copy_from_slice(&1500u32.to_be_bytes());
     receiver_config.connection_id = entity::ConnectionId::from_bytes(id);
-    let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, Instant::now(), true);
+    let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, true);
     publisher.connect(shard.publisher());
     pair.connect(shard.receiver());
     let clock_rate = profile.clock_rate();

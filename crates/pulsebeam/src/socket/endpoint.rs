@@ -13,18 +13,18 @@ use pulsebeam_runtime::{
 };
 
 use super::{
-    events::{EventPort, PipelineSinkRef},
+    events::{EndpointEvent, EndpointReport, EventPort, PipelineSinkRef},
     participants::{Drain, EndpointChange},
-    worker::{ShardEvent, ShardEventMessage},
 };
 use crate::participant::{Connection, batcher::UdpWork};
 
 const CHANGES: usize = 64;
 
-pub(super) struct Host {
+pub(crate) struct Host {
     pub launcher: ServiceLauncher,
-    pub events: Sender<ShardEventMessage>,
-    pub udp: Sender<UdpWork>,
+    pub events: Sender<EndpointReport>,
+    pub fabric: crate::fabric::Control,
+    pub clock: crate::clock::reference::ClockFeed,
 }
 
 #[derive(Clone)]
@@ -106,17 +106,20 @@ struct Driver {
     changes: Receiver<EndpointChange>,
     stop: Receiver<()>,
     reports: EventPort,
-    events: VecDeque<ShardEvent>,
+    events: VecDeque<EndpointEvent>,
     udp: Sender<UdpWork>,
 }
 
 impl Host {
     pub(super) fn launch(
         &self,
-        connection: Box<Connection>,
+        mut connection: Box<Connection>,
         wakes: EndpointWake,
         inbox: Inbox,
+        udp: &Sender<UdpWork>,
     ) -> Option<Port> {
+        connection.fabric = Some(self.fabric.clone());
+        connection.media_clock = Some(crate::clock::reference::MediaClock::new(self.clock.clone()));
         let Inbox {
             control,
             changes,
@@ -133,7 +136,7 @@ impl Host {
                 stop,
                 reports: EventPort::new(origin, self.events.clone()),
                 events: VecDeque::new(),
-                udp: self.udp.clone(),
+                udp: udp.clone(),
             })
             .ok()?;
         Some(Port { control, drained })
@@ -143,7 +146,7 @@ impl Host {
 pub(super) fn turn(
     owner: &mut Connection,
     now: Instant,
-    events: &mut VecDeque<ShardEvent>,
+    events: &mut VecDeque<EndpointEvent>,
     udp: &Sender<UdpWork>,
 ) -> Option<Instant> {
     let mut sink = PipelineSinkRef::new(events, owner);
@@ -175,7 +178,7 @@ impl Service for Driver {
                 }
             }
             let writes = std::mem::take(owner.writes());
-            let closed = ShardEvent::ParticipantClosed {
+            let closed = EndpointEvent::ParticipantClosed {
                 participant: owner.participant_id,
             };
             drop(owner);
@@ -196,7 +199,7 @@ impl Service for Driver {
                 self.retiring = Some(drain);
             }
         }
-        ready!(self.reports.poll_flush(cx, &mut self.events)).map_err(io::Error::other)?;
+        ready!(self.reports.poll_flush(cx, &mut self.events))?;
         let Some((owner, _)) = &mut self.active else {
             return if self.retiring.is_some() {
                 Poll::Pending
