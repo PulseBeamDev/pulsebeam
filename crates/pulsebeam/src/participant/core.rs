@@ -2165,7 +2165,11 @@ impl Connection {
             && self.transport.accepts_primary(&rtp.header, mid, rid)
             && binding.loss_measurement.admits(rtp.header.sequence)
             && let Some(track) = self.upstream.track_mut(slot)
-            && track.monitor.measure_fabric(rid, &rtp)
+            && track.monitor.measure_fabric(
+                rid,
+                &rtp,
+                binding.ingress.declared_height(&rtp.payload),
+            )
             && self.native_rtp.requires_dd_fabric(ssrc)
             && binding.geometry_refresh_due(rtp.arrival.into())
         {

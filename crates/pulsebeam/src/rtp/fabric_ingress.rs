@@ -82,6 +82,7 @@ pub struct RtpIngress {
     profile: Profile,
     identity: MediaIdentity<crate::fabric::SharedPacket>,
     requires_descriptor: bool,
+    read_sps_height: bool,
     refreshable: bool,
     emission: crate::fabric::Emission,
 }
@@ -309,6 +310,11 @@ impl RtpIngress {
             crate::fabric::Emission::new(profile, &extensions).ok_or(BindError::Extensions)?;
         let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
+            read_sps_height: profile == Profile::H264
+                && !binding
+                    .receive_extensions
+                    .iter()
+                    .any(|ext| ext.uri.as_ref() == pulsebeam_core::vla::URI),
             refreshable: binding.codec.feedback.pli,
             binding,
             selected,
@@ -317,6 +323,12 @@ impl RtpIngress {
             requires_descriptor: false,
             emission,
         })
+    }
+
+    pub(crate) fn declared_height(&self, payload: &[u8]) -> Option<u32> {
+        self.read_sps_height
+            .then(|| pulsebeam_core::h264::declared_height(payload))
+            .flatten()
     }
 
     pub(crate) fn emission(&self) -> crate::fabric::Emission {

@@ -306,7 +306,6 @@ impl StreamStats {
         self
     }
 
-    #[cfg(test)]
     pub fn set_height(&mut self, height: u32) -> &mut Self {
         self.height = height;
         self.observed_height = height;
@@ -653,14 +652,17 @@ impl StreamMonitor {
         debug_assert_eq!(self.stats.bitrate_bps, 0);
     }
 
+    pub(crate) fn observe_height(&mut self, height: u32) {
+        debug_assert_ne!(height, 0);
+        self.stats.set_height(height);
+    }
+
     pub fn apply_vla(&mut self, target_bps: u64, height: Option<u32>) -> bool {
         let first_declaration = self.declared_target_bps == 0 && target_bps > 0;
         self.declared_target_bps = target_bps;
         self.vla_inactive = target_bps == 0;
         if let Some(height) = height {
-            debug_assert_ne!(height, 0);
-            self.stats.height = height;
-            self.stats.observed_height = height;
+            self.observe_height(height);
         }
         if self.vla_inactive {
             self.publish_inactive();

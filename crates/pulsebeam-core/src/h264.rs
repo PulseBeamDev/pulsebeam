@@ -133,6 +133,91 @@ pub fn classify(payload: &[u8]) -> NalFlags {
     flags
 }
 
+/// Height declared by a progressive baseline SPS, not evidence of frame entry.
+/// A mode-1 sender can carry the parameter set alone or in a STAP-A.
+pub fn declared_height(payload: &[u8]) -> Option<u32> {
+    match payload.first()? & NALU_TYPE_MASK {
+        SPS_NALU_TYPE => baseline_height(payload),
+        STAPA_NALU_TYPE => {
+            let mut height = None;
+            walk_stap(payload, |header, unit| {
+                if header & NALU_TYPE_MASK == SPS_NALU_TYPE {
+                    let value = baseline_height(unit).ok_or(DepacketizationError::InvalidStapA)?;
+                    height = Some(value.max(height.unwrap_or_default()));
+                }
+                Ok(())
+            })
+            .ok()?;
+            height
+        }
+        _ => None,
+    }
+}
+
+fn baseline_height(unit: &[u8]) -> Option<u32> {
+    use crate::dd::bits::BitReader;
+
+    fn ue(bits: &mut BitReader<'_>) -> Option<u32> {
+        let mut zeros = 0_u32;
+        while bits.read_bit().ok()? == 0 {
+            zeros = zeros.checked_add(1)?;
+            if zeros > 15 {
+                return None;
+            }
+        }
+        (1_u32 << zeros)
+            .checked_sub(1)?
+            .checked_add(bits.read_bits(zeros).ok()?)
+    }
+
+    let [header, 66, _, _, data @ ..] = unit else {
+        return None;
+    };
+    if header & 0x80 != 0 || header & 0x60 == 0 {
+        return None;
+    }
+    // Only the bounded prefix through frame_cropping_flag and its offsets is needed.
+    let mut rbsp = arrayvec::ArrayVec::<u8, 48>::new();
+    let mut zeros = 0_u8;
+    for &byte in data.iter().take(rbsp.capacity()) {
+        if zeros == 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
+        rbsp.push(byte);
+    }
+    let mut bits = BitReader::new(&rbsp);
+    if ue(&mut bits)? > 31 || ue(&mut bits)? > 12 {
+        return None;
+    }
+    match ue(&mut bits)? {
+        0 if ue(&mut bits)? <= 12 => (),
+        2 => (),
+        _ => return None,
+    }
+    ue(&mut bits)?; // max_num_ref_frames
+    bits.read_bit().ok()?;
+    let width = ue(&mut bits)?.checked_add(1)?.checked_mul(16)?;
+    let height = ue(&mut bits)?.checked_add(1)?.checked_mul(16)?;
+    if bits.read_bit().ok()? == 0 {
+        return None;
+    }
+    bits.read_bit().ok()?;
+    if bits.read_bit().ok()? == 0 {
+        return Some(height);
+    }
+    let mut crop = || ue(&mut bits)?.checked_add(ue(&mut bits)?)?.checked_mul(2);
+    if crop()? >= width {
+        return None;
+    }
+    height.checked_sub(crop()?).filter(|v| *v != 0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketizedChunk {
     pub payload: Vec<u8>,
@@ -493,6 +578,22 @@ mod tests {
         assert!(classify(&nal(PPS_NALU_TYPE)).pps());
         let other = classify(&nal(1));
         assert!(!other.idr() && !other.sps() && !other.pps());
+    }
+
+    #[test]
+    fn baseline_geometry_is_declared_by_the_parameter_set_only() {
+        let sps = [
+            0x67, 0x42, 0xc0, 0x15, 0x8c, 0x68, 0x14, 0x1f, 0x20, 0x1e, 0x11, 0x08, 0xd4,
+        ];
+        assert_eq!(declared_height(&sps), Some(240));
+        let aggregate = stapa(&[&sps, &nal(IDR_NALU_TYPE)]);
+        assert_eq!(declared_height(&aggregate), Some(240));
+        assert_eq!(
+            declared_height(&aggregate[..aggregate.len().saturating_sub(1)]),
+            None
+        );
+        assert_eq!(declared_height(&sps[..6]), None);
+        assert_eq!(declared_height(&nal(IDR_NALU_TYPE)), None);
     }
 
     #[test]

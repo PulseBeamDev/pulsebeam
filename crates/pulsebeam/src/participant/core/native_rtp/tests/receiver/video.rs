@@ -44,7 +44,8 @@ fn feed(tx: &mut track::UpstreamTrack, first: u16, height: u16) {
                 value: bytes::Bytes::from(vec![1, 0, 50, wh, wl, hh, hl, 30]),
             });
         }
-        tx.monitor.measure_fabric(Some(Rid::from("q")), &incoming);
+        tx.monitor
+            .measure_fabric(Some(Rid::from("q")), &incoming, None);
     }
     tx.poll_stats(now);
 }

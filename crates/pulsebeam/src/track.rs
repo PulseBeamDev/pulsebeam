@@ -387,6 +387,7 @@ impl TrackMonitor {
         &mut self,
         rid: Option<Rid>,
         packet: &pulsebeam_rtc::RtpPacket,
+        declared_height: Option<u32>,
     ) -> bool {
         let Some(index) = self
             .encodings
@@ -414,6 +415,9 @@ impl TrackMonitor {
         let Some(encoding) = self.encodings.get_mut(index) else {
             return false;
         };
+        if let Some(height) = declared_height {
+            encoding.monitor.observe_height(height);
+        }
         encoding.monitor.observe_primary(
             packet.arrival.into(),
             packet.position,
