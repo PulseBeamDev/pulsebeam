@@ -333,7 +333,6 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
                 ingress: pulsebeam_link::FabricIngress {
                     association: commands.peer(),
                     key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-                    purpose: pulsebeam_link::FabricPurpose::Live,
                 },
                 publication,
                 emission,
@@ -735,7 +734,6 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             ingress: pulsebeam_link::FabricIngress {
                 association: right.id,
                 key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                purpose: pulsebeam_link::FabricPurpose::Live,
             },
             publication: ConnectionId::from_bytes([7; 16])
                 .fixture_publication(TrackKind::Video, "wan"),
@@ -1072,7 +1070,6 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 ingress: pulsebeam_link::FabricIngress {
                     association: right.id,
                     key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                    purpose: pulsebeam_link::FabricPurpose::Live,
                 },
                 publication,
                 incarnation: NonZeroU64::MIN,

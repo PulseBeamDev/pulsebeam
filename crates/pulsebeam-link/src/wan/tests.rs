@@ -187,7 +187,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         direction: Direction::Send,
         start: window.start,
         ssrc: window.key,
-        purpose: Purpose::Repair { position },
+        purpose: Purpose::Live,
         expires: now.checked_add(Duration::from_secs(4)).unwrap(),
     };
     assert!(tx.stage(now, tx.binding(), spec, window).is_err());
@@ -316,16 +316,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert_eq!(opened.position, position);
     assert_eq!(opened.route, receive);
     assert_eq!(opened.packet, 42);
-    assert_eq!(opened.route.spec().purpose, Purpose::Repair { position });
-    assert!(rx.retire(receive));
-    assert!(
-        rx.activate(now, receive, window, receive_spec, None)
-            .is_err()
-    );
-    assert!(
-        rx.receive(now, rx.binding(), &packet, &mut collect)
-            .is_err()
-    );
+    assert_eq!(opened.route.spec(), receive_spec);
     assert!(wire.is_empty());
     tx_control.try_send(ownership, LinkTime(u64::MAX)).unwrap();
     let feedback_at = now + Duration::from_millis(20);
@@ -350,6 +341,15 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         tx.send_budget(feedback_at + Duration::from_millis(500))
             .is_none()
     );
+    assert!(rx.retire(receive));
+    assert!(
+        rx.activate(feedback_at, receive, window, receive_spec, None)
+            .is_err()
+    );
+    assert!(
+        rx.receive(feedback_at, rx.binding(), &packet, &mut capture(&mut wire))
+            .is_err()
+    );
     assert!(tx.retire(send));
     let next_position = position.saturating_sub(1);
     let next_key = window.key.saturating_add(1);
@@ -359,9 +359,6 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     };
     let next_spec = WindowSpec {
         ssrc: next_key,
-        purpose: Purpose::Repair {
-            position: next_position,
-        },
         ..spec
     };
     let staged = tx

@@ -49,12 +49,13 @@ pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
     )
 }
 
-fn media_class(service: PacketService, purpose: Purpose, protected: bool) -> Class {
-    match purpose {
-        Purpose::Repair { .. } | Purpose::Rtx(_) => Class::Repair,
-        Purpose::Live if service == PacketService::LowDelay => Class::LowDelay,
-        Purpose::Live if protected => Class::Protected,
-        Purpose::Live => Class::Live,
+fn media_class(service: PacketService, protected: bool) -> Class {
+    if service == PacketService::LowDelay {
+        Class::LowDelay
+    } else if protected {
+        Class::Protected
+    } else {
+        Class::Live
     }
 }
 
@@ -401,7 +402,6 @@ pub(crate) struct WanTx {
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
     window: Window,
-    purpose: Purpose,
     rtx: bool,
     expires: Instant,
     deadline: Option<wan::LiveDeadline>,
@@ -450,11 +450,10 @@ impl SendFixture {
             cutoff: links.reserve_wan_binding(peer).unwrap(),
             parent: None,
             window,
-            purpose: Purpose::Live,
             rtx: false,
             expires,
             deadline: None,
-            class: media_class(window.profile().default_service(), Purpose::Live, false),
+            class: media_class(window.profile().default_service(), false),
             sender,
         };
         (Self { links, receiver }, peer, tx)
@@ -542,15 +541,9 @@ impl WanTx {
         let Some(gate) = &self.parent else {
             return false;
         };
-        self.purpose == Purpose::Live
-            && self.window.profile() == source.profile()
+        self.window.profile() == source.profile()
             && self.window.emission() == source.emission().wire_profile().1
-            && self.class
-                == media_class(
-                    source.emission().service,
-                    self.purpose,
-                    self.is_protected_base(),
-                )
+            && self.class == media_class(source.emission().service, self.is_protected_base())
             && self.is_live()
             && source.authorized()
             && gate.0.installed.set((source.clone(), ordinal)).is_ok()
@@ -583,11 +576,7 @@ impl WanTx {
     }
 
     pub(crate) fn covers(&self, position: u64) -> bool {
-        match self.purpose {
-            Purpose::Live => self.window.contains(position),
-            Purpose::Repair { position: expected } => position == expected,
-            Purpose::Rtx(_) => false,
-        }
+        self.window.contains(position)
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -611,8 +600,7 @@ impl WanTx {
     }
 
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
-        self.purpose == Purpose::Live
-            && self.is_live()
+        self.is_live()
             && now < self.expires()
             && self.covers(packet.position)
             && packet.live(now)
@@ -645,12 +633,10 @@ impl WanTx {
                 self.enqueue_live(
                     now,
                     deadline,
-                    packet
-                        .deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-                        .map(|expires| Origin {
-                            position: packet.position,
-                            expires,
-                        }),
+                    packet.repair_deadline().map(|expires| Origin {
+                        position: packet.position,
+                        expires,
+                    }),
                     position,
                     projected(&packet.image, position),
                 )
@@ -688,12 +674,10 @@ impl WanTx {
                 position,
                 packet,
                 mode: MediaMode::Live,
-                origin: origin
-                    .filter(|_| self.purpose == Purpose::Live)
-                    .map(|mut origin| {
-                        origin.expires = origin.expires.min(expires);
-                        origin
-                    }),
+                origin: origin.map(|mut origin| {
+                    origin.expires = origin.expires.min(expires);
+                    origin
+                }),
             })
             .is_ok();
         if self.class == Class::LowDelay {
@@ -769,6 +753,9 @@ impl Commands {
         parent: Option<SendParent>,
     ) -> Result<PendingTx, BindError> {
         let (report, receipt) = oneshot::channel();
+        if spec.purpose != Purpose::Live {
+            return Err(BindError::UnsupportedProfile);
+        }
         let acknowledged = acknowledged.into();
         let deadline =
             (!matches!(policy, SendPolicy::Fixed)).then(|| wan::LiveDeadline::new(spec.expires));
@@ -776,16 +763,11 @@ impl Commands {
             SendPolicy::Protected { wire_bps } => Some(wire_bps),
             _ => None,
         };
-        let class = media_class(
-            acknowledged.service,
-            spec.purpose,
-            protected_wire_bps.is_some(),
-        );
+        let class = media_class(acknowledged.service, protected_wire_bps.is_some());
         let tx = WanTx {
             cutoff: cutoff.clone(),
             parent: parent.clone(),
             window,
-            purpose: spec.purpose,
             rtx: acknowledged.rtx.is_some(),
             expires: Instant::from_std(spec.expires),
             deadline: deadline.clone(),
@@ -886,7 +868,6 @@ impl Egress {
                 .filter(|active| {
                     active.ready()
                         && now.into_std() < active.expires()
-                        && active.route.spec().purpose == Purpose::Live
                         && active.route.descriptor().profile()
                             == pulsebeam_core::fabric::Profile::Vp9
                 })
@@ -1230,9 +1211,8 @@ impl WanHost {
             let _ = report.send(Err(Error::Binding));
             return;
         }
-        let allowed_parent = match (spec.purpose, &parent) {
-            (Purpose::Live, None) => true,
-            (Purpose::Live, Some(gate)) => gate.0.upstream.as_ref().is_none_or(|upstream| {
+        let allowed_parent = parent.as_ref().is_none_or(|gate| {
+            gate.0.upstream.as_ref().is_none_or(|upstream| {
                 let input = upstream.input.window;
                 upstream.cutoff.is_live()
                     && now.into_std() < upstream.deadline.expires()
@@ -1248,9 +1228,8 @@ impl WanHost {
                     )
                     .ok()
                         == Some(window)
-            }),
-            _ => false,
-        };
+            })
+        });
         if spec.direction != Direction::Send
             || window != acknowledged.window
             || !allowed_parent
@@ -1263,7 +1242,7 @@ impl WanHost {
             return;
         }
         let protection = if let Some(wire_bps) = protected_wire_bps {
-            if spec.purpose != Purpose::Live || !window.profile().is_video() {
+            if !window.profile().is_video() {
                 cutoff.fence();
                 let _ = report.send(Err(Error::Binding));
                 return;

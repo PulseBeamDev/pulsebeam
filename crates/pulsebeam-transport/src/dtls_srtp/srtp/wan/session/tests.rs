@@ -639,6 +639,12 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     holes.observe(highest, repaired.position, at, Some(spec.expires));
     assert_eq!(holes.next_deadline(), None);
 
+    let at = at + Duration::from_millis(20);
+    client
+        .receive_feedback(at, binding(true), &feedback_wire(&mut server, at))
+        .unwrap();
+    assert!(client.history.send.observations().fresh_network_feedback);
+
     let expires = at + Duration::from_millis(1);
     let expired = client
         .prepare_rtx(at, repair_tx, *request, 1, &original(1), expires)
@@ -653,6 +659,12 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         .prepare_rtx(expires, repair_tx, *request, 2, &original(1), spec.expires)
         .unwrap();
     assert!(client.retire_window(primary_tx));
+    assert!(
+        client
+            .feedback_window(Direction::Send, repair_tx.spec().ssrc, expires)
+            .is_none()
+    );
+    assert!(client.activate_window(expires, repair_tx).is_err());
     assert!(matches!(
         client.submit_media(expires, held, &mut |_, _| panic!(
             "retired primary emitted RTX"
@@ -664,110 +676,6 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         server.open_media(at, binding(false), &repair_wire),
         Err(Error::Window)
     ));
-}
-
-#[test]
-fn retired_repair_keeps_feedback_without_reopening_media() {
-    use crate::dtls_srtp::wan::{Direction, handoff::Submission};
-
-    let now = Instant::now();
-    let client_id = LocalIdentity::generate().unwrap();
-    let server_id = LocalIdentity::generate().unwrap();
-    let mut client = session(Role::Client, &client_id, &server_id, now);
-    let mut server = session(Role::Server, &server_id, &client_id, now);
-    let mut wire = Wire::default();
-    client.tick(now, &mut wire.send(false)).unwrap();
-    server.tick(now, &mut wire.send(true)).unwrap();
-    wire.deliver(now, &mut client, &mut server);
-
-    let position = 0x18000;
-    let live = WindowSpec {
-        authority: NonZeroU64::MIN,
-        start: position,
-        ssrc: NonZeroU32::MIN,
-        direction: Direction::Send,
-        purpose: Purpose::Live,
-        expires: now + Duration::from_secs(4),
-    };
-    let repair = WindowSpec {
-        ssrc: NonZeroU32::new(2).unwrap(),
-        purpose: Purpose::Repair { position },
-        expires: now + Duration::from_secs(1),
-        ..live
-    };
-    let live_tx = client.stage_window(now, binding(true), live).unwrap();
-    let repair_tx = client.stage_window(now, binding(true), repair).unwrap();
-    let repair_rx = server
-        .stage_window(
-            now,
-            binding(false),
-            WindowSpec {
-                direction: Direction::Receive,
-                ..repair
-            },
-        )
-        .unwrap();
-    client.activate_window(now, live_tx).unwrap();
-    client.activate_window(now, repair_tx).unwrap();
-    server.activate_window(now, repair_rx).unwrap();
-
-    let mut payload = [0x80, 0xe6, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, 1, 1];
-    let prepared = client
-        .prepare_media(now, live_tx, position, &payload)
-        .unwrap();
-    assert!(matches!(
-        client.submit_media(now, prepared, &mut |_, bytes| {
-            SocketOutcome::Accepted { bytes: bytes.len() }
-        }),
-        Submission::Accepted { .. }
-    ));
-
-    let at = now + Duration::from_millis(50);
-    payload[11] = 2;
-    let prepared = client
-        .prepare_media(at, repair_tx, position, &payload)
-        .unwrap();
-    assert!(matches!(
-        client.submit_media(at, prepared, &mut |_, bytes| {
-            assert_eq!(
-                server
-                    .open_media(at, binding(false), bytes)
-                    .unwrap()
-                    .position,
-                position
-            );
-            SocketOutcome::Accepted { bytes: bytes.len() }
-        }),
-        Submission::Accepted { .. }
-    ));
-    assert!(server.retire_window(repair_rx));
-    assert!(client.retire_window(repair_tx));
-    assert!(server.activate_window(at, repair_rx).is_err());
-    assert!(client.activate_window(at, repair_tx).is_err());
-    assert!(
-        client
-            .prepare_media(at, repair_tx, position, &payload)
-            .is_err()
-    );
-
-    let report_at = at + Duration::from_millis(10);
-    let feedback = feedback_wire(&mut server, report_at);
-    client
-        .receive_feedback(report_at, binding(true), &feedback)
-        .unwrap();
-    assert!(client.history.send.observations().fresh_network_feedback);
-    assert!(
-        client
-            .feedback_window(Direction::Send, repair.ssrc, repair.expires)
-            .is_none()
-    );
-    client
-        .tick(now + Duration::from_secs(2), &mut wire.send(false))
-        .unwrap();
-    assert!(
-        !client.is_closed(),
-        "repair feedback counts as fresh path progress"
-    );
 }
 
 #[test]
@@ -854,22 +762,17 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
     }
 
     let mut windows = Vec::new();
-    for (start, sequence, id, purpose) in [
-        (0x18000, 0xffff, 0x05060708, Purpose::Live),
-        (0x20000, 0, 0x05060709, Purpose::Live),
-        (
-            0x18000,
-            0xfffd,
-            0x0506070a,
-            Purpose::Repair { position: 0x1fffd },
-        ),
+    for (start, sequence, id) in [
+        (0x18000, 0xffff, 0x05060708),
+        (0x20000, 0, 0x05060709),
+        (0x18000, 0xfffd, 0x0506070a),
     ] {
         let spec = WindowSpec {
             authority: NonZeroU64::MIN,
             direction: Direction::Send,
             start,
             ssrc: NonZeroU32::new(id).unwrap(),
-            purpose,
+            purpose: Purpose::Live,
             expires: now.checked_add(Duration::from_secs(30)).unwrap(),
         };
         let position = (start & !0xffff) | u64::from(sequence);
@@ -976,12 +879,6 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
     assert!(matches!(
         client.stage_window(now, binding(true), old.spec()),
         Err(Error::Protection(_))
-    ));
-    let repair = windows[2];
-    let wrong = rtp(repair.spec().ssrc.get(), 0xfffe);
-    assert!(matches!(
-        client.prepare_media(now, repair, 0x1fffe, &wrong),
-        Err(Error::Window)
     ));
     let next = windows[1];
     let now = now.checked_add(Duration::from_millis(20)).unwrap();

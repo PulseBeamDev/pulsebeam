@@ -62,7 +62,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             ingress: FabricIngress {
                 association,
                 key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
-                purpose: pulsebeam_link::FabricPurpose::Live,
             },
             publication,
             incarnation: std::num::NonZeroU64::MIN,
@@ -123,21 +122,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         }],
     );
     let mut installed = writer.stage_live_network_child(2, child, lifetime());
-    let repair_ingress = FabricIngress {
-        purpose: pulsebeam_link::FabricPurpose::RepairOnly,
-        ..child.input.ingress
-    };
-    let mut wrong_purpose = writer.stage_live_network_child(
-        2,
-        LiveNetworkChild {
-            destination: child.destination,
-            input: crate::route::fabric::LiveInput {
-                ingress: repair_ingress,
-                ..child.input
-            },
-        },
-        lifetime(),
-    );
     let mut conflicting = writer.stage_live_network_child(
         2,
         LiveNetworkChild {
@@ -152,7 +136,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(installed.try_recv(), Ok(Some(child)));
-    assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
     assert_eq!(
         execution

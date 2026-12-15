@@ -13,7 +13,7 @@ use pulsebeam_core::packet::RtpPacket;
 use crate::dtls_srtp::wan::{
     Direction, MAX_DATAGRAM_BYTES, RTP_TAG_BYTES,
     handoff::{Dropped, PrepareError, Prepared, Submission},
-    index::{POSITION_MASK, original_index},
+    index::original_index,
     rtp_header,
     write::Handoff,
 };
@@ -23,7 +23,6 @@ use super::{Binding, Error, Lease, Send, Session};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {
     Live,
-    Repair { position: u64 },
     Rtx(Rtx),
 }
 
@@ -57,12 +56,7 @@ pub struct WindowSpec {
 
 impl WindowSpec {
     pub(super) fn admits(self, sequence: u16) -> Option<u64> {
-        let position = original_index(self.start, sequence)?;
-        match self.purpose {
-            Purpose::Live | Purpose::Rtx(_) => Some(position),
-            Purpose::Repair { position: sought } if sought == position => Some(position),
-            Purpose::Repair { .. } => None,
-        }
+        original_index(self.start, sequence)
     }
 }
 
@@ -89,7 +83,6 @@ impl WindowTicket {
 enum WindowPhase {
     Staged,
     Active,
-    FeedbackOnly,
 }
 
 struct WindowState {
@@ -151,15 +144,9 @@ impl Session {
     ) -> Result<WindowTicket, Error> {
         if binding != self.binding
             || spec.expires <= now
-            || deadline.as_ref().is_some_and(|deadline| {
-                !matches!(spec.purpose, Purpose::Live | Purpose::Rtx(_))
-                    || deadline.expires() != spec.expires
-            })
-        {
-            return Err(Error::Window);
-        }
-        if let Purpose::Repair { position } = spec.purpose
-            && position & !POSITION_MASK != spec.start
+            || deadline
+                .as_ref()
+                .is_some_and(|deadline| deadline.expires() != spec.expires)
         {
             return Err(Error::Window);
         }
@@ -183,11 +170,7 @@ impl Session {
         }
         let key = (spec.direction, spec.ssrc);
         if let Some(state) = self.windows.0.get(&key) {
-            return if state.ticket == ticket
-                && state.phase != WindowPhase::FeedbackOnly
-                && state.deadline.is_none()
-                && deadline.is_none()
-            {
+            return if state.ticket == ticket && state.deadline.is_none() && deadline.is_none() {
                 Ok(ticket)
             } else {
                 Err(Error::Window)
@@ -260,23 +243,15 @@ impl Session {
 
     pub fn retire_window(&mut self, ticket: WindowTicket) -> bool {
         let key = (ticket.spec.direction, ticket.spec.ssrc);
-        let Some(state) = self
+        if self
             .windows
             .0
-            .get_mut(&key)
-            .filter(|state| state.ticket == ticket && state.phase != WindowPhase::FeedbackOnly)
-        else {
-            return false;
-        };
-        if state.phase == WindowPhase::Active
-            && matches!(ticket.spec.purpose, Purpose::Repair { .. })
+            .get(&key)
+            .is_none_or(|state| state.ticket != ticket)
         {
-            // A one-shot repair can be freed by the application before its paced
-            // RTCP receipt arrives. Preserve only feedback for media already sent.
-            state.phase = WindowPhase::FeedbackOnly;
-        } else {
-            self.windows.0.remove(&key);
+            return false;
         }
+        self.windows.0.remove(&key);
         if ticket.spec.direction == Direction::Send {
             self.history.retire_send(ticket.spec.ssrc);
         }
@@ -560,14 +535,9 @@ impl Session {
         ssrc: NonZeroU32,
         now: Instant,
     ) -> Option<WindowSpec> {
-        let state = self.windows.0.get(&(direction, ssrc))?;
-        let ticket = state.ticket;
-        let expires = state.expires();
-        (state.phase != WindowPhase::Staged
-            && now < expires
-            && self.lease(now) == Some(ticket.lease))
-        .then_some(WindowSpec {
-            expires,
+        let ticket = self.windows.0.get(&(direction, ssrc))?.ticket;
+        Some(WindowSpec {
+            expires: self.active_deadline(ticket, now)?,
             ..ticket.spec
         })
     }

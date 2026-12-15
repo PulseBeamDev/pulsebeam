@@ -47,8 +47,7 @@ pub(crate) struct LiveInput {
 
 impl LiveInput {
     pub(crate) fn valid_window(self) -> bool {
-        self.ingress.purpose == pulsebeam_link::FabricPurpose::Live
-            && self.window.profile() == self.emission.profile()
+        self.window.profile() == self.emission.profile()
             && self.window.emission() == self.emission.wire_profile().1
             && self.window.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
     }

@@ -592,7 +592,6 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                         key: pulsebeam_link::NodeRouteKey::from_bytes(
                             window.ssrc().get().to_be_bytes(),
                         ),
-                        purpose: pulsebeam_link::FabricPurpose::Live,
                     },
                     window,
                     path: crate::link::wan_host::ReceiveGate::fixture(tx.cutoff().unwrap()),

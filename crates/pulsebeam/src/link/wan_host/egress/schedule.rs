@@ -188,29 +188,15 @@ mod tests {
 
     #[test]
     fn blocked_live_lane_does_not_stop_low_delay() {
-        use super::super::{Purpose, media_class};
+        use super::super::media_class;
         use pulsebeam_core::fabric::{PacketService, Profile};
         let mut schedule = Schedule::default();
-        let live = media_class(PacketService::Normal, Purpose::Live, false);
+        let live = media_class(PacketService::Normal, false);
         for profile in [Profile::H264, Profile::Vp9, Profile::Opaque] {
-            assert_eq!(
-                media_class(profile.default_service(), Purpose::Live, false),
-                live
-            );
+            assert_eq!(media_class(profile.default_service(), false), live);
         }
-        let urgent = media_class(PacketService::LowDelay, Purpose::Live, false);
-        assert_eq!(
-            media_class(Profile::Opus.default_service(), Purpose::Live, false),
-            urgent
-        );
-        assert_eq!(
-            media_class(
-                PacketService::LowDelay,
-                Purpose::Repair { position: 1 },
-                false
-            ),
-            Class::Repair
-        );
+        let urgent = media_class(PacketService::LowDelay, false);
+        assert_eq!(media_class(Profile::Opus.default_service(), false), urgent);
         assert!(schedule.push(live, NonZeroU32::MIN, QUANTUM, 0));
         assert!(schedule.push(urgent, NonZeroU32::MIN, 160, 1));
         assert_eq!(

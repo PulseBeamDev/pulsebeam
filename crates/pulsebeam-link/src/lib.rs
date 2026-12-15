@@ -105,16 +105,9 @@ pub struct SendError<P> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FabricPurpose {
-    Live,
-    RepairOnly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FabricIngress {
     pub association: NetworkId,
     pub key: NodeRouteKey,
-    pub purpose: FabricPurpose,
 }
 
 #[derive(Debug)]

@@ -567,8 +567,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     )
     .unwrap();
     let association = link.reserve_network_id().unwrap();
-    use pulsebeam_link::FabricPurpose::{Live, RepairOnly};
-    let imported = |position, cutoff, age: std::time::Duration, purpose| {
+    let imported = |position, cutoff, age: std::time::Duration| {
         let local = packet(position, None);
         Packet::imported(
             local.image.clone(),
@@ -580,7 +579,6 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
                     key: pulsebeam_link::NodeRouteKey::from_bytes(
                         window.ssrc().get().to_be_bytes(),
                     ),
-                    purpose,
                 },
                 window,
                 path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
@@ -592,13 +590,13 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         .into()
     };
     let (binding, first) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE, Live));
+    publisher.publish(imported(head + 1, first.cutoff().unwrap(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     link.unbind(binding);
     let (_, next) = link.bind_send(destination()).unwrap();
     let parent = next.cutoff().unwrap();
-    publisher.publish(imported(head, parent.clone(), MAX_AGE, Live));
+    publisher.publish(imported(head, parent.clone(), MAX_AGE));
     turn(&mut service);
     assert_eq!(
         stable.try_receive().unwrap().packet.position,
@@ -607,10 +605,10 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     assert!(stable.try_receive().is_none());
 
     let short = std::time::Duration::from_millis(1);
-    publisher.publish(imported(head + 2, parent.clone(), short, Live));
+    publisher.publish(imported(head + 2, parent.clone(), short));
     turn(&mut service);
     pulsebeam_runtime::time::sleep(short).await;
-    publisher.publish(imported(head + 1, parent.clone(), MAX_AGE, Live));
+    publisher.publish(imported(head + 1, parent.clone(), MAX_AGE));
     turn(&mut service);
     assert_eq!(
         stable.try_receive().unwrap().packet.position,
@@ -619,11 +617,11 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     assert!(stable.try_receive().is_none());
 
     // The same earlier lease applies to an on-time fill, before the reorder timer.
-    let ahead = imported(head + 3, parent.clone(), short, Live);
+    let ahead = imported(head + 3, parent.clone(), short);
     let early = ahead.live_deadline();
     publisher.publish(ahead);
     turn(&mut service);
-    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE, Live));
+    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE));
     turn(&mut service);
     for position in [head + 2, head + 3] {
         let packet = stable.try_receive().unwrap().packet;
@@ -631,7 +629,8 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         assert_eq!(packet.live_deadline(), early);
     }
     let head = head + 2;
-    let mut high = imported(head + 3, parent.clone(), MAX_AGE, Live);
+    let lease = MAX_AGE * 2;
+    let mut high = imported(head + 3, parent.clone(), lease);
     Arc::get_mut(&mut high).unwrap().image =
         packet(head + 3, Some(&[0xc0, 0, 31, 0x80, 0, 0x3b, 0x40, 0]))
             .image
@@ -643,20 +642,10 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let _late_match = install(&late_sink);
     // Repeating the preceding primary on a new binding cannot join the open gap.
     let (_, unrelated) = link.bind_send(destination()).unwrap();
-    publisher.publish(imported(
-        head + 1,
-        unrelated.cutoff().unwrap(),
-        MAX_AGE,
-        Live,
-    ));
+    publisher.publish(imported(head + 1, unrelated.cutoff().unwrap(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
-    publisher.publish(imported(
-        head + 2,
-        unrelated.cutoff().unwrap(),
-        MAX_AGE,
-        Live,
-    ));
+    publisher.publish(imported(head + 2, unrelated.cutoff().unwrap(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
@@ -670,7 +659,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     // missing packet. It still establishes the protected DD context.
     let (_, base) = link.bind_send(destination()).unwrap();
     let protected = |position, raw: &[u8]| {
-        let mut image = imported(position, base.cutoff().unwrap(), MAX_AGE, Live);
+        let mut image = imported(position, base.cutoff().unwrap(), MAX_AGE);
         let input = Arc::get_mut(&mut image).unwrap();
         input.image = packet(position, Some(raw)).image.clone();
         let protection = input.parent.as_mut().unwrap();
@@ -696,21 +685,17 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         );
     }
 
-    publisher.publish(imported(
-        head + 2,
-        unrelated.cutoff().unwrap(),
-        short,
-        RepairOnly,
-    ));
+    publisher.publish(imported(head + 2, unrelated.cutoff().unwrap(), short));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
     // A lease renewed during the gap cannot extend its lifetime.
-    let renewed = imported(head + 2, parent.clone(), MAX_AGE, Live);
+    pulsebeam_runtime::time::sleep(MAX_AGE).await;
+    let renewed = imported(head + 2, parent.clone(), lease);
     assert!(renewed.parent().unwrap().expires > hole_expires);
     publisher.publish(renewed);
     turn(&mut service);
     let repair = stable.try_receive().unwrap();
-    publisher.publish(imported(head + 2, parent, short, RepairOnly));
+    publisher.publish(imported(head + 2, parent, short));
     turn(&mut service);
     assert!(repair.fills_hole);
     assert_eq!(repair.packet.position, u64::from(head + 2));

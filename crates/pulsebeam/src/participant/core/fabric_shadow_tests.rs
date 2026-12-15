@@ -4245,7 +4245,6 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                     key: pulsebeam_link::NodeRouteKey::from_bytes(
                         window.ssrc().get().to_be_bytes(),
                     ),
-                    purpose: pulsebeam_link::FabricPurpose::Live,
                 },
                 window,
                 path: gate,
