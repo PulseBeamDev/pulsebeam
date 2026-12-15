@@ -18,9 +18,7 @@ RTC_TESTS = (
     "rtp_config::tests::configured_ingress_admits_only_exact_primary_repair_mid_payload_and_rid",
     "rtp_config::tests::pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity",
 )
-PARTICIPANT_TEST = (
-    "participant::transport::tests::scoped_rtp_patch_commits_sender_projection_only_after_rtc_admission"
-)
+PARTICIPANT_TEST = "participant::transport::tests::sender_lookups_follow_only_committed_rtc_bindings"
 
 
 def exact(binary, name):
