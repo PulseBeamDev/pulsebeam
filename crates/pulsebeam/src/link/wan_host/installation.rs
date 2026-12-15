@@ -107,7 +107,7 @@ impl Upstream {
                 .is_ok()
     }
 
-    pub(super) fn request(&self, position: u64, waiter: super::egress::RepairTarget) {
+    pub(super) fn request(&self, position: u64, waiter: crate::fabric::RepairTarget) {
         UpstreamMiss::send(
             &self.sender,
             self.input.window,
@@ -176,7 +176,7 @@ impl ReceiveGate {
                 window,
                 &self.cutoff,
                 position,
-                super::egress::RepairTarget::Viewer(repair),
+                crate::fabric::RepairTarget::Viewer(repair),
             );
         }
     }
@@ -277,7 +277,12 @@ pub(crate) struct UpstreamMiss {
 
 impl UpstreamMiss {
     #[cfg(test)]
-    pub(crate) fn respond(self, now: Instant, packet: &crate::fabric::SharedPacket) -> bool {
+    pub(crate) fn respond(
+        self,
+        now: Instant,
+        packet: &crate::fabric::SharedPacket,
+        before_return: impl FnOnce(),
+    ) {
         let parent = packet.parent().unwrap();
         assert_eq!(parent.window, self.window);
         assert_eq!(parent.path.cutoff.id(), self.waiter.cutoff.id());
@@ -289,9 +294,9 @@ impl UpstreamMiss {
             parent.expires.into_std(),
         );
         assert!(repair.request(now, self.position, parent.expires.into_std(), self.waiter));
-        let live = repair.poll(now.into_std()).is_some();
-        assert!(repair.return_repair(now, self.position, packet));
-        live
+        assert!(repair.poll(now.into_std()).is_some());
+        before_return();
+        assert!(repair.waiters.complete(now, packet));
     }
 
     fn send(
@@ -299,7 +304,7 @@ impl UpstreamMiss {
         window: Window,
         cutoff: &pulsebeam_link::BindingCutoff,
         position: u64,
-        target: super::egress::RepairTarget,
+        target: crate::fabric::RepairTarget,
     ) {
         if cutoff.is_live() && window.contains(position) {
             let waiter = super::Waiter {

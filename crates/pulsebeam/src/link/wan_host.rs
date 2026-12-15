@@ -39,7 +39,9 @@ pub(crate) use installation::ReceiveGate;
 mod service;
 #[cfg(test)]
 pub(crate) use egress::{ParentSend, SendFixture};
-pub(crate) use egress::{PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx};
+pub(crate) use egress::{
+    PeerRepair, PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx,
+};
 pub(crate) use installation::{
     ChildInstall, Commands, LiveBinding, LiveTarget, ReceiveCommand, RefreshPort, ReturnPath,
 };
@@ -132,7 +134,7 @@ struct LiveReceive {
 
 struct Waiter {
     cutoff: pulsebeam_link::BindingCutoff,
-    target: egress::RepairTarget,
+    target: crate::fabric::RepairTarget,
 }
 
 impl Waiter {
@@ -145,7 +147,7 @@ struct ReceiveRepair {
     alias: NonZeroU32,
     bounds: Option<(u64, u64)>,
     schedule: NackSchedule,
-    waiters: Vec<(u64, Waiter)>,
+    waiters: crate::fabric::RepairWaiters<{ egress::PACKETS_PER_FLOW }>,
 }
 
 impl ReceiveRepair {
@@ -153,7 +155,7 @@ impl ReceiveRepair {
         Self {
             alias,
             bounds: None,
-            waiters: Vec::new(),
+            waiters: Default::default(),
             schedule: NackSchedule::new(Timing {
                 // Let the publication's reorder interval settle before
                 // asking the live writer to replay an in-flight primary.
@@ -174,49 +176,25 @@ impl ReceiveRepair {
         let Some((first, highest)) = self.bounds else {
             return false;
         };
-        self.waiters.retain(|(_, pending)| pending.live(now));
-        if position < first
-            || self.waiters.len() >= egress::PACKETS_PER_FLOW
-            || !self
-                .schedule
-                .request(highest, position, now.into_std(), expires)
-        {
-            return false;
-        }
-        if !self.waiters.iter().any(|(input, pending)| {
-            *input == position && pending.target.same_output(&waiter.target)
-        }) {
-            self.waiters.push((position, waiter));
-        }
-        true
+        self.waiters.request(
+            now,
+            Some(waiter.cutoff),
+            crate::fabric::RepairRequest {
+                position,
+                target: waiter.target,
+            },
+            |p| p >= first,
+            || {
+                self.schedule
+                    .request(highest, position, now.into_std(), expires)
+            },
+        )
     }
 
     fn poll(&mut self, now: std::time::Instant) -> Option<(u16, u16)> {
         self.schedule.poll_authorized(now, |position| {
-            self.waiters
-                .iter()
-                .any(|(input, waiter)| *input == position && waiter.live(Instant::from_std(now)))
+            self.waiters.authorized(Instant::from_std(now), position)
         })
-    }
-
-    fn return_repair(
-        &mut self,
-        now: Instant,
-        position: u64,
-        packet: &crate::fabric::SharedPacket,
-    ) -> bool {
-        let mut requested = false;
-        self.waiters.retain(|(input, waiter)| {
-            if *input != position {
-                return true;
-            }
-            requested = true;
-            if waiter.cutoff.is_live() {
-                waiter.target.submit(now, packet);
-            }
-            false
-        });
-        requested
     }
 
     fn observe(&mut self, now: std::time::Instant, position: u64, expires: std::time::Instant) {
@@ -925,7 +903,7 @@ impl WanHost {
             && route
                 .repair
                 .as_mut()
-                .is_some_and(|repair| repair.return_repair(now, image.position, &packet))
+                .is_some_and(|repair| repair.waiters.complete(now, &packet))
         {
             return;
         }

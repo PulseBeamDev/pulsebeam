@@ -1305,6 +1305,7 @@ impl ShardExecution {
         let emission = ingress.emission();
         let primary = ingress.primary_ssrc();
         let refresh = ingress.refreshable();
+        let repair = ingress.repairable();
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
@@ -1324,11 +1325,11 @@ impl ShardExecution {
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
             let measure = emission.selects_dd_encoding();
-            let feedback = refresh || measure;
+            let feedback = refresh || measure || repair;
             let channel = feedback
                 .then(|| self.fabric_wakes.register(owner.connection_id))
                 .flatten()
-                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh, measure));
+                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh, measure, repair));
             if !feedback || channel.is_some() {
                 let (signal, inbox) = channel.unzip();
                 if self
@@ -1557,6 +1558,7 @@ impl ShardExecution {
                     wake,
                     facts.refreshable,
                     facts.require_descriptor,
+                    false,
                 ))
                 .unzip()
             } else {
@@ -2233,8 +2235,9 @@ impl ShardExecution {
         now: Instant,
     ) -> Option<Instant> {
         let mut deadline = owner.poll_channel_feedback(now);
+        let mut repairs = Vec::new();
         let sources = owner
-            .take_direct_refreshes(now, |source| {
+            .take_direct_refreshes(now, &mut repairs, |source| {
                 let Some(until) = runtime.publisher_refresh_deadline(source, now) else {
                     return false;
                 };
@@ -2242,6 +2245,11 @@ impl ShardExecution {
                 true
             })
             .collect::<Vec<_>>();
+        for (source, ssrc, request) in repairs {
+            runtime.request_publisher_repair(source, now, request, |position| {
+                owner.request_fabric_repair(source, ssrc, position)
+            });
+        }
         for source in sources {
             runtime.request_publisher_refresh(source, now, |_, ssrc| {
                 owner.request_fabric_refresh(source, ssrc)

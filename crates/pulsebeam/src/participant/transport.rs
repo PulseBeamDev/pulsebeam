@@ -1117,6 +1117,12 @@ impl RtcDriver {
     pub(crate) fn is_exited(&self) -> bool {
         self.exited
     }
+    pub(super) fn request_fabric_repair(&mut self, ssrc: u32, position: u64) -> bool {
+        let accepted = self.rtc.request_rtp_repair(ssrc, position).is_ok();
+        self.rtc_needs_drain |= accepted;
+        accepted
+    }
+
     pub(super) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
         let accepted = self.rtc.request_keyframe(ssrc).is_ok();
         self.rtc_needs_drain |= accepted;

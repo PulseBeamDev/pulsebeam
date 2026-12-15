@@ -43,11 +43,15 @@ use crate::{
 };
 
 mod history;
+mod repair;
 pub(crate) use history::{
     DecodeTargetRateContext, DecodeTargetSample, PeerProof, dd_structure, final_spatial,
     observe_descriptor, spatial_filtered_marker,
 };
 use history::{History, Measurement};
+pub(crate) use repair::{
+    Request as RepairRequest, Target as RepairTarget, Waiters as RepairWaiters,
+};
 
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
 // keep the final ingress slot available to the packet that fills a hole.
@@ -327,6 +331,18 @@ impl Source {
 
     pub(crate) fn publication(&self) -> PublicationKey {
         self.0.publication
+    }
+
+    pub(crate) fn request_repair(&self, position: u64, target: RepairTarget) {
+        if let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh
+            && let Some(requests) = signal.repairs.as_ref().and_then(Weak::upgrade)
+            && self.authorized()
+            && requests
+                .try_send(RepairRequest { position, target })
+                .is_ok()
+        {
+            signal.wake.wake_by_ref();
+        }
     }
 
     pub(crate) fn peer_refresh(&self, request: crate::link::wan_host::RefreshRequest) -> bool {
@@ -625,6 +641,7 @@ pub(crate) enum RefreshSignal {
 pub(crate) struct EndpointSignal {
     pending: Option<Weak<ArcSwapOption<RefreshDemand>>>,
     measurements: Option<Sender<Measurement>>,
+    repairs: Option<Weak<Sender<RepairRequest>>>,
     wake: Waker,
 }
 
@@ -635,6 +652,7 @@ pub(crate) struct EndpointSignal {
 pub(crate) struct RefreshInbox {
     inbox: Option<Arc<ArcSwapOption<RefreshDemand>>>,
     measurements: Option<Receiver<Measurement>>,
+    repairs: Option<(Arc<Sender<RepairRequest>>, Receiver<RepairRequest>)>,
 }
 
 pub(crate) struct FabricRefresh {
@@ -704,7 +722,17 @@ impl RefreshInbox {
         clippy::disallowed_types,
         reason = "the encoding owns one atomic refresh slot, matches hold only a weak sender"
     )]
-    pub(crate) fn channel(wake: Waker, refresh: bool, measure: bool) -> (RefreshSignal, Self) {
+    pub(crate) fn channel(
+        wake: Waker,
+        refresh: bool,
+        measure: bool,
+        repair: bool,
+    ) -> (RefreshSignal, Self) {
+        let repairs = repair.then(|| {
+            const REQUESTS: NonZeroUsize = ring_for(INGRESS_BATCH, 0);
+            let (tx, rx) = pulsebeam_queue::bounded(REQUESTS);
+            (Arc::new(tx), rx)
+        });
         let (measurements, reports) = measure
             .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
             .unzip();
@@ -712,14 +740,20 @@ impl RefreshInbox {
         (
             RefreshSignal::Endpoint(EndpointSignal {
                 pending: inbox.as_ref().map(Arc::downgrade),
+                repairs: repairs.as_ref().map(|(tx, _)| Arc::downgrade(tx)),
                 wake,
                 measurements,
             }),
             Self {
                 inbox,
                 measurements: reports,
+                repairs,
             },
         )
+    }
+
+    pub(crate) fn repairs(&mut self) -> impl Iterator<Item = RepairRequest> + '_ {
+        std::iter::from_fn(|| self.repairs.as_mut()?.1.try_recv().ok()).take(INGRESS_BATCH)
     }
 
     pub(crate) fn measurement(&mut self) -> Option<Measurement> {
@@ -1075,8 +1109,7 @@ pub(crate) struct ViewerRepair {
 
 impl ViewerRepair {
     pub(crate) fn submit(&self, packet: &SharedPacket) {
-        if self.authority.is_live() && self.miss.scope().source_position() == Some(packet.position)
-        {
+        if self.miss.scope().source_position() == Some(packet.position) {
             let _ = self.sink.out.try_send(Delivery {
                 authority: self.authority.clone(),
                 packet: packet.clone(),

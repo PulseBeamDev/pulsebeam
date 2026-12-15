@@ -400,7 +400,7 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
             .fixture_publication(pulsebeam_core::identity::TrackKind::Video, "spatial"),
     );
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
-    let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), false, true);
+    let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), false, true, false);
     let publisher = actor
         .publisher(
             Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap(),

@@ -342,6 +342,10 @@ impl RtpIngress {
         crate::media::Mid::new(&self.binding.mid).ok()
     }
 
+    pub(crate) fn repairable(&self) -> bool {
+        self.binding.repair.is_some() && self.binding.codec.feedback.nack
+    }
+
     pub(crate) fn refreshable(&self) -> bool {
         self.refreshable
     }
@@ -493,6 +497,10 @@ pub(crate) struct MediaIngress<'a> {
 }
 
 impl MediaIngress<'_> {
+    pub(crate) fn is_repair(&self) -> bool {
+        self.media.is_repair
+    }
+
     pub(crate) fn input(&self) -> Input<'_> {
         self.media.as_input()
     }

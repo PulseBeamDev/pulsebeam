@@ -104,6 +104,7 @@ struct FabricSource {
 }
 
 struct EndpointMedia {
+    waiters: crate::fabric::RepairWaiters<{ crate::route::fabric::local::MAX_BRANCHES }>,
     identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
     clock: Option<crate::rtp::publisher_clock::PublisherClock>,
     latest: Option<(u64, Instant)>,
@@ -1384,6 +1385,7 @@ impl ShardRuntime {
             .ok()
         });
         bound.media = Some(Box::new(EndpointMedia {
+            waiters: Default::default(),
             identity,
             clock,
             latest: None,
@@ -1451,6 +1453,14 @@ impl ShardRuntime {
                 packet,
                 ..
             }) => packet,
+            Ok(Admission::Media {
+                first: false,
+                packet,
+                ..
+            }) if input.is_repair() => {
+                media.waiters.complete(now, &packet);
+                return Ok(None);
+            }
             Ok(_) => return Ok(None),
             Err(Rejected::Conflict) => return Err(Rejection::Conflict),
             Err(Rejected::Wire(WireError::Oversize)) => {
@@ -1633,6 +1643,30 @@ impl ShardRuntime {
             return None;
         };
         refresh.as_ref()?.blocked_until(now)
+    }
+
+    pub(super) fn request_publisher_repair(
+        &mut self,
+        source: FabricSourceHandle,
+        now: Instant,
+        request: crate::fabric::RepairRequest,
+        send: impl FnOnce(u64) -> bool,
+    ) {
+        let Some(media) = self
+            .fabric_sources
+            .get_mut(&source)
+            .and_then(|bound| bound.media.as_mut())
+        else {
+            return;
+        };
+        let position = request.position;
+        media.waiters.request(
+            now,
+            None,
+            request,
+            |p| media.identity.can_replay(p, now.into_std()),
+            || send(position),
+        );
     }
 
     pub(super) fn request_publisher_refresh(

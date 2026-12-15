@@ -234,81 +234,26 @@ enum MediaMode {
     Rtx(Box<wan::Repair<Window>>),
 }
 
-/// Local return capability for one actual submission. It never crosses the wire.
-pub(super) enum RepairTarget {
-    Peer {
-        request: wan::Repair<Window>,
-        downstream: BindingCutoff,
-        expires: Instant,
-        lane: pulsebeam_queue::Sender<Media>,
-    },
-    Viewer(crate::fabric::ViewerRepair),
+pub(crate) struct PeerRepair {
+    request: wan::Repair<Window>,
+    pub(crate) downstream: BindingCutoff,
+    pub(crate) expires: Instant,
+    lane: pulsebeam_queue::Sender<Media>,
 }
 
-impl RepairTarget {
-    pub(super) fn live(&self, now: Instant) -> bool {
-        match self {
-            Self::Peer {
-                downstream,
-                expires,
-                ..
-            } => now < *expires && downstream.is_live(),
-            Self::Viewer(viewer) => {
-                now.into_std() < viewer.miss.expires()
-                    && viewer.authority.is_live_at(crate::clock::unix_now())
-            }
-        }
+impl PeerRepair {
+    pub(crate) fn same_output(&self, other: &Self) -> bool {
+        self.downstream.id() == other.downstream.id() && self.request == other.request
     }
 
-    pub(super) fn same_output(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Peer {
-                    request,
-                    downstream,
-                    ..
-                },
-                Self::Peer {
-                    request: second,
-                    downstream: other,
-                    ..
-                },
-            ) => downstream.id() == other.id() && request == second,
-            (Self::Viewer(a), Self::Viewer(b)) => {
-                a.miss == b.miss && a.authority.id() == b.authority.id()
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn expires(&self) -> Instant {
-        match self {
-            Self::Peer { expires, .. } => *expires,
-            Self::Viewer(viewer) => Instant::from_std(viewer.miss.expires()),
-        }
-    }
-
-    pub(super) fn submit(&self, now: Instant, packet: &crate::fabric::SharedPacket) {
-        if !self.live(now) {
-            return;
-        }
-        match self {
-            Self::Peer {
-                request,
-                downstream,
-                expires,
-                lane,
-            } => {
-                let _ = lane.try_send(Media::repair(
-                    now,
-                    downstream.id(),
-                    *expires,
-                    *request,
-                    &packet.image,
-                ));
-            }
-            Self::Viewer(viewer) => viewer.submit(packet),
-        }
+    pub(crate) fn submit(&self, now: Instant, packet: &OwnedPacket) {
+        let _ = self.lane.try_send(Media::repair(
+            now,
+            self.downstream.id(),
+            self.expires,
+            self.request,
+            packet,
+        ));
     }
 }
 
@@ -1229,18 +1174,20 @@ impl WanHost {
                     continue;
                 }
                 let Some(packet) = &sent.packet else {
-                    if let Some(upstream) = active.upstream()
-                        && let Some(inbox) = &self.egress.inbox
-                    {
-                        upstream.request(
-                            sent.origin.position,
-                            RepairTarget::Peer {
-                                request,
-                                downstream: active.cutoff.clone(),
-                                expires: deadline,
-                                lane: inbox.returns.clone(),
-                            },
-                        );
+                    if let Some(inbox) = &self.egress.inbox {
+                        let target = crate::fabric::RepairTarget::Peer(PeerRepair {
+                            request,
+                            downstream: active.cutoff.clone(),
+                            expires: deadline,
+                            lane: inbox.returns.clone(),
+                        });
+                        if let Some(upstream) = active.upstream() {
+                            upstream.request(sent.origin.position, target);
+                        } else if let Some(source) =
+                            active.parent.as_ref().and_then(SendParent::source)
+                        {
+                            source.request_repair(sent.origin.position, target);
+                        }
                     }
                     continue;
                 };

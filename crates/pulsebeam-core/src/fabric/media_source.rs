@@ -147,6 +147,14 @@ impl<T: Clone> MediaIdentity<T> {
         }
     }
 
+    pub fn can_replay(&self, position: u64, now: Instant) -> bool {
+        !self.fenced
+            && self.ledger.get(&position).is_some_and(|entry| {
+                entry.media.is_some()
+                    && now.saturating_duration_since(entry.admitted_at) < self.limits.max_age
+            })
+    }
+
     pub fn oldest(&self) -> u64 {
         self.window.oldest(u64::from(self.limits.positions.get()))
     }

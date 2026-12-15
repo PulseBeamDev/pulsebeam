@@ -464,7 +464,7 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let (control, actor, driver) = Control::fixture(publication());
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false);
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
     let publisher = actor.publisher(h264(), None, Some(signal)).unwrap();
     let source = publisher.source();
     let install = |sink: &Sink| {
@@ -694,7 +694,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false);
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
     let publisher = actor.publisher(h264(), None, Some(signal)).unwrap();
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();

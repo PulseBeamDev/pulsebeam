@@ -3453,6 +3453,7 @@ fn write_direct_fragment(
                 payload,
             )
             .marker(marker)
+            .nackable(true)
             .ext_vals(ext),
         );
 }
@@ -4146,6 +4147,55 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
         submit_direct_video(&mut pair, &mut path, admitted);
         assert_eq!(pair.received.len(), 1);
         assert_eq!(pair.received[0].payload.as_ref(), [0xff, 0x00, 100]);
+        if profile != Profile::Vp8 {
+            continue;
+        }
+        for sequence in [101, 102] {
+            tx.clock.monotonic = tx.clock.monotonic.max(pair.clock.monotonic);
+            write_direct_fragment(
+                &mut tx,
+                tx_mid,
+                tx_pt,
+                sequence,
+                (sequence * 900, true),
+                None,
+                800,
+            );
+            flush_direct_video(&mut tx, &mut path, sequence).await;
+            path.drive_fabric();
+            pair.clock.monotonic = pair.clock.monotonic.max(Instant::now());
+            path.receiver().drain_direct_rtp(pair.clock.monotonic);
+            let handoff = (0..16)
+                .find_map(|_| {
+                    pair.step(path.receiver(), None);
+                    path.handoff()
+                })
+                .unwrap();
+            if sequence == 101 {
+                path.submit_udp(handoff, |_| {});
+            } else {
+                submit_direct_video(&mut pair, &mut path, handoff);
+            }
+        }
+        let handoff = (0..100)
+            .find_map(|_| {
+                let now = pair.clock.monotonic.max(tx.clock.monotonic);
+                tx.clock.monotonic = now;
+                pair.clock.monotonic = now;
+                path.origin.poll_refresh(now);
+                let (source, mut sink) = path.origin.with_sink();
+                tx.step_with_sink(source, None, &mut sink);
+                path.receiver().drain_direct_rtp(now);
+                pair.step(path.receiver(), None);
+                path.handoff()
+            })
+            .expect("publisher RTX must restore the evicted viewer sample without fanout");
+        assert_eq!(handoff.scope.source_position(), Some(101));
+        submit_direct_video(&mut pair, &mut path, handoff);
+        assert_eq!(pair.received.len(), 3);
+        let mut expected = vec![0xff, 0, 101];
+        expected.resize(800, 0x45);
+        assert_eq!(pair.received.last().unwrap().payload.as_ref(), expected);
     }
 }
 
@@ -4234,13 +4284,14 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                     requests()
                 })
                 .expect("viewer loss after eviction must reach the original input");
-            if sequence == 7 {
-                path.set_receivers(&[]);
-                path.install();
-                path.drive_fabric();
-            }
             let now = rx.clock.monotonic;
-            assert_eq!(miss.respond(now, &packet), sequence == 5);
+            miss.respond(now, &packet, || {
+                if sequence == 7 {
+                    path.set_receivers(&[]);
+                    path.install();
+                    path.drive_fabric();
+                }
+            });
             path.receiver().drain_direct_rtp(now);
             let restored = (0..16).find_map(|_| {
                 rx.step(path.receiver(), None);

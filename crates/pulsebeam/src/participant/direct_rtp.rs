@@ -357,15 +357,20 @@ impl Inbox {
     }
 
     pub(super) fn request_repair(&self, miss: pulsebeam_rtc::RepairMiss) {
-        if let Some((authority, Some(parent))) = self.resolve(miss.scope()) {
-            parent.path.request(
-                parent.window,
-                crate::fabric::ViewerRepair {
-                    miss,
-                    authority: authority.clone(),
-                    sink: self.sink.clone(),
-                },
-            );
+        let Some((authority, parent)) = self.resolve(miss.scope()) else {
+            return;
+        };
+        let repair = crate::fabric::ViewerRepair {
+            miss,
+            authority: authority.clone(),
+            sink: self.sink.clone(),
+        };
+        if let Some(parent) = parent {
+            parent.path.request(parent.window, repair);
+        } else if let Some(position) = miss.scope().source_position() {
+            authority
+                .source()
+                .request_repair(position, crate::fabric::RepairTarget::Viewer(repair));
         }
     }
 
@@ -431,11 +436,16 @@ impl Inbox {
                 );
             }
             if let Some(miss) = delivery.repair {
-                if let Some((_, Some(parent))) = self.resolve(miss.scope())
-                    && delivery.packet.parent().is_some_and(|input| {
-                        input.path.cutoff.id() == parent.path.cutoff.id()
-                            && input.window == parent.window
-                    })
+                if let Some((authority, parent)) = self.resolve(miss.scope())
+                    && authority.id() == delivery.authority.id()
+                    && match (parent, delivery.packet.parent()) {
+                        (None, None) => true,
+                        (Some(parent), Some(input)) => {
+                            input.path.cutoff.id() == parent.path.cutoff.id()
+                                && input.window == parent.window
+                        }
+                        _ => false,
+                    }
                 {
                     owner.restore_repair(now, *miss, delivery.packet.image.payload());
                 }

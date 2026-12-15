@@ -2171,7 +2171,7 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let mut launched = control.capture_publication_actor();
     runtime.fabric = Some(control);
     let (signal, mut inbox) =
-        crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false);
+        crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false, false);
     runtime
         .attach_direct_publisher(source, None, Some(signal))
         .unwrap();

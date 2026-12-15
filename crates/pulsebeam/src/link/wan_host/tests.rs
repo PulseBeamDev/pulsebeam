@@ -691,7 +691,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .unwrap();
     assert_eq!(repair.poll(later.into_std()), None);
     assert_eq!(repair.schedule.next_deadline(), None);
-    assert!(!repair.waiters[0].1.live(later));
+    assert!(!repair.waiters.authorized(later, position));
     right.poll(later).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, Some(now));
     inbound.fence();

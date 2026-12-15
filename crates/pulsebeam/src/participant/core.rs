@@ -1669,6 +1669,7 @@ impl Connection {
     pub(crate) fn take_direct_refreshes<'a>(
         &'a mut self,
         now: Instant,
+        repairs: &'a mut Vec<(FabricSourceHandle, u32, crate::fabric::RepairRequest)>,
         mut defer: impl FnMut(FabricSourceHandle) -> bool + 'a,
     ) -> impl Iterator<Item = FabricSourceHandle> + 'a {
         let unix_now = native_data::unix_now();
@@ -1692,11 +1693,16 @@ impl Connection {
                     measurement.sample,
                 );
             }
+            repairs.extend(
+                inbox
+                    .repairs()
+                    .map(|request| (source, binding.ingress.primary_ssrc(), request)),
+            );
             inbox.take(unix_now, || defer(source)).then_some(source)
         })
     }
 
-    pub(crate) fn request_fabric_refresh(&mut self, source: FabricSourceHandle, ssrc: u32) -> bool {
+    fn feedback_binding(&self, source: FabricSourceHandle, ssrc: u32) -> bool {
         let Some(binding) = self.media_ingress.get(&ssrc) else {
             return false;
         };
@@ -1706,12 +1712,27 @@ impl Connection {
         } else {
             self.upstream.track_fanout(binding.publication) == Some(binding.fanout)
         };
-        let sent = authorized
-            && binding.publisher_source == source
-            && self.fabric_source_authorized(source)
-            && self.transport.request_fabric_refresh(ssrc);
+        authorized && binding.publisher_source == source && self.fabric_source_authorized(source)
+    }
+
+    pub(crate) fn request_fabric_repair(
+        &mut self,
+        source: FabricSourceHandle,
+        ssrc: u32,
+        position: u64,
+    ) -> bool {
+        self.feedback_binding(source, ssrc) && self.transport.request_fabric_repair(ssrc, position)
+    }
+
+    pub(crate) fn request_fabric_refresh(&mut self, source: FabricSourceHandle, ssrc: u32) -> bool {
+        let sent =
+            self.feedback_binding(source, ssrc) && self.transport.request_fabric_refresh(ssrc);
         #[cfg(feature = "sim")]
-        if sent && binding.ingress.emission().profile() == pulsebeam_core::fabric::Profile::H264 {
+        if sent
+            && self.media_ingress.get(&ssrc).is_some_and(|binding| {
+                binding.ingress.emission().profile() == pulsebeam_core::fabric::Profile::H264
+            })
+        {
             crate::sim_metrics::record_routing_counter("fabric_publisher_h264_refresh");
         }
         sent
