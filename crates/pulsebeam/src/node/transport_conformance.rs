@@ -681,7 +681,13 @@ async fn witness(
                     for service in &worker.services {
                         match service.kind {
                             ServiceKind::Endpoint => endpoints.push((service.id, worker.worker)),
-                            ServiceKind::Publication => publications.push((service.id, worker.worker)),
+                            ServiceKind::Publication => {
+                                let publisher = service.affinity?;
+                                if !worker.services.iter().any(|s| s.id == publisher && s.kind == ServiceKind::Endpoint) {
+                                    return None;
+                                }
+                                publications.push((service.id, worker.worker));
+                            }
                             ServiceKind::Pinned => (),
                         }
                     }

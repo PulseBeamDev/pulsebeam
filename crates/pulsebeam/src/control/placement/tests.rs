@@ -69,6 +69,7 @@ fn cohort(base: Instant, millis: u64, layout: &[&[(usize, u64)]]) -> ExecutionSn
                     .map(|&(id, rate)| ServiceSnapshot {
                         id,
                         kind: pulsebeam_runtime::rt::ServiceKind::Endpoint,
+                        affinity: None,
                         generation: 0,
                         at,
                         busy: Duration::from_micros(millis * rate),

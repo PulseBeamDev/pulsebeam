@@ -17,6 +17,12 @@ pub enum ServiceKind {
 /// Runtime-affine waits live in `ManagedIo`, not in suspended application state.
 pub trait Service: Unpin + 'static {
     const KIND: ServiceKind;
+    /// Called once on arrival, before polling a new or transferred service.
+    fn placed(&mut self, _id: usize, _worker: usize) {}
+    /// A lifetime to prefer for locality, never a routing destination.
+    fn affinity(&self) -> Option<usize> {
+        None
+    }
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
@@ -157,6 +163,8 @@ impl<S: Service> Future for ManagedService<S> {
 
 pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
+    fn placed(self: Pin<&mut Self>, id: usize, worker: usize);
+    fn affinity(&self) -> Option<usize>;
     fn kind(&self) -> ServiceKind;
     fn scheduling_wait(&self) -> std::time::Duration;
 }
@@ -165,6 +173,12 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
 impl<S: Service + Send> Transferable for ManagedService<S> {
     fn detach(self: Pin<&mut Self>) -> io::Result<()> {
         self.get_mut().io.detach()
+    }
+    fn placed(self: Pin<&mut Self>, id: usize, worker: usize) {
+        self.get_mut().service.placed(id, worker);
+    }
+    fn affinity(&self) -> Option<usize> {
+        self.service.affinity()
     }
     fn kind(&self) -> ServiceKind {
         if self.io.primary.is_some() {

@@ -514,6 +514,7 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         );
         let sample = |id, busy| ServiceSnapshot {
             id,
+            affinity: None,
             kind: if id == 0 {
                 ServiceKind::Pinned
             } else {
@@ -715,20 +716,27 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         .await
         .unwrap()
         .unwrap();
+    // A publication can start elsewhere without consuming a second service
+    // when the publisher's worker has no free resident slot.
+    let (stop, wait) = oneshot::channel();
+    let (notice, started) = oneshot::channel();
+    let replacement = ServiceLauncher::try_launch_near(
+        &[destination.clone(), launcher.clone()],
+        0,
+        Scoped {
+            started: Some(notice),
+            release: wait,
+        },
+    )
+    .unwrap();
+    assert_eq!(started.await.unwrap(), "pb-data-1");
+    assert_ne!(replacement, id);
     drop(permit);
     sample().await;
     control
         .wait_for_snapshot(|snapshot| locate(snapshot).is_none().then_some(()))
         .await
         .unwrap();
-    let (stop, wait) = oneshot::channel();
-    let replacement = launcher
-        .try_launch(Scoped {
-            started: None,
-            release: wait,
-        })
-        .unwrap();
-    assert_ne!(replacement, id);
     assert_eq!(
         control
             .move_service(id, 0, Instant::now() + Duration::from_secs(1))

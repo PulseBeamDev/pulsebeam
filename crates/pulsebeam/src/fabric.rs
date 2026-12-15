@@ -144,31 +144,48 @@ impl Gate {
 )]
 pub(crate) struct Control {
     fabric: Arc<Fabric>,
-    launcher: Option<pulsebeam_runtime::rt::ServiceLauncher>,
+    workers: Arc<[pulsebeam_runtime::rt::ServiceLauncher]>,
+    preferred: usize,
+    affinity: Option<usize>,
     #[cfg(test)]
     test_launch: Option<Sender<Driver>>,
 }
 
 impl Control {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_launchers(Vec::new())
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "one install identity domain per node"
     )]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_launchers(workers: Vec<pulsebeam_runtime::rt::ServiceLauncher>) -> Self {
         Self {
             fabric: Arc::new(Fabric::default()),
-            launcher: None,
+            workers: workers.into(),
+            preferred: 0,
+            affinity: None,
             #[cfg(test)]
             test_launch: None,
         }
     }
 
-    pub(crate) fn with_launcher(
-        mut self,
-        launcher: pulsebeam_runtime::rt::ServiceLauncher,
-    ) -> Self {
-        self.launcher = Some(launcher);
-        self
+    pub(crate) fn launcher(&self) -> Option<pulsebeam_runtime::rt::ServiceLauncher> {
+        self.workers.get(self.preferred).cloned()
+    }
+
+    pub(crate) fn on_worker(&self, worker: usize) -> Self {
+        Self {
+            preferred: worker,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn placed(&mut self, id: usize, worker: usize) {
+        self.preferred = worker;
+        self.affinity = Some(id);
     }
 
     #[cfg(test)]
@@ -214,6 +231,7 @@ impl Control {
             lifecycle,
         };
         let driver = Driver {
+            affinity: self.affinity,
             packets,
             changes,
             sources: BTreeMap::new(),
@@ -231,7 +249,12 @@ impl Control {
             queue.try_send(driver).ok()?;
             return Some(actor);
         }
-        self.launcher.as_ref()?.try_launch(driver).ok()?;
+        pulsebeam_runtime::rt::ServiceLauncher::try_launch_near(
+            &self.workers,
+            self.preferred,
+            driver,
+        )
+        .ok()?;
         Some(actor)
     }
 
@@ -1667,6 +1690,7 @@ struct Held {
 }
 
 pub(crate) struct Driver {
+    affinity: Option<usize>,
     packets: Receiver<Ingress>,
     held: BTreeMap<((SourceKey, InputDomain), u64), Held>,
     changes: Receiver<Change>,
@@ -1982,6 +2006,10 @@ impl Driver {
 impl Service for Driver {
     const KIND: pulsebeam_runtime::rt::ServiceKind =
         pulsebeam_runtime::rt::ServiceKind::Publication;
+
+    fn affinity(&self) -> Option<usize> {
+        self.affinity
+    }
 
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.scope.gate.is_live() {

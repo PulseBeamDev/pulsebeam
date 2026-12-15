@@ -26,6 +26,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct ServiceSnapshot {
     pub id: usize,
     pub kind: ServiceKind,
+    pub affinity: Option<usize>,
     pub generation: u64,
     pub at: Instant,
     /// Poll wall time accumulated by this envelope; restarts after handoff or rollback.
@@ -166,40 +167,69 @@ enum LaunchTarget {
 
 impl ServiceLauncher {
     pub fn try_launch<S: Service + Send>(&self, service: S) -> io::Result<usize> {
+        Self::try_launch_near(std::slice::from_ref(self), 0, service)
+    }
+
+    /// Reserve both the slot and command before consuming the service.
+    pub fn try_launch_near<S: Service + Send>(
+        workers: &[Self],
+        preferred: usize,
+        service: S,
+    ) -> io::Result<usize> {
         use std::sync::atomic::Ordering::Relaxed;
         if S::KIND == ServiceKind::Pinned {
             return Err(io::Error::other("pinned services require a fixed owner"));
         }
-        let slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(io::Error::other)?;
-        let id = self
-            .ids
-            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-            .map_err(|_| io::Error::other("service identity exhausted"))?;
-        match &self.target {
-            LaunchTarget::Local(commands) => commands
-                .try_send((
-                    Box::new(move || Box::pin(ManagedService::without_socket(service))),
-                    slot,
-                ))
-                .map_err(|_| ()),
-            #[cfg(not(feature = "sim"))]
-            LaunchTarget::Worker(commands) => commands
-                .try_send(Command::Start {
-                    id,
-                    factory: Box::new(move || {
-                        Ok(Box::pin(ManagedService::without_socket(service)))
-                    }),
-                    slot,
-                    ready: None,
-                })
-                .map_err(|_| ()),
+        let (before, after) = workers
+            .split_at_checked(preferred)
+            .filter(|(_, after)| !after.is_empty())
+            .ok_or_else(|| io::Error::other("unknown preferred worker"))?;
+        for worker in after.iter().chain(before) {
+            let Ok(slot) = worker.slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let allocate = || {
+                worker
+                    .ids
+                    .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| io::Error::other("service identity exhausted"))
+            };
+            match &worker.target {
+                LaunchTarget::Local(commands) => {
+                    let Ok(permit) = commands.try_reserve() else {
+                        continue;
+                    };
+                    let id = allocate()?;
+                    let mut service = service;
+                    service.placed(id, 0);
+                    permit.send((
+                        Box::new(move || Box::pin(ManagedService::without_socket(service))),
+                        slot,
+                    ));
+                    return Ok(id);
+                }
+                #[cfg(not(feature = "sim"))]
+                LaunchTarget::Worker(commands) => {
+                    let Ok(permit) = commands.try_reserve() else {
+                        continue;
+                    };
+                    let id = allocate()?;
+                    permit.send(Command::Start {
+                        id,
+                        factory: Box::new(move || {
+                            Ok(Box::pin(ManagedService::without_socket(service)))
+                        }),
+                        slot,
+                        ready: None,
+                    });
+                    return Ok(id);
+                }
+            }
         }
-        .map_err(|()| io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable"))?;
-        Ok(id)
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "service launch unavailable",
+        ))
     }
 }
 
@@ -312,7 +342,8 @@ async fn envelope(
     mut requests: mpsc::Receiver<Request>,
     shutdown: CancellationToken,
 ) -> Departure {
-    let (id, _, generation) = owner.stamp();
+    let (id, worker, generation) = owner.stamp();
+    owner.future_mut().as_mut().placed(id, worker);
     let mut busy = Duration::ZERO;
     let (request, result) = loop {
         tokio::select! {
@@ -323,6 +354,7 @@ async fn envelope(
                     let _ = reply.send(ServiceSnapshot {
                         id,
                         kind: owner.future().kind(),
+                        affinity: owner.future().affinity(),
                         generation,
                         at: Instant::now(),
                         busy,

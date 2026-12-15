@@ -105,6 +105,14 @@ pub(super) fn turn(
 impl Service for Driver {
     const KIND: pulsebeam_runtime::rt::ServiceKind = pulsebeam_runtime::rt::ServiceKind::Endpoint;
 
+    fn placed(&mut self, id: usize, worker: usize) {
+        if let Some((owner, _)) = &mut self.active
+            && let Some(fabric) = &mut owner.fabric
+        {
+            fabric.placed(id, worker);
+        }
+    }
+
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.active.is_some()
             && let Poll::Ready(reason) = Pin::new(&mut self.stop).poll(cx)

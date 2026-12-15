@@ -747,7 +747,11 @@ impl NodeBuilder {
             PUBLICATIONS_PER_WORKER,
         )
         .await?;
-        let fabric = crate::fabric::Control::new();
+        let fabric = crate::fabric::Control::with_launchers(
+            (0..shard_executor.worker_count())
+                .map(|worker| shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER))
+                .collect::<std::io::Result<_>>()?,
+        );
         #[cfg(all(test, feature = "transport-conformance"))]
         if let Some(control) = self.runtime_control
             && let Some(handle) = shard_executor.migration_handle()
@@ -908,8 +912,8 @@ impl NodeBuilder {
             let clock = clock.clone();
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
-            let launcher = shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER)?;
-            let fabric = fabric.clone().with_launcher(launcher.clone());
+            let fabric = fabric.on_worker(worker);
+            let launcher = fabric.launcher().context("missing endpoint worker")?;
 
             publications.push(fabric.clone());
             let launch =
