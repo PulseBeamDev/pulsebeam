@@ -20,8 +20,11 @@ const lobby = extract(({ document, window }) => {
     input?.getAttribute("aria-describedby") ?? "",
   );
   return {
+    // Static HTML has the form before React can handle an edit. The App
+    // Router mounts its live region on the client after hydration.
     ready: Boolean(
-      input &&
+      document.querySelector("next-route-announcer") &&
+        input &&
         submit &&
         document.querySelector("main h1")?.textContent === "Ready to join?",
     ),
