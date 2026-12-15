@@ -618,6 +618,19 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     );
     assert!(stable.try_receive().is_none());
 
+    // The same earlier lease applies to an on-time fill, before the reorder timer.
+    let ahead = imported(head + 3, parent.clone(), short, Live);
+    let early = ahead.live_deadline();
+    publisher.publish(ahead);
+    turn(&mut service);
+    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE, Live));
+    turn(&mut service);
+    for position in [head + 2, head + 3] {
+        let packet = stable.try_receive().unwrap().packet;
+        assert_eq!(packet.position, u64::from(position));
+        assert_eq!(packet.live_deadline(), early);
+    }
+    let head = head + 2;
     let mut high = imported(head + 3, parent.clone(), MAX_AGE, Live);
     Arc::get_mut(&mut high).unwrap().image =
         packet(head + 3, Some(&[0xc0, 0, 31, 0x80, 0, 0x3b, 0x40, 0]))
@@ -628,6 +641,24 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     turn(&mut service);
     let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _late_match = install(&late_sink);
+    // Repeating the preceding primary on a new binding cannot join the open gap.
+    let (_, unrelated) = link.bind_send(destination()).unwrap();
+    publisher.publish(imported(
+        head + 1,
+        unrelated.cutoff().unwrap(),
+        MAX_AGE,
+        Live,
+    ));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    publisher.publish(imported(
+        head + 2,
+        unrelated.cutoff().unwrap(),
+        MAX_AGE,
+        Live,
+    ));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
     pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
     turn(&mut service);
     assert_eq!(
@@ -665,7 +696,6 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         );
     }
 
-    let (_, unrelated) = link.bind_send(destination()).unwrap();
     publisher.publish(imported(
         head + 2,
         unrelated.cutoff().unwrap(),

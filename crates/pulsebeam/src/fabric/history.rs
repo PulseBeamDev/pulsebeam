@@ -299,13 +299,10 @@ pub(crate) struct Measurement {
     pub(crate) sample: DecodeTargetSample,
 }
 
-// A primary and a protected path can each overlap their successor.
-type Parents = arrayvec::ArrayVec<pulsebeam_link::BindingId, 4>;
-
 struct RepairRange {
     missing: std::ops::Range<u64>,
     frontier: u64,
-    parents: Parents,
+    parent: Option<super::ParentWindow>,
     expires: pulsebeam_runtime::time::Instant,
 }
 
@@ -367,7 +364,6 @@ impl History {
 #[derive(Default)]
 struct Input {
     seen: Receipts<64>,
-    parents: Parents,
     repairs: std::collections::VecDeque<RepairRange>,
     context: SourceContext,
     frames: Frames,
@@ -435,10 +431,7 @@ impl Input {
             let range = self.repairs.iter().find(|range| {
                 range.missing.contains(&position)
                     && packet.arrival < range.expires
-                    && match packet.parent() {
-                        Some(parent) => range.parents.contains(&parent.path.cutoff.id()),
-                        None => range.parents.is_empty(),
-                    }
+                    && packet.parent_window() == range.parent
             });
             if packet.parent().is_some() && range.is_none() {
                 return Err(());
@@ -455,30 +448,15 @@ impl Input {
                 return Err(());
             }
             let range = range.ok_or(())?;
-            // A renewal can cover the RTX without extending the original hole.
-            if packet
-                .parent()
-                .is_some_and(|parent| parent.expires > range.expires)
-            {
-                let image = super::SharedPacket::make_mut(packet);
-                image.parent.as_mut().ok_or(())?.expires = range.expires;
-            }
+            Packet::limit_parent(packet, range.expires);
             *frontier = (*frontier).min(range.frontier);
             return Ok((None, true));
-        }
-        // Both arms may carry the same preceding primary. A duplicate can
-        // establish its own parent, but never a second delivery.
-        if let Some(parent) = packet.parent() {
-            let id = parent.path.cutoff.id();
-            if !self.parents.contains(&id) {
-                let _ = self.parents.try_push(id);
-            }
         }
         if let Some(start) = self.expected(packet, origin.initial_sequence)
             && start < position
         {
             let expires = match packet.parent() {
-                Some(parent) if parent.window.contains(start) => Some(parent.expires),
+                Some(parent) if parent.window.contains(start) => packet.live_deadline(),
                 None if origin.initial_sequence.is_some() => packet.live_deadline(),
                 _ => None,
             };
@@ -489,17 +467,13 @@ impl Input {
                 self.repairs.push_back(RepairRange {
                     missing: start..position,
                     frontier: *frontier,
-                    parents: self.parents.clone(),
+                    parent: packet.parent_window(),
                     expires,
                 });
             }
         }
         if !self.seen.record(position) {
             return Err(());
-        }
-        self.parents.clear();
-        if let Some(parent) = packet.parent() {
-            self.parents.push(parent.path.cutoff.id());
         }
         let proof = self.descriptor(packet, raw, export_proof, origin.refresh.as_ref())?;
         Ok((proof, false))

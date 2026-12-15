@@ -812,7 +812,27 @@ pub(crate) struct Parent {
     pub capture: Option<pulsebeam_clock::deadline::Timing>,
 }
 
+type ParentWindow = (
+    pulsebeam_link::BindingId,
+    pulsebeam_core::fabric::wan::Window,
+);
+
 impl Packet {
+    fn parent_window(&self) -> Option<ParentWindow> {
+        self.parent().map(|p| (p.path.cutoff.id(), p.window))
+    }
+
+    // Renewing an ingress lease never extends a hole opened on the previous lease.
+    fn limit_parent(packet: &mut SharedPacket, expires: Instant) {
+        if packet
+            .parent()
+            .is_some_and(|parent| parent.expires > expires)
+            && let Some(parent) = SharedPacket::make_mut(packet).parent.as_mut()
+        {
+            parent.expires = expires;
+        }
+    }
+
     pub(crate) fn local(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
         Self {
             image,
@@ -1696,6 +1716,21 @@ impl Driver {
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
                 return;
+            }
+            if let Some((_, held)) = next
+                && let Some(parent) = held.ingress.packet.parent()
+                && parent.window.contains(packet.position)
+                && let Some(expires) = held.ingress.packet.live_deadline()
+                && now < expires
+                && publication
+                    .history
+                    .expected(&packet, source.0.initial_sequence)
+                    .is_some_and(|low| low <= packet.position)
+            {
+                if held.ingress.packet.parent_window() != packet.parent_window() {
+                    return;
+                }
+                Packet::limit_parent(&mut packet, expires);
             }
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Give reordered primaries a chance before advancing DD context.
