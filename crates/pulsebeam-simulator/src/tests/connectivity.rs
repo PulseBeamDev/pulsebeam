@@ -360,8 +360,8 @@ fn failed_materialization_does_not_connect_the_participant() {
                 description: "establish the publisher before the injected failure",
                 duration: Duration::from_secs(5),
             },
-            Step::FailNextMaterialization {
-                description: "fail the next participant materialization",
+            Step::ExhaustEndpointWorker {
+                description: "reserve the remaining worker slots during the next launch",
             },
             Step::JoinOnce {
                 description: "attempt admission without automatic retry after failure",

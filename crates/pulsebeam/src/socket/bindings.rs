@@ -210,11 +210,6 @@ impl Bindings {
                 if transport.socket != self.socket_id {
                     return;
                 }
-                #[cfg(feature = "sim")]
-                if crate::sim_metrics::take_materialization_failure() {
-                    crate::sim_metrics::record_routing_counter("materialization_failed");
-                    return;
-                }
                 let candidate = config.connection_id;
                 let participant = config.participant_id;
                 let carrier = match config.profile {
@@ -353,7 +348,7 @@ mod wrong_owner_tests {
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
             let address = SocketBinding::new(owner, 51);
             let handoffs = std::cell::RefCell::new(Vec::new());
-            let materialize = |core: &mut Bindings| {
+            let materialize = |core: &mut Bindings, connection_id| {
                 let mut resources = crate::control::NegotiatedResources::empty_for_test();
                 handoffs
                     .borrow_mut()
@@ -378,18 +373,17 @@ mod wrong_owner_tests {
                 });
                 received
             };
-            #[cfg(feature = "sim")]
-            {
-                crate::sim_metrics::fail_next_materialization();
-                assert!(materialize(&mut core).await.is_err());
-                assert_eq!(core.participant_count(), 0);
-                assert!(!core.registry.contains(connection_id));
-                assert!(core.socket.delivery(address).is_none());
-            }
             assert_eq!(
-                materialize(&mut core).await.unwrap().connection,
+                materialize(&mut core, connection_id)
+                    .await
+                    .unwrap()
+                    .connection,
                 connection_id
             );
+            let rejected = crate::entity::ConnectionId::new();
+            assert!(materialize(&mut core, rejected).await.is_err());
+            assert_eq!(core.participant_count(), 1);
+            assert!(!core.registry.contains(rejected));
             let handle = connection_id;
             assert!(core.socket.delivery(address).is_some());
             let source = "203.0.113.7:40000".parse().unwrap();

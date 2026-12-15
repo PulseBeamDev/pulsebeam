@@ -27,7 +27,7 @@ def classify(claim, variant, record, events):
     if len(premises) != 1:
         return infrastructure
     if claim == "materialization":
-        if premises[0] != {"fault": "materialization_failed", "consumed": 1}:
+        if premises[0] != {"fault": "endpoint_worker_full", "consumed": 1}:
             return infrastructure
     elif premises[0] != {"workers": 1 if claim == "local-fanout" else 3,
                           "sequential_participants": 3, "intended_recipients": 2}:

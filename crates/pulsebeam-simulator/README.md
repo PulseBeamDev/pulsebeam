@@ -242,7 +242,7 @@ Bazel's separate build/cache cost when changing these workloads.
 | Defect | Controlled premise | Public rejection |
 | --- | --- | --- |
 | Publication fanout serves only its first recipient | One worker, then three workers with sequential admissions | In each placement, one subscriber receives the exact source, topic and payload, and the other misses the virtual deadline |
-| Negative materialization acknowledgement treated as success | Existing one-shot materialization failure consumed exactly once | Actual admission HTTP 201 instead of 503, observed through the SDK caller's HTTP host |
+| Negative materialization acknowledgement treated as success | Reserve the worker’s remaining service slots during one endpoint launch; require exactly one refusal | Actual admission HTTP 201 instead of 503, observed through the SDK caller's HTTP host |
 
 Controls use the real native SDK and SFU without a private observer. The
 materialization control additionally requires SDK retry, successful delivery to

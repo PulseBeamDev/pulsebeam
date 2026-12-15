@@ -953,7 +953,7 @@ async fn execute_inner(
                     .lock()
                     .unwrap() = true;
                 let before = *handles["retry"].shared.failed_admissions.lock().unwrap();
-                pulsebeam::sim_metrics::fail_next_materialization();
+                pulsebeam::sim_metrics::exhaust_next_endpoint_worker();
                 handles["retry"].send_command(ParticipantCmd::Reconnect);
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while *handles["retry"].shared.failed_admissions.lock().unwrap() == before {

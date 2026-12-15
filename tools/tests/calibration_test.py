@@ -70,7 +70,7 @@ class CalibrationContract(unittest.TestCase):
     def test_false_201_is_immediate_public_violation(self):
         events = [{"claim": "materialization", "event": "request", "details": {"origin": "source", "topic": "calibration-origin", "mode": "lossy", "payload": list(b"materialization/before-fault/source-input"), "recipients": 1, "recipient_ids": ["first"], "phase": "before-fault"}},
                   {"claim": "materialization", "event": "receipt", "details": {"recipient": 0, "recipient_id": "first", "origin": "source", "payload": list(b"materialization/before-fault/source-input"), "phase": "before-fault"}},
-                  {"claim": "materialization", "event": "premise", "details": {"fault": "materialization_failed", "consumed": 1}},
+                  {"claim": "materialization", "event": "premise", "details": {"fault": "endpoint_worker_full", "consumed": 1}},
                   {"claim": "materialization", "event": "http", "details": {"method": "POST", "uri": "http://sfu:7070/api/v1/native/webrtc", "status": 201}},
                   {"claim": "materialization", "event": "violation", "details": {"boundary": "public", "reason": "admission-status", "expected": 503, "actual": 201}}]
         result = CALIBRATE.classify("materialization", "materialization", {"failure": "exit", "exit_status": 101}, events)

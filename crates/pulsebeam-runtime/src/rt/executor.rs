@@ -166,6 +166,13 @@ pub struct ServiceLauncher {
 }
 
 impl ServiceLauncher {
+    /// Hold the remaining service slots on one simulated worker until the guard drops.
+    #[cfg(feature = "sim")]
+    pub fn reserve_idle_slots(&self) -> Option<impl Drop> {
+        let count = u32::try_from(self.slots.available_permits()).ok()?;
+        self.slots.clone().try_acquire_many_owned(count).ok()
+    }
+
     pub fn try_launch<S: Service + Send>(&self, service: S) -> io::Result<usize> {
         Self::try_launch_near(std::slice::from_ref(self), 0, service)
     }

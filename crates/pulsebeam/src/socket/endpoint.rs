@@ -127,18 +127,31 @@ impl Host {
         } = inbox;
         let (result, drained) = oneshot::channel();
         let origin = connection.connection_id;
-        self.launcher
-            .try_launch(Driver {
-                active: Some((connection, result)),
-                retiring: None,
-                wakes,
-                changes,
-                stop,
-                reports: EventPort::new(origin, self.events.clone()),
-                events: VecDeque::new(),
-                udp: udp.clone(),
-            })
-            .ok()?;
+        #[cfg(feature = "sim")]
+        let reservation = if crate::sim_metrics::take_worker_pressure() {
+            self.launcher.reserve_idle_slots()
+        } else {
+            None
+        };
+        let launched = self.launcher.try_launch(Driver {
+            active: Some((connection, result)),
+            retiring: None,
+            wakes,
+            changes,
+            stop,
+            reports: EventPort::new(origin, self.events.clone()),
+            events: VecDeque::new(),
+            udp: udp.clone(),
+        });
+        #[cfg(feature = "sim")]
+        if reservation.is_some()
+            && launched
+                .as_ref()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            crate::sim_metrics::record_routing_counter("endpoint_worker_full");
+        }
+        launched.ok()?;
         Some(Port { control, drained })
     }
 }

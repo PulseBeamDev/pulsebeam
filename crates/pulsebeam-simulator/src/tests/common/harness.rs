@@ -567,7 +567,7 @@ pub enum Step {
         description: &'static str,
         participant: &'static str,
     },
-    FailNextMaterialization {
+    ExhaustEndpointWorker {
         description: &'static str,
     },
 
@@ -1863,7 +1863,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::WaitForControllerStallEnd => "WaitForControllerStallEnd",
         Step::CheckNativeInputDuringControllerStall => "CheckNativeInputDuringControllerStall",
         Step::ReconnectThroughWrongSocket { .. } => "ReconnectThroughWrongSocket",
-        Step::FailNextMaterialization { .. } => "FailNextMaterialization",
+        Step::ExhaustEndpointWorker { .. } => "ExhaustEndpointWorker",
         Step::UdpDelay(_) => "UdpDelay",
         Step::Partition { .. } => "Partition",
         Step::Repair { .. } => "Repair",
@@ -2652,9 +2652,9 @@ async fn execute_plan(
                 )??;
             }
 
-            Step::FailNextMaterialization { description } => {
+            Step::ExhaustEndpointWorker { description } => {
                 tracing::info!("[step {n}/{total}: {kind}] \"{description}\"");
-                pulsebeam::sim_metrics::fail_next_materialization();
+                pulsebeam::sim_metrics::exhaust_next_endpoint_worker();
             }
 
             Step::Report {

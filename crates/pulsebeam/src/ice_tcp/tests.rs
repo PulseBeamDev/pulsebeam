@@ -546,19 +546,23 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
                     reply,
                 } = inbox.receiver.recv().await.unwrap();
                 drop(first_stun);
-                let _frames = accept(reply);
-                Some(flow)
+                Some((flow, accept(reply)))
             } else {
                 // Keep one connection pending, without a complete first STUN.
                 first_write.send(&[]).await.unwrap();
                 None
             };
-            let second = TcpStream::connect(bound).await.unwrap();
-            let (mut second_read, mut second_write) =
-                pulsebeam_runtime::net::tcp::split(second, 128).unwrap();
-            let _ = second_write.send(&stun(address(1))).await;
-            assert!(matches!(second_read.recv().await, Ok(None) | Err(_)));
-            if let Some(mut flow) = flow {
+            let refuse = async || {
+                let second = TcpStream::connect(bound).await.unwrap();
+                let (mut read, mut write) =
+                    pulsebeam_runtime::net::tcp::split(second, 128).unwrap();
+                let _ = write.send(&stun(address(3))).await;
+                assert!(matches!(read.recv().await, Ok(None) | Err(_)));
+            };
+            refuse().await;
+            if let Some((mut flow, _inbox)) = flow {
+                assert!(flow.try_send(b"incumbent".to_vec()));
+                assert_eq!(&first_read.recv().await.unwrap().unwrap()[..], b"incumbent");
                 let drained = flow.take_drain().unwrap();
                 drop(flow);
                 drained.await.unwrap();
@@ -566,7 +570,8 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
                 assert!(matches!(first_read.recv().await, Ok(None) | Err(_)));
             }
             let third = TcpStream::connect(bound).await.unwrap();
-            let (_, mut third_write) = pulsebeam_runtime::net::tcp::split(third, 128).unwrap();
+            let (mut third_read, mut third_write) =
+                pulsebeam_runtime::net::tcp::split(third, 128).unwrap();
             third_write.send(&stun(address(2))).await.unwrap();
             let Adoption {
                 first_stun,
@@ -576,6 +581,15 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
             assert_eq!(flow.route.address, address(2));
             drop(first_stun);
             let _frames = accept(reply);
+            if active_cap == 1 {
+                // Closing the incumbent released exactly one reservation.
+                refuse().await;
+                assert!(flow.try_send(b"replacement".to_vec()));
+                assert_eq!(
+                    &third_read.recv().await.unwrap().unwrap()[..],
+                    b"replacement"
+                );
+            }
             drop(flow);
             service.finish().await.unwrap();
         }

@@ -235,15 +235,15 @@ fn run(claim: &'static str, workers: usize, admission: bool) {
         ready(&first).await?;
         if admission {
             delivery(claim, &source, &[&first], "before-fault").await?;
-            let before = pulsebeam::sim_metrics::routing_counter("materialization_failed");
-            pulsebeam::sim_metrics::fail_next_materialization();
+            let before = pulsebeam::sim_metrics::routing_counter("endpoint_worker_full");
+            pulsebeam::sim_metrics::exhaust_next_endpoint_worker();
             let retrying = peer(client, server, "retrying", false).await?;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while retrying.statuses.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(1)).await; }
             }).await?;
-            let consumed = pulsebeam::sim_metrics::routing_counter("materialization_failed") - before;
-            anyhow::ensure!(consumed == 1, "one-shot materialization fault not consumed exactly once");
-            evidence(claim, "premise", serde_json::json!({"fault": "materialization_failed", "consumed": consumed}));
+            let consumed = pulsebeam::sim_metrics::routing_counter("endpoint_worker_full") - before;
+            anyhow::ensure!(consumed == 1, "expected one refusal from the full worker");
+            evidence(claim, "premise", serde_json::json!({"fault": "endpoint_worker_full", "consumed": consumed}));
             let (uri, status) = retrying.statuses.lock().unwrap()[0].clone();
             evidence(claim, "http", serde_json::json!({"method": "POST", "uri": uri, "status": status}));
             if status != 503 {

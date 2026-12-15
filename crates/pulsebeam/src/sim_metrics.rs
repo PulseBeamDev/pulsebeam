@@ -95,7 +95,7 @@ thread_local! {
     static CONTROLLER_STALL: RefCell<Option<ControllerStall>> = const { RefCell::new(None) };
     static CONTROLLER_STALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STALLED_NATIVE_INPUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static FAIL_NEXT_MATERIALIZATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXHAUST_ENDPOINT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn watch_bootstrap(boot: Boot) -> oneshot::Receiver<()> {
@@ -110,12 +110,12 @@ pub(crate) fn admission_ready(boot: Boot) {
     }
 }
 
-pub fn fail_next_materialization() {
-    FAIL_NEXT_MATERIALIZATION.with(|fail| fail.set(true));
+pub fn exhaust_next_endpoint_worker() {
+    EXHAUST_ENDPOINT_WORKER.with(|fail| fail.set(true));
 }
 
-pub fn take_materialization_failure() -> bool {
-    FAIL_NEXT_MATERIALIZATION.with(std::cell::Cell::take)
+pub(crate) fn take_worker_pressure() -> bool {
+    EXHAUST_ENDPOINT_WORKER.with(std::cell::Cell::take)
 }
 
 pub fn request_controller_stall(duration: Duration) -> (std::time::Instant, oneshot::Receiver<()>) {
