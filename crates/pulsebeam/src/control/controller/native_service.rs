@@ -830,7 +830,7 @@ impl ControllerActor {
                     },
                 )
             }) {
-            Ok(wake) => {
+            Ok(()) => {
                 for change in native.model.take_lookup_changes() {
                     if let Some(source_room) = self.source_room(connection, &change.address.room) {
                         self.source_lookup_index
@@ -868,9 +868,6 @@ impl ControllerActor {
                 {
                     catalog::reject_query(self, connection, &request, code);
                 }
-                if wake {
-                    self.wake_native_endpoint(connection);
-                }
             }
             Err(error) => {
                 tracing::warn!(?error, connection_id = %connection, "native controller connection failed");
@@ -878,13 +875,6 @@ impl ControllerActor {
                 self.source_lookup_index.remove_connection(connection);
                 self.remove_incarnation(participant, connection);
             }
-        }
-    }
-
-    pub(super) fn wake_native_endpoint(&mut self, connection_id: ConnectionId) {
-        if let Some((_, meta)) = self.core.registry.get_connection(connection_id) {
-            self.command_backlog
-                .push_back((meta.shard_id, ShardCommand::NativeReady { connection_id }));
         }
     }
 
@@ -948,15 +938,6 @@ impl ControllerActor {
             self.retire_participant_transport(retiring.handler.participant, &retiring.meta);
             return;
         }
-        if matches!(result, Ok(true)) {
-            // Wake terminal output by the retained location, even after registry removal.
-            self.command_backlog.push_back((
-                retiring.meta.shard_id,
-                ShardCommand::NativeReady {
-                    connection_id: connection,
-                },
-            ));
-        }
         self.retiring_native.insert(connection, retiring);
     }
 
@@ -972,7 +953,6 @@ impl ControllerActor {
         if result.is_err() || !native.handoff.schedule() {
             tracing::warn!(?result, connection_id = %connection, "native controller observation failed");
             native.handoff.stop();
-            let wake = native.handoff.wake_endpoint();
             if let Some(deadline) = service.deadline.take() {
                 self.native_deadlines.remove(&(deadline, connection));
             }
@@ -980,9 +960,6 @@ impl ControllerActor {
             let deadline = pulsebeam_runtime::time::Instant::now();
             service.deadline = Some(deadline);
             self.native_deadlines.insert((deadline, connection));
-            if wake {
-                self.wake_native_endpoint(connection);
-            }
         }
     }
 

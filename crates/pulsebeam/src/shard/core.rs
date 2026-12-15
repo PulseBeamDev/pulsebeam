@@ -1280,14 +1280,6 @@ impl ShardExecution {
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
             }
-            ShardCommand::NativeReady { connection_id } => {
-                if let Some(key) = self.registry.resolve_connection(connection_id)
-                    && let Some(current) = self.registry.resolve_mut(key)
-                {
-                    current.native_ready();
-                    self.registry.wake_rtc(key);
-                }
-            }
             ShardCommand::PublicationCutoffResult {
                 connection_id,
                 reference,

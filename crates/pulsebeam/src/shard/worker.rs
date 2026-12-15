@@ -167,9 +167,6 @@ pub(crate) enum ShardCommand {
         flow: super::demux::UdpFlow,
         address: crate::route::NodeTransportAddress,
     },
-    NativeReady {
-        connection_id: crate::entity::ConnectionId,
-    },
     PublicationCutoffResult {
         connection_id: crate::entity::ConnectionId,
         reference: u64,

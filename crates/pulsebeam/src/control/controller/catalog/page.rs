@@ -138,11 +138,8 @@ fn send_result(
     connection: ConnectionId,
     result: wire::ControlCatalogResult,
 ) {
-    if let Some(native) = controller.native_connections.get(&connection)
-        && native.handler.output_catalog_page(&result)
-        && native.handler.handoff.wake_endpoint()
-    {
-        controller.wake_native_endpoint(connection);
+    if let Some(native) = controller.native_connections.get(&connection) {
+        native.handler.output_catalog_page(&result);
     }
 }
 

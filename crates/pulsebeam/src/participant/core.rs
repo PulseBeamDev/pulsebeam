@@ -366,6 +366,9 @@ impl Connection {
             connection_id: cfg.connection_id,
         };
         let native_handoff = cfg.resources.native_handoff.take();
+        if let Some(handoff) = &native_handoff {
+            handoff.bind_wake(&wake);
+        }
         let now = Instant::now();
         #[cfg(feature = "sim")]
         let sim_span = tracing::info_span!("peer", connection_id = %cfg.connection_id);
@@ -784,6 +787,7 @@ impl Connection {
     }
 
     pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
+        self.observe_native_terminal();
         let mut turn = EndpointTurn {
             udp: UdpWork::default(),
             deadline: None,
@@ -2210,13 +2214,6 @@ impl Connection {
         .and_then(|profile| profile.packet(sequence, 0, &payload))
         {
             self.transport.write_web_control(channel, &packet);
-        }
-    }
-
-    pub(crate) fn native_ready(&mut self) {
-        self.observe_native_terminal();
-        if let Some(handoff) = &self.native_handoff {
-            handoff.acknowledge_wakeup();
         }
     }
 

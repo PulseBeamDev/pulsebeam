@@ -12,8 +12,7 @@ const FACTS: usize = 256;
 const COMMANDS: usize = 32;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
-const ENDPOINT_READY: u8 = 4;
-const EXECUTION_STOPPED: u8 = 8;
+const EXECUTION_STOPPED: u8 = 4;
 
 pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
@@ -49,6 +48,7 @@ struct Readiness {
     state: std::sync::atomic::AtomicU8,
     connection: ConnectionId,
     sender: mailbox::Sender<ConnectionId>,
+    endpoint: std::sync::OnceLock<std::task::Waker>,
 }
 
 #[expect(
@@ -67,6 +67,12 @@ impl ExecutionGuard {
 }
 
 impl Readiness {
+    fn wake_endpoint(&self) {
+        if let Some(endpoint) = self.endpoint.get() {
+            endpoint.wake_by_ref();
+        }
+    }
+
     fn execution_stopped(&self) -> bool {
         self.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0
     }
@@ -149,6 +155,7 @@ pub(crate) fn pair(
         state: 0.into(),
         connection,
         sender: readiness,
+        endpoint: Default::default(),
     });
     let controller = ControllerHandoff {
         datagrams: datagram_rx,
@@ -175,19 +182,16 @@ impl ControllerHandoff {
         self.signal
             .state
             .fetch_or(EXECUTION_STOPPED, Ordering::AcqRel);
+        self.signal.wake_endpoint();
     }
 
     pub(crate) fn stop(&self) {
         self.signal.fail();
+        self.signal.wake_endpoint();
     }
 
     pub(crate) fn schedule(&self) -> bool {
         self.signal.notify()
-    }
-
-    // One metadata-only shard wake may be outstanding, including in controller egress.
-    pub(crate) fn wake_endpoint(&self) -> bool {
-        self.signal.state.fetch_or(ENDPOINT_READY, Ordering::AcqRel) & ENDPOINT_READY == 0
     }
 
     pub(crate) fn datagram(&mut self) -> Option<Vec<u8>> {
@@ -213,20 +217,27 @@ impl ControllerHandoff {
                     command
                 }
                 mailbox::TrySendError::Closed(command) => command,
-            })
+            })?;
+        self.signal.wake_endpoint();
+        Ok(())
     }
 
     pub(crate) fn output_datagram(&self, bytes: Vec<u8>) -> bool {
-        !self.failed()
-            && !bytes.is_empty()
-            && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
-            && self
-                .datagram_output
-                .try_send(DatagramOutput {
-                    bytes,
-                    terminal: self.signal.state.load(Ordering::Acquire) & EXECUTION_STOPPED != 0,
-                })
-                .is_ok()
+        if self.failed()
+            || bytes.is_empty()
+            || bytes.len() > pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
+        {
+            return false;
+        }
+        let output = DatagramOutput {
+            bytes,
+            terminal: self.signal.state.load(Ordering::Acquire) & EXECUTION_STOPPED != 0,
+        };
+        if self.datagram_output.try_send(output).is_err() {
+            return false;
+        }
+        self.signal.wake_endpoint();
+        true
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -257,10 +268,9 @@ impl std::fmt::Debug for EndpointHandoff {
 }
 
 impl EndpointHandoff {
-    pub(crate) fn acknowledge_wakeup(&self) {
-        self.signal
-            .state
-            .fetch_and(!ENDPOINT_READY, Ordering::AcqRel);
+    // The first turn drains anything queued before the endpoint was installed.
+    pub(crate) fn bind_wake(&self, wake: &std::task::Waker) {
+        assert!(self.signal.endpoint.set(wake.clone()).is_ok());
     }
 
     pub(crate) fn execution_guard(&self) -> ExecutionGuard {

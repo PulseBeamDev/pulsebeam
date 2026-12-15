@@ -5058,7 +5058,6 @@ mod replacement_tests {
                 )
                 .unwrap();
             assert_eq!(calls, 1);
-            endpoint.acknowledge_wakeup();
             let response = endpoint.output_datagram().unwrap();
             let result =
                 datagram::decode_source_lookup_result(&response, datagram::MAX_CONTROL_BYTES)
@@ -5193,7 +5192,6 @@ mod replacement_tests {
             );
             actor.service_native_connections();
             if !blocked {
-                endpoint.acknowledge_wakeup();
                 let initial = endpoint.output_datagram().unwrap();
                 let result =
                     datagram::decode_ownership_result(&initial, datagram::MAX_CONTROL_BYTES)
@@ -5339,14 +5337,12 @@ mod replacement_tests {
             );
 
             assert!(endpoint.execution_stopped());
-            endpoint.acknowledge_wakeup();
             if blocked {
                 assert!(
                     endpoint.output_datagram().is_none(),
                     "an unsubmitted ownership reply cannot survive cutoff"
                 );
                 actor.service_native_connections();
-                endpoint.acknowledge_wakeup();
             }
             let terminal = endpoint
                 .output_datagram()

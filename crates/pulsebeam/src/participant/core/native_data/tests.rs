@@ -557,7 +557,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         participant
             .endpoint
             .execute_native_command(delayed, &mut sink);
-        participant.native_ready();
+        participant.observe_native_terminal();
         if let Some(installation) = retained {
             assert!(
                 participant

@@ -122,24 +122,24 @@ impl StateProtocolHandler {
         bytes: &[u8],
         unix_now: u64,
         lookup_source: impl FnOnce(&wire::LogicalSourceAddress) -> std::task::Poll<Option<&'a Track>>,
-    ) -> Result<bool, InputError> {
+    ) -> Result<(), InputError> {
         use datagram::Request;
         let budget = datagram::MAX_CONTROL_BYTES;
         let Ok(request) = Request::decode(bytes, budget) else {
-            return Ok(false);
+            return Ok(());
         };
         if let Request::Catalog(request) = request {
             self.catalog_request = Some(request);
-            return Ok(false);
+            return Ok(());
         }
         let Some(lite) = &self.datagram_resources else {
-            return Ok(false);
+            return Ok(());
         };
         let request = match request {
             Request::SourceLookup(request) => {
                 let Some(mut result) = self.model.lookup_source(request, unix_now, lookup_source)
                 else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 let bytes = datagram::encode_source_lookup_result(&result, budget).or_else(|_| {
                     result.outcome = Some(wire::control_source_lookup_result::Outcome::Refused(
@@ -147,16 +147,14 @@ impl StateProtocolHandler {
                     ));
                     datagram::encode_source_lookup_result(&result, budget)
                 });
-                return Ok(bytes.is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
+                self.send_response(bytes);
+                return Ok(());
             }
             Request::Selector(request) if lite.carrier == ResourceCarrier::Web => {
-                return Ok(self
-                    .model
-                    .selector_page(request, unix_now, budget)
-                    .is_some_and(|result| {
-                        datagram::encode_selector_page_result(&result, budget)
-                            .is_ok_and(|bytes| self.handoff.output_datagram(bytes))
-                    }));
+                if let Some(result) = self.model.selector_page(request, unix_now, budget) {
+                    self.send_response(datagram::encode_selector_page_result(&result, budget));
+                }
+                return Ok(());
             }
             Request::Ownership(request) => {
                 let result = wire::ControlOwnershipResult {
@@ -167,17 +165,17 @@ impl StateProtocolHandler {
                         .flatten(),
                     closed: None,
                 };
-                return Ok(datagram::encode_ownership_result(&result, budget)
-                    .is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
+                self.send_response(datagram::encode_ownership_result(&result, budget));
+                return Ok(());
             }
             Request::Resource(request) => request,
-            _ => return Ok(false),
+            _ => return Ok(()),
         };
         if request.generation != lite.generation.get() {
-            return Ok(false);
+            return Ok(());
         }
         let Some(intent) = request.intent.as_ref() else {
-            return Ok(false);
+            return Ok(());
         };
         let (resource, revision) = (intent.resource, intent.revision);
         let (installed_web, installed_sctp, installed_lite) = match lite.carrier {
@@ -280,7 +278,7 @@ impl StateProtocolHandler {
                         Refusal::Changed => Reason::Changed,
                         Refusal::Capacity => Reason::Capacity,
                         Refusal::Generation | Refusal::Structure | Refusal::Settling => {
-                            return Ok(false);
+                            return Ok(());
                         }
                     };
                     let refusal = wire::ResourceRefusal {
@@ -289,15 +287,18 @@ impl StateProtocolHandler {
                         revision,
                         reason: reason.into(),
                     };
-                    return Ok(datagram::encode_resource_refusal(&refusal, budget)
-                        .is_ok_and(|bytes| self.handoff.output_datagram(bytes)));
+                    self.send_response(datagram::encode_resource_refusal(&refusal, budget));
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
             };
         if let Some(command) = command {
             self.retain(command)?;
         }
-        Ok(result.is_some_and(|result| self.output_resource_result(result)))
+        if let Some(result) = result {
+            self.output_resource_result(result);
+        }
+        Ok(())
     }
 
     pub(in crate::control) fn take_catalog_request(
@@ -306,36 +307,40 @@ impl StateProtocolHandler {
         self.catalog_request.take()
     }
 
-    pub(in crate::control) fn output_catalog_page(
-        &self,
-        result: &wire::ControlCatalogResult,
-    ) -> bool {
-        let Ok(bytes) = datagram::encode_catalog_result(result, datagram::MAX_CONTROL_BYTES) else {
-            return false;
-        };
-        self.handoff.output_datagram(bytes)
+    fn send_response(&self, encoded: Result<Vec<u8>, datagram::Error>) {
+        if let Ok(bytes) = encoded {
+            self.handoff.output_datagram(bytes);
+        }
     }
 
-    fn output_resource_result(&self, result: wire::ControlResult) -> bool {
+    pub(in crate::control) fn output_catalog_page(&self, result: &wire::ControlCatalogResult) {
+        self.send_response(datagram::encode_catalog_result(
+            result,
+            datagram::MAX_CONTROL_BYTES,
+        ));
+    }
+
+    fn output_resource_result(&self, result: wire::ControlResult) {
         let Some(lite) = &self.datagram_resources else {
-            return false;
+            return;
         };
         let observation = wire::ResourceObservation {
             generation: lite.generation.get(),
             result: Some(result),
         };
-        datagram::encode_resource_observation(&observation, datagram::MAX_CONTROL_BYTES)
-            .is_ok_and(|bytes| self.handoff.output_datagram(bytes))
+        self.send_response(datagram::encode_resource_observation(
+            &observation,
+            datagram::MAX_CONTROL_BYTES,
+        ));
     }
 
-    fn output_resource(&mut self, reference: u64, unix_now: u64) -> Result<bool, OutputError> {
-        if self.datagram_resources.is_none() {
-            return Ok(false);
+    fn output_resource(&mut self, reference: u64, unix_now: u64) -> Result<(), OutputError> {
+        if self.datagram_resources.is_some()
+            && let Some(result) = self.model.control_result(reference, unix_now)?
+        {
+            self.output_resource_result(result);
         }
-        Ok(self
-            .model
-            .control_result(reference, unix_now)?
-            .is_some_and(|result| self.output_resource_result(result)))
+        Ok(())
     }
 
     fn retain(&mut self, command: ExecutionCommand) -> Result<(), OutputError> {
@@ -346,8 +351,7 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    fn flush_commands(&mut self, unix_now: u64) -> Result<bool, OutputError> {
-        let mut transferred = false;
+    fn flush_commands(&mut self, unix_now: u64) -> Result<(), OutputError> {
         for _ in 0..PREPARATION_BUDGET {
             let Some(command) = self.commands.pop_front() else {
                 break;
@@ -359,9 +363,8 @@ impl StateProtocolHandler {
                 self.commands.push_front(command);
                 break;
             }
-            transferred = true;
         }
-        Ok(transferred)
+        Ok(())
     }
 
     pub(in crate::control) fn close(
@@ -372,7 +375,7 @@ impl StateProtocolHandler {
         self.model.close(reason)
     }
 
-    pub(in crate::control) fn service_terminal(&mut self) -> Result<bool, InputError> {
+    pub(in crate::control) fn service_terminal(&mut self) -> Result<(), InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
         }
@@ -389,7 +392,6 @@ impl StateProtocolHandler {
         if !self.handoff.rearm_for(false) {
             return Err(OutputError::Capacity.into());
         }
-        let mut wake = false;
         if !self.terminal_datagram_queued
             && self
                 .datagram_resources
@@ -406,14 +408,13 @@ impl StateProtocolHandler {
                 authorization: session.authorization,
                 closed: session.closed,
             };
-            wake = datagram::encode_ownership_result(&result, datagram::MAX_CONTROL_BYTES)
-                .is_ok_and(|bytes| self.handoff.output_datagram(bytes));
-            self.terminal_datagram_queued = wake;
+            self.terminal_datagram_queued =
+                datagram::encode_ownership_result(&result, datagram::MAX_CONTROL_BYTES)
+                    .is_ok_and(|bytes| self.handoff.output_datagram(bytes));
         }
-        Ok(wake && self.handoff.wake_endpoint())
+        Ok(())
     }
 
-    // Returns whether a coalesced endpoint wake is needed. Queue admission is not execution.
     pub(in crate::control) fn service<'a>(
         &mut self,
         unix_now: u64,
@@ -427,11 +428,11 @@ impl StateProtocolHandler {
             SubscriptionSelector,
             Option<NamedTrack>,
         ) -> Option<SelectorPage>,
-    ) -> Result<bool, InputError> {
+    ) -> Result<(), InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
         }
-        let mut wake = self.flush_commands(unix_now)?;
+        self.flush_commands(unix_now)?;
         for _ in 0..FACT_BUDGET {
             let Some(fact) = self.handoff.fact() else {
                 break;
@@ -440,7 +441,7 @@ impl StateProtocolHandler {
                 Fact::Completion(completion) => {
                     let reference = completion.work.reference;
                     self.model.observe_completion(completion)?;
-                    wake |= self.output_resource(reference, unix_now)?;
+                    self.output_resource(reference, unix_now)?;
                 }
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
@@ -463,7 +464,7 @@ impl StateProtocolHandler {
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
-                    wake |= self.output_resource(reference, unix_now)?;
+                    self.output_resource(reference, unix_now)?;
                 }
             }
         }
@@ -477,7 +478,7 @@ impl StateProtocolHandler {
             && let Some(bytes) = self.handoff.datagram()
             && self.datagram_resources.is_some()
         {
-            wake |= self.receive_datagram(&bytes, unix_now, lookup_source)?;
+            self.receive_datagram(&bytes, unix_now, lookup_source)?;
         }
         self.model.refresh_selector(unix_now, scan_selector)?;
         self.model.service_source_waits_in_room(
@@ -511,10 +512,10 @@ impl StateProtocolHandler {
             )? {
                 self.retain(command)?;
             } else {
-                wake |= self.output_resource(work.reference, unix_now)?;
+                self.output_resource(work.reference, unix_now)?;
             }
         }
-        wake |= self.flush_commands(unix_now)?;
+        self.flush_commands(unix_now)?;
         if !self
             .handoff
             .rearm_for(self.commands.len() < PREPARATION_BUDGET)
@@ -529,7 +530,7 @@ impl StateProtocolHandler {
         {
             return Err(OutputError::Capacity.into());
         }
-        Ok(wake && self.handoff.wake_endpoint())
+        Ok(())
     }
 }
 

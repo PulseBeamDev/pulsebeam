@@ -150,7 +150,7 @@ impl NativeControl {
         reason: pulsebeam_proto::state::CloseReason,
     ) -> Result<(), InputError> {
         self.handler.close(reason)?;
-        self.handler.service_terminal().map(|_| ())
+        self.handler.service_terminal()
     }
 
     pub(crate) fn service<'a>(
@@ -162,14 +162,12 @@ impl NativeControl {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        self.handler
-            .service(
-                now,
-                |_, id| source(id),
-                |_| std::task::Poll::Ready(None),
-                |_, _, _, _| None,
-            )
-            .map(|_| ())
+        self.handler.service(
+            now,
+            |_, id| source(id),
+            |_| std::task::Poll::Ready(None),
+            |_, _, _, _| None,
+        )
     }
 }
 
